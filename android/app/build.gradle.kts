@@ -4,6 +4,7 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 val wsEndpoint = providers.gradleProperty("PUMPPILOT_WS_URL").orElse("wss://endpoint-not-configured.invalid/feed")
+val apiEndpoint = providers.gradleProperty("PUMPPILOT_API_URL").orElse("https://api-not-configured.invalid")
 android {
     namespace = "com.uepceo.pumppilot"
     compileSdk = 35
@@ -14,6 +15,7 @@ android {
         versionCode = 1
         versionName = "0.1.0"
         buildConfigField("String", "PUMPPILOT_WS_URL", "\""+wsEndpoint.get()+"\"")
+        buildConfigField("String", "PUMPPILOT_API_URL", "\""+apiEndpoint.get()+"\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures { compose = true; buildConfig = true }
