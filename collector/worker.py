@@ -9,8 +9,6 @@ import asyncio
 import json
 import logging
 import os
-import signal
-import socket
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from urllib.parse import urlparse
@@ -33,6 +31,7 @@ class Provider:
     provider_id: str
     ws_url: str
     http_url: str
+    bearer_token: str = ""
 
     @property
     def label(self) -> str:
@@ -51,7 +50,8 @@ def load_providers() -> list[Provider]:
         provider_id = os.getenv(f"SOLANA_PROVIDER_{suffix}_ID", f"solana-{suffix.lower()}").strip()
         if not provider_id:
             raise RuntimeError(f"Provider {suffix} ID is empty")
-        providers.append(Provider(provider_id, ws_url, http_url))
+        bearer_token = os.getenv(f"SOLANA_PROVIDER_{suffix}_BEARER_TOKEN", "").strip()
+        providers.append(Provider(provider_id, ws_url, http_url, bearer_token))
     if len(providers) != 2:
         raise RuntimeError("Exactly two independently configured Solana providers are required")
     ws_hosts = {urlparse(p.ws_url).hostname for p in providers}
@@ -123,7 +123,8 @@ async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, 
     }
     for attempt in range(4):
         try:
-            async with session.post(provider.http_url, json=request) as response:
+            headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
+            async with session.post(provider.http_url, json=request, headers=headers) as response:
                 if response.status == 429 or response.status >= 500:
                     raise RuntimeError(f"transient RPC HTTP {response.status}")
                 response.raise_for_status()
@@ -260,6 +261,7 @@ async def consume_provider(
             async with websockets.connect(
                 provider.ws_url, open_timeout=10, close_timeout=5,
                 ping_interval=20, ping_timeout=20, max_size=2**20, max_queue=2048,
+                additional_headers=({"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None),
             ) as websocket:
                 LOG.info("connected provider=%s host=%s", provider.provider_id, provider.label)
                 request_to_program = {}
@@ -269,6 +271,11 @@ async def consume_provider(
                         "jsonrpc": "2.0", "id": request_id, "method": "logsSubscribe",
                         "params": [{"mentions": [program_id]}, {"commitment": COMMITMENT}],
                     }))
+                slot_request_id = len(program_ids) + 1
+                request_to_program[slot_request_id] = None
+                await websocket.send(json.dumps({
+                    "jsonrpc": "2.0", "id": slot_request_id, "method": "slotSubscribe", "params": [],
+                }))
                 pending = set(request_to_program)
                 subscription_to_program = {}
                 while pending:
@@ -282,17 +289,23 @@ async def consume_provider(
                 delay = 1
                 async for raw_message in websocket:
                     message = json.loads(raw_message)
-                    if message.get("method") != "logsNotification":
-                        continue
+                    method = message.get("method")
                     params = message.get("params") or {}
                     subscription_id = params.get("subscription")
                     program_id = subscription_to_program.get(subscription_id)
                     result = params.get("result") or {}
+                    if method == "slotNotification":
+                        slot = result.get("slot")
+                        if isinstance(slot, int):
+                            await update_heartbeat(pool, provider.provider_id, slot)
+                        continue
+                    if method != "logsNotification" or not program_id:
+                        continue
                     context = result.get("context") or {}
                     value = result.get("value") or {}
                     signature = value.get("signature")
                     slot = context.get("slot")
-                    if not program_id or not isinstance(signature, str) or not isinstance(slot, int):
+                    if not isinstance(signature, str) or not isinstance(slot, int):
                         continue
                     received_at = datetime.now(timezone.utc)
                     await update_heartbeat(pool, provider.provider_id, slot)
