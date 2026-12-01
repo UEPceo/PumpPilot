@@ -334,7 +334,7 @@ private fun WalletMapScreen(
 
     fun queryWallet() {
         val target = walletId.trim()
-        if (token.isNullOrBlank()) {
+        if (accessToken.isNullOrBlank()) {
             queryStatus = "Vincula el dispositivo antes de consultar el grafo."
             return
         }
