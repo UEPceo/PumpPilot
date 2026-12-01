@@ -17,6 +17,7 @@ class AuthTests(unittest.TestCase):
         paths = {route.resource.canonical for route in app.router.routes()}
         self.assertIn("/health", paths)
         self.assertIn("/v1/graph/neighborhood", paths)
+        self.assertIn("/v1/graph/stream", paths)
         self.assertIn("/v1/lab/sessions/{session_id}/ws", paths)
         with self.assertRaises(ValueError):
             create_app(object(), "too-short")
