@@ -23,12 +23,17 @@ Updated: 1 December 2026. Research-first delivery; Android is the control surfac
 ## Priority 0 — reliability foundations (block all meaningful paper trading)
 1. **Collector and feed correctness**
    - Select and provision two independent Solana data sources; record provider terms, rate limits and data guarantees.
-   - Implement persistent worker process with heartbeat, reconnect/backoff, graceful shutdown, slot tracking, backfill and fork/gap reconciliation.
-   - Normalize provider events, retain raw payload before decode, and preserve provider/slot/signature/event index/observed and received times/decoder version.
-   - Pin verified Pump.fun, PumpSwap and migration program IDs, IDLs/discriminators and account layouts. Retain unknown events for later decode.
+   - [x] Persistent dual-provider worker with WSS reconnect/backoff, confirmed transaction fetch, slot heartbeats and bounded retry for provider indexing lag.
+   - [ ] Provision two independent provider accounts and verify their actual data coverage/terms in staging.
+   - [ ] Implement authoritative block coverage, historical backfill and fork/rollback reconciliation.
+   - [x] Persist raw notifications before transaction fetch; retain provider/slot/signature/program/received time and decode status.
+   - [x] Decode supported Pump/PumpSwap create/buy/sell instructions using pinned IDL discriminators and account order; preserve decoder version and account provenance.
+   - [ ] Add verified balance-delta decoding, fee accounting and token-2022 extension state.
+   - [x] Pin Pump and PumpSwap program IDs, instruction discriminators, account layouts and create argument layout from official IDL snapshots. Unknown/unsupported events remain raw.
    - Add fixtures from real mainnet transactions, independently cross-check decoded values and track decode coverage.
 2. **Wallet graph**
-   - Feed verified decoded trades, transfers, creator actions and funding flows into the evidence graph.
+   - [x] Feed supported create/buy/sell instruction relations into PostgreSQL graph nodes, edges and provenance evidence, with idempotent signature/instruction keys.
+   - [ ] Add SPL token transfer, funding-flow, migration and pool-state decoders.
    - Persist nodes, edges and provenance in PostgreSQL; add replay-safe migrations and retention.
    - Build authenticated graph query API, bounded real-time fanout, historical neighborhood queries, filters and wallet detail.
    - Add conservative cluster inference from multiple independent signals and measure false positives. Candidate cluster is not proven ownership.
