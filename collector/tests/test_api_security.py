@@ -1,5 +1,6 @@
 import unittest
 
+from collector.api import create_app
 from collector.auth import (
     ACCESS_TTL_SECONDS, contains_sensitive_key, has_scope,
     issue_access_token, validate_lab_event, verify_access_token,
@@ -9,6 +10,16 @@ from collector.auth import (
 class AuthTests(unittest.TestCase):
     def setUp(self):
         self.secret = "x" * 48
+
+
+    def test_api_routes_are_registered_and_signing_secret_is_required(self):
+        app = create_app(object(), self.secret)
+        paths = {route.resource.canonical for route in app.router.routes()}
+        self.assertIn("/health", paths)
+        self.assertIn("/v1/graph/neighborhood", paths)
+        self.assertIn("/v1/lab/sessions/{session_id}/ws", paths)
+        with self.assertRaises(ValueError):
+            create_app(object(), "too-short")
 
     def test_scoped_token_round_trip(self):
         token = issue_access_token(self.secret, "device-1", "session-1",
