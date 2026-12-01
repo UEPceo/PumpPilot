@@ -462,14 +462,14 @@ async def main() -> None:
         raise RuntimeError("DATABASE_URL is required")
     providers = load_providers()
     registry = load_registry()
+    if MAX_HTTP_CONCURRENCY < 1 or MAX_PENDING_DECODE < 1:
+        raise RuntimeError("collector concurrency and queue limits must be positive")
     pool = await asyncpg.create_pool(database_url, min_size=2, max_size=12, command_timeout=10)
     for provider in providers:
         await register_provider(pool, provider)
     timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
     connector = aiohttp.TCPConnector(limit=MAX_HTTP_CONCURRENCY, ttl_dns_cache=300)
     semaphore = asyncio.Semaphore(MAX_HTTP_CONCURRENCY)
-    if MAX_HTTP_CONCURRENCY < 1 or MAX_PENDING_DECODE < 1:
-        raise RuntimeError("collector concurrency and queue limits must be positive")
     decode_queue = asyncio.Queue(maxsize=MAX_PENDING_DECODE)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         provider_map = {p.provider_id: p for p in providers}
