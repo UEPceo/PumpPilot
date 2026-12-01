@@ -74,6 +74,7 @@ def load_registry(directory: Path | None = None) -> dict[str, dict[str, Any]]:
             key = bytes(instruction["discriminator"])
             registry[f"{program_id}:{key.hex()}"] = {
                 "program_id": program_id,
+                "discriminator": list(key),
                 "name": instruction["name"],
                 "accounts": instruction["accounts"],
                 "args": instruction.get("args", []),
