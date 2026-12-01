@@ -305,6 +305,8 @@ mod runtime_tests {
         let mut c=core();
         c.update_provider(heartbeat("a",995,90)).unwrap();
         assert!(!c.health(1_000).healthy);
+        // A later independently verified checkpoint catches the regressed provider up.
+        c.update_provider(heartbeat("a",998,100)).unwrap();
         c.resolve_provider_slot_regression("a",true).unwrap();
         assert!(c.health(1_000).healthy);
     }
