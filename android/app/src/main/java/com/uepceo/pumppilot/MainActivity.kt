@@ -68,12 +68,158 @@ private data class GraphUiEvent(val from:String,val to:String,val relation:Strin
 
 @Composable
 fun PumpPilotScreen() {
+    val context = LocalContext.current
+    val sessionManager = remember { DeviceSessionManager(context, BuildConfig.PUMPPILOT_API_URL) }
     val repository = remember { FeedRepository(BuildConfig.PUMPPILOT_API_URL) }
+    val scope = rememberCoroutineScope()
     var tab by remember { mutableStateOf(Tab.RADAR) }
     var running by remember { mutableStateOf(false) }
     var connected by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Backend no configurado") }
+    var pairingCode by remember { mutableStateOf("") }
+    var authStatus by remember { mutableStateOf("Dispositivo sin vincular") }
+    var accessToken by remember { mutableStateOf<String?>(null) }
+    var graphCursor by remember { mutableLongStateOf(0L) }
     var graphEvents by remember { mutableStateOf(emptyList<GraphUiEvent>()) }
+
+    fun addGraphEvent(event: GraphUiEvent) {
+        graphEvents = (graphEvents.filterNot {
+            it.signature == event.signature && it.eventIndex == event.eventIndex
+        } + event).takeLast(300)
+    }
+
+    LaunchedEffect(sessionManager) {
+        val token = withContext(Dispatchers.IO) { sessionManager.currentAccessToken() }
+        accessToken = token
+        if (token != null) {
+            authStatus = "Dispositivo vinculado. Sesión segura disponible."
+            try {
+                graphCursor = withContext(Dispatchers.IO) { sessionManager.currentGraphCursor(token) }
+            } catch (_: Exception) {
+                authStatus = "Sesión vinculada; API de grafo temporalmente no disponible."
+            }
+        } else {
+            authStatus = "Introduce un código de vinculación de un solo uso."
+        }
+    }
+
+    fun pairDevice() {
+        val code = pairingCode.trim()
+        scope.launch {
+            authStatus = "Validando código de vinculación…"
+            try {
+                val token = withContext(Dispatchers.IO) { sessionManager.pair(code) }
+                accessToken = token
+                pairingCode = ""
+                authStatus = "Dispositivo vinculado. Refresh token cifrado en Android Keystore."
+                try {
+                    graphCursor = withContext(Dispatchers.IO) { sessionManager.currentGraphCursor(token) }
+                } catch (_: Exception) {
+                    authStatus = "Vinculado. El cursor del grafo se cargará al conectar."
+                }
+            } catch (error: Exception) {
+                authStatus = "No se pudo vincular: " + (error.message ?: "error desconocido").take(120)
+            }
+        }
+    }
+
+    fun revokeDevice() {
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { sessionManager.revoke() }
+                accessToken = null
+                repository.disconnect()
+                running = false
+                connected = false
+                authStatus = "Sesión revocada y refresh token eliminado del dispositivo."
+                status = "Feed detenido"
+            } catch (error: Exception) {
+                authStatus = "No se pudo revocar: " + (error.message ?: "error").take(100)
+            }
+        }
+    }
+
+    fun toggleFeed() {
+        if (running) {
+            repository.disconnect()
+            running = false
+            connected = false
+            status = "Radar detenido"
+            return
+        }
+        scope.launch {
+            status = "Renovando credenciales y preparando el canal…"
+            val token = accessToken ?: withContext(Dispatchers.IO) { sessionManager.currentAccessToken() }
+            if (token.isNullOrBlank()) {
+                accessToken = null
+                status = "Vincula primero este dispositivo con un código de un solo uso."
+                return@launch
+            }
+            accessToken = token
+            val cursor = try {
+                if (graphCursor > 0L) graphCursor
+                else withContext(Dispatchers.IO) { sessionManager.currentGraphCursor(token) }
+            } catch (_: Exception) {
+                status = "No se pudo consultar el cursor del grafo."
+                return@launch
+            }
+            graphCursor = cursor
+            val listener = object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    Handler(Looper.getMainLooper()).post {
+                        connected = true
+                        status = "WSS autenticado. Esperando nuevas relaciones verificadas."
+                    }
+                }
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    try {
+                        val json = JSONObject(text)
+                        if (json.optString("type") == "wallet.graph.edge") {
+                            val event = GraphUiEvent(
+                                json.getString("from"), json.getString("to"),
+                                json.getString("relation"), json.getString("signature"),
+                                json.optInt("event_index", 0), json.getString("provider_id"),
+                                json.getLong("slot"), json.getLong("observed_at_ms"),
+                                json.optDouble("confidence", 0.0).toFloat(),
+                                if (json.has("amount_quote")) json.optDouble("amount_quote") else null,
+                            )
+                            Handler(Looper.getMainLooper()).post {
+                                addGraphEvent(event)
+                                status = "Grafo actualizado · " + graphEvents.size + " relaciones"
+                            }
+                        }
+                    } catch (_: Exception) {
+                        Handler(Looper.getMainLooper()).post {
+                            status = "Evento WSS ignorado: formato no reconocido"
+                        }
+                    }
+                }
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    Handler(Looper.getMainLooper()).post {
+                        connected = false
+                        running = false
+                        status = "Error WSS: " + (t.message ?: "desconocido")
+                    }
+                }
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    Handler(Looper.getMainLooper()).post {
+                        connected = false
+                        running = false
+                        status = "Canal WSS cerrado"
+                    }
+                }
+            }
+            val accepted = repository.connect(listener, token, cursor)
+            if (!accepted) {
+                running = false
+                status = "Endpoint HTTPS no configurado o token inválido. Conexión rechazada."
+            } else {
+                running = true
+                status = "Abriendo canal WSS autenticado…"
+            }
+        }
+    }
+
     DisposableEffect(repository) { onDispose { repository.disconnect() } }
     MaterialTheme(colorScheme = darkColorScheme(primary=Cyan, background=Navy, surface=Panel, onSurface=Color.White)) {
         Scaffold(containerColor=Navy, bottomBar={
@@ -87,32 +233,17 @@ fun PumpPilotScreen() {
                 Text("PUMPPILOT", style=MaterialTheme.typography.titleLarge, color=Color.White)
                 Text("SOLANA  /  PUMP.FUN  /  PAPER RESEARCH", style=MaterialTheme.typography.labelSmall, color=Muted)
                 when(tab) {
-                    Tab.RADAR -> RadarScreen(running,connected,status) {
-                        if (running) { repository.disconnect(); running=false; connected=false; status="Radar detenido" }
-                        else {
-                            running=true
-                            val accepted=repository.connect(object:WebSocketListener(){
-                                override fun onOpen(webSocket:WebSocket,response:Response){Handler(Looper.getMainLooper()).post{connected=true;status="Canal WSS abierto. Esperando eventos del colector."}}
-                                override fun onMessage(webSocket:WebSocket,text:String){
-                                    try {
-                                        val json=JSONObject(text)
-                                        if(json.optString("type")=="wallet.graph.edge") {
-                                            val event=GraphUiEvent(json.getString("from"),json.getString("to"),json.getString("relation"),json.getString("signature"),json.optInt("event_index",0),json.getString("provider_id"),json.getLong("slot"),json.getLong("observed_at_ms"),json.optDouble("confidence",0.0).toFloat(),if(json.has("amount_quote")) json.optDouble("amount_quote") else null)
-                                            Handler(Looper.getMainLooper()).post {
-                                                if(graphEvents.none{it.signature==event.signature && it.eventIndex==event.eventIndex}) graphEvents=(graphEvents+event).takeLast(300)
-                                                status="Evento de grafo recibido · "+graphEvents.size+" relaciones"
-                                            }
-                                        }
-                                    } catch (_:Exception) { Handler(Looper.getMainLooper()).post{status="Evento WSS ignorado: formato no reconocido"} }
-                                }
-                                override fun onFailure(webSocket:WebSocket,t:Throwable,response:Response?){Handler(Looper.getMainLooper()).post{connected=false;running=false;status="Error de conexión: "+(t.message?: "desconocido")}}
-                                override fun onClosed(webSocket:WebSocket,code:Int,reason:String){Handler(Looper.getMainLooper()).post{connected=false;running=false;status="Canal cerrado"}}
-                            }, bearerToken = null)
-                            if(!accepted){running=false;status="Endpoint WSS o token temporal de sesión no configurado. Conexión rechazada."}
-                            else status="Abriendo conexión WSS autenticada…"
-                        }
+                    Tab.RADAR -> RadarScreen(
+                        running, connected, status, pairingCode, authStatus,
+                        onPairCodeChange={ pairingCode = it },
+                        onPair={ pairDevice() },
+                        onRevoke={ revokeDevice() },
+                        onToggle={ toggleFeed() },
+                    )
+                    Tab.MAP -> WalletMapScreen(graphEvents, sessionManager, accessToken) { events, cursor ->
+                        graphCursor = cursor
+                        events.forEach { addGraphEvent(it) }
                     }
-                    Tab.MAP -> WalletMapScreen(graphEvents)
                     Tab.LAB -> VirtualLabScreen()
                 }
             }
