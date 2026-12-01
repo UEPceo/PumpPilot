@@ -35,7 +35,8 @@ Updated: 1 December 2026. Research-first delivery; Android is the control surfac
    - [x] Feed supported create/buy/sell instruction relations into PostgreSQL graph nodes, edges and provenance evidence, with idempotent signature/instruction keys.
    - [ ] Add SPL token transfer, funding-flow, migration and pool-state decoders.
    - Persist nodes, edges and provenance in PostgreSQL; add replay-safe migrations and retention.
-   - Build authenticated graph query API, bounded real-time fanout, historical neighborhood queries, filters and wallet detail.
+   - [x] Add authenticated one-hop graph query API with evidence provenance and bounded result size.
+   - [ ] Add historical neighborhood expansion, filters, wallet detail and bounded real-time graph fanout.
    - Add conservative cluster inference from multiple independent signals and measure false positives. Candidate cluster is not proven ownership.
 3. **Rug-pull and exitability**
    - Populate every production risk field from verified chain/account/market data; never use synthetic values in production decisions.
@@ -43,7 +44,9 @@ Updated: 1 December 2026. Research-first delivery; Android is the control surfac
    - Integrate sell-side quote and transaction simulation for intended size; track freshness, impact, minimum output and route failures.
    - Keep fail-closed on missing controls, stale/disagreeing feeds, slot gaps, unknown token extensions and unavailable exits.
 4. **Virtual lab shared runtime**
-   - Connect app sessions to authenticated WSS relay with short-lived scoped tokens, explicit consent, sequence acknowledgements and idempotent storage.
+   - [x] Add server-side one-time device pairing, short-lived scoped HMAC access tokens, rotating refresh tokens, revocation and authenticated WSS relay.
+   - [x] Add explicit server-side session consent, sequence acknowledgements, idempotent event storage and telemetry credential-field rejection.
+   - [ ] Wire Android pairing UI, Keystore-backed refresh-token storage, graph query client and consented WSS telemetry stream.
    - Bind paper replay and feed observations to the same Rust engine; export reproducible fixtures and reports.
    - Never send private keys, seed phrases, signing payloads or provider credentials to lab telemetry.
 
