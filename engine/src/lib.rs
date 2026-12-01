@@ -63,3 +63,4 @@ pub mod launch_features;
 pub mod behavior;
 pub mod event_replay;
 pub mod rugpull;
+pub mod collector;
