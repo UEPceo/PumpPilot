@@ -22,6 +22,7 @@ from .decoder import DECODER_VERSION, decode_transaction, load_registry
 LOG = logging.getLogger("pumppilot.collector")
 COMMITMENT = os.getenv("COLLECTOR_COMMITMENT", "confirmed")
 MAX_HTTP_CONCURRENCY = int(os.getenv("COLLECTOR_MAX_HTTP_CONCURRENCY", "8"))
+MAX_PENDING_DECODE = int(os.getenv("COLLECTOR_MAX_PENDING_DECODE", "1000"))
 HTTP_TIMEOUT_SECONDS = float(os.getenv("COLLECTOR_HTTP_TIMEOUT_SECONDS", "8"))
 RECONNECT_MAX_SECONDS = 30
 
@@ -155,8 +156,8 @@ async def store_raw_notification(
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """INSERT INTO collector_raw_notifications
-               (provider_id,signature,slot,program_id,raw_payload)
-               VALUES($1,$2,$3,$4,$5::jsonb)
+               (provider_id,signature,slot,program_id,raw_payload,last_decode_attempt_at)
+               VALUES($1,$2,$3,$4,$5::jsonb,now())
                ON CONFLICT(provider_id,signature,program_id) DO NOTHING
                RETURNING id""",
             provider_id, signature, slot, program_id, json.dumps(payload),
@@ -210,7 +211,7 @@ async def persist_decoded_event(
     event_index = event["event_index"]
     evidence_time = observed_at or received_at
     note = "IDL instruction; blockTime unavailable, receive time used" if observed_at is None else "IDL instruction decoded from confirmed transaction"
-    confidence = 0.90 if observed_at is None else 0.98
+    confidence = 1.0  # Direct on-chain instruction evidence, not beneficial-ownership confidence.
 
     async with pool.acquire() as conn:
         async with conn.transaction():
@@ -342,7 +343,7 @@ async def reprocess_pending(
 
 async def consume_provider(
     pool: asyncpg.Pool, provider: Provider, registry: dict,
-    http_session: aiohttp.ClientSession, semaphore: asyncio.Semaphore,
+    http_session: aiohttp.ClientSession, decode_queue: asyncio.Queue,
 ) -> None:
     program_ids = sorted({entry["program_id"] for entry in registry.values()})
     delay = 1
@@ -406,12 +407,8 @@ async def consume_provider(
                     )
                     if raw_id is None:
                         continue
-                    # Persist raw first. Transaction lookup/decoding is bounded and downstream.
-                    async with semaphore:
-                        await decode_and_persist(
-                            pool, http_session, provider, raw_id,
-                            signature, slot, received_at, registry,
-                        )
+                    # Persist raw first, then apply bounded queue backpressure.
+                    await decode_queue.put((provider, raw_id, signature, slot, received_at))
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -420,6 +417,27 @@ async def consume_provider(
             await mark_provider_disconnected(pool, provider.provider_id, type(exc).__name__)
             await asyncio.sleep(delay)
             delay = min(delay * 2, RECONNECT_MAX_SECONDS)
+
+
+
+async def decode_worker(
+    pool: asyncpg.Pool, session: aiohttp.ClientSession,
+    queue: asyncio.Queue, semaphore: asyncio.Semaphore, registry: dict,
+) -> None:
+    while True:
+        provider, raw_id, signature, slot, received_at = await queue.get()
+        try:
+            async with semaphore:
+                await decode_and_persist(
+                    pool, session, provider, raw_id, signature,
+                    slot, received_at, registry,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOG.exception("decode worker failure signature=%s", signature[:10])
+        finally:
+            queue.task_done()
 
 
 async def main() -> None:
@@ -438,10 +456,17 @@ async def main() -> None:
     timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
     connector = aiohttp.TCPConnector(limit=MAX_HTTP_CONCURRENCY, ttl_dns_cache=300)
     semaphore = asyncio.Semaphore(MAX_HTTP_CONCURRENCY)
+    if MAX_HTTP_CONCURRENCY < 1 or MAX_PENDING_DECODE < 1:
+        raise RuntimeError("collector concurrency and queue limits must be positive")
+    decode_queue = asyncio.Queue(maxsize=MAX_PENDING_DECODE)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         provider_map = {p.provider_id: p for p in providers}
-        tasks = [asyncio.create_task(consume_provider(pool, p, registry, session, semaphore))
+        tasks = [asyncio.create_task(consume_provider(pool, p, registry, session, decode_queue))
                  for p in providers]
+        tasks.extend(
+            asyncio.create_task(decode_worker(pool, session, decode_queue, semaphore, registry))
+            for _ in range(MAX_HTTP_CONCURRENCY)
+        )
         tasks.append(asyncio.create_task(
             reprocess_pending(pool, provider_map, session, registry, semaphore)
         ))
