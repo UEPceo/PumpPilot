@@ -248,7 +248,7 @@ async def create_lab_session(request: web.Request) -> web.Response:
         )
     return web.json_response({
         "session_id": str(session_id),
-        "websocket_path": f"/v1/lab/sessions/{session_id}/events",
+        "websocket_path": f"/v1/lab/sessions/{session_id}/ws",
         "consented_to_share": True,
     }, status=201)
 
@@ -276,8 +276,15 @@ async def lab_events_socket(request: web.Request) -> web.StreamResponse:
     async for message in ws:
         if message.type == WSMsgType.TEXT:
             try:
-                await authenticate(request, "lab:write")
+                try:
+                    await authenticate(request, "lab:write")
+                except web.HTTPException:
+                    await ws.send_json({"type": "error", "error": "session_auth_expired"})
+                    await ws.close(code=1008, message=b"session authentication expired")
+                    break
                 raw = json.loads(message.data)
+                if not isinstance(raw, dict):
+                    raise ValueError("event message must be a JSON object")
                 event = validate_lab_event(raw)
                 async with request.app["pool"].acquire() as conn:
                     async with conn.transaction():
