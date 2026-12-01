@@ -41,6 +41,14 @@ class AuthTests(unittest.TestCase):
                 "payload": {"authorization": "Bearer secret"},
             })
 
+
+    def test_rejects_camel_case_secrets_and_non_string_event_type(self):
+        self.assertTrue(contains_sensitive_key({"walletPrivateKey": "never"}))
+        base = {"sequence_no": 1, "event_type": ["not", "a", "string"],
+                "occurred_at": "2026-12-01T10:00:00Z", "payload": {}}
+        with self.assertRaises(ValueError):
+            validate_lab_event(base)
+
     def test_validates_sequence_type_and_timestamp_timezone(self):
         base = {"sequence_no": 1, "event_type": "collector_status",
                 "occurred_at": "2026-12-01T10:00:00Z", "payload": {"healthy": False}}
