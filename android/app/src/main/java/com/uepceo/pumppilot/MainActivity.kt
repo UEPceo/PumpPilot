@@ -255,12 +255,12 @@ fun PumpPilotScreen() {
 
     fun stopLabSharing() {
         val sessionId = labSessionId
-        sendLabEvent("session_ended", null, JSONObject().put("reason", "user_stop"))
+        val queued = sendLabEvent("session_ended", null, JSONObject().put("reason", "user_stop"))
         labSocket?.close(1000, "user_stop")
         labSocket = null
         labConnected = false
         labSessionId = null
-        if (sessionId != null) {
+        if (!queued && sessionId != null) {
             scope.launch {
                 try {
                     withContext(Dispatchers.IO) {
