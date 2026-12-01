@@ -18,6 +18,7 @@ class DeviceSessionManager(context: Context, private val apiBaseUrl: String) {
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
         .build()
+    private val webSocketClient = client.newBuilder().readTimeout(0, TimeUnit.MILLISECONDS).build()
     private val tokenStore = SecureTokenStore(context.applicationContext)
     private val identityPreferences = context.getSharedPreferences("pumppilot_device_identity", Context.MODE_PRIVATE)
     private val deviceId: String = identityPreferences.getString("device_id", null) ?: UUID.randomUUID().toString().also {
@@ -67,6 +68,32 @@ class DeviceSessionManager(context: Context, private val apiBaseUrl: String) {
         accessExpiresAtMs = 0L
     }
 
+
+
+    fun createLabSession(bearerToken: String, mode: String, buildVersion: String): String {
+        require(mode in setOf("synthetic", "paper_replay", "live_observation"))
+        val body = JSONObject()
+            .put("mode", mode)
+            .put("build_version", buildVersion)
+            .put("consented_to_share", true)
+        val request = Request.Builder()
+            .url(apiBaseUrl.trimEnd('/') + "/v1/lab/sessions")
+            .header("Authorization", "Bearer " + bearerToken)
+            .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return execute(request).getString("session_id")
+    }
+
+    fun openLabSocket(sessionId: String, bearerToken: String, listener: WebSocketListener): WebSocket {
+        require(apiBaseUrl.startsWith("https://") && !apiBaseUrl.contains(".invalid"))
+        val url = apiBaseUrl.trimEnd('/').replaceFirst("https://", "wss://") +
+            "/v1/lab/sessions/" + sessionId + "/ws"
+        val request = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer " + bearerToken)
+            .build()
+        return webSocketClient.newWebSocket(request, listener)
+    }
 
     fun currentGraphCursor(bearerToken: String): Long {
         require(apiBaseUrl.startsWith("https://") && !apiBaseUrl.contains(".invalid"))
