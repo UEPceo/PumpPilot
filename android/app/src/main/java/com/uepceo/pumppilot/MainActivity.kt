@@ -234,7 +234,7 @@ fun PumpPilotScreen() {
                 Text("SOLANA  /  PUMP.FUN  /  PAPER RESEARCH", style=MaterialTheme.typography.labelSmall, color=Muted)
                 when(tab) {
                     Tab.RADAR -> RadarScreen(
-                        running, connected, status, pairingCode, authStatus,
+                        running, connected, status, pairingCode, authStatus, accessToken != null,
                         onPairCodeChange={ pairingCode = it },
                         onPair={ pairDevice() },
                         onRevoke={ revokeDevice() },
@@ -259,11 +259,46 @@ private fun PanelCard(content: @Composable ColumnScope.() -> Unit) {
 }
 
 @Composable
-private fun RadarScreen(running:Boolean,connected:Boolean,status:String,onToggle:()->Unit) {
+private fun RadarScreen(
+    running: Boolean,
+    connected: Boolean,
+    status: String,
+    pairingCode: String,
+    authStatus: String,
+    hasSession: Boolean,
+    onPairCodeChange: (String) -> Unit,
+    onPair: () -> Unit,
+    onRevoke: () -> Unit,
+    onToggle: () -> Unit,
+) {
+    PanelCard {
+        Text("VINCULACIÓN DEL DISPOSITIVO", color=Cyan, style=MaterialTheme.typography.titleMedium)
+        Text(authStatus, color=Muted)
+        OutlinedTextField(
+            value=pairingCode,
+            onValueChange=onPairCodeChange,
+            modifier=Modifier.fillMaxWidth(),
+            singleLine=true,
+            label={ Text("Código de un solo uso") },
+            visualTransformation=androidx.compose.ui.text.input.PasswordVisualTransformation(),
+            enabled=!hasSession,
+        )
+        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            Button(onClick=onPair, enabled=!hasSession && pairingCode.trim().length in 32..128) {
+                Text("VINCULAR")
+            }
+            OutlinedButton(onClick=onRevoke, enabled=hasSession) {
+                Text("REVOCAR")
+            }
+        }
+        Text("El refresh token se cifra con Android Keystore. El access token solo permanece en memoria.", color=Muted, style=MaterialTheme.typography.bodySmall)
+    }
     PanelCard {
         Text(if(connected) "FEED CONECTADO" else if(running) "CONECTANDO" else "RADAR DETENIDO", style=MaterialTheme.typography.titleMedium)
         Text(status, color=Muted)
-        Button(onClick=onToggle) { Text(if(running) "DETENER" else "CONECTAR FEED") }
+        Button(onClick=onToggle, enabled=hasSession || running) {
+            Text(if(running) "DETENER" else "CONECTAR FEED")
+        }
     }
     PanelCard {
         Text("MODO PAPER", color=Cyan, style=MaterialTheme.typography.labelMedium)
@@ -279,7 +314,7 @@ private fun RadarScreen(running:Boolean,connected:Boolean,status:String,onToggle
     }
     PanelCard {
         Text("EVENTOS RECIENTES", style=MaterialTheme.typography.titleMedium)
-        Text("Sin eventos verificados. El colector real aún debe conectarse al contrato de eventos.", color=Muted)
+        Text("El grafo solo incorpora instrucciones decodificadas de transacciones confirmadas.", color=Muted)
     }
 }
 
