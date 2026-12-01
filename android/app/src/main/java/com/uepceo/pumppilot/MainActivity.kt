@@ -149,7 +149,7 @@ fun PumpPilotScreen() {
         }
         scope.launch {
             status = "Renovando credenciales y preparando el canal…"
-            val token = accessToken ?: withContext(Dispatchers.IO) { sessionManager.currentAccessToken() }
+            val token = withContext(Dispatchers.IO) { sessionManager.currentAccessToken() } ?: accessToken
             if (token.isNullOrBlank()) {
                 accessToken = null
                 status = "Vincula primero este dispositivo con un código de un solo uso."
@@ -333,7 +333,6 @@ private fun WalletMapScreen(
     val entityIds = remember(events) { events.flatMap { listOf(it.from,it.to) }.distinct().take(12) }
 
     fun queryWallet() {
-        val token = accessToken
         val target = walletId.trim()
         if (token.isNullOrBlank()) {
             queryStatus = "Vincula el dispositivo antes de consultar el grafo."
@@ -347,6 +346,8 @@ private fun WalletMapScreen(
             querying = true
             queryStatus = "Consultando relaciones y evidencias…"
             try {
+                val token = withContext(Dispatchers.IO) { sessionManager.currentAccessToken() }
+                    ?: throw IllegalStateException("Vincula el dispositivo para consultar el grafo.")
                 val response = withContext(Dispatchers.IO) {
                     sessionManager.graphNeighborhood(target, token)
                 }
