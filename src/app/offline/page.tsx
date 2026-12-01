@@ -1,1 +1,0 @@
-export default function OfflinePage(){return <main style={{minHeight:'100vh',display:'grid',placeItems:'center',padding:24,background:'#080b13',color:'#edf2fa',fontFamily:'system-ui',textAlign:'center'}}><section><h1>PumpPilot sin conexión</h1><p>El radar necesita internet. Reconecta y vuelve a intentarlo.</p><a href="/">Reintentar</a></section></main>}
