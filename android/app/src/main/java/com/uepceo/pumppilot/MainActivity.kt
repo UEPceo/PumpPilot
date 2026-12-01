@@ -145,30 +145,31 @@ fun PumpPilotScreen() {
     }
 
 
-    fun sendLabEvent(eventType: String, scenario: String?, payload: JSONObject) {
-        val socket = labSocket ?: return
+    fun sendLabEvent(eventType: String, scenario: String?, payload: JSONObject): Boolean {
+        val socket = labSocket ?: return false
         val message = JSONObject()
             .put("sequence_no", labSequence)
             .put("event_type", eventType)
             .put("occurred_at", java.time.Instant.now().toString())
             .put("payload", payload)
         if (scenario != null) message.put("scenario", scenario)
-        if (socket.send(message.toString())) {
-            labSequence += 1
-        } else {
-            labRelayStatus = "No se pudo encolar el evento de laboratorio."
-        }
+        val sent = socket.send(message.toString())
+        if (sent) labSequence += 1
+        else labRelayStatus = "No se pudo encolar el evento de laboratorio."
+        return sent
     }
 
     fun startLabSharing() {
         scope.launch {
             labRelayStatus = "Creando sesión con consentimiento explícito…"
+            var pendingSessionId: String? = null
             try {
                 val token = withContext(Dispatchers.IO) { sessionManager.currentAccessToken() }
                     ?: throw IllegalStateException("Vincula primero el dispositivo.")
                 val sessionId = withContext(Dispatchers.IO) {
                     sessionManager.createLabSession(token, "synthetic", BuildConfig.VERSION_NAME)
                 }
+                pendingSessionId = sessionId
                 labSessionId = sessionId
                 labSequence = 0
                 labConnected = false
@@ -203,13 +204,31 @@ fun PumpPilotScreen() {
                             labConnected = false
                             labSocket = null
                             labRelayStatus = "Relay desconectado: " + (t.message ?: "error")
+                            if (labSessionId == sessionId) {
+                                labSessionId = null
+                                scope.launch {
+                                    withContext(Dispatchers.IO) {
+                                        val fresh = sessionManager.currentAccessToken()
+                                        if (fresh != null) sessionManager.endLabSession(sessionId, fresh)
+                                    }
+                                }
+                            }
                         }
                     }
                     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                         Handler(Looper.getMainLooper()).post {
                             labConnected = false
                             labSocket = null
-                            if (labSessionId == sessionId) labRelayStatus = "Sesión compartida cerrada."
+                            if (labSessionId == sessionId) {
+                                labRelayStatus = "Sesión compartida cerrada."
+                                labSessionId = null
+                                scope.launch {
+                                    withContext(Dispatchers.IO) {
+                                        val fresh = sessionManager.currentAccessToken()
+                                        if (fresh != null) sessionManager.endLabSession(sessionId, fresh)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -219,16 +238,33 @@ fun PumpPilotScreen() {
             } catch (error: Exception) {
                 labConnected = false
                 labSocket = null
+                labSessionId = null
+                if (pendingSessionId != null) {
+                    withContext(Dispatchers.IO) {
+                        val fresh = sessionManager.currentAccessToken()
+                        if (fresh != null) sessionManager.endLabSession(pendingSessionId, fresh)
+                    }
+                }
                 labRelayStatus = "No se pudo iniciar el relay: " + (error.message ?: "error").take(120)
             }
         }
     }
 
     fun stopLabSharing() {
-        sendLabEvent("session_ended", null, JSONObject().put("reason", "user_stop"))
+        val sessionId = labSessionId
+        val queued = sendLabEvent("session_ended", null, JSONObject().put("reason", "user_stop"))
         labSocket?.close(1000, "user_stop")
         labSocket = null
         labConnected = false
+        labSessionId = null
+        if (!queued && sessionId != null) {
+            scope.launch {
+                withContext(Dispatchers.IO) {
+                    val token = sessionManager.currentAccessToken()
+                    if (token != null) sessionManager.endLabSession(sessionId, token)
+                }
+            }
+        }
         labRelayStatus = "Cierre de sesión solicitado."
     }
 
