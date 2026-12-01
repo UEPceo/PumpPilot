@@ -1,0 +1,30 @@
+# Android collector API integration
+
+## Build configuration
+Set the API base URL as a Gradle property. It must be an HTTPS origin/reverse-proxy path; the app derives WSS URLs from it.
+
+```bash
+./gradlew :app:assembleDebug -PPUMPPILOT_API_URL=https://collector.example.com
+```
+
+The default build URL is deliberately `https://api-not-configured.invalid`; the app refuses to connect until a real endpoint is configured. No API key, JWT signing key or provider credential is compiled into the APK.
+
+## Pairing
+1. Deploy the collector API behind TLS and set a random server-only `PUMPPILOT_JWT_SECRET`.
+2. Issue a one-time code from the server/operator environment:
+   `docker compose -f docker-compose.collector.yml run --rm collector python -m collector.pairing_admin issue --scopes graph:read,lab:read,lab:write --ttl-minutes 10`
+3. Enter the code in Radar > Vinculación > Vincular. The code is used once and is not stored.
+4. The access token stays in process memory for 15 minutes. The rotating refresh token is encrypted using AES-GCM with a non-exportable Android Keystore key. App backup is disabled.
+5. Use Revocar to invalidate the server session and clear local refresh-token storage.
+
+## Wallet graph
+- In Radar, connect the authenticated feed.
+- In Mapa, enter a public Solana address and request its one-hop neighborhood.
+- The API returns edge evidence and a stream cursor. The live WSS feed resumes after that cursor.
+- The map is limited to the last 300 in-memory edges. It does not infer beneficial ownership or realized PnL.
+
+## Virtual lab relay
+Sharing is disabled by default. In Laboratorio the user must tick the consent checkbox and press Iniciar compartición. Only allowlisted synthetic scenario events, sequence numbers and timestamps are sent. The user can stop the session; a WSS disconnect also closes the server session. Local scenario selection does not execute the Rust engine; authoritative engine tests remain in headless CI.
+
+## Operational boundary
+The app has not been tested against a deployed production endpoint in this change. Android CI covers compilation, unit tests and debug APK assembly. Before using a real endpoint, verify TLS, reverse-proxy WSS upgrade, PostgreSQL migrations, two independent RPC providers and one-time pairing. ChatGPT does not attach itself to the relay automatically; share the session export or retrieve the session through an explicitly authorized integration.
