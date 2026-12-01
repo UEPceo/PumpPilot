@@ -59,3 +59,6 @@ The pairing code is single-use. Access tokens expire after 15 minutes; refresh t
 
 
 Android pairing, Keystore token storage, graph query/stream and explicit-consent lab relay setup: see [`docs/ANDROID_CLIENT.md`](docs/ANDROID_CLIENT.md).
+
+
+Balance delta ledger semantics and limitations: see [`docs/BALANCE_ACCOUNTING.md`](docs/BALANCE_ACCOUNTING.md).
