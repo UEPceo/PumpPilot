@@ -70,6 +70,17 @@ class DeviceSessionManager(context: Context, private val apiBaseUrl: String) {
         accessExpiresAtMs = 0L
     }
 
+
+    fun currentGraphCursor(bearerToken: String): Long {
+        require(apiBaseUrl.startsWith("https://") && !apiBaseUrl.contains(".invalid"))
+        val request = Request.Builder()
+            .url(apiBaseUrl.trimEnd('/') + "/v1/graph/cursor")
+            .header("Authorization", "Bearer " + bearerToken)
+            .get()
+            .build()
+        return execute(request).optLong("stream_cursor", 0L).coerceAtLeast(0L)
+    }
+
     fun graphNeighborhood(entityId: String, bearerToken: String): JSONObject {
         require(apiBaseUrl.startsWith("https://") && !apiBaseUrl.contains(".invalid"))
         require(entityId.length in 32..64)
