@@ -61,7 +61,7 @@ fun PumpPilotScreen() {
                             val accepted=repository.connect(object:WebSocketListener(){
                                 override fun onOpen(webSocket:WebSocket,response:Response){Handler(Looper.getMainLooper()).post{connected=true;status="Canal WSS abierto. Esperando contrato de eventos del backend."}}
                                 override fun onFailure(webSocket:WebSocket,t:Throwable,response:Response?){Handler(Looper.getMainLooper()).post{connected=false;running=false;status="Error de conexión: "+(t.message?: "desconocido")}}
-                                override fun onClosed(webSocket:WebSocket,code:Int,reason:String){context.mainExecutor.execute{connected=false;running=false;status="Canal cerrado"}}
+                                override fun onClosed(webSocket:WebSocket,code:Int,reason:String){Handler(Looper.getMainLooper()).post{connected=false;running=false;status="Canal cerrado"}}
                             })
                             if(!accepted){running=false;status="Endpoint WSS no configurado. No se ha intentado conectar."}
                             else status="Abriendo conexión segura WSS…"
