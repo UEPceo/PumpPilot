@@ -56,3 +56,6 @@ docker compose -f docker-compose.collector.yml run --rm collector \
   python -m collector.pairing_admin issue --scopes graph:read,lab:read,lab:write --ttl-minutes 10
 ```
 The pairing code is single-use. Access tokens expire after 15 minutes; refresh tokens rotate and have a 30-day absolute expiry. The Android pairing/token/graph/WSS client integration is still pending. ChatGPT cannot autonomously attach to the app's websocket.
+
+
+Android pairing, Keystore token storage, graph query/stream and explicit-consent lab relay setup: see [`docs/ANDROID_CLIENT.md`](docs/ANDROID_CLIENT.md).
