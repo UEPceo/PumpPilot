@@ -100,7 +100,7 @@ def contains_sensitive_key(value: Any, depth: int = 0) -> bool:
     if isinstance(value, dict):
         for key, child in value.items():
             normalized = str(key).strip().lower().replace("-", "").replace("_", "").replace(" ", "")
-            if normalized in SENSITIVE_KEYS or contains_sensitive_key(child, depth + 1):
+            if any(sensitive in normalized for sensitive in SENSITIVE_KEYS) or contains_sensitive_key(child, depth + 1):
                 return True
     elif isinstance(value, list):
         return any(contains_sensitive_key(item, depth + 1) for item in value)
