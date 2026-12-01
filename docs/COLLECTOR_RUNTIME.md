@@ -3,7 +3,7 @@
 ## Architecture
 The provider-neutral Rust `CollectorCore` remains the deterministic in-memory integrity primitive. PR #8 adds a separate long-running Python process in `collector/worker.py`. Android is not involved in ingestion.
 
-The worker requires exactly two independent providers, each with a WSS endpoint and HTTPS JSON-RPC endpoint. Provider IDs and WSS/HTTPS hostnames must be distinct. Optional bearer tokens are read from environment variables only. The worker subscribes to Pump and PumpSwap separately using one `logsSubscribe` mention per program, plus `slotSubscribe` for provider liveness. A slot notification is a heartbeat only; it is not proof of complete block coverage.
+The worker requires exactly two independent providers, each with a WSS endpoint and HTTPS JSON-RPC endpoint. Provider IDs and WSS/HTTPS hostnames must be distinct. Optional bearer tokens are read from environment variables only. The worker subscribes to Pump and PumpSwap separately using one `logsSubscribe` mention per program, plus `slotSubscribe` for provider liveness. A slot notification is a heartbeat only; it is not proof of complete block coverage. A bounded decode queue applies backpressure instead of silently dropping notifications.
 
 ## Raw-first processing
 For each logs notification:
@@ -13,7 +13,7 @@ For each logs notification:
 4. Decode outer and CPI instructions in execution order against the pinned IDL snapshots.
 5. Persist supported create/buy/sell observations and wallet graph evidence idempotently.
 
-Raw notifications are committed before transaction lookup. Transactions that are not yet indexed are marked `transaction_unavailable` and retried by the background reprocessor. Failed transactions, unknown discriminators, incomplete account layouts and non-supported instructions do not enter the graph. Original payloads remain stored for replay.
+Raw notifications are committed before transaction lookup. Transactions that are not yet indexed are marked `transaction_unavailable` and retried by the background reprocessor up to 20 times, preventing an unavailable old signature from starving newer events. Failed transactions, unknown discriminators, incomplete account layouts and non-supported instructions do not enter the graph. Original payloads remain stored for replay.
 
 ## IDL and decoding scope
 Pinned IDL source: `pump-fun/pump-public-docs`, commit `e244b35ba70864c029411e81ed1bbd4dee4d2926`. The two checked-in registries include current instruction discriminators, account order and argument layouts for the Pump and PumpSwap programs.
@@ -36,10 +36,10 @@ docker compose -f docker-compose.collector.yml logs -f collector
 Migration files are in `collector/migrations/`. `collector/migrate.py` records each applied filename in `schema_migrations`. The container runs as non-root, read-only, with all Linux capabilities dropped.
 
 ## Integrity controls
-- A provider slot moving backwards relative to its persisted high-water checkpoint latches `integrity_blocked`.
+- A provider slot moving backwards relative to its persisted high-water checkpoint latches `integrity_blocked` and writes one unresolved alert per provider.
 - A subsequent heartbeat does not clear the latch.
 - A disconnected provider remains disconnected even if a previous reconciliation was recorded.
-- An operator may run `python -m collector.reconcile_provider --provider-id ... --verified-slot ... --evidence-reference ...` only after independently backfilling and verifying through at least the previous high-water slot. The command records the evidence reference and clears the latch; it does not fabricate backfill data.
+- An operator may run `docker compose -f docker-compose.collector.yml run --rm collector python -m collector.reconcile_provider --provider-id ... --verified-slot ... --evidence-reference ...` only after independently backfilling and verifying through at least the previous high-water slot and confirming the provider has caught up. The command records the evidence reference and clears the latch; it does not fabricate backfill data.
 - The worker does not infer missing slots from absence of program logs. Solana slots may be skipped. Authoritative block coverage and fork rollback reconciliation remain a separate adapter.
 
 ## Current limitations and release gates
