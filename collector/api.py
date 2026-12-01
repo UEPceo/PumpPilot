@@ -232,7 +232,7 @@ async def create_lab_session(request: web.Request) -> web.Response:
     body = await _body(request)
     mode = body.get("mode")
     build_version = body.get("build_version", "unknown")
-    if mode not in {"synthetic", "paper_replay", "live_observation"}:
+    if not isinstance(mode, str) or mode not in {"synthetic", "paper_replay", "live_observation"}:
         raise web.HTTPBadRequest(text="invalid lab mode")
     if not isinstance(build_version, str) or not 1 <= len(build_version) <= 64:
         raise web.HTTPBadRequest(text="invalid build_version")
@@ -276,6 +276,7 @@ async def lab_events_socket(request: web.Request) -> web.StreamResponse:
     async for message in ws:
         if message.type == WSMsgType.TEXT:
             try:
+                await authenticate(request, "lab:write")
                 raw = json.loads(message.data)
                 event = validate_lab_event(raw)
                 async with request.app["pool"].acquire() as conn:
@@ -355,7 +356,7 @@ async def list_lab_events(request: web.Request) -> web.Response:
         "sequence_no": row["sequence_no"], "event_type": row["event_type"],
         "occurred_at": _json_time(row["occurred_at"]),
         "received_at": _json_time(row["received_at"]),
-        "scenario": row["scenario"], "payload": row["payload"],
+        "scenario": row["scenario"], "payload": (json.loads(row["payload"]) if isinstance(row["payload"], str) else row["payload"]),
     } for row in rows]})
 
 
@@ -388,10 +389,17 @@ async def main() -> None:
         await pool.close()
 
     app.on_cleanup.append(close_pool)
-    web.run_app(
-        app, host=os.getenv("COLLECTOR_API_HOST", "0.0.0.0"),
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    site = web.TCPSite(
+        runner, host=os.getenv("COLLECTOR_API_HOST", "0.0.0.0"),
         port=int(os.getenv("COLLECTOR_API_PORT", "8080")),
     )
+    await site.start()
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await runner.cleanup()
 
 
 if __name__ == "__main__":
