@@ -22,7 +22,7 @@ Aprovechar: historial de lanzamientos por creador calculado estrictamente con in
 
 Riesgos documentados por el autor: decodificar Anchor sin validar discriminator puede falsear el tipo de evento; descartar reservas virtuales cero puede excluir migraciones; contar lanzamientos futuros introduce look-ahead bias; backfills pueden etiquetar lecturas tardías como puntuales; el simulador de dos snapshots declara un bug conocido en FINDINGS.md. No reutilizar ese simulador.
 
-Aplicación: se añade launch_features.rs con contador causal de lanzamientos previos, deduplicado por firma y excluyendo eventos simultáneos/futuros, más normalización del host. Son atributos descriptivos, no señales de compra. Las métricas publicadas (8.587 launches, 90,2% dead-on-arrival, 3,8% migrados; 48 combinaciones de salida negativas) proceden de una muestra observacional.
+Aplicación: se añade launch_features.rs con contador causal de lanzamientos previos, deduplicado por firma y excluyendo eventos simultáneos/futuros, más normalización del host. Son atributos descriptivos, no señales de compra. El propio FINDINGS.md informa una tasa de decodificación de solo 61–66%, con sospecha de CreateV2 no resuelto; por tanto la muestra puede no representar todo el mercado. También señala que el efecto depende de la sesión horaria, hay sesgo de supervivencia y el host de metadata es una señal adversarial fácil de cambiar. Las métricas publicadas (8.587 launches, 90,2% dead-on-arrival, 3,8% migrados; 48 combinaciones de salida negativas) proceden de una muestra observacional y potencialmente sesgada.
 
 ## 3. chainstacklabs/pumpfun-bonkfun-bot
 
