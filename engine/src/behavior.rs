@@ -94,11 +94,13 @@ pub fn assess_launch_behaviour(x: &LaunchBehaviour) -> LaunchBehaviourAssessment
     }
     match x.organic_buyers_30s {
         Some(0) => { flags.push(LaunchFlag::WeakOrganicParticipation); risk += 18; },
+        Some(1..=3) => { flags.push(LaunchFlag::WeakOrganicParticipation); risk += 8; },
         None => flags.push(LaunchFlag::InsufficientCriticalData),
         _ => {}
     }
     match x.unique_buyers_5m {
         Some(0) => { flags.push(LaunchFlag::WeakOrganicParticipation); risk += 18; },
+        Some(1..=9) => { flags.push(LaunchFlag::WeakOrganicParticipation); risk += 10; },
         None => flags.push(LaunchFlag::InsufficientCriticalData),
         _ => {}
     }
@@ -128,8 +130,10 @@ pub fn assess_launch_behaviour(x: &LaunchBehaviour) -> LaunchBehaviourAssessment
         None => flags.push(LaunchFlag::InsufficientCriticalData),
         _ => {}
     }
-    if x.sniper_wallets_first_3_blocks.is_none() {
-        flags.push(LaunchFlag::InsufficientCriticalData);
+    match x.sniper_wallets_first_3_blocks {
+        Some(n) if n >= 4 => risk += 8,
+        None => flags.push(LaunchFlag::InsufficientCriticalData),
+        _ => {}
     }
 
     let critical_complete = present == core_present.len();
