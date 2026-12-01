@@ -26,3 +26,27 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+
+  api:
+    build:
+      context: .
+      dockerfile: collector/Dockerfile
+    command: ["sh", "-c", "python -m collector.migrate && python -m collector.api"]
+    restart: unless-stopped
+    depends_on:
+      collector:
+        condition: service_started
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
+      PUMPPILOT_JWT_SECRET: ${PUMPPILOT_JWT_SECRET:?set PUMPPILOT_JWT_SECRET}
+      COLLECTOR_API_HOST: ${COLLECTOR_API_HOST:-0.0.0.0}
+      COLLECTOR_API_PORT: ${COLLECTOR_API_PORT:-8080}
+    ports:
+      - "127.0.0.1:8080:8080"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
