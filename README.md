@@ -31,5 +31,17 @@ Autonomous Pump.fun / Solana token-monitoring and trading research app. Initial 
 
 This repo is a design scaffold, not a production-ready trading bot.
 
+
+## Install on Samsung Android
+PumpPilot is configured as an installable Progressive Web App (PWA). Deploy it over HTTPS first; the service worker and install prompt require a secure origin.
+1. Open the deployed PumpPilot URL in Chrome or Samsung Internet.
+2. In Chrome, use the browser menu and choose **Install app** or **Add to Home screen**. In Samsung Internet, use its menu's **Add page to** / **Home screen** option (wording varies by version).
+3. Launch PumpPilot from its new home-screen icon. It opens in standalone app mode.
+4. Keep the app open and connected to the internet while using the live launch radar.
+
+The PWA caches a minimal navigation shell and static assets. API routes and live feed events are deliberately not cached. The radar requires an active internet connection and a running server-side feed. Android may suspend web apps in the background or when battery optimization is active; this version does **not** guarantee 24/7 background monitoring or push alerts. For continuous monitoring, a persistent backend worker and push-notification service will be required.
+
+Settings are stored locally in the browser on this device. Clearing site data or uninstalling the PWA may remove them. Do not store wallet seed phrases or private keys in PumpPilot.
+
 ## Roadmap
 See [ROADMAP](docs/ROADMAP.md), [ARCHITECTURE](docs/ARCHITECTURE.md), and [SECURITY](docs/SECURITY.md).
