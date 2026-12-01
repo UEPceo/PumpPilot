@@ -29,7 +29,10 @@ Updated: 1 December 2026. Research-first delivery; Android is the control surfac
    - [ ] Implement authoritative block coverage, historical backfill and fork/rollback reconciliation.
    - [x] Persist raw notifications before transaction fetch and persist the full fetched transaction JSON before decoding; retain provider/slot/signature/program/received time, decoder version and decode status.
    - [x] Decode supported Pump/PumpSwap create/buy/sell instructions using pinned IDL discriminators and account order; preserve decoder version and account provenance.
-   - [ ] Add verified balance-delta decoding, fee accounting and token-2022 extension state.
+   - [x] Add conservative owner-level token balance delta extraction from raw pre/post token amounts, plus wrapped-SOL/USDC net deltas and total transaction fee attribution.
+   - [x] Persist delta status, decimals, owner, fee payer, provenance and ambiguity flags in a dedicated ledger.
+   - [ ] Cross-check against independently decoded mainnet transactions; add priority-fee decomposition, token-2022 extension handling and additional quote assets only after validation.
+   - [ ] Do not use transaction-level net deltas as instruction-level amounts or realized PnL.
    - [x] Pin Pump and PumpSwap program IDs, instruction discriminators, account layouts and create argument layout from official IDL snapshots. Unknown/unsupported events remain raw.
    - Add fixtures from real mainnet transactions, independently cross-check decoded values and track decode coverage.
 2. **Wallet graph**
@@ -56,7 +59,7 @@ Updated: 1 December 2026. Research-first delivery; Android is the control surfac
 ## Priority 1 — research and strategy validation
 - Backfill time-diverse launches including failed/dead tokens, decoder misses and censored outcomes.
 - Deterministic replay with duplicate, reordered, missing-slot and rollback events.
-- Closed-wallet PnL accounting including fees, priority fees, slippage, failed transactions and estimated MEV costs.
+- Closed-wallet PnL accounting including fees, priority fees, slippage, failed transactions and estimated MEV costs (balance-delta ledger is evidence only; lot accounting remains pending).
 - Outcome labels at 30s, 1m, 5m, 15m, 1h, 24h and after graduation.
 - Walk-forward calibration of rugpull thresholds; report precision, recall and false-negative cost.
 - Backtest against no-trade/simple baselines with realistic latency, fill probability, costs and failed exits.
