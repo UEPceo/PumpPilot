@@ -23,6 +23,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 private val Navy = Color(0xFF080D1A)
@@ -50,6 +51,8 @@ class MainActivity : ComponentActivity() {
 
 private enum class Tab { RADAR, MAP, LAB }
 
+private data class GraphUiEvent(val from:String,val to:String,val relation:String,val signature:String,val eventIndex:Int,val confidence:Float,val amount:Double?)
+
 @Composable
 fun PumpPilotScreen() {
     val repository = remember { FeedRepository(BuildConfig.PUMPPILOT_WS_URL) }
@@ -57,6 +60,7 @@ fun PumpPilotScreen() {
     var running by remember { mutableStateOf(false) }
     var connected by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Backend no configurado") }
+    var graphEvents by remember { mutableStateOf(emptyList<GraphUiEvent>()) }
     DisposableEffect(repository) { onDispose { repository.disconnect() } }
     MaterialTheme(colorScheme = darkColorScheme(primary=Cyan, background=Navy, surface=Panel, onSurface=Color.White)) {
         Scaffold(containerColor=Navy, bottomBar={
@@ -75,7 +79,19 @@ fun PumpPilotScreen() {
                         else {
                             running=true
                             val accepted=repository.connect(object:WebSocketListener(){
-                                override fun onOpen(webSocket:WebSocket,response:Response){Handler(Looper.getMainLooper()).post{connected=true;status="Canal WSS abierto. Esperando contrato de eventos del backend."}}
+                                override fun onOpen(webSocket:WebSocket,response:Response){Handler(Looper.getMainLooper()).post{connected=true;status="Canal WSS abierto. Esperando eventos del colector."}}
+                                override fun onMessage(webSocket:WebSocket,text:String){
+                                    try {
+                                        val json=JSONObject(text)
+                                        if(json.optString("type")=="wallet.graph.edge") {
+                                            val event=GraphUiEvent(json.getString("from"),json.getString("to"),json.getString("relation"),json.getString("signature"),json.optInt("event_index",0),json.optDouble("confidence",0.0).toFloat(),if(json.has("amount_quote")) json.optDouble("amount_quote") else null)
+                                            Handler(Looper.getMainLooper()).post {
+                                                if(graphEvents.none{it.signature==event.signature && it.eventIndex==event.eventIndex}) graphEvents=(graphEvents+event).takeLast(300)
+                                                status="Evento de grafo recibido · "+graphEvents.size+" relaciones"
+                                            }
+                                        }
+                                    } catch (_:Exception) { Handler(Looper.getMainLooper()).post{status="Evento WSS ignorado: formato no reconocido"} }
+                                }
                                 override fun onFailure(webSocket:WebSocket,t:Throwable,response:Response?){Handler(Looper.getMainLooper()).post{connected=false;running=false;status="Error de conexión: "+(t.message?: "desconocido")}}
                                 override fun onClosed(webSocket:WebSocket,code:Int,reason:String){Handler(Looper.getMainLooper()).post{connected=false;running=false;status="Canal cerrado"}}
                             })
@@ -83,7 +99,7 @@ fun PumpPilotScreen() {
                             else status="Abriendo conexión segura WSS…"
                         }
                     }
-                    Tab.MAP -> WalletMapScreen()
+                    Tab.MAP -> WalletMapScreen(graphEvents)
                     Tab.LAB -> VirtualLabScreen()
                 }
             }
@@ -124,44 +140,55 @@ private fun RadarScreen(running:Boolean,connected:Boolean,status:String,onToggle
 }
 
 @Composable
-private fun WalletMapScreen() {
+private fun WalletMapScreen(events:List<GraphUiEvent>) {
+    val live = events.isNotEmpty()
+    val entityIds = remember(events) { events.flatMap { listOf(it.from,it.to) }.distinct().take(12) }
     PanelCard {
         Text("WALLET GRAPH", style=MaterialTheme.typography.titleMedium, color=Cyan)
-        Text("Vista conceptual de relaciones entre carteras, creadores, tokens y pools.")
-        Text("La vista actual es una maqueta visual. No representa actividad real ni direcciones observadas.", color=Muted, fontSize=12.sp)
+        Text(if(live) "Grafo actualizado por eventos WSS del colector." else "Esperando eventos reales. La vista vacía evita inventar actividad.")
+        Text(if(live) "${entityIds.size} entidades · ${events.size} relaciones recibidas" else "Sin datos on-chain conectados.", color=Muted, fontSize=12.sp)
     }
-    Canvas(Modifier.fillMaxWidth().height(280.dp).background(Panel, RoundedCornerShape(14.dp))) {
-        val points=listOf(
-            androidx.compose.ui.geometry.Offset(size.width*.50f,size.height*.15f),
-            androidx.compose.ui.geometry.Offset(size.width*.20f,size.height*.48f),
-            androidx.compose.ui.geometry.Offset(size.width*.80f,size.height*.48f),
-            androidx.compose.ui.geometry.Offset(size.width*.35f,size.height*.82f),
-            androidx.compose.ui.geometry.Offset(size.width*.68f,size.height*.82f)
-        )
-        val links=listOf(0 to 1,0 to 2,1 to 3,2 to 4,3 to 4)
-        links.forEach { (a,b) -> drawLine(Cyan.copy(alpha=.65f),points[a],points[b],strokeWidth=2.dp.toPx()) }
-        points.forEachIndexed { i,p ->
-            drawCircle(if(i==0) Danger else Cyan, radius=if(i==0) 17.dp.toPx() else 13.dp.toPx(), center=p)
-            val labels=listOf("TOKEN","WALLET A","WALLET B","POOL","WALLET C")
-            val paint=android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                color=android.graphics.Color.WHITE; textSize=11.sp.toPx(); textAlign=android.graphics.Paint.Align.CENTER
+    if(live) {
+        Canvas(Modifier.fillMaxWidth().height(300.dp).background(Panel, RoundedCornerShape(14.dp))) {
+            val center=androidx.compose.ui.geometry.Offset(size.width/2f,size.height/2f)
+            val radius=minOf(size.width*.36f,size.height*.36f)
+            val positions=entityIds.mapIndexed { i,_ ->
+                val angle=(2.0*Math.PI*i/entityIds.size)-Math.PI/2.0
+                androidx.compose.ui.geometry.Offset(center.x+radius*kotlin.math.cos(angle).toFloat(),center.y+radius*kotlin.math.sin(angle).toFloat())
             }
-            drawContext.canvas.nativeCanvas.drawText(labels[i],p.x,p.y+31.dp.toPx(),paint)
+            events.takeLast(120).forEach { edge ->
+                val a=entityIds.indexOf(edge.from); val b=entityIds.indexOf(edge.to)
+                if(a>=0 && b>=0) drawLine(if(edge.relation=="sold") Danger else Cyan.copy(alpha=.65f),positions[a],positions[b],strokeWidth=2.dp.toPx())
+            }
+            positions.forEachIndexed { i,p ->
+                drawCircle(if(entityIds[i].startsWith("token:")) Danger else Cyan,12.dp.toPx(),p)
+                val paint=android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                    color=android.graphics.Color.WHITE; textSize=10.sp.toPx(); textAlign=android.graphics.Paint.Align.CENTER
+                }
+                drawContext.canvas.nativeCanvas.drawText(entityIds[i].take(13),p.x,p.y+27.dp.toPx(),paint)
+            }
+        }
+        PanelCard {
+            Text("RELACIONES RECIENTES", style=MaterialTheme.typography.titleSmall)
+            events.takeLast(8).asReversed().forEach { e ->
+                Text("${e.from.take(10)} → ${e.to.take(10)} · ${e.relation} · conf. ${"%.2f".format(e.confidence)}",fontSize=11.sp)
+            }
+        }
+    } else {
+        Canvas(Modifier.fillMaxWidth().height(250.dp).background(Panel, RoundedCornerShape(14.dp))) {
+            val paint=android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color=android.graphics.Color.LTGRAY; textSize=13.sp.toPx(); textAlign=android.graphics.Paint.Align.CENTER
+            }
+            drawContext.canvas.nativeCanvas.drawText("Esperando datos verificados",size.width/2f,size.height/2f,paint)
         }
     }
     PanelCard {
-        Text("LEYENDA", style=MaterialTheme.typography.titleSmall)
-        Text("TOKEN / WALLET / POOL · Flechas: compra, venta, financiación o creación.")
-        Text("Una relación sospechosa se etiqueta como candidata, nunca como propiedad demostrada.", color=Muted, fontSize=12.sp)
-    }
-    PanelCard {
         Text("EVIDENCIA Y TRAZABILIDAD", style=MaterialTheme.typography.titleSmall)
-        Text("Cada conexión real incluirá firma, slot, proveedor, instante observado, importe y confianza.")
-        Text("Toca una cartera para consultar su historial, vecinos, compras, ventas y vínculos temporales.", color=Muted)
+        Text("Cada conexión recibida conserva firma, slot, proveedor, instante observado, importe y confianza.")
+        Text("Los vínculos de clúster deben mostrarse como candidatos, nunca como propiedad demostrada.", color=Muted, fontSize=12.sp)
     }
 }
 
-private data class LabScenario(val name:String,val expected:String,val dangerous:Boolean)
 @Composable
 private fun VirtualLabScreen() {
     var runs by remember { mutableIntStateOf(0) }
