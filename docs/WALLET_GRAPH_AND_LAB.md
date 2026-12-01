@@ -68,3 +68,7 @@ Not implemented yet:
 - Instrumented Android UI tests and load/abuse tests.
 
 No wallet signing, live order execution or automatic trading is introduced by this feature.
+
+
+## Android feed authentication gate
+The Android WebSocket client now requires a short-lived bearer token and rejects missing, whitespace-containing or oversized tokens before opening a socket. No long-lived API secret is embedded in the APK. The current UI deliberately passes no token because the HTTPS session-token issuer/backend is not deployed yet; therefore the graph feed remains disconnected until that server-side authentication flow exists. Do not remove this gate to make a demo connection work.
