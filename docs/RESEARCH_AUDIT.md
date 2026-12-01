@@ -53,3 +53,11 @@ Se inspeccionaron README, documentación de diseño/protocolo y código principa
 - https://github.com/windowopner/pumpfun-trial-1
 - https://github.com/Chrisymcsoup/solana-launch-study
 - https://github.com/chainstacklabs/pumpfun-bonkfun-bot
+
+
+## CI corrections (1 Dec 2026)
+- Corrected the Rust module declarations that previously contained literal escape characters.
+- Android WebSocket test fixtures now use an anonymous concrete subclass of `WebSocketListener`.
+- The branch inherits the pinned Android SDK package setup from the foundation PR.
+
+- The research branch was reconciled with the updated Android foundation branch before this validation run.
