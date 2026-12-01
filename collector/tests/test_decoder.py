@@ -27,6 +27,22 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(events[0]["actor_wallet"], keys[6])
         self.assertEqual(events[0]["mint"], keys[2])
 
+
+    def test_decodes_compiled_account_indexes(self):
+        program = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+        definition = next(v for v in self.registry.values()
+                          if v["program_id"] == program and v["name"] == "buy")
+        keys = [f"key-{i}" for i in range(len(definition["accounts"]))] + [program]
+        ix = {"programIdIndex": len(keys) - 1,
+              "accounts": list(range(len(definition["accounts"]))),
+              "data": b58encode(bytes(definition["discriminator"]))}
+        tx = {"result": {"transaction": {"message": {"accountKeys": keys, "instructions": [ix]}},
+                         "meta": {"err": None, "innerInstructions": []}}}
+        events = decode_transaction(tx, self.registry)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["actor_wallet"], keys[6])
+        self.assertEqual(events[0]["mint"], keys[2])
+
     def test_create_uses_creator_argument_not_fee_payer(self):
         program = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
         definition = next(v for v in self.registry.values()
