@@ -200,8 +200,7 @@ private fun VirtualLabScreen() {
     val startedAtMs=remember { System.currentTimeMillis() }
     var selections by remember { mutableIntStateOf(0) }
     var riskExpected by remember { mutableIntStateOf(0) }
-    var blocked by remember { mutableIntStateOf(0) }
-    var selected by remember { mutableStateOf("Sin pruebas ejecutadas") }
+    var selected by remember { mutableStateOf("Sin escenario seleccionado") }
     val log= remember { mutableStateListOf<String>() }
     val scenarios=listOf(
         LabScenario("Compra orgánica","Debe permitir revisión si todos los controles están completos",false),
@@ -242,13 +241,13 @@ private fun VirtualLabScreen() {
         }
     }
     PanelCard {
-        Text("ÚLTIMO RESULTADO", style=MaterialTheme.typography.titleSmall)
+        Text("ÚLTIMO ESCENARIO", style=MaterialTheme.typography.titleSmall)
         Text(selected)
         Text("La ejecución pass/fail del motor Rust se realiza en CI y no requiere abrir la aplicación.", color=Muted, fontSize=12.sp)
     }
     PanelCard {
-        Text("REGISTRO DE SESIÓN", style=MaterialTheme.typography.titleSmall)
-        if(log.isEmpty()) Text("Todavía no hay ejecuciones.",color=Muted)
+        Text("HISTORIAL DE SELECCIONES", style=MaterialTheme.typography.titleSmall)
+        if(log.isEmpty()) Text("Todavía no hay escenarios seleccionados.",color=Muted)
         else log.forEach { Text(it, fontSize=12.sp) }
         OutlinedButton(onClick={
             val report=JSONObject()
