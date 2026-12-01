@@ -411,7 +411,8 @@ async def consume_provider(
                     if not isinstance(signature, str) or not isinstance(slot, int):
                         continue
                     received_at = datetime.now(timezone.utc)
-                    await update_heartbeat(pool, provider.provider_id, slot)
+                    # Do not use delayed log slots as provider heartbeats: a valid older
+                    # transaction can arrive after a newer slotNotification.
                     raw_id = await store_raw_notification(
                         pool, provider.provider_id, signature, slot,
                         program_id, message,
