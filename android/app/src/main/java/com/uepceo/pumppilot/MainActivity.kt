@@ -81,6 +81,11 @@ fun PumpPilotScreen() {
     var accessToken by remember { mutableStateOf<String?>(null) }
     var graphCursor by remember { mutableLongStateOf(0L) }
     var graphEvents by remember { mutableStateOf(emptyList<GraphUiEvent>()) }
+    var labSessionId by remember { mutableStateOf<String?>(null) }
+    var labSocket by remember { mutableStateOf<WebSocket?>(null) }
+    var labConnected by remember { mutableStateOf(false) }
+    var labSequence by remember { mutableIntStateOf(0) }
+    var labRelayStatus by remember { mutableStateOf("Telemetría desactivada") }
 
     fun addGraphEvent(event: GraphUiEvent) {
         graphEvents = (graphEvents.filterNot {
@@ -137,6 +142,105 @@ fun PumpPilotScreen() {
                 authStatus = "No se pudo revocar: " + (error.message ?: "error").take(100)
             }
         }
+    }
+
+
+    fun sendLabEvent(eventType: String, scenario: String?, payload: JSONObject) {
+        val socket = labSocket ?: return
+        val message = JSONObject()
+            .put("sequence_no", labSequence)
+            .put("event_type", eventType)
+            .put("occurred_at", java.time.Instant.now().toString())
+            .put("payload", payload)
+        if (scenario != null) message.put("scenario", scenario)
+        if (socket.send(message.toString())) {
+            labSequence += 1
+        } else {
+            labRelayStatus = "No se pudo encolar el evento de laboratorio."
+        }
+    }
+
+    fun startLabSharing() {
+        scope.launch {
+            labRelayStatus = "Creando sesión con consentimiento explícito…"
+            try {
+                val token = withContext(Dispatchers.IO) { sessionManager.currentAccessToken() }
+                    ?: throw IllegalStateException("Vincula primero el dispositivo.")
+                val sessionId = withContext(Dispatchers.IO) {
+                    sessionManager.createLabSession(token, "synthetic", BuildConfig.VERSION_NAME)
+                }
+                labSessionId = sessionId
+                labSequence = 0
+                labConnected = false
+                val listener = object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        Handler(Looper.getMainLooper()).post {
+                            labSocket = webSocket
+                            labConnected = true
+                            labRelayStatus = "Sesión compartida activa · " + sessionId
+                            sendLabEvent(
+                                "session_started", null,
+                                JSONObject().put("mode", "synthetic").put("build_version", BuildConfig.VERSION_NAME),
+                            )
+                        }
+                    }
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        try {
+                            val message = JSONObject(text)
+                            if (message.optString("type") == "ack") {
+                                Handler(Looper.getMainLooper()).post {
+                                    labRelayStatus = "Evento confirmado · secuencia " + message.optInt("sequence_no")
+                                }
+                            } else if (message.optString("type") == "error") {
+                                Handler(Looper.getMainLooper()).post {
+                                    labRelayStatus = "Relay: " + message.optString("error")
+                                }
+                            }
+                        } catch (_: Exception) { }
+                    }
+                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                        Handler(Looper.getMainLooper()).post {
+                            labConnected = false
+                            labSocket = null
+                            labRelayStatus = "Relay desconectado: " + (t.message ?: "error")
+                        }
+                    }
+                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                        Handler(Looper.getMainLooper()).post {
+                            labConnected = false
+                            labSocket = null
+                            if (labSessionId == sessionId) labRelayStatus = "Sesión compartida cerrada."
+                        }
+                    }
+                }
+                val socket = sessionManager.openLabSocket(sessionId, token, listener)
+                labSocket = socket
+                labRelayStatus = "Abriendo canal seguro de laboratorio…"
+            } catch (error: Exception) {
+                labConnected = false
+                labSocket = null
+                labRelayStatus = "No se pudo iniciar el relay: " + (error.message ?: "error").take(120)
+            }
+        }
+    }
+
+    fun stopLabSharing() {
+        sendLabEvent("session_ended", null, JSONObject().put("reason", "user_stop"))
+        labSocket?.close(1000, "user_stop")
+        labSocket = null
+        labConnected = false
+        labRelayStatus = "Cierre de sesión solicitado."
+    }
+
+    fun reportLabScenario(name: String, expected: String, dangerous: Boolean) {
+        sendLabEvent(
+            "lab_scenario", name,
+            JSONObject()
+                .put("scenario_name", name)
+                .put("expected_action", expected)
+                .put("dangerous_expected", dangerous)
+                .put("source", "android_virtual_lab"),
+        )
     }
 
     fun toggleFeed() {
@@ -244,7 +348,15 @@ fun PumpPilotScreen() {
                         graphCursor = cursor
                         events.forEach { addGraphEvent(it) }
                     }
-                    Tab.LAB -> VirtualLabScreen()
+                    Tab.LAB -> VirtualLabScreen(
+                        hasSession = accessToken != null,
+                        relayConnected = labConnected,
+                        relayStatus = labRelayStatus,
+                        sharedSessionId = labSessionId,
+                        onStartSharing = { startLabSharing() },
+                        onStopSharing = { stopLabSharing() },
+                        onScenarioSelected = { name, expected, dangerous -> reportLabScenario(name, expected, dangerous) },
+                    )
                 }
             }
         }
