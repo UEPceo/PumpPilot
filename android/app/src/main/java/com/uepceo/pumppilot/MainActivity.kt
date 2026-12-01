@@ -1,6 +1,7 @@
 package com.uepceo.pumppilot
 
 import android.os.Bundle
+import android.content.Intent
 import android.os.Handler
 import android.os.Looper
 import androidx.activity.ComponentActivity
@@ -13,6 +14,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.nativeCanvas
@@ -191,6 +193,9 @@ private fun WalletMapScreen(events:List<GraphUiEvent>) {
 
 @Composable
 private fun VirtualLabScreen() {
+    val context=LocalContext.current
+    val sessionId=remember { java.util.UUID.randomUUID().toString() }
+    val startedAtMs=remember { System.currentTimeMillis() }
     var runs by remember { mutableIntStateOf(0) }
     var passed by remember { mutableIntStateOf(0) }
     var blocked by remember { mutableIntStateOf(0) }
@@ -235,6 +240,19 @@ private fun VirtualLabScreen() {
         Text("REGISTRO DE SESIÓN", style=MaterialTheme.typography.titleSmall)
         if(log.isEmpty()) Text("Todavía no hay ejecuciones.",color=Muted)
         else log.forEach { Text(it, fontSize=12.sp) }
+        OutlinedButton(onClick={
+            val report=JSONObject()
+                .put("schema_version",1)
+                .put("session_id",sessionId)
+                .put("mode","synthetic")
+                .put("started_at_ms",startedAtMs)
+                .put("generated_at_ms",System.currentTimeMillis())
+                .put("summary",JSONObject().put("runs",runs).put("passed",passed).put("blocked",blocked))
+                .put("events",org.json.JSONArray().apply { log.forEach { put(it) } })
+                .toString(2)
+            val intent=Intent(Intent.ACTION_SEND).apply { type="application/json"; putExtra(Intent.EXTRA_TEXT,report) }
+            context.startActivity(Intent.createChooser(intent,"Compartir sesión PumpPilot"))
+        },modifier=Modifier.fillMaxWidth()) { Text("COMPARTIR INFORME DE SESIÓN") }
         OutlinedButton(onClick={runs=0;passed=0;blocked=0;selected="Sin pruebas ejecutadas";log.clear()}) { Text("REINICIAR SESIÓN") }
     }
 }
