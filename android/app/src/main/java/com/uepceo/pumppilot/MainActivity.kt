@@ -207,10 +207,12 @@ fun PumpPilotScreen() {
                             if (labSessionId == sessionId) {
                                 labSessionId = null
                                 scope.launch {
-                                    withContext(Dispatchers.IO) {
-                                        val fresh = sessionManager.currentAccessToken()
-                                        if (fresh != null) sessionManager.endLabSession(sessionId, fresh)
-                                    }
+                                    try {
+                                        withContext(Dispatchers.IO) {
+                                            val fresh = sessionManager.currentAccessToken()
+                                            if (fresh != null) sessionManager.endLabSession(sessionId, fresh)
+                                        }
+                                    } catch (_: Exception) { }
                                 }
                             }
                         }
@@ -253,16 +255,20 @@ fun PumpPilotScreen() {
 
     fun stopLabSharing() {
         val sessionId = labSessionId
-        val queued = sendLabEvent("session_ended", null, JSONObject().put("reason", "user_stop"))
+        sendLabEvent("session_ended", null, JSONObject().put("reason", "user_stop"))
         labSocket?.close(1000, "user_stop")
         labSocket = null
         labConnected = false
         labSessionId = null
         if (sessionId != null) {
             scope.launch {
-                withContext(Dispatchers.IO) {
-                    val token = sessionManager.currentAccessToken()
-                    if (token != null) sessionManager.endLabSession(sessionId, token)
+                try {
+                    withContext(Dispatchers.IO) {
+                        val token = sessionManager.currentAccessToken()
+                        if (token != null) sessionManager.endLabSession(sessionId, token)
+                    }
+                } catch (_: Exception) {
+                    labRelayStatus = "Sesión cerrada localmente; no se pudo confirmar el cierre remoto."
                 }
             }
         }
