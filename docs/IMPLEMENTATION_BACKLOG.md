@@ -2,6 +2,13 @@
 
 Updated: 1 December 2026. This is the working checklist for the PumpPilot research-first build.
 
+## Completed in wallet graph / virtual lab branch
+- [x] Evidence-backed wallet graph core: wallet/token/creator/pool nodes; created/bought/sold/funded/cluster-candidate/trades/migration edges.
+- [x] Event-level provenance, confidence, time bounds, amount aggregation and signature/event deduplication.
+- [x] Deterministic virtual rug-pull scenarios calling the same assessor as screening.
+- [x] Android Radar / Mapa / Laboratorio navigation and simplified screens.
+- [x] SQL schema and authenticated WSS telemetry contract specification for future shared lab sessions.
+
 ## Completed in the current rug-pull defence branch
 - [x] Deterministic rug-pull screening engine with fail-closed handling of missing critical data.
 - [x] Token control checks: mint/freeze authorities, permanent delegate, transfer hook, default-frozen/non-transferable controls and transfer fees.
@@ -16,6 +23,16 @@ Updated: 1 December 2026. This is the working checklist for the PumpPilot resear
 - [x] Treat non-finite drawdown, exit-impact and exit-depth measurements as invalid critical data (a CI test exposed and fixed this edge case).
 
 ## Remaining work — required before meaningful paper trading
+
+### P0 — Wallet graph and shared laboratory
+- [ ] Connect decoded Solana trades/transfers/creator events to graph ingestion.
+- [ ] Implement authenticated graph query API and real-time graph event fanout.
+- [ ] Implement graph filtering, neighborhood expansion, time slider and wallet detail screens.
+- [ ] Add robust cluster inference with independent evidence, calibrated confidence and false-positive review.
+- [ ] Migrate graph/lab SQL schema into PostgreSQL with retention and access controls.
+- [ ] Implement lab session-token issuance, authenticated WSS relay, sequence acknowledgements, dedupe and telemetry storage.
+- [ ] Bind app lab scenarios to actual Rust engine via backend; add paper replay and result export.
+- [ ] Add consented session sharing/export for external analysis. ChatGPT cannot directly attach to Android background runtime.
 
 ### P0 — Live data collection and correctness
 - [ ] Select and provision at least two independent Solana data sources (for example Yellowstone/Geyser plus a separate RPC or stream provider); document provider terms, rate limits and data guarantees.
