@@ -25,12 +25,12 @@ def b58decode(value: str) -> bytes:
             raise ValueError("invalid base58 character")
         number = number * 58 + indexes[char]
     raw = number.to_bytes((number.bit_length() + 7) // 8, "big") if number else b""
-    return b"\\x00" * (len(value) - len(value.lstrip("1"))) + raw
+    return b"\x00" * (len(value) - len(value.lstrip("1"))) + raw
 
 
 def b58encode(raw: bytes) -> str:
     alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-    zeros = len(raw) - len(raw.lstrip(b"\\x00"))
+    zeros = len(raw) - len(raw.lstrip(b"\x00"))
     number = int.from_bytes(raw, "big")
     encoded = ""
     while number:
