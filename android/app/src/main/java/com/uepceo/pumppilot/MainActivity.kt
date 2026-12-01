@@ -319,13 +319,82 @@ private fun RadarScreen(
 }
 
 @Composable
-private fun WalletMapScreen(events:List<GraphUiEvent>) {
+private fun WalletMapScreen(
+    events: List<GraphUiEvent>,
+    sessionManager: DeviceSessionManager,
+    accessToken: String?,
+    onSnapshot: (List<GraphUiEvent>, Long) -> Unit,
+) {
+    var walletId by remember { mutableStateOf("") }
+    var queryStatus by remember { mutableStateOf("Consulta una cartera para cargar su vecindario.") }
+    var querying by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     val live = events.isNotEmpty()
     val entityIds = remember(events) { events.flatMap { listOf(it.from,it.to) }.distinct().take(12) }
+
+    fun queryWallet() {
+        val token = accessToken
+        val target = walletId.trim()
+        if (token.isNullOrBlank()) {
+            queryStatus = "Vincula el dispositivo antes de consultar el grafo."
+            return
+        }
+        if (target.length !in 32..64) {
+            queryStatus = "Introduce una dirección Solana válida."
+            return
+        }
+        scope.launch {
+            querying = true
+            queryStatus = "Consultando relaciones y evidencias…"
+            try {
+                val response = withContext(Dispatchers.IO) {
+                    sessionManager.graphNeighborhood(target, token)
+                }
+                val edgeArray = response.optJSONArray("edges") ?: org.json.JSONArray()
+                val snapshot = mutableListOf<GraphUiEvent>()
+                for (index in 0 until edgeArray.length()) {
+                    val edge = edgeArray.optJSONObject(index) ?: continue
+                    val evidence = edge.optJSONArray("evidence")?.optJSONObject(0) ?: continue
+                    val observedAt = evidence.optString("observed_at")
+                    val observedMs = try {
+                        java.time.Instant.parse(observedAt).toEpochMilli()
+                    } catch (_: Exception) {
+                        0L
+                    }
+                    snapshot += GraphUiEvent(
+                        edge.getString("from"), edge.getString("to"),
+                        edge.getString("relation"), evidence.getString("signature"),
+                        evidence.optInt("event_index", 0), evidence.getString("provider_id"),
+                        evidence.optLong("slot", 0L), observedMs,
+                        evidence.optDouble("confidence", 0.0).toFloat(), null,
+                    )
+                }
+                val cursor = response.optLong("stream_cursor", 0L).coerceAtLeast(0L)
+                onSnapshot(snapshot, cursor)
+                queryStatus = "Vecindario cargado · " + snapshot.size + " evidencias · cursor " + cursor
+            } catch (error: Exception) {
+                queryStatus = "Error consultando grafo: " + (error.message ?: "desconocido").take(120)
+            } finally {
+                querying = false
+            }
+        }
+    }
+
     PanelCard {
         Text("WALLET GRAPH", style=MaterialTheme.typography.titleMedium, color=Cyan)
-        Text(if(live) "Grafo actualizado por eventos WSS del colector." else "Esperando eventos reales. La vista vacía evita inventar actividad.")
-        Text(if(live) "${entityIds.size} entidades · ${events.size} relaciones recibidas" else "Sin datos on-chain conectados.", color=Muted, fontSize=12.sp)
+        Text("Consulta una cartera y carga sus relaciones verificadas de un salto.")
+        OutlinedTextField(
+            value=walletId,
+            onValueChange={walletId=it},
+            modifier=Modifier.fillMaxWidth(),
+            singleLine=true,
+            label={Text("Dirección pública Solana")},
+        )
+        Button(onClick={::queryWallet}, enabled=!querying && accessToken!=null && walletId.trim().length in 32..64) {
+            Text(if(querying) "CONSULTANDO…" else "CONSULTAR GRAFO")
+        }
+        Text(queryStatus, color=Muted, fontSize=12.sp)
+        Text(if(live) entityIds.size.toString()+" entidades · "+events.size+" relaciones en memoria" else "Sin relaciones cargadas.", color=Muted, fontSize=12.sp)
     }
     if(live) {
         Canvas(Modifier.fillMaxWidth().height(300.dp).background(Panel, RoundedCornerShape(14.dp))) {
@@ -340,7 +409,7 @@ private fun WalletMapScreen(events:List<GraphUiEvent>) {
                 if(a>=0 && b>=0) drawLine(if(edge.relation=="sold") Danger else Cyan.copy(alpha=.65f),positions[a],positions[b],strokeWidth=2.dp.toPx())
             }
             positions.forEachIndexed { i,p ->
-                drawCircle(if(entityIds[i].startsWith("token:")) Danger else Cyan,12.dp.toPx(),p)
+                drawCircle(Cyan,12.dp.toPx(),p)
                 val paint=android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
                     color=android.graphics.Color.WHITE; textSize=10.sp.toPx(); textAlign=android.graphics.Paint.Align.CENTER
                 }
@@ -350,7 +419,7 @@ private fun WalletMapScreen(events:List<GraphUiEvent>) {
         PanelCard {
             Text("RELACIONES RECIENTES", style=MaterialTheme.typography.titleSmall)
             events.takeLast(8).asReversed().forEach { e ->
-                Text("${e.from.take(10)} → ${e.to.take(10)} · ${e.relation} · slot ${e.slot} · ${e.providerId} · conf. ${"%.2f".format(e.confidence)}",fontSize=11.sp)
+                Text(e.from.take(10)+" → "+e.to.take(10)+" · "+e.relation+" · slot "+e.slot+" · "+e.providerId,fontSize=11.sp)
             }
         }
     } else {
@@ -363,8 +432,8 @@ private fun WalletMapScreen(events:List<GraphUiEvent>) {
     }
     PanelCard {
         Text("EVIDENCIA Y TRAZABILIDAD", style=MaterialTheme.typography.titleSmall)
-        Text("Cada conexión recibida conserva firma, slot, proveedor, instante observado, importe y confianza.")
-        Text("Los vínculos de clúster deben mostrarse como candidatos, nunca como propiedad demostrada.", color=Muted, fontSize=12.sp)
+        Text("Cada relación conserva firma, slot, proveedor, instante observado e instrucción IDL.")
+        Text("No se infieren importes, PnL ni propiedad común a partir de una relación de compra o venta.", color=Muted, fontSize=12.sp)
     }
 }
 
