@@ -245,9 +245,48 @@ async def decode_and_persist(
     async with pool.acquire() as conn:
         await conn.execute(
             """UPDATE collector_raw_notifications SET decode_status=$2,
-               decoder_version=$3 WHERE id=$1""",
+               decoder_version=$3, decode_attempts=decode_attempts+1,
+               last_decode_attempt_at=now() WHERE id=$1""",
             raw_id, status, DECODER_VERSION,
         )
+
+
+
+async def reprocess_pending(
+    pool: asyncpg.Pool, providers: dict[str, Provider],
+    session: aiohttp.ClientSession, registry: dict,
+    semaphore: asyncio.Semaphore,
+) -> None:
+    """Retry raw-first notifications when the provider indexes a tx after its log."""
+    while True:
+        claimed = []
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                rows = await conn.fetch(
+                    """SELECT id,provider_id,signature,slot,received_at
+                       FROM collector_raw_notifications
+                       WHERE decode_status IN ('pending','transaction_unavailable')
+                         AND (last_decode_attempt_at IS NULL
+                              OR last_decode_attempt_at < now() - interval '30 seconds')
+                       ORDER BY received_at
+                       LIMIT 50 FOR UPDATE SKIP LOCKED"""
+                )
+                for row in rows:
+                    await conn.execute(
+                        "UPDATE collector_raw_notifications SET last_decode_attempt_at=now() WHERE id=$1",
+                        row["id"],
+                    )
+                    claimed.append(dict(row))
+        for row in claimed:
+            provider = providers.get(row["provider_id"])
+            if provider is None:
+                continue
+            async with semaphore:
+                await decode_and_persist(
+                    pool, session, provider, int(row["id"]), row["signature"],
+                    int(row["slot"]), row["received_at"], registry,
+                )
+        await asyncio.sleep(10)
 
 
 async def consume_provider(
@@ -352,8 +391,12 @@ async def main() -> None:
     connector = aiohttp.TCPConnector(limit=MAX_HTTP_CONCURRENCY, ttl_dns_cache=300)
     semaphore = asyncio.Semaphore(MAX_HTTP_CONCURRENCY)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+        provider_map = {p.provider_id: p for p in providers}
         tasks = [asyncio.create_task(consume_provider(pool, p, registry, session, semaphore))
                  for p in providers]
+        tasks.append(asyncio.create_task(
+            reprocess_pending(pool, provider_map, session, registry, semaphore)
+        ))
         try:
             await asyncio.gather(*tasks)
         finally:
