@@ -58,11 +58,8 @@ class DeviceSessionManager(context: Context, private val apiBaseUrl: String) {
     fun revoke() {
         val refresh = tokenStore.load()
         if (refresh != null && apiBaseUrl.startsWith("https://") && !apiBaseUrl.contains(".invalid")) {
-            try {
-                post("/v1/device/revoke", JSONObject().put("refresh_token", refresh))
-            } finally {
-                tokenStore.clear()
-            }
+            post("/v1/device/revoke", JSONObject().put("refresh_token", refresh))
+            tokenStore.clear()
         } else {
             tokenStore.clear()
         }
