@@ -41,6 +41,32 @@
         "user_volume_accumulator",
         "fee_config",
         "fee_program"
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u64"
+        },
+        {
+          "name": "max_sol_cost",
+          "type": "u64"
+        },
+        {
+          "name": "track_volume",
+          "type": {
+            "defined": {
+              "name": "OptionBool"
+            }
+          }
+        },
+        {
+          "name": "partial_fill",
+          "type": {
+            "defined": {
+              "name": "OptionBool"
+            }
+          }
+        }
       ]
     },
     {
@@ -83,6 +109,24 @@
         "system_program",
         "event_authority",
         "program"
+      ],
+      "args": [
+        {
+          "name": "spendable_quote_in",
+          "type": "u64"
+        },
+        {
+          "name": "min_tokens_out",
+          "type": "u64"
+        },
+        {
+          "name": "partial_fill",
+          "type": {
+            "defined": {
+              "name": "OptionBool"
+            }
+          }
+        }
       ]
     },
     {
@@ -125,6 +169,24 @@
         "system_program",
         "event_authority",
         "program"
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u64"
+        },
+        {
+          "name": "max_sol_cost",
+          "type": "u64"
+        },
+        {
+          "name": "partial_fill",
+          "type": {
+            "defined": {
+              "name": "OptionBool"
+            }
+          }
+        }
       ]
     },
     {
@@ -154,6 +216,24 @@
         "rent",
         "event_authority",
         "program"
+      ],
+      "args": [
+        {
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "name": "symbol",
+          "type": "string"
+        },
+        {
+          "name": "uri",
+          "type": "string"
+        },
+        {
+          "name": "creator",
+          "type": "pubkey"
+        }
       ]
     },
     {
@@ -183,6 +263,16 @@
         "program",
         "fee_config",
         "fee_program"
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u64"
+        },
+        {
+          "name": "min_sol_output",
+          "type": "u64"
+        }
       ]
     },
     {
@@ -224,6 +314,16 @@
         "system_program",
         "event_authority",
         "program"
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u64"
+        },
+        {
+          "name": "min_sol_output",
+          "type": "u64"
+        }
       ]
     }
   ]
