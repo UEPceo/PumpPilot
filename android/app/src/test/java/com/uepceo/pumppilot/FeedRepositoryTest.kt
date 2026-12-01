@@ -6,22 +6,27 @@ import org.junit.Test
 
 class FeedRepositoryTest {
     @Test
-    fun refusesPlainWebSocket() {
-        assertFalse(FeedRepository("ws://localhost/feed").connect(object : WebSocketListener() {}, "test-token"))
+    fun refusesInsecureApiBaseUrl() {
+        assertFalse(FeedRepository("http://localhost:8080").connect(object : WebSocketListener() {}, "test-token", 0))
     }
 
     @Test
-    fun refusesUnconfiguredEndpoint() {
-        assertFalse(FeedRepository("wss://endpoint-not-configured.invalid/feed").connect(object : WebSocketListener() {}, "test-token"))
+    fun refusesUnconfiguredApiEndpoint() {
+        assertFalse(FeedRepository("https://api-not-configured.invalid").connect(object : WebSocketListener() {}, "test-token", 0))
     }
 
     @Test
     fun refusesMissingSessionToken() {
-        assertFalse(FeedRepository("wss://example.com/feed").connect(object : WebSocketListener() {}, null))
+        assertFalse(FeedRepository("https://api.example.com").connect(object : WebSocketListener() {}, null, 0))
     }
 
     @Test
     fun refusesWhitespaceInSessionToken() {
-        assertFalse(FeedRepository("wss://example.com/feed").connect(object : WebSocketListener() {}, "bad token"))
+        assertFalse(FeedRepository("https://api.example.com").connect(object : WebSocketListener() {}, "bad token", 0))
+    }
+
+    @Test
+    fun refusesNegativeReplayCursor() {
+        assertFalse(FeedRepository("https://api.example.com").connect(object : WebSocketListener() {}, "test-token", -1))
     }
 }
