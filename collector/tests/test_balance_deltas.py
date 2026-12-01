@@ -92,8 +92,8 @@ class BalanceDeltaTests(unittest.TestCase):
 
     def test_missing_owner_or_token_balance_fails_closed(self):
         transaction = tx(
-            [{"mint": TOKEN, "uiTokenAmount": {"amount": "0", "decimals": 6}}],
-            [],
+            [balance(OTHER, TOKEN, 0, 6)],
+            [balance(OTHER, TOKEN, 1, 6)],
         )
         result = extract_event_balance_deltas(transaction, event())
         self.assertEqual(result["balance_status"], "token_delta_missing")
