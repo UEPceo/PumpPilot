@@ -23,12 +23,26 @@ export default function Home(){
  const [tokens,setTokens]=useState<Token[]>([]);
  const [maxBuy,setMaxBuy]=useState('0.02'),[dailyLimit,setDailyLimit]=useState('0.05'),[slippage,setSlippage]=useState('10'),[autoSell,setAutoSell]=useState(true);
  useEffect(()=>{
+  if('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(()=>{});
+  const onInstall=(event:Event)=>{event.preventDefault();setInstallPrompt(event as InstallPromptEvent);};
+  const onInstalled=()=>{setInstalled(true);setInstallPrompt(null);};
+  window.addEventListener('beforeinstallprompt',onInstall);
+  window.addEventListener('appinstalled',onInstalled);
+  setInstalled(window.matchMedia('(display-mode: standalone)').matches);
+  return()=>{window.removeEventListener('beforeinstallprompt',onInstall);window.removeEventListener('appinstalled',onInstalled);};
+ },[]);
+ useEffect(()=>{
+  try{const saved=localStorage.getItem('pumppilot-settings');if(saved){const v=JSON.parse(saved);setMaxBuy(String(v.maxBuy??'0.02'));setDailyLimit(String(v.dailyLimit??'0.05'));setSlippage(String(v.slippage??'10'));setAutoSell(Boolean(v.autoSell??true));}}catch{}
+ },[]);
+ useEffect(()=>{
+  if(!botOn){setStatus({state:'idle',message:'Bot detenido. Pulsa Start Bot para iniciar el radar.'});return;}
   const es=new EventSource('/api/launches');
   es.addEventListener('status',e=>setStatus(JSON.parse((e as MessageEvent).data)));
   es.addEventListener('feed_error',e=>{try{setStatus({state:'error',message:JSON.parse((e as MessageEvent).data).message});es.close();}catch{}});
   es.addEventListener('token',e=>{const t=JSON.parse((e as MessageEvent).data) as Token;setTokens(old=>[t,...old.filter(x=>x.mint!==t.mint)].slice(0,60));});
+  es.onerror=()=>setStatus(s=>s.state==='error'?s:{state:'connecting',message:'Reconectando con el feed…'});
   return()=>es.close();
- },[]);
+ },[botOn]);
  const sorted=useMemo(()=>[...tokens].sort((a,b)=>screen(b).score-screen(a).score),[tokens]);
  const live=status.state==='connected';
  return <main className="app">
