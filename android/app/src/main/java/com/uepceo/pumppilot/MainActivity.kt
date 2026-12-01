@@ -10,7 +10,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -37,7 +36,6 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun PumpPilotScreen() {
-    val context = LocalContext.current
     val repository = remember { FeedRepository(BuildConfig.PUMPPILOT_WS_URL) }
     var running by remember { mutableStateOf(false) }
     var connected by remember { mutableStateOf(false) }
@@ -62,7 +60,7 @@ fun PumpPilotScreen() {
                             running=true
                             val accepted=repository.connect(object:WebSocketListener(){
                                 override fun onOpen(webSocket:WebSocket,response:Response){Handler(Looper.getMainLooper()).post{connected=true;status="Canal WSS abierto. Esperando contrato de eventos del backend."}}
-                                override fun onFailure(webSocket:WebSocket,t:Throwable,response:Response?){context.mainExecutor.execute{connected=false;running=false;status="Error de conexión: "+(t.message?: "desconocido")}}
+                                override fun onFailure(webSocket:WebSocket,t:Throwable,response:Response?){Handler(Looper.getMainLooper()).post{connected=false;running=false;status="Error de conexión: "+(t.message?: "desconocido")}}
                                 override fun onClosed(webSocket:WebSocket,code:Int,reason:String){context.mainExecutor.execute{connected=false;running=false;status="Canal cerrado"}}
                             })
                             if(!accepted){running=false;status="Endpoint WSS no configurado. No se ha intentado conectar."}
