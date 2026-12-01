@@ -45,3 +45,14 @@ cp .env.collector.example .env
 docker compose -f docker-compose.collector.yml up --build -d
 ```
 Migrations run at container startup. Never commit `.env` or provider credentials. This observer is not yet a production-ready trading feed: fork reconciliation, authoritative slot coverage, balance deltas, sell quotes and paper execution remain separate release gates.
+
+
+## Authenticated graph API and lab relay
+The optional API process is bound to localhost port 8080 by Compose and should sit behind a TLS reverse proxy. It provides scoped device pairing, read-only one-hop graph queries with evidence, and a consented WSS lab event relay. Generate a server-only `PUMPPILOT_JWT_SECRET` (at least 32 random bytes); never place it in the Android app.
+
+Issue a one-time pairing code:
+```bash
+docker compose -f docker-compose.collector.yml run --rm collector \
+  python -m collector.pairing_admin issue --scopes graph:read,lab:read,lab:write --ttl-minutes 10
+```
+The pairing code is single-use. Access tokens expire after 15 minutes; refresh tokens rotate and have a 30-day absolute expiry. The Android pairing/token/graph/WSS client integration is still pending. ChatGPT cannot autonomously attach to the app's websocket.
