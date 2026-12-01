@@ -1,0 +1,211 @@
+import os
+import secrets
+import unittest
+import uuid
+from datetime import datetime, timezone
+
+import asyncpg
+from aiohttp.test_utils import TestClient, TestServer
+
+from collector import migrate
+from collector.api import create_app
+from collector.auth import hash_secret
+
+
+DATABASE_URL = os.getenv("DATABASE_URL")
+JWT_SECRET = "integration-test-secret-" + ("z" * 40)
+WALLET = "11111111111111111111111111111111"
+MINT = "So11111111111111111111111111111111111111112"
+PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+SIGNATURE = "5" * 64
+
+
+@unittest.skipUnless(DATABASE_URL, "requires PostgreSQL integration service")
+class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        os.environ["DATABASE_URL"] = DATABASE_URL
+        await migrate.main()
+        self.pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
+        await self.seed_graph()
+        self.client = TestClient(TestServer(create_app(self.pool, JWT_SECRET)))
+        await self.client.start_server()
+
+    async def asyncTearDown(self):
+        await self.client.close()
+        await self.pool.close()
+
+    async def seed_graph(self):
+        now = datetime.now(timezone.utc)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_feeds(provider_id,endpoint_label,enabled)
+                   VALUES('integration-provider','integration-test',TRUE)
+                   ON CONFLICT(provider_id) DO NOTHING"""
+            )
+            for entity_id, kind in ((WALLET, "wallet"), (MINT, "token")):
+                await conn.execute(
+                    """INSERT INTO wallet_graph_nodes
+                       (entity_id,entity_kind,label,first_seen_at,last_seen_at,label_source)
+                       VALUES($1,$2,$1,$3,$3,'integration-test')
+                       ON CONFLICT(entity_id) DO NOTHING""",
+                    entity_id, kind, now,
+                )
+            edge = await conn.fetchrow(
+                """INSERT INTO wallet_graph_edges
+                   (from_entity_id,to_entity_id,relation,first_seen_at,last_seen_at,event_count,confidence)
+                   VALUES($1,$2,'bought',$3,$3,1,1.0)
+                   ON CONFLICT(from_entity_id,to_entity_id,relation) DO UPDATE
+                     SET last_seen_at=EXCLUDED.last_seen_at
+                   RETURNING id""",
+                WALLET, MINT, now,
+            )
+            await conn.execute(
+                """INSERT INTO wallet_graph_evidence
+                   (edge_id,provider_id,signature,slot,event_index,observed_at,confidence,note)
+                   VALUES($1,'integration-provider',$2,100,0,$3,1.0,'integration test')
+                   ON CONFLICT(signature,event_index) DO NOTHING""",
+                edge["id"], SIGNATURE, now,
+            )
+            await conn.execute(
+                """INSERT INTO collector_decoded_events
+                   (signature,slot,event_index,program_id,instruction_name,relation,
+                    actor_wallet,mint,provider_id,observed_at,received_at,decoder_version,account_map)
+                   VALUES($1,100,0,$2,'buy','bought',$3,$4,'integration-provider',$5,$5,
+                          'integration-test','{}'::jsonb)
+                   ON CONFLICT(signature,event_index,program_id) DO NOTHING""",
+                SIGNATURE, PROGRAM, WALLET, MINT, now,
+            )
+
+    async def pair_device(self):
+        code = secrets.token_urlsafe(32)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_pairing_codes(id,code_hash,scopes,expires_at)
+                   VALUES($1,$2,$3,now()+interval '10 minutes')""",
+                uuid.uuid4(), hash_secret(code), ["graph:read", "lab:read", "lab:write"],
+            )
+        response = await self.client.post(
+            "/v1/device/pair", json={"pairing_code": code, "device_id": "integration-device"}
+        )
+        self.assertEqual(response.status, 200)
+        return code, await response.json()
+
+    async def test_pair_graph_stream_lab_sequence_refresh_and_revoke(self):
+        code, paired = await self.pair_device()
+        access = paired["access_token"]
+        refresh = paired["refresh_token"]
+        headers = {"Authorization": "Bearer " + access}
+
+        # Pairing codes are single-use.
+        replay = await self.client.post(
+            "/v1/device/pair", json={"pairing_code": code, "device_id": "second-device"}
+        )
+        self.assertEqual(replay.status, 401)
+
+        cursor_response = await self.client.get("/v1/graph/cursor", headers=headers)
+        self.assertEqual(cursor_response.status, 200)
+        cursor = (await cursor_response.json())["stream_cursor"]
+        self.assertGreaterEqual(cursor, 1)
+
+        graph_response = await self.client.get(
+            "/v1/graph/neighborhood?entity_id=" + WALLET, headers=headers
+        )
+        self.assertEqual(graph_response.status, 200)
+        graph = await graph_response.json()
+        self.assertEqual(graph["entity"], WALLET)
+        self.assertEqual(graph["edges"][0]["relation"], "bought")
+        self.assertEqual(graph["edges"][0]["evidence"][0]["signature"], SIGNATURE)
+
+        graph_ws = await self.client.ws_connect(
+            "/v1/graph/stream?after_id=0", headers=headers
+        )
+        graph_event = await graph_ws.receive_json(timeout=3)
+        self.assertEqual(graph_event["type"], "wallet.graph.edge")
+        self.assertEqual(graph_event["from"], WALLET)
+        await graph_ws.close()
+
+        # Consent is mandatory before a lab session exists.
+        denied = await self.client.post(
+            "/v1/lab/sessions",
+            json={"mode": "synthetic", "build_version": "test", "consented_to_share": False},
+            headers=headers,
+        )
+        self.assertEqual(denied.status, 403)
+
+        created = await self.client.post(
+            "/v1/lab/sessions",
+            json={"mode": "synthetic", "build_version": "test", "consented_to_share": True},
+            headers=headers,
+        )
+        self.assertEqual(created.status, 201)
+        session_id = (await created.json())["session_id"]
+        lab_ws = await self.client.ws_connect(
+            "/v1/lab/sessions/" + session_id + "/ws", headers=headers
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        await lab_ws.send_json({
+            "sequence_no": 0, "event_type": "session_started",
+            "occurred_at": now, "payload": {"mode": "synthetic"},
+        })
+        self.assertEqual((await lab_ws.receive_json(timeout=3))["status"], "stored")
+        await lab_ws.send_json({
+            "sequence_no": 0, "event_type": "session_started",
+            "occurred_at": now, "payload": {"mode": "synthetic"},
+        })
+        self.assertEqual((await lab_ws.receive_json(timeout=3))["status"], "duplicate")
+        await lab_ws.send_json({
+            "sequence_no": 2, "event_type": "lab_scenario",
+            "occurred_at": now, "scenario": "creator_dump", "payload": {"expected": "block"},
+        })
+        gap = await lab_ws.receive_json(timeout=3)
+        self.assertEqual(gap["error"], "sequence_gap")
+        self.assertEqual(gap["expected_sequence_no"], 1)
+        await lab_ws.send_json({
+            "sequence_no": 1, "event_type": "lab_scenario",
+            "occurred_at": now, "scenario": "creator_dump", "payload": {"expected": "block"},
+        })
+        self.assertEqual((await lab_ws.receive_json(timeout=3))["status"], "stored")
+        await lab_ws.send_json({
+            "sequence_no": 2, "event_type": "session_ended",
+            "occurred_at": now, "payload": {"reason": "test"},
+        })
+        self.assertEqual((await lab_ws.receive_json(timeout=3))["status"], "stored")
+        await lab_ws.close()
+
+        events_response = await self.client.get(
+            "/v1/lab/sessions/" + session_id + "/events?after_sequence=-1",
+            headers=headers,
+        )
+        self.assertEqual(events_response.status, 200)
+        events = (await events_response.json())["events"]
+        self.assertEqual([event["sequence_no"] for event in events], [0, 1, 2])
+
+        second_session = await self.client.post(
+            "/v1/lab/sessions",
+            json={"mode": "synthetic", "build_version": "test", "consented_to_share": True},
+            headers=headers,
+        )
+        second_id = (await second_session.json())["session_id"]
+        ended = await self.client.post(
+            "/v1/lab/sessions/" + second_id + "/end", headers=headers, json={}
+        )
+        self.assertTrue((await ended.json())["ended"])
+
+        refreshed = await self.client.post("/v1/device/refresh", json={"refresh_token": refresh})
+        self.assertEqual(refreshed.status, 200)
+        rotated = await refreshed.json()
+        replay_refresh = await self.client.post("/v1/device/refresh", json={"refresh_token": refresh})
+        self.assertEqual(replay_refresh.status, 401)
+
+        revoked = await self.client.post(
+            "/v1/device/revoke", json={"refresh_token": rotated["refresh_token"]}
+        )
+        self.assertTrue((await revoked.json())["revoked"])
+        after_revoke = await self.client.get("/v1/graph/cursor", headers={
+            "Authorization": "Bearer " + rotated["access_token"]
+        })
+        self.assertEqual(after_revoke.status, 401)
+
+
+if __name__ == "__main__":
+    unittest.main()
