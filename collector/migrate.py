@@ -16,25 +16,29 @@ async def main() -> None:
     pool = await asyncpg.create_pool(database_url, min_size=1, max_size=2, command_timeout=30)
     try:
         async with pool.acquire() as conn:
-            await conn.execute("""
+            await conn.fetchval("SELECT pg_advisory_lock($1)", 731984205)
+            try:
+                await conn.execute("""
                 CREATE TABLE IF NOT EXISTS schema_migrations (
                     version TEXT PRIMARY KEY,
                     applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
                 )
             """)
-            for path in sorted(root.glob("*.sql")):
-                async with conn.transaction():
-                    exists = await conn.fetchval(
-                        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=$1)",
-                        path.name,
-                    )
-                    if exists:
-                        continue
-                    await conn.execute(path.read_text(encoding="utf-8"))
-                    await conn.execute(
-                        "INSERT INTO schema_migrations(version) VALUES($1)", path.name
-                    )
-                    print(f"applied {path.name}", flush=True)
+                for path in sorted(root.glob("*.sql")):
+                    async with conn.transaction():
+                        exists = await conn.fetchval(
+                            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=$1)",
+                            path.name,
+                        )
+                        if exists:
+                            continue
+                        await conn.execute(path.read_text(encoding="utf-8"))
+                        await conn.execute(
+                            "INSERT INTO schema_migrations(version) VALUES($1)", path.name
+                        )
+                        print(f"applied {path.name}", flush=True)
+            finally:
+                await conn.fetchval("SELECT pg_advisory_unlock($1)", 731984205)
     finally:
         await pool.close()
 
