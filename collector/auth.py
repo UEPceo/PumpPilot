@@ -78,7 +78,7 @@ def verify_access_token(token: str, secret: str, now: int | None = None) -> dict
     if header != {"alg": "HS256", "typ": "JWT"}:
         raise ValueError("unsupported token header")
     current = int(time.time() if now is None else now)
-    if payload.get("iss") != ISSUER or not isinstance(payload.get("exp"), int):
+    if not isinstance(payload, dict) or payload.get("iss") != ISSUER or not isinstance(payload.get("exp"), int):
         raise ValueError("invalid token claims")
     if payload["exp"] <= current or payload.get("iat", current + 1) > current + 60:
         raise ValueError("expired or future token")
