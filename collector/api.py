@@ -243,55 +243,63 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
 
 
 async def graph_stream(request: web.Request) -> web.StreamResponse:
-    claims = await authenticate(request, "graph:read")
+    await authenticate(request, "graph:read")
     try:
         cursor = int(request.query["after_id"]) if "after_id" in request.query else None
         if cursor is not None and cursor < 0:
             raise ValueError()
     except ValueError:
         raise web.HTTPBadRequest(text="after_id must be a non-negative integer")
-    ws = web.WebSocketResponse(heartbeat=20, max_msg_size=16 * 1024, autoping=True)
-    await ws.prepare(request)
-    pool = request.app["pool"]
-    if cursor is None:
-        async with pool.acquire() as conn:
-            cursor = int(await conn.fetchval("SELECT COALESCE(MAX(id),0) FROM collector_decoded_events") or 0)
-    last_auth_check = asyncio.get_running_loop().time()
-    while not ws.closed:
-        now = asyncio.get_running_loop().time()
-        if now - last_auth_check >= 30:
-            try:
-                await authenticate(request, "graph:read")
-            except web.HTTPException:
-                await ws.send_json({"type": "error", "error": "session_auth_expired"})
-                await ws.close(code=1008, message=b"session authentication expired")
-                break
-            last_auth_check = now
-        async with pool.acquire() as conn:
-            rows = await conn.fetch(
-                """SELECT id,signature,event_index,program_id,relation,actor_wallet,mint,
-                          provider_id,slot,observed_at,received_at
-                   FROM collector_decoded_events WHERE id>$1
-                   ORDER BY id LIMIT 100""",
-                cursor,
-            )
-        if rows:
-            for row in rows:
-                observed = row["observed_at"] or row["received_at"]
-                await ws.send_json({
-                    "type": "wallet.graph.edge",
-                    "from": row["actor_wallet"], "to": row["mint"],
-                    "relation": row["relation"], "signature": row["signature"],
-                    "event_index": row["event_index"], "provider_id": row["provider_id"],
-                    "slot": row["slot"],
-                    "observed_at_ms": int(observed.timestamp() * 1000),
-                    "confidence": 1.0,
-                    "program_id": row["program_id"],
-                })
-                cursor = int(row["id"])
-        else:
-            await asyncio.sleep(0.5)
-    return ws
+    slots = request.app["graph_stream_slots"]
+    try:
+        await asyncio.wait_for(slots.acquire(), timeout=0.1)
+    except asyncio.TimeoutError:
+        raise web.HTTPServiceUnavailable(text="graph stream capacity reached")
+    try:
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=16 * 1024, autoping=True)
+        await ws.prepare(request)
+        pool = request.app["pool"]
+        if cursor is None:
+            async with pool.acquire() as conn:
+                cursor = int(await conn.fetchval("SELECT COALESCE(MAX(id),0) FROM collector_decoded_events") or 0)
+        last_auth_check = asyncio.get_running_loop().time()
+        while not ws.closed:
+            now = asyncio.get_running_loop().time()
+            if now - last_auth_check >= 30:
+                try:
+                    await authenticate(request, "graph:read")
+                except web.HTTPException:
+                    await ws.send_json({"type": "error", "error": "session_auth_expired"})
+                    await ws.close(code=1008, message=b"session authentication expired")
+                    break
+                last_auth_check = now
+            async with pool.acquire() as conn:
+                rows = await conn.fetch(
+                    """SELECT id,signature,event_index,program_id,relation,actor_wallet,mint,
+                              provider_id,slot,observed_at,received_at
+                       FROM collector_decoded_events WHERE id>$1
+                       ORDER BY id LIMIT 100""",
+                    cursor,
+                )
+            if rows:
+                for row in rows:
+                    observed = row["observed_at"] or row["received_at"]
+                    await ws.send_json({
+                        "type": "wallet.graph.edge",
+                        "from": row["actor_wallet"], "to": row["mint"],
+                        "relation": row["relation"], "signature": row["signature"],
+                        "event_index": row["event_index"], "provider_id": row["provider_id"],
+                        "slot": row["slot"],
+                        "observed_at_ms": int(observed.timestamp() * 1000),
+                        "confidence": 1.0,
+                        "program_id": row["program_id"],
+                    })
+                    cursor = int(row["id"])
+            else:
+                await asyncio.sleep(0.5)
+        return ws
+    finally:
+        slots.release()
 
 
 async def create_lab_session(request: web.Request) -> web.Response:
@@ -456,6 +464,7 @@ def create_app(pool: asyncpg.Pool, jwt_secret: str) -> web.Application:
     app = web.Application(client_max_size=64 * 1024)
     app["pool"] = pool
     app["jwt_secret"] = jwt_secret
+    app["graph_stream_slots"] = asyncio.Semaphore(50)
     app.router.add_get("/health", health)
     app.router.add_post("/v1/device/pair", pair_device)
     app.router.add_post("/v1/device/refresh", refresh_device)
