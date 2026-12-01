@@ -72,7 +72,7 @@ def _wallet_lamport_delta(transaction: dict[str, Any], owner: str) -> tuple[int 
     return delta, fee_value, actor_fee, fee_payer
 
 
-def extract_event_balance_deltas(transaction: dict[str, Any], event: dict[str, Any]) -> dict[str, Any] | None:
+def _extract_event_balance_deltas(transaction: dict[str, Any], event: dict[str, Any]) -> dict[str, Any] | None:
     """Return owner-level transaction deltas for a decoded buy/sell instruction.
 
     Quote deltas are net wallet balance changes in the same transaction, not a
@@ -170,3 +170,22 @@ def extract_event_balance_deltas(transaction: dict[str, Any], event: dict[str, A
             "network_fee_is_not_priority_fee_breakdown": True,
         },
     }
+
+
+def extract_event_balance_deltas(
+    transaction: dict[str, Any], event: dict[str, Any]
+) -> dict[str, Any] | None:
+    try:
+        return _extract_event_balance_deltas(transaction, event)
+    except (ValueError, TypeError, KeyError, IndexError) as exc:
+        if event.get("relation") not in {"bought", "sold"}:
+            return None
+        return {
+            "token_delta_raw": None, "token_decimals": None,
+            "quote_mint": None, "quote_delta_raw": None, "quote_decimals": None,
+            "wallet_lamport_delta_raw": None, "transaction_fee_lamports": None,
+            "actor_paid_fee_lamports": None, "fee_payer_wallet": None,
+            "direction_consistent": None, "quote_direction_consistent": None,
+            "quote_delta_attribution": None, "balance_status": "invalid_balances",
+            "details": {"source": "pre_post_token_balances", "error": str(exc)[:160]},
+        }
