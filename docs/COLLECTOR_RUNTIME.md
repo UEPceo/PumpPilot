@@ -49,3 +49,31 @@ Migration files are in `collector/migrations/`. `collector/migrate.py` records e
 - It does not yet backfill authoritative block coverage, reconcile forks automatically, calculate token balance deltas, price fees, obtain sell quotes or execute paper orders.
 - The authenticated Android graph query/fanout API and lab session relay are not implemented.
 - No transaction signing, wallet custody or live trading exists.
+
+
+## Authenticated graph API and lab relay (PR #9)
+A separate long-running aiohttp API service exposes read-only graph queries and consented lab telemetry. It runs from the same collector image but as a separate container process.
+
+### Pairing and token lifecycle
+1. Generate a one-time pairing code from an operator-controlled environment:
+   `docker compose -f docker-compose.collector.yml run --rm collector python -m collector.pairing_admin issue --scopes graph:read,lab:read,lab:write --ttl-minutes 10`
+2. Enter that code into the trusted device pairing flow. The code is single-use, stored only as a SHA-256 hash and expires in at most 30 minutes.
+3. The API returns a 15-minute HMAC-SHA256 access token and a rotating refresh token with a 30-day absolute expiry. Only the refresh-token hash is stored.
+4. Refresh rotates the refresh token. Revoke invalidates the device session; access requests check revocation in PostgreSQL.
+5. The signing key is server-only in `PUMPPILOT_JWT_SECRET` and must be generated with at least 32 random bytes. Never put it in Android or source control.
+
+### API routes
+- `GET /health`: database liveness.
+- `POST /v1/device/pair`, `POST /v1/device/refresh`, `POST /v1/device/revoke`.
+- `GET /v1/graph/neighborhood?entity_id=<base58>&limit=50`: one-hop read-only graph plus evidence provenance.
+- `POST /v1/lab/sessions`: creates a session only when `consented_to_share=true`.
+- `GET /v1/lab/sessions/{id}/ws`: authenticated WSS event intake with sequence acknowledgements and idempotent retry.
+- `GET /v1/lab/sessions/{id}/events`: paginated session history.
+
+Lab event payloads are size-limited, have an allowlist of event types, require timezone-aware timestamps and contiguous sequence numbers, and reject credential-like field names. The API never accepts private keys, seed phrases, access tokens or refresh tokens as telemetry.
+
+### Network deployment
+The compose API port is bound to `127.0.0.1:8080`; place a TLS-terminating reverse proxy in front of it for remote Android clients and WSS. Do not expose the plain HTTP port publicly. Apply migrations with the PostgreSQL advisory lock so worker and API startup cannot race.
+
+### Integration boundary
+The server endpoints and pairing flow are implemented, but the Android app has not yet been wired to exchange pairing codes, store rotated refresh tokens in Android Keystore-backed storage, query graph neighborhoods or stream lab events. Until that mobile client work is completed, use API requests from a controlled client only. ChatGPT cannot autonomously attach to a user's phone or maintain an unattended WSS session; session exports or an explicitly connected integration remain necessary for analysis in ChatGPT.
