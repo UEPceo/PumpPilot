@@ -1,6 +1,8 @@
 package com.uepceo.pumppilot
 
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
@@ -59,7 +61,7 @@ fun PumpPilotScreen() {
                         else {
                             running=true
                             val accepted=repository.connect(object:WebSocketListener(){
-                                override fun onOpen(webSocket:WebSocket,response:Response){context.mainExecutor.execute{connected=true;status="Canal WSS abierto. Esperando contrato de eventos del backend."}}
+                                override fun onOpen(webSocket:WebSocket,response:Response){Handler(Looper.getMainLooper()).post{connected=true;status="Canal WSS abierto. Esperando contrato de eventos del backend."}}
                                 override fun onFailure(webSocket:WebSocket,t:Throwable,response:Response?){context.mainExecutor.execute{connected=false;running=false;status="Error de conexión: "+(t.message?: "desconocido")}}
                                 override fun onClosed(webSocket:WebSocket,code:Int,reason:String){context.mainExecutor.execute{connected=false;running=false;status="Canal cerrado"}}
                             })
