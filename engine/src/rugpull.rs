@@ -189,7 +189,8 @@ pub fn assess_rugpull(x: &RugpullSnapshot) -> RugpullAssessment {
             if v >= 40.0 { flags.push(RugpullFlag::PriceCollapse); risk += 80; critical = true; }
             else if v >= 25.0 { flags.push(RugpullFlag::PriceCollapse); risk += 35; high = true; }
         }
-        _ => { flags.push(RugpullFlag::IncompleteCriticalData); }
+        Some(_) => { flags.push(RugpullFlag::InvalidMarketData); risk += 100; critical = true; }
+        None => { flags.push(RugpullFlag::IncompleteCriticalData); }
     }
     match x.market.organic_buyers_30s {
         Some(0..=2) => { flags.push(RugpullFlag::WeakOrganicDemand); risk += 20; high = true; }
@@ -218,14 +219,16 @@ pub fn assess_rugpull(x: &RugpullSnapshot) -> RugpullAssessment {
             if v >= 20.0 { flags.push(RugpullFlag::ExcessiveExitImpact); risk += 70; critical = true; }
             else if v >= 8.0 { flags.push(RugpullFlag::ExcessiveExitImpact); risk += 25; high = true; }
         }
-        _ => flags.push(RugpullFlag::IncompleteCriticalData),
+        Some(_) => { flags.push(RugpullFlag::InvalidMarketData); risk += 100; critical = true; }
+        None => flags.push(RugpullFlag::IncompleteCriticalData),
     }
     match x.market.sell_depth_to_position_ratio {
         Some(v) if nonnegative(v) => {
             if v < 1.0 { flags.push(RugpullFlag::InsufficientExitDepth); risk += 70; critical = true; }
             else if v < 2.0 { flags.push(RugpullFlag::InsufficientExitDepth); risk += 25; high = true; }
         }
-        _ => flags.push(RugpullFlag::IncompleteCriticalData),
+        Some(_) => { flags.push(RugpullFlag::InvalidMarketData); risk += 100; critical = true; }
+        None => flags.push(RugpullFlag::IncompleteCriticalData),
     }
 
     let complete = count == present.len();
