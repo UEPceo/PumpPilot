@@ -1,19 +1,18 @@
-# Architecture (planned)
+# Arquitectura objetivo
 
-```text
-Pump.fun event sources / Solana RPC
-          |
-  Stream collector (timestamp, dedupe, reconnect)
-          |
-  Normalizer + metadata enrichment
-          |
-  Risk filters (hard gates) -> Candidate scoring (explainable)
-          |
-  Strategy policy + portfolio/risk manager
-          |
-  Paper executor (initial default) -> Trade journal / dashboard
-
-Wallet UI: wallet adapter -> user-controlled wallet -> signed transactions
+```
+Solana / proveedores de eventos
+   -> colector persistente (no móvil ni serverless)
+   -> timestamp, heartbeat, dedupe, detección de huecos de slot
+   -> normalización + enriquecimiento on-chain
+   -> motor Rust: hard gates, análisis explicable, riesgo de cartera
+   -> simulador paper + journal de decisiones
+   -> WSS autenticado / push
+   -> app Android nativa
 ```
 
-Keep collection, analysis, strategy, risk, and execution as separate modules. Execution must refuse if emergency-stop is active, data is stale, risk budget is exhausted, or simulation fails. Each decision should persist the input snapshot and reason codes for audit/replay.
+Android es panel/control; no mantiene el feed permanente. Credenciales solo en servidor. Cada evento registra fuente, slot/firma, timestamp de origen/recepción y salud. Deduplicación idempotente, colas acotadas, backpressure, reconexión con jitter, detección de gaps, replay y circuit breaker ante datos obsoletos. El camino crítico usa memoria; persistencia y telemetría no lo bloquean. Usar proveedores y RPC redundantes antes de producción.
+
+Medir p50/p95/p99, pérdida/duplicación/reordenación, reconexión, lag y tiempos de decisión/envío/confirmación. Microsegundos solo como objetivo potencial de cálculo local, nunca promesa de ejecución completa.
+
+Fases: A base Android + motor probado; B colector real y contratos; C enriquecimiento, paper portfolio y push; D resiliencia, carga, caos y latencia; E ejecución solo tras auditoría separada, simulación y firma externa.
