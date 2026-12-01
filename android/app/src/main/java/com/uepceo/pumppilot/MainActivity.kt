@@ -53,6 +53,8 @@ class MainActivity : ComponentActivity() {
 
 private enum class Tab { RADAR, MAP, LAB }
 
+private data class LabScenario(val name:String,val expected:String,val dangerous:Boolean)
+
 private data class GraphUiEvent(val from:String,val to:String,val relation:String,val signature:String,val eventIndex:Int,val providerId:String,val slot:Long,val observedAtMs:Long,val confidence:Float,val amount:Double?)
 
 @Composable
@@ -196,45 +198,53 @@ private fun VirtualLabScreen() {
     val context=LocalContext.current
     val sessionId=remember { java.util.UUID.randomUUID().toString() }
     val startedAtMs=remember { System.currentTimeMillis() }
-    var runs by remember { mutableIntStateOf(0) }
-    var passed by remember { mutableIntStateOf(0) }
+    var selections by remember { mutableIntStateOf(0) }
+    var riskExpected by remember { mutableIntStateOf(0) }
     var blocked by remember { mutableIntStateOf(0) }
     var selected by remember { mutableStateOf("Sin pruebas ejecutadas") }
     val log= remember { mutableStateListOf<String>() }
     val scenarios=listOf(
-        LabScenario("Compra orgánica","Actividad distribuida; sin señal crítica",false),
-        LabScenario("Dump del creador","Venta acelerada del creador",true),
-        LabScenario("Retirada de liquidez","Caída brusca de reservas",true),
-        LabScenario("Wallets coordinadas","Cluster candidato y ventas correlacionadas",true),
-        LabScenario("Feed con huecos","Slots ausentes o retraso excesivo",true),
-        LabScenario("Salida imposible","Sin cotización de venta válida",true)
+        LabScenario("Compra orgánica","Debe permitir revisión si todos los controles están completos",false),
+        LabScenario("Dump del creador","Debe bloquear entradas y solicitar revisión de salida",true),
+        LabScenario("Retirada de liquidez","Debe bloquear nuevas entradas",true),
+        LabScenario("Wallets coordinadas","Debe detectar venta correlacionada con evidencias",true),
+        LabScenario("Feed con huecos","Debe bloquear hasta reconciliar los slots",true),
+        LabScenario("Salida imposible","Debe bloquear si no existe ruta de venta",true),
+        LabScenario("Datos críticos ausentes","Debe aplicar fail-closed",true),
+        LabScenario("Autoridad mint activa","Debe bloquear el token",true),
+        LabScenario("Token no transferible","Debe bloquear el token",true),
+        LabScenario("Concentración extrema","Debe bloquear por concentración",true),
+        LabScenario("Cotización obsoleta","Debe bloquear por quote stale",true),
+        LabScenario("Impacto excesivo","Debe bloquear por impacto de salida",true),
+        LabScenario("Profundidad insuficiente","Debe bloquear por profundidad ejecutable",true),
+        LabScenario("Dato numérico inválido","Debe bloquear ante NaN o valores inválidos",true)
     )
     PanelCard {
         Text("LABORATORIO VIRTUAL", style=MaterialTheme.typography.titleMedium, color=Cyan)
-        Text("SIMULACIÓN LOCAL · DATOS SINTÉTICOS · SIN TRANSACCIONES", color=Muted, fontSize=12.sp)
-        Text("Ejecuta escenarios controlados para comprobar los bloqueos y la trazabilidad. Los resultados no son datos de mercado.")
+        Text("CATÁLOGO LOCAL · SIN TRANSACCIONES", color=Muted, fontSize=12.sp)
+        Text("Esta pestaña permite revisar escenarios. No ejecuta el motor Rust ni valida resultados en el teléfono. El runner headless de GitHub Actions ejecuta las pruebas reales sin móvil.")
     }
     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-        Metric("PRUEBAS",runs.toString(),Modifier.weight(1f))
-        Metric("OK",passed.toString(),Modifier.weight(1f))
-        Metric("BLOQUEOS",blocked.toString(),Modifier.weight(1f))
+        Metric("SELECCIONES",selections.toString(),Modifier.weight(1f))
+        Metric("RIESGO ESPERADO",riskExpected.toString(),Modifier.weight(1f))
+        Metric("CATÁLOGO",scenarios.size.toString(),Modifier.weight(1f))
     }
     PanelCard {
         Text("ESCENARIOS", style=MaterialTheme.typography.titleMedium)
         scenarios.forEach { scenario ->
             OutlinedButton(onClick={
-                runs += 1
-                if(scenario.dangerous) blocked += 1 else passed += 1
+                selections += 1
+                if(scenario.dangerous) riskExpected += 1
                 selected=scenario.name+" — "+scenario.expected
-                log.add(0,"#"+runs+" · "+scenario.name+" · "+(if(scenario.dangerous) "BLOQUEADO" else "OBSERVADO"))
+                log.add(0,"#"+selections+" · "+scenario.name+" · "+(if(scenario.dangerous) "RIESGO ESPERADO" else "REFERENCIA"))
                 if(log.size>12) log.removeAt(log.lastIndex)
-            },modifier=Modifier.fillMaxWidth()) { Text("EJECUTAR · "+scenario.name) }
+            },modifier=Modifier.fillMaxWidth()) { Text("VER ESCENARIO · "+scenario.name) }
         }
     }
     PanelCard {
         Text("ÚLTIMO RESULTADO", style=MaterialTheme.typography.titleSmall)
         Text(selected)
-        Text("El laboratorio local aún no envía telemetría al backend compartido.", color=Muted, fontSize=12.sp)
+        Text("La ejecución pass/fail del motor Rust se realiza en CI y no requiere abrir la aplicación.", color=Muted, fontSize=12.sp)
     }
     PanelCard {
         Text("REGISTRO DE SESIÓN", style=MaterialTheme.typography.titleSmall)
@@ -247,13 +257,13 @@ private fun VirtualLabScreen() {
                 .put("mode","synthetic")
                 .put("started_at_ms",startedAtMs)
                 .put("generated_at_ms",System.currentTimeMillis())
-                .put("summary",JSONObject().put("runs",runs).put("passed",passed).put("blocked",blocked))
+                .put("summary",JSONObject().put("scenario_selections",selections).put("risk_expected_selections",riskExpected))
                 .put("events",org.json.JSONArray().apply { log.forEach { put(it) } })
                 .toString(2)
             val intent=Intent(Intent.ACTION_SEND).apply { type="application/json"; putExtra(Intent.EXTRA_TEXT,report) }
             context.startActivity(Intent.createChooser(intent,"Compartir sesión PumpPilot"))
         },modifier=Modifier.fillMaxWidth()) { Text("COMPARTIR INFORME DE SESIÓN") }
-        OutlinedButton(onClick={runs=0;passed=0;blocked=0;selected="Sin pruebas ejecutadas";log.clear()}) { Text("REINICIAR SESIÓN") }
+        OutlinedButton(onClick={selections=0;riskExpected=0;selected="Sin escenario seleccionado";log.clear()}) { Text("REINICIAR SESIÓN") }
     }
 }
 
