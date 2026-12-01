@@ -1,0 +1,51 @@
+//! Headless virtual-lab runner used by developers and CI. No phone or live market feed required.
+use pumppilot_engine::lab::run_suite;
+use std::env;
+use std::process::ExitCode;
+use std::time::Instant;
+
+fn main() -> ExitCode {
+    let repeat = match parse_repeat() {
+        Ok(value) => value,
+        Err(message) => { eprintln!("argument error: {message}"); return ExitCode::from(2); }
+    };
+    let started = Instant::now();
+    let mut total_passed = 0usize;
+    let mut total_failed = 0usize;
+    for iteration in 1..=repeat {
+        let report = run_suite();
+        total_passed += report.passed;
+        total_failed += report.failed;
+        println!("iteration={iteration}/{repeat} passed={} failed={}", report.passed, report.failed);
+        for run in report.runs {
+            println!(
+                "scenario={} expected_block={} actual_block={} result={} severity={:?} risk={} coverage={} flags={:?}",
+                run.scenario.name(), run.expected_block, run.assessment.block_new_entries,
+                if run.expectation_met { "PASS" } else { "FAIL" },
+                run.assessment.severity, run.assessment.risk_index,
+                run.assessment.data_coverage_pct, run.assessment.flags
+            );
+        }
+    }
+    let elapsed = started.elapsed();
+    println!(
+        "VIRTUAL_LAB_SUMMARY repeat={repeat} passed={total_passed} failed={total_failed} elapsed_ms={}",
+        elapsed.as_millis()
+    );
+    if total_failed == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+fn parse_repeat() -> Result<usize, String> {
+    let mut args = env::args().skip(1);
+    let mut repeat = 1usize;
+    while let Some(arg) = args.next() {
+        if arg == "--repeat" {
+            let value = args.next().ok_or("--repeat requires a positive integer")?;
+            repeat = value.parse::<usize>().map_err(|_| "--repeat must be a positive integer")?;
+            if !(1..=10_000).contains(&repeat) { return Err("--repeat must be between 1 and 10000".into()); }
+        } else {
+            return Err(format!("unknown argument: {arg}"));
+        }
+    }
+    Ok(repeat)
+}
