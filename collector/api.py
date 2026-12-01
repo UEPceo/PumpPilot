@@ -152,6 +152,14 @@ async def revoke_device(request: web.Request) -> web.Response:
     return web.json_response({"revoked": result.endswith(" 1")})
 
 
+
+async def graph_cursor(request: web.Request) -> web.Response:
+    await authenticate(request, "graph:read")
+    async with request.app["pool"].acquire() as conn:
+        cursor = await conn.fetchval("SELECT COALESCE(MAX(id),0) FROM collector_decoded_events")
+    return web.json_response({"stream_cursor": int(cursor or 0)})
+
+
 async def graph_neighborhood(request: web.Request) -> web.Response:
     claims = await authenticate(request, "graph:read")
     entity_id = request.query.get("entity_id", "")
@@ -436,6 +444,7 @@ def create_app(pool: asyncpg.Pool, jwt_secret: str) -> web.Application:
     app.router.add_post("/v1/device/pair", pair_device)
     app.router.add_post("/v1/device/refresh", refresh_device)
     app.router.add_post("/v1/device/revoke", revoke_device)
+    app.router.add_get("/v1/graph/cursor", graph_cursor)
     app.router.add_get("/v1/graph/neighborhood", graph_neighborhood)
     app.router.add_get("/v1/graph/stream", graph_stream)
     app.router.add_post("/v1/lab/sessions", create_lab_session)
