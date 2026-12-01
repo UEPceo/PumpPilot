@@ -26,7 +26,7 @@ Updated: 1 December 2026. Research-first delivery; Android is the control surfac
    - [x] Persistent dual-provider worker with WSS reconnect/backoff, confirmed transaction fetch, slot heartbeats and bounded retry for provider indexing lag.
    - [ ] Provision two independent provider accounts and verify their actual data coverage/terms in staging.
    - [ ] Implement authoritative block coverage, historical backfill and fork/rollback reconciliation.
-   - [x] Persist raw notifications before transaction fetch; retain provider/slot/signature/program/received time and decode status.
+   - [x] Persist raw notifications before transaction fetch and persist the full fetched transaction JSON before decoding; retain provider/slot/signature/program/received time, decoder version and decode status.
    - [x] Decode supported Pump/PumpSwap create/buy/sell instructions using pinned IDL discriminators and account order; preserve decoder version and account provenance.
    - [ ] Add verified balance-delta decoding, fee accounting and token-2022 extension state.
    - [x] Pin Pump and PumpSwap program IDs, instruction discriminators, account layouts and create argument layout from official IDL snapshots. Unknown/unsupported events remain raw.
