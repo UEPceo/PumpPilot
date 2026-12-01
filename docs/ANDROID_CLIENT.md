@@ -28,3 +28,5 @@ Sharing is disabled by default. In Laboratorio the user must tick the consent ch
 
 ## Operational boundary
 The app has not been tested against a deployed production endpoint in this change. Android CI covers compilation, unit tests and debug APK assembly. Before using a real endpoint, verify TLS, reverse-proxy WSS upgrade, PostgreSQL migrations, two independent RPC providers and one-time pairing. ChatGPT does not attach itself to the relay automatically; share the session export or retrieve the session through an explicitly authorized integration.
+
+The API/worker migrations are serialized with a PostgreSQL advisory lock; both long-running services can start concurrently without racing schema changes.
