@@ -64,3 +64,4 @@ pub mod behavior;
 pub mod event_replay;
 pub mod rugpull;
 pub mod collector;
+pub mod wallet_graph;
