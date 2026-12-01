@@ -79,14 +79,53 @@ async def register_provider(pool: asyncpg.Pool, provider: Provider) -> None:
         )
 
 
+async def mark_provider_connected(pool: asyncpg.Pool, provider_id: str) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """UPDATE collector_feeds SET connected=TRUE,
+               last_error=CASE WHEN integrity_blocked THEN last_error ELSE NULL END,
+               updated_at=now() WHERE provider_id=$1""",
+            provider_id,
+        )
+
+
+async def mark_provider_disconnected(pool: asyncpg.Pool, provider_id: str, error_type: str) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """UPDATE collector_feeds SET connected=FALSE,
+               last_error=CASE WHEN integrity_blocked THEN last_error ELSE $2 END,
+               updated_at=now() WHERE provider_id=$1""",
+            provider_id, error_type,
+        )
+
+
 async def update_heartbeat(pool: asyncpg.Pool, provider_id: str, slot: int) -> None:
     async with pool.acquire() as conn:
         async with conn.transaction():
+            checkpoint = await conn.fetchrow(
+                """SELECT latest_seen_slot FROM collector_provider_checkpoints
+                   WHERE provider_id=$1 FOR UPDATE""",
+                provider_id,
+            )
+            previous_slot = int(checkpoint["latest_seen_slot"]) if checkpoint else 0
+            regression = previous_slot > 0 and slot < previous_slot
+            if regression:
+                await conn.execute(
+                    """INSERT INTO collector_integrity_alerts
+                       (provider_id,alert_type,observed_slot,expected_min_slot)
+                       VALUES($1,'provider_slot_regression',$2,$3)""",
+                    provider_id, slot, previous_slot,
+                )
             await conn.execute(
                 """UPDATE collector_feeds SET last_heartbeat_at=now(),
                    last_slot=GREATEST(COALESCE(last_slot,0),$2),
-                   last_error=NULL, updated_at=now() WHERE provider_id=$1""",
-                provider_id, slot,
+                   connected=TRUE,
+                   integrity_blocked=integrity_blocked OR $3,
+                   last_error=CASE
+                     WHEN integrity_blocked OR $3 THEN 'provider_integrity_blocked'
+                     ELSE NULL END,
+                   updated_at=now() WHERE provider_id=$1""",
+                provider_id, slot, regression,
             )
             await conn.execute(
                 """UPDATE collector_provider_checkpoints SET
@@ -303,6 +342,7 @@ async def consume_provider(
                 additional_headers=({"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None),
             ) as websocket:
                 LOG.info("connected provider=%s host=%s", provider.provider_id, provider.label)
+                await mark_provider_connected(pool, provider.provider_id)
                 request_to_program = {}
                 for request_id, program_id in enumerate(program_ids, start=1):
                     request_to_program[request_id] = program_id
@@ -365,11 +405,7 @@ async def consume_provider(
         except Exception as exc:
             LOG.warning("provider disconnected id=%s host=%s error_type=%s retry_in=%ss",
                         provider.provider_id, provider.label, type(exc).__name__, delay)
-            async with pool.acquire() as conn:
-                await conn.execute(
-                    "UPDATE collector_feeds SET last_error=$2, updated_at=now() WHERE provider_id=$1",
-                    provider.provider_id, type(exc).__name__,
-                )
+            await mark_provider_disconnected(pool, provider.provider_id, type(exc).__name__)
             await asyncio.sleep(delay)
             delay = min(delay * 2, RECONNECT_MAX_SECONDS)
 
