@@ -36,9 +36,9 @@ async def main():
                 raise SystemExit("unknown provider checkpoint")
             high_water = int(checkpoint["latest_seen_slot"])
             current_slot = checkpoint["last_observed_slot"]
-            if current_slot is None or int(current_slot) < high_water:
+            if current_slot is None or int(current_slot) < max(high_water, args.verified_slot):
                 raise SystemExit(
-                    f"provider has not caught up to high-water slot {high_water}; observed={current_slot}"
+                    f"provider has not caught up to required verified slot {max(high_water, args.verified_slot)}; observed={current_slot}"
                 )
             if args.verified_slot < high_water:
                 raise SystemExit(
