@@ -9,7 +9,16 @@ Updated: 1 December 2026. Research-first delivery; Android is the control surfac
 - [x] CLI supports repeated deterministic runs for regression/stability checks.
 - [x] CI runs the lab three times in parallel with Rust and Android jobs and uploads the report as an artifact.
 - [x] CI cancels obsolete runs per PR/ref, sets job timeouts, and publishes the debug APK as an artifact.
-- [ ] Verify the new branch's full GitHub Actions run; do not infer success from workflow configuration.
+- [x] Add persistent dual-provider Solana logsSubscribe worker (WSS + HTTPS getTransaction), strict provider separation and reconnect backoff.
+- [x] Persist raw provider notifications before transaction fetch/decode; retain unknown/failed/unavailable payloads with explicit status.
+- [x] Pin Pump/PumpSwap instruction/account registries from official IDL snapshots at pump-public-docs commit `e244b35ba70864c029411e81ed1bbd4dee4d2926`.
+- [x] Decode only supported create/buy/sell instructions; map CPI order, use Pump create creator argument, reject failed tx and incomplete/unknown instructions.
+- [x] Persist normalized events and provenance-backed wallet graph edges idempotently.
+- [x] Add PostgreSQL bootstrap + ingestion migrations and migration runner.
+- [x] Add container and compose deployment template; credentials remain environment-only.
+- [x] Add Python collector unit tests to CI.
+- [ ] Verify current branch's complete Rust, virtual lab, Android and Python CI; do not infer success from workflow configuration.
+- [ ] Provision two real, independent provider accounts and apply database migrations in a dedicated staging environment.
 
 ## Priority 0 — reliability foundations (block all meaningful paper trading)
 1. **Collector and feed correctness**
