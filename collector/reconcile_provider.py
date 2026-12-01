@@ -29,12 +29,17 @@ async def main():
     try:
         async with conn.transaction():
             checkpoint = await conn.fetchrow(
-                """SELECT latest_seen_slot FROM collector_provider_checkpoints
+                """SELECT latest_seen_slot,last_observed_slot FROM collector_provider_checkpoints
                    WHERE provider_id=$1 FOR UPDATE""", args.provider_id
             )
             if checkpoint is None:
                 raise SystemExit("unknown provider checkpoint")
             high_water = int(checkpoint["latest_seen_slot"])
+            current_slot = checkpoint["last_observed_slot"]
+            if current_slot is None or int(current_slot) < high_water:
+                raise SystemExit(
+                    f"provider has not caught up to high-water slot {high_water}; observed={current_slot}"
+                )
             if args.verified_slot < high_water:
                 raise SystemExit(
                     f"verified slot {args.verified_slot} is below required high-water slot {high_water}"
