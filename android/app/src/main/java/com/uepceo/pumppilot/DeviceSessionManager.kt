@@ -84,6 +84,16 @@ class DeviceSessionManager(context: Context, private val apiBaseUrl: String) {
         return execute(request).getString("session_id")
     }
 
+
+    fun endLabSession(sessionId: String, bearerToken: String) {
+        val request = Request.Builder()
+            .url(apiBaseUrl.trimEnd('/') + "/v1/lab/sessions/" + sessionId + "/end")
+            .header("Authorization", "Bearer " + bearerToken)
+            .post(JSONObject().toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        execute(request)
+    }
+
     fun openLabSocket(sessionId: String, bearerToken: String, listener: WebSocketListener): WebSocket {
         require(apiBaseUrl.startsWith("https://") && !apiBaseUrl.contains(".invalid"))
         val url = apiBaseUrl.trimEnd('/').replaceFirst("https://", "wss://") +
