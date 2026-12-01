@@ -1,64 +1,51 @@
-# Collector runtime core
+# Persistent Solana collector
 
-## Purpose
-The Rust `CollectorCore` is a deterministic, bounded hot-path component for a future persistent Solana collector process. It is intentionally independent of Android, network clients and database drivers.
+## Architecture
+The provider-neutral Rust `CollectorCore` remains the deterministic in-memory integrity primitive. PR #8 adds a separate long-running Python process in `collector/worker.py`. Android is not involved in ingestion.
 
-## Implemented
-- Provider registration and heartbeat state.
-- Minimum independent-feed count, heartbeat freshness and bounded slot-skew health gate.
-- Normalized event ingestion only from registered, connected providers.
-- Clock-order validation and bounded in-memory dedupe by (signature,event_index).
-- Cross-provider duplicate observations retain the earliest received copy while still pending.
-- Bounded pending queue with explicit backpressure; events are not silently dropped when full.
-- Canonical chain-order draining by slot, transaction index, event index and signature.
-- Explicit slot-gap recording from a slot-aware adapter. Missing trade events alone are not treated as missing slots because empty Solana slots are legitimate.
-- Provider slot regression and slot gaps keep health unhealthy until independently verified reconciliation is recorded.
-- Bounded hot-path dedupe cache.
+The worker requires exactly two independent providers, each with a WSS endpoint and HTTPS JSON-RPC endpoint. Provider IDs and WSS/HTTPS hostnames must be distinct. Optional bearer tokens are read from environment variables only. The worker subscribes to Pump and PumpSwap separately using one `logsSubscribe` mention per program, plus `slotSubscribe` for provider liveness. A slot notification is a heartbeat only; it is not proof of complete block coverage.
 
-## Mandatory integration contract
-1. The provider adapter must persist raw provider payloads before decoding or downstream use.
-2. It must create `EventEnvelope` values only after validating signature, provider identity, slot, transaction index, event index and source timestamps.
-3. It must call `mark_slot_gap` only when the upstream source provides authoritative slot-coverage evidence.
-4. After a fork, rollback or slot regression, health remains blocked until a verified backfill/reconciliation checkpoint is complete.
-5. The adapter must enforce durable uniqueness in PostgreSQL. The Rust dedupe cache is intentionally bounded and is not a substitute for database constraints.
-6. A downstream strategy may consume drained events only while `RuntimeHealth.healthy` is true and the persistent raw event write has succeeded.
+## Raw-first processing
+For each logs notification:
+1. Update provider heartbeat and high-water slot.
+2. Persist the complete raw notification in `collector_raw_notifications`.
+3. Fetch the confirmed transaction through the same provider's HTTPS endpoint.
+4. Decode outer and CPI instructions in execution order against the pinned IDL snapshots.
+5. Persist supported create/buy/sell observations and wallet graph evidence idempotently.
 
-## Not implemented
-- No websocket/RPC/Geyser client, provider credentials or network reconnection loop.
-- No PostgreSQL driver or migration runner; `collector/schema.sql` remains a schema artifact.
-- No Pump.fun/PumpSwap account decoder or program-ID verification.
-- No claim of live ingestion, continuous uptime or production collector readiness.
+Raw notifications are committed before transaction lookup. Transactions that are not yet indexed are marked `transaction_unavailable` and retried by the background reprocessor. Failed transactions, unknown discriminators, incomplete account layouts and non-supported instructions do not enter the graph. Original payloads remain stored for replay.
 
-This core is a foundation for a dedicated persistent worker, not a deployable live collector by itself.
+## IDL and decoding scope
+Pinned IDL source: `pump-fun/pump-public-docs`, commit `e244b35ba70864c029411e81ed1bbd4dee4d2926`. The two checked-in registries include current instruction discriminators, account order and argument layouts for the Pump and PumpSwap programs.
 
+Supported instruction semantics:
+- Pump `create`: the creator is decoded from the Borsh `creator` argument; it is not assumed to be the transaction fee payer.
+- Pump/PumpSwap `buy`, `buy_v2`, `buy_exact_quote_in_v2`: wallet buys token.
+- Pump/PumpSwap `sell`, `sell_v2`: wallet sells token.
 
-## Persistent dual-provider worker (PR #8)
-The worker lives in `collector/worker.py` and runs independently of Android. It requires exactly two provider configurations, each with a WSS subscription endpoint and HTTPS JSON-RPC endpoint. Provider A/B hostnames and IDs must differ. Each websocket subscribes separately to each program ID because Solana `logsSubscribe` supports one `mentions` address per subscription.
+The worker does not infer quote amounts, token deltas, closed PnL, liquidity, or exitability from instruction presence. Those require verified balance-delta/account-state and sell-quote integrations. Unknown instructions are retained as raw notifications.
 
-For each matching notification the worker:
-1. Updates the provider heartbeat/checkpoint.
-2. Inserts the full raw notification into `collector_raw_notifications` and commits it before any HTTP lookup.
-3. Fetches the confirmed transaction using that same provider's HTTPS endpoint.
-4. Resolves outer and CPI instructions in execution order against the pinned official Pump/PumpSwap IDL instruction/account registry.
-5. Rejects failed transactions, unknown discriminators, incomplete account layouts and instructions without supported trade/create semantics.
-6. Inserts decoded observations and wallet graph edges/evidence idempotently.
-
-The Pump `create` creator is decoded from the Borsh instruction argument, not assumed to be the transaction fee payer. Trade amounts are not inferred from instruction presence; graph evidence currently records wallet/token relation and provenance only. Raw payloads remain available for future decoder versions.
-
-### Deployment
-Apply migrations automatically at container startup, then start the persistent worker:
+## Database migrations and deployment
+PostgreSQL 15+. The container runs ordered SQL migrations before starting the worker:
 ```bash
 cp .env.collector.example .env
-# Fill DATABASE_URL and two independent provider endpoint pairs.
+# Configure DATABASE_URL and two independent provider endpoint pairs.
 docker compose -f docker-compose.collector.yml up --build -d
 docker compose -f docker-compose.collector.yml logs -f collector
 ```
-The database must be PostgreSQL 15+. The container runs as non-root, read-only, with all Linux capabilities dropped. Do not expose the database publicly. Use a dedicated persistent host/container service, not a short-lived serverless function.
+Migration files are in `collector/migrations/`. `collector/migrate.py` records each applied filename in `schema_migrations`. The container runs as non-root, read-only, with all Linux capabilities dropped.
 
-### Limits and safety
-- Provider credentials are never stored in the repository or Android APK.
-- This is a confirmed-commitment research observer, not a trading executor.
-- Solana logs subscriptions do not provide authoritative complete slot coverage. Do not infer missing slots from absence of program logs; a separate block/slot reconciliation adapter is still required.
-- The worker currently uses confirmed transactions and does not implement fork rollback/replay checkpointing or full token balance delta accounting.
-- Unknown instructions are retained as raw payloads but do not enter the graph.
-- No buy/sell amount, closed-wallet PnL, liquidity or exitability is claimed from instruction accounts alone.
+## Integrity controls
+- A provider slot moving backwards relative to its persisted high-water checkpoint latches `integrity_blocked`.
+- A subsequent heartbeat does not clear the latch.
+- A disconnected provider remains disconnected even if a previous reconciliation was recorded.
+- An operator may run `python -m collector.reconcile_provider --provider-id ... --verified-slot ... --evidence-reference ...` only after independently backfilling and verifying through at least the previous high-water slot. The command records the evidence reference and clears the latch; it does not fabricate backfill data.
+- The worker does not infer missing slots from absence of program logs. Solana slots may be skipped. Authoritative block coverage and fork rollback reconciliation remain a separate adapter.
+
+## Current limitations and release gates
+- No provider credentials are included; two provider accounts and endpoint pairs must be provisioned by the operator.
+- No live data connection has been exercised in this repository CI. Tests are deterministic and offline.
+- The worker uses confirmed commitment, not processed commitment, and is an observer only.
+- It does not yet backfill authoritative block coverage, reconcile forks automatically, calculate token balance deltas, price fees, obtain sell quotes or execute paper orders.
+- The authenticated Android graph query/fanout API and lab session relay are not implemented.
+- No transaction signing, wallet custody or live trading exists.
