@@ -114,7 +114,7 @@ def validate_lab_event(message: dict[str, Any]) -> dict[str, Any]:
     scenario = message.get("scenario")
     if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
         raise ValueError("sequence_no must be a non-negative integer")
-    if event_type not in ALLOWED_LAB_EVENT_TYPES:
+    if not isinstance(event_type, str) or event_type not in ALLOWED_LAB_EVENT_TYPES:
         raise ValueError("unsupported event_type")
     if not isinstance(occurred, str) or len(occurred) > 64:
         raise ValueError("occurred_at must be an ISO-8601 timestamp")
