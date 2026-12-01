@@ -300,9 +300,10 @@ fun PumpPilotScreen() {
         }
         scope.launch {
             status = "Renovando credenciales y preparando el canal…"
-            val token = withContext(Dispatchers.IO) { sessionManager.currentAccessToken() } ?: accessToken
+            val token = withContext(Dispatchers.IO) { sessionManager.currentAccessToken() }
             if (token.isNullOrBlank()) {
                 accessToken = null
+                authStatus = "Sesión caducada o revocada. Vuelve a vincular el dispositivo."
                 status = "Vincula primero este dispositivo con un código de un solo uso."
                 return@launch
             }
