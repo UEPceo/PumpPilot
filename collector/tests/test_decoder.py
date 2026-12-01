@@ -61,6 +61,34 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(events[0]["actor_wallet"], b58encode(creator_bytes))
         self.assertNotEqual(events[0]["actor_wallet"], keys[7])
 
+
+    def test_decodes_pump_v2_account_roles(self):
+        program = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+        definition = next(v for v in self.registry.values()
+                          if v["program_id"] == program and v["name"] == "buy_v2")
+        keys = [f"pump-{i}" for i in range(len(definition["accounts"]))]
+        ix = {"programId": program, "accounts": keys,
+              "data": b58encode(bytes(definition["discriminator"]))}
+        tx = {"result": {"transaction": {"message": {"accountKeys": keys, "instructions": [ix]}},
+                         "meta": {"err": None}}}
+        event = decode_transaction(tx, self.registry)[0]
+        self.assertEqual(event["actor_wallet"], keys[13])
+        self.assertEqual(event["mint"], keys[1])
+
+    def test_decodes_pumpswap_v2_sell_account_roles(self):
+        program = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+        definition = next(v for v in self.registry.values()
+                          if v["program_id"] == program and v["name"] == "sell_v2")
+        keys = [f"amm-{i}" for i in range(len(definition["accounts"]))]
+        ix = {"programId": program, "accounts": keys,
+              "data": b58encode(bytes(definition["discriminator"]))}
+        tx = {"result": {"transaction": {"message": {"accountKeys": keys, "instructions": [ix]}},
+                         "meta": {"err": None}}}
+        event = decode_transaction(tx, self.registry)[0]
+        self.assertEqual(event["relation"], "sold")
+        self.assertEqual(event["actor_wallet"], keys[1])
+        self.assertEqual(event["mint"], keys[3])
+
     def test_inner_instruction_order_is_interleaved_with_outer(self):
         program = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
         definition = next(v for v in self.registry.values()
