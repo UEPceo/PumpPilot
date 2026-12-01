@@ -63,6 +63,8 @@ pub fn assess_launch_behaviour(x: &LaunchBehaviour) -> LaunchBehaviourAssessment
         x.top10_holder_pct.is_some(),
         x.sell_depth_to_position_ratio.is_some(),
         x.wash_trade_suspected.is_some(),
+        x.creator_prior_launches_60m.is_some(),
+        x.sniper_wallets_first_3_blocks.is_some(),
     ];
     let present = core_present.iter().filter(|v| **v).count();
     let coverage = (present * 100 / core_present.len()) as u8;
@@ -121,15 +123,21 @@ pub fn assess_launch_behaviour(x: &LaunchBehaviour) -> LaunchBehaviourAssessment
         None => flags.push(LaunchFlag::InsufficientCriticalData),
         _ => {}
     }
-    if x.creator_prior_launches_60m.unwrap_or(0) >= 4 {
-        flags.push(LaunchFlag::RepeatedCreatorLaunches);
-        risk += 10;
+    match x.creator_prior_launches_60m {
+        Some(n) if n >= 4 => { flags.push(LaunchFlag::RepeatedCreatorLaunches); risk += 10; },
+        None => flags.push(LaunchFlag::InsufficientCriticalData),
+        _ => {}
+    }
+    if x.sniper_wallets_first_3_blocks.is_none() {
+        flags.push(LaunchFlag::InsufficientCriticalData);
     }
 
     let critical_complete = present == core_present.len();
     let invalid = flags.contains(&LaunchFlag::InvalidFeature);
     let blocked = x.feed_gap_detected || invalid
+        || flags.contains(&LaunchFlag::ObservationTooFresh)
         || flags.contains(&LaunchFlag::CreatorFastSell)
+        || flags.contains(&LaunchFlag::CreatorBundleConcentration)
         || flags.contains(&LaunchFlag::HighHolderConcentration)
         || flags.contains(&LaunchFlag::LowExitDepth)
         || flags.contains(&LaunchFlag::WashTradingSuspected);
@@ -253,6 +261,14 @@ mod tests {
         let mut x = complete_launch(); x.feed_gap_detected = true;
         assert!(!assess_launch_behaviour(&x).eligible_for_paper_review);
     }
+    #[test] fn first_seconds_are_not_actionable() {
+        let mut x = complete_launch(); x.age_seconds = 2;
+        assert!(!assess_launch_behaviour(&x).eligible_for_paper_review);
+    }
+    #[test] fn large_creator_bundle_is_blocked() {
+        let mut x = complete_launch(); x.creator_bundle_supply_pct = Some(25.0);
+        assert!(!assess_launch_behaviour(&x).eligible_for_paper_review);
+    }
     #[test] fn creator_fast_sell_is_hard_block() {
         let mut x = complete_launch(); x.creator_sold_within_60s = Some(true);
         assert!(!assess_launch_behaviour(&x).eligible_for_paper_review);
@@ -261,7 +277,7 @@ mod tests {
         let mut x = complete_launch(); x.top10_holder_pct = None;
         let a = assess_launch_behaviour(&x);
         assert!(!a.eligible_for_paper_review);
-        assert_eq!(a.data_coverage_pct, 87);
+        assert_eq!(a.data_coverage_pct, 90);
     }
     #[test] fn metadata_host_does_not_change_score() {
         let mut a = complete_launch(); let mut b = a.clone();
