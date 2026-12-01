@@ -39,9 +39,13 @@ class FeedRepository(private val url: String, private val client: OkHttpClient =
     .connectTimeout(5, TimeUnit.SECONDS).readTimeout(0, TimeUnit.MILLISECONDS)
     .pingInterval(15, TimeUnit.SECONDS).build()) {
     private var socket: WebSocket? = null
-    fun connect(listener: WebSocketListener): Boolean {
+    fun connect(listener: WebSocketListener, bearerToken: String?): Boolean {
         if (!url.startsWith("wss://") || url.contains(".invalid/")) return false
-        socket = client.newWebSocket(Request.Builder().url(url).build(), listener)
+        if (bearerToken.isNullOrBlank() || bearerToken.length > 4096 || bearerToken.any { it.isWhitespace() }) return false
+        val request = Request.Builder().url(url)
+            .header("Authorization", "Bearer ${bearerToken}")
+            .build()
+        socket = client.newWebSocket(request, listener)
         return true
     }
     fun disconnect() { socket?.close(1000, "user_stop"); socket = null }
@@ -98,9 +102,9 @@ fun PumpPilotScreen() {
                                 }
                                 override fun onFailure(webSocket:WebSocket,t:Throwable,response:Response?){Handler(Looper.getMainLooper()).post{connected=false;running=false;status="Error de conexión: "+(t.message?: "desconocido")}}
                                 override fun onClosed(webSocket:WebSocket,code:Int,reason:String){Handler(Looper.getMainLooper()).post{connected=false;running=false;status="Canal cerrado"}}
-                            })
-                            if(!accepted){running=false;status="Endpoint WSS no configurado. No se ha intentado conectar."}
-                            else status="Abriendo conexión segura WSS…"
+                            }, bearerToken = null)
+                            if(!accepted){running=false;status="Endpoint WSS o token temporal de sesión no configurado. Conexión rechazada."}
+                            else status="Abriendo conexión WSS autenticada…"
                         }
                     }
                     Tab.MAP -> WalletMapScreen(graphEvents)
