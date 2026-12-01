@@ -298,6 +298,7 @@ async def decode_and_persist(
         await conn.execute(
             """UPDATE collector_raw_notifications SET decode_status=$2,
                decoder_version=$3, decode_attempts=decode_attempts+1,
+               retry_exhausted=(decode_attempts+1 >= 20),
                last_decode_attempt_at=now() WHERE id=$1""",
             raw_id, status, DECODER_VERSION,
         )
@@ -318,6 +319,7 @@ async def reprocess_pending(
                     """SELECT id,provider_id,signature,slot,received_at
                        FROM collector_raw_notifications
                        WHERE decode_status IN ('pending','transaction_unavailable')
+                         AND retry_exhausted=FALSE AND decode_attempts < 20
                          AND (last_decode_attempt_at IS NULL
                               OR last_decode_attempt_at < now() - interval '30 seconds')
                        ORDER BY received_at
