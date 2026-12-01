@@ -273,6 +273,15 @@ async def decode_and_persist(
     registry: dict,
 ) -> None:
     transaction = await fetch_transaction(session, provider, signature)
+    if transaction is not None:
+        # Keep the complete fetched transaction before any decoder touches it.
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE collector_raw_notifications SET
+                   raw_transaction=$2::jsonb, transaction_fetched_at=now()
+                   WHERE id=$1""",
+                raw_id, json.dumps(transaction),
+            )
     if transaction is None:
         status = "transaction_unavailable"
         events = []
