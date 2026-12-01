@@ -10,7 +10,7 @@ class DecoderTests(unittest.TestCase):
         cls.registry = load_registry(Path(__file__).parents[1] / "idl")
 
     def test_base58_leading_zeroes(self):
-        self.assertEqual(b58decode("1112"), b"\x00\x00\x01")
+        self.assertEqual(b58decode("112"), b"\x00\x00\x01")
 
     def test_decodes_legacy_pump_buy_using_idl_account_names(self):
         program = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
