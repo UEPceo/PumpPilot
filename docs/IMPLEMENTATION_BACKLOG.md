@@ -18,7 +18,7 @@ Updated: 1 December 2026. Research-first delivery; Android is the control surfac
 - [x] Add container and compose deployment template; credentials remain environment-only.
 - [x] Add Python collector/API security tests to CI.
 - [x] Add PostgreSQL 16 integration CI for migrations, pairing, graph query/stream, lab WSS sequencing, refresh rotation and revocation.
-- [ ] Verify the latest stacked PR #10 run across Rust, headless lab, Android, Python and PostgreSQL; do not infer success from workflow configuration.
+- [ ] Verify the latest stacked PR #10/#11 runs across Rust, headless lab, Android, Python and PostgreSQL; do not infer success from workflow configuration.
 - [ ] Provision two real, independent provider accounts and apply database migrations in a dedicated staging environment.
 
 ## Priority 0 — reliability foundations (block all meaningful paper trading)
