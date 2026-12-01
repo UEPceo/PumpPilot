@@ -367,7 +367,12 @@ fun PumpPilotScreen() {
         }
     }
 
-    DisposableEffect(repository) { onDispose { repository.disconnect() } }
+    DisposableEffect(repository, labSocket) {
+        onDispose {
+            repository.disconnect()
+            labSocket?.close(1000, "app_disposed")
+        }
+    }
     MaterialTheme(colorScheme = darkColorScheme(primary=Cyan, background=Navy, surface=Panel, onSurface=Color.White)) {
         Scaffold(containerColor=Navy, bottomBar={
             NavigationBar(containerColor=Panel) {
