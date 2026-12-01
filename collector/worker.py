@@ -114,12 +114,19 @@ async def update_heartbeat(pool: asyncpg.Pool, provider_id: str, slot: int) -> N
             previous_slot = int(checkpoint["latest_seen_slot"]) if checkpoint else 0
             regression = is_slot_regression(previous_slot, slot)
             if regression:
-                await conn.execute(
-                    """INSERT INTO collector_integrity_alerts
-                       (provider_id,alert_type,observed_slot,expected_min_slot)
-                       VALUES($1,'provider_slot_regression',$2,$3)""",
-                    provider_id, slot, previous_slot,
+                unresolved = await conn.fetchval(
+                    """SELECT EXISTS(SELECT 1 FROM collector_integrity_alerts
+                       WHERE provider_id=$1 AND alert_type='provider_slot_regression'
+                         AND resolved_at IS NULL)""",
+                    provider_id,
                 )
+                if not unresolved:
+                    await conn.execute(
+                        """INSERT INTO collector_integrity_alerts
+                           (provider_id,alert_type,observed_slot,expected_min_slot)
+                           VALUES($1,'provider_slot_regression',$2,$3)""",
+                        provider_id, slot, previous_slot,
+                    )
             await conn.execute(
                 """UPDATE collector_feeds SET last_heartbeat_at=now(),
                    last_slot=GREATEST(COALESCE(last_slot,0),$2),
@@ -134,6 +141,7 @@ async def update_heartbeat(pool: asyncpg.Pool, provider_id: str, slot: int) -> N
             await conn.execute(
                 """UPDATE collector_provider_checkpoints SET
                    latest_seen_slot=GREATEST(latest_seen_slot,$2),
+                   last_observed_slot=$2,
                    last_notification_at=now(), updated_at=now()
                    WHERE provider_id=$1""",
                 provider_id, slot,
