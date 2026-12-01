@@ -65,7 +65,8 @@ A separate long-running aiohttp API service exposes read-only graph queries and 
 ### API routes
 - `GET /health`: database liveness.
 - `POST /v1/device/pair`, `POST /v1/device/refresh`, `POST /v1/device/revoke`.
-- `GET /v1/graph/neighborhood?entity_id=<base58>&limit=50`: one-hop read-only graph plus evidence provenance.
+- `GET /v1/graph/neighborhood?entity_id=<base58>&limit=50`: one-hop read-only graph plus evidence provenance and a race-safe `stream_cursor`.
+- `GET /v1/graph/stream?after_id=<cursor>`: authenticated WSS stream of newly persisted graph edges, polled from the decoded-event table and replay-safe by monotonic event ID.
 - `POST /v1/lab/sessions`: creates a session only when `consented_to_share=true`.
 - `GET /v1/lab/sessions/{id}/ws`: authenticated WSS event intake with sequence acknowledgements and idempotent retry.
 - `GET /v1/lab/sessions/{id}/events`: paginated session history.
