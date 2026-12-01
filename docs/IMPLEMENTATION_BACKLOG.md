@@ -13,6 +13,7 @@ Updated: 1 December 2026. This is the working checklist for the PumpPilot resear
 - [x] Redundant feed-health gate requiring multiple fresh providers and bounded slot skew.
 - [x] PostgreSQL schema for raw events, provider health, launches, timed checkpoints, slot coverage and closed-wallet trades.
 - [x] Unit tests for the new deterministic engine and feed-health gate.
+- [x] Treat non-finite drawdown, exit-impact and exit-depth measurements as invalid critical data (a CI test exposed and fixed this edge case).
 
 ## Remaining work — required before meaningful paper trading
 
