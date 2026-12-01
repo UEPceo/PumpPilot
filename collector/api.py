@@ -169,6 +169,11 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
         )
         if entity is None:
             raise web.HTTPNotFound(text="graph entity not found")
+        # Capture the cursor before the neighborhood snapshot. Any event committed
+        # after this point is replayed by the stream, even if the edge summary also sees it.
+        stream_cursor = await conn.fetchval(
+            "SELECT COALESCE(MAX(id),0) FROM collector_decoded_events"
+        )
         edges = await conn.fetch(
             """SELECT id,from_entity_id,to_entity_id,relation,first_seen_at,last_seen_at,
                       event_count,confidence,amount_quote_total
@@ -176,9 +181,6 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
                WHERE from_entity_id=$1 OR to_entity_id=$1
                ORDER BY last_seen_at DESC LIMIT $2""",
             entity_id, limit,
-        )
-        stream_cursor = await conn.fetchval(
-            "SELECT COALESCE(MAX(id),0) FROM collector_decoded_events"
         )
         edge_ids = [int(edge["id"]) for edge in edges]
         node_ids = {entity_id}
@@ -233,17 +235,30 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
 
 
 async def graph_stream(request: web.Request) -> web.StreamResponse:
-    await authenticate(request, "graph:read")
+    claims = await authenticate(request, "graph:read")
     try:
-        cursor = int(request.query.get("after_id", "0"))
-        if cursor < 0:
+        cursor = int(request.query["after_id"]) if "after_id" in request.query else None
+        if cursor is not None and cursor < 0:
             raise ValueError()
     except ValueError:
         raise web.HTTPBadRequest(text="after_id must be a non-negative integer")
     ws = web.WebSocketResponse(heartbeat=20, max_msg_size=16 * 1024, autoping=True)
     await ws.prepare(request)
     pool = request.app["pool"]
+    if cursor is None:
+        async with pool.acquire() as conn:
+            cursor = int(await conn.fetchval("SELECT COALESCE(MAX(id),0) FROM collector_decoded_events") or 0)
+    last_auth_check = asyncio.get_running_loop().time()
     while not ws.closed:
+        now = asyncio.get_running_loop().time()
+        if now - last_auth_check >= 30:
+            try:
+                await authenticate(request, "graph:read")
+            except web.HTTPException:
+                await ws.send_json({"type": "error", "error": "session_auth_expired"})
+                await ws.close(code=1008, message=b"session authentication expired")
+                break
+            last_auth_check = now
         async with pool.acquire() as conn:
             rows = await conn.fetch(
                 """SELECT id,signature,event_index,program_id,relation,actor_wallet,mint,
