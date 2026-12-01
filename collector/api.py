@@ -19,6 +19,9 @@ from .auth import (
 REFRESH_TTL_DAYS = 30
 MAX_GRAPH_EDGES = 100
 MAX_LAB_PAGE = 500
+POOL_KEY = web.AppKey("pool", object)
+JWT_SECRET_KEY = web.AppKey("jwt_secret", str)
+GRAPH_STREAM_SLOTS_KEY = web.AppKey("graph_stream_slots", asyncio.Semaphore)
 
 
 def _json_time(value):
@@ -40,13 +43,13 @@ async def authenticate(request: web.Request, required_scope: str) -> dict:
     if not header.startswith("Bearer "):
         raise web.HTTPUnauthorized(text="bearer token required")
     try:
-        claims = verify_access_token(header[7:], request.app["jwt_secret"])
+        claims = verify_access_token(header[7:], request.app[JWT_SECRET_KEY])
         session_id = uuid.UUID(claims["sid"])
     except (ValueError, KeyError, TypeError):
         raise web.HTTPUnauthorized(text="invalid bearer token")
     if not has_scope(claims, required_scope):
         raise web.HTTPForbidden(text="insufficient token scope")
-    async with request.app["pool"].acquire() as conn:
+    async with request.app[POOL_KEY].acquire() as conn:
         session = await conn.fetchrow(
             """SELECT device_id,scopes,expires_at,revoked_at
                FROM collector_device_sessions WHERE session_id=$1""",
@@ -62,7 +65,7 @@ async def authenticate(request: web.Request, required_scope: str) -> dict:
 
 async def health(request: web.Request) -> web.Response:
     try:
-        async with request.app["pool"].acquire() as conn:
+        async with request.app[POOL_KEY].acquire() as conn:
             await conn.fetchval("SELECT 1")
         return web.json_response({"status": "ok", "service": "pumppilot-collector-api"})
     except Exception:
@@ -80,7 +83,7 @@ async def pair_device(request: web.Request) -> web.Response:
     refresh = secrets.token_urlsafe(48)
     session_id = uuid.uuid4()
     expires_at = datetime.now(timezone.utc) + timedelta(days=REFRESH_TTL_DAYS)
-    async with request.app["pool"].acquire() as conn:
+    async with request.app[POOL_KEY].acquire() as conn:
         async with conn.transaction():
             pairing = await conn.fetchrow(
                 """UPDATE collector_pairing_codes SET used_at=now()
@@ -97,7 +100,7 @@ async def pair_device(request: web.Request) -> web.Response:
                    VALUES($1,$2,$3,$4,$5)""",
                 session_id, device_id, hash_secret(refresh), scopes, expires_at,
             )
-    access = issue_access_token(request.app["jwt_secret"], device_id, str(session_id), scopes)
+    access = issue_access_token(request.app[JWT_SECRET_KEY], device_id, str(session_id), scopes)
     return web.json_response({
         "access_token": access, "refresh_token": refresh,
         "token_type": "Bearer", "expires_in": ACCESS_TTL_SECONDS,
@@ -111,7 +114,7 @@ async def refresh_device(request: web.Request) -> web.Response:
     if not isinstance(old_refresh, str) or not 32 <= len(old_refresh) <= 256:
         raise web.HTTPUnauthorized(text="invalid refresh token")
     new_refresh = secrets.token_urlsafe(48)
-    async with request.app["pool"].acquire() as conn:
+    async with request.app[POOL_KEY].acquire() as conn:
         async with conn.transaction():
             session = await conn.fetchrow(
                 """SELECT session_id,device_id,scopes,expires_at,revoked_at
@@ -127,7 +130,7 @@ async def refresh_device(request: web.Request) -> web.Response:
                 session["session_id"], hash_secret(new_refresh),
             )
     access = issue_access_token(
-        request.app["jwt_secret"], session["device_id"],
+        request.app[JWT_SECRET_KEY], session["device_id"],
         str(session["session_id"]), list(session["scopes"]),
     )
     return web.json_response({
@@ -143,7 +146,7 @@ async def revoke_device(request: web.Request) -> web.Response:
     refresh = body.get("refresh_token")
     if not isinstance(refresh, str):
         raise web.HTTPBadRequest(text="refresh_token required")
-    async with request.app["pool"].acquire() as conn:
+    async with request.app[POOL_KEY].acquire() as conn:
         result = await conn.execute(
             """UPDATE collector_device_sessions SET revoked_at=now()
                WHERE refresh_token_hash=$1 AND revoked_at IS NULL""",
@@ -155,7 +158,7 @@ async def revoke_device(request: web.Request) -> web.Response:
 
 async def graph_cursor(request: web.Request) -> web.Response:
     await authenticate(request, "graph:read")
-    async with request.app["pool"].acquire() as conn:
+    async with request.app[POOL_KEY].acquire() as conn:
         cursor = await conn.fetchval("SELECT COALESCE(MAX(id),0) FROM collector_decoded_events")
     return web.json_response({"stream_cursor": int(cursor or 0)})
 
@@ -170,7 +173,7 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
     except ValueError:
         raise web.HTTPBadRequest(text="invalid limit")
     limit = max(1, min(limit, MAX_GRAPH_EDGES))
-    async with request.app["pool"].acquire() as conn:
+    async with request.app[POOL_KEY].acquire() as conn:
         entity = await conn.fetchrow(
             """SELECT entity_id,entity_kind,label,first_seen_at,last_seen_at
                FROM wallet_graph_nodes WHERE entity_id=$1""", entity_id
@@ -250,7 +253,7 @@ async def graph_stream(request: web.Request) -> web.StreamResponse:
             raise ValueError()
     except ValueError:
         raise web.HTTPBadRequest(text="after_id must be a non-negative integer")
-    slots = request.app["graph_stream_slots"]
+    slots = request.app[GRAPH_STREAM_SLOTS_KEY]
     try:
         await asyncio.wait_for(slots.acquire(), timeout=0.1)
     except asyncio.TimeoutError:
@@ -258,7 +261,7 @@ async def graph_stream(request: web.Request) -> web.StreamResponse:
     try:
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=16 * 1024, autoping=True)
         await ws.prepare(request)
-        pool = request.app["pool"]
+        pool = request.app[POOL_KEY]
         if cursor is None:
             async with pool.acquire() as conn:
                 cursor = int(await conn.fetchval("SELECT COALESCE(MAX(id),0) FROM collector_decoded_events") or 0)
@@ -314,7 +317,7 @@ async def create_lab_session(request: web.Request) -> web.Response:
     if body.get("consented_to_share") is not True:
         raise web.HTTPForbidden(text="explicit telemetry consent is required")
     session_id = uuid.uuid4()
-    async with request.app["pool"].acquire() as conn:
+    async with request.app[POOL_KEY].acquire() as conn:
         await conn.execute(
             """INSERT INTO lab_sessions
                (session_id,app_instance_id,started_at,mode,build_version,consented_to_share)
@@ -342,7 +345,7 @@ async def lab_events_socket(request: web.Request) -> web.StreamResponse:
         session_id = uuid.UUID(request.match_info["session_id"])
     except ValueError:
         raise web.HTTPBadRequest(text="invalid session_id")
-    session = await _owned_lab_session(request.app["pool"], session_id, claims["sub"])
+    session = await _owned_lab_session(request.app[POOL_KEY], session_id, claims["sub"])
     if (session is None or session["app_instance_id"] != claims["sub"]
             or not session["consented_to_share"] or session["ended_at"] is not None):
         raise web.HTTPForbidden(text="session unavailable or consent not active")
@@ -361,7 +364,7 @@ async def lab_events_socket(request: web.Request) -> web.StreamResponse:
                 if not isinstance(raw, dict):
                     raise ValueError("event message must be a JSON object")
                 event = validate_lab_event(raw)
-                async with request.app["pool"].acquire() as conn:
+                async with request.app[POOL_KEY].acquire() as conn:
                     async with conn.transaction():
                         locked = await conn.fetchrow(
                             """SELECT ended_at,consented_to_share FROM lab_sessions
@@ -411,7 +414,7 @@ async def lab_events_socket(request: web.Request) -> web.StreamResponse:
         elif message.type == WSMsgType.ERROR:
             break
     # A disconnected lab socket closes the consented session. A new run gets a new ID.
-    async with request.app["pool"].acquire() as conn:
+    async with request.app[POOL_KEY].acquire() as conn:
         await conn.execute(
             """UPDATE lab_sessions SET ended_at=COALESCE(ended_at,now())
                WHERE session_id=$1 AND app_instance_id=$2""",
@@ -427,7 +430,7 @@ async def end_lab_session(request: web.Request) -> web.Response:
         session_id = uuid.UUID(request.match_info["session_id"])
     except ValueError:
         raise web.HTTPBadRequest(text="invalid session_id")
-    async with request.app["pool"].acquire() as conn:
+    async with request.app[POOL_KEY].acquire() as conn:
         result = await conn.execute(
             """UPDATE lab_sessions SET ended_at=COALESCE(ended_at,now())
                WHERE session_id=$1 AND app_instance_id=$2 AND consented_to_share=TRUE""",
@@ -444,7 +447,7 @@ async def list_lab_events(request: web.Request) -> web.Response:
         limit = max(1, min(int(request.query.get("limit", "200")), MAX_LAB_PAGE))
     except (ValueError, TypeError):
         raise web.HTTPBadRequest(text="invalid session or pagination")
-    async with request.app["pool"].acquire() as conn:
+    async with request.app[POOL_KEY].acquire() as conn:
         session = await conn.fetchrow(
             "SELECT app_instance_id,consented_to_share FROM lab_sessions WHERE session_id=$1",
             session_id,
@@ -469,9 +472,9 @@ def create_app(pool: asyncpg.Pool, jwt_secret: str) -> web.Application:
     if len(jwt_secret.encode("utf-8")) < 32:
         raise ValueError("PUMPPILOT_JWT_SECRET must contain at least 32 bytes")
     app = web.Application(client_max_size=64 * 1024)
-    app["pool"] = pool
-    app["jwt_secret"] = jwt_secret
-    app["graph_stream_slots"] = asyncio.Semaphore(50)
+    app[POOL_KEY] = pool
+    app[JWT_SECRET_KEY] = jwt_secret
+    app[GRAPH_STREAM_SLOTS_KEY] = asyncio.Semaphore(50)
     app.router.add_get("/health", health)
     app.router.add_post("/v1/device/pair", pair_device)
     app.router.add_post("/v1/device/refresh", refresh_device)
