@@ -405,6 +405,22 @@ async def lab_events_socket(request: web.Request) -> web.StreamResponse:
     return ws
 
 
+
+async def end_lab_session(request: web.Request) -> web.Response:
+    claims = await authenticate(request, "lab:write")
+    try:
+        session_id = uuid.UUID(request.match_info["session_id"])
+    except ValueError:
+        raise web.HTTPBadRequest(text="invalid session_id")
+    async with request.app["pool"].acquire() as conn:
+        result = await conn.execute(
+            """UPDATE lab_sessions SET ended_at=COALESCE(ended_at,now())
+               WHERE session_id=$1 AND app_instance_id=$2 AND consented_to_share=TRUE""",
+            session_id, claims["sub"],
+        )
+    return web.json_response({"ended": result.endswith(" 1")})
+
+
 async def list_lab_events(request: web.Request) -> web.Response:
     claims = await authenticate(request, "lab:read")
     try:
@@ -449,6 +465,7 @@ def create_app(pool: asyncpg.Pool, jwt_secret: str) -> web.Application:
     app.router.add_get("/v1/graph/stream", graph_stream)
     app.router.add_post("/v1/lab/sessions", create_lab_session)
     app.router.add_get("/v1/lab/sessions/{session_id}/events", list_lab_events)
+    app.router.add_post("/v1/lab/sessions/{session_id}/end", end_lab_session)
     app.router.add_get("/v1/lab/sessions/{session_id}/ws", lab_events_socket)
     return app
 
