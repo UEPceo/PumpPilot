@@ -38,6 +38,10 @@ class Provider:
         return urlparse(self.ws_url).hostname or "configured-provider"
 
 
+def is_slot_regression(previous_slot: int, current_slot: int) -> bool:
+    return previous_slot > 0 and current_slot < previous_slot
+
+
 def load_providers() -> list[Provider]:
     providers = []
     for suffix in ("A", "B"):
@@ -108,7 +112,7 @@ async def update_heartbeat(pool: asyncpg.Pool, provider_id: str, slot: int) -> N
                 provider_id,
             )
             previous_slot = int(checkpoint["latest_seen_slot"]) if checkpoint else 0
-            regression = previous_slot > 0 and slot < previous_slot
+            regression = is_slot_regression(previous_slot, slot)
             if regression:
                 await conn.execute(
                     """INSERT INTO collector_integrity_alerts
