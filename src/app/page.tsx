@@ -22,7 +22,7 @@ export default function Home(){
  useEffect(()=>{
   const es=new EventSource('/api/launches');
   es.addEventListener('status',e=>setStatus(JSON.parse((e as MessageEvent).data)));
-  es.addEventListener('error',e=>{if(e instanceof MessageEvent&&e.data){try{setStatus({state:'error',message:JSON.parse(e.data).message})}catch{}}});
+  es.addEventListener('feed_error',e=>{try{setStatus({state:'error',message:JSON.parse((e as MessageEvent).data).message});es.close();}catch{}});
   es.addEventListener('token',e=>{const t=JSON.parse((e as MessageEvent).data) as Token;setTokens(old=>[t,...old.filter(x=>x.mint!==t.mint)].slice(0,60));});
   return()=>es.close();
  },[]);
