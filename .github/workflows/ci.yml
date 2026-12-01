@@ -1,27 +1,63 @@
 name: PumpPilot CI
+
 on:
   pull_request:
   push:
     branches: [main]
+
+# Keep only the newest CI run per PR/ref. Rapid commits must not leave a queue of
+# obsolete Android SDK/Gradle builds consuming runners.
+concurrency:
+  group: pumppilot-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
+
 jobs:
   engine-tests:
+    name: Rust engine tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Run risk engine tests
+      - name: Run risk engine unit tests
         working-directory: engine
         run: cargo test --locked
-  android-tests:
+
+  virtual-lab:
+    name: Headless virtual lab
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Execute deterministic scenarios without Android
+        working-directory: engine
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo run --locked --bin virtual_lab -- --repeat 3 | tee virtual-lab-report.txt
+      - name: Publish virtual lab report
+        uses: actions/upload-artifact@v4
+        with:
+          name: pumppilot-virtual-lab-report
+          path: engine/virtual-lab-report.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  android-tests:
+    name: Android unit tests and APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
@@ -30,4 +66,11 @@ jobs:
           gradle-version: '8.9'
       - name: Run Android unit tests and assemble APK
         working-directory: android
-        run: gradle testDebugUnitTest assembleDebug
+        run: gradle --no-daemon --stacktrace testDebugUnitTest assembleDebug
+      - name: Publish debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: pumppilot-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
