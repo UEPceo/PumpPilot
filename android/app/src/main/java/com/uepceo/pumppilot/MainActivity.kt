@@ -51,7 +51,7 @@ class MainActivity : ComponentActivity() {
 
 private enum class Tab { RADAR, MAP, LAB }
 
-private data class GraphUiEvent(val from:String,val to:String,val relation:String,val signature:String,val eventIndex:Int,val confidence:Float,val amount:Double?)
+private data class GraphUiEvent(val from:String,val to:String,val relation:String,val signature:String,val eventIndex:Int,val providerId:String,val slot:Long,val observedAtMs:Long,val confidence:Float,val amount:Double?)
 
 @Composable
 fun PumpPilotScreen() {
@@ -84,7 +84,7 @@ fun PumpPilotScreen() {
                                     try {
                                         val json=JSONObject(text)
                                         if(json.optString("type")=="wallet.graph.edge") {
-                                            val event=GraphUiEvent(json.getString("from"),json.getString("to"),json.getString("relation"),json.getString("signature"),json.optInt("event_index",0),json.optDouble("confidence",0.0).toFloat(),if(json.has("amount_quote")) json.optDouble("amount_quote") else null)
+                                            val event=GraphUiEvent(json.getString("from"),json.getString("to"),json.getString("relation"),json.getString("signature"),json.optInt("event_index",0),json.getString("provider_id"),json.getLong("slot"),json.getLong("observed_at_ms"),json.optDouble("confidence",0.0).toFloat(),if(json.has("amount_quote")) json.optDouble("amount_quote") else null)
                                             Handler(Looper.getMainLooper()).post {
                                                 if(graphEvents.none{it.signature==event.signature && it.eventIndex==event.eventIndex}) graphEvents=(graphEvents+event).takeLast(300)
                                                 status="Evento de grafo recibido · "+graphEvents.size+" relaciones"
@@ -171,7 +171,7 @@ private fun WalletMapScreen(events:List<GraphUiEvent>) {
         PanelCard {
             Text("RELACIONES RECIENTES", style=MaterialTheme.typography.titleSmall)
             events.takeLast(8).asReversed().forEach { e ->
-                Text("${e.from.take(10)} → ${e.to.take(10)} · ${e.relation} · conf. ${"%.2f".format(e.confidence)}",fontSize=11.sp)
+                Text("${e.from.take(10)} → ${e.to.take(10)} · ${e.relation} · slot ${e.slot} · ${e.providerId} · conf. ${"%.2f".format(e.confidence)}",fontSize=11.sp)
             }
         }
     } else {
