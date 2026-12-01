@@ -410,6 +410,13 @@ async def lab_events_socket(request: web.Request) -> web.StreamResponse:
                 await ws.send_json({"type": "error", "error": str(exc)[:160]})
         elif message.type == WSMsgType.ERROR:
             break
+    # A disconnected lab socket closes the consented session. A new run gets a new ID.
+    async with request.app["pool"].acquire() as conn:
+        await conn.execute(
+            """UPDATE lab_sessions SET ended_at=COALESCE(ended_at,now())
+               WHERE session_id=$1 AND app_instance_id=$2""",
+            session_id, claims["sub"],
+        )
     return ws
 
 
