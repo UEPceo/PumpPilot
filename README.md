@@ -33,3 +33,15 @@ El endpoint se configura con `PUMPPILOT_WS_URL`; el valor predeterminado apunta 
 Fail-closed ante datos críticos desconocidos, feeds obsoletos, autoridades activas, salida no verificable o límites excedidos. Nunca introducir seed phrases ni claves privadas. No usar con fondos reales. Consultar `docs/SECURITY.md`, `docs/ARCHITECTURE.md`, `docs/TRADING_PLAYBOOK.md`, `docs/TEST_PLAN.md` y `docs/IMPLEMENTATION_BACKLOG.md`.
 
 Una decisión local rápida no equivale a ejecución end-to-end en microsegundos. Ningún score garantiza rentabilidad ni capacidad de venta.
+
+
+## Persistent Solana collector (staging/research only)
+The separate Python worker in `collector/` subscribes to Pump and PumpSwap logs from two independent Solana RPC providers, persists raw notifications before decoding, fetches confirmed transactions, and resolves supported instructions against pinned official IDL snapshots. It writes decoded wallet/token relationships and evidence to PostgreSQL. It does not sign transactions or submit trades.
+
+Setup:
+```bash
+cp .env.collector.example .env
+# Configure PostgreSQL and two independent WSS/HTTPS provider pairs.
+docker compose -f docker-compose.collector.yml up --build -d
+```
+Migrations run at container startup. Never commit `.env` or provider credentials. This observer is not yet a production-ready trading feed: fork reconciliation, authoritative slot coverage, balance deltas, sell quotes and paper execution remain separate release gates.
