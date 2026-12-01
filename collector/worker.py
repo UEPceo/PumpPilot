@@ -204,7 +204,9 @@ def transaction_observed_at(transaction: dict) -> datetime | None:
 async def persist_decoded_event(
     pool: asyncpg.Pool, provider_id: str, signature: str, slot: int,
     observed_at: datetime | None, received_at: datetime, event: dict,
+    transaction: dict,
 ) -> bool:
+    balance_delta = extract_event_balance_deltas(transaction, event)
     actor = event["actor_wallet"]
     mint = event["mint"]
     relation = event["relation"]
@@ -264,6 +266,29 @@ async def persist_decoded_event(
                        last_seen_at=GREATEST(last_seen_at,$2) WHERE id=$1""",
                     edge["id"], evidence_time,
                 )
+            if balance_delta is not None:
+                await conn.execute(
+                    """INSERT INTO collector_event_balance_deltas
+                       (signature,slot,event_index,program_id,provider_id,actor_wallet,mint,relation,
+                        token_delta_raw,token_decimals,quote_mint,quote_delta_raw,quote_decimals,
+                        quote_delta_attribution,wallet_lamport_delta_raw,transaction_fee_lamports,
+                        actor_paid_fee_lamports,fee_payer_wallet,direction_consistent,
+                        quote_direction_consistent,balance_status,details,observed_at,received_at)
+                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,
+                              $18,$19,$20,$21,$22::jsonb,$23,$24)
+                       ON CONFLICT(signature,event_index,program_id) DO NOTHING""",
+                    signature, slot, event_index, event["program_id"], provider_id,
+                    actor, mint, relation, balance_delta["token_delta_raw"],
+                    balance_delta["token_decimals"], balance_delta["quote_mint"],
+                    balance_delta["quote_delta_raw"], balance_delta["quote_decimals"],
+                    balance_delta["quote_delta_attribution"],
+                    balance_delta["wallet_lamport_delta_raw"],
+                    balance_delta["transaction_fee_lamports"],
+                    balance_delta["actor_paid_fee_lamports"], balance_delta["fee_payer_wallet"],
+                    balance_delta["direction_consistent"], balance_delta["quote_direction_consistent"],
+                    balance_delta["balance_status"], json.dumps(balance_delta["details"]),
+                    observed_at, received_at,
+                )
             return True
 
 
@@ -298,7 +323,7 @@ async def decode_and_persist(
             for event in events:
                 await persist_decoded_event(
                     pool, provider.provider_id, signature, slot,
-                    observed_at, received_at, event,
+                    observed_at, received_at, event, transaction,
                 )
         except (KeyError, TypeError, ValueError, IndexError) as exc:
             LOG.exception("decode error provider=%s signature=%s", provider.provider_id, signature[:10])
