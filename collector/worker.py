@@ -1,0 +1,354 @@
+"""Persistent, paper-only Solana observation worker.
+
+Requires two independent RPC providers and a pre-applied PostgreSQL migration.
+Raw logs are durably inserted before getTransaction or instruction decoding.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import signal
+import socket
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from urllib.parse import urlparse
+
+import aiohttp
+import asyncpg
+import websockets
+
+from .decoder import DECODER_VERSION, decode_transaction, load_registry
+
+LOG = logging.getLogger("pumppilot.collector")
+COMMITMENT = os.getenv("COLLECTOR_COMMITMENT", "confirmed")
+MAX_HTTP_CONCURRENCY = int(os.getenv("COLLECTOR_MAX_HTTP_CONCURRENCY", "8"))
+HTTP_TIMEOUT_SECONDS = float(os.getenv("COLLECTOR_HTTP_TIMEOUT_SECONDS", "8"))
+RECONNECT_MAX_SECONDS = 30
+
+
+@dataclass(frozen=True)
+class Provider:
+    provider_id: str
+    ws_url: str
+    http_url: str
+
+    @property
+    def label(self) -> str:
+        return urlparse(self.ws_url).hostname or "configured-provider"
+
+
+def load_providers() -> list[Provider]:
+    providers = []
+    for suffix in ("A", "B"):
+        ws_url = os.getenv(f"SOLANA_PROVIDER_{suffix}_WS", "").strip()
+        http_url = os.getenv(f"SOLANA_PROVIDER_{suffix}_HTTP", "").strip()
+        if not ws_url and not http_url:
+            continue
+        if not ws_url.startswith("wss://") or not http_url.startswith("https://"):
+            raise RuntimeError(f"Provider {suffix} must use WSS and HTTPS endpoints")
+        provider_id = os.getenv(f"SOLANA_PROVIDER_{suffix}_ID", f"solana-{suffix.lower()}").strip()
+        if not provider_id:
+            raise RuntimeError(f"Provider {suffix} ID is empty")
+        providers.append(Provider(provider_id, ws_url, http_url))
+    if len(providers) != 2:
+        raise RuntimeError("Exactly two independently configured Solana providers are required")
+    ws_hosts = {urlparse(p.ws_url).hostname for p in providers}
+    http_hosts = {urlparse(p.http_url).hostname for p in providers}
+    if len(ws_hosts) != 2 or len(http_hosts) != 2:
+        raise RuntimeError("Provider A and B must use different WSS and HTTPS hostnames")
+    if providers[0].provider_id == providers[1].provider_id:
+        raise RuntimeError("Provider IDs must be unique")
+    return providers
+
+
+async def register_provider(pool: asyncpg.Pool, provider: Provider) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """INSERT INTO collector_feeds(provider_id, endpoint_label, enabled)
+               VALUES($1,$2,TRUE)
+               ON CONFLICT(provider_id) DO UPDATE SET
+                 endpoint_label=EXCLUDED.endpoint_label, enabled=TRUE, updated_at=now()""",
+            provider.provider_id, provider.label,
+        )
+        await conn.execute(
+            """INSERT INTO collector_provider_checkpoints(provider_id)
+               VALUES($1) ON CONFLICT(provider_id) DO NOTHING""",
+            provider.provider_id,
+        )
+
+
+async def update_heartbeat(pool: asyncpg.Pool, provider_id: str, slot: int) -> None:
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(
+                """UPDATE collector_feeds SET last_heartbeat_at=now(),
+                   last_slot=GREATEST(COALESCE(last_slot,0),$2),
+                   last_error=NULL, updated_at=now() WHERE provider_id=$1""",
+                provider_id, slot,
+            )
+            await conn.execute(
+                """UPDATE collector_provider_checkpoints SET
+                   latest_seen_slot=GREATEST(latest_seen_slot,$2),
+                   last_notification_at=now(), updated_at=now()
+                   WHERE provider_id=$1""",
+                provider_id, slot,
+            )
+
+
+async def store_raw_notification(
+    pool: asyncpg.Pool, provider_id: str, signature: str, slot: int,
+    program_id: str, payload: dict,
+) -> int | None:
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """INSERT INTO collector_raw_notifications
+               (provider_id,signature,slot,program_id,raw_payload)
+               VALUES($1,$2,$3,$4,$5::jsonb)
+               ON CONFLICT(provider_id,signature,program_id) DO NOTHING
+               RETURNING id""",
+            provider_id, signature, slot, program_id, json.dumps(payload),
+        )
+        return int(row["id"]) if row else None
+
+
+async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, signature: str):
+    request = {
+        "jsonrpc": "2.0", "id": 1, "method": "getTransaction",
+        "params": [signature, {
+            "encoding": "json", "commitment": COMMITMENT,
+            "maxSupportedTransactionVersion": 0,
+        }],
+    }
+    for attempt in range(4):
+        try:
+            async with session.post(provider.http_url, json=request) as response:
+                if response.status == 429 or response.status >= 500:
+                    raise RuntimeError(f"transient RPC HTTP {response.status}")
+                response.raise_for_status()
+                body = await response.json(content_type=None)
+                if body.get("error"):
+                    raise RuntimeError("RPC getTransaction returned an error")
+                return body.get("result")
+        except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as exc:
+            if attempt == 3:
+                LOG.warning("getTransaction failed provider=%s signature=%s type=%s",
+                            provider.provider_id, signature[:10], type(exc).__name__)
+                return None
+            await asyncio.sleep(min(0.5 * (2 ** attempt), 4))
+    return None
+
+
+def transaction_observed_at(transaction: dict) -> datetime | None:
+    result = transaction.get("result") or transaction
+    block_time = result.get("blockTime")
+    if isinstance(block_time, (int, float)) and block_time > 0:
+        return datetime.fromtimestamp(block_time, tz=timezone.utc)
+    return None
+
+
+async def persist_decoded_event(
+    pool: asyncpg.Pool, provider_id: str, signature: str, slot: int,
+    observed_at: datetime | None, received_at: datetime, event: dict,
+) -> bool:
+    actor = event["actor_wallet"]
+    mint = event["mint"]
+    relation = event["relation"]
+    event_index = event["event_index"]
+    evidence_time = observed_at or received_at
+    note = "IDL instruction; blockTime unavailable, receive time used" if observed_at is None else "IDL instruction decoded from confirmed transaction"
+    confidence = 0.90 if observed_at is None else 0.98
+
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            decoded = await conn.fetchrow(
+                """INSERT INTO collector_decoded_events
+                   (signature,slot,event_index,program_id,instruction_name,relation,
+                    actor_wallet,mint,provider_id,observed_at,received_at,decoder_version,account_map)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb)
+                   ON CONFLICT(signature,event_index,program_id) DO NOTHING
+                   RETURNING id""",
+                signature, slot, event_index, event["program_id"], event["instruction_name"],
+                relation, actor, mint, provider_id, observed_at, received_at,
+                event["decoder_version"], json.dumps(event["account_map"]),
+            )
+            if not decoded:
+                return False
+
+            for entity_id, kind in ((actor, "wallet"), (mint, "token")):
+                await conn.execute(
+                    """INSERT INTO wallet_graph_nodes
+                       (entity_id,entity_kind,label,first_seen_at,last_seen_at,label_source)
+                       VALUES($1,$2,$1,$3,$3,'solana-idl')
+                       ON CONFLICT(entity_id) DO UPDATE SET
+                         last_seen_at=GREATEST(wallet_graph_nodes.last_seen_at,EXCLUDED.last_seen_at),
+                         updated_at=now()""",
+                    entity_id, kind, evidence_time,
+                )
+            edge = await conn.fetchrow(
+                """INSERT INTO wallet_graph_edges
+                   (from_entity_id,to_entity_id,relation,first_seen_at,last_seen_at,event_count,confidence)
+                   VALUES($1,$2,$3,$4,$4,0,$5)
+                   ON CONFLICT(from_entity_id,to_entity_id,relation) DO UPDATE SET
+                     last_seen_at=GREATEST(wallet_graph_edges.last_seen_at,EXCLUDED.last_seen_at),
+                     confidence=GREATEST(wallet_graph_edges.confidence,EXCLUDED.confidence)
+                   RETURNING id""",
+                actor, mint, relation, evidence_time, confidence,
+            )
+            evidence = await conn.fetchrow(
+                """INSERT INTO wallet_graph_evidence
+                   (edge_id,provider_id,signature,slot,event_index,observed_at,confidence,note)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+                   ON CONFLICT(signature,event_index) DO NOTHING
+                   RETURNING id""",
+                edge["id"], provider_id, signature, slot, event_index,
+                evidence_time, confidence, note,
+            )
+            if evidence:
+                await conn.execute(
+                    """UPDATE wallet_graph_edges SET event_count=event_count+1,
+                       last_seen_at=GREATEST(last_seen_at,$2) WHERE id=$1""",
+                    edge["id"], evidence_time,
+                )
+            return True
+
+
+async def decode_and_persist(
+    pool: asyncpg.Pool, session: aiohttp.ClientSession, provider: Provider,
+    raw_id: int, signature: str, slot: int, received_at: datetime,
+    registry: dict,
+) -> None:
+    transaction = await fetch_transaction(session, provider, signature)
+    if transaction is None:
+        status = "transaction_unavailable"
+        events = []
+        observed_at = None
+    elif (transaction.get("meta") or {}).get("err") is not None:
+        status = "failed_transaction"
+        events = []
+        observed_at = transaction_observed_at(transaction)
+    else:
+        observed_at = transaction_observed_at(transaction)
+        try:
+            events = decode_transaction(transaction, registry)
+            status = "decoded" if events else "no_matching_instruction"
+            for event in events:
+                await persist_decoded_event(
+                    pool, provider.provider_id, signature, slot,
+                    observed_at, received_at, event,
+                )
+        except (KeyError, TypeError, ValueError, IndexError) as exc:
+            LOG.exception("decode error provider=%s signature=%s", provider.provider_id, signature[:10])
+            status = "decode_error"
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """UPDATE collector_raw_notifications SET decode_status=$2,
+               decoder_version=$3 WHERE id=$1""",
+            raw_id, status, DECODER_VERSION,
+        )
+
+
+async def consume_provider(
+    pool: asyncpg.Pool, provider: Provider, registry: dict,
+    http_session: aiohttp.ClientSession, semaphore: asyncio.Semaphore,
+) -> None:
+    program_ids = sorted({entry["program_id"] for entry in registry.values()})
+    delay = 1
+    while True:
+        try:
+            async with websockets.connect(
+                provider.ws_url, open_timeout=10, close_timeout=5,
+                ping_interval=20, ping_timeout=20, max_size=2**20, max_queue=2048,
+            ) as websocket:
+                LOG.info("connected provider=%s host=%s", provider.provider_id, provider.label)
+                request_to_program = {}
+                for request_id, program_id in enumerate(program_ids, start=1):
+                    request_to_program[request_id] = program_id
+                    await websocket.send(json.dumps({
+                        "jsonrpc": "2.0", "id": request_id, "method": "logsSubscribe",
+                        "params": [{"mentions": [program_id]}, {"commitment": COMMITMENT}],
+                    }))
+                pending = set(request_to_program)
+                subscription_to_program = {}
+                while pending:
+                    message = json.loads(await asyncio.wait_for(websocket.recv(), timeout=15))
+                    if "id" in message and message["id"] in pending:
+                        request_id = message["id"]
+                        if "error" in message:
+                            raise RuntimeError("logsSubscribe rejected by provider")
+                        subscription_to_program[int(message["result"])] = request_to_program[request_id]
+                        pending.remove(request_id)
+                delay = 1
+                async for raw_message in websocket:
+                    message = json.loads(raw_message)
+                    if message.get("method") != "logsNotification":
+                        continue
+                    params = message.get("params") or {}
+                    subscription_id = params.get("subscription")
+                    program_id = subscription_to_program.get(subscription_id)
+                    result = params.get("result") or {}
+                    context = result.get("context") or {}
+                    value = result.get("value") or {}
+                    signature = value.get("signature")
+                    slot = context.get("slot")
+                    if not program_id or not isinstance(signature, str) or not isinstance(slot, int):
+                        continue
+                    received_at = datetime.now(timezone.utc)
+                    await update_heartbeat(pool, provider.provider_id, slot)
+                    raw_id = await store_raw_notification(
+                        pool, provider.provider_id, signature, slot,
+                        program_id, message,
+                    )
+                    if raw_id is None:
+                        continue
+                    # Persist raw first. Transaction lookup/decoding is bounded and downstream.
+                    async with semaphore:
+                        await decode_and_persist(
+                            pool, http_session, provider, raw_id,
+                            signature, slot, received_at, registry,
+                        )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOG.warning("provider disconnected id=%s host=%s error_type=%s retry_in=%ss",
+                        provider.provider_id, provider.label, type(exc).__name__, delay)
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    "UPDATE collector_feeds SET last_error=$2, updated_at=now() WHERE provider_id=$1",
+                    provider.provider_id, type(exc).__name__,
+                )
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, RECONNECT_MAX_SECONDS)
+
+
+async def main() -> None:
+    logging.basicConfig(
+        level=os.getenv("LOG_LEVEL", "INFO"),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    database_url = os.getenv("DATABASE_URL", "").strip()
+    if not database_url:
+        raise RuntimeError("DATABASE_URL is required")
+    providers = load_providers()
+    registry = load_registry()
+    pool = await asyncpg.create_pool(database_url, min_size=2, max_size=12, command_timeout=10)
+    for provider in providers:
+        await register_provider(pool, provider)
+    timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
+    connector = aiohttp.TCPConnector(limit=MAX_HTTP_CONCURRENCY, ttl_dns_cache=300)
+    semaphore = asyncio.Semaphore(MAX_HTTP_CONCURRENCY)
+    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+        tasks = [asyncio.create_task(consume_provider(pool, p, registry, session, semaphore))
+                 for p in providers]
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await pool.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
