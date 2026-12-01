@@ -35,15 +35,17 @@ private val Muted = Color(0xFF94A3B8)
 private val Danger = Color(0xFFFF647C)
 private val Good = Color(0xFF54D6A0)
 
-class FeedRepository(private val url: String, private val client: OkHttpClient = OkHttpClient.Builder()
+class FeedRepository(private val apiBaseUrl: String, private val client: OkHttpClient = OkHttpClient.Builder()
     .connectTimeout(5, TimeUnit.SECONDS).readTimeout(0, TimeUnit.MILLISECONDS)
     .pingInterval(15, TimeUnit.SECONDS).build()) {
     private var socket: WebSocket? = null
-    fun connect(listener: WebSocketListener, bearerToken: String?): Boolean {
-        if (!url.startsWith("wss://") || url.contains(".invalid/")) return false
+    fun connect(listener: WebSocketListener, bearerToken: String?, afterId: Long): Boolean {
+        if (!apiBaseUrl.startsWith("https://") || apiBaseUrl.contains(".invalid")) return false
         if (bearerToken.isNullOrBlank() || bearerToken.length > 4096 || bearerToken.any { it.isWhitespace() }) return false
+        if (afterId < 0) return false
+        val url = apiBaseUrl.trimEnd('/').replaceFirst("https://", "wss://") + "/v1/graph/stream?after_id=" + afterId
         val request = Request.Builder().url(url)
-            .header("Authorization", "Bearer ${bearerToken}")
+            .header("Authorization", "Bearer " + bearerToken)
             .build()
         socket = client.newWebSocket(request, listener)
         return true
@@ -63,7 +65,7 @@ private data class GraphUiEvent(val from:String,val to:String,val relation:Strin
 
 @Composable
 fun PumpPilotScreen() {
-    val repository = remember { FeedRepository(BuildConfig.PUMPPILOT_WS_URL) }
+    val repository = remember { FeedRepository(BuildConfig.PUMPPILOT_API_URL) }
     var tab by remember { mutableStateOf(Tab.RADAR) }
     var running by remember { mutableStateOf(false) }
     var connected by remember { mutableStateOf(false) }
