@@ -176,6 +176,10 @@ fun PumpPilotScreen() {
                 val listener = object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
                         Handler(Looper.getMainLooper()).post {
+                            if (labSessionId != sessionId) {
+                                webSocket.close(1000, "stale_lab_session")
+                                return@post
+                            }
                             labSocket = webSocket
                             labConnected = true
                             labRelayStatus = "Sesión compartida activa · " + sessionId
@@ -201,10 +205,10 @@ fun PumpPilotScreen() {
                     }
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                         Handler(Looper.getMainLooper()).post {
-                            labConnected = false
-                            labSocket = null
-                            labRelayStatus = "Relay desconectado: " + (t.message ?: "error")
                             if (labSessionId == sessionId) {
+                                labConnected = false
+                                if (labSocket === webSocket) labSocket = null
+                                labRelayStatus = "Relay desconectado: " + (t.message ?: "error")
                                 labSessionId = null
                                 scope.launch {
                                     try {
@@ -219,9 +223,9 @@ fun PumpPilotScreen() {
                     }
                     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                         Handler(Looper.getMainLooper()).post {
-                            labConnected = false
-                            labSocket = null
                             if (labSessionId == sessionId) {
+                                labConnected = false
+                                if (labSocket === webSocket) labSocket = null
                                 labRelayStatus = "Sesión compartida cerrada."
                                 labSessionId = null
                                 scope.launch {
