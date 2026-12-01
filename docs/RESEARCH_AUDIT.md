@@ -59,3 +59,5 @@ Se inspeccionaron README, documentación de diseño/protocolo y código principa
 - Corrected the Rust module declarations that previously contained literal escape characters.
 - Android WebSocket test fixtures now use an anonymous concrete subclass of `WebSocketListener`.
 - The branch inherits the pinned Android SDK package setup from the foundation PR.
+
+- The research branch was reconciled with the updated Android foundation branch before this validation run.
