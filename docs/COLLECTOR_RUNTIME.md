@@ -65,13 +65,15 @@ A separate long-running aiohttp API service exposes read-only graph queries and 
 ### API routes
 - `GET /health`: database liveness.
 - `POST /v1/device/pair`, `POST /v1/device/refresh`, `POST /v1/device/revoke`.
+- `GET /v1/graph/cursor`: current decoded-event cursor for stream bootstrap.
 - `GET /v1/graph/neighborhood?entity_id=<base58>&limit=50`: one-hop read-only graph plus evidence provenance and a race-safe `stream_cursor`.
 - `GET /v1/graph/stream?after_id=<cursor>`: authenticated WSS stream of newly persisted graph edges, polled from the decoded-event table and replay-safe by monotonic event ID.
 - `POST /v1/lab/sessions`: creates a session only when `consented_to_share=true`.
+- `POST /v1/lab/sessions/{id}/end`: explicitly terminates an owned session.
 - `GET /v1/lab/sessions/{id}/ws`: authenticated WSS event intake with sequence acknowledgements and idempotent retry.
 - `GET /v1/lab/sessions/{id}/events`: paginated session history.
 
-Lab event payloads are size-limited, have an allowlist of event types, require timezone-aware timestamps and contiguous sequence numbers, and reject credential-like field names. The API never accepts private keys, seed phrases, access tokens or refresh tokens as telemetry.
+Lab event payloads are size-limited, have an allowlist of event types, require timezone-aware timestamps and contiguous sequence numbers, and reject credential-like field names. The server closes the session when the WSS connection disconnects; a new run receives a new session ID. The API never accepts private keys, seed phrases, access tokens or refresh tokens as telemetry.
 
 ### Network deployment
 The compose API port is bound to `127.0.0.1:8080`; place a TLS-terminating reverse proxy in front of it for remote Android clients and WSS. Do not expose the plain HTTP port publicly. Apply migrations with the PostgreSQL advisory lock so worker and API startup cannot race.
