@@ -28,6 +28,42 @@ def b58decode(value: str) -> bytes:
     return b"\\x00" * (len(value) - len(value.lstrip("1"))) + raw
 
 
+def b58encode(raw: bytes) -> str:
+    alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    zeros = len(raw) - len(raw.lstrip(b"\\x00"))
+    number = int.from_bytes(raw, "big")
+    encoded = ""
+    while number:
+        number, remainder = divmod(number, 58)
+        encoded = alphabet[remainder] + encoded
+    return "1" * zeros + encoded
+
+
+def _read_borsh_string(data: bytes, offset: int) -> int:
+    if offset + 4 > len(data):
+        raise ValueError("truncated Borsh string length")
+    length = int.from_bytes(data[offset:offset + 4], "little")
+    end = offset + 4 + length
+    if end > len(data):
+        raise ValueError("truncated Borsh string")
+    data[offset + 4:end].decode("utf-8")
+    return end
+
+
+def _create_creator_argument(instruction_data: bytes, definition: dict[str, Any]) -> str:
+    """Read create(name,symbol,uri,creator) according to the pinned Pump IDL."""
+    args = definition.get("args") or []
+    if [arg.get("name") for arg in args] != ["name", "symbol", "uri", "creator"]:
+        raise ValueError("unexpected create argument layout")
+    offset = 8
+    for _ in ("name", "symbol", "uri"):
+        offset = _read_borsh_string(instruction_data, offset)
+    creator = instruction_data[offset:offset + 32]
+    if len(creator) != 32:
+        raise ValueError("truncated creator public key")
+    return b58encode(creator)
+
+
 def load_registry(directory: Path | None = None) -> dict[str, dict[str, Any]]:
     root = directory or Path(__file__).with_name("idl")
     registry: dict[str, dict[str, Any]] = {}
@@ -40,6 +76,7 @@ def load_registry(directory: Path | None = None) -> dict[str, dict[str, Any]]:
                 "program_id": program_id,
                 "name": instruction["name"],
                 "accounts": instruction["accounts"],
+                "args": instruction.get("args", []),
             }
     return registry
 
@@ -59,17 +96,22 @@ def _account_keys(transaction: dict[str, Any]) -> list[str]:
 
 
 def _instructions(transaction: dict[str, Any]):
+    """Flatten outer and CPI instructions in execution order."""
     result = transaction.get("result") or transaction
     tx = result.get("transaction") or {}
     message = tx.get("message") or {}
     meta = result.get("meta") or {}
+    inner_by_outer = {
+        group.get("index"): group.get("instructions") or []
+        for group in (meta.get("innerInstructions") or [])
+        if isinstance(group.get("index"), int)
+    }
     ordinal = 0
-    for instruction in message.get("instructions") or []:
+    for outer_index, instruction in enumerate(message.get("instructions") or []):
         yield ordinal, instruction
         ordinal += 1
-    for group in meta.get("innerInstructions") or []:
-        for instruction in group.get("instructions") or []:
-            yield ordinal, instruction
+        for inner in inner_by_outer.get(outer_index, []):
+            yield ordinal, inner
             ordinal += 1
 
 
@@ -118,10 +160,16 @@ def decode_transaction(transaction: dict[str, Any], registry: dict[str, dict[str
                 account_map[account_name] = keys[account_index]
             elif isinstance(account_index, str):
                 account_map[account_name] = account_index
-        actor_key = "user"
         mint_key = "mint" if name == "create" else ("mint" if "mint" in account_map else "base_mint")
-        actor = account_map.get(actor_key)
         mint = account_map.get(mint_key)
+        if name == "create":
+            try:
+                actor = _create_creator_argument(raw, definition)
+            except (ValueError, UnicodeDecodeError):
+                continue
+            account_map["creator_argument"] = actor
+        else:
+            actor = account_map.get("user")
         if not actor or not mint:
             continue
         events.append({
