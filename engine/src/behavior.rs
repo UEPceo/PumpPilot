@@ -183,6 +183,24 @@ pub struct TraderProfile {
     pub cohort: TraderCohort,
 }
 
+/// Combined gate used by strategy orchestration. A pass means paper-review eligibility only.
+#[derive(Clone, Debug)]
+pub struct CombinedAssessment {
+    pub market: crate::Assessment,
+    pub behaviour: LaunchBehaviourAssessment,
+    pub eligible_for_paper_review: bool,
+}
+
+pub fn assess_with_behaviour(
+    snapshot: &crate::TokenSnapshot,
+    behaviour: &LaunchBehaviour,
+) -> CombinedAssessment {
+    let market = crate::assess(snapshot);
+    let behaviour = assess_launch_behaviour(behaviour);
+    let eligible_for_paper_review = market.accepted && behaviour.eligible_for_paper_review;
+    CombinedAssessment { market, behaviour, eligible_for_paper_review }
+}
+
 /// Build a cohort only from fully closed positions. This prevents open-position
 /// mark-to-market and win-rate-only leaderboards from masquerading as realized skill.
 pub fn profile_trader(trades: &[ClosedTradePnl]) -> Option<TraderProfile> {
@@ -260,6 +278,21 @@ mod tests {
         let a = assess_launch_behaviour(&complete_launch());
         assert!(a.eligible_for_paper_review);
         assert_eq!(a.data_coverage_pct, 100);
+    }
+    #[test] fn combined_gate_requires_market_and_behaviour_pass() {
+        let snapshot = crate::TokenSnapshot {
+            age_seconds: 90, liquidity_sol: Some(50.0), market_cap_sol: Some(500.0),
+            mint_authority_active: Some(false), freeze_authority_active: Some(false),
+            top10_holder_pct: Some(20.0), creator_rug_rate: Some(0.0),
+            buy_sell_ratio: Some(1.0), volume_5m_sol: Some(10.0),
+            volume_1h_sol: Some(100.0), source_lag_ms: 100,
+        };
+        let pass = assess_with_behaviour(&snapshot, &complete_launch());
+        assert!(pass.eligible_for_paper_review);
+        let mut bad = complete_launch(); bad.creator_sold_within_60s = Some(true);
+        assert!(!assess_with_behaviour(&snapshot, &bad).eligible_for_paper_review);
+        let mut stale = snapshot.clone(); stale.source_lag_ms = 3000;
+        assert!(!assess_with_behaviour(&stale, &complete_launch()).eligible_for_paper_review);
     }
     #[test] fn feed_gap_is_hard_block() {
         let mut x = complete_launch(); x.feed_gap_detected = true;
