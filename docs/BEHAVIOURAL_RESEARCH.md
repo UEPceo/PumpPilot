@@ -122,6 +122,11 @@ El hostname se conserva para análisis segmentado, pero no suma puntos de confia
 
 ## 4. Integración de repositorios externos
 
+La extracción de código propia se mantiene acotada y sin dependencias externas:
+- `launch_features.rs`: contador causal de lanzamientos previos del creador y normalización de hostname descriptiva.
+- `event_replay.rs`: deduplicación entre feeds por firma/evento, orden de replay por slot/índice de transacción/evento, detección de slots ausentes, latencia de ingestión y control de drift de checkpoints.
+- `behavior.rs`: evaluación de comportamiento del lanzamiento, cohortes de wallets con PnL realizado y puerta combinada con el filtro de mercado existente.
+
 ### windowopner/pumpfun-trial-1
 Reutilizar como referencia conceptual el colector, cobertura de slots, ordenación de eventos, reconstrucción de bonding curve, replay y simulación de costes. No copiar su estrategia de sniper: el resultado publicado fue negativo. Verificar el modelo contra el programa e IDL actuales antes de usarlo.
 
