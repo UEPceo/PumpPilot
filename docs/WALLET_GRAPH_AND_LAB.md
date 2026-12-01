@@ -21,6 +21,26 @@ The Android Laboratory tab currently runs deterministic local synthetic scenario
 ### Shared telemetry protocol (backend work still required)
 Transport: authenticated WSS only. Each session has a random UUID, short-lived scoped bearer token, build version, sequence counter and explicit user consent. Never send seed phrases, private keys, signing material, RPC credentials or account secrets.
 
+The Android graph subscriber currently accepts the following WSS server event envelope (one JSON object per text frame):
+
+```json
+{
+  "type": "wallet.graph.edge",
+  "from": "wallet:...",
+  "to": "token:...",
+  "relation": "bought",
+  "signature": "...",
+  "event_index": 0,
+  "provider_id": "geyser-primary",
+  "slot": 123456,
+  "observed_at_ms": 1790000000000,
+  "confidence": 0.98,
+  "amount_quote": 0.25
+}
+```
+
+The client deduplicates by signature/event index and caps its in-memory view at 300 events. A production graph must query history from the backend; the mobile list is not the authoritative ledger.
+
 Client messages:
 - `lab.session.start`: session id, build version, mode (`synthetic` or `paper_replay`), consent flag.
 - `lab.event`: monotonically increasing sequence, event type, timestamp, scenario, sanitized payload.
