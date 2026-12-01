@@ -594,10 +594,19 @@ private fun WalletMapScreen(
 }
 
 @Composable
-private fun VirtualLabScreen() {
+private fun VirtualLabScreen(
+    hasSession: Boolean,
+    relayConnected: Boolean,
+    relayStatus: String,
+    sharedSessionId: String?,
+    onStartSharing: () -> Unit,
+    onStopSharing: () -> Unit,
+    onScenarioSelected: (String, String, Boolean) -> Unit,
+) {
     val context=LocalContext.current
     val sessionId=remember { java.util.UUID.randomUUID().toString() }
     val startedAtMs=remember { System.currentTimeMillis() }
+    var consent by remember { mutableStateOf(false) }
     var selections by remember { mutableIntStateOf(0) }
     var riskExpected by remember { mutableIntStateOf(0) }
     var selected by remember { mutableStateOf("Sin escenario seleccionado") }
@@ -621,7 +630,28 @@ private fun VirtualLabScreen() {
     PanelCard {
         Text("LABORATORIO VIRTUAL", style=MaterialTheme.typography.titleMedium, color=Cyan)
         Text("CATÁLOGO LOCAL · SIN TRANSACCIONES", color=Muted, fontSize=12.sp)
-        Text("Esta pestaña permite revisar escenarios. No ejecuta el motor Rust ni valida resultados en el teléfono. El runner headless de GitHub Actions ejecuta las pruebas reales sin móvil.")
+        Text("Las pruebas del motor Rust se ejecutan en CI sin abrir el móvil. Esta pantalla permite explorar escenarios y, si lo autorizas, compartir telemetría de la sesión.")
+    }
+    PanelCard {
+        Text("RELAY DE SESIÓN", style=MaterialTheme.typography.titleSmall, color=Cyan)
+        Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
+            Checkbox(checked=consent,onCheckedChange={consent=it})
+            Text("Acepto compartir eventos de esta sesión con el servidor PumpPilot.")
+        }
+        Text("Solo se envían selecciones de escenarios, marcas de tiempo y estado del relay. No se envían claves, frases semilla ni credenciales.", color=Muted, fontSize=12.sp)
+        Text(relayStatus, color=if(relayConnected) Good else Muted, fontSize=12.sp)
+        if(sharedSessionId!=null) Text("Sesión: "+sharedSessionId, fontSize=11.sp)
+        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick=onStartSharing,
+                enabled=consent && hasSession && sharedSessionId==null,
+            ) { Text("INICIAR COMPARTICIÓN") }
+            OutlinedButton(
+                onClick=onStopSharing,
+                enabled=sharedSessionId!=null,
+            ) { Text("DETENER") }
+        }
+        if(!hasSession) Text("Primero vincula el dispositivo en la pestaña Radar.", color=Muted, fontSize=11.sp)
     }
     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
         Metric("SELECCIONES",selections.toString(),Modifier.weight(1f))
@@ -637,6 +667,7 @@ private fun VirtualLabScreen() {
                 selected=scenario.name+" — "+scenario.expected
                 log.add(0,"#"+selections+" · "+scenario.name+" · "+(if(scenario.dangerous) "RIESGO ESPERADO" else "REFERENCIA"))
                 if(log.size>12) log.removeAt(log.lastIndex)
+                onScenarioSelected(scenario.name,scenario.expected,scenario.dangerous)
             },modifier=Modifier.fillMaxWidth()) { Text("VER ESCENARIO · "+scenario.name) }
         }
     }
@@ -653,6 +684,7 @@ private fun VirtualLabScreen() {
             val report=JSONObject()
                 .put("schema_version",1)
                 .put("session_id",sessionId)
+                .put("shared_session_id",sharedSessionId)
                 .put("mode","synthetic")
                 .put("started_at_ms",startedAtMs)
                 .put("generated_at_ms",System.currentTimeMillis())
