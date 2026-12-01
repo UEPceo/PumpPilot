@@ -32,7 +32,8 @@ Updated: 1 December 2026. This is the working checklist for the PumpPilot resear
 - [ ] Migrate graph/lab SQL schema into PostgreSQL with retention and access controls.
 - [ ] Implement lab session-token issuance, authenticated WSS relay, sequence acknowledgements, dedupe and telemetry storage.
 - [ ] Bind app lab scenarios to actual Rust engine via backend; add paper replay and result export.
-- [ ] Add consented session sharing/export for external analysis. ChatGPT cannot directly attach to Android background runtime.
+- [x] Add manual JSON session report sharing from Android Lab through the system share sheet.
+- [ ] Add authenticated, consented session relay/export for external analysis. ChatGPT cannot directly attach to Android background runtime.
 
 ### P0 — Live data collection and correctness
 - [ ] Select and provision at least two independent Solana data sources (for example Yellowstone/Geyser plus a separate RPC or stream provider); document provider terms, rate limits and data guarantees.
