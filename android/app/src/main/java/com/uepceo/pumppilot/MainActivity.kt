@@ -239,10 +239,11 @@ fun PumpPilotScreen() {
                 labConnected = false
                 labSocket = null
                 labSessionId = null
-                if (pendingSessionId != null) {
+                val cleanupSessionId = pendingSessionId
+                if (cleanupSessionId != null) {
                     withContext(Dispatchers.IO) {
                         val fresh = sessionManager.currentAccessToken()
-                        if (fresh != null) sessionManager.endLabSession(pendingSessionId, fresh)
+                        if (fresh != null) sessionManager.endLabSession(cleanupSessionId, fresh)
                     }
                 }
                 labRelayStatus = "No se pudo iniciar el relay: " + (error.message ?: "error").take(120)
@@ -257,7 +258,7 @@ fun PumpPilotScreen() {
         labSocket = null
         labConnected = false
         labSessionId = null
-        if (!queued && sessionId != null) {
+        if (sessionId != null) {
             scope.launch {
                 withContext(Dispatchers.IO) {
                     val token = sessionManager.currentAccessToken()
