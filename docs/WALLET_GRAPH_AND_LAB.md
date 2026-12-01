@@ -16,7 +16,7 @@ Every edge observation must retain provider, signature, slot, event index, obser
 
 ## Virtual Lab
 
-The Android Laboratory tab currently runs deterministic local synthetic scenarios and records counts/results in app memory. Scenarios: organic launch, creator dump, liquidity removal, coordinated related-wallet selling, feed gap, and unavailable sell route. The Rust `lab::run_scenario` exercises the same rug-pull assessor and asserts expected block/pass outcomes.
+The Android Laboratory tab currently runs clearly labelled local synthetic scenarios, records counts/results in app memory and can share a JSON session report through the Android share sheet. This provides a manual route to attach a test report to a ChatGPT conversation; it is not unattended live access. Scenarios: organic launch, creator dump, liquidity removal, coordinated related-wallet selling, feed gap, and unavailable sell route. The Rust `lab::run_scenario` exercises the same rug-pull assessor and asserts expected block/pass outcomes.
 
 ### Shared telemetry protocol (backend work still required)
 Transport: authenticated WSS only. Each session has a random UUID, short-lived scoped bearer token, build version, sequence counter and explicit user consent. Never send seed phrases, private keys, signing material, RPC credentials or account secrets.
@@ -64,7 +64,7 @@ Not implemented yet:
 - Graph API/query service, authenticated push and graph persistence migration.
 - Real graph canvas layout, filtering, wallet detail drill-down and graph performance limits.
 - Shared lab WSS endpoint, scoped session-token issuance, server acknowledgements, telemetry ingestion and replay.
-- App persistence/export and live feed -> lab scenario binding.
+- App persistence and live feed -> lab scenario binding.
 - Instrumented Android UI tests and load/abuse tests.
 
 No wallet signing, live order execution or automatic trading is introduced by this feature.
