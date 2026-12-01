@@ -23,7 +23,7 @@ Supported instruction semantics:
 - Pump/PumpSwap `buy`, `buy_v2`, `buy_exact_quote_in_v2`: wallet buys token.
 - Pump/PumpSwap `sell`, `sell_v2`: wallet sells token.
 
-The worker does not infer quote amounts, token deltas, closed PnL, liquidity, or exitability from instruction presence. Those require verified balance-delta/account-state and sell-quote integrations. Unknown instructions are retained as raw notifications.
+The worker extracts owner-level raw token balance deltas from pre/post token balances for supported buy/sell events. Wrapped SOL and USDC net transaction deltas are recorded only when unambiguous; native lamport changes and total transaction fees remain separate. These are transaction-level wallet net deltas, not guaranteed per-instruction swap amounts. Missing owners, malformed amounts, ambiguous quote assets and direction mismatches are retained with explicit non-complete status. No closed PnL, priority-fee breakdown, MEV cost, liquidity or exitability is inferred. Unknown instructions are retained as raw notifications.
 
 ## Database migrations and deployment
 PostgreSQL 15+. The container runs ordered SQL migrations before starting the worker:
