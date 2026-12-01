@@ -1,0 +1,1 @@
+"""PumpPilot persistent collector package."""
