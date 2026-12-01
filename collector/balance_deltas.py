@@ -32,7 +32,11 @@ def _sum_owner_mint(rows: Any, owner: str, mint: str) -> tuple[int, int] | None:
     amounts: list[int] = []
     decimals: set[int] = set()
     for row in rows:
-        if not isinstance(row, dict) or row.get("owner") != owner or row.get("mint") != mint:
+        if not isinstance(row, dict) or row.get("mint") != mint:
+            continue
+        if not isinstance(row.get("owner"), str) or not row.get("owner"):
+            raise ValueError("owner missing for matching mint balance row")
+        if row.get("owner") != owner:
             continue
         token_amount = row.get("uiTokenAmount") or {}
         raw = token_amount.get("amount")
