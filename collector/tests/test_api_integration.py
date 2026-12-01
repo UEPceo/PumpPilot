@@ -10,6 +10,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from collector import migrate
 from collector.api import create_app
 from collector.auth import hash_secret
+from collector.worker import persist_decoded_event
 
 
 DATABASE_URL = os.getenv("DATABASE_URL")
@@ -75,6 +76,53 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                    ON CONFLICT(signature,event_index,program_id) DO NOTHING""",
                 SIGNATURE, PROGRAM, WALLET, MINT, now,
             )
+
+
+    async def test_persists_balance_deltas_with_decoded_wallet_event(self):
+        now = datetime.now(timezone.utc)
+        event = {
+            "actor_wallet": WALLET, "mint": MINT, "relation": "bought",
+            "event_index": 1, "program_id": PROGRAM, "instruction_name": "buy",
+            "decoder_version": "integration-test", "account_map": {},
+        }
+        transaction = {
+            "transaction": {"message": {"accountKeys": [WALLET, PROGRAM], "instructions": []}},
+            "meta": {
+                "err": None,
+                "preTokenBalances": [
+                    {"owner": WALLET, "mint": MINT, "uiTokenAmount": {"amount": "0", "decimals": 6}},
+                    {"owner": WALLET, "mint": "So11111111111111111111111111111111111111112",
+                     "uiTokenAmount": {"amount": "1000000000", "decimals": 9}},
+                ],
+                "postTokenBalances": [
+                    {"owner": WALLET, "mint": MINT, "uiTokenAmount": {"amount": "5000000", "decimals": 6}},
+                    {"owner": WALLET, "mint": "So11111111111111111111111111111111111111112",
+                     "uiTokenAmount": {"amount": "800000000", "decimals": 9}},
+                ],
+                "preBalances": [1_000_000_000, 0],
+                "postBalances": [799_995_000, 0],
+                "fee": 5_000,
+            },
+        }
+        stored = await persist_decoded_event(
+            self.pool, "integration-provider", "6" * 64, 101,
+            now, now, event, transaction,
+        )
+        self.assertTrue(stored)
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT token_delta_raw,quote_mint,quote_delta_raw,balance_status,
+                          transaction_fee_lamports,actor_paid_fee_lamports
+                   FROM collector_event_balance_deltas WHERE signature=$1""",
+                "6" * 64,
+            )
+        self.assertIsNotNone(row)
+        self.assertEqual(int(row["token_delta_raw"]), 5_000_000)
+        self.assertEqual(row["quote_mint"], "So11111111111111111111111111111111111111112")
+        self.assertEqual(int(row["quote_delta_raw"]), -200_000_000)
+        self.assertEqual(row["balance_status"], "complete")
+        self.assertEqual(row["transaction_fee_lamports"], 5_000)
+        self.assertEqual(row["actor_paid_fee_lamports"], 5_000)
 
     async def pair_device(self):
         code = secrets.token_urlsafe(32)
