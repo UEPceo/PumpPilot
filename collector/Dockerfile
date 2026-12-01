@@ -5,4 +5,4 @@ COPY collector/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 COPY collector ./collector
 USER 10001:10001
-CMD ["python", "-m", "collector.worker"]
+CMD ["sh", "-c", "python -m collector.migrate && python -m collector.worker"]
