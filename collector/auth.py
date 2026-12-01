@@ -17,8 +17,9 @@ ALLOWED_LAB_EVENT_TYPES = {
     "wallet_graph_view", "collector_status", "paper_trade", "risk_decision",
 }
 SENSITIVE_KEYS = {
-    "private_key", "wallet_private_key", "seed_phrase", "mnemonic",
-    "secret", "authorization", "access_token", "refresh_token",
+    "privatekey", "walletprivatekey", "seedphrase", "mnemonic",
+    "secret", "authorization", "accesstoken", "refreshtoken",
+    "apikey", "password", "signingkey", "keypair",
 }
 
 
@@ -98,7 +99,7 @@ def contains_sensitive_key(value: Any, depth: int = 0) -> bool:
         return True
     if isinstance(value, dict):
         for key, child in value.items():
-            normalized = str(key).strip().lower().replace("-", "_")
+            normalized = str(key).strip().lower().replace("-", "").replace("_", "").replace(" ", "")
             if normalized in SENSITIVE_KEYS or contains_sensitive_key(child, depth + 1):
                 return True
     elif isinstance(value, list):
