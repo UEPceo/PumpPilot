@@ -16,8 +16,9 @@ Updated: 1 December 2026. Research-first delivery; Android is the control surfac
 - [x] Persist normalized events and provenance-backed wallet graph edges idempotently.
 - [x] Add PostgreSQL bootstrap + ingestion migrations and migration runner.
 - [x] Add container and compose deployment template; credentials remain environment-only.
-- [x] Add Python collector unit tests to CI.
-- [ ] Verify current branch's complete Rust, virtual lab, Android and Python CI; do not infer success from workflow configuration.
+- [x] Add Python collector/API security tests to CI.
+- [x] Add PostgreSQL 16 integration CI for migrations, pairing, graph query/stream, lab WSS sequencing, refresh rotation and revocation.
+- [ ] Verify the latest stacked PR #10 run across Rust, headless lab, Android, Python and PostgreSQL; do not infer success from workflow configuration.
 - [ ] Provision two real, independent provider accounts and apply database migrations in a dedicated staging environment.
 
 ## Priority 0 — reliability foundations (block all meaningful paper trading)
@@ -34,9 +35,11 @@ Updated: 1 December 2026. Research-first delivery; Android is the control surfac
 2. **Wallet graph**
    - [x] Feed supported create/buy/sell instruction relations into PostgreSQL graph nodes, edges and provenance evidence, with idempotent signature/instruction keys.
    - [ ] Add SPL token transfer, funding-flow, migration and pool-state decoders.
-   - Persist nodes, edges and provenance in PostgreSQL; add replay-safe migrations and retention.
+   - [x] Persist graph nodes, edges and provenance in PostgreSQL with replay-safe migrations and idempotent evidence keys.
+   - [ ] Define retention/compaction policy and archival.
    - [x] Add authenticated one-hop graph query API with evidence provenance and bounded result size.
-   - [ ] Add historical neighborhood expansion, filters, wallet detail and bounded real-time graph fanout.
+   - [x] Add authenticated WSS graph event stream with cursor handoff and bounded concurrent clients.
+   - [ ] Add historical neighborhood expansion, filters, wallet detail and multi-hop traversal.
    - Add conservative cluster inference from multiple independent signals and measure false positives. Candidate cluster is not proven ownership.
 3. **Rug-pull and exitability**
    - Populate every production risk field from verified chain/account/market data; never use synthetic values in production decisions.
@@ -46,7 +49,7 @@ Updated: 1 December 2026. Research-first delivery; Android is the control surfac
 4. **Virtual lab shared runtime**
    - [x] Add server-side one-time device pairing, short-lived scoped HMAC access tokens, rotating refresh tokens, revocation and authenticated WSS relay.
    - [x] Add explicit server-side session consent, sequence acknowledgements, idempotent event storage and telemetry credential-field rejection.
-   - [ ] Wire Android pairing UI, Keystore-backed refresh-token storage, graph query client and consented WSS telemetry stream.
+   - [x] Wire Android one-time pairing UI, Keystore-backed refresh-token storage, graph snapshot query, authenticated WSS graph stream and explicit-consent lab telemetry.
    - Bind paper replay and feed observations to the same Rust engine; export reproducible fixtures and reports.
    - Never send private keys, seed phrases, signing payloads or provider credentials to lab telemetry.
 
