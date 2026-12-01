@@ -61,3 +61,4 @@ pub fn market_structure(h:&[f64],l:&[f64])->Pattern{if h.len()<2||l.len()<2{retu
 pub mod market;
 pub mod launch_features;
 pub mod behavior;
+pub mod event_replay;
