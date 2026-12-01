@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from collector.worker import load_providers
+from collector.worker import is_slot_regression, load_providers
 
 
 class ProviderConfigTests(unittest.TestCase):
@@ -37,6 +37,13 @@ class ProviderConfigTests(unittest.TestCase):
         self.assertEqual([p.provider_id for p in providers], ["alpha", "beta"])
         self.assertEqual(providers[0].bearer_token, "secret-a")
         self.assertEqual(providers[1].bearer_token, "secret-b")
+
+
+    def test_slot_regression_latches_only_when_slot_moves_backwards(self):
+        self.assertFalse(is_slot_regression(0, 100))
+        self.assertFalse(is_slot_regression(100, 100))
+        self.assertFalse(is_slot_regression(100, 101))
+        self.assertTrue(is_slot_regression(101, 100))
 
     def test_rejects_insecure_transport(self):
         env = {
