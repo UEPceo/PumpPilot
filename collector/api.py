@@ -177,6 +177,9 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
                ORDER BY last_seen_at DESC LIMIT $2""",
             entity_id, limit,
         )
+        stream_cursor = await conn.fetchval(
+            "SELECT COALESCE(MAX(id),0) FROM collector_decoded_events"
+        )
         edge_ids = [int(edge["id"]) for edge in edges]
         node_ids = {entity_id}
         for edge in edges:
@@ -221,10 +224,51 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
             "last_seen_at": _json_time(e["last_seen_at"]),
             "evidence": evidence_by_edge.get(int(e["id"]), []),
         } for e in edges],
+        "stream_cursor": int(stream_cursor or 0),
         "confidence_semantics": "Observed instruction evidence strength, not beneficial ownership or a calibrated probability.",
         "scope": "one-hop neighborhood",
         "requested_by": claims["sub"],
     })
+
+
+
+async def graph_stream(request: web.Request) -> web.StreamResponse:
+    await authenticate(request, "graph:read")
+    try:
+        cursor = int(request.query.get("after_id", "0"))
+        if cursor < 0:
+            raise ValueError()
+    except ValueError:
+        raise web.HTTPBadRequest(text="after_id must be a non-negative integer")
+    ws = web.WebSocketResponse(heartbeat=20, max_msg_size=16 * 1024, autoping=True)
+    await ws.prepare(request)
+    pool = request.app["pool"]
+    while not ws.closed:
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT id,signature,event_index,program_id,relation,actor_wallet,mint,
+                          provider_id,slot,observed_at,received_at
+                   FROM collector_decoded_events WHERE id>$1
+                   ORDER BY id LIMIT 100""",
+                cursor,
+            )
+        if rows:
+            for row in rows:
+                observed = row["observed_at"] or row["received_at"]
+                await ws.send_json({
+                    "type": "wallet.graph.edge",
+                    "from": row["actor_wallet"], "to": row["mint"],
+                    "relation": row["relation"], "signature": row["signature"],
+                    "event_index": row["event_index"], "provider_id": row["provider_id"],
+                    "slot": row["slot"],
+                    "observed_at_ms": int(observed.timestamp() * 1000),
+                    "confidence": 1.0,
+                    "program_id": row["program_id"],
+                })
+                cursor = int(row["id"])
+        else:
+            await asyncio.sleep(0.5)
+    return ws
 
 
 async def create_lab_session(request: web.Request) -> web.Response:
@@ -378,6 +422,7 @@ def create_app(pool: asyncpg.Pool, jwt_secret: str) -> web.Application:
     app.router.add_post("/v1/device/refresh", refresh_device)
     app.router.add_post("/v1/device/revoke", revoke_device)
     app.router.add_get("/v1/graph/neighborhood", graph_neighborhood)
+    app.router.add_get("/v1/graph/stream", graph_stream)
     app.router.add_post("/v1/lab/sessions", create_lab_session)
     app.router.add_get("/v1/lab/sessions/{session_id}/events", list_lab_events)
     app.router.add_get("/v1/lab/sessions/{session_id}/ws", lab_events_socket)
