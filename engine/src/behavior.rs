@@ -282,7 +282,8 @@ mod tests {
     }
     #[test] fn classifies_net_losing_trader() {
         let mut t = Vec::new();
-        for i in 0..40 { t.push(ClosedTradePnl{closed_at_ms:1_000_000_000+i*60_000,net_pnl_sol:-0.01}); }
+        for i in 0..20 { t.push(ClosedTradePnl{closed_at_ms:1_000_000_000+i*60_000,net_pnl_sol:-0.01}); }
+        for i in 0..20 { t.push(ClosedTradePnl{closed_at_ms:3_000_000_000+i*60_000,net_pnl_sol:-0.01}); }
         assert_eq!(profile_trader(&t).unwrap().cohort, TraderCohort::Losing);
     }
     #[test] fn small_sample_is_unproven_even_if_profitable() {
