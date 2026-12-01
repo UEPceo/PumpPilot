@@ -40,7 +40,7 @@ export async function GET(req: NextRequest) {
       };
       send('status', { state: apiKey ? 'connecting' : 'missing_key', message: apiKey ? 'Connecting to launch feed…' : 'Set PUMPPORTAL_API_KEY on the server to enable live feed.' });
       if (!apiKey) {
-        send('error', { message: 'Live feed is not configured. Add PUMPPORTAL_API_KEY as a server environment variable.' });
+        send('feed_error', { message: 'Live feed is not configured. Add PUMPPORTAL_API_KEY as a server environment variable.' });
         controller.close();
         return;
       }
@@ -53,7 +53,7 @@ export async function GET(req: NextRequest) {
         try {
           const parsed = JSON.parse(data.toString());
           send('token', safeEvent(parsed));
-        } catch { send('error', { message: 'Received an unparseable feed message.' }); }
+        } catch { send('feed_error', { message: 'Received an unparseable feed message.' }); }
       });
       upstream.on('error', () => send('error', { message: 'Upstream feed connection error.' }));
       upstream.on('close', () => send('status', { state: 'disconnected', message: 'Feed connection closed. Refresh to reconnect.' }));
