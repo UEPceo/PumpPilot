@@ -18,6 +18,7 @@ import asyncpg
 import websockets
 
 from .decoder import DECODER_VERSION, decode_transaction, load_registry
+from .balance_deltas import extract_event_balance_deltas
 
 LOG = logging.getLogger("pumppilot.collector")
 COMMITMENT = os.getenv("COLLECTOR_COMMITMENT", "confirmed")
