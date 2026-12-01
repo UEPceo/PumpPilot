@@ -164,6 +164,7 @@ def _extract_event_balance_deltas(transaction: dict[str, Any], event: dict[str, 
         "balance_status": status,
         "details": {
             "source": "pre_post_token_balances",
+            "token_delta_attribution": "owner_net_transaction_delta_not_instruction_amount",
             "quote_mints_considered": list(QUOTE_MINTS.keys()),
             "quote_candidates_with_nonzero_delta": len(quote_candidates),
             "native_sol_is_not_quote": True,
