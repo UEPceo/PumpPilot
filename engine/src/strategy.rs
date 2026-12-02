@@ -37,9 +37,21 @@ pub struct AccountRisk {
     pub daily_loss_fraction: f64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OnchainGraphEvidence {
+    pub edge_count: u64,
+    pub connected_wallets: u64,
+    pub event_count: u64,
+    pub evidence_count: u64,
+    pub relation_types: u64,
+    pub latest_event_age_ms: Option<u64>,
+}
+
 #[derive(Clone, Debug)]
 pub struct StrategyInput {
     pub snapshot: TokenSnapshot,
+    /// Direct wallet/token graph evidence; absence or staleness prevents entry review.
+    pub onchain_graph: OnchainGraphEvidence,
     pub behaviour: LaunchBehaviour,
     /// Full token-control, creator/related-wallet selling and market-exit screen.
     pub rugpull: crate::rugpull::RugpullSnapshot,
@@ -48,6 +60,14 @@ pub struct StrategyInput {
     pub account: AccountRisk,
     /// Optional profile derived only from fully closed, net-of-cost trades.
     pub strategy_cohort: Option<TraderCohort>,
+}
+
+impl StrategyInput {
+    pub fn with_onchain_graph(&self, graph: OnchainGraphEvidence) -> Self {
+        let mut updated = self.clone();
+        updated.onchain_graph = graph;
+        updated
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +124,15 @@ pub fn evaluate_entry(x: &StrategyInput) -> StrategyDecision {
     } else {
         stages += 1;
         score += 15;
+    }
+
+    // The persistent wallet graph is part of the evidence circuit, not display-only telemetry.
+    if x.onchain_graph.evidence_count == 0
+        || x.onchain_graph.edge_count == 0
+        || x.onchain_graph.connected_wallets == 0
+        || x.onchain_graph.latest_event_age_ms.map(|age| age > 120_000).unwrap_or(true) {
+        reasons.push("onchain_wallet_graph_missing_or_stale");
+        watch = true;
     }
 
     // 2. Token controls, concentration, creator behaviour and critical coverage.
@@ -290,6 +319,10 @@ mod tests {
             Candle{open:10.5,high:11.2,low:10.4,close:11.0,volume:20.0},
         ];
         StrategyInput {
+            onchain_graph: OnchainGraphEvidence {
+                edge_count: 4, connected_wallets: 3, event_count: 12,
+                evidence_count: 12, relation_types: 3, latest_event_age_ms: Some(250),
+            },
             snapshot: TokenSnapshot{age_seconds:90,liquidity_sol:Some(50.0),market_cap_sol:Some(500.0),
                 mint_authority_active:Some(false),freeze_authority_active:Some(false),top10_holder_pct:Some(20.0),
                 creator_rug_rate:Some(0.0),buy_sell_ratio:Some(1.5),volume_5m_sol:Some(20.0),

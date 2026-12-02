@@ -2,7 +2,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 use crate::adaptive::{AdaptiveDecision, PositionAction};
-use crate::strategy::{EntryAction, StrategyDecision, StrategyInput};
+use crate::strategy::{EntryAction, OnchainGraphEvidence, StrategyDecision, StrategyInput};
 use crate::edge_optimizer::SetupKey;
 use crate::strategy_runtime::{apply_strategy_health_gate, AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
 use crate::indicator_intelligence::analyze as analyze_indicators;
@@ -244,7 +244,16 @@ impl PaperBook {
             creator_sold_60s: context.onchain_creator_sold_60s,
             price_change_pct: context.price_change_pct,
         };
-        request.decision = runtime.evaluate_entry_with_onchain_flow(input, key, &flow_evidence);
+        let graph_evidence = OnchainGraphEvidence {
+            edge_count: context.graph_edge_count,
+            connected_wallets: context.graph_connected_wallets,
+            event_count: context.graph_event_count,
+            evidence_count: context.graph_evidence_count,
+            relation_types: context.graph_relation_types,
+            latest_event_age_ms: context.graph_latest_event_age_ms,
+        };
+        let strategy_input = input.with_onchain_graph(graph_evidence);
+        request.decision = runtime.evaluate_entry_with_onchain_flow(&strategy_input, key, &flow_evidence);
         // Strategy-quality reports are computed continuously from reconciled closed trades.
         // Critical degradation blocks entries; degraded cohorts receive a 75% size reduction.
         let strategy_health = client.strategy_health_status(account_id).map_err(|error| error.to_string())?;
