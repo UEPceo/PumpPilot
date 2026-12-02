@@ -139,6 +139,11 @@ async def recover_account_snapshot(pool, account_id: UUID) -> dict[str, Any]:
                    ORDER BY f.position_id,f.occurred_at,f.fill_id""",
                 account_id,
             )
+            order_keys = await conn.fetch(
+                """SELECT idempotency_key FROM paper_order_requests
+                   WHERE account_id=$1 ORDER BY created_at,idempotency_key""",
+                account_id,
+            )
 
     fills_by_position: dict[str, list[Any]] = {}
     for fill in fills:
@@ -162,6 +167,7 @@ async def recover_account_snapshot(pool, account_id: UUID) -> dict[str, Any]:
         "open_position_count": sum(item["status"] == "open" for item in recovered),
         "closed_position_count": sum(item["status"] == "closed" for item in recovered),
         "fill_count": len(fills),
+        "seen_idempotency_keys": [row["idempotency_key"] for row in order_keys],
         "reconciliation": "passed",
         "source": "postgresql_fill_ledger",
     }
