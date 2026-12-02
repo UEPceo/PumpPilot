@@ -138,7 +138,7 @@ def run_walk_forward(series: dict, events: list[dict], *,
                      max_slippage_bps: D = D("500"),
                      max_open_positions: int = 5,
                      max_gap_seconds: int = 180,
-                     min_train_trades: int = 30) -> dict:
+                     min_train_trades: int = 100) -> dict:
     timestamps = sorted({
         snapshot.observed_at
         for snapshots in series.values()
@@ -278,14 +278,14 @@ def run_walk_forward(series: dict, events: list[dict], *,
     ]
     oos_mean = mean(oos_returns) if oos_returns else 0.0
     oos_lcb = oos_mean - 1.96 * stdev(oos_returns) / (len(oos_returns) ** 0.5) if len(oos_returns) > 1 else None
-    sufficient_folds = sum(1 for fold in folds if fold.get("test", {}).get("trades", 0) >= 10)
+    sufficient_folds = sum(1 for fold in folds if fold.get("test", {}).get("trades", 0) >= 100)
     gate_pass = (
-        sufficient_folds == 3 and total_trades >= 30 and total_pnl > 0
+        sufficient_folds == 3 and total_trades >= 500 and total_pnl > 0
         and pf is not None and pf >= D("1.2")
         and oos_lcb is not None and oos_lcb > 0
     )
     status = "passed" if gate_pass else (
-        "insufficient_out_of_sample_evidence" if sufficient_folds < 3 or total_trades < 30
+        "insufficient_out_of_sample_evidence" if sufficient_folds < 3 or total_trades < 500
         else "profitability_gate_failed"
     )
     return {
@@ -295,7 +295,7 @@ def run_walk_forward(series: dict, events: list[dict], *,
         "dataset_start": dataset_start.isoformat(),
         "dataset_end": dataset_end.isoformat(),
         "strategy_grid_size": len(specs),
-        "training_minimum_trades": min_train_trades,
+        "training_minimum_trades": min_train_trades,\n        "minimum_oos_trades_total": 500,\n        "minimum_oos_trades_per_fold": 100,
         "maximum_snapshot_gap_seconds": max_gap_seconds,
         "selection_rules": {
             "minimum_training_profit_factor": "1.2",
