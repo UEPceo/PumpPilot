@@ -84,22 +84,20 @@ class SolanaReadOnlyFeed(
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val observation = parseLogNotification(text) ?: return
-                synchronized(eventStoreLock) {
-                    if (!closed.get()) {
-                        eventStore.insertObservedEvent(
-                            ObservedEvent(
-                                providerId = provider.id,
-                                signature = observation.signature,
-                                eventIndex = 0,
-                                slot = observation.slot,
-                                observedAtMs = System.currentTimeMillis(),
-                                eventType = "pumpfun_program_log",
-                                payload = observation.rawJson,
-                            ),
-                        )
-                    }
+                val inserted = synchronized(eventStoreLock) {
+                    if (closed.get()) false else eventStore.insertObservedEvent(
+                        ObservedEvent(
+                            providerId = provider.id,
+                            signature = observation.signature,
+                            eventIndex = 0,
+                            slot = observation.slot,
+                            observedAtMs = System.currentTimeMillis(),
+                            eventType = "pumpfun_program_log",
+                            payload = observation.rawJson,
+                        ),
+                    )
                 }
-                fetchAndStoreDecodedTransaction(provider, observation)
+                if (inserted) fetchAndStoreDecodedTransaction(provider, observation)
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
