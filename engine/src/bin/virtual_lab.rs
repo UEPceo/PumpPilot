@@ -1,6 +1,7 @@
 //! Headless virtual-lab runner used by developers and CI. No phone or live market feed required.
 use pumppilot_engine::lab::run_suite;
 use pumppilot_engine::adaptive_lab::run_suite as run_adaptive_suite;
+use pumppilot_engine::strategy_lab::run_suite as run_strategy_suite;
 use std::env;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -16,11 +17,12 @@ fn main() -> ExitCode {
     for iteration in 1..=repeat {
         let report = run_suite();
         let adaptive = run_adaptive_suite();
-        let passed = report.passed + adaptive.passed;
-        let failed = report.failed + adaptive.failed;
+        let strategy = run_strategy_suite();
+        let passed = report.passed + adaptive.passed + strategy.passed;
+        let failed = report.failed + adaptive.failed + strategy.failed;
         total_passed += passed;
         total_failed += failed;
-        println!("iteration={iteration}/{repeat} passed={passed} failed={failed} (rugpull={} adaptive={})", report.passed, adaptive.passed);
+        println!("iteration={iteration}/{repeat} passed={passed} failed={failed} (rugpull={} adaptive={} strategy={})", report.passed, adaptive.passed, strategy.passed);
         for run in report.runs {
             println!(
                 "scenario={} expected_block={} actual_block={} result={} severity={:?} risk={} coverage={} flags={:?}",
@@ -28,6 +30,14 @@ fn main() -> ExitCode {
                 if run.expectation_met { "PASS" } else { "FAIL" },
                 run.assessment.severity, run.assessment.risk_index,
                 run.assessment.data_coverage_pct, run.assessment.flags
+            );
+        }
+        for run in strategy.runs {
+            println!(
+                "scenario={} result={} score={} stages={}/{} pattern={:?} paper_size_sol={} reasons={:?}",
+                run.scenario.name(), if run.expectation_met { "PASS" } else { "FAIL" },
+                run.decision.score, run.decision.stages_passed, run.decision.stages_total,
+                run.decision.pattern, run.decision.estimated_position_sol, run.decision.reasons
             );
         }
         for run in adaptive.runs {
