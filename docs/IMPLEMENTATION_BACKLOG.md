@@ -111,3 +111,5 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [ ] Add historical replay dataset and wallet-cohort features with explicit sample size, realized net PnL, fees, priority fees and survivorship-bias controls.
 - [ ] Implement paper position lifecycle (partial fills, quote refresh, stop/exit simulation, idempotency, realized lot PnL) and feed adaptive controller decisions into it.
 - [ ] Calibrate the heuristic thresholds by time-based walk-forward testing and report net expectancy, profit factor, drawdown, confidence intervals, false positives and no-trade baseline.
+
+- [x] Quantify the percentage of decoded balance events matched by both independent providers; strategy entry requires 100% observed-event agreement and zero mismatches.
