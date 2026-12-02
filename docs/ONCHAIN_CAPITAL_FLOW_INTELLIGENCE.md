@@ -105,6 +105,6 @@ Reports are stored in `paper_strategy_health_reports`, surfaced through `/v1/str
 
 ## Autonomous candidate preselection
 
-The collector refreshes `paper_candidate_queue` every 10 seconds from recent decoded token activity, fresh market snapshots, dual-provider reconciled flow, 1m candles, launch metadata and the latest launch-risk checkpoint. Candidates retain missing-evidence reasons and a preselection score. This is a discovery/preselection feed only. The queue hard-codes `strategy_input_ready=false` and `entry_authorized=false`; it cannot execute or authorize trades.
+The collector refreshes `paper_candidate_queue` every 10 seconds from recent decoded token activity, fresh market snapshots, dual-provider reconciled flow, 1m candles, launch metadata and the latest launch-risk checkpoint. Candidates retain missing-evidence reasons and a preselection score. The prefilter hard-blocks recent creator distribution, related-wallet selling and excessive top-holder concentration. This is a discovery/preselection feed only. The queue hard-codes `strategy_input_ready=false` and `entry_authorized=false`; it cannot execute or authorize trades.
 
 The complete seven-stage Rust `StrategyInput` builder is still not wired to this queue. Candidates with all preselection fields are marked `awaiting_engine_input`, not approved. The queue is exposed only to the authenticated internal API and the assistant context.
