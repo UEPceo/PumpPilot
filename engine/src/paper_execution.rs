@@ -240,7 +240,7 @@ pub fn run_lab_smoke() -> bool {
     let decision = StrategyDecision {
         action: EntryAction::EnterPaper, score: 85, estimated_position_sol: 0.2,
         pattern: crate::market::Pattern::BullishBreakout, reasons: vec![],
-        stages_passed: 7, stages_total: 7,
+        stages_passed: 7, stages_total: 7, research_mode: false,
     };
     let mut book = PaperBook::default();
     let open = PaperOpenRequest {
