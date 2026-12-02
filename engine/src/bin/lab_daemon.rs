@@ -25,7 +25,7 @@ fn main() -> ExitCode {
         let passed = base.passed + adaptive.passed + strategy.passed + usize::from(paper_execution_ok) + usize::from(portfolio_risk_ok);
         let failed = base.failed + adaptive.failed + strategy.failed + usize::from(!paper_execution_ok) + usize::from(!portfolio_risk_ok);
         println!(
-            "{{\"service\":\"pumppilot-headless-lab\",\"cycle\":{cycle},\"started_at_unix\":{started},\"passed\":{passed},\"failed\":{failed},\"base_scenarios\":{},\"adaptive_scenarios\":{},\"strategy_scenarios\":{},\"paper_execution_scenarios\":1,\"status\":\"{}\"}}",
+            "{{\"service\":\"pumppilot-headless-lab\",\"cycle\":{cycle},\"started_at_unix\":{started},\"passed\":{passed},\"failed\":{failed},\"base_scenarios\":{},\"adaptive_scenarios\":{},\"strategy_scenarios\":{},\"paper_execution_scenarios\":2,\"status\":\"{}\"}}",
             base.runs.len(), adaptive.runs.len(), strategy.runs.len(), if failed == 0 { "healthy" } else { "failed" }
         );
         if failed != 0 { return ExitCode::FAILURE; }
