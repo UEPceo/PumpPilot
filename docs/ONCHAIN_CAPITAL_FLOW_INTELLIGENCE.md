@@ -2,7 +2,7 @@
 
 Date: 2026-12-02
 Branch: `strategy-edge-research-plan`
-Status: ingestion and read APIs implemented; not yet wired into the Rust candidate-entry decision loop. Paper/research only.
+Status: swap-flow ingestion and read APIs implemented; direct SOL/SPL transfer provenance is decoded and persisted with a two-provider quorum; net quote-flow features are wired into the Rust paper position supervisor. Candidate-entry ranking still needs a dedicated candidate feed integration. Paper/research only.
 
 ## Objective
 
@@ -23,7 +23,14 @@ Track where quote-denominated capital is entering and leaving tokens, which wall
    - Automatically classifies and persists each decoded buy/sell event as part of the existing dual-provider ingestion pipeline.
    - Multiple swaps by the same actor in the same token transaction are excluded from quote notional.
    - Missing, ambiguous, unsupported or direction-inconsistent quote evidence is persisted as excluded evidence, not silently discarded.
-4. `collector/api.py`
+4. `collector/onchain_transfers.py`
+   - Decodes compiled System Program SOL transfers and SPL Token/Token-2022 transfer and transferChecked instructions.
+   - Resolves token-account owners only from explicit pre/post token-balance metadata; unknown or mismatched owners are excluded.
+   - Preserves raw amount, decimals, mint, program and instruction index.
+5. `collector/worker.py`
+   - Stores transfer observations independently per provider.
+   - Materializes funding links only when both configured providers agree exactly on source, destination, asset, raw amount, decimals and instruction identity.
+6. `collector/api.py`
    - HMAC-authenticated `GET /internal/v1/market/{mint}/capital-flows?window_seconds=300`: buy/sell/net quote units, unique buyers/sellers, excluded events, top wallets.
    - HMAC-authenticated `GET /internal/v1/wallet/{wallet}/capital-rotation?window_seconds=3600`: the wallet's observed buy/sell/net quote activity across tokens.
    - Both APIs require matching observations from two independent providers before including notional. They return raw quote units plus decimals, not fabricated USD or SOL conversions.
@@ -39,31 +46,33 @@ Track where quote-denominated capital is entering and leaving tokens, which wall
 - Wallet volume concentration is an activity statistic, not proof of coordinated ownership.
 - Net quote flow into a token is not automatically net new capital into the Solana ecosystem: wallet internal transfers and cross-token rotations are different concepts.
 
+## Transfer provenance and wallet graph
+
+Migration `024_onchain_transfer_evidence.sql` adds provider-scoped transfer observations and records the provider agreement count on materialized funding links. `GET /v1/wallet/funding-paths?wallet=...&max_hops=3&max_age_seconds=3600` returns bounded, cycle-safe paths over only two-provider-confirmed direct transfers. Native SOL uses lamports with 9 decimals and is labelled `native:SOL`; SPL and Token-2022 transfers require exact token-account owner metadata. No ATA owner is guessed, and no inferred beneficial ownership or common control is produced.
+
 ## Integration into the paper supervisor
 
 The existing HMAC-authenticated `/internal/v1/market/{mint}/context` endpoint now derives its buyer/seller breadth, five-minute event count, buyer momentum and provider coverage from `collector_capital_flow_events`, not from unqualified decoded swap counts. Each event must be quote-reconciled, have exactly two matching independent provider observations, and be within the five-minute observation window. The Rust `PaperLedgerClient::market_context` already fetches and validates this context; `paper_runtime_daemon` passes the validated counts into `RegimeObservation`. The adaptive controller therefore uses reconciled buyer/seller breadth for seller-dominance and buyer-momentum distribution detection. Its existing hysteresis freezes new entries and tightens/reduces paper exposure after repeated distribution observations. Creator-sale evidence remains a separate signal. Missing, stale, excluded or non-quorum flow evidence makes the context unknown and freezes new entries; it does not fabricate an exit.
 
-This first integration feeds flow direction and breadth into decisions. Raw quote notional, concentration/HHI and cross-token rotation are exposed for research but are not yet numerical features in the Rust adaptive controller; they require quote-asset-specific scaling and validated wallet/creator relationship provenance before they can influence sizing or entry ranking.
+The supervisor now also receives a quote-asset-specific net-flow ratio `(buy_raw - sell_raw) / (buy_raw + sell_raw)` and the largest wallet's share of gross reconciled quote volume. These are computed only within the dominant quote-mint/decimals pair, never by summing raw WSOL and USDC units. A strongly negative net-flow ratio contributes to distribution only when price is also weakening; concentration alone is not treated as bearish or as proof of coordinated ownership. Cross-token wallet rotation remains an authenticated research API and is not yet a candidate-entry ranking feature.
 
 ## Current limitations
 
-- The funding-link table and path traversal helper are groundwork only; the worker does not yet decode and persist System Program SOL transfers or SPL Token/Token-2022 transfer edges. Therefore multi-hop source-of-funds paths are not yet populated.
+- Funding paths contain only direct transfers observed with exact two-provider agreement. They do not prove source of wealth, beneficial ownership, wallet control or common intent. The decoder accepts compiled System Program transfer, SPL transfer and transferChecked layouts; unsupported/parsed-only instruction layouts are excluded.
 - Cross-token rotation API reports a wallet's reconciled swap activity; it does not yet establish where that wallet's SOL originally came from.
 - The API exposes raw quote units and decimals. A normalized SOL/USD value needs a time-aligned, independently sourced quote conversion and must retain its source/age.
 - The 2-provider quorum confirms the decoded instruction observation, but the quote amount itself remains owner-level transaction delta. It is not a pool-vault reconciliation or executable quote.
-- The dedicated capital-flow API endpoints for top wallets and cross-token rotation are not yet consumed by the Rust candidate-entry worker. The existing paper position supervisor consumes only reconciled buyer/seller breadth and momentum via market context.
+- The dedicated capital-flow, top-wallet and cross-token rotation APIs are not yet consumed by a dedicated Rust candidate-entry worker. The open-position paper supervisor consumes buyer/seller breadth, buyer momentum, quote-flow ratio and top-wallet flow share via market context.
 - No live provider credentials, database or on-chain feed were available in this work session; no live flow data has been observed.
 - No local tests or CI were executed. The collector migration must be applied before deploying the updated API; otherwise the context query will fail closed and the supervisor will freeze new entries.
 
 ## Next integration work
 
-1. Add validated System Program SOL transfer and SPL Token/Token-2022 transfer decoding, preserving outer/inner instruction index, stack height, source/destination account, mint, raw amount, decimals and provider agreement.
-2. Persist funding links only when source/destination ownership is explicit and transfer amount is exact. Keep associated-account inference in a separate lower-confidence class.
-3. Add a bounded wallet-activity service: first funding source, launch participation, creator/cluster links, repeated coordinated timing, wallet capital rotation and realised historical outcomes when independently reconciled.
-4. Extend candidate observations with flow acceleration, buyer/seller breadth, concentration, creator/related-wallet net selling and funding provenance. Every feature must carry age, provider coverage and attribution status.
-5. Connect these features to the Rust entry strategy as independent risk/demand evidence, not a single "whale bought" trigger. Missing or stale flow data returns `unknown`.
-6. Persist the exact flow feature vector with each decision; update models only after reconciled paper outcomes. Keep descriptive flow labels separate from calibrated predictive probabilities.
-7. Replay historical opportunities with identical event cohorts and fees; compare against the existing strategy and a no-flow baseline before promotion.
+1. Add a versioned candidate feed and a dedicated paper candidate-evaluation worker that fetches flow snapshots and records Reject/Watch/Enter decisions with exact feature vectors and evidence IDs.
+2. Add prequential prediction logs and outcome reconciliation; only closed, reconciled paper trades may update learners.
+3. Extend wallet activity with launch participation, creator-linked transfer histories and repeated timing statistics, while keeping relationship confidence separate from identity claims.
+4. Add pool-vault reconciliation and executable-size quotes before using transfer/swap notional for position sizing.
+5. Replay historical opportunities chronologically with identical fee/slippage/MEV assumptions and compare against a no-flow baseline before any promotion.
 
 ## Safety
 
