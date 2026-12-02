@@ -124,7 +124,7 @@ pub fn run_scenario(s:StrategyScenario)->StrategyLabResult {
         StrategyScenario::StaleExitQuote=>{x.execution.sell_quote_fresh=false;EntryAction::Watch},
         StrategyScenario::ExcessiveExitImpact=>{x.execution.estimated_exit_impact_pct=Some(12.0);EntryAction::Watch},
         StrategyScenario::GrossEdgeBelowAllInCosts=>{x.execution.expected_gross_edge_fraction=Some(0.02);EntryAction::Watch},
-        StrategyScenario::MissingCostEvidence=>{x.execution.round_trip_cost_fraction=None;EntryAction::Watch},
+        StrategyScenario::MissingCostEvidence=>{x.execution.round_trip_cost_fraction=None;EntryAction::Reject},
         StrategyScenario::LosingStrategy=>{x.strategy_cohort=Some(TraderCohort::Losing);EntryAction::Reject},
         StrategyScenario::ExcessiveRisk=>{x.account.risk_fraction=0.02;EntryAction::Reject},
         StrategyScenario::MissingCriticalData=>{x.behaviour.creator_bundle_supply_pct=None;EntryAction::Reject},
