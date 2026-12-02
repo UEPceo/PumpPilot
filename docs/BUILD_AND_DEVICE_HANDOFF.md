@@ -21,7 +21,7 @@ M2b transaction interpretation is now implemented conservatively in Android:
 - Failed transactions, unknown discriminators, incomplete account lists and malformed data are not interpreted. Decoder output identifies an instruction relation and wallet/mint accounts only; it does not claim an executed fill, token price, balance delta or liquidity change.
 - Duplicate raw notifications from the same provider/signature are prevented from triggering repeated transaction RPC requests.
 
-M2b is not a complete market feed. The two providers are not yet fork-reconciled or used as a complete event quorum; slot-gap/backfill recovery is pending. The Rust engine is not called through JNI, and there is no complete strategy-to-paper-ledger loop on Android. Radar/graph/assistant screens still contain legacy HTTPS/WSS backend dependencies. Turnkey is not integrated into Android; server signer/preflight code must not be copied into the APK.
+M2c first slice adds an in-memory cross-provider signature quorum: a signature remains pending until both providers report it at the same slot; slot disagreement is surfaced as a conflict and is never resolved by majority vote. Raw evidence remains provider-specific and is not discarded. This tracker is bounded to 4,096 signatures and resets when the feed process restarts. It does not yet prove fork ancestry, recover missed events, or persist quorum state; slot-gap/backfill and commitment/fork reconciliation remain pending. A sparse stream of Pump logs is not treated as a slot sequence, so no false slot-gap inference is made. The Rust engine is not called through JNI, and there is no complete strategy-to-paper-ledger loop on Android. Radar/graph/assistant screens still contain legacy HTTPS/WSS backend dependencies. Turnkey is not integrated into Android; server signer/preflight code must not be copied into the APK.
 
 Live signing, transaction broadcast, order creation and real trading must remain disabled.
 
@@ -49,7 +49,7 @@ If the current main commit has no successful run, do not treat an older artifact
 
 ## Next implementation gates
 
-1. M2c: provider event matching, slot-gap/backfill recovery, fork/commitment handling, duplicate suppression across providers and stale-feed fail-closed state.
+1. M2c follow-up: persistent quorum ledger, `getSignaturesForAddress` backfill with bounded pagination, fork/commitment ancestry checks, stale-feed fail-closed state and deterministic recovery tests.
 2. M3: compile the Rust engine for supported Android ABIs and expose a narrow JNI boundary; prove parity against headless fixtures.
 3. M4: connect verified, timestamped market evidence to the Rust evaluator and local paper ledger; restart recovery and risk reconciliation must fail closed.
 4. M5: integrate the official Turnkey Android/Kotlin user-authentication and Solana wallet flow. Never embed server API-key JSON, seed phrases, or exported private keys.
