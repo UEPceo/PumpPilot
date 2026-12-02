@@ -21,6 +21,7 @@ from .decoder import DECODER_VERSION, decode_transaction, load_registry
 from .balance_deltas import extract_event_balance_deltas
 from .onchain_flows import classify_capital_flow_event
 from .onchain_transfers import decode_direct_transfers
+from .strategy_quality import monitor_loop
 
 LOG = logging.getLogger("pumppilot.collector")
 COMMITMENT = os.getenv("COLLECTOR_COMMITMENT", "confirmed")
@@ -607,6 +608,7 @@ async def main() -> None:
         tasks.append(asyncio.create_task(
             reprocess_pending(pool, provider_map, session, registry, semaphore)
         ))
+        tasks.append(asyncio.create_task(monitor_loop(pool)))
         try:
             await asyncio.gather(*tasks)
         finally:
