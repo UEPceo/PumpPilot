@@ -206,7 +206,7 @@ impl PaperBook {
 
     /// Public entry point: every new paper position must pass through the adaptive learner.
     /// Raw open methods are crate-private so callers cannot bypass the edge gate.
-    pub fn open_adaptive(
+    pub(crate) fn open_adaptive(
         &mut self,
         runtime: &AdaptiveNetEdgeRuntime,
         input: &StrategyInput,
