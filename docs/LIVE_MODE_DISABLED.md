@@ -48,6 +48,12 @@ Hace falta todo a la vez. Si falta un dato, la respuesta es no.
 
 La orden, además, usa `position_size_with_costs` y el peso de `paper_allocation_fraction` tras `allocate_portfolio`. Si el libro está congelado o el peso es 0, no hay tamaño. El edge que ve el asignador es el `assess` del learner con el que se armó el proceso, no un valor declarado en la orden. El tope de slippage es 300 bps (el tope de impacto de entrada) y hay una simulación en seco antes del router. El id de cliente es idempotente. Un fill que no cuadra engancha el kill switch.
 
+## Ventana inicial de aprendizaje LIVE
+
+Cuando una llamada futura y válida a `try_arm` active LIVE, se inicia automáticamente una ventana de aprendizaje de 30 minutos (`LIVE_LEARNING_PERIOD_MS`). Durante ese intervalo `submit_order` rechaza nuevas entradas con `learning_period_active`. La ventana tiene un vencimiento absoluto basado en el reloj monotónico lógico del runtime (milisegundos del snapshot); al alcanzarlo, las entradas dejan de estar bloqueadas sin una acción manual. El periodo no puede prolongarse indefinidamente.
+
+La observación de mercado y las actualizaciones del learner no se bloquean durante esa ventana: `observe` sigue validando feeds, régimen, salud y evidencia. Si alguna compuerta crítica falla, se aplica el desarme normal. La ventana no sustituye los gates OOS ni los límites de riesgo. El daemon distribuido sigue arrancando en PAPER y `--arm` sigue rechazando porque no carga evidencia ni secretos; esta funcionalidad queda cubierta en el runtime para una futura ruta de armado validada.
+
 ## Kill switch y desarme
 
 - `--disarm` o `trip_kill_switch` paran órdenes nuevas, marcan las órdenes en seco como canceladas y enganchan el corte hasta reiniciar el proceso. El reinicio vuelve a paper y no rearma.
