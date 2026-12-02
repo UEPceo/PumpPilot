@@ -234,7 +234,7 @@ mod tests {
         let mut l = NetEdgeLearner::default();
         for i in 0..40 {
             l.record_closed(ClosedTradeOutcome { key: key(), position_id: format!("p-{i}"),
-                net_return_fraction: if i % 2 == 0 { 0.02 } else { -0.015 },
+                net_return_fraction: if (i / 4) % 2 == 0 { 0.02 } else { -0.015 },
                 closed_at_ms: i as u64 + 1 }).unwrap();
         }
         assert_eq!(l.assess(key()).action, EdgeAction::ReduceResearchOnly);
