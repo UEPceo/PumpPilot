@@ -327,6 +327,44 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertGreater(event_id, before)
 
+    async def test_duplicate_decoded_event_retains_second_provider_source(self):
+        now = datetime.now(timezone.utc)
+        signature = "6" * 64
+        event = {
+            "actor_wallet": WALLET, "mint": MINT, "relation": "bought",
+            "event_index": 7, "program_id": PROGRAM, "instruction_name": "buy",
+            "decoder_version": "integration-test", "account_map": {"user": WALLET},
+        }
+        transaction = {"transaction": {"message": {"accountKeys": [WALLET]}}, "meta": None}
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_feeds(provider_id,endpoint_label,enabled)
+                   VALUES('integration-provider-b','integration-test-b',TRUE)
+                   ON CONFLICT(provider_id) DO NOTHING"""
+            )
+        first = await persist_decoded_event(
+            self.pool, "integration-provider", signature, 500, now, now, event, transaction
+        )
+        second = await persist_decoded_event(
+            self.pool, "integration-provider-b", signature, 500, now, now, event, transaction
+        )
+        self.assertTrue(first)
+        self.assertFalse(second)
+        async with self.pool.acquire() as conn:
+            canonical_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM collector_decoded_events WHERE signature=$1", signature
+            )
+            source_rows = await conn.fetch(
+                """SELECT provider_id FROM collector_decoded_event_sources
+                   WHERE signature=$1 AND event_index=7 AND program_id=$2
+                   ORDER BY provider_id""",
+                signature, PROGRAM,
+            )
+        self.assertEqual(canonical_count, 1)
+        self.assertEqual([row["provider_id"] for row in source_rows],
+                         ["integration-provider", "integration-provider-b"])
+
+
     async def test_persists_balance_deltas_with_decoded_wallet_event(self):
         now = datetime.now(timezone.utc)
         event = {
