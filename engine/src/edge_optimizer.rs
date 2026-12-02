@@ -210,6 +210,28 @@ mod tests {
         assert_eq!(l.assess(key()).action, EdgeAction::ReduceResearchOnly);
     }
     #[test]
+    fn clustered_returns_do_not_receive_iid_confidence_credit() {
+        let mut alternating = NetEdgeLearner::default();
+        let mut clustered = NetEdgeLearner::default();
+        for i in 0..80 {
+            let alternating_return = if i % 2 == 0 { 0.012 } else { -0.002 };
+            let clustered_return = if (i / 10) % 2 == 0 { 0.012 } else { -0.002 };
+            alternating.record_closed(ClosedTradeOutcome {
+                key: key(), position_id: format!("alt-{i}"),
+                net_return_fraction: alternating_return, closed_at_ms: i as u64 + 1,
+            }).unwrap();
+            clustered.record_closed(ClosedTradeOutcome {
+                key: key(), position_id: format!("cluster-{i}"),
+                net_return_fraction: clustered_return, closed_at_ms: i as u64 + 1,
+            }).unwrap();
+        }
+        assert_eq!(alternating.assess(key()).action, EdgeAction::AllowValidated);
+        assert_eq!(clustered.assess(key()).action, EdgeAction::ReduceResearchOnly);
+        assert!(clustered.assess(key()).lower_confidence_bound.unwrap()
+            < alternating.assess(key()).lower_confidence_bound.unwrap());
+    }
+
+    #[test]
     fn five_consecutive_losses_trigger_cooldown() {
         let mut l = NetEdgeLearner::default(); feed(&mut l, 30, 0.01);
         for i in 0..5 {
