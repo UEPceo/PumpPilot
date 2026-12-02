@@ -137,6 +137,7 @@ def run_walk_forward(series: dict, events: list[dict], *,
                      impact_multiplier: D = D("0.25"),
                      max_slippage_bps: D = D("500"),
                      max_open_positions: int = 5,
+                     max_gap_seconds: int = 180,
                      min_train_trades: int = 30) -> dict:
     timestamps = sorted({
         snapshot.observed_at
@@ -172,6 +173,7 @@ def run_walk_forward(series: dict, events: list[dict], *,
                 holding_snapshots=spec.holding,
                 momentum_threshold_bps=D(spec.momentum_bps),
                 min_liquidity_usd=D(spec.min_liquidity_usd),
+                max_gap_seconds=max_gap_seconds,
             )
             candidate_cache[spec.name] = candidates
             metrics = _evaluate(
