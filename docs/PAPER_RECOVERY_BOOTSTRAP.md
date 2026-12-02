@@ -24,3 +24,27 @@ The authenticated Rust ledger client now decodes the collector's reconciled JSON
 The periodic `PaperBook::reconcile_persisted` path fetches a fresh snapshot and compares every position, account pause/freeze state and idempotency key. Transport errors, invalid snapshots or any divergence freeze new entries and pause the strategy. It does not silently overwrite the local or durable state, and it does not fabricate exits.
 
 The caller/supervisor must invoke startup restoration before starting its paper loop and schedule periodic reconciliation. A production Compose supervisor and a process-kill/restart test across the full Rust + collector + PostgreSQL runtime remain required. Until those are delivered and validated, do not claim continuous autonomous paper execution.
+
+
+## Durable adaptive learner history
+
+Adaptive entries now attach `adaptive_edge.regime` and `adaptive_edge.setup` to immutable decision evidence. When a position closes, the collector derives its net return from the reconciled realized PnL divided by the sum of buy fills plus entry fees, then inserts one row into `paper_edge_outcomes` (unique by position ID). The collector does not accept a client-supplied return label. The outcome is created in the same PostgreSQL transaction as the final sell fill.
+
+The authenticated `GET /internal/v1/paper/accounts/{account_id}/edge-history?offset=0&limit=500` endpoint verifies the complete account fill ledger before returning a bounded page. The Rust client validates source/reconciliation markers, pagination consistency, setup/regime ranges, finite net returns, timestamps and duplicate position IDs. The runtime rebuilds a replacement learner from every page and only swaps it into service after the complete history is read successfully.
+
+## Persistent supervisor
+
+An opt-in `paper-runtime` Compose profile now runs `paper_runtime_daemon`. It requires:
+- `PUMPPILOT_INTERNAL_PAPER_SECRET` (at least 32 bytes, private service network only)
+- `PAPER_ACCOUNT_ID` (pre-provisioned paper account UUID)
+- `PAPER_RECONCILE_INTERVAL_SECONDS` (5–300; default 15)
+
+Start with:
+`docker compose -f docker-compose.collector.yml --profile paper-runtime up -d --build paper-runtime`
+
+Inspect:
+`docker compose -f docker-compose.collector.yml --profile paper-runtime logs -f paper-runtime`
+
+Startup restores positions and learner history before emitting ready. Every cycle reconciles the in-memory book against PostgreSQL and reloads the complete closed-trade history. Any transport, reconciliation or history failure freezes the local book and writes a durable account pause/freeze plus an audit row in `paper_integrity_events`. The latch survives process restart and must be cleared only by a separate explicit operator recovery procedure.
+
+**Execution boundary:** the supervisor currently has no market-data/quote adapter. It is a persistent recovery, learning and integrity process and deliberately does not open or close positions. It does not claim continuous autonomous trading. New paper entries must use `PaperBook::open_adaptive` or `open_adaptive_persisted`; raw open methods are crate-private, while the separate synthetic benchmark path only accepts clearly labeled synthetic fixtures.
