@@ -1687,6 +1687,8 @@ mod tests {
         let (config, request) = ready();
         let mut runtime = LiveRuntime::boot(config);
         runtime.try_arm(request).expect("synthetic arm");
+        // Existing execution tests exercise post-learning behavior explicitly.
+        runtime.learning_until_ms = Some(0);
         assert!(runtime.is_armed());
         assert!(!runtime.network_broadcast_reachable());
         assert!(!runtime.status().repository_has_passing_oos_strategy);
@@ -2122,6 +2124,39 @@ mod tests {
             .unwrap_err()
             .contains("live_not_armed"));
         assert_eq!(runtime.dry_run_submissions(), 0);
+    }
+
+    #[test]
+    fn live_start_blocks_entries_for_bounded_period_but_learning_continues() {
+        let (config, request) = ready();
+        let start_ms = request.snapshot.now_ms;
+        let mut runtime = LiveRuntime::boot(config);
+        runtime.try_arm(request).unwrap();
+
+        assert_eq!(
+            runtime.submit_order(sample_order("learning-locked"), start_ms).unwrap_err().to_string(),
+            "learning_period_active"
+        );
+
+        // Market observations and learner updates remain accepted during the lock.
+        let mut observation = ready_snapshot();
+        observation.now_ms = start_ms + 1_000;
+        observation.feeds = Some(vec![
+            feed("provider-a", observation.now_ms - 100, 100),
+            feed("provider-b", observation.now_ms - 80, 101),
+        ]);
+        runtime.observe(observation).unwrap();
+
+        let unlocked_ms = start_ms.saturating_add(LIVE_LEARNING_PERIOD_MS);
+        let mut after_window = ready_snapshot();
+        after_window.now_ms = unlocked_ms;
+        after_window.feeds = Some(vec![
+            feed("provider-a", unlocked_ms - 100, 100),
+            feed("provider-b", unlocked_ms - 80, 101),
+        ]);
+        runtime.observe(after_window).unwrap();
+        assert!(runtime.learning_until_ms.is_some_and(|until| unlocked_ms >= until));
+        assert!(runtime.submit_order(sample_order("learning-finished"), unlocked_ms).is_ok());
     }
 
     #[test]
