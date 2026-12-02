@@ -13,6 +13,7 @@ from collector.api import create_app
 from collector.paper_ledger import create_paper_account
 from collector.auth import internal_request_signature
 from collector.decoder import b58encode
+from collector.gecko_ohlcv import MIN_REQUEST_INTERVAL_SECONDS, reserve_global_request_slot
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 JWT_SECRET = "runtime-integration-jwt-secret-" + ("j" * 40)
@@ -82,6 +83,23 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         headers = self.signed_headers("POST", path, raw, nonce)
         headers["Content-Type"] = "application/json"
         return await self.client.post(path, data=raw, headers=headers), headers, raw
+
+    async def test_gecko_global_request_slots_are_durable_and_spaced(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE collector_provider_rate_limits
+                   SET next_request_at=now() WHERE provider='geckoterminal'"""
+            )
+        first = await reserve_global_request_slot(self.pool)
+        second = await reserve_global_request_slot(self.pool)
+        spacing = (second-first).total_seconds()
+        self.assertGreaterEqual(spacing, MIN_REQUEST_INTERVAL_SECONDS - 0.001)
+        async with self.pool.acquire() as conn:
+            stored = await conn.fetchval(
+                """SELECT next_request_at FROM collector_provider_rate_limits
+                   WHERE provider='geckoterminal'"""
+            )
+        self.assertGreaterEqual((stored-second).total_seconds(), MIN_REQUEST_INTERVAL_SECONDS - 0.001)
 
     async def test_internal_ohlcv_endpoint_requires_hmac_and_returns_only_closed_contiguous_candles(self):
         mint = b58encode(bytes([2] * 32))
