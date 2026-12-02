@@ -401,12 +401,29 @@ async def record_exit(
                     net_return = _decimal(learning["realized_net_pnl_sol"], "realized_net_pnl") / notional
                     if not net_return.is_finite() or not Decimal("-1") <= net_return <= Decimal("10"):
                         raise ValueError("closed_trade_net_return_out_of_range")
+                    indicator_features = learning["indicator_features"]
+                    if isinstance(indicator_features, str):
+                        try:
+                            indicator_features = json.loads(indicator_features)
+                        except (ValueError, TypeError):
+                            raise ValueError("indicator_features_invalid") from None
+                    if indicator_features is not None:
+                        if (not isinstance(indicator_features, dict)
+                                or indicator_features.get("version") != 1
+                                or not isinstance(indicator_features.get("values"), list)
+                                or len(indicator_features["values"]) != 16):
+                            raise ValueError("indicator_features_invalid")
+                        for value in indicator_features["values"]:
+                            parsed = _decimal(value, "indicator_feature")
+                            if parsed < Decimal("-1") or parsed > Decimal("1"):
+                                raise ValueError("indicator_feature_out_of_range")
                     await conn.execute(
                         """INSERT INTO paper_edge_outcomes
-                           (position_id,account_id,regime,setup,net_return_fraction,closed_at)
-                           VALUES($1,$2,$3,$4,$5,$6)
+                           (position_id,account_id,regime,setup,net_return_fraction,closed_at,indicator_features)
+                           VALUES($1,$2,$3,$4,$5,$6,$7::jsonb)
                            ON CONFLICT(position_id) DO NOTHING""",
                         position_id, account_id, regime, setup, str(net_return), learning["closed_at"],
+                        _json(indicator_features) if indicator_features is not None else None,
                     )
     async with pool.acquire() as conn:
         rows = await conn.fetch(
