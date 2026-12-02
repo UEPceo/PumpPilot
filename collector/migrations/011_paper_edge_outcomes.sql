@@ -1,6 +1,7 @@
 -- Durable, idempotent net-edge observations derived only from reconciled closed paper positions.
 CREATE TABLE IF NOT EXISTS paper_edge_outcomes (
-  position_id TEXT PRIMARY KEY REFERENCES paper_positions(position_id),
+  outcome_id BIGSERIAL PRIMARY KEY,
+  position_id TEXT NOT NULL UNIQUE REFERENCES paper_positions(position_id),
   account_id UUID NOT NULL REFERENCES paper_accounts(account_id),
   regime SMALLINT NOT NULL CHECK (regime BETWEEN 0 AND 255),
   setup INTEGER NOT NULL CHECK (setup BETWEEN 0 AND 65535),
