@@ -46,10 +46,30 @@ def assess_candidate(row: dict) -> dict:
         missing.append("complete_launch_metadata")
     else:
         score += 10
-    if row.get("checkpoint_completeness") != "complete":
+    risk_values = [
+        row.get("creator_sold_supply_pct"), row.get("related_wallet_sold_supply_pct"),
+        row.get("top1_holder_pct"), row.get("top5_holder_pct"), row.get("top10_holder_pct"),
+    ]
+    try:
+        risk_values = [Decimal(str(value)) if value is not None else None for value in risk_values]
+        risk_valid = all(value is not None and value.is_finite() and 0 <= value <= 100 for value in risk_values)
+    except Exception:
+        risk_valid = False
+    blocked_reasons = []
+    if row.get("checkpoint_completeness") != "complete" or not risk_valid:
         missing.append("complete_launch_risk_checkpoint")
     else:
-        score += 10
+        creator_sold, related_sold, top1, top5, top10 = risk_values
+        if creator_sold >= Decimal("3"):
+            blocked_reasons.append("creator_distribution_detected")
+        if related_sold >= Decimal("4"):
+            blocked_reasons.append("related_wallet_distribution_detected")
+        if top1 >= Decimal("20") or top5 >= Decimal("45") or top10 >= Decimal("60"):
+            blocked_reasons.append("holder_concentration_above_preselection_limits")
+        if blocked_reasons:
+            missing.extend(blocked_reasons)
+        else:
+            score += 10
     if row.get("sell_quote_available") is not True:
         missing.append("executable_size_specific_sell_quote")
     elif (row.get("sell_quote_age_ms") is None or row["sell_quote_age_ms"] > 3000
@@ -64,7 +84,7 @@ def assess_candidate(row: dict) -> dict:
     # builder is not yet connected to this collector-side candidate queue.
     missing.append("rust_strategy_input_adapter")
     return {
-        "candidate_state": "awaiting_engine_input" if score >= 70 and missing == ["rust_strategy_input_adapter"] else "awaiting_evidence",
+        "candidate_state": "blocked" if blocked_reasons else ("awaiting_engine_input" if score >= 70 and missing == ["rust_strategy_input_adapter"] else "awaiting_evidence"),
         "preselection_score": min(100, score),
         "missing_evidence": missing,
         "strategy_input_ready": False,
@@ -114,7 +134,9 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                ),
                checkpoints AS (
                  SELECT DISTINCT ON (mint) mint,completeness,sell_quote_available,
-                        sell_quote_age_ms,sell_depth_to_position_ratio,sell_price_impact_pct
+                        sell_quote_age_ms,sell_depth_to_position_ratio,sell_price_impact_pct,
+                        creator_sold_supply_pct,related_wallet_sold_supply_pct,
+                        top1_holder_pct,top5_holder_pct,top10_holder_pct
                  FROM launch_checkpoints
                  ORDER BY mint,captured_at DESC,checkpoint_name DESC
                )
@@ -129,7 +151,9 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                       COALESCE(t.completeness,'partial') AS launch_completeness,
                       COALESCE(k.completeness,'partial') AS checkpoint_completeness,
                       k.sell_quote_available,k.sell_quote_age_ms,
-                      k.sell_depth_to_position_ratio,k.sell_price_impact_pct
+                      k.sell_depth_to_position_ratio,k.sell_price_impact_pct,
+                      k.creator_sold_supply_pct,k.related_wallet_sold_supply_pct,
+                      k.top1_holder_pct,k.top5_holder_pct,k.top10_holder_pct
                FROM recent r
                LEFT JOIN market m ON m.token_mint=r.mint
                LEFT JOIN flow f ON f.token_mint=r.mint
@@ -178,6 +202,11 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                         "sell_quote_age_ms": row["sell_quote_age_ms"],
                         "sell_depth_to_position_ratio": row["sell_depth_to_position_ratio"],
                         "sell_price_impact_pct": row["sell_price_impact_pct"],
+                        "creator_sold_supply_pct": row["creator_sold_supply_pct"],
+                        "related_wallet_sold_supply_pct": row["related_wallet_sold_supply_pct"],
+                        "top1_holder_pct": row["top1_holder_pct"],
+                        "top5_holder_pct": row["top5_holder_pct"],
+                        "top10_holder_pct": row["top10_holder_pct"],
                         "source": "collector_preselection_only",
                     }),
                 )
