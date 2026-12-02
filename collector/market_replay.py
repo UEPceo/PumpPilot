@@ -55,6 +55,7 @@ class Candidate:
     provider_agreement_coverage_pct: Decimal | None = None
     creator_sold_60s: bool | None = None
     mark_path: tuple[tuple[datetime, Decimal], ...] = ()
+    exit_path_complete: bool = True
 
 
 def dec(value, default=None):
@@ -99,16 +100,23 @@ def build_candidates(
             entry = snapshots[index]
             baseline = snapshots[index - lookback]
             exit_snapshot = snapshots[index + holding_snapshots]
-            window = snapshots[index - lookback:index + holding_snapshots + 1]
+            # Only the lookback and entry snapshot are knowable at decision time.
+            entry_window = snapshots[index - lookback:index + 1]
             if any((b.observed_at - a.observed_at).total_seconds() <= 0
                    or (b.observed_at - a.observed_at).total_seconds() > max_gap_seconds
-                   for a, b in zip(window, window[1:])):
+                   for a, b in zip(entry_window, entry_window[1:])):
                 index += 1
                 continue
+            future_window = snapshots[index:index + holding_snapshots + 1]
+            exit_path_complete = not any(
+                (b.observed_at - a.observed_at).total_seconds() <= 0
+                or (b.observed_at - a.observed_at).total_seconds() > max_gap_seconds
+                for a, b in zip(future_window, future_window[1:])
+            )
             momentum = (entry.price_usd / baseline.price_usd - D(1)) * D(10000)
             # Entry eligibility may only use information available at entry time.
-            # Exit liquidity remains available to the later fill-impact model, but
-            # must never decide retrospectively whether this candidate was entered.
+            # Future exit liquidity and future data gaps are outcome/execution
+            # evidence; they cannot retroactively suppress a valid entry signal.
             if (momentum >= momentum_threshold_bps
                     and entry.liquidity_usd >= min_liquidity_usd):
                 candidates.append(Candidate(
@@ -116,7 +124,8 @@ def build_candidates(
                     entry.price_usd, exit_snapshot.price_usd,
                     entry.liquidity_usd, exit_snapshot.liquidity_usd, momentum,
                     mark_path=tuple((point.observed_at, point.price_usd)
-                                    for point in snapshots[index:index + holding_snapshots + 1]),
+                                    for point in future_window),
+                    exit_path_complete=exit_path_complete,
                 ))
                 # Non-overlapping samples for this pool. A candidate cannot reuse
                 # its exit snapshot as the entry of another simulated position.
@@ -211,6 +220,7 @@ def simulate_tier(
     records = []
     active: list[dict] = []
     skipped_open_limit = skipped_exposure = skipped_reserve = skipped_same_mint = 0
+    skipped_unresolved_exit_data = 0
     max_open_observed = 0
     fee_fraction = fee_bps / D(10000)
 
@@ -320,6 +330,9 @@ def simulate_tier(
         })
 
     for candidate in candidates:
+        if not candidate.exit_path_complete:
+            skipped_unresolved_exit_data += 1
+            continue
         advance_marks(candidate.entry_at)
         due = sorted((p for p in active if p["candidate"].exit_at <= candidate.entry_at),
                      key=lambda p: (p["candidate"].exit_at, p["candidate"].mint))
@@ -387,7 +400,8 @@ def simulate_tier(
     return {
         "requested_round_trips": transactions,
         "completed_round_trips": count,
-        "data_sufficient": count == transactions,
+        "data_sufficient": count == transactions and skipped_unresolved_exit_data == 0,
+        "skipped_unresolved_exit_data": skipped_unresolved_exit_data,
         "profitability_gate": "pass" if net_pnl > 0 and profit_factor is not None and profit_factor > D("1.2") else "fail",
         "starting_balance_usd": str(starting_balance_usd),
         "ending_balance_usd": str(cash),
