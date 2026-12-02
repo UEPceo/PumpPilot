@@ -72,5 +72,5 @@ A 100,000 completed-round-trip replay is a scale target, not a promise that the 
 
 - PR #35 real-market replay: workflow run 46868066837 — Rust, headless lab, collector, PostgreSQL and Android jobs passed.
 - PR #36 on-chain event features: workflow run 46868663072 — all five CI jobs passed.
-- PR #37 portfolio and integrated replay changes: CI run pending/in progress at the time this audit was authored. Do not treat PR #37 as validated until all five jobs pass on its latest commit.
+- PR #37 portfolio and integrated replay changes: workflow run 46871943196 — all five jobs passed (Rust engine, headless lab, collector, PostgreSQL and Android). This validates code/tests at the run's head SHA 65917f564c2fa5a7abd98c668f831002749776c7; subsequent documentation-only changes do not alter executable code.
 - PRs remain draft and unmerged.
