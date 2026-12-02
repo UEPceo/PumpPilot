@@ -34,7 +34,8 @@ class StrategyResearchTests(unittest.TestCase):
         candidates = [
             self.candidate(10, 15),
             self.candidate(18, 22),
-            self.candidate(20, 25),\n            self.candidate(21, 26),
+            self.candidate(20, 25),
+            self.candidate(21, 26),
         ]
         selected = _in_window(
             candidates, self.start, self.start + timedelta(minutes=20)
