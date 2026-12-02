@@ -569,13 +569,13 @@ def parse_args():
     parser.add_argument("--max-gap-seconds", type=int, default=180)
     parser.add_argument("--min-unique-buyers-30s", type=int, default=2)
     parser.add_argument("--min-provider-coverage-pct", type=Decimal, default=D("100"))
-    parser.add_argument("--min-train-trades", type=int, default=30)
+    parser.add_argument("--min-train-trades", type=int, default=100)
     parser.add_argument("--fee-bps", type=Decimal, default=D("25"))
     parser.add_argument("--base-slippage-bps", type=Decimal, default=D("20"))
     parser.add_argument("--impact-multiplier", type=Decimal, default=D("0.25"))
     parser.add_argument("--max-slippage-bps", type=Decimal, default=D("500"))
     args = parser.parse_args()
-    if args.max_snapshots < 1 or args.lookback < 1 or args.holding_snapshots < 1 or args.max_gap_seconds < 1 or args.min_unique_buyers_30s < 1 or args.min_train_trades < 10:
+    if args.max_snapshots < 1 or args.lookback < 1 or args.holding_snapshots < 1 or args.max_gap_seconds < 1 or args.min_unique_buyers_30s < 1 or args.min_train_trades < 30:
         parser.error("snapshot limits, lookback, holding snapshots, max gap and buyer threshold must be positive; min train trades must be >=10")
     if not D(0) < args.min_provider_coverage_pct <= D(100):
         parser.error("minimum provider agreement coverage must be in (0, 100]")
