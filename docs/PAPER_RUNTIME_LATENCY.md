@@ -14,7 +14,7 @@ The supervisor now:
 - Defaults to eight concurrent requests; configurable with `PAPER_MARKET_CONTEXT_CONCURRENCY` from 1 to 32.
 - Keeps directive writes and local state changes ordered: a directive is persisted before its matching PaperBook mutation.
 - Converts a failed worker/request into an explicitly unhealthy, stale context. It never substitutes a healthy value.
-- Logs `reconcile_ms`, `market_context_fetch_ms`, `directive_persist_ms` and `cycle_ms` for every healthy supervisor cycle.
+- Logs `reconcile_ms`, `market_context_fetch_ms`, `position_processing_ms` and `cycle_ms` for every healthy supervisor cycle.
 
 The concurrency unit test verifies that duplicate mints are fetched once and that observed parallelism stays within the configured bound. It is a correctness test, not a network latency benchmark.
 
@@ -22,7 +22,7 @@ The concurrency unit test verifies that duplicate mints are fetched once and tha
 
 - `market_context_fetch_ms`: elapsed wall time to fetch all unique open-position mints, including internal API and database/network delay.
 - `reconcile_ms`: persisted paper-book snapshot reconciliation time.
-- `directive_persist_ms`: time spent processing positions and persisting any newly required directives.
+- `position_processing_ms`: time spent processing positions and persisting any newly required directives.
 - `cycle_ms`: elapsed time from the start of reconciliation through market observation/directive processing and edge-history refresh.
 
 The polling interval remains 15 seconds by default. It is a monitoring cadence, not a transaction execution delay. Do not interpret DEX Screener context as an executable quote or as a sell permission.
