@@ -1,0 +1,237 @@
+"""Rate-limited GeckoTerminal OHLCV ingestion for Solana pools.
+
+OHLCV is chart history, not an executable quote. Provider responses are stored
+verbatim with provider identity; malformed or sparse candles are never imputed.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import time
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+import aiohttp
+import asyncpg
+
+LOG = logging.getLogger("pumppilot.ohlcv")
+BASE_URL = "https://api.geckoterminal.com/api/v2"
+NETWORK = "solana"
+TIMEFRAME = "minute"
+AGGREGATE = 1
+TIMEFRAME_SECONDS = 60
+CANDLE_LIMIT = 1000
+POLL_INTERVAL_SECONDS = max(60, int(os.getenv("OHLCV_PAIR_REFRESH_SECONDS", "60")))
+# Public GeckoTerminal API documents approximately 10 requests/minute.
+MIN_REQUEST_INTERVAL_SECONDS = max(7.5, float(os.getenv("GECKO_MIN_REQUEST_INTERVAL_SECONDS", "8")))
+MAX_RESPONSE_BYTES = 2_000_000
+
+
+def _positive_decimal(value: Any) -> Decimal | None:
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    return number if number.is_finite() and number > 0 else None
+
+
+def parse_ohlcv_rows(body: Any, *, pair_address: str, token_mint: str,
+                     fetched_at: datetime) -> list[tuple]:
+    if not isinstance(body, dict):
+        raise ValueError("gecko_response_not_object")
+    data = body.get("data")
+    attributes = data.get("attributes") if isinstance(data, dict) else None
+    raw_rows = attributes.get("ohlcv_list") if isinstance(attributes, dict) else None
+    if not isinstance(raw_rows, list):
+        raise ValueError("gecko_ohlcv_list_missing")
+    rows = []
+    seen = set()
+    for raw in raw_rows:
+        if not isinstance(raw, list) or len(raw) != 6:
+            continue
+        timestamp, open_value, high_value, low_value, close_value, volume_value = raw
+        if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
+            continue
+        if not float(timestamp).is_integer() or timestamp <= 0:
+            continue
+        opened = datetime.fromtimestamp(int(timestamp), tz=timezone.utc)
+        values = [_positive_decimal(x) for x in
+                  (open_value, high_value, low_value, close_value)]
+        try:
+            volume = Decimal(str(volume_value))
+        except (InvalidOperation, TypeError, ValueError):
+            continue
+        if (any(x is None for x in values) or not volume.is_finite() or volume < 0):
+            continue
+        open_usd, high_usd, low_usd, close_usd = values
+        if high_usd < max(open_usd, close_usd, low_usd) or low_usd > min(open_usd, close_usd, high_usd):
+            continue
+        if opened in seen:
+            continue
+        seen.add(opened)
+        rows.append((
+            pair_address, token_mint, TIMEFRAME_SECONDS, opened,
+            open_usd, high_usd, low_usd, close_usd, volume,
+            "geckoterminal", fetched_at,
+            json.dumps(raw, separators=(",", ":"), allow_nan=False),
+        ))
+    rows.sort(key=lambda row: row[3])
+    return rows
+
+
+async def fetch_ohlcv(session: aiohttp.ClientSession, pair_address: str) -> Any:
+    url = f"{BASE_URL}/networks/{NETWORK}/pools/{pair_address}/ohlcv/{TIMEFRAME}"
+    params = {
+        "aggregate": str(AGGREGATE), "limit": str(CANDLE_LIMIT),
+        "currency": "usd", "token": "base", "include_empty_intervals": "false",
+    }
+    headers = {
+        "Accept": "application/json;version=20230203",
+        "User-Agent": "PumpPilot-market-data/1.0",
+    }
+    async with session.get(url, params=params, headers=headers) as response:
+        if response.status == 429 or response.status >= 500:
+            raise RuntimeError(f"gecko_transient_http_{response.status}")
+        response.raise_for_status()
+        raw = await response.content.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise RuntimeError("gecko_response_too_large")
+        try:
+            body = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise RuntimeError("gecko_invalid_json") from exc
+    return body
+
+
+async def claim_next_pair(pool: asyncpg.Pool) -> tuple[str, str] | None:
+    """Open positions first, then recent evaluated candidates; one global poller lock."""
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984211)
+            row = await conn.fetchrow(
+                """WITH prioritized AS (
+                     SELECT p.mint AS token_mint, s.pair_address, 0 AS priority,
+                            max(p.opened_at) AS relevance
+                     FROM paper_positions p
+                     JOIN LATERAL (
+                       SELECT pair_address FROM collector_market_snapshots s
+                       WHERE s.token_mint=p.mint AND s.target_is_base=TRUE
+                         AND s.price_usd>0 AND s.liquidity_usd>0
+                       ORDER BY s.observed_at DESC,s.liquidity_usd DESC LIMIT 1
+                     ) s ON TRUE
+                     WHERE p.status='open'
+                     GROUP BY p.mint,s.pair_address
+                     UNION ALL
+                     SELECT d.mint,s.pair_address,
+                            CASE WHEN d.action IN ('EnterPaper','EnterPaperResearch') THEN 1 ELSE 2 END,
+                            max(d.observed_at) AS relevance
+                     FROM paper_decisions d
+                     JOIN LATERAL (
+                       SELECT pair_address FROM collector_market_snapshots s
+                       WHERE s.token_mint=d.mint AND s.target_is_base=TRUE
+                         AND s.price_usd>0 AND s.liquidity_usd>0
+                       ORDER BY s.observed_at DESC,s.liquidity_usd DESC LIMIT 1
+                     ) s ON TRUE
+                     WHERE d.observed_at >= now()-interval '24 hours'
+                     GROUP BY d.mint,s.pair_address,d.action
+                   )
+                   SELECT c.token_mint,c.pair_address
+                   FROM prioritized c
+                   LEFT JOIN collector_ohlcv_poll_state p ON p.pair_address=c.pair_address
+                   WHERE p.last_polled_at IS NULL
+                      OR p.last_polled_at < now()-($1::int*interval '1 second')
+                   ORDER BY c.priority ASC,c.relevance DESC,
+                            p.last_polled_at ASC NULLS FIRST,c.pair_address
+                   LIMIT 1""",
+                POLL_INTERVAL_SECONDS,
+            )
+            if row is None:
+                return None
+            await conn.execute(
+                """INSERT INTO collector_ohlcv_poll_state
+                   (pair_address,token_mint,last_polled_at,last_status,last_error,updated_at)
+                   VALUES($1,$2,now(),'pending',NULL,now())
+                   ON CONFLICT(pair_address) DO UPDATE SET
+                     token_mint=EXCLUDED.token_mint,last_polled_at=now(),
+                     last_status='pending',last_error=NULL,updated_at=now()""",
+                row["pair_address"], row["token_mint"],
+            )
+            return row["token_mint"], row["pair_address"]
+
+
+async def persist_ohlcv(pool: asyncpg.Pool, mint: str, pair: str,
+                        candles: list[tuple], fetched_at: datetime) -> int:
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            if candles:
+                await conn.executemany(
+                    """INSERT INTO collector_ohlcv_candles
+                       (pair_address,token_mint,timeframe_seconds,candle_opened_at,
+                        open_usd,high_usd,low_usd,close_usd,volume_usd,provider,
+                        fetched_at,raw_payload)
+                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb)
+                       ON CONFLICT(pair_address,timeframe_seconds,candle_opened_at)
+                       DO UPDATE SET fetched_at=EXCLUDED.fetched_at,
+                         raw_payload=EXCLUDED.raw_payload
+                       WHERE collector_ohlcv_candles.provider=EXCLUDED.provider""",
+                    candles,
+                )
+            await conn.execute(
+                """INSERT INTO collector_ohlcv_poll_state
+                   (pair_address,token_mint,last_polled_at,last_status,last_error,candle_count,updated_at)
+                   VALUES($1,$2,$3,$4,NULL,$5,now())
+                   ON CONFLICT(pair_address) DO UPDATE SET
+                     token_mint=EXCLUDED.token_mint,last_polled_at=EXCLUDED.last_polled_at,
+                     last_status=EXCLUDED.last_status,last_error=NULL,
+                     candle_count=EXCLUDED.candle_count,updated_at=now()""",
+                pair, mint, fetched_at, "ok" if candles else "empty", len(candles),
+            )
+    return len(candles)
+
+
+async def mark_ohlcv_error(pool: asyncpg.Pool, mint: str, pair: str, error: str) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """INSERT INTO collector_ohlcv_poll_state
+               (pair_address,token_mint,last_polled_at,last_status,last_error,updated_at)
+               VALUES($1,$2,now(),'error',$3,now())
+               ON CONFLICT(pair_address) DO UPDATE SET
+                 token_mint=EXCLUDED.token_mint,last_polled_at=now(),
+                 last_status='error',last_error=EXCLUDED.last_error,updated_at=now()""",
+            pair, mint, error[:160],
+        )
+
+
+async def run_ohlcv_loop(pool: asyncpg.Pool, session: aiohttp.ClientSession) -> None:
+    next_request_at = 0.0
+    while True:
+        target = await claim_next_pair(pool)
+        if target is None:
+            await asyncio.sleep(5)
+            continue
+        mint, pair = target
+        delay = next_request_at - asyncio.get_running_loop().time()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        fetched_at = datetime.now(timezone.utc)
+        try:
+            body = await fetch_ohlcv(session, pair)
+            candles = parse_ohlcv_rows(
+                body, pair_address=pair, token_mint=mint, fetched_at=fetched_at,
+            )
+            count = await persist_ohlcv(pool, mint, pair, candles, fetched_at)
+            LOG.info("ohlcv pair=%s mint=%s candles=%d provider=geckoterminal",
+                     pair, mint, count)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await mark_ohlcv_error(pool, mint, pair, type(exc).__name__)
+            LOG.warning("ohlcv poll failed pair=%s type=%s", pair, type(exc).__name__)
+        next_request_at = asyncio.get_running_loop().time() + MIN_REQUEST_INTERVAL_SECONDS
+
+
+async def start_ohlcv_task(pool: asyncpg.Pool, session: aiohttp.ClientSession) -> asyncio.Task:
+    return asyncio.create_task(run_ohlcv_loop(pool, session), name="geckoterminal-ohlcv")
