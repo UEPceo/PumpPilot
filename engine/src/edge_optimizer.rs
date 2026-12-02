@@ -196,7 +196,14 @@ mod tests {
     }
     #[test]
     fn positive_consistent_net_edge_can_pass() {
-        let mut l = NetEdgeLearner::default(); feed(&mut l, 40, 0.02);
+        let mut l = NetEdgeLearner::default();
+        for i in 0..40 {
+            l.record_closed(ClosedTradeOutcome {
+                key: key(), position_id: format!("positive-{i}"),
+                net_return_fraction: if i % 2 == 0 { 0.019 } else { 0.021 },
+                closed_at_ms: i as u64 + 1,
+            }).unwrap();
+        }
         assert_eq!(l.assess(key()).action, EdgeAction::AllowValidated);
     }
     #[test]
