@@ -132,4 +132,4 @@ jobs:
       - name: Apply ordered migrations
         run: python -m collector.migrate
       - name: Run PostgreSQL-backed API, graph stream and lab relay tests
-        run: python -m unittest discover -s collector/tests -p test_api_integration.py -v
+        run: python -m unittest discover -s collector/tests -p 'test_*_integration.py' -v
