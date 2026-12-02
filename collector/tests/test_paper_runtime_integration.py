@@ -11,6 +11,7 @@ from collector import migrate
 from collector.api import create_app
 from collector.paper_ledger import create_paper_account
 from collector.auth import internal_request_signature
+from collector.decoder import b58encode
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 JWT_SECRET = "runtime-integration-jwt-secret-" + ("j" * 40)
@@ -151,6 +152,77 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first.status, 200)
         replayed_nonce = await self.client.post(path, data=raw, headers=valid_headers)
         self.assertEqual(replayed_nonce.status, 401)
+
+
+    async def test_internal_market_context_exposes_provider_verified_onchain_signals(self):
+        mint = b58encode(uuid.uuid4().bytes * 2)
+        creator = b58encode(uuid.uuid4().bytes * 2)
+        buyer = b58encode(uuid.uuid4().bytes * 2)
+        provider_a = f"onchain-a-{uuid.uuid4().hex}"
+        provider_b = f"onchain-b-{uuid.uuid4().hex}"
+        signature_buy = f"sig-buy-{uuid.uuid4().hex}"
+        signature_sell = f"sig-sell-{uuid.uuid4().hex}"
+        program = "Pump111111111111111111111111111111111111"
+        now = await self.pool.fetchval("SELECT now()")
+        try:
+            async with self.pool.acquire() as conn:
+                for provider in (provider_a, provider_b):
+                    await conn.execute(
+                        """INSERT INTO collector_feeds(
+                             provider_id,endpoint_label,enabled,connected,integrity_blocked,last_heartbeat_at
+                           ) VALUES($1,$2,TRUE,TRUE,FALSE,now())""",
+                        provider, provider,
+                    )
+                await conn.execute(
+                    """INSERT INTO token_launches(
+                         mint,creator,created_slot,created_at,program_id,decoder_version,first_seen_provider
+                       ) VALUES($1,$2,1,$3,$4,'test-decoder',$5)""",
+                    mint, creator, now, program, provider_a,
+                )
+                for event_index, signature, relation, actor, instruction in (
+                    (1, signature_buy, "bought", buyer, "buy"),
+                    (2, signature_sell, "sold", creator, "sell"),
+                ):
+                    await conn.execute(
+                        """INSERT INTO collector_decoded_events(
+                             signature,slot,event_index,program_id,instruction_name,relation,
+                             actor_wallet,mint,provider_id,observed_at,decoder_version,account_map
+                           ) VALUES($1,1,$2,$3,$4,$5,$6,$7,$8,now(),'test-decoder','{}'::jsonb)""",
+                        signature, event_index, program, instruction, relation, actor, mint, provider_a,
+                    )
+                    for provider in (provider_a, provider_b):
+                        await conn.execute(
+                            """INSERT INTO collector_decoded_event_sources(
+                                 signature,slot,event_index,program_id,provider_id,instruction_name,
+                                 relation,actor_wallet,mint,decoder_version,observed_at,account_map
+                               ) VALUES($1,1,$2,$3,$4,$5,$6,$7,$8,'test-decoder',now(),'{}'::jsonb)""",
+                            signature, event_index, program, provider, instruction, relation, actor, mint,
+                        )
+            path = f"/internal/v1/market/{mint}/context"
+            response = await self.client.get(path, headers=self.signed_headers("GET", path))
+            self.assertEqual(response.status, 200)
+            result = await response.json()
+            self.assertTrue(result["onchain_evidence_fresh"])
+            self.assertEqual(result["onchain_event_count_5m"], 2)
+            self.assertEqual(result["onchain_unique_buyers_30s"], 1)
+            self.assertEqual(result["onchain_unique_sellers_30s"], 1)
+            self.assertTrue(result["onchain_creator_sold_60s"])
+            self.assertEqual(result["onchain_provider_agreement_coverage_pct"], 100.0)
+        finally:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    "DELETE FROM collector_decoded_event_sources WHERE signature=ANY($1::text[])",
+                    [signature_buy, signature_sell],
+                )
+                await conn.execute(
+                    "DELETE FROM collector_decoded_events WHERE signature=ANY($1::text[])",
+                    [signature_buy, signature_sell],
+                )
+                await conn.execute("DELETE FROM token_launches WHERE mint=$1", mint)
+                await conn.execute(
+                    "DELETE FROM collector_feeds WHERE provider_id=ANY($1::text[])",
+                    [provider_a, provider_b],
+                )
 
     async def test_internal_endpoint_is_disabled_without_server_secret(self):
         disabled = TestClient(TestServer(create_app(self.pool, JWT_SECRET)))
