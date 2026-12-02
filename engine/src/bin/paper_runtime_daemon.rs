@@ -23,6 +23,113 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
+
+fn json_field<'a>(object: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{}\":", key);
+    let start = object.find(&needle)? + needle.len();
+    let tail = object[start..].trim_start();
+    if let Some(value) = tail.strip_prefix('"') {
+        let end = value.find('"')?;
+        Some(&value[..end])
+    } else {
+        let end = tail.find(|ch: char| ch == ',' || ch == '}' || ch.is_whitespace()).unwrap_or(tail.len());
+        if end == 0 { None } else { Some(&tail[..end]) }
+    }
+}
+
+fn candidate_objects(body: &str) -> Result<Vec<&str>, String> {
+    let marker = "\"candidates\":[";
+    let start = body.find(marker).ok_or("candidate_queue_missing_array")? + marker.len();
+    let bytes = body.as_bytes();
+    let mut index = start;
+    let mut objects = Vec::new();
+    while index < bytes.len() {
+        match bytes[index] {
+            b']' => return Ok(objects),
+            b' ' | b'\n' | b'\r' | b'\t' | b',' => index += 1,
+            b'{' => {
+                let object_start = index;
+                let mut depth = 0usize;
+                let mut in_string = false;
+                let mut escaped = false;
+                while index < bytes.len() {
+                    let byte = bytes[index];
+                    if in_string {
+                        if escaped { escaped = false; }
+                        else if byte == b'\\' { escaped = true; }
+                        else if byte == b'"' { in_string = false; }
+                    } else {
+                        match byte {
+                            b'"' => in_string = true,
+                            b'{' => depth += 1,
+                            b'}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    index += 1;
+                                    objects.push(&body[object_start..index]);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    index += 1;
+                }
+                if depth != 0 || in_string { return Err("candidate_queue_malformed_object".into()); }
+            }
+            _ => return Err("candidate_queue_invalid_array_item".into()),
+        }
+    }
+    Err("candidate_queue_unterminated_array".into())
+}
+
+fn process_candidate_preselection(
+    client: &PaperLedgerClient, account_id: &str,
+) -> Result<usize, String> {
+    let body = client.candidate_queue(100).map_err(|e| format!("candidate_queue_fetch:{e}"))?;
+    if !body.contains("\"entry_authorization_supported\":false") {
+        return Err("candidate_queue_authorization_contract_violation".into());
+    }
+    let candidates = candidate_objects(&body)?;
+    let mut persisted = 0usize;
+    for object in candidates {
+        let mint = json_field(object, "mint").ok_or("candidate_missing_mint")?;
+        let state = json_field(object, "state").ok_or("candidate_missing_state")?;
+        let score = json_field(object, "preselection_score").ok_or("candidate_missing_score")?
+            .parse::<u8>().map_err(|_| "candidate_invalid_score")?;
+        let flow = json_field(object, "dual_provider_flow_events").ok_or("candidate_missing_flow_count")?
+            .parse::<u32>().map_err(|_| "candidate_invalid_flow_count")?;
+        let buyers = json_field(object, "unique_buyers_5m").ok_or("candidate_missing_buyers")?
+            .parse::<u32>().map_err(|_| "candidate_invalid_buyers")?;
+        let sellers = json_field(object, "unique_sellers_5m").ok_or("candidate_missing_sellers")?
+            .parse::<u32>().map_err(|_| "candidate_invalid_sellers")?;
+        let candles = json_field(object, "candles_1m_count").ok_or("candidate_missing_candles")?
+            .parse::<u32>().map_err(|_| "candidate_invalid_candles")?;
+        let age = match json_field(object, "market_data_age_ms") {
+            Some("null") => None,
+            Some(value) => Some(value.parse::<u64>().map_err(|_| "candidate_invalid_market_age")?),
+            None => return Err("candidate_missing_market_age".into()),
+        };
+        let last_seen = json_field(object, "last_seen_at_ms").ok_or("candidate_missing_last_seen")?
+            .parse::<u64>().map_err(|_| "candidate_invalid_last_seen")?;
+        if json_field(object, "strategy_input_ready") != Some("false")
+            || json_field(object, "entry_authorized") != Some("false") {
+            return Err("candidate_authorization_invariant_violation".into());
+        }
+        let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen);
+        let fingerprint_hash = fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+            (hash ^ byte as u64).wrapping_mul(0x100000001b3)
+        });
+        let observation_id = format!("preselect-{:016x}", fingerprint_hash);
+        client.record_candidate_preselection_watch(
+            account_id, mint, &observation_id, state, score, flow, buyers, sellers,
+            candles, age, now_ms(),
+        ).map_err(|e| format!("candidate_watch_persist:{e}"))?;
+        persisted += 1;
+    }
+    Ok(persisted)
+}
+
 fn unhealthy_context() -> MarketContextSnapshot {
     MarketContextSnapshot {
         feed_healthy: false, market_data_fresh: false, price_change_pct: None, liquidity_drop_pct: None,
@@ -196,6 +303,20 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn candidate_queue_parser_extracts_objects_with_nested_evidence() {
+        let body = r#"{"entry_authorization_supported":false,"candidates":[{"mint":"11111111111111111111111111111111","state":"awaiting_engine_input","preselection_score":80,"readiness_evidence":{"nested":{"x":1}},"strategy_input_ready":false,"entry_authorized":false,"last_seen_at_ms":123},{"mint":"So11111111111111111111111111111111111111112","state":"blocked","preselection_score":10,"strategy_input_ready":false,"entry_authorized":false,"last_seen_at_ms":456}]}"#;
+        let objects = candidate_objects(body).unwrap();
+        assert_eq!(objects.len(), 2);
+        assert_eq!(json_field(objects[0], "mint"), Some("11111111111111111111111111111111"));
+        assert_eq!(json_field(objects[1], "state"), Some("blocked"));
+    }
+
+    #[test]
+    fn candidate_queue_parser_rejects_malformed_array() {
+        assert!(candidate_objects(r#"{"candidates":[{"mint":"x"}"#).is_err());
+    }
+
+    #[test]
     fn market_context_fetch_is_deduplicated_and_bounded_parallel() {
         let mints = (0..12).map(|i| format!("mint-{i}")).chain(["mint-1".to_string(), "mint-4".to_string()]).collect::<Vec<_>>();
         let active = AtomicUsize::new(0);
@@ -278,6 +399,18 @@ fn run() -> Result<(), String> {
         let reconcile_started = Instant::now();
         if let Err(error) = book.reconcile_persisted(&client, &account_id) {
             let reconcile_ms = reconcile_started.elapsed().as_millis();
+        let candidate_observations = match process_candidate_preselection(&client, &account_id) {
+            Ok(count) => count,
+            Err(error) => {
+                // Candidate ingestion is advisory only. Existing positions continue to be
+                // managed, but an unavailable queue can never be treated as entry evidence.
+                eprintln!("paper_runtime_candidate_observation_degraded={error}");
+                0
+            }
+        };
+        if candidate_observations > 0 {
+            println!("{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"candidate_preselection_observed\",\"count\":{},\"entry_authorized\":false}}", candidate_observations);
+        }
             eprintln!("paper_runtime_integrity_failure={error};reconcile_ms={reconcile_ms}");
             continue;
         }
