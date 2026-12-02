@@ -133,7 +133,7 @@ impl NetEdgeLearner {
             .sum::<f64>() / n.max(1) as f64;
         if b.consecutive_losses >= MAX_CONSECUTIVE_LOSSES {
             return EdgeAssessment {
-                action: EdgeAction::Block, sample_count: n, mean_net_return: None,
+                action: EdgeAction::Block, sample_count: n, mean_net_return: None, mean_profit_score: None,
                 lower_confidence_bound: None, risk_multiplier: 0.0,
                 reason: "five_consecutive_net_losses_cooldown",
             };
@@ -173,7 +173,7 @@ impl NetEdgeLearner {
         } else if lcb <= 0.0 {
             EdgeAssessment {
                 action: EdgeAction::ReduceResearchOnly, sample_count: n,
-                mean_net_return: Some(mean), lower_confidence_bound: Some(lcb),
+                mean_net_return: Some(mean), mean_profit_score: Some(mean_profit_score), lower_confidence_bound: Some(lcb),
                 risk_multiplier: 0.25, reason: "positive_mean_but_edge_not_statistically_clear",
             }
         } else {
