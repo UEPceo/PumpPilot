@@ -248,7 +248,8 @@ class SolanaReadOnlyFeed(
             slotSpread!! > MAX_SLOT_SPREAD -> "RPC divergente ($slotSpread slots); datos no fiables"
             else -> "RPC alineados · diferencia $slotSpread slots"
         }
-        val backfill = providers.map { it.backfillStatus }.distinct().joinToString("/")\n        onStatus("WebSocket $online/2 · $rpcStatus · ${eventQuorum.summary()} · $backfill · solo observación")
+        val backfill = providers.map { it.backfillStatus }.distinct().joinToString("/")
+        onStatus("WebSocket $online/2 · $rpcStatus · ${eventQuorum.summary()} · $backfill · solo observación")
     }
 
     override fun close() {
@@ -275,7 +276,9 @@ class SolanaReadOnlyFeed(
         @Volatile var failures: Int = 0
         val connecting = AtomicBoolean(false)
         val reconnectScheduled = AtomicBoolean(false)
-        val decodingInFlight: MutableSet<String> = ConcurrentHashMap.newKeySet()\n        val backfillInFlight: MutableSet<String> = ConcurrentHashMap.newKeySet()\n        @Volatile var backfillStatus: String = "backfill pendiente"
+        val decodingInFlight: MutableSet<String> = ConcurrentHashMap.newKeySet()
+        val backfillInFlight: MutableSet<String> = ConcurrentHashMap.newKeySet()
+        @Volatile var backfillStatus: String = "backfill pendiente"
     }
 
     data class LogObservation(val signature: String, val slot: Long, val programId: String, val rawJson: String)
@@ -285,14 +288,39 @@ class SolanaReadOnlyFeed(
         private const val SUBSCRIPTION_ID = 4102
         private const val MAX_SLOT_SPREAD = 32L
         private const val DECODED_EVENT_INDEX_BASE = 1000
-        private const val BACKFILL_EVENT_INDEX = 1\n        private const val BACKFILL_EVENT_INDEX = 2000\n        private const val MAX_BACKFILL_SIGNATURES = 100\n        private const val MAX_BACKFILL_RESPONSE_CHARS = 1_000_000
+        private const val BACKFILL_EVENT_INDEX = 1
+        private const val BACKFILL_EVENT_INDEX = 2000
+        private const val MAX_BACKFILL_SIGNATURES = 100
+        private const val MAX_BACKFILL_RESPONSE_CHARS = 1_000_000
         private const val MAX_TRANSACTION_RESPONSE_CHARS = 2_000_000
         private const val MAX_BACKFILL_RESPONSE_CHARS = 2_000_000
         private const val BACKFILL_PAGE_SIZE = 1000
         private const val MAX_BACKFILL_PAGES = 3
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
-        data class BackfillSignature(val signature: String, val slot: Long)\n\n        fun parseSignatureBackfillResponse(raw: String): List<BackfillSignature> {\n            return try {\n                val root = JSONObject(raw)\n                if (!root.isNull("error")) return emptyList()\n                val result = root.optJSONArray("result") ?: return emptyList()\n                if (result.length() > MAX_BACKFILL_SIGNATURES) return emptyList()\n                buildList {\n                    for (index in 0 until result.length()) {\n                        val item = result.optJSONObject(index) ?: continue\n                        if (!item.isNull("err")) continue\n                        val signature = item.optString("signature")\n                        val slot = item.optLong("slot", -1L)\n                        if (signature.length in 80..100 && signature.all { it in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" } && slot > 0L) {\n                            add(BackfillSignature(signature, slot))\n                        }\n                    }\n                }\n            } catch (_: Exception) { emptyList() }\n        }\n\n        /** Strictly accepts logsNotification payloads; subscription acknowledgements and errors are ignored. */
+        data class BackfillSignature(val signature: String, val slot: Long)
+
+        fun parseSignatureBackfillResponse(raw: String): List<BackfillSignature> {
+            return try {
+                val root = JSONObject(raw)
+                if (!root.isNull("error")) return emptyList()
+                val result = root.optJSONArray("result") ?: return emptyList()
+                if (result.length() > MAX_BACKFILL_SIGNATURES) return emptyList()
+                buildList {
+                    for (index in 0 until result.length()) {
+                        val item = result.optJSONObject(index) ?: continue
+                        if (!item.isNull("err")) continue
+                        val signature = item.optString("signature")
+                        val slot = item.optLong("slot", -1L)
+                        if (signature.length in 80..100 && signature.all { it in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" } && slot > 0L) {
+                            add(BackfillSignature(signature, slot))
+                        }
+                    }
+                }
+            } catch (_: Exception) { emptyList() }
+        }
+
+        /** Strictly accepts logsNotification payloads; subscription acknowledgements and errors are ignored. */
         fun parseLogNotification(raw: String): LogObservation? {
             return try {
                 val root = JSONObject(raw)
