@@ -90,3 +90,7 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 3. Exit review is not an order; an order is not a fill. Only confirmed chain execution and reconciled balance changes count as fills.
 4. No profitability claim without locked out-of-sample tests and paper results net of all costs.
 5. The mobile app is not required for CI, deterministic lab, replay or backtesting.
+
+- [x] Add an authenticated `market:read` endpoint exposing recent decoded buy/sell flow and feed health without inventing price, liquidity, executable sell quotes, PnL, or provider quorum.
+- [ ] Add independent per-provider event evidence and transaction-level reconciliation before claiming provider consensus.
+- [ ] Add token price reconstruction, pool reserve/liquidity snapshots, and fresh size-specific sell quotes; validate against independent sources before feeding position controls.
