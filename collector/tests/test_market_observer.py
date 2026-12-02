@@ -28,9 +28,9 @@ class MarketObserverTests(unittest.TestCase):
         self.assertTrue(rows[0][5])
         self.assertEqual(rows[0][6], Decimal("0.00125"))
         self.assertEqual(rows[0][8], Decimal("25000"))
-        self.assertEqual(rows[0][15], Decimal("100"))
-        self.assertEqual(rows[0][16], 5)
-        self.assertEqual(rows[0][17], 2)
+        self.assertEqual(rows[0][11], Decimal("100"))
+        self.assertEqual(rows[0][15], 5)
+        self.assertEqual(rows[0][16], 2)
 
     def test_quote_side_token_does_not_inherit_base_price(self):
         pair = {
