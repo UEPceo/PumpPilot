@@ -115,7 +115,14 @@ async def assistant_chat(request: web.Request) -> web.Response:
                    ORDER BY observed_at DESC,decision_id DESC LIMIT 8""",
                 account["account_id"],
             )
+    async with request.app[POOL_KEY].acquire() as conn:
+        candidate_counts = await conn.fetchrow(
+            """SELECT count(*) FILTER (WHERE candidate_state='awaiting_evidence') AS awaiting_evidence,
+                      count(*) FILTER (WHERE candidate_state='awaiting_engine_input') AS awaiting_engine_input
+               FROM paper_candidate_queue WHERE candidate_state<>'expired'"""
+        )
     context = {
+        "candidate_queue": dict(candidate_counts),
         "account_id": str(account["account_id"]) if account else None,
         "strategy_health": dict(health) if health else {
             "status": account["strategy_health_status"] if account else "unavailable"
@@ -1622,6 +1629,51 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
     })
 
 
+async def internal_candidate_queue(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        limit = max(1, min(int(request.query.get("limit", "50")), 200))
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_candidate_queue_limit")
+    async with request.app[POOL_KEY].acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT mint,candidate_state,preselection_score,dual_provider_flow_events,
+                      unique_buyers_5m,unique_sellers_5m,candles_1m_count,
+                      market_data_age_ms,missing_evidence,readiness_evidence,
+                      strategy_input_ready,entry_authorized,
+                      (EXTRACT(EPOCH FROM last_seen_at)*1000)::BIGINT AS last_seen_at_ms
+               FROM paper_candidate_queue
+               WHERE candidate_state<>'expired'
+               ORDER BY preselection_score DESC,last_seen_at DESC LIMIT $1""",
+            limit,
+        )
+        counts = await conn.fetchrow(
+            """SELECT count(*) FILTER (WHERE candidate_state='awaiting_evidence') AS awaiting_evidence,
+                      count(*) FILTER (WHERE candidate_state='awaiting_engine_input') AS awaiting_engine_input
+               FROM paper_candidate_queue WHERE candidate_state<>'expired'"""
+        )
+    return web.json_response({
+        "source": "collector_autonomous_candidate_preselection",
+        "entry_authorization_supported": False,
+        "counts": dict(counts),
+        "candidates": [{
+            "mint": row["mint"], "state": row["candidate_state"],
+            "preselection_score": row["preselection_score"],
+            "dual_provider_flow_events": row["dual_provider_flow_events"],
+            "unique_buyers_5m": row["unique_buyers_5m"],
+            "unique_sellers_5m": row["unique_sellers_5m"],
+            "candles_1m_count": row["candles_1m_count"],
+            "market_data_age_ms": row["market_data_age_ms"],
+            "missing_evidence": row["missing_evidence"],
+            "readiness_evidence": row["readiness_evidence"],
+            "strategy_input_ready": row["strategy_input_ready"],
+            "entry_authorized": row["entry_authorized"],
+            "last_seen_at_ms": row["last_seen_at_ms"],
+        } for row in rows],
+    })
+
+
 async def internal_strategy_health(request: web.Request) -> web.Response:
     raw = await request.read()
     await authenticate_internal_paper(request, raw)
@@ -1934,6 +1986,7 @@ def create_app(
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/edge-history", internal_paper_edge_history)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/trade-scores", internal_paper_trade_scores)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/strategy-health", internal_strategy_health)
+    app.router.add_get("/internal/v1/candidates/queue", internal_candidate_queue)
     app.router.add_post("/internal/v1/paper/position-directive", internal_paper_position_directive)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/controller-state", internal_paper_controller_state)
     app.router.add_post("/internal/v1/paper/controller-state", internal_paper_controller_state_update)
