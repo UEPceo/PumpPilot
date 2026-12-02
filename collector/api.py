@@ -453,6 +453,12 @@ async def market_flow_observation(request: web.Request) -> web.Response:
                       MAX(observed_provider_count) AS observed_provider_count,
                       MAX(matching_provider_count) AS matching_provider_count,
                       MAX(mismatched_provider_count) AS mismatched_provider_count,
+                      COUNT(*) AS total_events,
+                      COUNT(*) FILTER (WHERE observed_provider_count >= 2
+                        AND matching_provider_count >= 2 AND mismatched_provider_count = 0)
+                        AS events_matching_two_providers,
+                      COUNT(*) FILTER (WHERE mismatched_provider_count > 0)
+                        AS events_with_provider_mismatch,
                       MAX(received_at) AS latest_received_at,
                       MAX(observed_at) AS latest_observed_at
                FROM base
@@ -506,6 +512,14 @@ async def market_flow_observation(request: web.Request) -> web.Response:
             "observed_provider_count": int(row["observed_provider_count"] or 0),
             "matching_provider_count": int(row["matching_provider_count"] or 0),
             "mismatched_provider_count": int(row["mismatched_provider_count"] or 0),
+            "total_events": int(row["total_events"] or 0),
+            "events_matching_two_providers": int(row["events_matching_two_providers"] or 0),
+            "events_with_provider_mismatch": int(row["events_with_provider_mismatch"] or 0),
+            "provider_agreement_coverage_pct": (
+                round(int(row["events_matching_two_providers"] or 0) * 100.0
+                      / int(row["total_events"]), 2)
+                if int(row["total_events"] or 0) > 0 else 0.0
+            ),
             "latest_received_at": _json_time(row["latest_received_at"]),
             "latest_observed_at": _json_time(row["latest_observed_at"]),
         } for row in aggregates],
