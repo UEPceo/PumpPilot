@@ -128,7 +128,7 @@ def _eligible(metrics: dict, min_train_trades: int) -> bool:
         return False
     if D(metrics["profit_factor"]) < D("1.3"):
         return False
-    if metrics["expectancy_lcb_95_approx"] is None or metrics["expectancy_lcb_95_approx"] <= 0:
+    if metrics["expectancy_lcb_95_hac"] is None or metrics["expectancy_lcb_95_hac"] <= 0:
         return False
     if D(metrics["max_drawdown_pct_starting_equity"]) > D("15"):
         return False
@@ -198,7 +198,7 @@ def run_walk_forward(series: dict, events: list[dict], *,
         selected = max(
             eligible,
             key=lambda item: (
-                item[1]["expectancy_lcb_95_approx"],
+                item[1]["expectancy_lcb_95_hac"],
                 float(D(item[1]["profit_factor"])),
                 item[1]["trades"],
             ),
@@ -265,7 +265,7 @@ def run_walk_forward(series: dict, events: list[dict], *,
                  "metrics": {k: v for k, v in item_metrics.items() if k != "trace"}}
                 for item_spec, item_metrics in sorted(
                     eligible,
-                    key=lambda item: item[1]["expectancy_lcb_95_approx"],
+                    key=lambda item: item[1]["expectancy_lcb_95_hac"],
                     reverse=True,
                 )[:5]
             ],
