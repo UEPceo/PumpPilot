@@ -399,6 +399,10 @@ fn run() -> Result<(), String> {
         let reconcile_started = Instant::now();
         if let Err(error) = book.reconcile_persisted(&client, &account_id) {
             let reconcile_ms = reconcile_started.elapsed().as_millis();
+            eprintln!("paper_runtime_integrity_failure={error};reconcile_ms={reconcile_ms}");
+            continue;
+        }
+        let reconcile_ms = reconcile_started.elapsed().as_millis();
         let candidate_observations = match process_candidate_preselection(&client, &account_id) {
             Ok(count) => count,
             Err(error) => {
@@ -411,10 +415,6 @@ fn run() -> Result<(), String> {
         if candidate_observations > 0 {
             println!("{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"candidate_preselection_observed\",\"count\":{},\"entry_authorized\":false}}", candidate_observations);
         }
-            eprintln!("paper_runtime_integrity_failure={error};reconcile_ms={reconcile_ms}");
-            continue;
-        }
-        let reconcile_ms = reconcile_started.elapsed().as_millis();
         let (directives, market_fetch_ms, position_processing_ms) =
             match persist_and_apply_market_directives(&client, &account_id, &mut book, &mut runtime, market_concurrency) {
                 Ok(result) => result,
