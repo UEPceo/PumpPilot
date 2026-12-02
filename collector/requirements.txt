@@ -1,3 +1,6 @@
 aiohttp==3.13.2
 asyncpg==0.30.0
 websockets==15.0.1
+
+# Solana Foundation Turnkey-backed signer; currently used for read-only availability preflight only.
+solana-keychain[turnkey]==2.1.0b1
