@@ -5,6 +5,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import org.json.JSONObject
+import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -19,14 +20,24 @@ data class SolanaProviderConfig(
     val secondaryWsUrl: String,
 ) {
     fun validate() {
-        listOf(primaryRpcUrl, secondaryRpcUrl).forEach {
-            require(it.startsWith("https://") && it.length <= 2048) { "RPC endpoints must use HTTPS" }
+        val rpcUris = listOf(primaryRpcUrl, secondaryRpcUrl).map {
+            require(it.length <= 2048) { "RPC endpoint is too long" }
+            URI(it).also { uri ->
+                require(uri.scheme == "https" && !uri.host.isNullOrBlank() && uri.userInfo == null) {
+                    "RPC endpoints must be valid HTTPS URLs without embedded credentials"
+                }
+            }
         }
-        listOf(primaryWsUrl, secondaryWsUrl).forEach {
-            require(it.startsWith("wss://") && it.length <= 2048) { "WebSocket endpoints must use WSS" }
+        val wsUris = listOf(primaryWsUrl, secondaryWsUrl).map {
+            require(it.length <= 2048) { "WebSocket endpoint is too long" }
+            URI(it).also { uri ->
+                require(uri.scheme == "wss" && !uri.host.isNullOrBlank() && uri.userInfo == null) {
+                    "WebSocket endpoints must be valid WSS URLs without embedded credentials"
+                }
+            }
         }
-        require(primaryRpcUrl != secondaryRpcUrl || primaryWsUrl != secondaryWsUrl) {
-            "Configure two independent providers"
+        require(rpcUris[0].host != rpcUris[1].host && wsUris[0].host != wsUris[1].host) {
+            "Configure two independent provider hosts"
         }
     }
 }
