@@ -98,6 +98,7 @@ def _evaluate(candidates: list[Candidate], events: list[dict], *,
     drawdown_pct = D(report["max_drawdown_usd"]) / starting_balance_usd * D(100)
     return {
         "candidate_count": len(window),
+        "unresolved_exit_data_candidates": report.get("skipped_unresolved_exit_data", 0),
         "onchain_accepted": len(accepted),
         "onchain_gate": gate,
         "trades": n,
@@ -116,6 +117,8 @@ def _evaluate(candidates: list[Candidate], events: list[dict], *,
 
 
 def _eligible(metrics: dict, min_train_trades: int) -> bool:
+    if metrics.get("unresolved_exit_data_candidates", 0) > 0:
+        return False
     if metrics["trades"] < min_train_trades:
         return False
     if D(metrics["net_pnl_usd"]) <= 0 or metrics["profit_factor"] is None:
