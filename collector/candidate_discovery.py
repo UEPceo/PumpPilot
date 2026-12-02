@@ -80,6 +80,18 @@ def assess_candidate(row: dict) -> dict:
         missing.append("fresh_exit_quote_depth_and_impact")
     else:
         score += 10
+    graph_age = row.get("graph_latest_event_age_ms")
+    try:
+        graph_complete = (
+            int(row.get("graph_edge_count") or 0) > 0
+            and int(row.get("graph_evidence_count") or 0) > 0
+            and graph_age is not None and 0 <= int(graph_age) <= 120_000
+        )
+    except (TypeError, ValueError):
+        graph_complete = False
+    if not graph_complete:
+        missing.append("fresh_onchain_wallet_graph")
+
     # Deliberately never set ready: the complete seven-stage Rust StrategyInput
     # builder is not yet connected to this collector-side candidate queue.
     missing.append("rust_strategy_input_adapter")
@@ -132,6 +144,22 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                  WHERE timeframe_seconds=60 AND candle_opened_at >= now()-interval '30 minutes'
                  GROUP BY token_mint
                ),
+               graph AS (
+                 SELECT CASE WHEN g.from_entity_id IN (SELECT mint FROM recent)
+                             THEN g.from_entity_id ELSE g.to_entity_id END AS mint,
+                        COUNT(DISTINCT g.id) AS edge_count,
+                        COUNT(DISTINCT CASE WHEN g.from_entity_id IN (SELECT mint FROM recent)
+                                            THEN g.to_entity_id ELSE g.from_entity_id END) AS connected_wallets,
+                        COALESCE(SUM(g.event_count),0) AS event_count,
+                        COUNT(DISTINCT g.relation) AS relation_types,
+                        MAX(g.last_seen_at) AS latest_event_at,
+                        COUNT(DISTINCT e.id) AS evidence_count
+                 FROM wallet_graph_edges g
+                 LEFT JOIN wallet_graph_evidence e ON e.edge_id=g.id
+                 WHERE g.from_entity_id IN (SELECT mint FROM recent)
+                    OR g.to_entity_id IN (SELECT mint FROM recent)
+                 GROUP BY 1
+               ),
                checkpoints AS (
                  SELECT DISTINCT ON (mint) mint,completeness,sell_quote_available,
                         sell_quote_age_ms,sell_depth_to_position_ratio,sell_price_impact_pct,
@@ -148,6 +176,13 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                       COALESCE(f.buyers,0) AS unique_buyers_5m,
                       COALESCE(f.sellers,0) AS unique_sellers_5m,
                       COALESCE(c.candle_count,0) AS candles_1m_count,
+                      COALESCE(g.edge_count,0) AS graph_edge_count,
+                      COALESCE(g.connected_wallets,0) AS graph_connected_wallets,
+                      COALESCE(g.event_count,0) AS graph_event_count,
+                      COALESCE(g.relation_types,0) AS graph_relation_types,
+                      COALESCE(g.evidence_count,0) AS graph_evidence_count,
+                      CASE WHEN g.latest_event_at IS NULL THEN NULL
+                           ELSE (EXTRACT(EPOCH FROM (now()-g.latest_event_at))*1000)::BIGINT END AS graph_latest_event_age_ms,
                       COALESCE(t.completeness,'partial') AS launch_completeness,
                       COALESCE(k.completeness,'partial') AS checkpoint_completeness,
                       k.sell_quote_available,k.sell_quote_age_ms,
@@ -158,6 +193,7 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                LEFT JOIN market m ON m.token_mint=r.mint
                LEFT JOIN flow f ON f.token_mint=r.mint
                LEFT JOIN candles c ON c.token_mint=r.mint
+               LEFT JOIN graph g ON g.mint=r.mint
                LEFT JOIN token_launches t ON t.mint=r.mint
                LEFT JOIN checkpoints k ON k.mint=r.mint
                ORDER BY r.last_seen DESC LIMIT $2""",
@@ -198,6 +234,17 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                         "price_usd": row["price_usd"], "liquidity_usd": row["liquidity_usd"],
                         "launch_completeness": row["launch_completeness"],
                         "checkpoint_completeness": row["checkpoint_completeness"],
+                        "onchain_graph": {
+                            "source": "wallet_graph_evidence",
+                            "edge_count": int(row["graph_edge_count"] or 0),
+                            "connected_wallets": int(row["graph_connected_wallets"] or 0),
+                            "event_count": int(row["graph_event_count"] or 0),
+                            "evidence_count": int(row["graph_evidence_count"] or 0),
+                            "relation_types": int(row["graph_relation_types"] or 0),
+                            "latest_event_age_ms": row["graph_latest_event_age_ms"],
+                            "scope": "direct_wallet_token_edges_only",
+                            "confidence_semantics": "observed_instruction_evidence_not_beneficial_ownership",
+                        },
                         "sell_quote_available": row["sell_quote_available"],
                         "sell_quote_age_ms": row["sell_quote_age_ms"],
                         "sell_depth_to_position_ratio": row["sell_depth_to_position_ratio"],
