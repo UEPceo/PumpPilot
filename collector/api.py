@@ -746,7 +746,7 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
             mint, window_seconds,
         )
         top_wallets = await conn.fetch(
-            """SELECT f.actor_wallet,
+            """SELECT f.actor_wallet,f.quote_mint,f.quote_decimals,
                       SUM(f.quote_amount_raw)::text AS gross_quote_raw,
                       COALESCE(SUM(f.quote_amount_raw) FILTER (WHERE f.direction='inflow_to_token'),0)::text AS buy_quote_raw,
                       COALESCE(SUM(f.quote_amount_raw) FILTER (WHERE f.direction='outflow_from_token'),0)::text AS sell_quote_raw,
@@ -759,7 +759,7 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
                       FROM collector_decoded_event_sources s
                       WHERE s.signature=f.signature AND s.event_index=f.event_index
                         AND s.program_id=f.program_id)=2
-               GROUP BY f.actor_wallet
+               GROUP BY f.actor_wallet,f.quote_mint,f.quote_decimals
                ORDER BY SUM(f.quote_amount_raw) DESC LIMIT 20""",
             mint, window_seconds,
         )
@@ -785,7 +785,7 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
     return web.json_response({
         "mint": mint, "window_seconds": window_seconds, "pairs": pairs,
         "top_wallets": [{
-            "wallet": row["actor_wallet"], "gross_quote_raw": row["gross_quote_raw"],
+            "wallet": row["actor_wallet"], "quote_mint": row["quote_mint"],\n            "quote_decimals": row["quote_decimals"], "gross_quote_raw": row["gross_quote_raw"],
             "buy_quote_raw": row["buy_quote_raw"], "sell_quote_raw": row["sell_quote_raw"],
             "event_count": int(row["event_count"]),
             "identity_semantics": "wallet_address_not_proven_beneficial_owner",
