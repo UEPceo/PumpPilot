@@ -66,3 +66,25 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+
+  paper-runtime:
+    profiles: ["paper-runtime"]
+    build:
+      context: .
+      dockerfile: engine/Dockerfile.paper-runtime
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_started
+    environment:
+      PUMPPILOT_INTERNAL_API_URL: http://api:8080
+      PUMPPILOT_INTERNAL_PAPER_SECRET: ${PUMPPILOT_INTERNAL_PAPER_SECRET:?set PUMPPILOT_INTERNAL_PAPER_SECRET}
+      PAPER_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:?set PAPER_ACCOUNT_ID}
+      PAPER_RECONCILE_INTERVAL_SECONDS: ${PAPER_RECONCILE_INTERVAL_SECONDS:-15}
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
