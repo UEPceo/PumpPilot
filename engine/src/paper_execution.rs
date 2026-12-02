@@ -1,7 +1,9 @@
 //! Deterministic paper-only position lifecycle. No RPC, wallet or transaction signer.
 use std::collections::{HashMap, HashSet};
 use crate::adaptive::{AdaptiveDecision, PositionAction};
-use crate::strategy::{EntryAction, StrategyDecision};
+use crate::strategy::{EntryAction, StrategyDecision, StrategyInput};
+use crate::edge_optimizer::SetupKey;
+use crate::strategy_runtime::AdaptiveNetEdgeRuntime;
 use crate::paper_ledger_client::PaperLedgerClient;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -96,7 +98,7 @@ impl PaperBook {
     /// Apply an entry to a candidate book, persist it, and only then publish it
     /// to the in-memory book. A lost HTTP response can be retried safely because
     /// PostgreSQL idempotency returns the original committed fill.
-    pub fn open_persisted(
+    pub(crate) fn open_persisted(
         &mut self,
         client: &PaperLedgerClient,
         account_id: &str,
@@ -131,6 +133,35 @@ impl PaperBook {
             .map_err(|error| error.to_string())?;
         *self = candidate;
         Ok(fill)
+    }
+
+    /// Public entry point: every new paper position must pass through the adaptive learner.
+    /// Raw open methods are crate-private so callers cannot bypass the edge gate.
+    pub fn open_adaptive(
+        &mut self,
+        runtime: &AdaptiveNetEdgeRuntime,
+        input: &StrategyInput,
+        key: SetupKey,
+        mut request: PaperOpenRequest,
+    ) -> Result<PaperFill, &'static str> {
+        request.decision = runtime.evaluate_entry(input, key);
+        self.open(request)
+    }
+
+    /// Persisted variant. The strategy and edge gates run before any ledger write.
+    pub fn open_adaptive_persisted(
+        &mut self,
+        runtime: &AdaptiveNetEdgeRuntime,
+        input: &StrategyInput,
+        key: SetupKey,
+        client: &PaperLedgerClient,
+        account_id: &str,
+        mut request: PaperOpenRequest,
+        evidence_json: &str,
+        engine_version: &str,
+    ) -> Result<PaperFill, String> {
+        request.decision = runtime.evaluate_entry(input, key);
+        self.open_persisted(client, account_id, request, evidence_json, engine_version)
     }
 
     pub fn risk_state(&self) -> &PaperRiskState { &self.risk_state }
@@ -268,7 +299,7 @@ impl PaperBook {
         }
     }
 
-    pub fn open(&mut self, request: PaperOpenRequest) -> Result<PaperFill, &'static str> {
+    pub(crate) fn open(&mut self, request: PaperOpenRequest) -> Result<PaperFill, &'static str> {
         if self.recovered_idempotency_keys.contains(&request.idempotency_key) {
             return Err("recovered_idempotency_key_requires_ledger_replay");
         }
