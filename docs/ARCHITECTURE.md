@@ -16,7 +16,7 @@ Android / Jetpack Compose
 
 ## Estado del repositorio
 
-Esta es la arquitectura aprobada, no una descripción de lo que ya está terminado. La app Android actual sigue dependiendo de endpoints HTTPS/WSS externos para pairing, feed, telemetría y chat. El colector Python usa asyncpg/PostgreSQL y Docker Compose; no se puede ejecutar directamente dentro de Android. El motor Rust tampoco está enlazado aún con JNI/NDK. Ver [ANDROID_LOCAL_RUNTIME_MIGRATION.md](ANDROID_LOCAL_RUNTIME_MIGRATION.md).
+Esta es la arquitectura aprobada, no una descripción de lo que ya está terminado. La app Android actual sigue dependiendo de endpoints HTTPS/WSS externos para pairing, feed, telemetría y chat. El colector Python usa asyncpg/PostgreSQL y Docker Compose; no se puede ejecutar directamente dentro de Android. Se ha añadido un puente JNI inicial para el evaluador base y la CI prepara bibliotecas Android arm64-v8a/armeabi-v7a; todavía no está conectado al flujo de eventos ni a un evaluador end-to-end. Ver [ANDROID_LOCAL_RUNTIME_MIGRATION.md](ANDROID_LOCAL_RUNTIME_MIGRATION.md).
 
 ## Reglas del runtime local
 
@@ -40,3 +40,6 @@ M0 decisión y límites; M1 runtime Android + Room; M2 feed Solana local; M3 Rus
 ## Métricas
 
 Medir p50/p95/p99, pérdida/duplicación/reordenación, reconexión, lag, huecos de slots, CPU, memoria, temperatura y consumo de batería. No confundir rendimiento del motor aislado con ejecución completa. No afirmar microsegundos end-to-end.
+
+
+La base Android v4 añade memoria de aprendizaje estructurada y exportación/importación cifrada para reinstalación. La copia incluye decisiones, evidencias, eventos, snapshots, quorum, progreso de backfill y ledger paper; no contiene credenciales ligadas al dispositivo ni reactiva sesiones. Ver `BUILD_AND_DEVICE_HANDOFF.md`.
