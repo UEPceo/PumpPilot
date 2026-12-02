@@ -55,7 +55,6 @@ fn standard_deviation(values: &[f64], mean: f64) -> Option<f64> {
 pub fn analyze(candles: &[Candle]) -> Option<IndicatorAnalysis> {
     if candles.len() < 35 || candles.iter().any(|c| !c.is_valid()) { return None; }
     let closes: Vec<f64> = candles.iter().map(|c| c.close).collect();
-    let volumes: Vec<f64> = candles.iter().map(|c| c.volume).collect();
     let last = *candles.last()?;
     let fast = ema(&closes, 5)?;
     let medium = ema(&closes, 13)?;
