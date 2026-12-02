@@ -23,6 +23,7 @@ from .onchain_flows import classify_capital_flow_event
 from .onchain_transfers import decode_direct_transfers
 from .strategy_quality import monitor_loop
 from .candidate_discovery import discovery_loop
+from .pumpfun_readonly import pumpfun_readonly_loop
 
 LOG = logging.getLogger("pumppilot.collector")
 COMMITMENT = os.getenv("COLLECTOR_COMMITMENT", "confirmed")
@@ -611,6 +612,7 @@ async def main() -> None:
         ))
         tasks.append(asyncio.create_task(monitor_loop(pool)))
         tasks.append(asyncio.create_task(discovery_loop(pool)))
+        tasks.append(asyncio.create_task(pumpfun_readonly_loop(pool)))
         try:
             await asyncio.gather(*tasks)
         finally:
