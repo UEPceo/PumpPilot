@@ -47,7 +47,7 @@ class GeckoOhlcvTests(unittest.TestCase):
     def test_positive_decimal_rejects_nan_and_zero(self):
         self.assertIsNone(_positive_decimal("NaN"))
         self.assertIsNone(_positive_decimal("0"))
-        self.assertEqual(_positive_decimal("1.25"), Decimal("1.25"))
+        self.assertEqual(_positive_decimal("1.25"), Decimal("1.25"))\n        self.assertIsNone(_positive_decimal("1e30"))
 
 
 if __name__ == "__main__":
