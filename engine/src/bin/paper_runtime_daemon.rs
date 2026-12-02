@@ -27,7 +27,7 @@ fn unhealthy_context() -> MarketContextSnapshot {
         feed_healthy: false, market_data_fresh: false, price_change_pct: None, liquidity_drop_pct: None,
         onchain_evidence_fresh: false, onchain_event_count_5m: 0,
         onchain_unique_buyers_30s: 0, onchain_unique_sellers_30s: 0,
-        onchain_creator_sold_60s: None, onchain_provider_agreement_coverage_pct: None,
+        onchain_buyer_change_pct: None, onchain_creator_sold_60s: None, onchain_provider_agreement_coverage_pct: None,
     }
 }
 
@@ -78,7 +78,7 @@ fn persist_and_apply_market_directives(
             feed_healthy: context.feed_healthy && context.market_data_fresh,
             sell_quote_fresh: false, liquidity_drop_pct: context.liquidity_drop_pct,
             drawdown_from_peak_pct: None, price_change_pct: context.price_change_pct,
-            organic_buyers_change_pct: None, volatility_ratio: None,
+            organic_buyers_change_pct: context.onchain_buyer_change_pct, volatility_ratio: None,
             strategy_expectancy_bps: None, strategy_closed_trade_count: 0,
             onchain_evidence_fresh: context.onchain_evidence_fresh,
             onchain_event_count_5m: context.onchain_event_count_5m,
