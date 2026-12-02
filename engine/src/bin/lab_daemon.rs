@@ -2,7 +2,7 @@
 use pumppilot_engine::adaptive_lab::run_suite as run_adaptive_suite;
 use pumppilot_engine::lab::run_suite;
 use pumppilot_engine::strategy_lab::run_suite as run_strategy_suite;
-use pumppilot_engine::paper_execution::run_lab_smoke;
+use pumppilot_engine::paper_execution::{run_lab_smoke, run_portfolio_lab_smoke};
 use std::env;
 use std::process::ExitCode;
 use std::thread;
@@ -21,8 +21,9 @@ fn main() -> ExitCode {
         let adaptive = run_adaptive_suite();
         let strategy = run_strategy_suite();
         let paper_execution_ok = run_lab_smoke();
-        let passed = base.passed + adaptive.passed + strategy.passed + usize::from(paper_execution_ok);
-        let failed = base.failed + adaptive.failed + strategy.failed + usize::from(!paper_execution_ok);
+        let portfolio_risk_ok = run_portfolio_lab_smoke();
+        let passed = base.passed + adaptive.passed + strategy.passed + usize::from(paper_execution_ok) + usize::from(portfolio_risk_ok);
+        let failed = base.failed + adaptive.failed + strategy.failed + usize::from(!paper_execution_ok) + usize::from(!portfolio_risk_ok);
         println!(
             "{{\"service\":\"pumppilot-headless-lab\",\"cycle\":{cycle},\"started_at_unix\":{started},\"passed\":{passed},\"failed\":{failed},\"base_scenarios\":{},\"adaptive_scenarios\":{},\"strategy_scenarios\":{},\"paper_execution_scenarios\":1,\"status\":\"{}\"}}",
             base.runs.len(), adaptive.runs.len(), strategy.runs.len(), if failed == 0 { "healthy" } else { "failed" }
