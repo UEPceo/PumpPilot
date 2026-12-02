@@ -68,7 +68,7 @@ Balance delta ledger semantics and limitations: see [`docs/BALANCE_ACCOUNTING.md
 
 Collector now starts a 30-second strategy-quality monitor and a 10-second autonomous candidate discovery loop. The monitor writes reports from reconciled closed paper trades, keeps shadow price-path warnings separate, reduces new paper entry size when degraded, and freezes new entries when critical. Candidate discovery persists a ranked, evidence-aware queue; it cannot authorize entries while the complete Rust StrategyInput adapter is unavailable.
 
-Apply migrations in order through `028`. Android hides the synthetic lab from normal navigation and includes an expandable brain telemetry/chat panel. Configure the optional server-side OpenAI-compatible assistant endpoint with `PUMPPILOT_ASSISTANT_API_URL`, `PUMPPILOT_ASSISTANT_API_KEY` and `PUMPPILOT_ASSISTANT_MODEL`. Pair devices with `assistant:chat` and `strategy:read` scopes to use these features.
+Apply migrations in order through `029`. Android hides the synthetic lab from normal navigation and includes an expandable brain telemetry/chat panel. Configure the optional server-side OpenAI-compatible assistant endpoint with `PUMPPILOT_ASSISTANT_API_URL`, `PUMPPILOT_ASSISTANT_API_KEY` and `PUMPPILOT_ASSISTANT_MODEL`. Pair devices with `assistant:chat` and `strategy:read` scopes to use these features.
 
 
 ## Official pump.fun read-only integration
