@@ -820,11 +820,17 @@ async def internal_strategy_observation(request: web.Request) -> web.Response:
                 account_id, observation_id,
             )
             if existing is not None:
+                stored_reasons = existing["reasons"]
+                stored_evidence = existing["evidence"]
+                if isinstance(stored_reasons, str):
+                    stored_reasons = json.loads(stored_reasons)
+                if isinstance(stored_evidence, str):
+                    stored_evidence = json.loads(stored_evidence)
                 same = (
                     existing["mint"] == mint and existing["action"] == action
                     and existing["score"] == score and existing["research_mode"] == research_mode
                     and existing["stages_passed"] == stages_passed and existing["stages_total"] == stages_total
-                    and existing["reasons"] == reasons and existing["evidence"] == evidence
+                    and stored_reasons == reasons and stored_evidence == evidence
                     and existing["engine_version"] == engine_version
                     and existing["observed_at_ms"] == observed_at_ms
                 )
