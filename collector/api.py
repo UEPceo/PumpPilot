@@ -412,7 +412,7 @@ async def revoke_device(request: web.Request) -> web.Response:
 async def graph_cursor(request: web.Request) -> web.Response:
     await authenticate(request, "graph:read")
     async with request.app[POOL_KEY].acquire() as conn:
-        cursor = await conn.fetchval("SELECT COALESCE(MAX(id),0) FROM collector_decoded_events")
+        cursor = await conn.fetchval("SELECT COALESCE(MAX(id),0) FROM collector_decoded_event_sources")
     return web.json_response({"stream_cursor": int(cursor or 0)})
 
 
@@ -554,7 +554,7 @@ async def graph_stream(request: web.Request) -> web.StreamResponse:
         pool = request.app[POOL_KEY]
         if cursor is None:
             async with pool.acquire() as conn:
-                cursor = int(await conn.fetchval("SELECT COALESCE(MAX(id),0) FROM collector_decoded_events") or 0)
+                cursor = int(await conn.fetchval("SELECT COALESCE(MAX(id),0) FROM collector_decoded_event_sources") or 0)
         last_auth_check = asyncio.get_running_loop().time()
         while not ws.closed:
             now = asyncio.get_running_loop().time()
@@ -568,14 +568,21 @@ async def graph_stream(request: web.Request) -> web.StreamResponse:
                 last_auth_check = now
             async with pool.acquire() as conn:
                 rows = await conn.fetch(
-                    """SELECT e.id,e.signature,e.event_index,e.program_id,e.relation,
-                              e.actor_wallet,e.mint,e.provider_id,e.slot,e.observed_at,e.received_at,
-                              (SELECT COUNT(DISTINCT s.provider_id)
-                               FROM collector_decoded_event_sources s
-                               WHERE s.signature=e.signature AND s.event_index=e.event_index
-                                 AND s.program_id=e.program_id) AS provider_agreement_count
-                       FROM collector_decoded_events e WHERE e.id>$1
-                       ORDER BY e.id LIMIT 100""",
+                    """SELECT s.id,s.signature,s.event_index,s.program_id,s.relation,
+                              s.actor_wallet,s.mint,s.provider_id,s.slot,
+                              COALESCE(s.observed_at,e.observed_at) AS observed_at,s.received_at,
+                              (SELECT COUNT(DISTINCT q.provider_id)
+                               FROM collector_decoded_event_sources q
+                               WHERE q.signature=s.signature AND q.event_index=s.event_index
+                                 AND q.program_id=s.program_id AND q.slot=s.slot
+                                 AND q.mint=s.mint AND q.actor_wallet=s.actor_wallet
+                                 AND q.relation=s.relation AND q.instruction_name=s.instruction_name) AS provider_agreement_count
+                       FROM collector_decoded_event_sources s
+                       JOIN collector_decoded_events e
+                         ON e.signature=s.signature AND e.event_index=s.event_index
+                        AND e.program_id=s.program_id
+                       WHERE s.id>$1
+                       ORDER BY s.id LIMIT 100""",
                     cursor,
                 )
             if rows:
