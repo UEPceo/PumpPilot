@@ -552,6 +552,53 @@ async def internal_market_context(request: web.Request) -> web.Response:
                FROM event_rows""",
             mint,
         )
+        capital_flow = await conn.fetchrow(
+            """WITH evidence AS (
+                 SELECT f.*,COALESCE(src.provider_count,0) AS provider_count
+                 FROM collector_capital_flow_events f
+                 LEFT JOIN LATERAL (
+                   SELECT COUNT(DISTINCT provider_id) AS provider_count
+                   FROM collector_decoded_event_sources s
+                   WHERE s.signature=f.signature AND s.event_index=f.event_index
+                     AND s.program_id=f.program_id
+                 ) src ON TRUE
+                 WHERE f.token_mint=$1
+                   AND f.observed_at >= now()-interval '5 minutes'
+                   AND f.observed_at <= now()
+               )
+               SELECT
+                 COUNT(*) FILTER (WHERE attribution_status='single_swap_quote_reconciled'
+                                   AND provider_count=2) AS valid_events_5m,
+                 COUNT(*) AS all_events_5m,
+                 COUNT(DISTINCT actor_wallet) FILTER (
+                   WHERE attribution_status='single_swap_quote_reconciled' AND provider_count=2
+                     AND direction='inflow_to_token'
+                     AND observed_at >= now()-interval '30 seconds') AS buyers_30s,
+                 COUNT(DISTINCT actor_wallet) FILTER (
+                   WHERE attribution_status='single_swap_quote_reconciled' AND provider_count=2
+                     AND direction='outflow_from_token'
+                     AND observed_at >= now()-interval '30 seconds') AS sellers_30s,
+                 COUNT(DISTINCT actor_wallet) FILTER (
+                   WHERE attribution_status='single_swap_quote_reconciled' AND provider_count=2
+                     AND direction='inflow_to_token'
+                     AND observed_at < now()-interval '30 seconds'
+                     AND observed_at >= now()-interval '60 seconds') AS buyers_previous_30s,
+                 COUNT(DISTINCT actor_wallet) FILTER (
+                   WHERE attribution_status='single_swap_quote_reconciled' AND provider_count=2
+                     AND direction='inflow_to_token') AS buyers_5m,
+                 COUNT(DISTINCT actor_wallet) FILTER (
+                   WHERE attribution_status='single_swap_quote_reconciled' AND provider_count=2
+                     AND direction='outflow_from_token') AS sellers_5m,
+                 MAX(observed_at) FILTER (
+                   WHERE attribution_status='single_swap_quote_reconciled' AND provider_count=2
+                 ) AS latest_valid_event_at,
+                 CASE WHEN COUNT(*)=0 THEN NULL
+                      ELSE COUNT(*) FILTER (
+                        WHERE attribution_status='single_swap_quote_reconciled' AND provider_count=2
+                      )*100.0/COUNT(*) END AS provider_coverage_pct
+               FROM evidence""",
+            mint,
+        )
     now = datetime.now(timezone.utc)
     current = rows[0] if rows else None
     previous = rows[1] if len(rows) > 1 else None
@@ -582,17 +629,28 @@ async def internal_market_context(request: web.Request) -> web.Response:
         and (now-row["last_heartbeat_at"]).total_seconds() <= 30
         for row in feeds
     )
-    latest_onchain_event = onchain["latest_event_at"]
-    previous_buyers = int(onchain["unique_buyers_previous_30s"] or 0)
-    current_buyers = int(onchain["unique_buyers_30s"] or 0)
+    # Only quote-reconciled swap flow with two matching provider observations
+    # is allowed to drive the supervisor's buyer/seller breadth measurements.
+    latest_onchain_event = capital_flow["latest_valid_event_at"]
+    previous_buyers = int(capital_flow["buyers_previous_30s"] or 0)
+    current_buyers = int(capital_flow["buyers_30s"] or 0)
+    current_sellers = int(capital_flow["sellers_30s"] or 0)
+    valid_flow_events = int(capital_flow["valid_events_5m"] or 0)
+    all_flow_events = int(capital_flow["all_events_5m"] or 0)
     buyer_change_pct = (
         ((current_buyers-previous_buyers)/previous_buyers)*100.0
         if previous_buyers > 0 else None
     )
+    flow_provider_coverage = (
+        float(capital_flow["provider_coverage_pct"])
+        if capital_flow["provider_coverage_pct"] is not None else None
+    )
     onchain_evidence_fresh = (
         latest_onchain_event is not None
         and (now-latest_onchain_event).total_seconds() <= 120
-        and onchain["provider_agreement_coverage_pct"] is not None
+        and valid_flow_events > 0
+        and flow_provider_coverage == 100.0
+        and all_flow_events == valid_flow_events
     )
     return web.json_response({
         "mint": mint, "source": "dexscreener",
@@ -608,17 +666,17 @@ async def internal_market_context(request: web.Request) -> web.Response:
         "price_change_pct": price_change_pct,
         "liquidity_drop_pct": liquidity_drop_pct,
         "onchain_evidence_fresh": onchain_evidence_fresh,
-        "onchain_event_count_5m": int(onchain["event_count_5m"] or 0),
-        "onchain_unique_buyers_30s": int(onchain["unique_buyers_30s"] or 0),
-        "onchain_unique_sellers_30s": int(onchain["unique_sellers_30s"] or 0),
+        "onchain_event_count_5m": valid_flow_events,
+        "onchain_unique_buyers_30s": current_buyers,
+        "onchain_unique_sellers_30s": current_sellers,
         "onchain_unique_buyers_previous_30s": previous_buyers,
         "onchain_buyer_change_pct": buyer_change_pct,
-        "onchain_unique_buyers_5m": int(onchain["unique_buyers_5m"] or 0),
-        "onchain_unique_sellers_5m": int(onchain["unique_sellers_5m"] or 0),
+        "onchain_unique_buyers_5m": int(capital_flow["buyers_5m"] or 0),
+        "onchain_unique_sellers_5m": int(capital_flow["sellers_5m"] or 0),
         "onchain_creator_sold_60s": onchain["creator_sold_60s"],
         "onchain_provider_agreement_coverage_pct": (
-            float(onchain["provider_agreement_coverage_pct"])
-            if onchain["provider_agreement_coverage_pct"] is not None else None
+            flow_provider_coverage
+            if flow_provider_coverage is not None else None
         ),
         "sell_quote_fresh": False,
         "limitations": {"single_market_context_source": True, "ohlcv_available": False,
