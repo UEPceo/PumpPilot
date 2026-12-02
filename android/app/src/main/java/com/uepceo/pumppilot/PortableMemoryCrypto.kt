@@ -64,11 +64,13 @@ object PortableMemoryCrypto {
 
     private fun deriveKey(passphrase: CharArray, salt: ByteArray): SecretKeySpec {
         val spec = PBEKeySpec(passphrase, salt, ITERATIONS, 256)
+        var encoded: ByteArray? = null
         return try {
-            val encoded = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+            encoded = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
             SecretKeySpec(encoded, "AES")
         } finally {
             spec.clearPassword()
+            encoded?.fill(0)
         }
     }
 }
