@@ -98,7 +98,7 @@ fn run() -> Result<(), String> {
         }
     };
     println!(
-        "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"ready\",\"mode\":\"paper_only\",\"restored_positions\":{},\"restored_closed_outcomes\":{},\"new_entries_frozen\":{},\"strategy_paused\":{},\"market_adapter\":\"not_configured_no_entries\"}}",
+        "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"ready\",\"mode\":\"paper_only\",\"restored_positions\":{},\"restored_closed_outcomes\":{},\"new_entries_frozen\":{},\"strategy_paused\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
         book.positions().len(), restored, book.risk_state().new_entries_frozen,
         book.risk_state().strategy_paused
     );
@@ -124,7 +124,7 @@ fn run() -> Result<(), String> {
         // Append only newly committed outcomes after the full position snapshot reconciles.
         match runtime.refresh_learner_history(&client, &account_id) {
             Ok(outcomes) => println!(
-                "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"healthy\",\"cycle\":{},\"positions\":{},\"new_closed_outcomes\":{},\"directives_persisted\":{},\"entries_frozen\":{},\"strategy_paused\":{},\"market_adapter\":\"not_configured_no_entries\"}}",
+                "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"healthy\",\"cycle\":{},\"positions\":{},\"new_closed_outcomes\":{},\"directives_persisted\":{},\"entries_frozen\":{},\"strategy_paused\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
                 cycles, book.positions().len(), outcomes, directives, book.risk_state().new_entries_frozen,
                 book.risk_state().strategy_paused
             ),
