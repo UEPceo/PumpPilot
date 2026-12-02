@@ -69,11 +69,14 @@ No pedir ni guardar la frase semilla ni private key exportada. El JSON API-key d
 - Añadir esta arquitectura como fuente de verdad.
 
 ### M1 — Runtime Android y almacenamiento
-- Implementar Room/SQLite y migraciones locales.
-- Crear repositorios locales para tokens, eventos, snapshots, paper accounts, positions, fills y decisiones.
-- Añadir foreground service, notificación, acciones Start/Pause/Stop y watchdog.
-- Persistir estado de recuperación y hacer boot recovery en modo PAUSED.
-- Añadir pruebas de límites de cola, cierre del proceso, reinicio y migraciones.
+- [x] Añadido SQLite local mínimo para persistir estado del runtime (STOPPED/ACTIVE/PAUSED).
+- [x] Añadido foreground service iniciado explícitamente por el usuario, con notificación y acciones Pausar/Detener.
+- [x] La app convierte un estado ACTIVE heredado de un proceso anterior en PAUSED; no hay reanudación automática.
+- [ ] Repositorios locales de tokens, eventos, snapshots, paper accounts, positions, fills y decisiones.
+- [ ] Watchdog, recuperación tras reinicio y migraciones de esquema probadas.
+- [ ] Pruebas automatizadas de proceso, reinicio, límites y persistencia.
+
+Nota: el servicio usa el tipo Android specialUse porque el runtime local continuo no encaja en dataSync, mediaPlayback ni otros tipos estándar. La justificación está declarada en el manifiesto; su distribución por Google Play puede requerir revisión y aprobación del caso de uso. El servicio M1 es solo un contenedor visible: todavía no consume RPC ni ejecuta el motor.
 
 ### M2 — Feed Solana local
 - Implementar cliente JSON-RPC HTTPS y suscripciones WebSocket en Kotlin.
@@ -122,4 +125,6 @@ No pedir ni guardar la frase semilla ni private key exportada. El JSON API-key d
 
 ## Estado real
 
-Esta decisión y el plan están documentados; la migración ejecutable aún no está completada. No se ha modificado la APK ni se han ejecutado pruebas Android en este cambio. El siguiente trabajo de código debe comenzar por M1 y no fingir que el feed, el motor, paper trading o Turnkey ya funcionan localmente.
+M1 tiene una primera base de código en la rama de trabajo: SQLite para el estado del runtime, foreground service con controles visibles y recuperación conservadora a PAUSED al abrir la app tras una interrupción. El servicio no consume todavía RPC y no hay repositorios de mercado, watchdog completo ni ledger local. La interfaz heredada de Radar/Cerebro/On-chain aún conserva dependencias del backend remoto; por tanto, la app todavía no funciona íntegramente en modo local.
+
+No se ha ejecutado Gradle, no se ha compilado APK y no se han ejecutado pruebas Android. No se ha lanzado CI ni GitHub Actions. No hay firma, broadcast ni trading real habilitados. El siguiente paso es completar persistencia de datos de mercado y validar el ciclo de vida en el dispositivo antes de iniciar M2.
