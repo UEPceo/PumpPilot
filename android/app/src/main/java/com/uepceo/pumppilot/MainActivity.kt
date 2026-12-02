@@ -7,6 +7,7 @@ import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -23,6 +24,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -56,6 +59,40 @@ class FeedRepository(private val apiBaseUrl: String, private val client: OkHttpC
     fun disconnect() { socket?.close(1000, "user_stop"); socket = null }
 }
 
+private data class ChatMessage(val role: String, val content: String)
+
+private class AssistantChatClient(
+    private val apiBaseUrl: String,
+    private val client: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).build(),
+) {
+    fun ask(token: String, message: String, history: List<ChatMessage>): String {
+        if (!apiBaseUrl.startsWith("https://") || apiBaseUrl.contains(".invalid"))
+            throw IllegalStateException("Backend HTTPS no configurado.")
+        val payload = JSONObject()
+            .put("message", message)
+            .put("history", org.json.JSONArray().apply {
+                history.takeLast(12).forEach { put(JSONObject().put("role", it.role).put("content", it.content)) }
+            })
+        val request = Request.Builder()
+            .url(apiBaseUrl.trimEnd('/') + "/v1/assistant/chat")
+            .header("Authorization", "Bearer " + token)
+            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        client.newCall(request).execute().use { response ->
+            val raw = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                val reason = runCatching { JSONObject(raw).optString("message") }.getOrNull()
+                    ?.takeIf { it.isNotBlank() } ?: "Servicio de chat no disponible (" + response.code + ")."
+                throw IllegalStateException(reason)
+            }
+            val answer = JSONObject(raw).optString("answer")
+            if (answer.isBlank()) throw IllegalStateException("Respuesta vacía del asistente.")
+            return answer
+        }
+    }
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) { super.onCreate(savedInstanceState); setContent { PumpPilotScreen() } }
 }
@@ -86,6 +123,35 @@ fun PumpPilotScreen() {
     var labConnected by remember { mutableStateOf(false) }
     var labSequence by remember { mutableIntStateOf(0) }
     var labRelayStatus by remember { mutableStateOf("Telemetría desactivada") }
+    var brainExpanded by remember { mutableStateOf(false) }
+    var chatInput by remember { mutableStateOf("") }
+    var chatBusy by remember { mutableStateOf(false) }
+    var chatError by remember { mutableStateOf<String?>(null) }
+    val chatMessages = remember { mutableStateListOf<ChatMessage>() }
+    val assistantClient = remember { AssistantChatClient(BuildConfig.PUMPPILOT_API_URL) }
+
+    fun sendAssistantMessage() {
+        val question = chatInput.trim()
+        val token = accessToken
+        if (question.isEmpty() || token.isNullOrBlank() || chatBusy) return
+        chatMessages.add(ChatMessage("user", question))
+        chatInput = ""
+        chatError = null
+        chatBusy = true
+        scope.launch {
+            try {
+                val answer = withContext(Dispatchers.IO) {
+                    assistantClient.ask(token, question, chatMessages.dropLast(1).toList())
+                }
+                chatMessages.add(ChatMessage("assistant", answer))
+                while (chatMessages.size > 24) chatMessages.removeAt(0)
+            } catch (error: Exception) {
+                chatError = error.message ?: "No se pudo consultar PumpPilot."
+            } finally {
+                chatBusy = false
+            }
+        }
+    }
 
     fun addGraphEvent(event: GraphUiEvent) {
         graphEvents = (graphEvents.filterNot {
@@ -393,9 +459,8 @@ fun PumpPilotScreen() {
     MaterialTheme(colorScheme = darkColorScheme(primary=Cyan, background=Navy, surface=Panel, onSurface=Color.White)) {
         Scaffold(containerColor=Navy, bottomBar={
             NavigationBar(containerColor=Panel) {
-                NavigationBarItem(selected=tab==Tab.RADAR,onClick={tab=Tab.RADAR},icon={},label={Text("Radar")})
-                NavigationBarItem(selected=tab==Tab.MAP,onClick={tab=Tab.MAP},icon={},label={Text("Mapa")})
-                NavigationBarItem(selected=tab==Tab.LAB,onClick={tab=Tab.LAB},icon={},label={Text("Laboratorio")})
+                NavigationBarItem(selected=tab==Tab.RADAR,onClick={tab=Tab.RADAR},icon={},label={Text("Inicio")})
+                NavigationBarItem(selected=tab==Tab.MAP,onClick={tab=Tab.MAP},icon={},label={Text("On-chain")})
             }
         }) { padding ->
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(padding).padding(horizontal=16.dp, vertical=12.dp), verticalArrangement=Arrangement.spacedBy(12.dp)) {
@@ -413,17 +478,94 @@ fun PumpPilotScreen() {
                         graphCursor = cursor
                         events.forEach { addGraphEvent(it) }
                     }
-                    Tab.LAB -> VirtualLabScreen(
-                        hasSession = accessToken != null,
-                        relayConnected = labConnected,
-                        relayStatus = labRelayStatus,
-                        sharedSessionId = labSessionId,
-                        onStartSharing = { startLabSharing() },
-                        onStopSharing = { stopLabSharing() },
-                        onScenarioSelected = { name, expected, dangerous -> reportLabScenario(name, expected, dangerous) },
-                    )
+                    Tab.LAB -> Unit
                 }
+                BrainConsole(
+                    expanded = brainExpanded,
+                    onExpandedChange = { brainExpanded = it },
+                    status = status,
+                    connected = connected,
+                    hasSession = accessToken != null,
+                    messages = chatMessages,
+                    input = chatInput,
+                    busy = chatBusy,
+                    error = chatError,
+                    onInputChange = { chatInput = it },
+                    onSend = { sendAssistantMessage() },
+                    recentEvents = graphEvents.takeLast(5).reversed(),
+                )
             }
+        }
+    }
+}
+
+@Composable
+private fun BrainConsole(
+    expanded: Boolean,
+    onExpandedChange: (Boolean) -> Unit,
+    status: String,
+    connected: Boolean,
+    hasSession: Boolean,
+    messages: List<ChatMessage>,
+    input: String,
+    busy: Boolean,
+    error: String?,
+    onInputChange: (String) -> Unit,
+    onSend: () -> Unit,
+    recentEvents: List<GraphUiEvent>,
+) {
+    PanelCard {
+        Row(
+            Modifier.fillMaxWidth().clickable { onExpandedChange(!expanded) },
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("PUMPPILOT · CEREBRO", color=Cyan, style=MaterialTheme.typography.titleMedium)
+                Text(if(connected) "Supervisión on-chain conectada" else status, color=Muted, fontSize=12.sp, maxLines=2)
+            }
+            Text(if(expanded) "−" else "+", color=Cyan, style=MaterialTheme.typography.headlineSmall)
+        }
+        if(expanded) {
+            Divider(color=Muted.copy(alpha=.25f))
+            Text("MOTIVOS Y ACCIONES", color=Cyan, style=MaterialTheme.typography.labelMedium)
+            Text(
+                "Se muestran decisiones, reglas activadas y eventos verificables. El razonamiento interno privado no se expone.",
+                color=Muted, fontSize=12.sp,
+            )
+            Text("Estado: "+status, color=Color.White, fontSize=13.sp)
+            if(recentEvents.isEmpty()) Text("Sin eventos on-chain recientes.", color=Muted, fontSize=12.sp)
+            recentEvents.forEach { event ->
+                Text(
+                    event.from.take(8)+" → "+event.to.take(8)+" · "+event.relation+" · slot "+event.slot,
+                    color=Muted, fontSize=11.sp,
+                )
+            }
+            Divider(color=Muted.copy(alpha=.25f))
+            Text("CONSULTAR AL CEREBRO", color=Cyan, style=MaterialTheme.typography.labelMedium)
+            messages.takeLast(8).forEach { message ->
+                Text(
+                    (if(message.role=="user") "TÚ · " else "PUMPPILOT · ")+message.content,
+                    color=if(message.role=="user") Color.White else Good,
+                    fontSize=12.sp,
+                )
+            }
+            if(error!=null) Text(error, color=Danger, fontSize=12.sp)
+            OutlinedTextField(
+                value=input,
+                onValueChange=onInputChange,
+                modifier=Modifier.fillMaxWidth(),
+                enabled=hasSession && !busy,
+                minLines=1,
+                maxLines=4,
+                label={ Text("Pregunta sobre la estrategia o el estado") },
+            )
+            Button(
+                onClick=onSend,
+                enabled=hasSession && !busy && input.trim().isNotEmpty(),
+                modifier=Modifier.fillMaxWidth(),
+            ) { Text(if(busy) "CONSULTANDO…" else "ENVIAR CONSULTA") }
+            if(!hasSession) Text("Vincula el dispositivo y solicita el permiso assistant:chat para usar el chat.", color=Muted, fontSize=11.sp)
         }
     }
 }
