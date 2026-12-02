@@ -121,3 +121,5 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [x] Quantify the percentage of decoded balance events matched by both independent providers; strategy entry requires 100% observed-event agreement and zero mismatches.
 
 - [x] Feed the full rug-pull screen into entry decisions: token-2022 controls, creator/related-wallet selling, holder concentration, liquidity withdrawal, drawdown, wash-trade and size-specific exit flags.
+
+- [x] Separate validated paper entries from exploratory research samples: unproven strategies may generate clearly labeled paper-only samples at <=0.1% risk, while losing cohorts are rejected; validated entries retain the <=1% cap.
