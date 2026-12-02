@@ -249,7 +249,7 @@ impl PaperBook {
         // Critical degradation blocks entries; degraded cohorts receive a 75% size reduction.
         let strategy_health = client.strategy_health_status(account_id).map_err(|error| error.to_string())?;
         request.decision = apply_strategy_health_gate(request.decision, &strategy_health)
-            .map_err(str::to_string)?;
+            .map_err(|error| error.to_string())?;
         let trimmed = evidence_json.trim();
         if !trimmed.starts_with('{') || !trimmed.ends_with('}')
             || trimmed.contains("\"adaptive_edge\"")
