@@ -233,11 +233,11 @@ async def reserve_global_request_slot(pool: asyncpg.Pool) -> datetime:
             return await conn.fetchval(
                 """UPDATE collector_provider_rate_limits
                    SET next_request_at=GREATEST(next_request_at,now())
-                       + ($2::double precision * interval '1 second'),
+                       + ($1::double precision * interval '1 second'),
                        updated_at=now()
                    WHERE provider='geckoterminal'
                    RETURNING next_request_at
-                       - ($2::double precision * interval '1 second')""",
+                       - ($1::double precision * interval '1 second')""",
                 MIN_REQUEST_INTERVAL_SECONDS,
             )
 
