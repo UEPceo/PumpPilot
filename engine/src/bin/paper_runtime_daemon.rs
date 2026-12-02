@@ -476,6 +476,26 @@ fn run() -> Result<(), String> {
             continue;
         }
         let reconcile_ms = reconcile_started.elapsed().as_millis();
+
+        // Refresh adaptive learning from newly closed, reconciled ledger outcomes on
+        // every healthy cycle. The runtime validates pagination, ordering and duplicates
+        // before swapping in the updated learner state. A broken history refresh freezes
+        // new entries but does not stop management/reconciliation of existing positions.
+        let learned_outcomes = match runtime.refresh_learner_history(&client, &account_id) {
+            Ok(count) => count,
+            Err(error) => {
+                let _ = client.freeze_account(&account_id, "adaptive_learning_history_refresh_failed");
+                eprintln!("paper_runtime_adaptive_learning_refresh_failed={error}");
+                0
+            }
+        };
+        if learned_outcomes > 0 {
+            println!(
+                "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"adaptive_learning_refreshed\",\"new_closed_outcomes\":{},\"total_closed_outcomes\":{},\"entries_frozen_on_error\":true}}",
+                learned_outcomes, runtime.learner.recorded_count()
+            );
+        }
+
         let candidate_observations = match process_candidate_preselection(&client, &account_id) {
             Ok(count) => count,
             Err(error) => {
