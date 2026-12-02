@@ -626,6 +626,99 @@ async def internal_market_context(request: web.Request) -> web.Response:
             "automatic_exit_allowed": False},
     })
 
+async def internal_capital_flows(request: web.Request) -> web.Response:
+    """HMAC-authenticated capital-flow aggregates; only single-swap quote evidence counts as notional."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    mint = request.match_info.get("mint", "")
+    if not 32 <= len(mint) <= 64 or any(
+        char not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        for char in mint
+    ):
+        raise web.HTTPBadRequest(text="mint must be a base58 public key")
+    try:
+        window_seconds = int(request.query.get("window_seconds", "300"))
+    except ValueError:
+        raise web.HTTPBadRequest(text="window_seconds must be an integer")
+    if window_seconds not in {30, 60, 300, 900, 3600}:
+        raise web.HTTPBadRequest(text="window_seconds must be 30,60,300,900,3600")
+
+    async with request.app[POOL_KEY].acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT quote_mint,quote_decimals,
+                      COUNT(*) FILTER (WHERE attribution_status='single_swap_quote_reconciled') AS valid_events,
+                      COUNT(*) FILTER (WHERE attribution_status<>'single_swap_quote_reconciled') AS excluded_events,
+                      COALESCE(SUM(quote_amount_raw) FILTER (
+                        WHERE attribution_status='single_swap_quote_reconciled'
+                          AND direction='inflow_to_token'),0)::text AS buy_quote_raw,
+                      COALESCE(SUM(quote_amount_raw) FILTER (
+                        WHERE attribution_status='single_swap_quote_reconciled'
+                          AND direction='outflow_from_token'),0)::text AS sell_quote_raw,
+                      COUNT(DISTINCT actor_wallet) FILTER (
+                        WHERE attribution_status='single_swap_quote_reconciled'
+                          AND direction='inflow_to_token') AS unique_buyers,
+                      COUNT(DISTINCT actor_wallet) FILTER (
+                        WHERE attribution_status='single_swap_quote_reconciled'
+                          AND direction='outflow_from_token') AS unique_sellers,
+                      COUNT(DISTINCT provider_id) AS provider_count,
+                      COUNT(DISTINCT actor_wallet) FILTER (
+                        WHERE attribution_status='single_swap_quote_reconciled') AS unique_wallets,
+                      MAX(observed_at) AS latest_observed_at
+               FROM collector_capital_flow_events
+               WHERE token_mint=$1
+                 AND observed_at >= now()-($2::int * interval '1 second')
+                 AND observed_at <= now()
+               GROUP BY quote_mint,quote_decimals
+               ORDER BY COALESCE(SUM(quote_amount_raw),0) DESC""",
+            mint, window_seconds,
+        )
+        top_wallets = await conn.fetch(
+            """SELECT actor_wallet,
+                      SUM(quote_amount_raw)::text AS gross_quote_raw,
+                      COALESCE(SUM(quote_amount_raw) FILTER (WHERE direction='inflow_to_token'),0)::text AS buy_quote_raw,
+                      COALESCE(SUM(quote_amount_raw) FILTER (WHERE direction='outflow_from_token'),0)::text AS sell_quote_raw,
+                      COUNT(*) AS event_count
+               FROM collector_capital_flow_events
+               WHERE token_mint=$1 AND attribution_status='single_swap_quote_reconciled'
+                 AND observed_at >= now()-($2::int * interval '1 second')
+                 AND observed_at <= now()
+               GROUP BY actor_wallet
+               ORDER BY SUM(quote_amount_raw) DESC LIMIT 20""",
+            mint, window_seconds,
+        )
+    pairs = []
+    for row in rows:
+        buys = int(row["buy_quote_raw"] or 0)
+        sells = int(row["sell_quote_raw"] or 0)
+        pairs.append({
+            "quote_mint": row["quote_mint"],
+            "quote_decimals": row["quote_decimals"],
+            "buy_quote_raw": str(buys),
+            "sell_quote_raw": str(sells),
+            "net_quote_raw": str(buys-sells),
+            "unique_buyers": int(row["unique_buyers"] or 0),
+            "unique_sellers": int(row["unique_sellers"] or 0),
+            "unique_wallets": int(row["unique_wallets"] or 0),
+            "reconciled_event_count": int(row["valid_events"] or 0),
+            "excluded_event_count": int(row["excluded_events"] or 0),
+            "provider_count": int(row["provider_count"] or 0),
+            "latest_observed_at": _json_time(row["latest_observed_at"]) if row["latest_observed_at"] else None,
+            "notional_unit": "raw_quote_units",
+        })
+    return web.json_response({
+        "mint": mint, "window_seconds": window_seconds, "pairs": pairs,
+        "top_wallets": [{
+            "wallet": row["actor_wallet"], "gross_quote_raw": row["gross_quote_raw"],
+            "buy_quote_raw": row["buy_quote_raw"], "sell_quote_raw": row["sell_quote_raw"],
+            "event_count": int(row["event_count"]),
+            "identity_semantics": "wallet_address_not_proven_beneficial_owner",
+        } for row in top_wallets],
+        "flow_semantics": "single_swap_quote_reconciled_only",
+        "native_sol_lamport_deltas_used_as_swap_notional": False,
+        "transfer_tracing_available": False, "automatic_trade_signal": False,
+    })
+
+
 async def market_flow_observation(request: web.Request) -> web.Response:
     """Expose observed token flow only; no inferred price, liquidity or executable quote."""
     claims = await authenticate(request, "market:read")
@@ -1432,6 +1525,7 @@ def create_app(
     app.router.add_get("/v1/wallet/balance-ledger", wallet_balance_ledger)
     app.router.add_get("/v1/market/flow", market_flow_observation)
     app.router.add_get("/internal/v1/market/{mint}/context", internal_market_context)
+    app.router.add_get("/internal/v1/market/{mint}/capital-flows", internal_capital_flows)
     app.router.add_get("/internal/v1/market/{mint}/ohlcv", internal_ohlcv_candles)
     app.router.add_get("/v1/graph/stream", graph_stream)
     app.router.add_post("/internal/v1/paper/observation", internal_strategy_observation)
