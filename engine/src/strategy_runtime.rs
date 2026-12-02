@@ -338,6 +338,7 @@ mod tests {
             onchain_event_count_5m: 20, unique_buyers_30s: 10,
             unique_sellers_30s: 3, creator_sold_60s: Some(false),
             provider_agreement_coverage_pct: Some(100.0),
+            net_quote_flow_ratio_pct: Some(10.0), top_wallet_flow_share_pct: Some(20.0),
         }
     }
 
