@@ -113,8 +113,11 @@ fn persist_and_apply_market_directives(
         }
         book.apply_adaptive_decision_for_position(&position_id, &decision).map_err(str::to_string)?;
         println!(
-            "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"market_position_observed\",\"position_id\":\"{}\",\"mint\":\"{}\",\"regime\":\"{:?}\",\"actions\":\"{:?}\",\"market_data_fresh\":{},\"feed_healthy\":{},\"sell_quote_fresh\":false}}",
-            position_id, mint, decision.regime, decision.actions, context.market_data_fresh, context.feed_healthy
+            "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"market_position_observed\",\"position_id\":\"{}\",\"mint\":\"{}\",\"regime\":\"{:?}\",\"actions\":\"{:?}\",\"market_data_fresh\":{},\"feed_healthy\":{},\"onchain_evidence_fresh\":{},\"onchain_events_5m\":{},\"unique_buyers_30s\":{},\"unique_sellers_30s\":{},\"creator_sold_60s\":{:?},\"provider_agreement_pct\":{:?},\"sell_quote_fresh\":false}}",
+            position_id, mint, decision.regime, decision.actions, context.market_data_fresh,
+            context.feed_healthy, context.onchain_evidence_fresh, context.onchain_event_count_5m,
+            context.onchain_unique_buyers_30s, context.onchain_unique_sellers_30s,
+            context.onchain_creator_sold_60s, context.onchain_provider_agreement_coverage_pct
         );
     }
     let position_processing_ms = position_processing_started.elapsed().as_millis();
