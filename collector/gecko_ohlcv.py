@@ -146,8 +146,8 @@ async def claim_next_pair(pool: asyncpg.Pool) -> tuple[str, str] | None:
                    LEFT JOIN collector_ohlcv_poll_state p ON p.pair_address=c.pair_address
                    WHERE p.last_polled_at IS NULL
                       OR p.last_polled_at < now()-($1::int*interval '1 second')
-                   ORDER BY c.priority ASC,c.relevance DESC,
-                            p.last_polled_at ASC NULLS FIRST,c.pair_address
+                   ORDER BY c.priority ASC,p.last_polled_at ASC NULLS FIRST,
+                            c.relevance DESC,c.pair_address
                    LIMIT 1""",
                 POLL_INTERVAL_SECONDS,
             )
