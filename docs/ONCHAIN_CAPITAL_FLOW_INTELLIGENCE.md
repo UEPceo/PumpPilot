@@ -39,15 +39,21 @@ Track where quote-denominated capital is entering and leaving tokens, which wall
 - Wallet volume concentration is an activity statistic, not proof of coordinated ownership.
 - Net quote flow into a token is not automatically net new capital into the Solana ecosystem: wallet internal transfers and cross-token rotations are different concepts.
 
+## Integration into the paper supervisor
+
+The existing HMAC-authenticated `/internal/v1/market/{mint}/context` endpoint now derives its buyer/seller breadth, five-minute event count, buyer momentum and provider coverage from `collector_capital_flow_events`, not from unqualified decoded swap counts. Each event must be quote-reconciled, have exactly two matching independent provider observations, and be within the five-minute observation window. The Rust `PaperLedgerClient::market_context` already fetches and validates this context; `paper_runtime_daemon` passes the validated counts into `RegimeObservation`. The adaptive controller therefore uses reconciled buyer/seller breadth for seller-dominance and buyer-momentum distribution detection. Its existing hysteresis freezes new entries and tightens/reduces paper exposure after repeated distribution observations. Creator-sale evidence remains a separate signal. Missing, stale, excluded or non-quorum flow evidence makes the context unknown and freezes new entries; it does not fabricate an exit.
+
+This first integration feeds flow direction and breadth into decisions. Raw quote notional, concentration/HHI and cross-token rotation are exposed for research but are not yet numerical features in the Rust adaptive controller; they require quote-asset-specific scaling and validated wallet/creator relationship provenance before they can influence sizing or entry ranking.
+
 ## Current limitations
 
 - The funding-link table and path traversal helper are groundwork only; the worker does not yet decode and persist System Program SOL transfers or SPL Token/Token-2022 transfer edges. Therefore multi-hop source-of-funds paths are not yet populated.
 - Cross-token rotation API reports a wallet's reconciled swap activity; it does not yet establish where that wallet's SOL originally came from.
 - The API exposes raw quote units and decimals. A normalized SOL/USD value needs a time-aligned, independently sourced quote conversion and must retain its source/age.
 - The 2-provider quorum confirms the decoded instruction observation, but the quote amount itself remains owner-level transaction delta. It is not a pool-vault reconciliation or executable quote.
-- Flow APIs are not yet called by the Rust paper supervisor or candidate-entry worker. They do not currently alter entry scores, position sizing or exits.
+- The dedicated capital-flow API endpoints for top wallets and cross-token rotation are not yet consumed by the Rust candidate-entry worker. The existing paper position supervisor consumes only reconciled buyer/seller breadth and momentum via market context.
 - No live provider credentials, database or on-chain feed were available in this work session; no live flow data has been observed.
-- No local tests or CI were executed.
+- No local tests or CI were executed. The collector migration must be applied before deploying the updated API; otherwise the context query will fail closed and the supervisor will freeze new entries.
 
 ## Next integration work
 
