@@ -707,7 +707,6 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
     except (ValueError, TypeError):
         raise web.HTTPBadRequest(text="invalid_edge_history_pagination")
     pool = request.app[POOL_KEY]
-    pool = request.app[POOL_KEY]
     async with pool.acquire() as conn:
         account = await conn.fetchval(
             "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
