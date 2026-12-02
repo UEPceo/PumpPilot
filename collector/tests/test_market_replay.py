@@ -43,6 +43,20 @@ class MarketReplayTests(unittest.TestCase):
         self.assertEqual(trade.exit_at, self.start + timedelta(seconds=360))
         self.assertGreaterEqual(trade.momentum_bps, D("150"))
 
+    def test_future_exit_liquidity_cannot_filter_an_entry(self):
+        rows = self.rows(["1", "1", "1", "1.02", "1.03", "1.04", "1.05", "1.06"])
+        # Entry is liquid enough; liquidity collapses only after the entry decision.
+        rows[6]["liquidity_usd"] = "100"
+        rows[7]["liquidity_usd"] = "100"
+        series = load_series(rows)
+        candidates = build_candidates(
+            series, lookback=3, holding_snapshots=3,
+            momentum_threshold_bps=D("150"), min_liquidity_usd=D("10000")
+        )
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0].entry_liquidity, D("50000"))
+        self.assertEqual(candidates[0].exit_liquidity, D("100"))
+
     def test_stale_gap_and_low_liquidity_do_not_generate_candidate(self):
         rows = self.rows(["1", "1", "1", "1.1", "1.2", "1.3", "1.4", "1.5"])
         rows[4]["observed_at"] += timedelta(hours=1)
