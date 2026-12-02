@@ -568,6 +568,59 @@ mod tests {
         server.join().unwrap();
     }
 
+    fn mock_http_server_owned(status: u16, body: String) -> (u16, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut received = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let count = socket.read(&mut chunk).unwrap();
+                if count == 0 { break; }
+                received.extend_from_slice(&chunk[..count]);
+                if let Some(split) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let header = String::from_utf8_lossy(&received[..split]);
+                    let length = header.lines()
+                        .find(|line| line.to_ascii_lowercase().starts_with("content-length:"))
+                        .and_then(|line| line.split_once(':'))
+                        .and_then(|(_, value)| value.trim().parse::<usize>().ok()).unwrap_or(0);
+                    if received.len() >= split + 4 + length { break; }
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status, body.len(), body
+            );
+            socket.write_all(response.as_bytes()).unwrap();
+        });
+        (port, server)
+    }
+
+    #[test]
+    fn runtime_rebuilds_learner_from_authenticated_persisted_history() {
+        let outcomes = (0..40).map(|i| format!(
+            "{{\"position_id\":\"restored-{i}\",\"regime\":1,\"setup\":7,\"net_return_fraction\":\"0.02\",\"closed_at_ms\":{}}}",
+            i + 1
+        )).collect::<Vec<_>>().join(",");
+        let body = format!(
+            "{{\"reconciliation\":\"passed\",\"source\":\"postgresql_reconciled_paper_edge_outcomes\",\"offset\":0,\"limit\":500,\"total\":40,\"has_more\":false,\"outcomes\":[{}]}}",
+            outcomes
+        );
+        let (port, server) = mock_http_server_owned(200, body);
+        let client = PaperLedgerClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            &"runtime-client-secret-long-enough-for-hmac".to_string(),
+            Duration::from_secs(2),
+        ).unwrap();
+        let mut runtime = crate::strategy_runtime::AdaptiveNetEdgeRuntime::default();
+        assert_eq!(runtime.restore_learner_history(&client, "account-uuid").unwrap(), 40);
+        let assessment = runtime.learner.assess(crate::edge_optimizer::SetupKey { regime: 1, setup: 7 });
+        assert_eq!(assessment.action, crate::edge_optimizer::EdgeAction::AllowValidated);
+        assert_eq!(assessment.sample_count, 40);
+        server.join().unwrap();
+    }
+
     #[test]
     fn json_string_escaping_handles_control_characters() {
         assert_eq!(escape_json("a\"b\nc"), "a\\\"b\\nc");
