@@ -137,6 +137,73 @@ impl PaperBook {
     pub fn position(&self, id: &str) -> Option<&PaperPosition> { self.positions.get(id) }
     pub fn positions(&self) -> Vec<&PaperPosition> { self.positions.values().collect() }
 
+    /// Mandatory startup path: a failed request or invalid snapshot prevents the paper loop
+    /// from receiving a usable book.
+    pub fn restore_persisted(
+        client: &PaperLedgerClient, account_id: &str,
+    ) -> Result<Self, String> {
+        let snapshot = client.recovery_snapshot(account_id).map_err(|error| error.to_string())?;
+        Self::from_recovery(snapshot).map_err(str::to_string)
+    }
+
+    /// Reconcile local state against a fresh server-reconciled snapshot. Any transport,
+    /// validation or state mismatch freezes entries and pauses the strategy.
+    pub fn reconcile_persisted(
+        &mut self, client: &PaperLedgerClient, account_id: &str,
+    ) -> Result<(), String> {
+        let snapshot = match client.recovery_snapshot(account_id) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.risk_state.new_entries_frozen = true;
+                self.risk_state.strategy_paused = true;
+                return Err(error.to_string());
+            }
+        };
+        if self.reconcile_snapshot(snapshot).is_err() {
+            self.risk_state.new_entries_frozen = true;
+            self.risk_state.strategy_paused = true;
+            return Err("paper_ledger_reconciliation_failed".into());
+        }
+        Ok(())
+    }
+
+    /// In-memory comparison primitive used by periodic reconciliation and deterministic tests.
+    pub fn reconcile_snapshot(&mut self, snapshot: PaperRecoverySnapshot) -> Result<(), &'static str> {
+        let remote = match Self::from_recovery(snapshot) {
+            Ok(book) => book,
+            Err(_) => {
+                self.risk_state.new_entries_frozen = true;
+                self.risk_state.strategy_paused = true;
+                return Err("paper_ledger_snapshot_invalid");
+            }
+        };
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-10;
+        let mut local_keys = self.recovered_idempotency_keys.clone();
+        local_keys.extend(self.open_requests.keys().cloned());
+        local_keys.extend(self.close_requests.keys().cloned());
+        let positions_match = self.positions.len() == remote.positions.len()
+            && self.positions.iter().all(|(id, local)| {
+                remote.positions.get(id).is_some_and(|other|
+                    local.mint == other.mint
+                    && local.closed == other.closed
+                    && local.research_mode == other.research_mode
+                    && local.exit_review_required == other.exit_review_required
+                    && local.requested_reduction_bps == other.requested_reduction_bps
+                    && close(local.remaining_token_quantity, other.remaining_token_quantity)
+                    && close(local.remaining_cost_basis_sol, other.remaining_cost_basis_sol)
+                    && close(local.realized_net_pnl_sol, other.realized_net_pnl_sol)
+                )
+            });
+        if !positions_match || self.risk_state.new_entries_frozen != remote.risk_state.new_entries_frozen
+            || self.risk_state.strategy_paused != remote.risk_state.strategy_paused
+            || local_keys != remote.recovered_idempotency_keys {
+            self.risk_state.new_entries_frozen = true;
+            self.risk_state.strategy_paused = true;
+            return Err("paper_ledger_state_diverged");
+        }
+        Ok(())
+    }
+
     /// Bootstrap only from a collector snapshot already reconciled against immutable fills.
     pub fn from_recovery(snapshot: PaperRecoverySnapshot) -> Result<Self, &'static str> {
         if !matches!(snapshot.account_mode.as_str(), "research" | "validated") {
