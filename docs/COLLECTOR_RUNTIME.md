@@ -116,3 +116,10 @@ The endpoint aggregates decoded buy/sell events from the exact owner-level balan
 It deliberately does **not** manufacture a price, market cap, liquidity, executable sell quote, realized PnL, or provider quorum. Native SOL wallet changes are excluded from quote flow because rent and unrelated transfers can contaminate them. The current balance ledger deduplicates by transaction signature/instruction/program and retains one provider attribution; therefore two configured healthy feeds do not establish two-provider event consensus. The endpoint exposes that limitation explicitly. A market snapshot is not safe for position sizing or automated exits until price/liquidity reconstruction and a fresh size-specific sell quote are implemented and independently validated.
 
 Issue device pairing codes with `market:read` explicitly selected, or use the updated default scope set. Never include provider credentials in mobile requests.
+
+
+## Independent provider event evidence
+
+Migration `009_independent_event_sources.sql` stores a provider-specific decoded observation for each transaction signature, instruction index and program. Canonical decoded events remain deduplicated for graph and wallet-ledger consumers, while a second provider's matching or conflicting observation is retained separately.
+
+The market-flow API reports the maximum observed, matching and mismatched provider counts for the events in each quote-mint group. A matching observation requires the same signature/instruction/program key plus slot, relation, actor wallet and mint. A mismatch remains visible; it is not silently reconciled away. This is evidence of agreement on decoded event identity, not proof of complete feed coverage, fork finality, instruction-level amounts, price, reserves or executable exit liquidity.
