@@ -135,13 +135,14 @@ fun PumpPilotScreen() {
         val token = accessToken
         if (question.isEmpty() || token.isNullOrBlank() || chatBusy) return
         chatMessages.add(ChatMessage("user", question))
+        val history = chatMessages.dropLast(1).toList()
         chatInput = ""
         chatError = null
         chatBusy = true
         scope.launch {
             try {
                 val answer = withContext(Dispatchers.IO) {
-                    assistantClient.ask(token, question, chatMessages.dropLast(1).toList())
+                    assistantClient.ask(token, question, history)
                 }
                 chatMessages.add(ChatMessage("assistant", answer))
                 while (chatMessages.size > 24) chatMessages.removeAt(0)
