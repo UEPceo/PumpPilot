@@ -111,3 +111,9 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [ ] Add historical replay dataset and wallet-cohort features with explicit sample size, realized net PnL, fees, priority fees and survivorship-bias controls.
 - [ ] Implement paper position lifecycle (partial fills, quote refresh, stop/exit simulation, idempotency, realized lot PnL) and feed adaptive controller decisions into it.
 - [ ] Calibrate the heuristic thresholds by time-based walk-forward testing and report net expectancy, profit factor, drawdown, confidence intervals, false positives and no-trade baseline.
+
+- [x] Add an in-memory deterministic paper position book with partial entry fills, partial exits, fee/slippage accounting, realized net PnL and idempotent entry/exit requests.
+- [x] Apply adaptive freeze/pause/reduction/exit-review directives to open paper positions; requested reductions execute only against a fresh quote, while ExitReview is not an automatic sell.
+- [x] Add paper open/close smoke scenario to both headless virtual lab and persistent lab daemon.
+- [ ] Persist paper orders, fills, positions, idempotency keys and realized lot accounting in PostgreSQL before connecting to collector runtime.
+- [ ] Add crash/restart recovery, concurrent request serialization and replay reconciliation for the persistent paper book.
