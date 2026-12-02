@@ -49,6 +49,8 @@ pub enum EntryAction {
     Reject,
     Watch,
     EnterPaper,
+    /// Exploratory paper sample only; never eligible for live execution.
+    EnterPaperResearch,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -61,6 +63,7 @@ pub struct StrategyDecision {
     pub reasons: Vec<&'static str>,
     pub stages_passed: u8,
     pub stages_total: u8,
+    pub research_mode: bool,
 }
 
 fn valid_positive(v: Option<f64>) -> bool {
@@ -185,9 +188,12 @@ pub fn evaluate_entry(x: &StrategyInput) -> StrategyDecision {
         && x.account.max_exposure_sol > x.account.current_exposure_sol
         && (0.0..0.03).contains(&x.account.daily_loss_fraction)
         && valid_positive(x.execution.round_trip_cost_fraction);
+    let effective_risk_fraction = if research_mode {
+        x.account.risk_fraction.min(0.001)
+    } else { x.account.risk_fraction };
     let size = if account_valid {
         position_size_with_costs(
-            x.account.equity_sol, x.account.risk_fraction, entry, stop,
+            x.account.equity_sol, effective_risk_fraction, entry, stop,
             x.execution.round_trip_cost_fraction.unwrap(),
             x.account.max_position_sol, x.account.current_exposure_sol,
             x.account.max_exposure_sol, x.account.daily_loss_fraction,
@@ -202,22 +208,26 @@ pub fn evaluate_entry(x: &StrategyInput) -> StrategyDecision {
     }
 
     // 7. Strategy health. A losing/unproven strategy may observe but not open new risk.
-    match x.strategy_cohort {
-        Some(TraderCohort::ConsistentlyProfitable) => { stages += 1; score += 5; }
+    let research_mode = match x.strategy_cohort {
+        Some(TraderCohort::ConsistentlyProfitable) => { stages += 1; score += 5; false }
         Some(TraderCohort::Losing) => {
             reasons.push("strategy_closed_trade_cohort_losing");
             reject = true;
+            false
         }
         Some(TraderCohort::Unproven) | None => {
-            reasons.push("strategy_edge_not_yet_proven");
-            watch = true;
+            reasons.push("strategy_edge_not_yet_proven_research_sample_only");
+            stages += 1;
+            true
         }
-    }
+    };
 
     let action = if reject {
         EntryAction::Reject
     } else if watch || stages < total {
         EntryAction::Watch
+    } else if research_mode {
+        EntryAction::EnterPaperResearch
     } else {
         EntryAction::EnterPaper
     };
@@ -229,6 +239,7 @@ pub fn evaluate_entry(x: &StrategyInput) -> StrategyDecision {
         reasons,
         stages_passed: stages,
         stages_total: total,
+        research_mode,
     }
 }
 
@@ -289,6 +300,7 @@ mod tests {
     #[test] fn complete_evidence_can_only_authorize_paper_entry() {
         let d=evaluate_entry(&fixture());
         assert_eq!(d.action,EntryAction::EnterPaper);
+        assert!(!d.research_mode);
         assert!(d.estimated_position_sol>0.0 && d.estimated_position_sol<=0.25);
         assert_eq!(d.stages_passed,7);
     }
