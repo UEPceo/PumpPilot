@@ -5,7 +5,7 @@ from collector.portfolio_allocation import (
     STRATEGY_POLICIES,
     StrategyObservation,
     allocate_capital,
-    evaluate_strategy,
+    evaluate_strategy as _evaluate_strategy,
     evaluate_wallet,
     portfolio_risk_guard,
 )
@@ -14,8 +14,12 @@ from collector.portfolio_allocation import (
 EDGE_OK = {"action": "AllowValidated", "risk_multiplier": 1.0}
 
 
+def evaluate_strategy(key, obs, regime):
+    return _evaluate_strategy(key, obs, regime, edge_assessment=EDGE_OK)
+
+
 def evaluate(key, obs, regime):
-    return evaluate_strategy(key, obs, regime, edge_assessment=EDGE_OK)
+    return evaluate_strategy(key, obs, regime)
 
 
 def allocate(observations, regime, **kwargs):
@@ -52,7 +56,7 @@ class MultiStrategyPortfolioTests(unittest.TestCase):
         json.dumps(report, allow_nan=False)
 
     def test_strategy_fails_closed_without_rust_edge_optimizer_approval(self):
-        report = evaluate_strategy("selective_launch", observation(), "Expansion")
+        report = _evaluate_strategy("selective_launch", observation(), "Expansion")
         self.assertFalse(report["eligible"])
         self.assertIn("rust_edge_optimizer_not_validated", report["reasons"])
 
@@ -172,7 +176,7 @@ class MultiStrategyPortfolioTests(unittest.TestCase):
         self.assertLessEqual(result["weights"]["selective_launch"], 0.15)
 
     def test_allocator_exposes_strategy_correlation_matrix(self):
-        result = allocate_capital(
+        result = allocate(
             {
                 "smart_money_wallet_alpha": observation(),
                 "liquidity_range": observation(),
