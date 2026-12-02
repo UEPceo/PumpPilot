@@ -65,10 +65,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             fee_fraction,
             slippage_fraction,
         };
-        let entry = book.open(open_request.clone())?;
+        let entry = book.open_synthetic_for_lab(open_request.clone())?;
         total_entry_notional += entry.filled_size_sol;
         // A byte-for-byte identical retry must return the original fill, not create another.
-        if book.open(open_request)? != entry { return Err("entry idempotency mismatch".into()); }
+        if book.open_synthetic_for_lab(open_request)? != entry { return Err("entry idempotency mismatch".into()); }
 
         let entry_payload = format!(
             "{{\"sequence\":{},\"event_id\":\"{}:entry\",\"trade_id\":\"{}\",\"event_type\":\"paper_entry_fill\",\"mint\":\"{}\",\"decision\":\"enter_paper\",\"synthetic\":true,\"quote_price\":{:.10},\"fill_size_sol\":{:.10},\"token_quantity\":{:.10},\"fee_sol\":{:.10},\"slippage_fraction\":{:.6},\"partial\":{}}}",
