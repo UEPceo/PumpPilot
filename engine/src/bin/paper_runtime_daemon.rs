@@ -176,7 +176,8 @@ fn persist_and_apply_market_directives(
             position_id, mint, decision.regime, decision.actions, context.market_data_fresh,
             context.feed_healthy, context.onchain_evidence_fresh, context.onchain_event_count_5m,
             context.onchain_unique_buyers_30s, context.onchain_unique_sellers_30s,
-            context.onchain_creator_sold_60s, context.onchain_provider_agreement_coverage_pct
+            context.onchain_creator_sold_60s, context.onchain_provider_agreement_coverage_pct,
+            context.onchain_net_flow_ratio_pct, context.onchain_top_wallet_share_pct
         );
         println!(
             "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"indicator_analysis\",\"position_id\":\"{}\",\"ohlcv_fresh\":{},\"candle_count\":{},\"ohlcv_reason\":\"{}\",\"alignment\":{:?},\"conflict_ratio\":{:?},\"trend_strength\":{:?},\"volatility_ratio\":{:?}}}",
