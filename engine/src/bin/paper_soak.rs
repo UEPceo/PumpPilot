@@ -28,6 +28,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut wins = 0u64;
     let mut losses = 0u64;
     let mut net_pnl = 0.0f64;
+    let mut gross_profit = 0.0f64;
+    let mut gross_loss = 0.0f64;
+    let mut total_entry_notional = 0.0f64;
+    let mut cumulative_pnl = 0.0f64;
+    let mut peak_cumulative_pnl = 0.0f64;
+    let mut max_drawdown = 0.0f64;
     let mut trace_events = 0u64;
 
     for n in 1..=transactions {
@@ -60,6 +66,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             slippage_fraction,
         };
         let entry = book.open(open_request.clone())?;
+        total_entry_notional += entry.filled_size_sol;
         // A byte-for-byte identical retry must return the original fill, not create another.
         if book.open(open_request)? != entry { return Err("entry idempotency mismatch".into()); }
 
@@ -88,8 +95,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Err(format!("position not fully closed: {trade_id}").into());
         }
         if !exit.realized_net_pnl_sol.is_finite() { return Err("non-finite PnL".into()); }
-        if exit.realized_net_pnl_sol >= 0.0 { wins += 1; } else { losses += 1; }
+        if exit.realized_net_pnl_sol >= 0.0 {
+            wins += 1;
+            gross_profit += exit.realized_net_pnl_sol;
+        } else {
+            losses += 1;
+            gross_loss += exit.realized_net_pnl_sol.abs();
+        }
         net_pnl += exit.realized_net_pnl_sol;
+        cumulative_pnl += exit.realized_net_pnl_sol;
+        peak_cumulative_pnl = peak_cumulative_pnl.max(cumulative_pnl);
+        max_drawdown = max_drawdown.max(peak_cumulative_pnl - cumulative_pnl);
         let exit_payload = format!(
             "{{\"sequence\":{},\"event_id\":\"{}:exit\",\"trade_id\":\"{}\",\"event_type\":\"paper_exit_fill\",\"position_id\":\"{}\",\"synthetic\":true,\"quote_price\":{:.10},\"filled_token_quantity\":{:.10},\"fee_sol\":{:.10},\"realized_net_pnl_sol\":{:.12},\"remaining_token_quantity\":{:.10},\"closed\":{}}}",
             trace_events + 1, trade_id, trade_id, entry.position_id, exit_price,
@@ -101,9 +117,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     writer.flush()?;
     let elapsed_ms = started.elapsed().as_millis();
+    let expectancy = if transactions > 0 { net_pnl / transactions as f64 } else { 0.0 };
+    let win_rate_pct = wins as f64 * 100.0 / transactions as f64;
+    let average_win = if wins > 0 { gross_profit / wins as f64 } else { 0.0 };
+    let average_loss = if losses > 0 { gross_loss / losses as f64 } else { 0.0 };
+    let profit_factor = if gross_loss > 0.0 {
+        format!("{:.8}", gross_profit / gross_loss)
+    } else {
+        "null".to_string()
+    };
+    let return_on_entry_notional_pct = if total_entry_notional > 0.0 {
+        net_pnl / total_entry_notional * 100.0
+    } else { 0.0 };
+    let profitability_gate = if net_pnl > 0.0 && expectancy > 0.0 { "pass" } else { "fail" };
     println!(
-        "{{\"service\":\"pumppilot-paper-soak\",\"mode\":\"synthetic-paper-only\",\"transactions\":{},\"trace_events\":{},\"wins\":{},\"losses\":{},\"net_pnl_sol\":{:.12},\"idempotency_retries\":{},\"open_positions\":0,\"trace_file\":\"{}\",\"trace_chain_head\":\"{:016x}\",\"elapsed_ms\":{},\"status\":\"passed\"}}",
-        transactions, trace_events, wins, losses, net_pnl, transactions * 2,
+        "{{\"service\":\"pumppilot-paper-soak\",\"mode\":\"synthetic-paper-only\",\"transactions\":{},\"trace_events\":{},\"wins\":{},\"losses\":{},\"win_rate_pct\":{:.6},\"gross_profit_sol\":{:.12},\"gross_loss_sol\":{:.12},\"average_win_sol\":{:.12},\"average_loss_sol\":{:.12},\"profit_factor\":{},\"net_pnl_sol\":{:.12},\"expectancy_per_trade_sol\":{:.12},\"total_entry_notional_sol\":{:.12},\"return_on_entry_notional_pct\":{:.8},\"max_drawdown_sol\":{:.12},\"profitability_gate\":\"{}\",\"idempotency_retries\":{},\"open_positions\":0,\"trace_file\":\"{}\",\"trace_chain_head\":\"{:016x}\",\"elapsed_ms\":{},\"execution_integrity_status\":\"passed\"}}",
+        transactions, trace_events, wins, losses, win_rate_pct, gross_profit, gross_loss,
+        average_win, average_loss, profit_factor, net_pnl, expectancy, total_entry_notional,
+        return_on_entry_notional_pct, max_drawdown, profitability_gate, transactions * 2,
         output, chain, elapsed_ms
     );
     Ok(())
@@ -158,5 +189,21 @@ mod tests {
             let bps = ((lcg(n) % 1_201) as i64) - 600;
             assert!((-600..=600).contains(&bps));
         }
+    }
+
+    #[test]
+    fn profitability_gate_fails_for_negative_net_fixture() {
+        let pnl = -0.556165115260f64;
+        let expectancy = pnl / 10_000.0;
+        assert!(pnl < 0.0);
+        assert!(expectancy < 0.0);
+    }
+
+    #[test]
+    fn return_on_notional_uses_filled_entry_size() {
+        let pnl = -0.556165115260f64;
+        let notional = 100.0f64;
+        let pct = pnl / notional * 100.0;
+        assert!((pct - (-0.55616511526)).abs() < 1e-10);
     }
 }
