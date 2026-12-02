@@ -101,7 +101,8 @@ pub fn build_strategy_input(parts: StrategyInputParts, now_ms: u64)
         || account.daily_loss_fraction < 0.0 || account.daily_loss_fraction >= 0.03 {
         missing_evidence.push("valid_account_risk_and_daily_loss_snapshot");
     }
-    if rugpull.observed_at_ms == 0 || now_ms.saturating_sub(rugpull.observed_at_ms) > 120_000 {
+    if rugpull.observed_at_ms == 0 || rugpull.observed_at_ms > now_ms
+        || now_ms.saturating_sub(rugpull.observed_at_ms) > 120_000 {
         missing_evidence.push("fresh_token_risk_snapshot_timestamp");
     }
 
@@ -171,5 +172,6 @@ mod tests {
         assert!(built.missing_evidence.contains(&"complete_launch_behaviour_evidence"));
         assert!(built.missing_evidence.contains(&"complete_token_control_ownership_and_exit_risk"));
         assert!(built.missing_evidence.contains(&"at_least_35_valid_ohlcv_candles"));
+        assert!(built.missing_evidence.contains(&"fresh_token_risk_snapshot_timestamp"));
     }
 }
