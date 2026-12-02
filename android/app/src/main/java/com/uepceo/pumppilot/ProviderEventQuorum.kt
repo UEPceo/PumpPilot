@@ -48,7 +48,8 @@ class ProviderEventQuorum(
         val item = evidence.getOrPut(signature) { Evidence() }
         val previous = item.providerSlots[providerId]
         // A provider changing the slot for the same signature is itself a conflict.
-        if (previous != null && previous != slot) item.conflict = true\n        if (previous == null) item.providerSlots[providerId] = slot
+        if (previous != null && previous != slot) item.conflict = true
+        if (previous == null) item.providerSlots[providerId] = slot
 
         val slots = item.providerSlots.values.toSet()
         val state = when {
