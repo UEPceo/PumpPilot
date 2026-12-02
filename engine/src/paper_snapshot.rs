@@ -155,6 +155,43 @@ pub struct PaperEdgeHistoryPage {
     pub has_more: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct MarketContextSnapshot {
+    pub feed_healthy: bool,
+    pub market_data_fresh: bool,
+    pub price_change_pct: Option<f64>,
+    pub liquidity_drop_pct: Option<f64>,
+}
+
+fn optional_number(map: &HashMap<String, Value>, key: &str) -> Result<Option<f64>, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(raw)) | Some(Value::String(raw)) => {
+            let value: f64 = raw.parse().map_err(|_| format!("invalid_market_context_number:{key}"))?;
+            if !value.is_finite() { return Err(format!("non_finite_market_context_number:{key}")); }
+            Ok(Some(value))
+        }
+        _ => Err(format!("invalid_market_context_number_type:{key}")),
+    }
+}
+
+pub fn parse_market_context(input: &str) -> Result<MarketContextSnapshot, String> {
+    let root = Parser::new(input).finish()?;
+    let root = object(&root)?;
+    if string(root, "source")? != "dexscreener" { return Err("unexpected_market_context_source".into()); }
+    let feed_healthy = boolean(root, "feed_healthy")?;
+    let market_data_fresh = boolean(root, "market_data_fresh")?;
+    let price_change_pct = optional_number(root, "price_change_pct")?;
+    let liquidity_drop_pct = optional_number(root, "liquidity_drop_pct")?;
+    if liquidity_drop_pct.map(|v| !(0.0..=100.0).contains(&v)).unwrap_or(false) {
+        return Err("market_context_liquidity_drop_out_of_range".into());
+    }
+    if !market_data_fresh && (price_change_pct.is_some() || liquidity_drop_pct.is_some()) {
+        return Err("stale_market_context_contains_actionable_metrics".into());
+    }
+    Ok(MarketContextSnapshot { feed_healthy, market_data_fresh, price_change_pct, liquidity_drop_pct })
+}
+
 pub fn parse_edge_history_page(input: &str) -> Result<PaperEdgeHistoryPage, String> {
     let root = Parser::new(input).finish()?;
     let root = object(&root)?;
