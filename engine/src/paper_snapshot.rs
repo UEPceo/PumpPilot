@@ -199,7 +199,8 @@ pub fn parse_edge_history_page(input: &str) -> Result<PaperEdgeHistoryPage, Stri
             closed_at_ms: closed_at_ms as u64,
         });
     }
-    if offset + outcomes.len() > total || (has_more != (offset + outcomes.len() < total)) {
+    let next_offset = offset.checked_add(outcomes.len()).ok_or("edge_history_offset_overflow")?;
+    if next_offset > total || (has_more != (next_offset < total)) {
         return Err("inconsistent_edge_history_pagination".into());
     }
     Ok(PaperEdgeHistoryPage { outcomes, offset, total, has_more })
