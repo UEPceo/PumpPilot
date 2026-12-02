@@ -75,3 +75,5 @@ pub mod rugpull;
 pub mod collector;
 pub mod wallet_graph;
 pub mod lab;
+
+pub mod indicator_intelligence;
