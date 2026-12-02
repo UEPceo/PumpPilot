@@ -67,6 +67,9 @@ fn healthy() -> RegimeObservation {
         volatility_ratio: Some(1.0),
         strategy_expectancy_bps: Some(8.0),
         strategy_closed_trade_count: 40,
+        onchain_evidence_fresh: true, onchain_event_count_5m: 12,
+        unique_buyers_30s: 8, unique_sellers_30s: 3,
+        creator_sold_60s: Some(false), provider_agreement_coverage_pct: Some(100.0),
     }
 }
 
