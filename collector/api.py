@@ -111,6 +111,23 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
                       count(*) FILTER (WHERE candidate_state='blocked') AS blocked
                FROM paper_candidate_queue WHERE candidate_state<>'expired'"""
         )
+        pumpfun_observation = None
+        if account is not None:
+            pumpfun_observation = await conn.fetchrow(
+                """SELECT w.public_key,o.status,o.payload,o.error_code,o.degraded,
+                          (EXTRACT(EPOCH FROM o.fetched_at)*1000)::BIGINT AS fetched_at_ms
+                   FROM paper_wallet_links w
+                   LEFT JOIN LATERAL (
+                     SELECT status,payload,error_code,degraded,fetched_at
+                     FROM pumpfun_read_observations
+                     WHERE wallet=w.public_key AND endpoint='portfolio-summary'
+                     ORDER BY fetched_at DESC,observation_id DESC LIMIT 1
+                   ) o ON TRUE
+                   WHERE w.account_id=$1 AND w.verification_status='verified'
+                     AND w.revoked_at IS NULL AND w.cluster='mainnet-beta'
+                   ORDER BY w.verified_at DESC LIMIT 1""",
+                account["account_id"],
+            )
     return web.json_response({
         "account_id": str(account["account_id"]) if account else None,
         "strategy_health_status": account["strategy_health_status"] if account else "unavailable",
@@ -123,6 +140,14 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
             "reasons": row["reasons"], "observed_at_ms": row["observed_at_ms"],
         } for row in decisions],
         "candidate_counts": dict(candidate_counts),
+        "pumpfun_readonly": ({
+            "wallet": pumpfun_observation["public_key"],
+            "status": pumpfun_observation["status"] or "pending",
+            "error_code": pumpfun_observation["error_code"],
+            "degraded": pumpfun_observation["degraded"],
+            "fetched_at_ms": pumpfun_observation["fetched_at_ms"],
+            "portfolio": pumpfun_observation["payload"],
+        } if pumpfun_observation else None),
     })
 
 
