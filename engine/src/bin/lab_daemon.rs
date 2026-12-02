@@ -22,7 +22,7 @@ fn main() -> ExitCode {
         let passed = base.passed + adaptive.passed + strategy.passed;
         let failed = base.failed + adaptive.failed + strategy.failed;
         println!(
-            "{{\"service\":\"pumppilot-headless-lab\",\"cycle\":{cycle},\"started_at_unix\":{started},\"passed\":{passed},\"failed\":{failed},\"base_scenarios\":{},\"adaptive_scenarios\":{},\"status\":\"{}\"}}",
+            "{{\"service\":\"pumppilot-headless-lab\",\"cycle\":{cycle},\"started_at_unix\":{started},\"passed\":{passed},\"failed\":{failed},\"base_scenarios\":{},\"adaptive_scenarios\":{},\"strategy_scenarios\":{},\"status\":\"{}\"}}",
             base.runs.len(), adaptive.runs.len(), strategy.runs.len(), if failed == 0 { "healthy" } else { "failed" }
         );
         if failed != 0 { return ExitCode::FAILURE; }
