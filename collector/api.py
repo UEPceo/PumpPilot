@@ -71,6 +71,55 @@ async def authenticate(request: web.Request, required_scope: str) -> dict:
     return claims
 
 
+async def strategy_telemetry(request: web.Request) -> web.Response:
+    await authenticate(request, "strategy:read")
+    async with request.app[POOL_KEY].acquire() as conn:
+        account = await conn.fetchrow(
+            """SELECT account_id,strategy_health_status,strategy_health_reason,
+                      strategy_health_updated_at,entries_frozen
+               FROM paper_accounts ORDER BY created_at DESC LIMIT 1"""
+        )
+        health = None
+        decisions = []
+        if account is not None:
+            health = await conn.fetchrow(
+                """SELECT status,recent_trade_count,recent_mean_return::text,
+                          recent_profit_factor::text,recent_mean_profit_score::text,
+                          shadow_5m_count,shadow_5m_mean_return::text,
+                          shadow_15m_count,shadow_15m_mean_return::text,
+                          recommended_action,reasons,
+                          (EXTRACT(EPOCH FROM evaluated_at)*1000)::BIGINT AS evaluated_at_ms
+                   FROM paper_strategy_health_reports
+                   WHERE account_id=$1 ORDER BY evaluated_at DESC,report_id DESC LIMIT 1""",
+                account["account_id"],
+            )
+            decisions = await conn.fetch(
+                """SELECT mint,action,score,reasons,
+                          (EXTRACT(EPOCH FROM observed_at)*1000)::BIGINT AS observed_at_ms
+                   FROM paper_decisions WHERE account_id=$1
+                   ORDER BY observed_at DESC,decision_id DESC LIMIT 12""",
+                account["account_id"],
+            )
+        candidate_counts = await conn.fetchrow(
+            """SELECT count(*) FILTER (WHERE candidate_state='awaiting_evidence') AS awaiting_evidence,
+                      count(*) FILTER (WHERE candidate_state='awaiting_engine_input') AS awaiting_engine_input
+               FROM paper_candidate_queue WHERE candidate_state<>'expired'"""
+        )
+    return web.json_response({
+        "account_id": str(account["account_id"]) if account else None,
+        "strategy_health_status": account["strategy_health_status"] if account else "unavailable",
+        "strategy_health_reason": account["strategy_health_reason"] if account else None,
+        "strategy_health_updated_at": _json_time(account["strategy_health_updated_at"]) if account else None,
+        "entries_frozen": bool(account["entries_frozen"]) if account else True,
+        "health_report": dict(health) if health else None,
+        "recent_decisions": [{
+            "mint": row["mint"], "action": row["action"], "score": row["score"],
+            "reasons": row["reasons"], "observed_at_ms": row["observed_at_ms"],
+        } for row in decisions],
+        "candidate_counts": dict(candidate_counts),
+    })
+
+
 async def assistant_chat(request: web.Request) -> web.Response:
     claims = await authenticate(request, "assistant:chat")
     body = await _body(request)
@@ -1966,6 +2015,7 @@ def create_app(
     app[INTERNAL_PAPER_SECRET_KEY] = internal_paper_secret
     app[GRAPH_STREAM_SLOTS_KEY] = asyncio.Semaphore(50)
     app.router.add_get("/health", health)
+    app.router.add_get("/v1/strategy/telemetry", strategy_telemetry)
     app.router.add_post("/v1/assistant/chat", assistant_chat)
     app.router.add_post("/v1/device/pair", pair_device)
     app.router.add_post("/v1/device/refresh", refresh_device)
