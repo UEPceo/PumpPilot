@@ -29,6 +29,14 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.account_id = await create_paper_account(
             self.pool, "validated", "internal runtime integration account"
         )
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO runtime_learning_calibration
+                   (id,started_at,min_duration_seconds,required_decoded_events,
+                    required_graph_edges,required_curve_quotes,required_market_snapshots,completed_at)
+                   VALUES(1,now()-interval '2 days',3600,1,1,1,1,now())
+                   ON CONFLICT(id) DO UPDATE SET completed_at=EXCLUDED.completed_at"""
+            )
         self.client = TestClient(TestServer(
             create_app(self.pool, JWT_SECRET, INTERNAL_SECRET)
         ))
@@ -83,6 +91,16 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         headers = self.signed_headers("POST", path, raw, nonce)
         headers["Content-Type"] = "application/json"
         return await self.client.post(path, data=raw, headers=headers), headers, raw
+
+    async def test_paper_entry_is_locked_until_first_open_calibration_is_complete(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute("DELETE FROM runtime_learning_calibration WHERE id=1")
+        response, _, _ = await self.post_signed_json(
+            "/internal/v1/paper/entry", self.entry_body()
+        )
+        self.assertEqual(response.status, 409)
+        payload = await response.json()
+        self.assertEqual(payload["error"], "learning_calibration_locked")
 
     async def test_gecko_global_request_slots_are_durable_and_spaced(self):
         async with self.pool.acquire() as conn:

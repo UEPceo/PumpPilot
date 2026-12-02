@@ -1889,6 +1889,25 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
     )
     elapsed = max(0, int((datetime.now(timezone.utc)-config["started_at"]).total_seconds()))
     remaining = max(0, int(config["min_duration_seconds"])-elapsed)
+    if config["completed_at"] is not None:
+        return {
+            "started": True, "ready": True,
+            "started_at": _json_time(config["started_at"]),
+            "elapsed_seconds": elapsed, "remaining_seconds": 0,
+            "completed_at": _json_time(config["completed_at"]),
+            "counts": {key: int(counts[key] or 0) for key in
+                       ("decoded_events","graph_edges","curve_quotes","market_snapshots")},
+            "requirements": {
+                "duration_seconds": int(config["min_duration_seconds"]),
+                "decoded_events": int(config["required_decoded_events"]),
+                "graph_edges": int(config["required_graph_edges"]),
+                "curve_quotes": int(config["required_curve_quotes"]),
+                "market_snapshots": int(config["required_market_snapshots"]),
+            },
+            "checks": {"duration": True, "decoded_events": True, "graph_edges": True,
+                       "curve_quotes": True, "market_snapshots": True, "dual_feeds_healthy": True},
+            "blocking_reasons": [], "healthy_solana_providers": int(feeds["healthy"] or 0),
+        }
     checks = {
         "duration": remaining == 0,
         "decoded_events": int(counts["decoded_events"]) >= int(config["required_decoded_events"]),
