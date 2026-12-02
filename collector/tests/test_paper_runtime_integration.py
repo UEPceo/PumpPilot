@@ -234,6 +234,15 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(score)
         self.assertGreater(score["profit_score"], 50)
         self.assertEqual(score["scoring_version"], "profit-score-v1")
+        score_path = f"/internal/v1/paper/accounts/{self.account_id}/trade-scores"
+        score_response = await self.client.get(
+            score_path, headers=self.signed_headers("GET", score_path)
+        )
+        self.assertEqual(score_response.status, 200)
+        score_history = await score_response.json()
+        self.assertEqual(score_history["total"], 1)
+        self.assertEqual(score_history["scores"][0]["position_id"], self.key)
+        self.assertGreater(score_history["scores"][0]["profit_score"], 50)
 
         final_snapshot = await self.client.get(
             snapshot_path, headers=self.signed_headers("GET", snapshot_path)
