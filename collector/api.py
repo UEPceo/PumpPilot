@@ -19,6 +19,7 @@ from .auth import (
 REFRESH_TTL_DAYS = 30
 MAX_GRAPH_EDGES = 100
 MAX_LAB_PAGE = 500
+LAB_AUTH_RECHECK_SECONDS = 30
 POOL_KEY = web.AppKey("pool", object)
 JWT_SECRET_KEY = web.AppKey("jwt_secret", str)
 GRAPH_STREAM_SLOTS_KEY = web.AppKey("graph_stream_slots", asyncio.Semaphore)
@@ -351,7 +352,21 @@ async def lab_events_socket(request: web.Request) -> web.StreamResponse:
         raise web.HTTPForbidden(text="session unavailable or consent not active")
     ws = web.WebSocketResponse(heartbeat=20, max_msg_size=64 * 1024, autoping=True)
     await ws.prepare(request)
-    async for message in ws:
+    while not ws.closed:
+        try:
+            message = await asyncio.wait_for(
+                ws.receive(), timeout=LAB_AUTH_RECHECK_SECONDS
+            )
+        except asyncio.TimeoutError:
+            try:
+                await authenticate(request, "lab:write")
+            except web.HTTPException:
+                await ws.send_json({"type": "error", "error": "session_auth_expired"})
+                await ws.close(code=1008, message=b"session authentication expired")
+                break
+            continue
+        if message.type in {WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.CLOSING}:
+            break
         if message.type == WSMsgType.TEXT:
             try:
                 try:
