@@ -131,7 +131,19 @@ fun PumpPilotScreen() {
     fun revokeDevice() {
         scope.launch {
             try {
-                withContext(Dispatchers.IO) { sessionManager.revoke() }
+                val activeLabSession = labSessionId
+                withContext(Dispatchers.IO) {
+                    val token = sessionManager.currentAccessToken()
+                    if (token != null && activeLabSession != null) {
+                        runCatching { sessionManager.endLabSession(activeLabSession, token) }
+                    }
+                    sessionManager.revoke()
+                }
+                labSocket?.close(1000, "device_revoked")
+                labSocket = null
+                labConnected = false
+                labSessionId = null
+                labRelayStatus = "Telemetría detenida por revocación del dispositivo."
                 accessToken = null
                 repository.disconnect()
                 running = false
