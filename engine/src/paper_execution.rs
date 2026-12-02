@@ -609,6 +609,65 @@ impl PaperBook {
     }
 }
 
+/// Exercises portfolio concurrency, capital reserve and capacity recovery in the headless lab.
+pub fn run_portfolio_lab_smoke() -> bool {
+    let decision = StrategyDecision {
+        action: EntryAction::EnterPaper, score: 85, estimated_position_sol: 0.2,
+        pattern: crate::market::Pattern::BullishBreakout, reasons: vec![],
+        stages_passed: 7, stages_total: 7, research_mode: false,
+    };
+    let mut book = PaperBook::default();
+    if book.configure_portfolio(PortfolioRiskConfig {
+        starting_capital_sol: 1.0,
+        max_open_positions: 2,
+        max_positions_per_mint: 1,
+        max_single_position_fraction: 0.25,
+        max_aggregate_exposure_fraction: 0.60,
+        reserve_fraction: 0.30,
+    }).is_err() { return false; }
+    let make_entry = |id: &str, mint: &str| PaperOpenRequest {
+        idempotency_key: format!("{id}-entry"), mint: mint.to_string(),
+        decision: decision.clone(), entry_quote_price: 2.0, quote_age_ms: 100,
+        quote_fresh: true, fill_fraction: 1.0, fee_fraction: 0.001,
+        slippage_fraction: 0.01,
+    };
+    let first = match book.open(make_entry("portfolio-lab-a", "portfolio-mint-a")) {
+        Ok(fill) => fill, Err(_) => return false,
+    };
+    if book.open(make_entry("portfolio-lab-b", "portfolio-mint-b")).is_err() {
+        return false;
+    }
+    if book.open(make_entry("portfolio-lab-c", "portfolio-mint-c"))
+        != Err("portfolio_max_open_positions_reached") { return false; }
+    let full = book.portfolio_risk_snapshot().ok();
+    if !full.as_ref().is_some_and(|s| s.open_positions == 2
+        && s.remaining_position_slots == 0
+        && s.open_exposure_sol <= s.equity_sol * 0.60
+        && s.available_after_reserve_sol >= 0.0) { return false; }
+    let exit = PaperCloseRequest {
+        idempotency_key: "portfolio-lab-a-exit".into(),
+        position_id: first.position_id.clone(), exit_quote_price: 2.2,
+        quote_age_ms: 100, quote_fresh: true, close_fraction: 1.0,
+        fee_fraction: 0.001, slippage_fraction: 0.01,
+    };
+    if book.close(exit).is_err() { return false; }
+    let after_close = match book.portfolio_risk_snapshot() {
+        Ok(snapshot) => snapshot, Err(_) => return false,
+    };
+    if after_close.open_positions != 1 || after_close.remaining_position_slots != 1 {
+        return false;
+    }
+    if book.open(make_entry("portfolio-lab-c", "portfolio-mint-c")).is_err() {
+        return false;
+    }
+    let final_state = match book.portfolio_risk_snapshot() {
+        Ok(snapshot) => snapshot, Err(_) => return false,
+    };
+    final_state.open_positions == 2
+        && final_state.open_exposure_sol <= final_state.equity_sol * 0.60
+        && final_state.available_after_reserve_sol >= 0.0
+}
+
 /// One deterministic open/partial-close smoke scenario used by the persistent lab daemon.
 pub fn run_lab_smoke() -> bool {
     let decision = StrategyDecision {
