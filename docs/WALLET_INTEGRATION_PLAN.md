@@ -8,14 +8,14 @@ Pump.fun's official Developer API is read-only. It can provide public indexed da
 
 ## Android wallet connection
 
-Preferred integration: Solana Mobile Wallet Adapter (MWA) via the official Solana Mobile Android client library. MWA establishes an encrypted local wallet session and supports authorization and transaction signing. The app requests authorization, obtains the public address and stores only the wallet authorization token using Android Keystore. The wallet retains custody of all private keys and requires its own transaction approval flow.
+Preferred integration: Solana Mobile Wallet Adapter (MWA) via the official Solana Mobile Android client library. The current Android dependency candidate is `com.solanamobile:mobile-wallet-adapter-clientlib:2.2.0` (or its KTX artifact if the official integration sample uses it); pin the selected artifact and verify its transitive dependencies before enabling it in the Android build. MWA establishes an encrypted local wallet session and supports authorization and transaction signing. The app requests authorization, obtains the public address and stores only the wallet authorization token using Android Keystore. The wallet retains custody of all private keys and requires its own transaction approval flow.
 
 Official protocol and integration references:
 - https://solana-mobile.github.io/mobile-wallet-adapter/
 - https://solana-mobile.github.io/mobile-wallet-adapter/spec/spec.html
 - https://github.com/solana-mobile/mobile-wallet-adapter
 
-The app must verify the wallet's returned cluster and public key, and link that public key to a PumpPilot account only after a domain/app identity check and a fresh signed challenge. A public address alone is not proof of control. The backend stores public key, provider, cluster, verification signature and timestamps only. It never receives the MWA auth token or any private key material.
+The app must verify the wallet's returned cluster and public key, and link that public key to a PumpPilot account only after a domain/app identity check and a fresh signed challenge. The 027 migration pre-creates a `live_execution_controls` row for every paper account with `mode='disabled'` and zero limits; no existing account can accidentally become armed. A public address alone is not proof of control. The backend stores public key, provider, cluster, verification signature and timestamps only. It never receives the MWA auth token or any private key material.
 
 ## Pump.fun transaction construction
 
