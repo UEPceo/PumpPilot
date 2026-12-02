@@ -274,6 +274,7 @@ mod tests {
         assert!(b.risk_state().new_entries_frozen);
         let p=b.position("mint-A-entry-1").unwrap();
         assert!(p.exit_review_required);assert_eq!(p.requested_reduction_bps,2500);
-        assert_eq!(b.open(open_request()),Err("new_entries_disabled"));
+        let mut blocked=open_request();blocked.idempotency_key="mint-B-entry-1".into();blocked.mint="mint-B".into();
+        assert_eq!(b.open(blocked),Err("new_entries_disabled"));
     }
 }
