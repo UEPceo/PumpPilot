@@ -169,7 +169,8 @@ fun PumpPilotScreen() {
                             val item = decisions.optJSONObject(index) ?: continue
                             val reasons = item.optJSONArray("reasons")
                             val reasonText = if (reasons == null) "" else (0 until reasons.length())
-                                .mapNotNull { reasons.optString(it).takeIf(String::isNotBlank) }
+                                .map { reasons.optString(it) }
+                                .filter { it.isNotBlank() }
                                 .joinToString(", ")
                             items.add(
                                 item.optString("action") + " · " + item.optString("mint").take(8) +
