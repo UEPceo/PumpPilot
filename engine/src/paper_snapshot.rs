@@ -310,6 +310,10 @@ pub fn parse_edge_history_page(input: &str) -> Result<PaperEdgeHistoryPage, Stri
                     if number(features, "version")? != 1.0 {
                         return Err("unsupported_indicator_feature_version".into());
                     }
+                    let indicator_regime = number(features, "regime")?;
+                    if indicator_regime.fract() != 0.0 || !(0.0..=3.0).contains(&indicator_regime) {
+                        return Err("invalid_indicator_feature_regime".into());
+                    }
                     let raw_values = array(field(features, "values")?)?;
                     if raw_values.len() != crate::indicator_intelligence::FEATURE_COUNT {
                         return Err("invalid_indicator_feature_count".into());
@@ -327,8 +331,9 @@ pub fn parse_edge_history_page(input: &str) -> Result<PaperEdgeHistoryPage, Stri
                         values[index] = value;
                     }
                     indicator_samples.push(crate::indicator_intelligence::IndicatorTrainingSample {
-                        key, position_id: position_id.clone(), values,
-                        net_return_fraction, closed_at_ms: closed_at_ms as u64,
+                        key: crate::edge_optimizer::SetupKey { regime: indicator_regime as u8, setup: setup as u16 },
+                        position_id: position_id.clone(), values, net_return_fraction,
+                        closed_at_ms: closed_at_ms as u64,
                     });
                 }
                 _ => return Err("invalid_indicator_features_object".into()),
@@ -428,7 +433,7 @@ mod tests {
                 "offset":0,"limit":1,"total":1,"has_more":false,
                 "outcomes":[{{"position_id":"indicator-closed-1","regime":2,"setup":17,
                 "net_return_fraction":"0.0125","closed_at_ms":1000,
-                "indicator_features":{{"version":1,"values":[{}]}}}}]}}"#,
+                "indicator_features":{{"version":1,"regime":2,"values":[{}]}}}}]}}"#,
             values
         );
         let page = parse_edge_history_page(&body).unwrap();
@@ -443,7 +448,7 @@ mod tests {
             "offset":0,"limit":1,"total":1,"has_more":false,
             "outcomes":[{"position_id":"indicator-bad","regime":2,"setup":17,
             "net_return_fraction":"0.0125","closed_at_ms":1000,
-            "indicator_features":{"version":1,"values":[0.5]}}]}"#;
+            "indicator_features":{"version":1,"regime":2,"values":[0.5]}}]}"#;
         assert!(parse_edge_history_page(body).is_err());
     }
 
