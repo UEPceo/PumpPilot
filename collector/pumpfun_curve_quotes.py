@@ -164,9 +164,20 @@ async def fetch_quorum_curve(session: aiohttp.ClientSession, mint: str) -> Curve
         _rpc_curve(session, *configs[0], mint),
         _rpc_curve(session, *configs[1], mint),
     )
-    if a.slot != b.slot or a != b:
+    same_state = (
+        a.mint == b.mint and a.address == b.address
+        and a.virtual_token_reserves == b.virtual_token_reserves
+        and a.virtual_quote_reserves == b.virtual_quote_reserves
+        and a.real_token_reserves == b.real_token_reserves
+        and a.real_quote_reserves == b.real_quote_reserves
+        and a.token_total_supply == b.token_total_supply
+        and a.complete == b.complete and a.creator == b.creator
+        and a.quote_mint == b.quote_mint
+    )
+    if abs(a.slot - b.slot) > 2 or not same_state:
         raise RuntimeError("pump_curve_provider_quorum_conflict")
-    return a
+    # Keep the older of the two context slots as the conservative observation slot.
+    return a if a.slot <= b.slot else b
 
 
 async def persist_quote(pool: asyncpg.Pool, state: CurveState, quote_size_sol: Decimal) -> None:
