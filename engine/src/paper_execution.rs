@@ -2,6 +2,7 @@
 use std::collections::HashMap;
 use crate::adaptive::{AdaptiveDecision, PositionAction};
 use crate::strategy::{EntryAction, StrategyDecision};
+use crate::paper_ledger_client::PaperLedgerClient;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaperOpenRequest {
@@ -66,7 +67,7 @@ pub struct PaperRiskState {
     pub strategy_paused: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PaperBook {
     positions: HashMap<String, PaperPosition>,
     open_requests: HashMap<String, (PaperOpenRequest, PaperFill)>,
@@ -76,6 +77,46 @@ pub struct PaperBook {
 }
 
 impl PaperBook {
+    /// Apply an entry to a candidate book, persist it, and only then publish it
+    /// to the in-memory book. A lost HTTP response can be retried safely because
+    /// PostgreSQL idempotency returns the original committed fill.
+    pub fn open_persisted(
+        &mut self,
+        client: &PaperLedgerClient,
+        account_id: &str,
+        request: PaperOpenRequest,
+        evidence_json: &str,
+        engine_version: &str,
+    ) -> Result<PaperFill, String> {
+        let mut candidate = self.clone();
+        let fill = candidate.open(request.clone())?;
+        let position = candidate.position(&fill.position_id)
+            .cloned().ok_or("paper_position_missing")?;
+        client.record_entry(
+            account_id, &request, &fill, &position, evidence_json, engine_version,
+        ).map_err(|error| error.to_string())?;
+        *self = candidate;
+        Ok(fill)
+    }
+
+    /// Apply an exit to a candidate book, persist it, and only then publish the
+    /// updated position. If persistence fails, the caller retains the prior state.
+    pub fn close_persisted(
+        &mut self,
+        client: &PaperLedgerClient,
+        account_id: &str,
+        request: PaperCloseRequest,
+    ) -> Result<PaperFill, String> {
+        let mut candidate = self.clone();
+        let fill = candidate.close(request.clone())?;
+        let position = candidate.position(&request.position_id)
+            .cloned().ok_or("paper_position_missing")?;
+        client.record_exit(account_id, &request, &fill, &position)
+            .map_err(|error| error.to_string())?;
+        *self = candidate;
+        Ok(fill)
+    }
+
     pub fn risk_state(&self) -> &PaperRiskState { &self.risk_state }
     pub fn position(&self, id: &str) -> Option<&PaperPosition> { self.positions.get(id) }
     pub fn positions(&self) -> Vec<&PaperPosition> { self.positions.values().collect() }
