@@ -145,7 +145,7 @@ class MultiStrategyPortfolioTests(unittest.TestCase):
         self.assertGreater(result["weights"]["selective_launch"], 0)
         self.assertEqual(result["weights"]["momentum_breakout_htf"], 0)
         self.assertGreater(result["cash_reserve_fraction"], 0)
-        self.assertLessEqual(result["weights"]["selective_launch"], 0.30)
+        self.assertLessEqual(result["weights"]["selective_launch"], 0.15)
 
     def test_allocator_rejects_kelly_outside_quarter_to_half(self):
         with self.assertRaises(ValueError):
