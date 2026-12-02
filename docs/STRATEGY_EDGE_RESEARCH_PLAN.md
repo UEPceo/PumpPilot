@@ -220,3 +220,7 @@ The strategy improvement project is complete only when an independently reproduc
 4. Add durable wallet/creator cluster features only after event-level quote amounts and ownership provenance are reconciled.
 5. Add prequential prediction logs and model/version metadata before training updates; keep shadow labels outside realized-outcome learning.
 6. Add integration tests for the entire candidate-to-ledger-to-learning loop. Do not trigger CI until the user authorizes it or local validation is available.
+
+### Capital-flow integration milestone
+
+The market-context API now sources its buyer/seller breadth and momentum from the dual-provider, quote-reconciled capital-flow ledger. Those values flow through the existing Rust paper client and supervisor into the adaptive position controller. The first decision effects are distribution classification, entry freeze, risk tightening and hysteretic paper exposure reduction. The next step is a separate candidate-entry evaluation worker; do not treat open-position supervision as candidate discovery or entry execution.
