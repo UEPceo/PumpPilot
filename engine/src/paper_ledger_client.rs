@@ -104,7 +104,7 @@ impl PaperLedgerClient {
             request.decision.stages_passed, request.decision.stages_total, reasons
         );
         let request_json = format!(
-            "{{\"idempotency_key\":\"{}\",\"mint\":\"{}\",\"entry_quote_price\":{},\"quote_age_ms\":{}}}",
+            "{{\"idempotency_key\":\"{}\",\"mint\":\"{}\",\"entry_quote_price\":{},\"quote_age_ms\":{},\"quote_fresh\":{},\"fill_fraction\":{},\"fee_fraction\":{},\"slippage_fraction\":{}}}",
             escape_json(&request.idempotency_key), escape_json(&request.mint),
             number(request.entry_quote_price)?, request.quote_age_ms, request.quote_fresh,
             number(request.fill_fraction)?, number(request.fee_fraction)?, number(request.slippage_fraction)?
@@ -137,7 +137,7 @@ impl PaperLedgerClient {
             return Err(PaperLedgerClientError("inconsistent paper exit persistence payload".into()));
         }
         let request_json = format!(
-            "{{\"idempotency_key\":\"{}\",\"exit_quote_price\":{},\"quote_age_ms\":{}}}",
+            "{{\"idempotency_key\":\"{}\",\"exit_quote_price\":{},\"quote_age_ms\":{},\"quote_fresh\":{},\"close_fraction\":{},\"fee_fraction\":{},\"slippage_fraction\":{}}}",
             escape_json(&request.idempotency_key), number(request.exit_quote_price)?,
             request.quote_age_ms, request.quote_fresh, number(request.close_fraction)?,
             number(request.fee_fraction)?, number(request.slippage_fraction)?
