@@ -388,6 +388,16 @@ pub fn parse_edge_history_page(input: &str) -> Result<PaperEdgeHistoryPage, Stri
         if !(-1.0..=10.0).contains(&net_return_fraction) {
             return Err("invalid_edge_history_net_return".into());
         }
+        if let Some(score) = optional_number(row, "profit_score")? {
+            if score.fract() != 0.0 || !(0.0..=100.0).contains(&score) {
+                return Err("invalid_persisted_profit_score".into());
+            }
+            let expected = crate::edge_optimizer::profit_score_from_net_return(net_return_fraction)
+                .ok_or("invalid_edge_history_profit_score_input")?;
+            if score as u8 != expected {
+                return Err("persisted_profit_score_does_not_match_net_return".into());
+            }
+        }
         let position_id = string(row, "position_id")?;
         if position_id.is_empty() || position_id.len() > 128 || !seen.insert(position_id.clone()) {
             return Err("duplicate_or_invalid_edge_history_position".into());
