@@ -67,16 +67,18 @@ class SolanaReadOnlyFeed(
                 provider.failures = 0
                 provider.connecting.set(false)
                 provider.connected = true
-                webSocket.send(
-                    JSONObject()
-                        .put("jsonrpc", "2.0")
-                        .put("id", SUBSCRIPTION_ID)
-                        .put("method", "logsSubscribe")
-                        .put("params", org.json.JSONArray().put(
-                            JSONObject().put("mentions", org.json.JSONArray().put(PUMP_FUN_PROGRAM_ID)),
-                        ).put(JSONObject().put("commitment", "confirmed")))
-                        .toString(),
-                )
+                listOf(PUMP_FUN_PROGRAM_ID, PumpTransactionDecoder.PUMP_AMM_PROGRAM).forEachIndexed { index, programId ->
+                    webSocket.send(
+                        JSONObject()
+                            .put("jsonrpc", "2.0")
+                            .put("id", SUBSCRIPTION_ID + index)
+                            .put("method", "logsSubscribe")
+                            .put("params", org.json.JSONArray().put(
+                                JSONObject().put("mentions", org.json.JSONArray().put(programId)),
+                            ).put(JSONObject().put("commitment", "confirmed")))
+                            .toString(),
+                    )
+                }
                 reportHealth()
             }
 
@@ -293,7 +295,8 @@ class SolanaReadOnlyFeed(
                 val logs = value.optJSONArray("logs") ?: return null
                 if (logs.length() !in 1..200) return null
                 val mentionsProgram = (0 until logs.length()).any { index ->
-                    logs.optString(index).contains(PUMP_FUN_PROGRAM_ID)
+                    val line = logs.optString(index)
+                    line.contains(PUMP_FUN_PROGRAM_ID) || line.contains(PumpTransactionDecoder.PUMP_AMM_PROGRAM)
                 }
                 if (!mentionsProgram) return null
                 LogObservation(signature, slot, raw.take(64_000))
