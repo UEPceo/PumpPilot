@@ -740,30 +740,39 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
             .put("exported_at_ms", System.currentTimeMillis())
         val payload = org.json.JSONObject()
         var totalRows = 0
-        for (table in tables) {
-            val rows = org.json.JSONArray()
-            readableDatabase.rawQuery("SELECT * FROM $table", null).use { cursor ->
-                while (cursor.moveToNext()) {
-                    totalRows++
-                    check(totalRows <= 50000) { "Memory snapshot exceeds row limit" }
-                    val row = org.json.JSONObject()
-                    for (i in 0 until cursor.columnCount) {
-                        val value: Any? = when (cursor.getType(i)) {
-                            android.database.Cursor.FIELD_TYPE_NULL -> org.json.JSONObject.NULL
-                            android.database.Cursor.FIELD_TYPE_INTEGER -> cursor.getLong(i)
-                            android.database.Cursor.FIELD_TYPE_FLOAT -> cursor.getDouble(i)
-                            android.database.Cursor.FIELD_TYPE_BLOB -> android.util.Base64.encodeToString(cursor.getBlob(i), android.util.Base64.NO_WRAP)
-                            else -> cursor.getString(i)
+        val db = readableDatabase
+        db.beginTransactionNonExclusive()
+        try {
+            for (table in tables) {
+                val rows = org.json.JSONArray()
+                db.rawQuery("SELECT * FROM $table", null).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        totalRows++
+                        check(totalRows <= 50000) { "Memory snapshot exceeds row limit" }
+                        val row = org.json.JSONObject()
+                        for (i in 0 until cursor.columnCount) {
+                            val value: Any? = when (cursor.getType(i)) {
+                                android.database.Cursor.FIELD_TYPE_NULL -> org.json.JSONObject.NULL
+                                android.database.Cursor.FIELD_TYPE_INTEGER -> cursor.getLong(i)
+                                android.database.Cursor.FIELD_TYPE_FLOAT -> cursor.getDouble(i)
+                                android.database.Cursor.FIELD_TYPE_BLOB -> android.util.Base64.encodeToString(cursor.getBlob(i), android.util.Base64.NO_WRAP)
+                                else -> cursor.getString(i)
+                            }
+                            row.put(cursor.getColumnName(i), value)
                         }
-                        row.put(cursor.getColumnName(i), value)
+                        rows.put(row)
                     }
-                    rows.put(row)
                 }
+                payload.put(table, rows)
             }
-            payload.put(table, rows)
+            root.put("row_count", totalRows).put("tables", payload)
+            val snapshot = root.toString()
+            check(snapshot.toByteArray(Charsets.UTF_8).size <= 25 * 1024 * 1024) { "Memory snapshot exceeds size limit" }
+            db.setTransactionSuccessful()
+            return snapshot
+        } finally {
+            db.endTransaction()
         }
-        root.put("row_count", totalRows).put("tables", payload)
-        return root.toString().also { check(it.toByteArray(Charsets.UTF_8).size <= 25 * 1024 * 1024) { "Memory snapshot exceeds size limit" } }
     }
 
     /** Merges only missing rows. Existing local history is never overwritten by an imported backup. */
