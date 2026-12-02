@@ -114,6 +114,18 @@ def build_candidates(
     return sorted(candidates, key=lambda x: (x.entry_at, x.mint, x.pair))
 
 
+def write_trace(path: Path, records: list[dict]) -> str:
+    previous_hash = "0" * 64
+    with path.open("w", encoding="utf-8") as handle:
+        for record in records:
+            canonical = json.dumps(record, separators=(",", ":"), sort_keys=True)
+            digest = hashlib.sha256((previous_hash + canonical).encode("utf-8")).hexdigest()
+            chained = {**record, "previous_hash": previous_hash, "hash": digest}
+            handle.write(json.dumps(chained, separators=(",", ":"), sort_keys=True) + "\\n")
+            previous_hash = digest
+    return previous_hash
+
+
 def simulate_tier(
     candidates: list[Candidate], transactions: int, *,
     starting_balance_usd: Decimal = D("10000"),
@@ -288,9 +300,15 @@ async def run(args) -> int:
         report["dataset_start"] = report["dataset_start"].isoformat() if report["dataset_start"] else None
         report["dataset_end"] = report["dataset_end"].isoformat() if report["dataset_end"] else None
         trace_path = out_dir / f"real-market-paper-{tier}.jsonl"
-        with trace_path.open("w", encoding="utf-8") as handle:
-            for record in report.pop("trace"):
-                handle.write(json.dumps(record, separators=(",", ":"), sort_keys=True) + "\n")
+        trace_records = report.pop("trace")
+        report["trace_chain_head"] = write_trace(trace_path, trace_records)
+        report["strategy_parameters"] = {
+            "lookback_snapshots": args.lookback,
+            "holding_snapshots": args.holding_snapshots,
+            "momentum_threshold_bps": str(args.momentum_threshold_bps),
+            "minimum_displayed_liquidity_usd": str(args.min_liquidity_usd),
+            "maximum_gap_seconds": args.max_gap_seconds,
+        }
         report["trace_file"] = str(trace_path)
         tiers[str(tier)] = report
     summary = {
