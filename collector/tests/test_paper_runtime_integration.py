@@ -82,6 +82,46 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         headers["Content-Type"] = "application/json"
         return await self.client.post(path, data=raw, headers=headers), headers, raw
 
+    async def test_internal_ohlcv_endpoint_requires_hmac_and_returns_only_closed_contiguous_candles(self):
+        mint = b58encode(bytes([2] * 32))
+        pair = "GeckoTerminalPair111"
+        now = datetime.now(timezone.utc)
+        minute = now.replace(second=0, microsecond=0)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_market_snapshots
+                   (token_mint,pair_address,target_is_base,price_usd,liquidity_usd,
+                    observed_at,raw_payload)
+                   VALUES($1,$2,TRUE,1,10000,$3,'{}'::jsonb)""",
+                mint, pair, now,
+            )
+            candles = []
+            for index in range(40):
+                opened = minute - __import__("datetime").timedelta(minutes=40-index)
+                candles.append((
+                    pair, mint, 60, opened, "1.0", "1.2", "0.9",
+                    "1.1", "100", "geckoterminal", now, "[]",
+                ))
+            await conn.executemany(
+                """INSERT INTO collector_ohlcv_candles
+                   (pair_address,token_mint,timeframe_seconds,candle_opened_at,
+                    open_usd,high_usd,low_usd,close_usd,volume_usd,provider,
+                    fetched_at,raw_payload)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb)""",
+                candles,
+            )
+        path = f"/internal/v1/market/{mint}/ohlcv?limit=120"
+        denied = await self.client.get(path)
+        self.assertEqual(denied.status, 401)
+        response = await self.client.get(path, headers=self.signed_headers("GET", path))
+        self.assertEqual(response.status, 200)
+        payload = await response.json()
+        self.assertEqual(payload["source"], "geckoterminal")
+        self.assertTrue(payload["fresh"])
+        self.assertEqual(len(payload["candles"]), 40)
+        self.assertEqual(payload["candles"][0]["open"], "1.000000000000000000")
+        self.assertEqual(payload["max_gap_seconds"], 60)
+
     async def test_authenticated_entry_snapshot_exit_and_idempotent_retry(self):
         entry_path = "/internal/v1/paper/entry"
         payload = self.entry_body()
