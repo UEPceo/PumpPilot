@@ -201,7 +201,7 @@ mod tests {
     fn five_consecutive_losses_trigger_cooldown() {
         let mut l = NetEdgeLearner::default(); feed(&mut l, 30, 0.01);
         for i in 0..5 {
-            l.record_closed(ClosedTradeOutcome { key: key(),
+            l.record_closed(ClosedTradeOutcome { key: key(), position_id: format!("loss-{i}"),
                 net_return_fraction: -0.02, closed_at_ms: 31 + i as u64 }).unwrap();
         }
         assert_eq!(l.assess(key()).action, EdgeAction::Block);
