@@ -93,13 +93,11 @@ pub fn mean_hac_lower_bound_95(values: &[f64]) -> Option<MeanEstimate> {
         long_run_variance += 2.0 * bartlett_weight * covariance;
     }
 
-    // Negative short-run autocorrelation can make a finite-sample HAC estimate
-    // smaller than the marginal variance. Do not award an iid confidence bonus:
-    // floor long-run variance at gamma-zero, while positive dependence still widens it.
+    // Negative estimates can occur in finite samples. Reject invalid arithmetic;
+    // retain the Bartlett HAC estimate so both positive and negative dependence are represented.
     if !long_run_variance.is_finite() || long_run_variance < 0.0 {
         return None;
     }
-    long_run_variance = long_run_variance.max(gamma_zero);
     let standard_error = (long_run_variance / n as f64).sqrt();
     let lower_bound_95 = mean - t_critical_95(n) * standard_error;
     if !standard_error.is_finite() || !lower_bound_95.is_finite() {
