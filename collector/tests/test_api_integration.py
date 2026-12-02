@@ -473,6 +473,12 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(graph_event)
         self.assertEqual(graph_event["type"], "wallet.graph.edge")
         self.assertEqual(graph_event["from"], WALLET)
+        self.assertGreater(graph_event["event_id"], 0)
+        self.assertEqual(graph_event["stream_cursor"], graph_event["event_id"])
+        self.assertEqual(graph_event["provider_agreement_count"], 1)
+        self.assertFalse(graph_event["provider_quorum"])
+        self.assertEqual(graph_event["evidence_status"], "single_provider_observation")
+        self.assertNotIn("confidence", graph_event)
         await graph_ws.close()
 
         # Consent is mandatory before a lab session exists.
