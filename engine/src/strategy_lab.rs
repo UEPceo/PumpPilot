@@ -7,6 +7,7 @@ use crate::TokenSnapshot;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StrategyScenario {
     EvidenceCompletePaperEntry,
+    UnprovenStrategyResearchEntry,
     SingleProvider,
     ProviderDisagreement,
     PartialProviderCoverage,
@@ -22,8 +23,8 @@ pub enum StrategyScenario {
 }
 
 impl StrategyScenario {
-    pub const ALL: [Self;13] = [
-        Self::EvidenceCompletePaperEntry,Self::SingleProvider,Self::ProviderDisagreement,
+    pub const ALL: [Self;14] = [
+        Self::EvidenceCompletePaperEntry,Self::UnprovenStrategyResearchEntry,Self::SingleProvider,Self::ProviderDisagreement,
         Self::PartialProviderCoverage,Self::CreatorDump,Self::WashTrading,Self::OrganicDemandCollapse,Self::StaleExitQuote,
         Self::ExcessiveExitImpact,Self::LosingStrategy,Self::ExcessiveRisk,
         Self::MissingCriticalData,Self::FeedGap,
@@ -31,6 +32,7 @@ impl StrategyScenario {
     pub fn name(self)->&'static str {
         match self {
             Self::EvidenceCompletePaperEntry=>"research_complete_evidence_paper_entry",
+            Self::UnprovenStrategyResearchEntry=>"research_unproven_strategy_sample_only",
             Self::SingleProvider=>"research_single_provider_watch",
             Self::ProviderDisagreement=>"research_provider_disagreement_watch",
             Self::PartialProviderCoverage=>"research_partial_provider_coverage_watch",
@@ -108,6 +110,7 @@ pub fn run_scenario(s:StrategyScenario)->StrategyLabResult {
     let mut x=fixture();
     let expected=match s {
         StrategyScenario::EvidenceCompletePaperEntry=>EntryAction::EnterPaper,
+        StrategyScenario::UnprovenStrategyResearchEntry=>{x.strategy_cohort=Some(TraderCohort::Unproven);EntryAction::EnterPaperResearch},
         StrategyScenario::SingleProvider=>{x.execution.provider_count=1;EntryAction::Watch},
         StrategyScenario::ProviderDisagreement=>{x.execution.mismatched_provider_count=1;EntryAction::Watch},
         StrategyScenario::PartialProviderCoverage=>{x.execution.provider_agreement_coverage_pct=Some(80.0);EntryAction::Watch},
@@ -123,7 +126,8 @@ pub fn run_scenario(s:StrategyScenario)->StrategyLabResult {
     };
     let decision=evaluate_entry(&x);
     let expectation_met=decision.action==expected
-        && (decision.action==EntryAction::EnterPaper || decision.estimated_position_sol==0.0);
+        && (matches!(decision.action,EntryAction::EnterPaper|EntryAction::EnterPaperResearch)
+            || decision.estimated_position_sol==0.0);
     StrategyLabResult{scenario:s,decision,expectation_met}
 }
 pub fn run_suite()->StrategyLabReport {
@@ -140,7 +144,7 @@ mod tests {
         let a=run_suite();let b=run_suite();
         assert!(a.is_success(),"{} strategy scenarios failed",a.failed);
         assert_eq!(a,b);
-        assert_eq!(a.passed,13);
+        assert_eq!(a.passed,14);
         assert!(a.runs.iter().filter(|x|x.decision.action!=EntryAction::EnterPaper)
             .all(|x|x.decision.estimated_position_sol==0.0));
     }
