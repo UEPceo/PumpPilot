@@ -310,6 +310,11 @@ async def record_exit(
                 str(fill["slippage_fraction"]), str(fill["realized_net_pnl_sol"]),
             )
             if closed:
+                # Serialize final-close outcome sequence per account so the BIGSERIAL
+                # cursor cannot skip a transaction that commits after a later ID.
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1,1))", str(account_id)
+                )
                 learning = await conn.fetchrow(
                     """SELECT d.evidence->'adaptive_edge' AS adaptive_edge,
                               p.realized_net_pnl_sol,
