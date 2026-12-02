@@ -221,9 +221,12 @@ impl PaperLedgerClient {
             SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos(),
             NONCE_COUNTER.fetch_add(1, Ordering::Relaxed)
         );
+        // aiohttp request.path excludes the query string; sign the same canonical path
+        // while retaining pagination parameters in the HTTP request target.
+        let signed_path = path.split('?').next().unwrap_or(path);
         let signature = hmac_sha256_hex(
             &self.secret,
-            format!("{}\n{}\n{}\n{}\n{}", timestamp, nonce, method, path, sha256_hex(body)).as_bytes()
+            format!("{}\n{}\n{}\n{}\n{}", timestamp, nonce, method, signed_path, sha256_hex(body)).as_bytes()
         );
         let address = (self.host.as_str(), self.port).to_socket_addrs()
             .map_err(|e| PaperLedgerClientError(format!("internal runtime DNS: {e}")))?
