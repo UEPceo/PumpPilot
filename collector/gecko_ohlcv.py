@@ -57,14 +57,18 @@ def parse_ohlcv_rows(body: Any, *, pair_address: str, token_mint: str,
             continue
         if not float(timestamp).is_integer() or timestamp <= 0:
             continue
-        try:\n            opened = datetime.fromtimestamp(int(timestamp), tz=timezone.utc)\n        except (OverflowError, OSError, ValueError):\n            continue
+        try:
+            opened = datetime.fromtimestamp(int(timestamp), tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            continue
         values = [_positive_decimal(x) for x in
                   (open_value, high_value, low_value, close_value)]
         try:
             volume = Decimal(str(volume_value))
         except (InvalidOperation, TypeError, ValueError):
             continue
-        if (any(x is None for x in values) or not volume.is_finite()\n                or volume < 0 or volume >= Decimal("1e20")):
+        if (any(x is None for x in values) or not volume.is_finite()
+                or volume < 0 or volume >= Decimal("1e20")):
             continue
         open_usd, high_usd, low_usd, close_usd = values
         if high_usd < max(open_usd, close_usd, low_usd) or low_usd > min(open_usd, close_usd, high_usd):
