@@ -312,25 +312,30 @@ class SolanaReadOnlyFeed(
                             val pageFull = rows.length() >= MAX_BACKFILL_SIGNATURES
                             val oldest = rows.optJSONObject(rows.length() - 1)
                             val oldestSignature = oldest?.optString("signature").orEmpty()
-                            if (pageFull && oldestSignature.isNotBlank()) {
-                                synchronized(eventStoreLock) {
-                                    eventStore.saveBackfillProgress(
-                                        BackfillProgress(
-                                            provider.id, programId, requireNotNull(targetSignature),
-                                            oldestSignature, latestSignature, latestSlot,
-                                        ),
-                                        System.currentTimeMillis(),
-                                    )
-                                }
-                                if (pagesThisRun + 1 < MAX_BACKFILL_PAGES_PER_RUN) {
-                                    recursivePageStarted = true
-                                    requestBackfillPage(
-                                        provider, programId, targetSignature, oldestSignature,
-                                        latestSignature, latestSlot, pagesThisRun + 1, false,
-                                    )
-                                } else {
-                                    provider.backfillStatus = "backfill continúa en segundo plano"
+                            if (pageFull) {
+                                if (oldestSignature.isBlank()) {
+                                    provider.backfillStatus = "backfill incompleto: cursor retenido"
                                     continueLater = true
+                                } else {
+                                    synchronized(eventStoreLock) {
+                                        eventStore.saveBackfillProgress(
+                                            BackfillProgress(
+                                                provider.id, programId, requireNotNull(targetSignature),
+                                                oldestSignature, latestSignature, latestSlot,
+                                            ),
+                                            System.currentTimeMillis(),
+                                        )
+                                    }
+                                    if (pagesThisRun + 1 < MAX_BACKFILL_PAGES_PER_RUN) {
+                                        recursivePageStarted = true
+                                        requestBackfillPage(
+                                            provider, programId, targetSignature, oldestSignature,
+                                            latestSignature, latestSlot, pagesThisRun + 1, false,
+                                        )
+                                    } else {
+                                        provider.backfillStatus = "backfill continúa en segundo plano"
+                                        continueLater = true
+                                    }
                                 }
                             } else {
                                 if (latestSignature.isNotBlank() && latestSlot != null) {
@@ -487,6 +492,7 @@ class SolanaReadOnlyFeed(
         private const val DECODED_EVENT_INDEX_BASE = 1000
         private const val BACKFILL_EVENT_INDEX = 2000
         private const val MAX_BACKFILL_SIGNATURES = 100
+        private const val MAX_BACKFILL_RESPONSE_CHARS = 1_000_000
         private const val MAX_BACKFILL_PAGES_PER_RUN = 3
         private const val BACKFILL_CONTINUATION_DELAY_SECONDS = 30L
         private const val MAX_TRANSACTION_RESPONSE_CHARS = 2_000_000
