@@ -80,8 +80,8 @@ def build_shadow_label(observation: dict, snapshots: list[dict], horizon_seconds
         return None
     max_price, min_price = max(prices), min(prices)
     shadow_return = exit_price / entry_price - Decimal(1)
-    favorable = max_price / entry_price - Decimal(1)
-    adverse = min_price / entry_price - Decimal(1)
+    favorable = max(Decimal(0), max_price / entry_price - Decimal(1))
+    adverse = min(Decimal(0), min_price / entry_price - Decimal(1))
     return {
         "entry_snapshot_id": int(entry["snapshot_id"]),
         "exit_snapshot_id": int(exit_row["snapshot_id"]),
