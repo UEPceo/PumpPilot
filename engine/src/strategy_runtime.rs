@@ -109,6 +109,37 @@ pub fn apply_onchain_flow_gate(
     decision
 }
 
+/// Apply the latest continuous strategy-health report before persisting a candidate.
+pub fn apply_strategy_health_gate(
+    mut decision: StrategyDecision,
+    status: &str,
+) -> Result<StrategyDecision, &'static str> {
+    if !matches!(decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch) {
+        return Ok(decision);
+    }
+    match status {
+        "critical" => {
+            decision.action = EntryAction::Reject;
+            decision.estimated_position_sol = 0.0;
+            decision.research_mode = false;
+            decision.reasons.push("strategy_health_critical_freezes_new_entries");
+        }
+        "degraded" => {
+            decision.estimated_position_sol *= 0.25;
+            decision.reasons.push("strategy_health_degraded_size_reduced_75pct");
+            if !decision.estimated_position_sol.is_finite() || decision.estimated_position_sol <= 0.0 {
+                decision.action = EntryAction::Reject;
+                decision.estimated_position_sol = 0.0;
+                decision.research_mode = false;
+                decision.reasons.push("strategy_health_size_adjustment_invalid");
+            }
+        }
+        "healthy" | "insufficient_data" => {}
+        _ => return Err("unknown_strategy_health_state"),
+    }
+    Ok(decision)
+}
+
 pub fn evaluate_entry_with_edge(
     input: &StrategyInput,
     key: SetupKey,
@@ -438,6 +469,30 @@ mod tests {
         assert_eq!(decision.action, EntryAction::Reject);
         assert_eq!(decision.estimated_position_sol, 0.0);
         assert!(decision.reasons.contains(&"onchain_quote_flow_distribution_blocks_entry"));
+    }
+
+    #[test]
+    fn strategy_health_degraded_reduces_size_and_critical_rejects() {
+        let mut decision = paper_decision();
+        decision.action = EntryAction::EnterPaper;
+        decision.estimated_position_sol = 1.0;
+        let degraded = apply_strategy_health_gate(decision.clone(), "degraded").unwrap();
+        assert_eq!(degraded.estimated_position_sol, 0.25);
+        assert!(degraded.reasons.contains(&"strategy_health_degraded_size_reduced_75pct"));
+        let critical = apply_strategy_health_gate(decision, "critical").unwrap();
+        assert_eq!(critical.action, EntryAction::Reject);
+        assert_eq!(critical.estimated_position_sol, 0.0);
+    }
+
+    #[test]
+    fn strategy_health_does_not_change_watch_and_rejects_unknown_status() {
+        let decision = paper_decision();
+        let watch = apply_strategy_health_gate(decision.clone(), "degraded").unwrap();
+        assert_eq!(watch.action, decision.action);
+        assert!(apply_strategy_health_gate(decision, "unknown").is_ok());
+        let mut entry = paper_decision();
+        entry.action = EntryAction::EnterPaper;
+        assert_eq!(apply_strategy_health_gate(entry, "unknown"), Err("unknown_strategy_health_state"));
     }
 
     #[test]
