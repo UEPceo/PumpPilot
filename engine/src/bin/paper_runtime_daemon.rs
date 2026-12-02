@@ -22,8 +22,6 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
-const MAX_PARALLEL_MARKET_CONTEXT_REQUESTS: usize = 8;
-
 fn unhealthy_context() -> MarketContextSnapshot {
     MarketContextSnapshot { feed_healthy: false, market_data_fresh: false, price_change_pct: None, liquidity_drop_pct: None }
 }
@@ -55,13 +53,13 @@ where F: Fn(&str) -> MarketContextSnapshot + Sync {
 
 fn persist_and_apply_market_directives(
     client: &PaperLedgerClient, account_id: &str, book: &mut PaperBook,
-    runtime: &mut AdaptiveNetEdgeRuntime,
+    runtime: &mut AdaptiveNetEdgeRuntime, market_concurrency: usize,
 ) -> Result<(usize, u128, u128), String> {
     let positions = book.positions().into_iter().filter(|position| !position.closed)
         .map(|position| (position.position_id.clone(), position.mint.clone())).collect::<Vec<_>>();
     let mints = positions.iter().map(|(_, mint)| mint.clone()).collect::<Vec<_>>();
     let market_fetch_started = Instant::now();
-    let contexts = load_market_contexts(&mints, MAX_PARALLEL_MARKET_CONTEXT_REQUESTS, |mint| {
+    let contexts = load_market_contexts(&mints, market_concurrency, |mint| {
         let client = client.clone();
         client.market_context(mint).unwrap_or_else(|_| unhealthy_context())
     });
@@ -191,7 +189,7 @@ fn run() -> Result<(), String> {
         }
         let reconcile_ms = reconcile_started.elapsed().as_millis();
         let (directives, market_fetch_ms, directive_persist_ms) =
-            match persist_and_apply_market_directives(&client, &account_id, &mut book, &mut runtime) {
+            match persist_and_apply_market_directives(&client, &account_id, &mut book, &mut runtime, market_concurrency) {
                 Ok(result) => result,
                 Err(error) => {
                     let _ = client.freeze_account(&account_id, "market_observation_or_directive_persistence_failed");
