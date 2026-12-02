@@ -69,6 +69,11 @@ services:
 
   paper-runtime:
     profiles: ["paper-runtime"]
+    depends_on:
+      api:
+        condition: service_started
+      market-observer:
+        condition: service_started
     build:
       context: .
       dockerfile: engine/Dockerfile.paper-runtime
@@ -121,7 +126,7 @@ services:
       - ALL
 
   market-observer:
-    profiles: ["market-data"]
+    profiles: ["market-data", "paper-runtime"]
     build:
       context: .
       dockerfile: collector/Dockerfile
