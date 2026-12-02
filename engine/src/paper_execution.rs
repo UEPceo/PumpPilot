@@ -486,6 +486,50 @@ mod tests {
             }], seen_idempotency_keys: vec![] };
         assert_eq!(PaperBook::from_recovery(snapshot).err(), Some("invalid_recovered_position"));
     }
+    #[test] fn periodic_reconciliation_accepts_identical_recovered_state() {
+        let snapshot = PaperRecoverySnapshot {
+            account_mode: "validated".into(), paused: false, entries_frozen: false,
+            positions: vec![RecoveredPaperPosition {
+                position_id: "position-1".into(), mint: "mint-1".into(),
+                remaining_token_quantity: 1.0, remaining_cost_basis_sol: 0.1,
+                realized_net_pnl_sol: -0.02, closed: false, research_mode: false,
+                exit_review_required: true, requested_reduction_bps: 1500,
+            }],
+            seen_idempotency_keys: vec!["entry-1".into(), "exit-1".into()],
+        };
+        let mut book = PaperBook::from_recovery(snapshot.clone()).unwrap();
+        assert_eq!(book.reconcile_snapshot(snapshot), Ok(()));
+        assert!(!book.risk_state().new_entries_frozen);
+    }
+
+    #[test] fn periodic_reconciliation_freezes_entries_on_position_drift() {
+        let initial = PaperRecoverySnapshot {
+            account_mode: "validated".into(), paused: false, entries_frozen: false,
+            positions: vec![RecoveredPaperPosition {
+                position_id: "position-1".into(), mint: "mint-1".into(),
+                remaining_token_quantity: 1.0, remaining_cost_basis_sol: 0.1,
+                realized_net_pnl_sol: 0.0, closed: false, research_mode: false,
+                exit_review_required: false, requested_reduction_bps: 0,
+            }],
+            seen_idempotency_keys: vec!["entry-1".into()],
+        };
+        let mut book = PaperBook::from_recovery(initial).unwrap();
+        let divergent = PaperRecoverySnapshot {
+            account_mode: "validated".into(), paused: false, entries_frozen: false,
+            positions: vec![RecoveredPaperPosition {
+                position_id: "position-1".into(), mint: "mint-1".into(),
+                remaining_token_quantity: 0.5, remaining_cost_basis_sol: 0.05,
+                realized_net_pnl_sol: 0.0, closed: false, research_mode: false,
+                exit_review_required: false, requested_reduction_bps: 0,
+            }],
+            seen_idempotency_keys: vec!["entry-1".into()],
+        };
+        assert_eq!(book.reconcile_snapshot(divergent), Err("paper_ledger_state_diverged"));
+        assert!(book.risk_state().new_entries_frozen);
+        assert!(book.risk_state().strategy_paused);
+        assert_eq!(book.open(open_request()), Err("new_entries_disabled"));
+    }
+
     #[test] fn paper_entry_creates_position_and_accounts_entry_costs() {
         let mut b=PaperBook::default();let f=b.open(open_request()).unwrap();
         assert_eq!(f.side,PaperSide::Buy);assert!(!f.partial);
