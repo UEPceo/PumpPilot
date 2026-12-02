@@ -303,7 +303,7 @@ mod tests {
             candles,
             execution:ExecutionReadiness{provider_count:2,matching_provider_count:2,mismatched_provider_count:0,
                 provider_agreement_coverage_pct:Some(100.0),slot_gap_detected:false,sell_quote_fresh:true,sell_quote_age_ms:Some(500),
-                sell_depth_to_position_ratio:Some(3.0),round_trip_cost_fraction:Some(0.02),
+                sell_depth_to_position_ratio:Some(3.0),round_trip_cost_fraction:Some(0.02),expected_gross_edge_fraction:Some(0.05),minimum_net_edge_fraction:Some(0.005),
                 estimated_entry_impact_pct:Some(1.0),estimated_exit_impact_pct:Some(2.0)},
             account:AccountRisk{equity_sol:10.0,risk_fraction:0.005,stop_distance_fraction:0.15,
                 max_position_sol:0.25,current_exposure_sol:0.0,max_exposure_sol:1.0,daily_loss_fraction:0.0},
