@@ -760,6 +760,67 @@ async def internal_paper_account_snapshot(request: web.Request) -> web.Response:
     return web.json_response(_json_safe(snapshot))
 
 
+async def internal_paper_position_directive(request: web.Request) -> web.Response:
+    body = await _internal_json_body(request)
+    required = {"directive_id","account_id","position_id","action","basis_points","reason"}
+    if set(body) != required:
+        raise web.HTTPBadRequest(text="invalid_position_directive_fields")
+    try:
+        if not all(isinstance(body[key], str) for key in ("directive_id","account_id","position_id","action","reason")):
+            raise ValueError("invalid_directive_types")
+        directive_id = body["directive_id"]
+        account_id = uuid.UUID(body["account_id"])
+        position_id = body["position_id"]
+        action = body["action"]
+        reason = body["reason"]
+        basis_points = body["basis_points"]
+        if not 16 <= len(directive_id) <= 128 or not 1 <= len(position_id) <= 128 or not 1 <= len(reason) <= 512:
+            raise ValueError("invalid_directive_lengths")
+        if action not in {"freeze_new_entries","pause_strategy","tighten_risk","reduce_exposure","exit_review"}:
+            raise ValueError("invalid_directive_action")
+        if action == "reduce_exposure":
+            if isinstance(basis_points, bool) or not isinstance(basis_points, int) or not 1 <= basis_points <= 10000:
+                raise ValueError("invalid_reduction_basis_points")
+        elif basis_points is not None:
+            raise ValueError("unexpected_basis_points")
+    except (ValueError, TypeError, KeyError):
+        raise web.HTTPBadRequest(text="invalid_internal_position_directive")
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            account = await conn.fetchval("SELECT account_id FROM paper_accounts WHERE account_id=$1 FOR UPDATE", account_id)
+            if account is None:
+                raise web.HTTPNotFound(text="paper_account_not_found")
+            position = await conn.fetchrow(
+                "SELECT account_id,status FROM paper_positions WHERE position_id=$1 FOR UPDATE", position_id
+            )
+            if position is None or position["account_id"] != account_id or position["status"] != "open":
+                raise web.HTTPConflict(text="paper_position_not_open_or_not_owned")
+            existing = await conn.fetchrow(
+                "SELECT account_id,position_id,action,basis_points,reason FROM paper_position_directives WHERE directive_id=$1",
+                directive_id,
+            )
+            if existing is not None:
+                same = (existing["account_id"] == account_id and existing["position_id"] == position_id
+                        and existing["action"] == action and existing["basis_points"] == basis_points
+                        and existing["reason"] == reason)
+                if not same:
+                    raise web.HTTPConflict(text="position_directive_idempotency_conflict")
+                return web.json_response({"persisted": True, "idempotent_replay": True})
+            await conn.execute(
+                "INSERT INTO paper_position_directives(directive_id,account_id,position_id,action,basis_points,reason) VALUES($1,$2,$3,$4,$5,$6)",
+                directive_id, account_id, position_id, action, basis_points, reason,
+            )
+            if action == "freeze_new_entries":
+                await conn.execute("UPDATE paper_accounts SET paused=TRUE,entries_frozen=TRUE WHERE account_id=$1", account_id)
+            elif action == "pause_strategy":
+                await conn.execute("UPDATE paper_accounts SET paused=TRUE,entries_frozen=TRUE WHERE account_id=$1", account_id)
+            elif action == "reduce_exposure":
+                await conn.execute("UPDATE paper_positions SET requested_reduction_bps=GREATEST(requested_reduction_bps,$2),version=version+1,updated_at=now() WHERE position_id=$1", position_id, basis_points)
+            elif action == "exit_review":
+                await conn.execute("UPDATE paper_positions SET exit_review_required=TRUE,version=version+1,updated_at=now() WHERE position_id=$1", position_id)
+    return web.json_response({"persisted": True, "idempotent_replay": False})
+
 async def internal_paper_freeze(request: web.Request) -> web.Response:
     body = await _internal_json_body(request)
     if set(body) != {"account_id", "reason"} or not isinstance(body["reason"], str):
@@ -1043,6 +1104,7 @@ def create_app(
     app.router.add_post("/internal/v1/paper/exit", internal_paper_exit)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/snapshot", internal_paper_account_snapshot)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/edge-history", internal_paper_edge_history)
+    app.router.add_post("/internal/v1/paper/position-directive", internal_paper_position_directive)
     app.router.add_post("/internal/v1/paper/freeze", internal_paper_freeze)
     app.router.add_post("/v1/lab/sessions", create_lab_session)
     app.router.add_get("/v1/lab/sessions/{session_id}/events", list_lab_events)
