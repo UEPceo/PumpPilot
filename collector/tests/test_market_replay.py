@@ -106,6 +106,7 @@ class MarketReplayTests(unittest.TestCase):
         accepted, stats = filter_candidates_by_onchain_evidence([candidate], events)
         self.assertEqual(len(accepted), 1)
         self.assertEqual(accepted[0].unique_buyers_30s, 2)
+        self.assertEqual(accepted[0].unique_buyers_5m, 2)
         self.assertEqual(accepted[0].provider_agreement_coverage_pct, D("100"))
         self.assertEqual(stats["accepted_candidates"], 1)
 
