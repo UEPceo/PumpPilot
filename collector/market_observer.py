@@ -36,13 +36,9 @@ def decimal_or_none(value: Any, *, positive: bool = False) -> Decimal | None:
 
 
 def int_or_none(value: Any) -> int | None:
-    if isinstance(value, bool):
+    if isinstance(value, bool) or not isinstance(value, int):
         return None
-    try:
-        number = int(value)
-    except (ValueError, TypeError, OverflowError):
-        return None
-    return number if number >= 0 else None
+    return value if value >= 0 else None
 
 
 def parse_pair(pair: dict, requested_mints: set[str], observed_at: datetime) -> list[tuple]:
