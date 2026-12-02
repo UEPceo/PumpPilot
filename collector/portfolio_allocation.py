@@ -31,7 +31,7 @@ STRATEGY_POLICIES = {
     ),
     "smart_money_wallet_alpha": StrategyPolicy(
         "smart_money_wallet_alpha", 300, 1.40, 0.15, 5, 0.25,
-        frozenset({"Expansion"}),
+        frozenset({"Expansion", "Range"}),
     ),
     "liquidity_range": StrategyPolicy(
         "liquidity_range", 300, 1.30, 0.15, 5, 0.30,
@@ -122,11 +122,14 @@ def evaluate_strategy(
         reasons.append("oos_expectancy_lcb95_not_positive_after_cost_stress")
     if pf < policy.min_profit_factor:
         reasons.append("profit_factor_below_policy")
-    if (not isfinite(observation.max_drawdown_fraction)
-            or observation.max_drawdown_fraction < 0
-            or observation.max_drawdown_fraction > policy.max_drawdown_fraction):
+    drawdown = observation.max_drawdown_fraction
+    if (not isinstance(drawdown, (int, float)) or isinstance(drawdown, bool)
+            or not isfinite(drawdown) or drawdown < 0
+            or drawdown > policy.max_drawdown_fraction):
         reasons.append("max_drawdown_exceeds_policy")
-    if observation.max_consecutive_losses > policy.max_consecutive_losses:
+    streak = observation.max_consecutive_losses
+    if (not isinstance(streak, int) or isinstance(streak, bool)
+            or streak < 0 or streak > policy.max_consecutive_losses):
         reasons.append("consecutive_loss_limit_exceeded")
     if observation.health != "healthy":
         reasons.append("strategy_health_not_healthy")
@@ -178,12 +181,15 @@ def evaluate_wallet(
     lcb = _lcb95(net)
     if lcb is None or lcb <= 0:
         reasons.append("wallet_expectancy_lcb95_not_positive_after_cost_stress")
-    if not isfinite(profit_factor) or profit_factor < 1.40:
+    valid_pf = (isinstance(profit_factor, (int, float)) and not isinstance(profit_factor, bool)
+                and (isfinite(profit_factor) or profit_factor == float("inf")))
+    if not valid_pf or profit_factor < 1.40:
         reasons.append("wallet_profit_factor_below_1_40")
     if cohort != "ConsistentlyProfitable":
         reasons.append("wallet_cohort_not_consistently_profitable")
     for label, value in (("30d", consistency_30d), ("90d", consistency_90d)):
-        if value is None or not isfinite(value) or not 0.60 <= value <= 1.0:
+        if (not isinstance(value, (int, float)) or isinstance(value, bool)
+                or not isfinite(value) or not 0.60 <= value <= 1.0):
             reasons.append(f"wallet_{label}_consistency_below_60pct_or_missing")
     return {
         "eligible": not reasons,
