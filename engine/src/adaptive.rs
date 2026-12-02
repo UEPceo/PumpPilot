@@ -422,6 +422,50 @@ mod tests {
     }
 
     #[test]
+    fn bearish_indicator_alignment_uses_hysteresis_before_paper_reduction() {
+        let mut controller = AdaptiveController::default();
+        let mut x = healthy();
+        x.indicator_alignment = Some(2);
+        x.indicator_conflict_ratio = Some(0.05);
+        x.indicator_trend_strength = Some(0.7);
+        let first = controller.evaluate(&x);
+        assert_eq!(first.regime, MarketRegime::Distribution);
+        assert!(first.reasons.contains(&"multi_indicator_bearish_alignment"));
+        assert!(first.actions.contains(&PositionAction::TightenRisk));
+        assert!(!first.actions.contains(&PositionAction::ReduceExposure { basis_points: 2_500 }));
+        let second = controller.evaluate(&x);
+        assert!(second.actions.contains(&PositionAction::ReduceExposure { basis_points: 2_500 }));
+    }
+
+    #[test]
+    fn conflicting_indicator_votes_freeze_entries_and_tighten_risk() {
+        let mut controller = AdaptiveController::default();
+        let mut x = healthy();
+        x.indicator_conflict_ratio = Some(0.4);
+        let decision = controller.evaluate(&x);
+        assert_eq!(decision.regime, MarketRegime::HighVolatility);
+        assert!(decision.reasons.contains(&"multi_indicator_signal_conflict"));
+        assert!(decision.actions.contains(&PositionAction::FreezeNewEntries));
+        assert!(decision.actions.contains(&PositionAction::TightenRisk));
+    }
+
+    #[test]
+    fn stale_indicator_history_freezes_new_entries_but_does_not_invent_exit() {
+        let mut controller = AdaptiveController::default();
+        let mut x = healthy();
+        x.indicator_data_fresh = false;
+        x.indicator_alignment = None;
+        x.indicator_conflict_ratio = None;
+        x.indicator_trend_strength = None;
+        x.volatility_ratio = None;
+        let decision = controller.evaluate(&x);
+        assert!(decision.actions.contains(&PositionAction::FreezeNewEntries));
+        assert!(decision.actions.contains(&PositionAction::Hold));
+        assert!(decision.reasons.contains(&"indicator_candles_stale_incomplete_or_unavailable"));
+        assert!(!decision.actions.contains(&PositionAction::ExitReview));
+    }
+
+    #[test]
     fn malformed_measurement_fails_closed() {
         let mut c = AdaptiveController::default();
         let mut x = healthy(); x.drawdown_from_peak_pct = Some(f64::NAN);
