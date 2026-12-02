@@ -148,3 +148,8 @@ La copia debe exportarse antes de desinstalar y almacenarse fuera del teléfono.
 Se ha añadido un puente JNI estrecho y versionado entre Kotlin y el evaluador Rust existente. La CI compila `libpumppilot_engine.so` para `arm64-v8a` y `armeabi-v7a` con NDK/cargo-ndk y lo empaqueta en la APK. Kotlin consulta la versión ABI y dispone de una fachada tipada para enviar un `NativeTokenSnapshot`; los campos desconocidos se representan como NaN/-1 y el motor los trata como datos ausentes, nunca como ceros o falsos inventados.
 
 Este es un enlace inicial del evaluador base, no el pipeline completo. El feed Android actual todavía no aporta autoridades, distribución de holders, liquidez ejecutable, identidad/risco del creador ni una cotización de salida verificable. Por ello, no se invoca el evaluador automáticamente ni se generan candidatos de entrada. Antes de conectarlo al runtime hacen falta fixtures de paridad Kotlin/Rust, trazabilidad de cada campo hasta su fuente, y gates fail-closed para lag, quorum y datos ausentes.
+
+
+## Local repository boundary and memory observability
+
+The Compose runtime panel now displays live counts for structured learning records, strategy decisions, observed chain events, paper fills and open paper positions. `LocalRuntimeRepository` exposes suspend operations for initializing the paper account, applying atomic paper fills, recording strategy decisions and persisting structured learning-memory records, alongside reactive local event/state/summary flows. These are local persistence interfaces; the signal evaluator is not yet allowed to create paper fills until complete market evidence and risk gates are connected.
