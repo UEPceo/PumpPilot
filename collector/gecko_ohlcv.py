@@ -35,7 +35,7 @@ def _positive_decimal(value: Any) -> Decimal | None:
         number = Decimal(str(value))
     except (InvalidOperation, TypeError, ValueError):
         return None
-    return number if number.is_finite() and number > 0 else None
+    return number if number.is_finite() and Decimal("0") < number < Decimal("1e20") else None
 
 
 def parse_ohlcv_rows(body: Any, *, pair_address: str, token_mint: str,
@@ -57,14 +57,14 @@ def parse_ohlcv_rows(body: Any, *, pair_address: str, token_mint: str,
             continue
         if not float(timestamp).is_integer() or timestamp <= 0:
             continue
-        opened = datetime.fromtimestamp(int(timestamp), tz=timezone.utc)
+        try:\n            opened = datetime.fromtimestamp(int(timestamp), tz=timezone.utc)\n        except (OverflowError, OSError, ValueError):\n            continue
         values = [_positive_decimal(x) for x in
                   (open_value, high_value, low_value, close_value)]
         try:
             volume = Decimal(str(volume_value))
         except (InvalidOperation, TypeError, ValueError):
             continue
-        if (any(x is None for x in values) or not volume.is_finite() or volume < 0):
+        if (any(x is None for x in values) or not volume.is_finite()\n                or volume < 0 or volume >= Decimal("1e20")):
             continue
         open_usd, high_usd, low_usd, close_usd = values
         if high_usd < max(open_usd, close_usd, low_usd) or low_usd > min(open_usd, close_usd, high_usd):
@@ -86,7 +86,7 @@ async def fetch_ohlcv(session: aiohttp.ClientSession, pair_address: str) -> Any:
     url = f"{BASE_URL}/networks/{NETWORK}/pools/{pair_address}/ohlcv/{TIMEFRAME}"
     params = {
         "aggregate": str(AGGREGATE), "limit": str(CANDLE_LIMIT),
-        "currency": "usd", "token": "base", "include_empty_intervals": "false",
+        "currency": "usd", "token": "base", "include_empty_intervals": "true",
     }
     headers = {
         "Accept": "application/json;version=20230203",
