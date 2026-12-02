@@ -515,6 +515,26 @@ mod tests {
     }
 
     #[test]
+    fn startup_restore_uses_authenticated_reconciled_snapshot() {
+        let body = r#"{"account":{"account_mode":"validated","paused":false,"entries_frozen":false},"positions":[{"position_id":"restored-position","mint":"restored-mint","position_mode":"validated","status":"open","remaining_token_quantity":"1.5","remaining_cost_basis_sol":"0.2","realized_net_pnl_sol":"-0.01","requested_reduction_bps":1250,"exit_review_required":true}],"seen_idempotency_keys":["rust-client-open-001"],"reconciliation":"passed","source":"postgresql_fill_ledger"}"#;
+        let (port, server) = mock_http_server(200, body);
+        let client = PaperLedgerClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            &"runtime-client-secret-long-enough-for-hmac".to_string(),
+            Duration::from_secs(2),
+        ).unwrap();
+        let mut book = crate::paper_execution::PaperBook::restore_persisted(&client, "account-uuid").unwrap();
+        let position = book.position("restored-position").unwrap();
+        assert_eq!(position.remaining_token_quantity, 1.5);
+        assert_eq!(position.realized_net_pnl_sol, -0.01);
+        assert!(position.exit_review_required);
+        let mut request = valid_open_request();
+        request.idempotency_key = "rust-client-open-001".into();
+        assert_eq!(book.open(request), Err("recovered_idempotency_key_requires_ledger_replay"));
+        server.join().unwrap();
+    }
+
+    #[test]
     fn json_string_escaping_handles_control_characters() {
         assert_eq!(escape_json("a\"b\nc"), "a\\\"b\\nc");
     }
