@@ -1,0 +1,175 @@
+//! Strict assembly boundary for automatically sourced StrategyInput components.
+//! This module does not invent defaults: missing source objects fail construction,
+//! while incomplete fields inside supplied observations are surfaced as explicit gates.
+use crate::behavior::{assess_launch_behaviour, LaunchBehaviour, TraderCohort};
+use crate::market::Candle;
+use crate::rugpull::{assess_rugpull, RugpullSnapshot};
+use crate::strategy::{
+    AccountRisk, ExecutionReadiness, OnchainGraphEvidence, StrategyInput,
+};
+use crate::TokenSnapshot;
+
+#[derive(Clone, Debug, Default)]
+pub struct StrategyInputParts {
+    pub snapshot: Option<TokenSnapshot>,
+    pub onchain_graph: Option<OnchainGraphEvidence>,
+    pub behaviour: Option<LaunchBehaviour>,
+    pub rugpull: Option<RugpullSnapshot>,
+    pub candles: Option<Vec<Candle>>,
+    pub execution: Option<ExecutionReadiness>,
+    pub account: Option<AccountRisk>,
+    pub strategy_cohort: Option<TraderCohort>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StrategyInputBuild {
+    pub input: StrategyInput,
+    /// Explicit blockers discovered while validating the assembled evidence.
+    /// A non-empty list means the input is diagnostic/WATCH-only.
+    pub missing_evidence: Vec<&'static str>,
+}
+
+pub fn build_strategy_input(parts: StrategyInputParts, now_ms: u64)
+    -> Result<StrategyInputBuild, Vec<&'static str>>
+{
+    let mut missing_components = Vec::new();
+    if parts.snapshot.is_none() { missing_components.push("token_snapshot"); }
+    if parts.onchain_graph.is_none() { missing_components.push("onchain_graph"); }
+    if parts.behaviour.is_none() { missing_components.push("launch_behaviour"); }
+    if parts.rugpull.is_none() { missing_components.push("token_control_and_ownership_risk"); }
+    if parts.candles.is_none() { missing_components.push("ohlcv_history"); }
+    if parts.execution.is_none() { missing_components.push("execution_readiness"); }
+    if parts.account.is_none() { missing_components.push("account_risk_snapshot"); }
+    if !missing_components.is_empty() { return Err(missing_components); }
+
+    let snapshot = parts.snapshot.expect("validated snapshot component");
+    let onchain_graph = parts.onchain_graph.expect("validated graph component");
+    let behaviour = parts.behaviour.expect("validated behaviour component");
+    let rugpull = parts.rugpull.expect("validated rugpull component");
+    let candles = parts.candles.expect("validated candles component");
+    let execution = parts.execution.expect("validated execution component");
+    let account = parts.account.expect("validated account component");
+
+    let mut missing_evidence = Vec::new();
+    if snapshot.source_lag_ms > 2_000 { missing_evidence.push("fresh_token_snapshot"); }
+    if snapshot.liquidity_sol.map(|v| !v.is_finite() || v <= 0.0).unwrap_or(true)
+        || snapshot.market_cap_sol.map(|v| !v.is_finite() || v <= 0.0).unwrap_or(true)
+        || snapshot.mint_authority_active.is_none()
+        || snapshot.freeze_authority_active.is_none()
+        || snapshot.top10_holder_pct.is_none()
+        || snapshot.creator_rug_rate.is_none() {
+        missing_evidence.push("complete_token_snapshot_controls_and_market");
+    }
+    if onchain_graph.edge_count == 0 || onchain_graph.connected_wallets == 0
+        || onchain_graph.event_count == 0 || onchain_graph.evidence_count == 0
+        || onchain_graph.latest_event_age_ms.map(|age| age > 120_000).unwrap_or(true) {
+        missing_evidence.push("fresh_evidence_backed_onchain_graph");
+    }
+    if !assess_launch_behaviour(&behaviour).eligible_for_paper_review {
+        missing_evidence.push("complete_launch_behaviour_evidence");
+    }
+    if assess_rugpull(&rugpull).block_new_entries {
+        missing_evidence.push("complete_token_control_ownership_and_exit_risk");
+    }
+    if candles.len() < 35 || candles.iter().any(|c| !c.is_valid()) {
+        missing_evidence.push("at_least_35_valid_ohlcv_candles");
+    }
+    if execution.provider_count < 2 || execution.matching_provider_count < 2
+        || execution.mismatched_provider_count != 0
+        || execution.provider_agreement_coverage_pct != Some(100.0)
+        || execution.slot_gap_detected {
+        missing_evidence.push("independent_provider_quorum_and_slot_continuity");
+    }
+    if !execution.sell_quote_fresh
+        || execution.sell_quote_age_ms.map(|age| age > 3_000).unwrap_or(true)
+        || execution.sell_depth_to_position_ratio.map(|v| !v.is_finite() || v < 2.0).unwrap_or(true)
+        || execution.round_trip_cost_fraction.is_none()
+        || execution.expected_gross_edge_fraction.is_none()
+        || execution.minimum_net_edge_fraction.is_none() {
+        missing_evidence.push("fresh_size_specific_exit_quote_depth_and_all_in_costs");
+    }
+    let account_values = [
+        account.equity_sol, account.risk_fraction, account.stop_distance_fraction,
+        account.max_position_sol, account.current_exposure_sol, account.max_exposure_sol,
+        account.daily_loss_fraction,
+    ];
+    if account_values.iter().any(|v| !v.is_finite())
+        || account.equity_sol <= 0.0 || account.risk_fraction <= 0.0
+        || account.risk_fraction > 0.01 || account.stop_distance_fraction <= 0.0
+        || account.stop_distance_fraction >= 0.50 || account.max_position_sol <= 0.0
+        || account.current_exposure_sol < 0.0 || account.max_exposure_sol <= 0.0
+        || account.daily_loss_fraction < 0.0 || account.daily_loss_fraction >= 0.03 {
+        missing_evidence.push("valid_account_risk_and_daily_loss_snapshot");
+    }
+    if rugpull.observed_at_ms == 0 || now_ms.saturating_sub(rugpull.observed_at_ms) > 120_000 {
+        missing_evidence.push("fresh_token_risk_snapshot_timestamp");
+    }
+
+    Ok(StrategyInputBuild {
+        input: StrategyInput {
+            snapshot, onchain_graph, behaviour, rugpull, candles, execution, account,
+            strategy_cohort: parts.strategy_cohort,
+        },
+        missing_evidence,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_components_are_reported_without_fabricated_defaults() {
+        let missing = build_strategy_input(StrategyInputParts::default(), 10_000).unwrap_err();
+        assert_eq!(missing, vec![
+            "token_snapshot", "onchain_graph", "launch_behaviour",
+            "token_control_and_ownership_risk", "ohlcv_history",
+            "execution_readiness", "account_risk_snapshot",
+        ]);
+    }
+
+    #[test]
+    fn complete_components_with_stale_graph_remain_explicitly_blocked() {
+        let parts = StrategyInputParts {
+            snapshot: Some(crate::TokenSnapshot {
+                age_seconds: 90, liquidity_sol: Some(50.0), market_cap_sol: Some(500.0),
+                mint_authority_active: Some(false), freeze_authority_active: Some(false),
+                top10_holder_pct: Some(20.0), creator_rug_rate: Some(0.0),
+                buy_sell_ratio: Some(1.5), volume_5m_sol: Some(20.0),
+                volume_1h_sol: Some(100.0), source_lag_ms: 100,
+            }),
+            onchain_graph: Some(OnchainGraphEvidence {
+                edge_count: 2, connected_wallets: 2, event_count: 4,
+                evidence_count: 4, relation_types: 2, latest_event_age_ms: Some(120_001),
+            }),
+            behaviour: Some(LaunchBehaviour {
+                age_seconds: 90, feed_gap_detected: false, creator_prior_launches_60m: None,
+                creator_sold_within_60s: None, creator_bundle_supply_pct: None,
+                first_block_external_buyers: None, sniper_wallets_first_3_blocks: None,
+                organic_buyers_30s: None, unique_buyers_5m: None, top10_holder_pct: None,
+                sell_depth_to_position_ratio: None, wash_trade_suspected: None, metadata_host: None,
+            }),
+            rugpull: Some(RugpullSnapshot { observed_at_ms: 10_000, ..RugpullSnapshot::default() }),
+            candles: Some(Vec::new()),
+            execution: Some(ExecutionReadiness {
+                provider_count: 0, matching_provider_count: 0, mismatched_provider_count: 0,
+                provider_agreement_coverage_pct: None, slot_gap_detected: false,
+                sell_quote_fresh: false, sell_quote_age_ms: None,
+                sell_depth_to_position_ratio: None, round_trip_cost_fraction: None,
+                expected_gross_edge_fraction: None, minimum_net_edge_fraction: None,
+                estimated_entry_impact_pct: None, estimated_exit_impact_pct: None,
+            }),
+            account: Some(AccountRisk {
+                equity_sol: 10.0, risk_fraction: 0.005, stop_distance_fraction: 0.15,
+                max_position_sol: 0.25, current_exposure_sol: 0.0,
+                max_exposure_sol: 1.0, daily_loss_fraction: 0.0,
+            }),
+            strategy_cohort: None,
+        };
+        let built = build_strategy_input(parts, 10_000).unwrap();
+        assert!(built.missing_evidence.contains(&"fresh_evidence_backed_onchain_graph"));
+        assert!(built.missing_evidence.contains(&"complete_launch_behaviour_evidence"));
+        assert!(built.missing_evidence.contains(&"complete_token_control_ownership_and_exit_risk"));
+        assert!(built.missing_evidence.contains(&"at_least_35_valid_ohlcv_candles"));
+    }
+}
