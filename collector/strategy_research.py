@@ -9,9 +9,12 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal as D
-from statistics import mean, stdev
+from statistics import mean
 from typing import Iterable
 
+COST_STRESS_MULTIPLIER = D("1.5")
+
+from collector.portfolio_allocation import _lcb95
 from collector.market_replay import (
     Candidate,
     build_candidates,
@@ -67,9 +70,9 @@ def _evaluate(candidates: list[Candidate], events: list[dict], *,
             accepted, len(accepted),
             starting_balance_usd=starting_balance_usd,
             position_fraction=position_fraction,
-            fee_bps=fee_bps,
-            base_slippage_bps=base_slippage_bps,
-            impact_multiplier=impact_multiplier,
+            fee_bps=fee_bps * COST_STRESS_MULTIPLIER,
+            base_slippage_bps=base_slippage_bps * COST_STRESS_MULTIPLIER,
+            impact_multiplier=impact_multiplier * COST_STRESS_MULTIPLIER,
             max_slippage_bps=max_slippage_bps,
             max_open_positions=max_open_positions,
         )
@@ -88,7 +91,7 @@ def _evaluate(candidates: list[Candidate], events: list[dict], *,
     ]
     n = len(returns)
     expectancy = mean(returns) if n else 0.0
-    lower_bound = expectancy - 1.96 * stdev(returns) / (n ** 0.5) if n > 1 else None
+    lower_bound = _lcb95(returns)
     wins = sum(1 for row in trace if D(row["net_pnl_usd"]) > 0)
     losses = sum(1 for row in trace if D(row["net_pnl_usd"]) < 0)
     gross_profit = D(report["gross_profit_usd"])
@@ -107,7 +110,7 @@ def _evaluate(candidates: list[Candidate], events: list[dict], *,
         "win_rate_pct": float(D(wins) / D(n) * D(100)) if n else None,
         "net_pnl_usd": str(pnl),
         "expectancy_per_notional": expectancy,
-        "expectancy_lcb_95_approx": lower_bound,
+        "expectancy_lcb_95_hac": lower_bound,
         "profit_factor": str(profit_factor) if profit_factor is not None else None,
         "max_drawdown_usd": report["max_drawdown_usd"],
         "max_drawdown_pct_starting_equity": str(drawdown_pct),
@@ -123,11 +126,11 @@ def _eligible(metrics: dict, min_train_trades: int) -> bool:
         return False
     if D(metrics["net_pnl_usd"]) <= 0 or metrics["profit_factor"] is None:
         return False
-    if D(metrics["profit_factor"]) < D("1.2"):
+    if D(metrics["profit_factor"]) < D("1.3"):
         return False
-    if metrics["expectancy_lcb_95_approx"] is None or metrics["expectancy_lcb_95_approx"] <= 0:
+    if metrics["expectancy_lcb_95_hac"] is None or metrics["expectancy_lcb_95_hac"] <= 0:
         return False
-    if D(metrics["max_drawdown_pct_starting_equity"]) > D("10"):
+    if D(metrics["max_drawdown_pct_starting_equity"]) > D("15"):
         return False
     return True
 
@@ -195,7 +198,7 @@ def run_walk_forward(series: dict, events: list[dict], *,
         selected = max(
             eligible,
             key=lambda item: (
-                item[1]["expectancy_lcb_95_approx"],
+                item[1]["expectancy_lcb_95_hac"],
                 float(D(item[1]["profit_factor"])),
                 item[1]["trades"],
             ),
@@ -262,7 +265,7 @@ def run_walk_forward(series: dict, events: list[dict], *,
                  "metrics": {k: v for k, v in item_metrics.items() if k != "trace"}}
                 for item_spec, item_metrics in sorted(
                     eligible,
-                    key=lambda item: item[1]["expectancy_lcb_95_approx"],
+                    key=lambda item: item[1]["expectancy_lcb_95_hac"],
                     reverse=True,
                 )[:5]
             ],
@@ -280,12 +283,18 @@ def run_walk_forward(series: dict, events: list[dict], *,
         for row in all_oos_trace if D(row["notional_usd"]) > 0
     ]
     oos_mean = mean(oos_returns) if oos_returns else 0.0
-    oos_lcb = oos_mean - 1.96 * stdev(oos_returns) / (len(oos_returns) ** 0.5) if len(oos_returns) > 1 else None
-    sufficient_folds = sum(1 for fold in folds if fold.get("test", {}).get("trades", 0) >= 100)
+    oos_lcb = _lcb95(oos_returns)
+    sufficient_folds = sum(1 for fold in folds if fold.get("test", {}).get("trades", 0) >= 150)
+    oos_max_drawdown_pct = max(
+        (D(fold.get("test", {}).get("max_drawdown_pct_starting_equity", "0"))
+         for fold in folds if fold.get("test")),
+        default=D(0),
+    )
     gate_pass = (
         sufficient_folds == 3 and total_trades >= 500 and total_pnl > 0
-        and pf is not None and pf >= D("1.2")
+        and pf is not None and pf >= D("1.3")
         and oos_lcb is not None and oos_lcb > 0
+        and oos_max_drawdown_pct <= D("15")
     )
     status = "passed" if gate_pass else (
         "insufficient_out_of_sample_evidence" if sufficient_folds < 3 or total_trades < 500
@@ -300,14 +309,15 @@ def run_walk_forward(series: dict, events: list[dict], *,
         "strategy_grid_size": len(specs),
         "training_minimum_trades": min_train_trades,
         "minimum_oos_trades_total": 500,
-        "minimum_oos_trades_per_fold": 100,
+        "minimum_oos_trades_per_fold": 150,
+        "cost_stress_multiplier": str(COST_STRESS_MULTIPLIER),
         "maximum_snapshot_gap_seconds": max_gap_seconds,
         "selection_rules": {
-            "minimum_training_profit_factor": "1.2",
+            "minimum_training_profit_factor": "1.3",
             "minimum_training_expectancy_lower_bound": ">0",
-            "maximum_training_drawdown_pct_starting_equity": "10",
+            "maximum_training_drawdown_pct_starting_equity": "15",
             "minimum_training_trades": min_train_trades,
-            "selection_metric": "highest_approximate_95pct_lower_bound_of_net_return_on_notional",
+            "selection_metric": "highest_newey_west_hac_95pct_lower_bound_of_net_return_on_notional",
             "fallback": "no_trade",
         },
         "out_of_sample": {
@@ -318,13 +328,16 @@ def run_walk_forward(series: dict, events: list[dict], *,
             "net_pnl_usd": str(total_pnl),
             "profit_factor": str(pf) if pf is not None else None,
             "expectancy_per_notional": oos_mean,
-            "expectancy_lcb_95_approx": oos_lcb,
+            "expectancy_lcb_95_hac": oos_lcb,
             "eligible_test_folds": sufficient_folds,
             "fold_count": len(folds),
             "profitability_gate": "pass" if gate_pass else "fail",
+            "max_drawdown_pct_starting_equity": str(oos_max_drawdown_pct),
+            "minimum_profit_factor": "1.3",
+            "maximum_drawdown_pct_starting_equity": "15",
         },
         "no_trade_baseline": {"trades": 0, "net_pnl_usd": "0", "return_pct": "0"},
         "folds": folds,
         "selection_audit": selection_audit,
-        "warning": "Approximate normal lower bound is a screening heuristic, not calibrated statistical inference. No real-market dataset means no strategy profitability claim.",
+        "warning": "Newey-West HAC lower bound is a screening statistic, not calibrated proof of profitability. No real-market dataset means no strategy profitability claim.",
     }
