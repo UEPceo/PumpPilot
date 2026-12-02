@@ -84,7 +84,41 @@ pub struct PaperRecoverySnapshot {
     pub seen_idempotency_keys: Vec<String>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortfolioRiskConfig {
+    pub starting_capital_sol: f64,
+    pub max_open_positions: usize,
+    pub max_positions_per_mint: usize,
+    pub max_single_position_fraction: f64,
+    pub max_aggregate_exposure_fraction: f64,
+    pub reserve_fraction: f64,
+}
+
+impl Default for PortfolioRiskConfig {
+    fn default() -> Self {
+        Self {
+            starting_capital_sol: 10.0,
+            max_open_positions: 5,
+            max_positions_per_mint: 1,
+            max_single_position_fraction: 0.10,
+            max_aggregate_exposure_fraction: 0.60,
+            reserve_fraction: 0.30,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortfolioRiskSnapshot {
+    pub equity_sol: f64,
+    pub open_exposure_sol: f64,
+    pub available_after_reserve_sol: f64,
+    pub reserved_sol: f64,
+    pub open_positions: usize,
+    pub max_open_positions: usize,
+    pub remaining_position_slots: usize,
+}
+
+#[derive(Clone)]
 pub struct PaperBook {
     positions: HashMap<String, PaperPosition>,
     open_requests: HashMap<String, (PaperOpenRequest, PaperFill)>,
@@ -92,6 +126,21 @@ pub struct PaperBook {
     adaptive_reductions: HashMap<String, (String, PaperFill)>,
     risk_state: PaperRiskState,
     recovered_idempotency_keys: HashSet<String>,
+    portfolio: PortfolioRiskConfig,
+}
+
+impl Default for PaperBook {
+    fn default() -> Self {
+        Self {
+            positions: HashMap::new(),
+            open_requests: HashMap::new(),
+            close_requests: HashMap::new(),
+            adaptive_reductions: HashMap::new(),
+            risk_state: PaperRiskState::default(),
+            recovered_idempotency_keys: HashSet::new(),
+            portfolio: PortfolioRiskConfig::default(),
+        }
+    }
 }
 
 impl PaperBook {
@@ -188,6 +237,57 @@ impl PaperBook {
     }
 
     pub fn risk_state(&self) -> &PaperRiskState { &self.risk_state }
+
+    pub fn configure_portfolio(&mut self, config: PortfolioRiskConfig) -> Result<(), &'static str> {
+        let values = [
+            config.starting_capital_sol,
+            config.max_single_position_fraction,
+            config.max_aggregate_exposure_fraction,
+            config.reserve_fraction,
+        ];
+        if values.iter().any(|value| !value.is_finite())
+            || config.starting_capital_sol <= 0.0
+            || config.max_open_positions == 0
+            || config.max_positions_per_mint == 0
+            || !(0.0..=1.0).contains(&config.max_single_position_fraction)
+            || config.max_single_position_fraction <= 0.0
+            || !(0.0..=1.0).contains(&config.max_aggregate_exposure_fraction)
+            || config.max_aggregate_exposure_fraction <= 0.0
+            || !(0.0..1.0).contains(&config.reserve_fraction)
+            || config.max_aggregate_exposure_fraction + config.reserve_fraction > 1.0 {
+            return Err("invalid_portfolio_risk_config");
+        }
+        self.portfolio = config;
+        Ok(())
+    }
+
+    pub fn portfolio_config(&self) -> &PortfolioRiskConfig { &self.portfolio }
+
+    pub fn portfolio_risk_snapshot(&self) -> Result<PortfolioRiskSnapshot, &'static str> {
+        let realized = self.positions.values().map(|p| p.realized_net_pnl_sol).sum::<f64>();
+        let open_exposure = self.positions.values().filter(|p| !p.closed)
+            .map(|p| p.remaining_cost_basis_sol).sum::<f64>();
+        if !realized.is_finite() || !open_exposure.is_finite() || open_exposure < 0.0 {
+            return Err("portfolio_accounting_invalid");
+        }
+        let equity = self.portfolio.starting_capital_sol + realized;
+        if !equity.is_finite() || equity <= 0.0 {
+            return Err("portfolio_equity_depleted");
+        }
+        let reserved = equity * self.portfolio.reserve_fraction;
+        Ok(PortfolioRiskSnapshot {
+            equity_sol: equity,
+            open_exposure_sol: open_exposure,
+            available_after_reserve_sol: (equity - open_exposure - reserved).max(0.0),
+            reserved_sol: reserved,
+            open_positions: self.positions.values().filter(|p| !p.closed).count(),
+            max_open_positions: self.portfolio.max_open_positions,
+            remaining_position_slots: self.portfolio.max_open_positions.saturating_sub(
+                self.positions.values().filter(|p| !p.closed).count()
+            ),
+        })
+    }
+
     pub fn position(&self, id: &str) -> Option<&PaperPosition> { self.positions.get(id) }
     pub fn positions(&self) -> Vec<&PaperPosition> { self.positions.values().collect() }
 
@@ -388,9 +488,28 @@ impl PaperBook {
         }
         let intended = request.decision.estimated_position_sol;
         let filled_size = intended * request.fill_fraction;
+        let fee = filled_size * request.fee_fraction;
+        let committed_cost = filled_size + fee;
+        let portfolio = self.portfolio_risk_snapshot()?;
+        if portfolio.open_positions >= self.portfolio.max_open_positions {
+            return Err("portfolio_max_open_positions_reached");
+        }
+        let same_mint = self.positions.values().filter(|p| !p.closed && p.mint == request.mint).count();
+        if same_mint >= self.portfolio.max_positions_per_mint {
+            return Err("portfolio_max_positions_per_mint_reached");
+        }
+        if committed_cost > portfolio.equity_sol * self.portfolio.max_single_position_fraction {
+            return Err("portfolio_single_position_cap_exceeded");
+        }
+        if portfolio.open_exposure_sol + committed_cost
+            > portfolio.equity_sol * self.portfolio.max_aggregate_exposure_fraction {
+            return Err("portfolio_aggregate_exposure_cap_exceeded");
+        }
+        if committed_cost > portfolio.available_after_reserve_sol {
+            return Err("portfolio_reserve_would_be_breached");
+        }
         let effective_price = request.entry_quote_price * (1.0 + request.slippage_fraction);
         let token_quantity = filled_size / effective_price;
-        let fee = filled_size * request.fee_fraction;
         let position_id = request.idempotency_key.clone();
         let fill = PaperFill {
             idempotency_key: request.idempotency_key.clone(), position_id: position_id.clone(),
