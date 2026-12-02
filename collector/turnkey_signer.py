@@ -61,6 +61,13 @@ async def turnkey_connection_status(
                 "cluster": "mainnet-beta", "signing_enabled": False,
                 "live_execution_enabled": False,
             }
+        elif expected_account_id is None:
+            result = {
+                "provider": "turnkey", "status": "account_context_missing",
+                "configured": False, "available": False, "missing_fields": [],
+                "wallet_public_key": None, "cluster": "mainnet-beta",
+                "signing_enabled": False, "live_execution_enabled": False,
+            }
         elif not base_url.startswith("https://") or len(base_url) > 256:
             result = {
                 "provider": "turnkey", "status": "invalid_configuration",
