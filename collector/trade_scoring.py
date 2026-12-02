@@ -22,7 +22,7 @@ def score_closed_trade(net_pnl_sol: Any, entry_notional_sol: Any) -> dict[str, A
         raise ValueError("invalid_trade_score_input") from None
     if not pnl.is_finite() or not notional.is_finite() or notional <= 0:
         raise ValueError("invalid_trade_score_input")
-    net_return = pnl / notional
+    net_return = (pnl / notional).quantize(Decimal("0.000000000001"))
     if not net_return.is_finite() or net_return < Decimal("-1") or net_return > Decimal("10"):
         raise ValueError("trade_score_return_out_of_range")
     raw = 50.0 + 50.0 * math.tanh(float(net_return) / RETURN_SCALE)
