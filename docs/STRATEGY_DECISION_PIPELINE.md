@@ -49,3 +49,12 @@ The cost model must be validated against observed provider fee schedules, priori
 ## Scaled traceable soak tiers
 
 CI runs independent 10,000, 50,000 and 100,000 synthetic paper round-trip tiers. Each tier emits one entry and one exit audit event per transaction, with ordered sequence IDs, deterministic synthetic labeling, idempotent retry assertions, zero-open-position assertion and a chained integrity checksum. Each tier publishes its own JSONL trace and summary. These are execution-ledger and resource-stability tests only; they are not historical market replay, profitability evidence, PostgreSQL runtime integration or mainnet transaction counts.
+
+
+## Closed-trade net-edge adaptation
+
+The Rust `edge_optimizer` module segments outcomes by strategy setup and market regime. It accepts only fully closed trades with realized net return after all fees, slippage and execution costs; open PnL, raw win rate and heuristic scores are not training labels. Each segment retains a bounded rolling window of up to 200 outcomes.
+
+Unknown or undersampled segments are research-only (10% risk multiplier); after 30 closed outcomes, a non-positive mean net return blocks the segment, a positive mean with a non-positive conservative lower confidence bound is reduced to research-only (25%), and only a positive lower bound permits the validated profile. Five consecutive net-losing closes trigger a segment cooldown. Invalid, non-finite, out-of-order or capacity-exceeding observations fail closed.
+
+This first module is deterministic and in-memory. It is not yet wired to the strategy entry evaluator, PostgreSQL ledger, adaptive open-position controller or replay pipeline. Its normal lower-bound statistic is a conservative screening heuristic, not a calibrated probability or proof of future profitability. Thresholds require walk-forward calibration and must not self-update live.
