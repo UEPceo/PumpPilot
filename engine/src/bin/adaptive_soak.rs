@@ -1,9 +1,11 @@
 //! Prequential synthetic experiment for adaptive net-edge filtering.
-//! The first 30 closed trades per setup are calibration-only; all comparisons are
-//! measured after both segments have reached the minimum sample. This is not market data.
+//! The market regime is latent; the learner receives a delayed regime signal.
+//! This is a stress harness, not market data or evidence of profitability.
 use pumppilot_engine::edge_optimizer::{ClosedTradeOutcome, EdgeAction, NetEdgeLearner, SetupKey};
 use std::env;
 use std::process::ExitCode;
+
+const REGIME_SIGNAL_LAG: u64 = 20;
 
 #[derive(Default, Clone)]
 struct Stats {
@@ -41,15 +43,16 @@ fn run(transactions:u64)->Result<(),String>{
     let mut blocked=0u64; let mut reduced=0u64; let mut validated=0u64;
     let mut calibration_trades=0u64;
     let mut first_oos=0u64;
+    let phase_len=(transactions/2).max(1);
     for n in 1..=transactions {
         let setup=if n%2==0 {1u16}else{2u16};
-        let phase_len=(transactions/2).max(1);
-        let regime=if n<=phase_len {1u8}else{2u8};
+        // The latent market changes at phase_len. The strategy does not receive
+        // this oracle label: its observable regime classifier changes 20 trades later.
+        let latent_regime=if n<=phase_len {1u8}else{2u8};
+        let regime=if n<=phase_len.saturating_add(REGIME_SIGNAL_LAG) {1u8}else{2u8};
         let key=SetupKey{regime,setup};
         let noise=(lcg(n)%101) as i64-50;
-        // Synthetic regime reversal: setup 1 leads in regime 1; setup 2 leads
-        // in regime 2. Each new regime must independently earn its own evidence.
-        let setup_is_winner=(regime==1 && setup==1)||(regime==2 && setup==2);
+        let setup_is_winner=(latent_regime==1 && setup==1)||(latent_regime==2 && setup==2);
         let gross_move_bps=(if setup_is_winner {200i64}else{-100i64})+noise;
         let entry_size=0.01f64;
         let entry_slip=0.002f64; let exit_slip=0.002f64;
@@ -74,10 +77,8 @@ fn run(transactions:u64)->Result<(),String>{
         baseline.add(pnl,entry_size);
         if multiplier>0.0 { adaptive.add(pnl*multiplier,entry_size*multiplier); }
 
-        // OOS begins independently in each regime only after both setup cohorts
-        // have accumulated 30 closed outcomes in that regime.
-        let current_samples=learner.assess(key).sample_count;
-        let is_oos=current_samples>=30;
+        // OOS starts only after 30 historical outcomes for this observed regime/setup.
+        let is_oos=assessment.sample_count>=30;
         if is_oos {
             if first_oos==0 { first_oos=n; }
             baseline_oos.add(pnl,entry_size);
@@ -90,10 +91,10 @@ fn run(transactions:u64)->Result<(),String>{
         }).map_err(str::to_string)?;
     }
     println!(
-        "{{\"service\":\"pumppilot-adaptive-soak\",\"mode\":\"synthetic_prequential_not_market_data\",\"transactions\":{},\"calibration_trades\":{},\"oos_start_sequence\":{},\"oos_baseline\":{},\"oos_adaptive\":{},\"all_trades_baseline\":{},\"all_trades_adaptive\":{},\"blocked_candidates\":{},\"reduced_risk_candidates\":{},\"validated_candidates\":{},\"improvement_oos_pnl_sol\":{:.12},\"improvement_oos_expectancy_sol\":{:.12},\"profitability_gate_adaptive_oos\":\"{}\"}}",
-        transactions,calibration_trades,first_oos,baseline_oos.json(),adaptive_oos.json(),
-        baseline.json(),adaptive.json(),blocked,reduced,validated,
-        adaptive_oos.pnl-baseline_oos.pnl,
+        "{{\"service\":\"pumppilot-adaptive-soak\",\"mode\":\"synthetic_delayed_regime_signal_not_market_data\",\"transactions\":{},\"regime_signal_lag_transactions\":{},\"calibration_trades\":{},\"oos_start_sequence\":{},\"oos_baseline\":{},\"oos_adaptive\":{},\"all_trades_baseline\":{},\"all_trades_adaptive\":{},\"blocked_candidates\":{},\"reduced_risk_candidates\":{},\"validated_candidates\":{},\"improvement_oos_pnl_sol\":{:.12},\"improvement_oos_expectancy_sol\":{:.12},\"profitability_gate_adaptive_oos\":\"{}\"}}",
+        transactions,REGIME_SIGNAL_LAG,calibration_trades,first_oos,
+        baseline_oos.json(),adaptive_oos.json(),baseline.json(),adaptive.json(),
+        blocked,reduced,validated,adaptive_oos.pnl-baseline_oos.pnl,
         (if adaptive_oos.trades>0 {adaptive_oos.pnl/adaptive_oos.trades as f64}else{0.0})
           -(if baseline_oos.trades>0 {baseline_oos.pnl/baseline_oos.trades as f64}else{0.0}),
         if adaptive_oos.pnl>0.0 && adaptive_oos.trades>0 {"pass"} else {"fail"}
