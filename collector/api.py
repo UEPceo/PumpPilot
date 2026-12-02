@@ -1745,7 +1745,8 @@ async def internal_strategy_health(request: web.Request) -> web.Response:
                       recent_mean_return::text,baseline_mean_return::text,
                       recent_profit_factor::text,baseline_profit_factor::text,
                       recent_win_rate::text,recent_mean_profit_score::text,
-                      recent_max_drawdown::text,recommended_action,reasons,
+                      recent_max_drawdown::text,shadow_5m_count,shadow_5m_mean_return::text,
+                      shadow_15m_count,shadow_15m_mean_return::text,recommended_action,reasons,
                       (EXTRACT(EPOCH FROM evaluated_at)*1000)::BIGINT AS evaluated_at_ms
                FROM paper_strategy_health_reports
                WHERE account_id=$1 ORDER BY evaluated_at DESC,report_id DESC LIMIT 1""",
