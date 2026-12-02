@@ -54,6 +54,7 @@ class Candidate:
     unique_sellers_5m: int | None = None
     provider_agreement_coverage_pct: Decimal | None = None
     creator_sold_60s: bool | None = None
+    mark_path: tuple[tuple[datetime, Decimal], ...] = ()
 
 
 def dec(value, default=None):
@@ -112,6 +113,8 @@ def build_candidates(
                     entry.snapshot_id, exit_snapshot.snapshot_id, entry.mint, entry.pair, entry.observed_at, exit_snapshot.observed_at,
                     entry.price_usd, exit_snapshot.price_usd,
                     entry.liquidity_usd, exit_snapshot.liquidity_usd, momentum,
+                    mark_path=tuple((point.observed_at, point.price_usd)
+                                    for point in snapshots[index:index + holding_snapshots + 1]),
                 ))
                 # Non-overlapping samples for this pool. A candidate cannot reuse
                 # its exit snapshot as the entry of another simulated position.
@@ -210,7 +213,41 @@ def simulate_tier(
     fee_fraction = fee_bps / D(10000)
 
     def equity_now() -> Decimal:
-        return cash + sum((p["committed_cost"] for p in active), D(0))
+        # Conservative liquidation-value equity: open positions are marked using
+        # observed prices after modeled exit slippage and fee, never cost basis.
+        marked = sum((
+            p["token_quantity"] * p["mark_price"]
+            * (D(1) - p["exit_slip"]) * (D(1) - fee_fraction)
+            for p in active
+        ), D(0))
+        return cash + marked
+
+    def update_drawdown() -> None:
+        nonlocal peak, max_drawdown
+        equity = equity_now()
+        peak = max(peak, equity)
+        max_drawdown = max(max_drawdown, peak - equity)
+
+    def advance_marks(until: datetime) -> None:
+        # Merge all open positions' timestamped price paths. This captures
+        # interim adverse movement, not only the eventual exit snapshot.
+        while True:
+            next_times = [
+                p["mark_path"][p["mark_index"] + 1][0]
+                for p in active
+                if p["mark_index"] + 1 < len(p["mark_path"])
+                and p["mark_path"][p["mark_index"] + 1][0] <= until
+            ]
+            if not next_times:
+                break
+            next_time = min(next_times)
+            for position in active:
+                next_index = position["mark_index"] + 1
+                if (next_index < len(position["mark_path"])
+                        and position["mark_path"][next_index][0] == next_time):
+                    position["mark_index"] = next_index
+                    position["mark_price"] = position["mark_path"][next_index][1]
+            update_drawdown()
 
     def settle(position: dict) -> None:
         nonlocal cash, peak, max_drawdown, gross_profit, gross_loss, wins, losses
@@ -222,9 +259,7 @@ def simulate_tier(
         else:
             losses += 1
             gross_loss += -net_pnl
-        equity = equity_now()
-        peak = max(peak, equity)
-        max_drawdown = max(max_drawdown, peak - equity)
+        update_drawdown()
         candidate = position["candidate"]
         records.append({
             "sequence": len(records) + 1,
@@ -283,6 +318,7 @@ def simulate_tier(
         })
 
     for candidate in candidates:
+        advance_marks(candidate.entry_at)
         due = sorted((p for p in active if p["candidate"].exit_at <= candidate.entry_at),
                      key=lambda p: (p["candidate"].exit_at, p["candidate"].mint))
         for position in due:
@@ -323,17 +359,26 @@ def simulate_tier(
         net_pnl = net_exit_proceeds - committed_cost
         cash -= committed_cost
         total_notional += notional
+        mark_path = candidate.mark_path or (
+            (candidate.entry_at, candidate.entry_price),
+            (candidate.exit_at, candidate.exit_price),
+        )
         active.append({
             "candidate": candidate, "notional": notional, "entry_fee": entry_fee,
             "exit_fee": exit_fee, "entry_impact": entry_impact, "exit_impact": exit_impact,
             "committed_cost": committed_cost, "net_exit_proceeds": net_exit_proceeds,
-            "net_pnl": net_pnl,
+            "net_pnl": net_pnl, "token_quantity": token_quantity,
+            "exit_slip": exit_slip, "mark_path": mark_path, "mark_index": 0,
+            "mark_price": mark_path[0][1],
         })
         max_open_observed = max(max_open_observed, len(active))
+        update_drawdown()
 
     for position in sorted(list(active), key=lambda p: (p["candidate"].exit_at, p["candidate"].mint)):
-        active.remove(position)
-        settle(position)
+        advance_marks(position["candidate"].exit_at)
+        if position in active:
+            active.remove(position)
+            settle(position)
     count = len(records)
     profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else None
     net_pnl = cash - starting_balance_usd
