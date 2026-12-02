@@ -538,6 +538,48 @@ mod tests {
         assert!(parse_edge_history_page(body).is_err());
     }
 
+    #[test] fn parses_fresh_chronological_ohlcv_history() {
+        let candles = (0..35).map(|i| format!(
+            r#"{{"opened_at_ms":{},"open":"1.0","high":"1.2","low":"0.9","close":"1.1","volume":"100"}}"#,
+            1_700_000_000_000u64 + i * 60_000
+        )).collect::<Vec<_>>().join(",");
+        let body = format!(
+            r#"{{"source":"geckoterminal","timeframe_seconds":60,"pair_address":"pool-1",
+                "fresh":true,"reason":null,"latest_age_seconds":30,"candles":[{}]}}"#,
+            candles
+        );
+        let history = parse_ohlcv_history(&body).unwrap();
+        assert!(history.fresh);
+        assert_eq!(history.candles.len(), 35);
+        assert_eq!(history.candles[0].1.close, 1.1);
+    }
+
+    #[test] fn rejects_ohlcv_gaps_even_if_provider_marks_fresh() {
+        let candles = (0..35).map(|i| {
+            let offset = if i >= 20 { 60_000 } else { 0 };
+            format!(
+                r#"{{"opened_at_ms":{},"open":1,"high":1.2,"low":0.9,"close":1.1,"volume":100}}"#,
+                1_700_000_000_000u64 + i * 60_000 + offset
+            )
+        }).collect::<Vec<_>>().join(",");
+        let body = format!(
+            r#"{{"source":"geckoterminal","timeframe_seconds":60,"pair_address":"pool-1",
+                "fresh":true,"reason":null,"latest_age_seconds":30,"candles":[{}]}}"#,
+            candles
+        );
+        let history = parse_ohlcv_history(&body).unwrap();
+        assert!(!history.fresh);
+        assert_eq!(history.reason.as_deref(), Some("candle_gap"));
+    }
+
+    #[test] fn rejects_invalid_ohlcv_source_and_malformed_candles() {
+        assert!(parse_ohlcv_history(r#"{"source":"other","timeframe_seconds":60,"fresh":false,"candles":[]}"#).is_err());
+        let bad = r#"{"source":"geckoterminal","timeframe_seconds":60,"fresh":true,
+            "latest_age_seconds":10,"candles":[{"opened_at_ms":1700000000000,
+            "open":1,"high":0.5,"low":0.9,"close":1.1,"volume":10}]}"#;
+        assert!(parse_ohlcv_history(bad).is_err());
+    }
+
     #[test] fn rejects_duplicate_json_keys_and_trailing_data() {
         assert!(Parser::new(r#"{"a":1,"a":2}"#).finish().is_err());
         assert!(Parser::new(r#"{"a":1}garbage"#).finish().is_err());
