@@ -405,11 +405,32 @@ async def market_flow_observation(request: web.Request) -> web.Response:
     async with request.app[POOL_KEY].acquire() as conn:
         aggregates = await conn.fetch(
             """WITH base AS (
-                 SELECT *, COUNT(*) OVER (
-                   PARTITION BY signature,mint,quote_mint,quote_decimals
-                 ) AS same_tx_mint_instruction_count
-                 FROM collector_event_balance_deltas
-                 WHERE mint=$1 AND received_at >= now()-($2 * interval '1 minute')
+                 SELECT d.*,
+                      COUNT(*) OVER (
+                        PARTITION BY d.signature,d.mint,d.quote_mint,d.quote_decimals
+                      ) AS same_tx_mint_instruction_count,
+                      COALESCE(src.observed_provider_count,0) AS observed_provider_count,
+                      COALESCE(src.matching_provider_count,0) AS matching_provider_count,
+                      COALESCE(src.mismatched_provider_count,0) AS mismatched_provider_count
+                 FROM collector_event_balance_deltas d
+                 LEFT JOIN LATERAL (
+                   SELECT COUNT(DISTINCT provider_id) AS observed_provider_count,
+                          COUNT(DISTINCT provider_id) FILTER (
+                            WHERE slot=d.slot AND instruction_name=(
+                              SELECT instruction_name FROM collector_decoded_events e
+                              WHERE e.signature=d.signature AND e.event_index=d.event_index
+                                AND e.program_id=d.program_id
+                            ) AND relation=d.relation AND actor_wallet=d.actor_wallet AND mint=d.mint
+                          ) AS matching_provider_count,
+                          COUNT(DISTINCT provider_id) FILTER (
+                            WHERE NOT (slot=d.slot AND relation=d.relation
+                              AND actor_wallet=d.actor_wallet AND mint=d.mint)
+                          ) AS mismatched_provider_count
+                   FROM collector_decoded_event_sources s
+                   WHERE s.signature=d.signature AND s.event_index=d.event_index
+                     AND s.program_id=d.program_id
+                 ) src ON TRUE
+                 WHERE d.mint=$1 AND d.received_at >= now()-($2 * interval '1 minute')
                )
                SELECT quote_mint,quote_decimals,
                       COUNT(*) FILTER (WHERE relation='bought') AS buy_events,
@@ -432,7 +453,9 @@ async def market_flow_observation(request: web.Request) -> web.Response:
                       COUNT(*) FILTER (WHERE balance_status<>'complete') AS incomplete_events,
                       COUNT(*) FILTER (WHERE same_tx_mint_instruction_count>1)
                         AS excluded_multi_instruction_events,
-                      COUNT(DISTINCT provider_id) AS observed_provider_count,
+                      MAX(observed_provider_count) AS observed_provider_count,
+                      MAX(matching_provider_count) AS matching_provider_count,
+                      MAX(mismatched_provider_count) AS mismatched_provider_count,
                       MAX(received_at) AS latest_received_at,
                       MAX(observed_at) AS latest_observed_at
                FROM base
@@ -484,6 +507,8 @@ async def market_flow_observation(request: web.Request) -> web.Response:
             "incomplete_events": int(row["incomplete_events"] or 0),
             "excluded_multi_instruction_events": int(row["excluded_multi_instruction_events"] or 0),
             "observed_provider_count": int(row["observed_provider_count"] or 0),
+            "matching_provider_count": int(row["matching_provider_count"] or 0),
+            "mismatched_provider_count": int(row["mismatched_provider_count"] or 0),
             "latest_received_at": _json_time(row["latest_received_at"]),
             "latest_observed_at": _json_time(row["latest_observed_at"]),
         } for row in aggregates],
@@ -495,7 +520,7 @@ async def market_flow_observation(request: web.Request) -> web.Response:
             "amount_semantics": "owner-level net transaction deltas; not instruction-level swap amounts",
             "multi_instruction_transactions": "quote flow is excluded when multiple decoded instructions for the same mint occur in one transaction, preventing duplicated owner-level deltas",
             "native_sol": "native SOL balance changes are excluded from quote flow because rent and unrelated transfers may be included",
-            "provider_consensus": "not established; deduplicated event rows retain one provider attribution",
+            "provider_consensus": "per-event matching and mismatched provider counts are reported from independently decoded sources; this is not fork reconciliation or a completeness guarantee",
             "incomplete_balance_rows": "counted but excluded from quote-flow sums",
         },
         "requested_by": claims["sub"],
