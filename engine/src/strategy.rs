@@ -358,9 +358,12 @@ mod tests {
         let mut x=fixture(); x.strategy_cohort=Some(TraderCohort::Losing);
         assert_eq!(evaluate_entry(&x).action,EntryAction::Reject);
     }
-    #[test] fn unproven_strategy_never_enters() {
+    #[test] fn unproven_strategy_generates_only_small_research_paper_sample() {
         let mut x=fixture(); x.strategy_cohort=Some(TraderCohort::Unproven);
-        assert_eq!(evaluate_entry(&x).action,EntryAction::Watch);
+        let d=evaluate_entry(&x);
+        assert_eq!(d.action,EntryAction::EnterPaperResearch);
+        assert!(d.research_mode);
+        assert!(d.estimated_position_sol*(0.15+0.02)<=10.0*0.001+1e-9);
     }
     #[test] fn account_risk_over_one_percent_rejects() {
         let mut x=fixture(); x.account.risk_fraction=0.02;
