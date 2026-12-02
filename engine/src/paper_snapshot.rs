@@ -1,0 +1,215 @@
+//! Strict, bounded JSON decoding for the authenticated paper-account recovery payload.
+//! No third-party parser dependency; unknown fields are ignored after full syntax validation.
+use std::collections::HashMap;
+use crate::paper_execution::{PaperRecoverySnapshot, RecoveredPaperPosition};
+
+#[derive(Debug, Clone, PartialEq)]
+enum Value { Object(HashMap<String, Value>), Array(Vec<Value>), String(String), Number(String), Bool(bool), Null }
+
+struct Parser<'a> { input: &'a str, pos: usize, depth: usize }
+
+impl<'a> Parser<'a> {
+    fn new(input: &'a str) -> Self { Self { input, pos: 0, depth: 0 } }
+    fn ws(&mut self) { while self.pos < self.input.len() && self.input.as_bytes()[self.pos].is_ascii_whitespace() { self.pos += 1; } }
+    fn byte(&self) -> Option<u8> { self.input.as_bytes().get(self.pos).copied() }
+    fn take(&mut self, expected: u8) -> Result<(), String> {
+        self.ws();
+        if self.byte() == Some(expected) { self.pos += 1; Ok(()) } else { Err("invalid_recovery_json_syntax".into()) }
+    }
+    fn string(&mut self) -> Result<String, String> {
+        self.take(b'"')?;
+        let mut out = String::new();
+        loop {
+            let b = self.byte().ok_or("unterminated_recovery_json_string")?;
+            if b == b'"' { self.pos += 1; return Ok(out); }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = self.byte().ok_or("invalid_recovery_json_escape")?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'), b'\\' => out.push('\\'), b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'), b'f' => out.push('\u{000c}'),
+                    b'n' => out.push('\n'), b'r' => out.push('\r'), b't' => out.push('\t'),
+                    b'u' => {
+                        if self.pos + 4 > self.input.len() { return Err("invalid_recovery_json_unicode".into()); }
+                        let hex = &self.input[self.pos..self.pos + 4];
+                        let code = u16::from_str_radix(hex, 16).map_err(|_| "invalid_recovery_json_unicode")?;
+                        self.pos += 4;
+                        let ch = char::from_u32(code as u32).ok_or("invalid_recovery_json_unicode")?;
+                        if (0xD800..=0xDFFF).contains(&code) { return Err("unsupported_recovery_json_surrogate".into()); }
+                        out.push(ch);
+                    }
+                    _ => return Err("invalid_recovery_json_escape".into()),
+                }
+            } else {
+                if b < 0x20 { return Err("invalid_recovery_json_control_character".into()); }
+                let tail = &self.input[self.pos..];
+                let ch = tail.chars().next().ok_or("invalid_recovery_json_utf8")?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+            if out.len() > 4096 { return Err("recovery_json_string_too_long".into()); }
+        }
+    }
+    fn value(&mut self) -> Result<Value, String> {
+        self.ws();
+        self.depth += 1;
+        if self.depth > 32 { return Err("recovery_json_too_deep".into()); }
+        let result = match self.byte().ok_or("empty_recovery_json")? {
+            b'{' => {
+                self.pos += 1;
+                let mut map = HashMap::new();
+                self.ws();
+                if self.byte() == Some(b'}') { self.pos += 1; Value::Object(map) }
+                else {
+                    loop {
+                        let key = self.string()?;
+                        self.take(b':')?;
+                        let value = self.value()?;
+                        if map.insert(key, value).is_some() { return Err("duplicate_recovery_json_key".into()); }
+                        self.ws();
+                        match self.byte() {
+                            Some(b',') => self.pos += 1,
+                            Some(b'}') => { self.pos += 1; break; }
+                            _ => return Err("invalid_recovery_json_object".into()),
+                        }
+                    }
+                    Value::Object(map)
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                let mut values = Vec::new();
+                self.ws();
+                if self.byte() == Some(b']') { self.pos += 1; Value::Array(values) }
+                else {
+                    loop {
+                        if values.len() >= 20_000 { return Err("too_many_recovery_json_items".into()); }
+                        values.push(self.value()?);
+                        self.ws();
+                        match self.byte() {
+                            Some(b',') => self.pos += 1,
+                            Some(b']') => { self.pos += 1; break; }
+                            _ => return Err("invalid_recovery_json_array".into()),
+                        }
+                    }
+                    Value::Array(values)
+                }
+            }
+            b'"' => Value::String(self.string()?),
+            b't' if self.input[self.pos..].starts_with("true") => { self.pos += 4; Value::Bool(true) }
+            b'f' if self.input[self.pos..].starts_with("false") => { self.pos += 5; Value::Bool(false) }
+            b'n' if self.input[self.pos..].starts_with("null") => { self.pos += 4; Value::Null }
+            b'-' | b'0'..=b'9' => {
+                let start = self.pos;
+                while matches!(self.byte(), Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')) { self.pos += 1; }
+                let raw = &self.input[start..self.pos];
+                let number: f64 = raw.parse().map_err(|_| "invalid_recovery_json_number")?;
+                if !number.is_finite() { return Err("non_finite_recovery_json_number".into()); }
+                Value::Number(raw.to_string())
+            }
+            _ => return Err("invalid_recovery_json_value".into()),
+        };
+        self.depth -= 1;
+        Ok(result)
+    }
+    fn finish(mut self) -> Result<Value, String> {
+        if self.input.len() > 1_048_576 { return Err("recovery_json_too_large".into()); }
+        let value = self.value()?;
+        self.ws();
+        if self.pos != self.input.len() { return Err("trailing_recovery_json_data".into()); }
+        Ok(value)
+    }
+}
+
+fn object(value: &Value) -> Result<&HashMap<String, Value>, String> {
+    if let Value::Object(v) = value { Ok(v) } else { Err("recovery_field_not_object".into()) }
+}
+fn array(value: &Value) -> Result<&[Value], String> {
+    if let Value::Array(v) = value { Ok(v) } else { Err("recovery_field_not_array".into()) }
+}
+fn field<'a>(map: &'a HashMap<String, Value>, key: &str) -> Result<&'a Value, String> {
+    map.get(key).ok_or_else(|| format!("recovery_field_missing:{key}"))
+}
+fn string(map: &HashMap<String, Value>, key: &str) -> Result<String, String> {
+    if let Value::String(v) = field(map, key)? { Ok(v.clone()) } else { Err(format!("recovery_field_not_string:{key}")) }
+}
+fn boolean(map: &HashMap<String, Value>, key: &str) -> Result<bool, String> {
+    if let Value::Bool(v) = field(map, key)? { Ok(*v) } else { Err(format!("recovery_field_not_boolean:{key}")) }
+}
+fn number(map: &HashMap<String, Value>, key: &str) -> Result<f64, String> {
+    let raw = match field(map, key)? {
+        Value::String(v) | Value::Number(v) => v,
+        _ => return Err(format!("recovery_field_not_numeric:{key}")),
+    };
+    let value: f64 = raw.parse().map_err(|_| format!("recovery_field_invalid_number:{key}"))?;
+    if !value.is_finite() { return Err(format!("recovery_field_non_finite:{key}")); }
+    Ok(value)
+}
+
+pub fn parse_recovery_snapshot(input: &str) -> Result<PaperRecoverySnapshot, String> {
+    let root = Parser::new(input).finish()?;
+    let root = object(&root)?;
+    if string(root, "reconciliation")? != "passed" || string(root, "source")? != "postgresql_fill_ledger" {
+        return Err("paper_ledger_not_reconciled".into());
+    }
+    let account = object(field(root, "account")?)?;
+    let account_mode = string(account, "account_mode")?;
+    let paused = boolean(account, "paused")?;
+    let entries_frozen = boolean(account, "entries_frozen")?;
+    let mut positions = Vec::new();
+    for value in array(field(root, "positions")?)? {
+        let p = object(value)?;
+        let position_mode = string(p, "position_mode")?;
+        if position_mode != "research" && position_mode != "validated" {
+            return Err("invalid_recovered_position_mode".into());
+        }
+        let status = string(p, "status")?;
+        if status != "open" && status != "closed" { return Err("invalid_recovered_position_status".into()); }
+        let reduction = number(p, "requested_reduction_bps")?;
+        if reduction.fract() != 0.0 || !(0.0..=10_000.0).contains(&reduction) {
+            return Err("invalid_recovered_reduction_bps".into());
+        }
+        positions.push(RecoveredPaperPosition {
+            position_id: string(p, "position_id")?,
+            mint: string(p, "mint")?,
+            remaining_token_quantity: number(p, "remaining_token_quantity")?,
+            remaining_cost_basis_sol: number(p, "remaining_cost_basis_sol")?,
+            realized_net_pnl_sol: number(p, "realized_net_pnl_sol")?,
+            closed: status == "closed",
+            research_mode: position_mode == "research",
+            exit_review_required: boolean(p, "exit_review_required")?,
+            requested_reduction_bps: reduction as u16,
+        });
+    }
+    let mut seen_idempotency_keys = Vec::new();
+    for value in array(field(root, "seen_idempotency_keys")?)? {
+        if let Value::String(key) = value { seen_idempotency_keys.push(key.clone()); }
+        else { return Err("invalid_recovered_idempotency_key".into()); }
+    }
+    Ok(PaperRecoverySnapshot { account_mode, paused, entries_frozen, positions, seen_idempotency_keys })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const SNAPSHOT: &str = r#"{"account":{"account_mode":"validated","paused":false,"entries_frozen":true},"positions":[{"position_id":"p-1","mint":"mint-1","position_mode":"validated","status":"open","remaining_token_quantity":"1.25","remaining_cost_basis_sol":"0.2","realized_net_pnl_sol":"-0.01","requested_reduction_bps":2500,"exit_review_required":true}],"seen_idempotency_keys":["entry-1","exit-1"],"reconciliation":"passed","source":"postgresql_fill_ledger"}"#;
+
+    #[test] fn parses_reconciled_snapshot_and_negative_pnl() {
+        let s = parse_recovery_snapshot(SNAPSHOT).unwrap();
+        assert_eq!(s.positions.len(), 1);
+        assert_eq!(s.positions[0].realized_net_pnl_sol, -0.01);
+        assert_eq!(s.positions[0].requested_reduction_bps, 2500);
+        assert!(s.entries_frozen);
+        assert_eq!(s.seen_idempotency_keys.len(), 2);
+    }
+    #[test] fn rejects_unreconciled_or_malformed_snapshot() {
+        assert!(parse_recovery_snapshot(r#"{"reconciliation":"failed"}"#).is_err());
+        assert!(parse_recovery_snapshot(r#"{"reconciliation":"passed","source":"postgresql_fill_ledger","account":{"account_mode":"validated","paused":false,"entries_frozen":false},"positions":[],"seen_idempotency_keys":[],"extra":NaN}"#).is_err());
+        assert!(parse_recovery_snapshot(&SNAPSHOT.replace("\"1.25\"", "\"NaN\"")).is_err());
+    }
+    #[test] fn rejects_duplicate_json_keys_and_trailing_data() {
+        assert!(Parser::new(r#"{"a":1,"a":2}"#).finish().is_err());
+        assert!(Parser::new(r#"{"a":1}garbage"#).finish().is_err());
+    }
+}
