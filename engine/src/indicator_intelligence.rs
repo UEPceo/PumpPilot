@@ -92,7 +92,8 @@ pub fn analyze(candles: &[Candle]) -> Option<IndicatorAnalysis> {
     let lower_wick = (last.open.min(last.close)-last.low) / range;
     let trend_fast = pct(fast, medium);
     let trend_slow = pct(medium, slow);
-    let volatility_ratio = if atr21 > 0.0 { atr7 / atr21 } else { 1.0 };
+    if atr21 <= f64::EPSILON { return None; }
+    let volatility_ratio = atr7 / atr21;
     let volume_signal = (vol_ratio.max(0.0001).ln() / 2.0).clamp(-1.0, 1.0);
     let values = [
         clamp(trend_fast / 5.0, -1.0, 1.0),
