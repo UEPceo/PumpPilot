@@ -1,18 +1,42 @@
-# Arquitectura objetivo
+# Arquitectura objetivo — ejecución local Android
+
+PumpPilot no utilizará un servidor propio ni un backend remoto obligatorio. El dispositivo Android será el host de runtime, motor, persistencia y paper trading. La conectividad a Internet se usa únicamente para servicios externos (Solana RPC, pump.fun y Turnkey).
 
 ```
-Solana / proveedores de eventos
-   -> colector persistente (no móvil ni serverless)
-   -> timestamp, heartbeat, dedupe, detección de huecos de slot
-   -> normalización + enriquecimiento on-chain
-   -> motor Rust: hard gates, análisis explicable, riesgo de cartera
-   -> simulador paper + journal de decisiones
-   -> WSS autenticado / push
-   -> app Android nativa
+Android / Jetpack Compose
+  -> LocalRuntimeService (foreground, visible, usuario controla)
+  -> SolanaFeed (dos RPC independientes, HTTPS + WebSocket)
+  -> decoder Pump/PumpSwap (IDL versionados)
+  -> Room / SQLite local
+  -> motor Rust compilado para Android vía JNI/NDK
+  -> paper ledger + recuperación + supervisión de estrategia
+  -> UI local / telemetría en Flow
+  -> Turnkey Kotlin SDK (auth/passkey, wallet operativa)
 ```
 
-Android es panel/control; no mantiene el feed permanente. Credenciales solo en servidor. Cada evento registra fuente, slot/firma, timestamp de origen/recepción y salud. Deduplicación idempotente, colas acotadas, backpressure, reconexión con jitter, detección de gaps, replay y circuit breaker ante datos obsoletos. El camino crítico usa memoria; persistencia y telemetría no lo bloquean. Usar proveedores y RPC redundantes antes de producción.
+## Estado del repositorio
 
-Medir p50/p95/p99, pérdida/duplicación/reordenación, reconexión, lag y tiempos de decisión/envío/confirmación. Microsegundos solo como objetivo potencial de cálculo local, nunca promesa de ejecución completa.
+Esta es la arquitectura aprobada, no una descripción de lo que ya está terminado. La app Android actual sigue dependiendo de endpoints HTTPS/WSS externos para pairing, feed, telemetría y chat. El colector Python usa asyncpg/PostgreSQL y Docker Compose; no se puede ejecutar directamente dentro de Android. El motor Rust tampoco está enlazado aún con JNI/NDK. Ver [ANDROID_LOCAL_RUNTIME_MIGRATION.md](ANDROID_LOCAL_RUNTIME_MIGRATION.md).
 
-Fases: A base Android + motor probado; B colector real y contratos; C enriquecimiento, paper portfolio y push; D resiliencia, carga, caos y latencia; E ejecución solo tras auditoría separada, simulación y firma externa.
+## Reglas del runtime local
+
+- Room/SQLite sustituye PostgreSQL dentro del teléfono.
+- Runtime persistente visible mediante foreground service; Start/Pause/Stop explícitos.
+- Android puede limitar o terminar procesos en segundo plano. No prometer disponibilidad 24/7 ni reanudar trading automáticamente tras reinicio.
+- Detectar pérdida de conexión, gaps de slots, quorum insuficiente, lag, presión de memoria, batería y temperatura; pausar ante estado no fiable.
+- Dos proveedores independientes para eventos críticos; deduplicación, backpressure, replay y circuit breaker.
+- Secretos de proveedores introducidos por el usuario y cifrados con Android Keystore; nunca incrustados en APK.
+- Rust se integra mediante NDK/JNI con contratos compartidos y pruebas de paridad.
+- Python collector y PostgreSQL se conservan como referencia/herramientas de investigación durante la migración; no son dependencias de ejecución de la APK.
+
+## Turnkey
+
+La integración Python actual es server-side y solo hace preflight. Para no usar servidor propio se debe sustituir por el SDK Kotlin oficial de Turnkey, con autenticación de usuario/passkey y sesión de dispositivo. No se debe trasladar el JSON/API private key del servidor a Android. La wallet personal y la wallet operativa seguirán separadas; policies deny-by-default. Lectura/preflight primero. Firma, broadcast y live trading permanecen deshabilitados hasta una auditoría independiente.
+
+## Fases
+
+M0 decisión y límites; M1 runtime Android + Room; M2 feed Solana local; M3 Rust JNI/NDK; M4 paper trading local; M5 Turnkey Kotlin; M6 UI y pruebas en el dispositivo. Los criterios de aceptación y riesgos se detallan en [ANDROID_LOCAL_RUNTIME_MIGRATION.md](ANDROID_LOCAL_RUNTIME_MIGRATION.md).
+
+## Métricas
+
+Medir p50/p95/p99, pérdida/duplicación/reordenación, reconexión, lag, huecos de slots, CPU, memoria, temperatura y consumo de batería. No confundir rendimiento del motor aislado con ejecución completa. No afirmar microsegundos end-to-end.
