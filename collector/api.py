@@ -17,7 +17,7 @@ from .auth import (
     validate_lab_event, verify_access_token, verify_internal_request,
 )
 from .paper_ledger import (
-    IdempotencyConflict, PaperAccountUnavailable, record_entry, record_exit,
+    IdempotencyConflict, PaperAccountUnavailable, freeze_paper_account, record_entry, record_exit,
 )
 from .paper_recovery import PaperLedgerCorruption, recover_account_snapshot
 
@@ -679,6 +679,20 @@ async def internal_paper_account_snapshot(request: web.Request) -> web.Response:
     except PaperLedgerCorruption:
         raise web.HTTPConflict(text="paper_ledger_reconciliation_failed")
     return web.json_response(_json_safe(snapshot))
+
+
+async def internal_paper_freeze(request: web.Request) -> web.Response:
+    body = await _internal_json_body(request)
+    if set(body) != {"account_id", "reason"} or not isinstance(body["reason"], str):
+        raise web.HTTPBadRequest(text="invalid_internal_paper_freeze")
+    try:
+        account_id = uuid.UUID(body["account_id"])
+        await freeze_paper_account(request.app[POOL_KEY], account_id, body["reason"])
+    except PaperAccountUnavailable:
+        raise web.HTTPNotFound(text="paper_account_not_found")
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_internal_paper_freeze")
+    return web.json_response({"frozen": True, "paused": True})
 
 
 async def internal_paper_edge_history(request: web.Request) -> web.Response:
