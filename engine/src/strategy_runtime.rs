@@ -51,6 +51,9 @@ pub struct OnchainFlowEvidence {
     /// Net quote flow divided by gross quote flow, within one quote mint/decimals pair.
     pub net_flow_ratio_pct: Option<f64>,
     pub top_wallet_share_pct: Option<f64>,
+    pub buyer_change_pct: Option<f64>,
+    pub creator_sold_60s: Option<bool>,
+    pub price_change_pct: Option<f64>,
 }
 
 pub fn apply_onchain_flow_gate(
@@ -64,7 +67,9 @@ pub fn apply_onchain_flow_gate(
         && evidence.event_count_5m > 0
         && evidence.provider_coverage_pct == Some(100.0)
         && evidence.net_flow_ratio_pct.map(|v| v.is_finite() && (-100.0..=100.0).contains(&v)).unwrap_or(false)
-        && evidence.top_wallet_share_pct.map(|v| v.is_finite() && (0.0..=100.0).contains(&v)).unwrap_or(false);
+        && evidence.top_wallet_share_pct.map(|v| v.is_finite() && (0.0..=100.0).contains(&v)).unwrap_or(false)
+        && evidence.buyer_change_pct.map(|v| v.is_finite() && (-100.0..=1000.0).contains(&v)).unwrap_or(false)
+        && evidence.price_change_pct.map(|v| v.is_finite() && (-100.0..=1000.0).contains(&v)).unwrap_or(false);
     if !valid {
         decision.action = EntryAction::Watch;
         decision.estimated_position_sol = 0.0;
@@ -72,13 +77,16 @@ pub fn apply_onchain_flow_gate(
         decision.reasons.push("onchain_flow_evidence_stale_or_unconfirmed");
         return decision;
     }
-    let negative_distribution = evidence.net_flow_ratio_pct.unwrap_or(0.0) <= -30.0
-        && evidence.unique_sellers_30s > evidence.unique_buyers_30s;
+    let negative_distribution = evidence.creator_sold_60s == Some(true)
+        || (evidence.net_flow_ratio_pct.unwrap_or(0.0) <= -30.0
+            && evidence.unique_sellers_30s > evidence.unique_buyers_30s)
+        || (evidence.buyer_change_pct.map(|v| v <= -50.0).unwrap_or(false)
+            && evidence.price_change_pct.map(|v| v < 0.0).unwrap_or(false));
     if negative_distribution {
         decision.action = EntryAction::Reject;
         decision.estimated_position_sol = 0.0;
         decision.research_mode = false;
-        decision.reasons.push("onchain_quote_flow_distribution_blocks_entry");
+        decision.reasons.push(if evidence.creator_sold_60s == Some(true) { "onchain_creator_sale_blocks_entry" } else { "onchain_quote_flow_distribution_blocks_entry" });
         return decision;
     }
     let concentrated_demand = evidence.net_flow_ratio_pct.unwrap_or(0.0) >= 20.0
@@ -424,6 +432,7 @@ mod tests {
             age_ms: 2_000, provider_coverage_pct: Some(100.0), event_count_5m: 18,
             unique_buyers_30s: 2, unique_sellers_30s: 9,
             net_flow_ratio_pct: Some(-42.0), top_wallet_share_pct: Some(40.0),
+            buyer_change_pct: Some(-60.0), creator_sold_60s: Some(false), price_change_pct: Some(-4.0),
         };
         let decision = apply_onchain_flow_gate(paper_decision(), &evidence);
         assert_eq!(decision.action, EntryAction::Reject);
@@ -437,6 +446,7 @@ mod tests {
             age_ms: 1_000, provider_coverage_pct: Some(100.0), event_count_5m: 12,
             unique_buyers_30s: 2, unique_sellers_30s: 2,
             net_flow_ratio_pct: Some(35.0), top_wallet_share_pct: Some(82.0),
+            buyer_change_pct: Some(10.0), creator_sold_60s: Some(false), price_change_pct: Some(2.0),
         };
         let decision = apply_onchain_flow_gate(paper_decision(), &evidence);
         assert_eq!(decision.action, EntryAction::EnterPaperResearch);
@@ -450,6 +460,7 @@ mod tests {
             age_ms: 180_000, provider_coverage_pct: Some(75.0), event_count_5m: 4,
             unique_buyers_30s: 4, unique_sellers_30s: 1,
             net_flow_ratio_pct: Some(30.0), top_wallet_share_pct: Some(20.0),
+            buyer_change_pct: Some(5.0), creator_sold_60s: Some(false), price_change_pct: Some(1.0),
         };
         let decision = apply_onchain_flow_gate(paper_decision(), &evidence);
         assert_eq!(decision.action, EntryAction::Watch);
