@@ -243,5 +243,50 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await recover_account_snapshot(self.pool, self.account_id)
 
 
+
+    async def test_entry_snapshot_must_match_persisted_fill(self):
+        payload = self.entry_payload("paper-entry-drift-007")
+        payload["position"]["remaining_token_quantity"] = "0.5"
+        with self.assertRaisesRegex(ValueError, "entry_position_does_not_match_fill"):
+            await self.persist_entry(payload)
+
+    async def test_exit_fill_cannot_sell_more_than_recovered_open_quantity(self):
+        payload = self.entry_payload("paper-oversell-008")
+        await self.persist_entry(payload)
+        with self.assertRaisesRegex(ValueError, "exit_fill_exceeds_open_quantity"):
+            await record_exit(
+                self.pool, account_id=self.account_id,
+                position_id=payload["position"]["position_id"],
+                request={"idempotency_key": "paper-oversell-008:exit"},
+                fill={
+                    "filled_size_sol": "0.1", "token_quantity": "0.5",
+                    "effective_price": "1.0", "fee_sol": "0",
+                    "slippage_fraction": "0", "realized_net_pnl_sol": "0",
+                },
+                position={
+                    "remaining_token_quantity": "0", "remaining_cost_basis_sol": "0",
+                    "realized_net_pnl_sol": "-0.05005", "closed": True,
+                },
+            )
+
+    async def test_exit_snapshot_must_reconcile_to_fill(self):
+        payload = self.entry_payload("paper-exit-drift-009")
+        await self.persist_entry(payload)
+        with self.assertRaisesRegex(ValueError, "exit_position_does_not_reconcile_to_fill"):
+            await record_exit(
+                self.pool, account_id=self.account_id,
+                position_id=payload["position"]["position_id"],
+                request={"idempotency_key": "paper-exit-drift-009:exit"},
+                fill={
+                    "filled_size_sol": "0.03", "token_quantity": "0.0199",
+                    "effective_price": "1.5", "fee_sol": "0.00003",
+                    "slippage_fraction": "0.002", "realized_net_pnl_sol": "0.002",
+                },
+                position={
+                    "remaining_token_quantity": "0", "remaining_cost_basis_sol": "0",
+                    "realized_net_pnl_sol": "0.002", "closed": True,
+                },
+            )
+
 if __name__ == "__main__":
     unittest.main()
