@@ -270,6 +270,11 @@ mod tests {
         let d=evaluate_entry(&x); assert_eq!(d.action,EntryAction::Watch);
         assert_eq!(d.estimated_position_sol,0.0);
     }
+    #[test] fn partial_provider_agreement_coverage_never_enters() {
+        let mut x=fixture(); x.execution.provider_agreement_coverage_pct=Some(99.9);
+        let d=evaluate_entry(&x); assert_eq!(d.action,EntryAction::Watch);
+        assert_eq!(d.estimated_position_sol,0.0);
+    }
     #[test] fn provider_disagreement_blocks_new_entry() {
         let mut x=fixture(); x.execution.mismatched_provider_count=1;
         assert_eq!(evaluate_entry(&x).action,EntryAction::Watch);
