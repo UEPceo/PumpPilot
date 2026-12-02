@@ -134,3 +134,38 @@ def validate_lab_event(message: dict[str, Any]) -> dict[str, Any]:
         "sequence_no": sequence, "event_type": event_type,
         "occurred_at": parsed, "scenario": scenario, "payload": payload,
     }
+
+
+def internal_request_signature(
+    secret: str, timestamp: str, nonce: str, method: str, path: str, body: bytes,
+) -> str:
+    """Return the canonical HMAC-SHA256 signature for an internal runtime request."""
+    if len(secret.encode("utf-8")) < 32:
+        raise ValueError("internal paper secret must contain at least 32 bytes")
+    body_hash = hashlib.sha256(body).hexdigest()
+    canonical = f"{timestamp}\n{nonce}\n{method.upper()}\n{path}\n{body_hash}"
+    return hmac.new(secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def verify_internal_request(
+    secret: str, timestamp: str, nonce: str, method: str, path: str,
+    body: bytes, signature: str, now: int | None = None,
+) -> None:
+    """Validate HMAC, request age and nonce shape; DB enforces one-time use."""
+    if len(secret.encode("utf-8")) < 32:
+        raise ValueError("internal paper secret must contain at least 32 bytes")
+    if not isinstance(timestamp, str) or not timestamp.isdigit() or len(timestamp) > 12:
+        raise ValueError("invalid_internal_timestamp")
+    issued = int(timestamp)
+    current = int(time.time() if now is None else now)
+    if abs(current - issued) > 30:
+        raise ValueError("internal_request_expired")
+    if (not isinstance(nonce, str) or not 16 <= len(nonce) <= 128
+            or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" for ch in nonce)):
+        raise ValueError("invalid_internal_nonce")
+    if (not isinstance(signature, str) or len(signature) != 64
+            or any(ch not in "0123456789abcdef" for ch in signature)):
+        raise ValueError("invalid_internal_signature")
+    expected = internal_request_signature(secret, timestamp, nonce, method, path, body)
+    if not hmac.compare_digest(expected, signature):
+        raise ValueError("invalid_internal_signature")
