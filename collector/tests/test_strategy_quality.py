@@ -34,6 +34,16 @@ class StrategyQualityTests(unittest.TestCase):
         self.assertEqual(report["status"], "degraded")
         self.assertEqual(report["recommended_action"], "reduce_new_risk")
 
+    def test_shadow_deterioration_warns_before_realized_sample_is_large(self):
+        shadow = {
+            300: {"count": 10, "mean_return": "-0.05"},
+            900: {"count": 9, "mean_return": "-0.03"},
+        }
+        report = evaluate_strategy_health(rows([Decimal("0.01")] * 5), shadow)
+        self.assertEqual(report["status"], "degraded")
+        self.assertEqual(report["recommended_action"], "reduce_new_risk")
+        self.assertIn("shadow_forward_returns_deteriorating", report["reasons"])
+
     def test_invalid_returns_are_excluded(self):
         report = evaluate_strategy_health([
             {"net_return_fraction": "NaN", "profit_score": 99},
