@@ -44,6 +44,7 @@ fun LocalRuntimePanel() {
     val snapshot by repository.observeRuntimeState().collectAsState(
         initial = RuntimeSnapshot(LocalRuntimeStore.STOPPED, 0L, "Estado local listo"),
     )
+    val recentEvents by repository.observeRecentEvents(limit = 20).collectAsState(initial = emptyList())
     DisposableEffect(repository) { onDispose { repository.close() } }
 
     Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = RuntimePanel)) {
@@ -112,6 +113,21 @@ fun LocalRuntimePanel() {
             )
             Text(NativeEngine.status(), color = if (NativeEngine.status().startsWith("Motor Rust JNI cargado")) RuntimeCyan else RuntimeMuted)
         }
+    }
+    if (recentEvents.isNotEmpty()) {
+        Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = RuntimePanel)) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("EVIDENCIA LOCAL RECIENTE · ${recentEvents.size}", color = RuntimeCyan)
+                recentEvents.take(6).forEach { event ->
+                    Text(
+                        "${event.eventType} · ${event.providerId} · slot ${event.slot} · ${event.signature.take(12)}…",
+                        color = Color.White,
+                    )
+                }
+            }
+        }
+    } else {
+        Text("Aún no hay eventos locales guardados. Configura los dos RPC e inicia el feed.", color = RuntimeMuted)
     }
     PortableLearningMemoryPanel()
 }
