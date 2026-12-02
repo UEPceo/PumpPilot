@@ -24,7 +24,7 @@ All inputs are closed out-of-sample trades with chronological boundaries. Gross 
 
 The first implementation uses a conservative normal-approximation 95% lower confidence bound. This is an initial deterministic gate, not a substitute for block-bootstrap confidence intervals by day/token cohort. Before live consideration, use clustered bootstrap confidence intervals, walk-forward folds, a locked final OOS holdout and sensitivity tests for latency, size and stressed costs. Do not count overlapping or duplicate fills as independent observations.
 
-Any strategy with degraded/critical health, an invalid or incomplete cost series, a regime mismatch, drawdown above its assigned-capital limit, or more than five consecutive losses receives zero allocation. A rolling 50-trade LCB95 is evaluated once at least 20 trades exist; a non-positive value auto-pauses the strategy.
+The allocator also requires an explicit AllowValidated assessment from the existing Rust NetEdgeLearner for the same strategy/regime bucket. Its Newey-West/HAC confidence estimate, five-loss cooldown and invalid-observation checks are an additional gate; the portfolio allocator cannot override a Rust Block or ReduceResearchOnly result. Any strategy with degraded/critical health, an invalid or incomplete cost series, a regime mismatch, drawdown above its assigned-capital limit, or more than five consecutive losses receives zero allocation. A rolling 50-trade LCB95 is evaluated once at least 20 trades exist; a non-positive value auto-pauses the strategy.
 
 ## Capital allocation and global risk
 
@@ -36,6 +36,7 @@ The global risk guard freezes new risk when daily loss reaches 2%, health score 
 
 Implemented in collector/portfolio_allocation.py:
 - Five strategy policies and regime eligibility.
+- Mandatory approval from the existing Rust Edge Optimizer before any strategy can receive non-zero weight.
 - OOS trade-count, stressed-cost, LCB95, profit-factor, drawdown and consecutive-loss gates.
 - Rolling LCB95 auto-pause.
 - Smart-money wallet cohort gate with 30/90-day consistency checks.
@@ -46,7 +47,7 @@ Not yet implemented or proven:
 - Independent signal generators and causal datasets for all five strategies.
 - Full LP fee-versus-impermanent-loss simulator.
 - Production wallet clustering / coordinated-rug detection and event-backed 30/90-day cohort scorer.
-- Shared Rust portfolio allocator and durable server-side risk latch.
+- Shared Rust portfolio allocator and durable server-side risk latch. The Python allocation boundary now requires the Rust learner's AllowValidated result, but the daemon has not yet wired that result into a persistent multi-strategy portfolio cycle.
 - VPS execution engine, unified Jupiter routing and direct venue adapters for Raydium, Orca Whirlpools, Meteora, PumpSwap, HumidiFi and BisonFi.
 - Dynamic priority-fee / compute-budget policy and selective Jito submission based on measured incremental edge.
 - Live signing, transaction broadcast and fill reconciliation.
