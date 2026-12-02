@@ -48,7 +48,7 @@ Track where quote-denominated capital is entering and leaving tokens, which wall
 
 ## Transfer provenance and wallet graph
 
-Migration `024_onchain_transfer_evidence.sql` adds provider-scoped transfer observations and records the provider agreement count on materialized funding links. `GET /v1/wallet/funding-paths?wallet=...&max_hops=3&max_age_seconds=3600` returns bounded, cycle-safe paths over only two-provider-confirmed direct transfers. Native SOL uses lamports with 9 decimals and is labelled `native:SOL`; SPL and Token-2022 transfers require exact token-account owner metadata. No ATA owner is guessed, and no inferred beneficial ownership or common control is produced.
+Migration `024_onchain_transfer_evidence.sql` adds provider-scoped transfer observations and records the provider agreement count on materialized funding links. `GET /v1/wallet/funding-paths?wallet=...&direction=incoming|outgoing&max_hops=3&max_age_seconds=3600` returns bounded, cycle-safe paths over only two-provider-confirmed direct transfers. `incoming` (default) walks backward toward observed funders; `outgoing` follows transfers sent by the wallet. Native SOL uses lamports with 9 decimals and is labelled `native:SOL`; SPL and Token-2022 transfers require exact token-account owner metadata. No ATA owner is guessed, and no inferred beneficial ownership or common control is produced.
 
 ## Integration into the paper supervisor
 
@@ -62,7 +62,7 @@ The supervisor now also receives a quote-asset-specific net-flow ratio `(buy_raw
 - Cross-token rotation API reports a wallet's reconciled swap activity; it does not yet establish where that wallet's SOL originally came from.
 - The API exposes raw quote units and decimals. A normalized SOL/USD value needs a time-aligned, independently sourced quote conversion and must retain its source/age.
 - The 2-provider quorum confirms the decoded instruction observation, but the quote amount itself remains owner-level transaction delta. It is not a pool-vault reconciliation or executable quote.
-- The dedicated capital-flow, top-wallet and cross-token rotation APIs are not yet consumed by a dedicated Rust candidate-entry worker. The open-position paper supervisor consumes buyer/seller breadth, buyer momentum, quote-flow ratio and top-wallet flow share via market context.
+- The dedicated capital-flow, top-wallet and cross-token rotation APIs are not yet consumed by a dedicated Rust candidate-entry worker. The open-position paper supervisor consumes buyer/seller breadth, buyer momentum, quote-flow ratio and top-wallet flow share via market context. The Rust `evaluate_entry_with_onchain_flow` adapter also gates paper candidate decisions: stale or non-quorum evidence downgrades to Watch, reconciled negative flow plus seller dominance rejects entry, and highly concentrated positive flow is limited to research sizing. The dedicated candidate feed/worker is not yet wired to call this adapter.
 - No live provider credentials, database or on-chain feed were available in this work session; no live flow data has been observed.
 - No local tests or CI were executed. The collector migration must be applied before deploying the updated API; otherwise the context query will fail closed and the supervisor will freeze new entries.
 
