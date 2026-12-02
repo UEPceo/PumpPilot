@@ -106,9 +106,11 @@ def build_candidates(
                 index += 1
                 continue
             momentum = (entry.price_usd / baseline.price_usd - D(1)) * D(10000)
+            # Entry eligibility may only use information available at entry time.
+            # Exit liquidity remains available to the later fill-impact model, but
+            # must never decide retrospectively whether this candidate was entered.
             if (momentum >= momentum_threshold_bps
-                    and entry.liquidity_usd >= min_liquidity_usd
-                    and exit_snapshot.liquidity_usd >= min_liquidity_usd):
+                    and entry.liquidity_usd >= min_liquidity_usd):
                 candidates.append(Candidate(
                     entry.snapshot_id, exit_snapshot.snapshot_id, entry.mint, entry.pair, entry.observed_at, exit_snapshot.observed_at,
                     entry.price_usd, exit_snapshot.price_usd,
