@@ -7,7 +7,7 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [x] 14 deterministic scenarios: healthy baseline plus creator dump, liquidity removal, coordinated selling, feed gap, unavailable exit, missing critical data, mint authority, non-transferable token, holder concentration, stale sell quote, excessive exit impact, insufficient exit depth and invalid numeric data.
 - [x] Reusable suite report with pass/fail counts and a non-zero process exit code on failed expectations.
 - [x] CLI supports repeated deterministic runs for regression/stability checks.
-- [x] CI runs the lab three times in parallel with Rust and Android jobs and uploads the report as an artifact.
+- [x] CI runs the lab three times in parallel with Rust and Android jobs and uploads the report as an artifact.\n- [x] Add an opt-in, unprivileged Docker lab supervisor that reruns deterministic rug-pull and adaptive suites every 60 seconds and emits one-line JSON health records; CI smoke-tests one cycle.\n- [ ] Feed timestamped real collector/market snapshots into the persistent lab replay loop; until that adapter exists, the daemon deliberately runs synthetic regression scenarios only.
 - [x] CI cancels obsolete runs per PR/ref, sets job timeouts, and publishes the debug APK as an artifact.
 - [x] Add persistent dual-provider Solana logsSubscribe worker (WSS + HTTPS getTransaction), strict provider separation and reconnect backoff.
 - [x] Persist raw provider notifications before transaction fetch/decode; retain unknown/failed/unavailable payloads with explicit status.
