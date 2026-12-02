@@ -168,14 +168,18 @@ async def evaluate_accounts(pool, *, limit: int = 100) -> int:
                 account_id, RECENT_WINDOW + BASELINE_WINDOW,
             )
             shadow_rows = await conn.fetch(
-                """SELECT horizon_seconds,count(*) AS sample_count,
-                          avg(shadow_return_fraction)::text AS mean_return
-                   FROM paper_strategy_shadow_outcomes
-                   WHERE account_id=$1
-                     AND decision_action IN ('EnterPaper','EnterPaperResearch')
-                     AND horizon_seconds IN (300,900)
-                     AND observed_at_ms >= (EXTRACT(EPOCH FROM now()-interval '48 hours')*1000)::BIGINT
-                   GROUP BY horizon_seconds""",
+                """WITH per_mint AS (
+                     SELECT mint,horizon_seconds,avg(shadow_return_fraction) AS mean_return
+                     FROM paper_strategy_shadow_outcomes
+                     WHERE account_id=$1
+                       AND decision_action IN ('EnterPaper','EnterPaperResearch')
+                       AND horizon_seconds IN (300,900)
+                       AND observed_at_ms >= (EXTRACT(EPOCH FROM now()-interval '48 hours')*1000)::BIGINT
+                     GROUP BY mint,horizon_seconds
+                   )
+                   SELECT horizon_seconds,count(*) AS sample_count,
+                          avg(mean_return)::text AS mean_return
+                   FROM per_mint GROUP BY horizon_seconds""",
                 account_id,
             )
         shadow = {
