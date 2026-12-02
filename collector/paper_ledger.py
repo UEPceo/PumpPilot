@@ -351,3 +351,17 @@ async def record_exit(
         )
     return {"replayed": False, "status": "closed" if closed else "partially_filled",
             "position_id": position_id, "fills": [dict(row) for row in rows]}
+
+
+async def freeze_paper_account(pool, account_id: UUID, reason: str) -> None:
+    """Durably latch paper account pause/freeze after any integrity or supervisor fault."""
+    if not isinstance(reason, str) or not 1 <= len(reason) <= 160:
+        raise ValueError("invalid_freeze_reason")
+    async with pool.acquire() as conn:
+        result = await conn.execute(
+            """UPDATE paper_accounts SET paused=TRUE,entries_frozen=TRUE
+               WHERE account_id=$1""",
+            account_id,
+        )
+    if result.endswith(" 0"):
+        raise PaperAccountUnavailable("paper_account_unavailable")
