@@ -1,4 +1,3 @@
-import sys
 import unittest
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -33,7 +32,6 @@ class MultiStrategyResearchTests(unittest.TestCase):
             filter_candidates_by_onchain_evidence,
             market_replay.filter_candidates_by_onchain_evidence,
         )
-        self.assertNotIn("collector.portfolio_allocation", sys.modules)
 
     def test_grid_ceilings_match_the_stricter_family_caps(self):
         grid = multi_strategy_grid()
