@@ -80,6 +80,7 @@ pub mod indicator_intelligence;
 
 pub mod statistics;
 pub mod portfolio_allocator;
+pub mod live_runtime;
 
 
 /// Narrow JNI bridge for Android. Missing evidence is represented by NaN / -1 and
