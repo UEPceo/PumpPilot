@@ -104,11 +104,16 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(message["type"], "error")
             self.assertEqual(message["error"], "session_auth_expired")
             await ws.close()
-        async with self.pool.acquire() as conn:
-            ended_at = await conn.fetchval(
-                "SELECT ended_at FROM lab_sessions WHERE session_id=$1",
-                uuid.UUID(session_id),
-            )
+        ended_at = None
+        for _ in range(20):
+            async with self.pool.acquire() as conn:
+                ended_at = await conn.fetchval(
+                    "SELECT ended_at FROM lab_sessions WHERE session_id=$1",
+                    uuid.UUID(session_id),
+                )
+            if ended_at is not None:
+                break
+            await asyncio.sleep(0.05)
         self.assertIsNotNone(ended_at)
 
     async def test_graph_cursor_cannot_skip_an_uncommitted_lower_sequence(self):
