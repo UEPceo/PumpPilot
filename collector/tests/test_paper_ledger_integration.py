@@ -142,6 +142,31 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PaperAccountUnavailable):
             await self.persist_entry(self.entry_payload("paper-frozen-003"))
 
+    async def test_negative_realized_pnl_is_persisted_without_clamping(self):
+        payload = self.entry_payload("paper-loss-roundtrip-004")
+        await self.persist_entry(payload)
+        exit_request = {"idempotency_key": "paper-loss-roundtrip-004:exit"}
+        exit_fill = {
+            "filled_size_sol": "0.02", "token_quantity": "0.0398",
+            "effective_price": "0.50", "fee_sol": "0.00002",
+            "slippage_fraction": "0.01", "realized_net_pnl_sol": "-0.030",
+        }
+        closed_position = {
+            "remaining_token_quantity": "0", "remaining_cost_basis_sol": "0",
+            "realized_net_pnl_sol": "-0.030", "closed": True,
+        }
+        await record_exit(
+            self.pool, account_id=self.account_id,
+            position_id=payload["position"]["position_id"],
+            request=exit_request, fill=exit_fill, position=closed_position,
+        )
+        async with self.pool.acquire() as conn:
+            pnl = await conn.fetchval(
+                "SELECT realized_net_pnl_sol FROM paper_positions WHERE position_id=$1",
+                payload["position"]["position_id"],
+            )
+        self.assertEqual(str(pnl), "-0.030")
+
 
 if __name__ == "__main__":
     unittest.main()
