@@ -66,6 +66,20 @@ private class AssistantChatClient(
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).build(),
 ) {
+    fun telemetry(token: String): JSONObject {
+        if (!apiBaseUrl.startsWith("https://") || apiBaseUrl.contains(".invalid"))
+            throw IllegalStateException("Backend HTTPS no configurado.")
+        val request = Request.Builder()
+            .url(apiBaseUrl.trimEnd('/') + "/v1/strategy/telemetry")
+            .header("Authorization", "Bearer " + token)
+            .get().build()
+        client.newCall(request).execute().use { response ->
+            val raw = response.body?.string().orEmpty()
+            if (!response.isSuccessful) throw IllegalStateException("Telemetría no disponible (" + response.code + ").")
+            return JSONObject(raw)
+        }
+    }
+
     fun ask(token: String, message: String, history: List<ChatMessage>): String {
         if (!apiBaseUrl.startsWith("https://") || apiBaseUrl.contains(".invalid"))
             throw IllegalStateException("Backend HTTPS no configurado.")
@@ -129,6 +143,49 @@ fun PumpPilotScreen() {
     var chatError by remember { mutableStateOf<String?>(null) }
     val chatMessages = remember { mutableStateListOf<ChatMessage>() }
     val assistantClient = remember { AssistantChatClient(BuildConfig.PUMPPILOT_API_URL) }
+    var brainHealth by remember { mutableStateOf("Sin informe") }
+    var brainHealthReason by remember { mutableStateOf("") }
+    var brainEntriesFrozen by remember { mutableStateOf(false) }
+    var candidateSummary by remember { mutableStateOf("Candidatos: sin datos") }
+    var brainActions by remember { mutableStateOf(emptyList<String>()) }
+
+    LaunchedEffect(brainExpanded, accessToken) {
+        val token = accessToken
+        if (brainExpanded && !token.isNullOrBlank()) {
+            while (true) {
+                try {
+                    val telemetry = withContext(Dispatchers.IO) { assistantClient.telemetry(token) }
+                    brainHealth = telemetry.optString("strategy_health_status", "Sin informe")
+                    brainHealthReason = telemetry.optString("strategy_health_reason", "")
+                    brainEntriesFrozen = telemetry.optBoolean("entries_frozen", true)
+                    val candidates = telemetry.optJSONObject("candidate_counts")
+                    candidateSummary = if (candidates == null) "Candidatos: sin datos" else
+                        "En espera de evidencias: " + candidates.optInt("awaiting_evidence") +
+                        " · Preseleccionados pendientes del motor: " + candidates.optInt("awaiting_engine_input")
+                    val decisions = telemetry.optJSONArray("recent_decisions")
+                    val items = mutableListOf<String>()
+                    if (decisions != null) {
+                        for (index in 0 until minOf(decisions.length(), 8)) {
+                            val item = decisions.optJSONObject(index) ?: continue
+                            val reasons = item.optJSONArray("reasons")
+                            val reasonText = if (reasons == null) "" else (0 until reasons.length())
+                                .mapNotNull { reasons.optString(it).takeIf(String::isNotBlank) }
+                                .joinToString(", ")
+                            items.add(
+                                item.optString("action") + " · " + item.optString("mint").take(8) +
+                                " · score " + item.optInt("score") +
+                                if(reasonText.isNotBlank()) " · " + reasonText else ""
+                            )
+                        }
+                    }
+                    brainActions = items
+                } catch (_: Exception) {
+                    brainHealth = "Telemetría no disponible"
+                }
+                kotlinx.coroutines.delay(5000)
+            }
+        }
+    }
 
     fun sendAssistantMessage() {
         val question = chatInput.trim()
@@ -494,6 +551,11 @@ fun PumpPilotScreen() {
                     onInputChange = { chatInput = it },
                     onSend = { sendAssistantMessage() },
                     recentEvents = graphEvents.takeLast(5).reversed(),
+                    healthStatus = brainHealth,
+                    healthReason = brainHealthReason,
+                    entriesFrozen = brainEntriesFrozen,
+                    candidateSummary = candidateSummary,
+                    actions = brainActions,
                 )
             }
         }
@@ -514,6 +576,11 @@ private fun BrainConsole(
     onInputChange: (String) -> Unit,
     onSend: () -> Unit,
     recentEvents: List<GraphUiEvent>,
+    healthStatus: String,
+    healthReason: String,
+    entriesFrozen: Boolean,
+    candidateSummary: String,
+    actions: List<String>,
 ) {
     PanelCard {
         Row(
@@ -534,7 +601,14 @@ private fun BrainConsole(
                 "Se muestran decisiones, reglas activadas y eventos verificables. El razonamiento interno privado no se expone.",
                 color=Muted, fontSize=12.sp,
             )
-            Text("Estado: "+status, color=Color.White, fontSize=13.sp)
+            Text("Calidad de estrategia: "+healthStatus, color=if(healthStatus=="critical") Danger else if(healthStatus=="degraded") Color(0xFFFFC266) else Good, fontSize=13.sp)
+            if(entriesFrozen) Text("CIRCUITO DE SEGURIDAD: nuevas entradas congeladas", color=Danger, fontSize=12.sp)
+            if(healthReason.isNotBlank()) Text(healthReason, color=Muted, fontSize=11.sp)
+            Text(candidateSummary, color=Muted, fontSize=12.sp)
+            if(actions.isNotEmpty()) {
+                Text("ÚLTIMAS DECISIONES DEL MOTOR", color=Cyan, style=MaterialTheme.typography.labelSmall)
+                actions.forEach { Text(it, color=Muted, fontSize=11.sp) }
+            }
             if(recentEvents.isEmpty()) Text("Sin eventos on-chain recientes.", color=Muted, fontSize=12.sp)
             recentEvents.forEach { event ->
                 Text(
