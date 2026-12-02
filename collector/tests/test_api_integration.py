@@ -136,6 +136,68 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(unpaired.status, 401)
 
+
+    async def test_market_flow_endpoint_is_scoped_and_excludes_incomplete_amounts(self):
+        _, paired = await self.pair_device()
+        headers = {"Authorization": "Bearer " + paired["access_token"]}
+        now = datetime.now(timezone.utc)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE collector_feeds SET connected=TRUE,integrity_blocked=FALSE,
+                   last_heartbeat_at=$2 WHERE provider_id='integration-provider'""",
+                now, now,
+            )
+            for signature, relation, quote_delta, status in (
+                ("8" * 64, "bought", -250_000_000, "complete"),
+                ("9" * 64, "sold", 100_000_000, "complete"),
+                ("A" * 64, "bought", -999_000_000, "quote_delta_ambiguous"),
+            ):
+                await conn.execute(
+                    """INSERT INTO collector_event_balance_deltas
+                       (signature,slot,event_index,program_id,provider_id,actor_wallet,mint,relation,
+                        quote_mint,quote_delta_raw,quote_decimals,quote_delta_attribution,
+                        quote_direction_consistent,balance_status,details,observed_at,received_at)
+                       VALUES($1,300,0,$2,'integration-provider',$3,$4,$5,$6,$7,9,
+                              'owner_net_transaction_delta_not_instruction_amount',
+                              $8,$9,'{}'::jsonb,$10,$10)
+                       ON CONFLICT(signature,event_index,program_id) DO NOTHING""",
+                    signature, PROGRAM, WALLET, MINT, relation,
+                    "So11111111111111111111111111111111111111112",
+                    quote_delta, status == "complete", status, now,
+                )
+        response = await self.client.get(
+            "/v1/market/flow",
+            params={"mint": MINT, "window_minutes": "5"},
+            headers=headers,
+        )
+        self.assertEqual(response.status, 200)
+        result = await response.json()
+        self.assertEqual(result["mint"], MINT)
+        self.assertEqual(result["flows"][0]["buy_events"], 2)
+        self.assertEqual(result["flows"][0]["sell_events"], 1)
+        self.assertEqual(result["flows"][0]["unique_buyers"], 2)
+        self.assertEqual(result["flows"][0]["unique_sellers"], 1)
+        self.assertEqual(result["flows"][0]["buy_quote_raw"], "250000000")
+        self.assertEqual(result["flows"][0]["sell_quote_raw"], "100000000")
+        self.assertEqual(result["flows"][0]["net_quote_flow_raw"], "-150000000")
+        self.assertEqual(result["flows"][0]["complete_events"], 2)
+        self.assertEqual(result["flows"][0]["incomplete_events"], 1)
+        self.assertFalse(result["limitations"]["price_available"])
+        self.assertFalse(result["limitations"]["provider_consensus"].startswith("established"))
+        self.assertTrue(result["feed_health"]["healthy_for_two_provider_observation"] is False)
+        denied = await self.client.get("/v1/market/flow", params={"mint": MINT})
+        self.assertEqual(denied.status, 401)
+        invalid = await self.client.get(
+            "/v1/market/flow", params={"mint": "bad"}, headers=headers
+        )
+        self.assertEqual(invalid.status, 400)
+        invalid_window = await self.client.get(
+            "/v1/market/flow", params={"mint": MINT, "window_minutes": "61"},
+            headers=headers,
+        )
+        self.assertEqual(invalid_window.status, 400)
+
+
     async def test_lab_socket_revalidates_revoked_session_while_idle(self):
         _, paired = await self.pair_device()
         headers = {"Authorization": "Bearer " + paired["access_token"]}
@@ -282,7 +344,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await conn.execute(
                 """INSERT INTO collector_pairing_codes(id,code_hash,scopes,expires_at)
                    VALUES($1,$2,$3,now()+interval '10 minutes')""",
-                uuid.uuid4(), hash_secret(code), ["graph:read", "lab:read", "lab:write", "wallet:read"],
+                uuid.uuid4(), hash_secret(code), ["graph:read", "lab:read", "lab:write", "wallet:read", "market:read"],
             )
         response = await self.client.post(
             "/v1/device/pair", json={"pairing_code": code, "device_id": "integration-device"}
