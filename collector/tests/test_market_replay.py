@@ -1,8 +1,11 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D
 
-from collector.market_replay import Snapshot, build_candidates, load_series, simulate_tier
+from collector.market_replay import build_candidates, load_series, simulate_tier, write_trace
 
 
 class MarketReplayTests(unittest.TestCase):
@@ -65,6 +68,18 @@ class MarketReplayTests(unittest.TestCase):
         self.assertFalse(report["execution_quote"])
         self.assertFalse(report["live_orders"])
         self.assertFalse(report["synthetic_market_returns"])
+
+    def test_trace_hash_chain_is_stable_and_line_delimited(self):
+        records = [{"sequence": 1, "pnl": "0.1"}, {"sequence": 2, "pnl": "-0.2"}]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "trace.jsonl"
+            head = write_trace(path, records)
+            lines = path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 2)
+        first, second = [json.loads(line) for line in lines]
+        self.assertEqual(first["previous_hash"], "0" * 64)
+        self.assertEqual(second["previous_hash"], first["hash"])
+        self.assertEqual(second["hash"], head)
 
     def test_insufficient_real_candidates_are_not_fabricated(self):
         report = simulate_tier([], 10, starting_balance_usd=D("10000"))
