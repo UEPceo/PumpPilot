@@ -421,6 +421,32 @@ mod tests {
         assert_eq!(page.outcomes[1].net_return_fraction, -0.004);
     }
 
+    #[test] fn restores_indicator_training_vectors_from_reconciled_history() {
+        let values = (0..16).map(|_| "0.25").collect::<Vec<_>>().join(",");
+        let body = format!(
+            r#"{{"reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
+                "offset":0,"limit":1,"total":1,"has_more":false,
+                "outcomes":[{{"position_id":"indicator-closed-1","regime":2,"setup":17,
+                "net_return_fraction":"0.0125","closed_at_ms":1000,
+                "indicator_features":{{"version":1,"values":[{}]}}}}]}}"#,
+            values
+        );
+        let page = parse_edge_history_page(&body).unwrap();
+        assert_eq!(page.indicator_samples.len(), 1);
+        assert_eq!(page.indicator_samples[0].key.regime, 2);
+        assert_eq!(page.indicator_samples[0].values[0], 0.25);
+        assert_eq!(page.indicator_samples[0].net_return_fraction, 0.0125);
+    }
+
+    #[test] fn rejects_malformed_persisted_indicator_training_vectors() {
+        let body = r#"{"reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
+            "offset":0,"limit":1,"total":1,"has_more":false,
+            "outcomes":[{"position_id":"indicator-bad","regime":2,"setup":17,
+            "net_return_fraction":"0.0125","closed_at_ms":1000,
+            "indicator_features":{"version":1,"values":[0.5]}}]}"#;
+        assert!(parse_edge_history_page(body).is_err());
+    }
+
     #[test] fn rejects_inconsistent_edge_history_pages() {
         let body = r#"{ "reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
             "offset":0,"limit":2,"total":1,"has_more":true,
