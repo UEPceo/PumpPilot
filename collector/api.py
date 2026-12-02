@@ -352,89 +352,92 @@ async def lab_events_socket(request: web.Request) -> web.StreamResponse:
         raise web.HTTPForbidden(text="session unavailable or consent not active")
     ws = web.WebSocketResponse(heartbeat=20, max_msg_size=64 * 1024, autoping=True)
     await ws.prepare(request)
-    while not ws.closed:
-        try:
-            message = await asyncio.wait_for(
-                ws.receive(), timeout=LAB_AUTH_RECHECK_SECONDS
-            )
-        except asyncio.TimeoutError:
+    try:
+        while not ws.closed:
             try:
-                await authenticate(request, "lab:write")
-            except web.HTTPException:
-                await ws.send_json({"type": "error", "error": "session_auth_expired"})
-                await ws.close(code=1008, message=b"session authentication expired")
-                break
-            continue
-        if message.type in {WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.CLOSING}:
-            break
-        if message.type == WSMsgType.TEXT:
-            try:
+                message = await asyncio.wait_for(
+                    ws.receive(), timeout=LAB_AUTH_RECHECK_SECONDS
+                )
+            except asyncio.TimeoutError:
                 try:
                     await authenticate(request, "lab:write")
                 except web.HTTPException:
                     await ws.send_json({"type": "error", "error": "session_auth_expired"})
                     await ws.close(code=1008, message=b"session authentication expired")
                     break
-                raw = json.loads(message.data)
-                if not isinstance(raw, dict):
-                    raise ValueError("event message must be a JSON object")
-                event = validate_lab_event(raw)
-                async with request.app[POOL_KEY].acquire() as conn:
-                    async with conn.transaction():
-                        locked = await conn.fetchrow(
-                            """SELECT ended_at,consented_to_share FROM lab_sessions
-                               WHERE session_id=$1 FOR UPDATE""", session_id
-                        )
-                        if locked is None or locked["ended_at"] is not None or not locked["consented_to_share"]:
-                            await ws.send_json({"type": "error", "error": "session_closed"})
-                            await ws.close()
-                            break
-                        last_sequence = await conn.fetchval(
-                            "SELECT COALESCE(MAX(sequence_no),-1) FROM lab_events WHERE session_id=$1",
-                            session_id,
-                        )
-                        sequence = event["sequence_no"]
-                        if sequence <= last_sequence:
-                            exists = await conn.fetchval(
-                                "SELECT EXISTS(SELECT 1 FROM lab_events WHERE session_id=$1 AND sequence_no=$2)",
-                                session_id, sequence,
+                continue
+            if message.type in {WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.CLOSING}:
+                break
+            if message.type == WSMsgType.TEXT:
+                try:
+                    try:
+                        await authenticate(request, "lab:write")
+                    except web.HTTPException:
+                        await ws.send_json({"type": "error", "error": "session_auth_expired"})
+                        await ws.close(code=1008, message=b"session authentication expired")
+                        break
+                    raw = json.loads(message.data)
+                    if not isinstance(raw, dict):
+                        raise ValueError("event message must be a JSON object")
+                    event = validate_lab_event(raw)
+                    async with request.app[POOL_KEY].acquire() as conn:
+                        async with conn.transaction():
+                            locked = await conn.fetchrow(
+                                """SELECT ended_at,consented_to_share FROM lab_sessions
+                                   WHERE session_id=$1 FOR UPDATE""", session_id
                             )
-                            if exists:
-                                await ws.send_json({"type": "ack", "sequence_no": sequence, "status": "duplicate"})
-                                continue
-                            await ws.send_json({"type": "error", "error": "sequence_conflict"})
-                            continue
-                        if sequence != last_sequence + 1:
-                            await ws.send_json({
-                                "type": "error", "error": "sequence_gap",
-                                "expected_sequence_no": last_sequence + 1,
-                            })
-                            continue
-                        await conn.execute(
-                            """INSERT INTO lab_events
-                               (session_id,sequence_no,event_type,occurred_at,scenario,payload)
-                               VALUES($1,$2,$3,$4,$5,$6::jsonb)""",
-                            session_id, sequence, event["event_type"],
-                            event["occurred_at"], event["scenario"],
-                            json.dumps(event["payload"]),
-                        )
-                        if event["event_type"] == "session_ended":
-                            await conn.execute(
-                                "UPDATE lab_sessions SET ended_at=now() WHERE session_id=$1",
+                            if locked is None or locked["ended_at"] is not None or not locked["consented_to_share"]:
+                                await ws.send_json({"type": "error", "error": "session_closed"})
+                                await ws.close()
+                                break
+                            last_sequence = await conn.fetchval(
+                                "SELECT COALESCE(MAX(sequence_no),-1) FROM lab_events WHERE session_id=$1",
                                 session_id,
                             )
-                await ws.send_json({"type": "ack", "sequence_no": event["sequence_no"], "status": "stored"})
-            except (ValueError, TypeError, json.JSONDecodeError) as exc:
-                await ws.send_json({"type": "error", "error": str(exc)[:160]})
-        elif message.type == WSMsgType.ERROR:
-            break
-    # A disconnected lab socket closes the consented session. A new run gets a new ID.
-    async with request.app[POOL_KEY].acquire() as conn:
-        await conn.execute(
-            """UPDATE lab_sessions SET ended_at=COALESCE(ended_at,now())
-               WHERE session_id=$1 AND app_instance_id=$2""",
-            session_id, claims["sub"],
-        )
+                            sequence = event["sequence_no"]
+                            if sequence <= last_sequence:
+                                exists = await conn.fetchval(
+                                    "SELECT EXISTS(SELECT 1 FROM lab_events WHERE session_id=$1 AND sequence_no=$2)",
+                                    session_id, sequence,
+                                )
+                                if exists:
+                                    await ws.send_json({"type": "ack", "sequence_no": sequence, "status": "duplicate"})
+                                    continue
+                                await ws.send_json({"type": "error", "error": "sequence_conflict"})
+                                continue
+                            if sequence != last_sequence + 1:
+                                await ws.send_json({
+                                    "type": "error", "error": "sequence_gap",
+                                    "expected_sequence_no": last_sequence + 1,
+                                })
+                                continue
+                            await conn.execute(
+                                """INSERT INTO lab_events
+                                   (session_id,sequence_no,event_type,occurred_at,scenario,payload)
+                                   VALUES($1,$2,$3,$4,$5,$6::jsonb)""",
+                                session_id, sequence, event["event_type"],
+                                event["occurred_at"], event["scenario"],
+                                json.dumps(event["payload"]),
+                            )
+                            if event["event_type"] == "session_ended":
+                                await conn.execute(
+                                    "UPDATE lab_sessions SET ended_at=now() WHERE session_id=$1",
+                                    session_id,
+                                )
+                    await ws.send_json({"type": "ack", "sequence_no": event["sequence_no"], "status": "stored"})
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    await ws.send_json({"type": "error", "error": str(exc)[:160]})
+            elif message.type == WSMsgType.ERROR:
+                break
+    finally:
+        # Always close the server-side consented session, including task cancellation,
+        # client disconnect, auth expiry and malformed websocket termination.
+        async with request.app[POOL_KEY].acquire() as conn:
+            await conn.execute(
+                """UPDATE lab_sessions SET ended_at=COALESCE(ended_at,now())
+                   WHERE session_id=$1 AND app_instance_id=$2""",
+                session_id, claims["sub"],
+            )
     return ws
 
 
