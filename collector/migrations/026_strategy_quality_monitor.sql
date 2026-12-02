@@ -25,3 +25,9 @@ CREATE TABLE IF NOT EXISTS paper_strategy_health_reports (
 );
 CREATE INDEX IF NOT EXISTS paper_strategy_health_reports_account_time_idx
   ON paper_strategy_health_reports(account_id,evaluated_at DESC);
+
+ALTER TABLE paper_strategy_health_reports
+  ADD COLUMN IF NOT EXISTS shadow_5m_count INTEGER NOT NULL DEFAULT 0 CHECK (shadow_5m_count >= 0),
+  ADD COLUMN IF NOT EXISTS shadow_5m_mean_return NUMERIC(24,12),
+  ADD COLUMN IF NOT EXISTS shadow_15m_count INTEGER NOT NULL DEFAULT 0 CHECK (shadow_15m_count >= 0),
+  ADD COLUMN IF NOT EXISTS shadow_15m_mean_return NUMERIC(24,12);
