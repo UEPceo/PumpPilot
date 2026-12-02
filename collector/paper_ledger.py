@@ -1,0 +1,252 @@
+"""Transactional PostgreSQL persistence for the paper execution ledger.
+
+Internal runtime adapter only. It never accepts or creates wallet signatures.
+All numeric execution measurements are supplied by the trusted Rust paper engine.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import datetime, timezone
+from typing import Any
+from uuid import UUID
+
+
+class PaperLedgerError(Exception):
+    """Base class for fail-closed paper ledger errors."""
+
+
+class IdempotencyConflict(PaperLedgerError):
+    """An idempotency key was reused with a different request."""
+
+
+class PaperAccountUnavailable(PaperLedgerError):
+    """The paper account is paused, frozen, missing or mode-incompatible."""
+
+
+def _canonical(value: dict[str, Any]) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _fingerprint(account_id: UUID, payload: dict[str, Any]) -> str:
+    canonical = _canonical({"account_id": str(account_id), "request": payload})
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _positive_number(value: Any, field: str, *, allow_zero: bool = False) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{field}_invalid") from None
+    if not number == number or number in (float("inf"), float("-inf")):
+        raise ValueError(f"{field}_not_finite")
+    if number < 0 or (number == 0 and not allow_zero):
+        raise ValueError(f"{field}_out_of_range")
+    return str(value)
+
+
+def _json(value: dict[str, Any]) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+async def create_paper_account(pool, account_mode: str, label: str = "PumpPilot paper account") -> UUID:
+    if account_mode not in {"research", "validated"}:
+        raise ValueError("invalid_account_mode")
+    if not isinstance(label, str) or not 1 <= len(label) <= 120:
+        raise ValueError("invalid_account_label")
+    async with pool.acquire() as conn:
+        return await conn.fetchval(
+            """INSERT INTO paper_accounts(account_mode,label)
+               VALUES($1,$2) RETURNING account_id""",
+            account_mode, label,
+        )
+
+
+async def _existing_request(conn, key: str, fingerprint: str):
+    row = await conn.fetchrow(
+        """SELECT request_fingerprint,status,position_id
+           FROM paper_order_requests WHERE idempotency_key=$1 FOR UPDATE""",
+        key,
+    )
+    if row is None:
+        return None
+    if row["request_fingerprint"] != fingerprint:
+        raise IdempotencyConflict("idempotency_key_conflict")
+    fills = await conn.fetch(
+        """SELECT fill_index,position_id,side,filled_size_sol,token_quantity,
+                  effective_price,fee_sol,slippage_fraction,realized_net_pnl_sol,occurred_at
+           FROM paper_fills WHERE idempotency_key=$1 ORDER BY fill_index""",
+        key,
+    )
+    return {
+        "replayed": True,
+        "status": row["status"],
+        "position_id": row["position_id"],
+        "fills": [dict(fill) for fill in fills],
+    }
+
+
+async def record_entry(
+    pool,
+    *,
+    account_id: UUID,
+    decision: dict[str, Any],
+    evidence: dict[str, Any],
+    request: dict[str, Any],
+    fill: dict[str, Any],
+    position: dict[str, Any],
+    engine_version: str,
+    observed_at: datetime | None = None,
+) -> dict[str, Any]:
+    """Atomically persist decision, open position, idempotency request and entry fill."""
+    key = request.get("idempotency_key")
+    if not isinstance(key, str) or not 1 <= len(key) <= 128:
+        raise ValueError("invalid_idempotency_key")
+    action = decision.get("action")
+    research = decision.get("research_mode")
+    if action not in {"EnterPaper", "EnterPaperResearch"} or research != (action == "EnterPaperResearch"):
+        raise ValueError("decision_not_authorized_for_paper_entry")
+    if not isinstance(evidence, dict) or not isinstance(position, dict) or not isinstance(fill, dict):
+        raise ValueError("invalid_paper_payload")
+    if not isinstance(engine_version, str) or not 1 <= len(engine_version) <= 64:
+        raise ValueError("invalid_engine_version")
+    _positive_number(fill.get("filled_size_sol"), "filled_size_sol")
+    _positive_number(fill.get("token_quantity"), "token_quantity")
+    _positive_number(fill.get("effective_price"), "effective_price")
+    _positive_number(fill.get("fee_sol"), "fee_sol", allow_zero=True)
+    _positive_number(fill.get("slippage_fraction"), "slippage_fraction", allow_zero=True)
+    _positive_number(position.get("remaining_token_quantity"), "remaining_token_quantity")
+    _positive_number(position.get("remaining_cost_basis_sol"), "remaining_cost_basis_sol", allow_zero=True)
+    _positive_number(position.get("realized_net_pnl_sol", 0), "realized_net_pnl_sol", allow_zero=True)
+    fingerprint = _fingerprint(account_id, request)
+    observed_at = observed_at or datetime.now(timezone.utc)
+    position_id = position.get("position_id")
+    mint = request.get("mint")
+    if not isinstance(position_id, str) or not 1 <= len(position_id) <= 128:
+        raise ValueError("invalid_position_id")
+    if not isinstance(mint, str) or not 1 <= len(mint) <= 64:
+        raise ValueError("invalid_mint")
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", key)
+            replay = await _existing_request(conn, key, fingerprint)
+            if replay is not None:
+                return replay
+            account = await conn.fetchrow(
+                """SELECT account_mode,paused,entries_frozen
+                   FROM paper_accounts WHERE account_id=$1 FOR UPDATE""",
+                account_id,
+            )
+            expected_mode = "research" if research else "validated"
+            if (account is None or account["paused"] or account["entries_frozen"]
+                    or account["account_mode"] != expected_mode):
+                raise PaperAccountUnavailable("paper_account_unavailable")
+            decision_id = await conn.fetchval(
+                """INSERT INTO paper_decisions
+                   (account_id,mint,action,score,research_mode,stages_passed,stages_total,
+                    reasons,evidence,engine_version,observed_at)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10,$11)
+                   RETURNING decision_id""",
+                account_id, mint, action, int(decision["score"]), research,
+                int(decision["stages_passed"]), int(decision["stages_total"]),
+                _json({"items": decision.get("reasons", [])}), _json(evidence),
+                engine_version, observed_at,
+            )
+            await conn.execute(
+                """INSERT INTO paper_positions
+                   (position_id,account_id,decision_id,mint,position_mode,status,
+                    remaining_token_quantity,remaining_cost_basis_sol,realized_net_pnl_sol,
+                    requested_reduction_bps,exit_review_required)
+                   VALUES($1,$2,$3,$4,$5,'open',$6,$7,$8,0,FALSE)""",
+                position_id, account_id, decision_id, mint, expected_mode,
+                str(position["remaining_token_quantity"]),
+                str(position["remaining_cost_basis_sol"]),
+                str(position.get("realized_net_pnl_sol", 0)),
+            )
+            await conn.execute(
+                """INSERT INTO paper_order_requests
+                   (idempotency_key,account_id,position_id,side,request_fingerprint,
+                    request_payload,status)
+                   VALUES($1,$2,$3,'buy',$4,$5::jsonb,$6)""",
+                key, account_id, position_id, fingerprint, _json(request),
+                "partially_filled" if fill.get("partial") else "filled",
+            )
+            await conn.execute(
+                """INSERT INTO paper_fills
+                   (idempotency_key,fill_index,position_id,side,filled_size_sol,
+                    token_quantity,effective_price,fee_sol,slippage_fraction,realized_net_pnl_sol)
+                   VALUES($1,0,$2,'buy',$3,$4,$5,$6,$7,0)""",
+                key, position_id, str(fill["filled_size_sol"]), str(fill["token_quantity"]),
+                str(fill["effective_price"]), str(fill["fee_sol"]),
+                str(fill["slippage_fraction"]),
+            )
+    return {"replayed": False, "status": "filled", "position_id": position_id, "fills": []}
+
+
+async def record_exit(
+    pool,
+    *,
+    account_id: UUID,
+    position_id: str,
+    request: dict[str, Any],
+    fill: dict[str, Any],
+    position: dict[str, Any],
+) -> dict[str, Any]:
+    """Atomically persist a partial/full exit and reconcile the position snapshot."""
+    key = request.get("idempotency_key")
+    if not isinstance(key, str) or not 1 <= len(key) <= 128:
+        raise ValueError("invalid_idempotency_key")
+    for field in ("filled_size_sol", "token_quantity", "effective_price", "fee_sol",
+                  "slippage_fraction", "realized_net_pnl_sol"):
+        _positive_number(fill.get(field), field, allow_zero=(field in {"fee_sol", "slippage_fraction", "realized_net_pnl_sol"}))
+    for field in ("remaining_token_quantity", "remaining_cost_basis_sol", "realized_net_pnl_sol"):
+        _positive_number(position.get(field), field, allow_zero=True)
+    closed = position.get("closed")
+    if not isinstance(closed, bool):
+        raise ValueError("invalid_closed_state")
+    fingerprint = _fingerprint(account_id, {"position_id": position_id, **request})
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", key)
+            replay = await _existing_request(conn, key, fingerprint)
+            if replay is not None:
+                return replay
+            current = await conn.fetchrow(
+                """SELECT account_id,status FROM paper_positions
+                   WHERE position_id=$1 FOR UPDATE""",
+                position_id,
+            )
+            if current is None or current["account_id"] != account_id or current["status"] != "open":
+                raise PaperAccountUnavailable("paper_position_unavailable")
+            await conn.execute(
+                """UPDATE paper_positions SET status=$2,remaining_token_quantity=$3,
+                   remaining_cost_basis_sol=$4,realized_net_pnl_sol=$5,
+                   requested_reduction_bps=$6,exit_review_required=$7,
+                   version=version+1,closed_at=CASE WHEN $2='closed' THEN now() ELSE NULL END,
+                   updated_at=now() WHERE position_id=$1""",
+                position_id, "closed" if closed else "open",
+                str(position["remaining_token_quantity"]),
+                str(position["remaining_cost_basis_sol"]),
+                str(position["realized_net_pnl_sol"]),
+                int(position.get("requested_reduction_bps", 0)),
+                bool(position.get("exit_review_required", False)),
+            )
+            await conn.execute(
+                """INSERT INTO paper_order_requests
+                   (idempotency_key,account_id,position_id,side,request_fingerprint,
+                    request_payload,status)
+                   VALUES($1,$2,$3,'sell',$4,$5::jsonb,$6)""",
+                key, account_id, position_id, fingerprint, _json(request),
+                "filled" if closed else "partially_filled",
+            )
+            await conn.execute(
+                """INSERT INTO paper_fills
+                   (idempotency_key,fill_index,position_id,side,filled_size_sol,
+                    token_quantity,effective_price,fee_sol,slippage_fraction,realized_net_pnl_sol)
+                   VALUES($1,0,$2,'sell',$3,$4,$5,$6,$7,$8)""",
+                key, position_id, str(fill["filled_size_sol"]), str(fill["token_quantity"]),
+                str(fill["effective_price"]), str(fill["fee_sol"]),
+                str(fill["slippage_fraction"]), str(fill["realized_net_pnl_sol"]),
+            )
+    return {"replayed": False, "status": "closed" if closed else "partially_filled",
+            "position_id": position_id, "fills": []}
