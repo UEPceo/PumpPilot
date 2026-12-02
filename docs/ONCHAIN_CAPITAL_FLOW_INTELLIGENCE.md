@@ -91,3 +91,20 @@ The supervisor now also receives a quote-asset-specific net-flow ratio `(buy_raw
 ## Safety
 
 No wallet signing, live trading, automatic copying of wallets, or direct trade action from a transfer observation. The system observes public chain activity only. A flow signal can inform paper research but cannot bypass integrity, token risk, quote/depth, strategy edge or portfolio gates.
+
+
+## Continuous strategy-quality supervision
+
+The collector now runs a 30-second monitor over reconciled, fully closed paper trades. It compares the latest 12 outcomes with up to 30 preceding outcomes using mean net return, profit factor, win rate, drawdown and the persisted profit score. Mature 5m/15m same-pair shadow outcomes are reported separately as early-warning evidence; they are never mixed into realized PnL or learner updates.
+
+- `healthy`: maintain strategy.
+- `degraded`: reduce candidate size by 75% in the persisted Rust paper-entry path.
+- `critical`: latch `entries_frozen` and reject new entries. Recovery does not silently clear the latch; operator review is required.
+
+Reports are stored in `paper_strategy_health_reports`, surfaced through `/v1/strategy/telemetry`, and fetched by the Rust paper entry path through an authenticated internal endpoint. The monitor only sees closed reconciled fills plus explicitly separate shadow labels.
+
+## Autonomous candidate preselection
+
+The collector refreshes `paper_candidate_queue` every 10 seconds from recent decoded token activity, fresh market snapshots, dual-provider reconciled flow, 1m candles, launch metadata and the latest launch-risk checkpoint. Candidates retain missing-evidence reasons and a preselection score. This is a discovery/preselection feed only. The queue hard-codes `strategy_input_ready=false` and `entry_authorized=false`; it cannot execute or authorize trades.
+
+The complete seven-stage Rust `StrategyInput` builder is still not wired to this queue. Candidates with all preselection fields are marked `awaiting_engine_input`, not approved. The queue is exposed only to the authenticated internal API and the assistant context.
