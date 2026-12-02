@@ -626,6 +626,7 @@ fun PumpPilotScreen() {
                     healthReason = brainHealthReason,
                     entriesFrozen = brainEntriesFrozen,
                     candidateSummary = candidateSummary,
+                    calibrationSummary = calibrationSummary,
                     actions = brainActions,
                     pumpfunReadStatus = pumpfunReadStatus,
                     pumpfunWalletLabel = pumpfunWalletLabel,
@@ -656,6 +657,7 @@ private fun BrainConsole(
     healthReason: String,
     entriesFrozen: Boolean,
     candidateSummary: String,
+    calibrationSummary: String,
     actions: List<String>,
     pumpfunReadStatus: String,
     pumpfunWalletLabel: String,
@@ -686,6 +688,7 @@ private fun BrainConsole(
             if(entriesFrozen) Text("CIRCUITO DE SEGURIDAD: nuevas entradas congeladas", color=Danger, fontSize=12.sp)
             if(healthReason.isNotBlank()) Text(healthReason, color=Muted, fontSize=11.sp)
             Text(candidateSummary, color=Muted, fontSize=12.sp)
+            Text(calibrationSummary, color=if(calibrationSummary.contains("completada")) Good else Danger, fontSize=12.sp)
             Text("PUMP.FUN · SOLO LECTURA", color=Cyan, style=MaterialTheme.typography.labelSmall)
             Text(pumpfunReadStatus + if(pumpfunReadAt.isNotBlank()) " · " + pumpfunReadAt else "", color=Muted, fontSize=12.sp)
             if(pumpfunWalletLabel.isNotBlank()) Text("Wallet verificada: "+pumpfunWalletLabel, color=Muted, fontSize=11.sp)
