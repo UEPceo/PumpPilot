@@ -150,7 +150,7 @@ mod tests {
                 organic_buyers_30s: None, unique_buyers_5m: None, top10_holder_pct: None,
                 sell_depth_to_position_ratio: None, wash_trade_suspected: None, metadata_host: None,
             }),
-            rugpull: Some(RugpullSnapshot { observed_at_ms: 10_000, ..RugpullSnapshot::default() }),
+            rugpull: Some(RugpullSnapshot { observed_at_ms: 10_001, ..RugpullSnapshot::default() }),
             candles: Some(Vec::new()),
             execution: Some(ExecutionReadiness {
                 provider_count: 0, matching_provider_count: 0, mismatched_provider_count: 0,
