@@ -2,6 +2,12 @@
 
 PumpPilot se desarrolla como aplicación **Android nativa (Kotlin + Jetpack Compose)** con motor de análisis Rust. La arquitectura aprobada es **local-first y sin servidor propio**: el teléfono ejecuta runtime, persistencia y simulación. Internet sigue siendo necesario para Solana RPC, pump.fun y Turnkey.
 
+## Objetivo principal: generar beneficios netos
+
+La meta final de PumpPilot es generar beneficios netos verificables mediante una operativa disciplinada en Solana/Pump.fun. **El primer hito de producto es cerrar la primera operación LIVE con beneficio neto realizado y reconciliado en cadena**, después de descontar comisiones de protocolo/DEX, prioridad, slippage y cualquier otro coste de ejecución. No se considerará cumplido por una subida de precio, una posición abierta, PnL no realizado, resultados sintéticos ni una simulación paper.
+
+Este hito es un objetivo pendiente, no un resultado ya conseguido ni una promesa de rentabilidad. Antes de habilitar capital real deben superarse replay out-of-sample, paper con datos reales, controles de riesgo, pruebas de compra y venta, reconciliación de balances/fills, revisión de seguridad de la wallet y una activación manual explícita. Si no existe ventaja neta demostrable, PumpPilot debe permanecer sin operar.
+
 ## Arquitectura actual y objetivo
 
 - `android/`: interfaz y cliente móvil. Actualmente conserva componentes heredados que dependen de API HTTPS/WSS externa; la migración a runtime local está pendiente.
