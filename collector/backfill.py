@@ -106,13 +106,15 @@ async def scan_provider_program(
     pages = 0
     complete = False
     while new_count < max_signatures:
-        params = [{"commitment": "confirmed", "limit": min(PAGE_SIZE, max_signatures - new_count)}]
+        requested_limit = min(PAGE_SIZE, max_signatures - new_count)
+        params = [{"commitment": "confirmed", "limit": requested_limit}]
         if before:
             params[0]["before"] = before
         page = await rpc_call(session, provider, "getSignaturesForAddress", [program_id, params[0]])
         if not isinstance(page, list):
             raise RuntimeError("getSignaturesForAddress returned a non-array")
         if not page:
+            await save_cursor(pool, provider.provider_id, program_id, before, 0, True)
             complete = True
             break
         received_at = datetime.now(timezone.utc)
@@ -141,7 +143,7 @@ async def scan_provider_program(
         if not isinstance(before, str) or not before:
             raise RuntimeError("missing_page_cursor_signature")
         pages += 1
-        reached_end = len(page) < PAGE_SIZE
+        reached_end = len(page) < requested_limit
         await save_cursor(pool, provider.provider_id, program_id, before, len(page), reached_end)
         if reached_end:
             complete = True
