@@ -107,13 +107,20 @@ def evaluate_strategy(
                 "reasons": ["invalid_or_missing_return_or_cost_series"]}
 
     n = len(net)
+    gross = [float(v) for v in observation.gross_returns]
+    costs = [float(v) for v in observation.all_in_cost_fractions]
+    actual_net = [g - cost for g, cost in zip(gross, costs)]
     expectancy = mean(net) if n else None
     lcb = _lcb95(net)
     pf = _profit_factor(net)
-    rolling = net[-50:] if len(net) >= 50 else net
-    rolling_lcb = _lcb95(rolling) if len(rolling) >= ROLLING_PAUSE_MIN_TRADES else None
-    paused = (len(rolling) >= ROLLING_PAUSE_MIN_TRADES
-              and rolling_lcb is not None and rolling_lcb <= 0)
+    rolling_50 = net[-50:]
+    rolling_100 = net[-100:]
+    rolling_50_lcb = _lcb95(rolling_50) if len(rolling_50) >= ROLLING_PAUSE_MIN_TRADES else None
+    rolling_100_lcb = _lcb95(rolling_100) if len(rolling_100) >= ROLLING_PAUSE_MIN_TRADES else None
+    paused = (len(rolling_50) >= ROLLING_PAUSE_MIN_TRADES
+              and rolling_50_lcb is not None and rolling_50_lcb <= 0)
+    gross_total = sum(gross)
+    fee_drag_pct = (sum(costs) / gross_total * 100.0) if gross_total > 0 else None
 
     reasons: list[str] = []
     if n < policy.min_oos_trades:
@@ -143,10 +150,18 @@ def evaluate_strategy(
         "eligible": not reasons,
         "status": "paused" if paused else ("eligible" if not reasons else "rejected"),
         "trades": n,
-        "expectancy_net_stressed": expectancy,
+        "gross_edge_mean": mean(gross) if n else None,
+        "realized_net_expectancy": mean(actual_net) if n else None,
+        "stressed_net_expectancy": expectancy,
         "expectancy_lcb95_net_stressed": lcb,
-        "rolling_trades": len(rolling),
-        "rolling_expectancy_lcb95": rolling_lcb,
+        "realized_vs_gross_edge": (mean(actual_net) - mean(gross)) if n else None,
+        "fee_drag_pct_gross_pnl": fee_drag_pct,
+        "rolling_50_trades": len(rolling_50),
+        "rolling_50_expectancy": mean(rolling_50) if rolling_50 else None,
+        "rolling_50_lcb95": rolling_50_lcb,
+        "rolling_100_trades": len(rolling_100),
+        "rolling_100_expectancy": mean(rolling_100) if rolling_100 else None,
+        "rolling_100_lcb95": rolling_100_lcb,
         "profit_factor_net_stressed": pf,
         "max_drawdown_fraction": observation.max_drawdown_fraction,
         "max_consecutive_losses": observation.max_consecutive_losses,
@@ -285,6 +300,7 @@ def allocate_capital(
         "fractional_kelly": fractional_kelly,
         "weights": weights,
         "eligible_strategies": eligible,
+        "correlation_matrix": correlation_matrix,
         "reports": reports,
         "capital_allocated_fraction": allocated,
         "cash_reserve_fraction": weights["cash"],
