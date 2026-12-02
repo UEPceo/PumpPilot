@@ -14,8 +14,9 @@ Default baseline rules, deliberately simple and explicit:
 - Require entry and exit displayed liquidity of at least USD 10,000.
 - Enter at the current persisted observation and exit three later observations for the same pair.
 - Reject any observation window with non-positive or greater-than-180-second gaps.
-- Do not overlap positions: one fictitious position at a time across the replay.
-- Start with USD 10,000 fictitious balance; each position uses 1% of current balance.
+- Permit up to five simultaneous fictitious positions, with at most one open position per mint.
+- Start with USD 10,000 fictitious balance; each position uses 1% of current equity, subject to a 10% single-position cap.
+- Aggregate open cost basis is capped at 60% of equity and at least 30% of equity remains uncommitted as reserve.
 - Charge 25 bps fee on each side.
 - Estimate slippage on each side as 20 bps base plus 25% of position-notional/displayed-liquidity ratio in bps, capped at 500 bps.
 
@@ -23,11 +24,11 @@ These are initial research parameters, not a claim that the strategy is profitab
 
 ## Scale tiers and insufficient history
 
-The runner evaluates 10,000, 50,000 and 100,000 completed round trips independently, each starting from the same fictitious balance. It will never duplicate snapshots or synthesize missing trades to reach a tier.
+The runner evaluates 10,000, 50,000 and 100,000 completed round trips independently, each starting from the same fictitious balance. It models up to five concurrent positions, limits aggregate exposure to 60% of equity, reserves 30%, and prevents simultaneous positions in the same mint. It will never duplicate snapshots or synthesize missing trades to reach a tier.
 
 If the persisted dataset does not contain enough eligible, non-overlapping round trips, that tier reports the number available and `data_sufficient=false`. The process exits with code 3 and summary status `insufficient_market_history`. This is an expected safe outcome while the observer is accumulating data.
 
-Every trace record contains entry/exit snapshot IDs, mint, pair, timestamps, observed prices, estimated fees/slippage, position notional and net PnL. The summary includes a SHA-256 digest of the selected snapshot dataset. Outputs are stored in the Docker named volume `market-replay-results`.
+Every trace record contains entry/exit snapshot IDs, mint, pair, timestamps, observed prices, estimated fees/slippage, position notional, net PnL and the on-chain buyer/seller/provider/creator evidence used by the entry gate. The summary includes a SHA-256 digest of the selected snapshot dataset. Outputs are stored in the Docker named volume `market-replay-results`.
 
 ## Start the data collection first
 
@@ -62,6 +63,12 @@ For direct local execution with the same database, set `DATABASE_URL` in the env
 ```bash
 python -m collector.market_replay --output-dir ./artifacts/pumppilot-market-replay
 ```
+
+## On-chain signal gate
+
+Before a candidate can enter a paper tier, the runner joins the same mint's decoded Pump/PumpSwap events at the candidate entry timestamp. It requires at least two unique buyers in the previous 30 seconds, 100% two-provider agreement for the decoded events in the previous five minutes, more unique buyers than sellers in the 30-second window, and a known creator identity with no creator sale in the previous 60 seconds. Missing creator identity or missing provider evidence is counted as insufficient evidence and rejects the candidate; it is not converted into a positive signal. The event-history query is bounded to 500,000 rows and fails closed if exceeded.
+
+This on-chain gate is an explicit research filter in the Python replay. It is not yet a full invocation of the seven-stage Rust strategy evaluator. Holder concentration, token authorities, instruction-level quote flow, pool reserve reconstruction and size-specific executable sell quotes remain missing; the replay must not be described as a complete production strategy simulation.
 
 ## Interpretation
 
