@@ -16,6 +16,15 @@ permissions:
   contents: read
 
 jobs:
+  deployment-config:
+    name: Validate VPS Compose configuration
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate deployment Compose model
+        run: docker compose --env-file deployment/.env.example -f deployment/docker-compose.yml config --quiet
+
   engine-tests:
     name: Rust engine tests
     runs-on: ubuntu-latest

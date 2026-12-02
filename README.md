@@ -13,15 +13,15 @@ Este hito sigue pendiente: no es una promesa de rentabilidad. LIVE permanecerá 
 - `engine/`: core Rust compartido, estrategias, replay, riesgo, paper ledger y binarios Linux/Android.
 - `runtime/` (en migración): supervisor VPS, ingestión de datos, persistencia, health checks, métricas y API autenticada para la app.
 - `android/`: panel de control; no debe ser necesario mantener la app abierta para que el runtime VPS procese el mercado.
-- `collector/`: herramientas Python de investigación/ingestión que se irán sustituyendo o aislando tras validar equivalencia con Rust.
+- `collector/`: ingestión read-only Python existente (dual Solana RPC) y API/ledger de investigación; se mantendrá hasta portar y validar equivalencia de capacidades en Rust.
 - Datos externos: Pump.fun/PumpSwap y Solana RPC en lectura. Cualquier firma y broadcast pertenecerán a un módulo de ejecución separado y explícitamente autorizado.
-- Despliegue: Linux x86_64/arm64, systemd o contenedor, usuario sin privilegios, secretos inyectados en runtime y almacenamiento persistente.
+- Despliegue inicial: Docker Compose en Linux, PostgreSQL persistente, servicios sin privilegios y API publicada solo en loopback.
 
-El repositorio ya contiene un daemon paper Linux y un Dockerfile de referencia. El daemon actual **no es aún un runtime autónomo de mercado**: requiere `PUMPPILOT_INTERNAL_API_URL` y un secreto interno, reconcilia el ledger mediante esa API y consulta contexto de mercado sin cotización ejecutable. La migración debe eliminar esa dependencia como requisito del motor, no ocultarla tras otro servicio.
+El primer stack VPS está en [deployment/docker-compose.yml](deployment/docker-compose.yml) y el [runbook](deployment/VPS_DEPLOYMENT.md). El daemon Rust paper actual todavía consume ledger y contexto de mercado a través de la API interna; no ingiere directamente el stream Pump.fun ni ejecuta swaps. El despliegue no debe confundirse con un bot autónomo terminado.
 
 ## Estado actual y límites
 
-La rama de trabajo añade feed Solana Android de solo lectura, decoder Pump/PumpSwap, quorum/backfill, memoria portátil cifrada y un puente JNI inicial. Esas piezas no equivalen a un pipeline de trading completo. Faltan integración del feed con snapshots normalizados, ingestión/almacenamiento VPS autónomos, backtest walk-forward sobre datos reales, paper end-to-end con fills/costes realistas, API segura de control y pruebas de despliegue. Turnkey Android/VPS y firma siguen fuera del alcance LIVE.
+La rama de trabajo añade feed Solana Android de solo lectura, decoder Pump/PumpSwap, quorum/backfill, memoria portátil cifrada y un puente JNI inicial. La infraestructura VPS ahora incluye compose para Postgres, migraciones, API, collector dual-RPC y paper supervisor. Faltan conectar eventos normalizados del collector con decisiones/entradas paper end-to-end, desacoplar el ledger del backend interno, validar walk-forward con dataset real y añadir API segura de control para Android. Turnkey signing, quote ejecutable y broadcast siguen bloqueados para LIVE.
 
 ## Validación de edge
 
