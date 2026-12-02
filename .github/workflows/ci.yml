@@ -3,7 +3,7 @@ name: PumpPilot CI
 on:
   pull_request:
   push:
-    branches: [main, "feat/android-solana-readonly-feed"]
+    branches: [main, "feat/**"]
 
 # Keep only the newest CI run per PR/ref. Rapid commits must not leave a queue of
 # obsolete Android SDK/Gradle builds consuming runners.
