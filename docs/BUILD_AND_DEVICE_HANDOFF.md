@@ -74,3 +74,10 @@ This backup/restore code is now implemented in source and covered by crypto unit
 The Rust crate is now built as both `rlib` and `cdylib`. A narrow versioned JNI ABI exposes the base `assess(TokenSnapshot)` evaluator to Kotlin. Missing numeric fields are sent as NaN and unknown authority flags as -1, preserving the evaluator's missing-critical-data rejection. The Android CI job installs NDK 27.2.12479018 and cargo-ndk, builds `arm64-v8a` and `armeabi-v7a` shared libraries, and packages them in the debug APK. The app's local runtime panel reports whether the library loads.
 
 This is not yet a full StrategyInput bridge and is not called automatically by the feed. The Android feed does not yet source every critical field (token authorities, holder distribution, creator risk, executable exit depth/quote), so wiring it to make entry decisions would be unsafe. Fixtures/parity tests and source provenance are required before the evaluator can affect paper decisions.
+
+
+## Local strategy gate
+
+The Android Kotlin boundary now exposes `LocalStrategyEvaluator`. It refuses to call the Rust JNI evaluator unless both independent providers have observed the same signature at the same slot, the quorum record is not conflicted, and source lag is at most 2 seconds. Missing provider evidence, slot disagreement, latched conflicts and stale evidence return a blocked result before JNI is invoked. Unit tests cover each blocked path without requiring the native library.
+
+The gate is a safety boundary, not a connected signal pipeline. The current mobile feed does not yet produce the complete verified token snapshot (mint/freeze authorities, holder concentration, creator risk, executable liquidity and sell-side quote). Until those sources are integrated and provenance-tested, the evaluator must remain disconnected from paper order generation.
