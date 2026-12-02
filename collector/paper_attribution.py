@@ -114,6 +114,14 @@ def build_report(account: dict, positions: list[dict], fills: list[dict],
     losses = sum(1 for value in pnl_values if value < 0)
     total_pnl = sum(pnl_values, Decimal(0))
     profit_factor = gross_profit / gross_loss if gross_loss > 0 else None
+    starting_capital = _decimal(account.get("starting_capital_sol"))
+    realized_equity = starting_capital
+    realized_peak = starting_capital
+    realized_max_drawdown = Decimal(0)
+    for position in sorted(closed, key=lambda p: (str(p.get("closed_at")), str(p["position_id"]))):
+        realized_equity += _decimal(position.get("realized_net_pnl_sol"))
+        realized_peak = max(realized_peak, realized_equity)
+        realized_max_drawdown = max(realized_max_drawdown, realized_peak - realized_equity)
 
     action_counts = Counter(str(row["action"]) for row in decisions)
     shadow_groups: dict[tuple[int, str], list[dict]] = defaultdict(list)
@@ -148,6 +156,10 @@ def build_report(account: dict, positions: list[dict], fills: list[dict],
             "closed_zero_pnl": len(closed) - wins - losses,
             "win_rate_pct": str(Decimal(wins) * 100 / len(closed)) if closed else None,
             "realized_net_pnl_sol": str(total_pnl),
+            "realized_return_on_starting_capital_pct": (
+                str(total_pnl / starting_capital * 100) if starting_capital > 0 else None
+            ),
+            "realized_close_sequence_max_drawdown_sol": str(realized_max_drawdown),
             "profit_factor": str(profit_factor) if profit_factor is not None else None,
             "fees_sol": str(total_fees),
             "unclassified_loss_sol": str(unclassified_loss),
@@ -155,6 +167,7 @@ def build_report(account: dict, positions: list[dict], fills: list[dict],
                 str(sum(sell_slippage, Decimal(0)) / len(sell_slippage)) if sell_slippage else None
             ),
             "closed_position_pnl_reconciliation_failures": reconciliation_failures,
+            "realized_metrics_reconciliation_valid": reconciliation_failures == 0,
             "loss_cause_attribution": "not_available_exit_reason_not_persisted",
         },
         "opportunity_counts": dict(sorted(action_counts.items())),
