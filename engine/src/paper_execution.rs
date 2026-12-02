@@ -269,8 +269,14 @@ impl PaperBook {
         let separator = if trimmed == "{}" { "" } else { "," };
         let indicator_json = analyze_indicators(&input.candles)
             .map(|analysis| analysis.to_json()).unwrap_or_else(|| "null".to_string());
+        let graph_json = format!(
+            "{{\"edge_count\":{},\"connected_wallets\":{},\"event_count\":{},\"evidence_count\":{},\"relation_types\":{},\"latest_event_age_ms\":{}}}",
+            context.graph_edge_count, context.graph_connected_wallets, context.graph_event_count,
+            context.graph_evidence_count, context.graph_relation_types,
+            context.graph_latest_event_age_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+        );
         let onchain_json = format!(
-            "{{\"fresh\":{},\"event_count_5m\":{},\"unique_buyers_30s\":{},\"unique_sellers_30s\":{},\"buyer_change_pct\":{},\"creator_sold_60s\":{},\"provider_coverage_pct\":{},\"net_flow_ratio_pct\":{},\"top_wallet_share_pct\":{},\"price_change_pct\":{},\"graph\":{{\"edge_count\":{},\"connected_wallets\":{},\"event_count\":{},\"evidence_count\":{},\"relation_types\":{},\"latest_event_age_ms\":{}}}}}}",
+            "{{\"fresh\":{},\"event_count_5m\":{},\"unique_buyers_30s\":{},\"unique_sellers_30s\":{},\"buyer_change_pct\":{},\"creator_sold_60s\":{},\"provider_coverage_pct\":{},\"net_flow_ratio_pct\":{},\"top_wallet_share_pct\":{},\"price_change_pct\":{},\"graph\":{}}}",
             context.onchain_evidence_fresh, context.onchain_event_count_5m,
             context.onchain_unique_buyers_30s, context.onchain_unique_sellers_30s,
             optional_number_json(context.onchain_buyer_change_pct),
@@ -278,10 +284,7 @@ impl PaperBook {
             optional_number_json(context.onchain_provider_agreement_coverage_pct),
             optional_number_json(context.onchain_net_flow_ratio_pct),
             optional_number_json(context.onchain_top_wallet_share_pct),
-            optional_number_json(context.price_change_pct),
-            context.graph_edge_count, context.graph_connected_wallets, context.graph_event_count,
-            context.graph_evidence_count, context.graph_relation_types,
-            context.graph_latest_event_age_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            optional_number_json(context.price_change_pct), graph_json,
         );
         let enriched_evidence = format!(
             "{}{},\"adaptive_edge\":{{\"regime\":{},\"setup\":{}}},\"indicator_intelligence\":{},\"onchain_intelligence\":{}",
