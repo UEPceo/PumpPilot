@@ -80,6 +80,13 @@ class SolanaReadOnlyFeedTest {
         assertEquals(ProviderEventQuorum.State.PENDING, quorum.observe("primary", signature, 100L).state)
     }
 
+    @Test fun eventQuorumLatchesSameProviderSlotChangeAsConflict() {
+        val quorum = ProviderEventQuorum()
+        val signature = "5".repeat(88)
+        quorum.observe("primary", signature, 100L)
+        assertEquals(ProviderEventQuorum.State.CONFLICT, quorum.observe("primary", signature, 101L).state)
+    }
+
     @Test fun providerConfigRequiresTwoSecureIndependentEndpoints() {
         SolanaProviderConfig(
             "https://rpc-a.example/key", "wss://rpc-a.example/key",
