@@ -221,7 +221,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["flows"][0]["matching_provider_count"], 2)
         self.assertEqual(result["flows"][0]["mismatched_provider_count"], 1)
         self.assertFalse(result["limitations"]["price_available"])
-        self.assertIn("not a fork reconciliation", result["limitations"]["provider_consensus"])
+        self.assertIn("not fork reconciliation", result["limitations"]["provider_consensus"])
         self.assertFalse(result["feed_health"]["healthy_for_two_provider_observation"])
         denied = await self.client.get("/v1/market/flow", params={"mint": MINT})
         self.assertEqual(denied.status, 401)
