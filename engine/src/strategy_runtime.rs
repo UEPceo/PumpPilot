@@ -162,7 +162,7 @@ impl AdaptiveNetEdgeRuntime {
             .map(AdaptiveController::adverse_observations).unwrap_or(0);
         let previous = self.position_state_timestamps.get(position_id).copied().unwrap_or(0);
         let observed_at_ms = wall_clock_ms.max(previous.saturating_add(1)).max(1);
-        client.record_position_controller_state(account_id, position_id, count, observed_at_ms)
+        client.record_position_controller_state(account_id, position_id, count, observed_at_ms, previous)
             .map_err(|error| error.to_string())?;
         self.position_state_timestamps.insert(position_id.to_string(), observed_at_ms);
         Ok(count)
