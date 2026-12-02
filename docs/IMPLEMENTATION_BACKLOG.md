@@ -28,7 +28,7 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
    - Select and provision two independent Solana data sources; record provider terms, rate limits and data guarantees.
    - [x] Persistent dual-provider worker with WSS reconnect/backoff, confirmed transaction fetch, slot heartbeats and bounded retry for provider indexing lag.
    - [ ] Provision two independent provider accounts and verify their actual data coverage/terms in staging.
-   - [ ] Implement authoritative block coverage, historical backfill and fork/rollback reconciliation.
+   - [x] Add bounded, resumable per-provider/program `getSignaturesForAddress` historical backfill using the pinned decoder and raw-first persistence; durable page cursors resume after interruption.\n   - [ ] Implement authoritative block coverage, prove provider retention bounds, and reconcile forks/rollbacks; bounded RPC history scans do not prove complete chain coverage.
    - [x] Persist raw notifications before transaction fetch and persist the full fetched transaction JSON before decoding; retain provider/slot/signature/program/received time, decoder version and decode status.
    - [x] Decode supported Pump/PumpSwap create/buy/sell instructions using pinned IDL discriminators and account order; preserve decoder version and account provenance.
    - [x] Add conservative owner-level token balance delta extraction from raw pre/post token amounts, plus wrapped-SOL/USDC net deltas and total transaction fee attribution.
@@ -73,7 +73,7 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [x] Add stateful hysteresis, fail-closed feed handling, strategy pause based only on closed-trade expectancy, and risk-reducing actions for open paper positions.
 - [x] Add tests for persistence, critical deterioration, broken feeds, stale exit quotes, malformed data and sample-size safeguards.
 - [x] Extend the headless virtual lab with nine adaptive position-management sequences and deterministic report output.\n- [x] Extend the headless virtual lab with nine adaptive position-management sequences and deterministic report output.
-- [ ] Connect real collector observations and fresh size-specific sell quotes to the controller; persist every decision with evidence and timestamps.
+- [x] Connect timestamped DEX market context (price/liquidity/rolling volume/transaction counters) plus dual-RPC feed health to a per-position adaptive controller; persist freeze/reduction/exit-review directives before local state mutation.\n- [ ] Connect validated on-chain pool reserves and fresh size-specific sell quotes; DEX Screener context alone must never authorize entries or exits.
 - [ ] Integrate controller output with paper-position lifecycle, partial fills, stop updates, and idempotent simulated exit execution.
 - [ ] Calibrate thresholds using walk-forward replay and report false exits, missed deteriorations and net results after costs.
 
@@ -103,7 +103,7 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 
 - [x] Add an authenticated `market:read` endpoint exposing recent decoded buy/sell flow and feed health without inventing price, liquidity, executable sell quotes, PnL, or provider quorum.
 - [ ] Add independent per-provider event evidence and transaction-level reconciliation before claiming provider consensus.
-- [ ] Add token price reconstruction, pool reserve/liquidity snapshots, and fresh size-specific sell quotes; validate against independent sources before feeding position controls.
+- [x] Add timestamped DEX Screener pair price/liquidity/rolling-volume snapshots for tokens discovered by the Solana collector, plus a bounded authenticated context endpoint.\n   - [ ] Add on-chain token price reconstruction and pool reserve/liquidity snapshots, then fresh size-specific sell quotes; validate against independent sources before using these fields for execution.
 
 - [x] Preserve each provider's decoded observation independently of canonical event deduplication; expose matching and mismatched source counts for token flow.
 - [ ] Add slot/fork reconciliation and provider gap backfill before using source agreement as a hard market-data confidence gate.
@@ -117,7 +117,7 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [x] Require confirmed bullish price structure with volume, organic buyer breadth, and a strategy cohort supported by fully closed net-of-cost trades. Unproven strategy remains watch-only; losing strategy is rejected.
 - [x] Enforce <=1% risk budget per paper entry and position/exposure caps. The engine returns an auditable paper-entry decision and estimated size; it does not submit a live transaction.
 - [x] Add 12 deterministic research-strategy lab scenarios and include them in the headless virtual lab and persistent lab daemon.
-- [ ] Connect the decision pipeline to the collector's real event/market snapshots with field-level provenance and timestamp freshness. Do not populate missing fields with synthetic values.
+- [x] Connect open-position regime monitoring to fresh timestamped market context; missing/stale context freezes new entries and is never filled with synthetic values.\n   - [ ] Connect the seven-stage entry evaluator to fully reconstructed real OHLCV, creator/holder/organic-demand evidence and quote/depth fields with field-level provenance.
 - [ ] Add historical replay dataset and wallet-cohort features with explicit sample size, realized net PnL, fees, priority fees and survivorship-bias controls.
 - [ ] Implement paper position lifecycle (partial fills, quote refresh, stop/exit simulation, idempotency, realized lot PnL) and feed adaptive controller decisions into it.
 - [ ] Calibrate the heuristic thresholds by time-based walk-forward testing and report net expectancy, profit factor, drawdown, confidence intervals, false positives and no-trade baseline.
@@ -185,7 +185,7 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [x] Wire a supervised Rust paper-runtime process into Compose with internal secret injection and restart policy; service performs mandatory restore and periodic reconciliation.\n- [x] Persist closed-trade net-edge outcomes from reconciled PostgreSQL fills, expose authenticated paginated history and rebuild the learner before the runtime reports ready.
 - [x] Persist account-level pause/freeze latch and audit reason through the authenticated boundary.\n- [ ] Persist every adaptive position directive and its quote/fill execution lifecycle.
 - [ ] Extend the current pool-restart and runtime-bootstrap tests into a real subprocess kill/restart plus lost-response/concurrent-supervisor chaos test.
-- [ ] Keep all execution paper-only; the current collector still lacks validated price/reserve reconstruction and fresh size-specific sell quotes. The supervisor intentionally creates no positions until this adapter exists.
+- [ ] Keep all execution paper-only; DEX Screener snapshots are context only. The collector still lacks validated on-chain reserve reconstruction, historical OHLCV and fresh size-specific sell quotes. The supervisor can persist review/reduction directives but intentionally never executes sells or creates positions.
 
 
 ## Adaptive learner comparative simulation
@@ -195,3 +195,12 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [x] Report PnL, expectancy, win rate, profit factor, drawdown, return on notional, candidate blocks, reduced-risk samples and validated samples.
 - [ ] Run the new CI tier and inspect published summaries before claiming measured improvement.
 - [ ] Repeat on timestamped mainnet replay with dead launches, provider gaps, realistic quote depth and size-dependent fees/slippage before drawing any profitability conclusion.
+
+## Mainnet observation integration (code complete; staging credentials required)
+- [x] Add bounded resumable dual-provider historical signature backfill with durable per-program cursors and raw-first transaction persistence.
+- [x] Add live DEX Screener snapshot observer for tokens discovered by the Solana collector, with batch polling, source payload retention and explicit source attribution.
+- [x] Add HMAC-authenticated Rust-to-collector market-context route; expose pair identity, snapshot freshness, price change, liquidity decline and independent RPC feed health.
+- [x] Connect per-position adaptive controllers to live market context; persist freeze, tighten-risk, reduce-exposure and exit-review directives idempotently before local state changes.
+- [ ] Provision two independent provider accounts, apply migrations in staging, run preflight and confirm actual RPC coverage/rate limits.
+- [ ] Collect timestamped on-chain pool reserves and historical OHLCV; validate against independent sources.
+- [ ] Implement fresh size-specific sell quotes and paper fill replay; do not infer executable depth from DEX Screener displayed liquidity.
