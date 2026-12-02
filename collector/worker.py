@@ -218,6 +218,10 @@ async def persist_decoded_event(
 
     async with pool.acquire() as conn:
         async with conn.transaction():
+            # Sequence IDs are allocated before commit in PostgreSQL. Serialize the
+            # small decoded-event write transaction so a later committed ID can
+            # never advance the API cursor past an earlier uncommitted event.
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984206)
             decoded = await conn.fetchrow(
                 """INSERT INTO collector_decoded_events
                    (signature,slot,event_index,program_id,instruction_name,relation,
