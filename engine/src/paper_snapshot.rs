@@ -170,6 +170,8 @@ pub struct MarketContextSnapshot {
     pub onchain_buyer_change_pct: Option<f64>,
     pub onchain_creator_sold_60s: Option<bool>,
     pub onchain_provider_agreement_coverage_pct: Option<f64>,
+    pub onchain_net_flow_ratio_pct: Option<f64>,
+    pub onchain_top_wallet_share_pct: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -297,6 +299,14 @@ pub fn parse_market_context(input: &str) -> Result<MarketContextSnapshot, String
     let onchain_creator_sold_60s = optional_boolean(root, "onchain_creator_sold_60s")?;
     let onchain_provider_agreement_coverage_pct =
         optional_number(root, "onchain_provider_agreement_coverage_pct")?;
+    let onchain_net_flow_ratio_pct = optional_number(root, "onchain_net_flow_ratio_pct")?;
+    let onchain_top_wallet_share_pct = optional_number(root, "onchain_top_wallet_share_pct")?;
+    if onchain_net_flow_ratio_pct.map(|v| !(-100.0..=100.0).contains(&v)).unwrap_or(false) {
+        return Err("market_context_net_flow_ratio_out_of_range".into());
+    }
+    if onchain_top_wallet_share_pct.map(|v| !(0.0..=100.0).contains(&v)).unwrap_or(false) {
+        return Err("market_context_top_wallet_share_out_of_range".into());
+    }
     if liquidity_drop_pct.map(|v| !(0.0..=100.0).contains(&v)).unwrap_or(false) {
         return Err("market_context_liquidity_drop_out_of_range".into());
     }
@@ -314,7 +324,8 @@ pub fn parse_market_context(input: &str) -> Result<MarketContextSnapshot, String
         feed_healthy, market_data_fresh, price_change_pct, liquidity_drop_pct,
         onchain_evidence_fresh, onchain_event_count_5m, onchain_unique_buyers_30s,
         onchain_unique_sellers_30s, onchain_buyer_change_pct, onchain_creator_sold_60s,
-        onchain_provider_agreement_coverage_pct,
+        onchain_provider_agreement_coverage_pct, onchain_net_flow_ratio_pct,
+        onchain_top_wallet_share_pct,
     })
 }
 
