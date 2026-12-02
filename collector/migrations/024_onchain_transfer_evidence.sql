@@ -23,5 +23,15 @@ CREATE INDEX IF NOT EXISTS collector_transfer_observations_destination_time_idx
   ON collector_transfer_observations(destination_wallet,observed_at DESC);
 
 ALTER TABLE collector_wallet_funding_links
+  ADD COLUMN IF NOT EXISTS event_index INTEGER NOT NULL DEFAULT 0 CHECK (event_index >= 0);
+ALTER TABLE collector_wallet_funding_links
+  ADD COLUMN IF NOT EXISTS program_id TEXT NOT NULL DEFAULT 'legacy:unknown';
+ALTER TABLE collector_wallet_funding_links
+  DROP CONSTRAINT IF EXISTS collector_wallet_funding_links_pkey;
+ALTER TABLE collector_wallet_funding_links
+  ADD CONSTRAINT collector_wallet_funding_links_pkey
+  PRIMARY KEY(signature,event_index,program_id,source_wallet,destination_wallet,asset_mint,transfer_kind);
+
+ALTER TABLE collector_wallet_funding_links
   ADD COLUMN IF NOT EXISTS provider_agreement_count SMALLINT NOT NULL DEFAULT 1
   CHECK (provider_agreement_count BETWEEN 1 AND 2);
