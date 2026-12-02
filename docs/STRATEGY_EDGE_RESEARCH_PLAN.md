@@ -224,3 +224,12 @@ The strategy improvement project is complete only when an independently reproduc
 ### Capital-flow integration milestone
 
 The market-context API sources buyer/seller breadth and momentum from the dual-provider, quote-reconciled capital-flow ledger and now also exports net quote-flow ratio and top-wallet share within one quote-asset/decimals pair. These features flow through the Rust paper client and supervisor into adaptive position risk; negative net flow plus weakening price can classify distribution, freeze entries and tighten risk with hysteresis. Direct SOL/SPL/Token-2022 transfer evidence is now persisted per provider, and only exact two-provider matches become funding links exposed through bounded wallet funding paths. `strategy_runtime.rs` exposes a freshness/quorum-gated candidate-flow adapter, but a dedicated candidate feed/worker still needs to call it and persist versioned feature vectors. Do not treat open-position supervision as candidate discovery or entry execution.
+
+
+### Connected on-chain candidate gate and profit feedback
+
+- The persisted Rust paper-entry path now retrieves live collector market context at candidate entry and applies the dual-provider flow gate before a paper position can be written.
+- The entry decision and strategy observation retain the exact on-chain evidence snapshot (freshness, provider coverage, buyers/sellers, creator sale, quote-flow ratio, top-wallet concentration and price change).
+- Migration 025 adds immutable, per-position profit scores after final close. Score = round(50 + 50 × tanh(net_return_fraction / 0.05)); 50 is break-even. It is derived from reconciled net PnL and original entry notional after costs.
+- The Rust learner recomputes and validates the score from restored net returns, exposes mean score diagnostics, and continues to use chronological HAC net-return evidence as the primary promotion gate.
+- Remaining gap: autonomous candidate discovery and complete, verified StrategyInput construction; the entry gate is connected but does not fabricate unavailable authority/holder/creator/executable-quote fields.
