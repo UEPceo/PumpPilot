@@ -120,10 +120,18 @@ async def claim_next_pair(pool: asyncpg.Pool) -> tuple[str, str] | None:
                             max(p.opened_at) AS relevance
                      FROM paper_positions p
                      JOIN LATERAL (
-                       SELECT pair_address FROM collector_market_snapshots s
-                       WHERE s.token_mint=p.mint AND s.target_is_base=TRUE
-                         AND s.price_usd>0 AND s.liquidity_usd>0
-                       ORDER BY s.observed_at DESC,s.liquidity_usd DESC LIMIT 1
+                       SELECT pair_address FROM (
+                         SELECT s.pair_address,s.liquidity_usd,s.observed_at,
+                                row_number() OVER (PARTITION BY s.pair_address
+                                  ORDER BY s.observed_at DESC) AS rn
+                         FROM collector_market_snapshots s
+                         WHERE s.token_mint=p.mint AND s.target_is_base=TRUE
+                           AND s.price_usd>0 AND s.liquidity_usd>0
+                           AND s.observed_at>=now()-interval '30 minutes'
+                       ) latest
+                       WHERE rn=1
+                       ORDER BY liquidity_usd DESC NULLS LAST,observed_at DESC
+                       LIMIT 1
                      ) s ON TRUE
                      WHERE p.status='open'
                      GROUP BY p.mint,s.pair_address
@@ -133,10 +141,18 @@ async def claim_next_pair(pool: asyncpg.Pool) -> tuple[str, str] | None:
                             max(d.observed_at) AS relevance
                      FROM paper_decisions d
                      JOIN LATERAL (
-                       SELECT pair_address FROM collector_market_snapshots s
-                       WHERE s.token_mint=d.mint AND s.target_is_base=TRUE
-                         AND s.price_usd>0 AND s.liquidity_usd>0
-                       ORDER BY s.observed_at DESC,s.liquidity_usd DESC LIMIT 1
+                       SELECT pair_address FROM (
+                         SELECT s.pair_address,s.liquidity_usd,s.observed_at,
+                                row_number() OVER (PARTITION BY s.pair_address
+                                  ORDER BY s.observed_at DESC) AS rn
+                         FROM collector_market_snapshots s
+                         WHERE s.token_mint=d.mint AND s.target_is_base=TRUE
+                           AND s.price_usd>0 AND s.liquidity_usd>0
+                           AND s.observed_at>=now()-interval '30 minutes'
+                       ) latest
+                       WHERE rn=1
+                       ORDER BY liquidity_usd DESC NULLS LAST,observed_at DESC
+                       LIMIT 1
                      ) s ON TRUE
                      WHERE d.observed_at >= now()-interval '24 hours'
                      GROUP BY d.mint,s.pair_address,d.action
