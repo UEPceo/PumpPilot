@@ -47,7 +47,7 @@ Migration files are in `collector/migrations/`. `collector/migrate.py` records e
 - No live data connection has been exercised in this repository CI. Tests are deterministic and offline.
 - The worker uses confirmed commitment, not processed commitment, and is an observer only.
 - It does not yet backfill authoritative block coverage, reconcile forks automatically, calculate token balance deltas, price fees, obtain sell quotes or execute paper orders.
-- The authenticated Android graph query/fanout API and lab session relay are not implemented.
+- The authenticated graph query/stream API and consented lab session relay are implemented; Android client integration is tracked separately.
 - No transaction signing, wallet custody or live trading exists.
 
 
@@ -80,3 +80,7 @@ The compose API port is bound to `127.0.0.1:8080`; place a TLS-terminating rever
 
 ### Integration boundary
 PR #10 wires the Android app to one-time pairing, Android Keystore-backed refresh-token storage, graph neighborhood snapshots, authenticated WSS graph streaming and explicitly consented lab telemetry. The app has not yet been tested against a deployed production endpoint; configure HTTPS/WSS, PostgreSQL and provider credentials in staging before connecting. ChatGPT cannot autonomously attach to a user's phone or maintain an unattended WSS session; session exports or an explicitly connected integration remain necessary for analysis in ChatGPT.
+
+
+### Graph stream cursor correctness
+PostgreSQL sequence values are allocated before transaction commit, so a plain `MAX(id)` cursor can skip a lower uncommitted row if a higher ID commits first. The collector therefore takes transaction-scoped advisory lock `731984206` before inserting decoded events. This makes event ID allocation and commit order consistent for this single-writer path, allowing the API to replay safely from a cursor. The trade-off is serialized decoded-event persistence; before increasing ingestion throughput, replace this with a commit-ordered outbox/logical-decoding design and preserve the cursor guarantee.
