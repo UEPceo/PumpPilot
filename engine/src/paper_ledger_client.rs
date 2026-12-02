@@ -44,7 +44,7 @@ impl PaperLedgerClient {
         }
         let authority = base_url.strip_prefix("http://")
             .ok_or_else(|| PaperLedgerClientError("internal runtime URL must use private-network http://".into()))?;
-        if authority.is_empty() || authority.contains(['/', '?', '#', '@']) {
+        if authority.is_empty() || authority.chars().any(|ch| matches!(ch, '/' | '?' | '#' | '@')) {
             return Err(PaperLedgerClientError("invalid internal runtime authority".into()));
         }
         let (host, port) = match authority.rsplit_once(':') {
@@ -159,7 +159,11 @@ impl PaperLedgerClient {
         if account_id.is_empty() || account_id.len() > 64 {
             return Err(PaperLedgerClientError("invalid paper account id".into()));
         }
-        let path = format!("/internal/v1/paper/accounts/{}/snapshot", escape_path_segment(account_id));
+        let safe_id = escape_path_segment(account_id);
+        if safe_id != account_id {
+            return Err(PaperLedgerClientError("invalid paper account id".into()));
+        }
+        let path = format!("/internal/v1/paper/accounts/{}/snapshot", safe_id);
         self.send("GET", &path, b"")
     }
 
@@ -378,7 +382,21 @@ mod tests {
         let server = thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             let mut received = Vec::new();
-            socket.read_to_end(&mut received).unwrap();
+            let mut chunk = [0u8; 512];
+            loop {
+                let count = socket.read(&mut chunk).unwrap();
+                if count == 0 { break; }
+                received.extend_from_slice(&chunk[..count]);
+                if let Some(split) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let header = String::from_utf8_lossy(&received[..split]);
+                    let length = header.lines()
+                        .find(|line| line.to_ascii_lowercase().starts_with("content-length:"))
+                        .and_then(|line| line.split_once(':'))
+                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if received.len() >= split + 4 + length { break; }
+                }
+            }
             let text = String::from_utf8_lossy(&received);
             assert!(text.contains("GET /internal/v1/paper/accounts/account-1/snapshot HTTP/1.1"));
             assert!(text.contains("X-PumpPilot-Signature: "));
