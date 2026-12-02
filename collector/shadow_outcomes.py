@@ -112,7 +112,17 @@ async def label_matured_observations(pool, *, limit: int = 200) -> int:
             await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984210)
             observations = await conn.fetch(
                 """SELECT o.account_id,o.observation_id,o.mint,o.action,o.score,
-                          o.evidence,o.observed_at_ms
+                          o.evidence,o.observed_at_ms,
+                          ARRAY(
+                            SELECT h.seconds FROM unnest(ARRAY[300,900,3600]::int[]) h(seconds)
+                            WHERE o.observed_at_ms <= $2 - (h.seconds+120)*1000
+                              AND NOT EXISTS (
+                                SELECT 1 FROM paper_strategy_shadow_outcomes x
+                                WHERE x.account_id=o.account_id
+                                  AND x.observation_id=o.observation_id
+                                  AND x.horizon_seconds=h.seconds
+                              )
+                          ) AS missing_horizons
                    FROM paper_strategy_observations o
                    WHERE o.observed_at_ms <= $1
                      AND EXISTS (
@@ -143,42 +153,34 @@ async def label_matured_observations(pool, *, limit: int = 200) -> int:
                 observed_at = datetime.fromtimestamp(
                     observation["observed_at_ms"] / 1000, tz=timezone.utc
                 )
-                for horizon in HORIZONS_SECONDS:
-                    if observed_at + timedelta(seconds=horizon + ENDPOINT_GRACE_SECONDS) > now:
+                entry = await conn.fetchrow(
+                    """SELECT snapshot_id,pair_address,price_usd,observed_at
+                       FROM collector_market_snapshots
+                       WHERE token_mint=$1 AND target_is_base=TRUE
+                         AND price_usd>0 AND liquidity_usd>0
+                         AND observed_at >= $2
+                         AND observed_at <= $2 + interval '120 seconds'
+                       ORDER BY observed_at ASC,liquidity_usd DESC
+                       LIMIT 1""",
+                    observation["mint"], observed_at,
+                )
+                if entry is None:
+                    continue
+                rows = await conn.fetch(
+                    """SELECT snapshot_id,pair_address,price_usd,observed_at
+                       FROM collector_market_snapshots
+                       WHERE token_mint=$1 AND pair_address=$2 AND target_is_base=TRUE
+                         AND price_usd>0 AND liquidity_usd>0
+                         AND observed_at >= $3
+                         AND observed_at <= $3 + interval '3720 seconds'
+                       ORDER BY observed_at ASC,snapshot_id ASC""",
+                    observation["mint"], entry["pair_address"], entry["observed_at"],
+                )
+                snapshot_path = [dict(row) for row in rows]
+                for horizon in observation["missing_horizons"]:
+                    if horizon not in HORIZONS_SECONDS:
                         continue
-                    exists = await conn.fetchval(
-                        """SELECT EXISTS(SELECT 1 FROM paper_strategy_shadow_outcomes
-                           WHERE account_id=$1 AND observation_id=$2 AND horizon_seconds=$3)""",
-                        observation["account_id"], observation["observation_id"], horizon,
-                    )
-                    if exists:
-                        continue
-                    entry = await conn.fetchrow(
-                        """SELECT snapshot_id,pair_address,price_usd,observed_at
-                           FROM collector_market_snapshots
-                           WHERE token_mint=$1 AND target_is_base=TRUE
-                             AND price_usd>0 AND liquidity_usd>0
-                             AND observed_at >= $2
-                             AND observed_at <= $2 + interval '120 seconds'
-                           ORDER BY observed_at ASC,liquidity_usd DESC
-                           LIMIT 1""",
-                        observation["mint"], observed_at,
-                    )
-                    if entry is None:
-                        continue
-                    rows = await conn.fetch(
-                        """SELECT snapshot_id,pair_address,price_usd,observed_at
-                           FROM collector_market_snapshots
-                           WHERE token_mint=$1 AND pair_address=$2 AND target_is_base=TRUE
-                             AND price_usd>0 AND liquidity_usd>0
-                             AND observed_at >= $3
-                             AND observed_at <= $3 + ($4::int * interval '1 second')
-                                                   + interval '120 seconds'
-                           ORDER BY observed_at ASC,snapshot_id ASC""",
-                        observation["mint"], entry["pair_address"], entry["observed_at"],
-                        horizon,
-                    )
-                    label = build_shadow_label(dict(observation), [dict(row) for row in rows], horizon)
+                    label = build_shadow_label(dict(observation), snapshot_path, horizon)
                     if label is None:
                         continue
                     await conn.execute(
