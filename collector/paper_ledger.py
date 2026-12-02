@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from uuid import UUID
 
@@ -45,6 +46,16 @@ def _number(
     if (number < 0 and not allow_negative) or (number == 0 and not allow_zero):
         raise ValueError(f"{field}_out_of_range")
     return str(value)
+
+
+def _decimal(value: Any, field: str) -> Decimal:
+    try:
+        result = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        raise ValueError(f"{field}_invalid") from None
+    if not result.is_finite():
+        raise ValueError(f"{field}_not_finite")
+    return result
 
 
 def _json(value: dict[str, Any]) -> str:
@@ -120,6 +131,11 @@ async def record_entry(
     _number(position.get("remaining_token_quantity"), "remaining_token_quantity")
     _number(position.get("remaining_cost_basis_sol"), "remaining_cost_basis_sol", allow_zero=True)
     _number(position.get("realized_net_pnl_sol", 0), "realized_net_pnl_sol", allow_zero=True, allow_negative=True)
+    if (_decimal(position["remaining_token_quantity"], "remaining_token_quantity")
+            != _decimal(fill["token_quantity"], "token_quantity")
+            or _decimal(position["remaining_cost_basis_sol"], "remaining_cost_basis_sol")
+            != _decimal(fill["filled_size_sol"], "filled_size_sol") + _decimal(fill["fee_sol"], "fee_sol")):
+        raise ValueError("entry_position_does_not_match_fill")
     fingerprint = _fingerprint(account_id, request)
     observed_at = observed_at or datetime.now(timezone.utc)
     position_id = position.get("position_id")
@@ -222,12 +238,30 @@ async def record_exit(
             if replay is not None:
                 return replay
             current = await conn.fetchrow(
-                """SELECT account_id,status FROM paper_positions
-                   WHERE position_id=$1 FOR UPDATE""",
+                """SELECT account_id,status,remaining_token_quantity,
+                          remaining_cost_basis_sol,realized_net_pnl_sol
+                   FROM paper_positions WHERE position_id=$1 FOR UPDATE""",
                 position_id,
             )
             if current is None or current["account_id"] != account_id or current["status"] != "open":
                 raise PaperAccountUnavailable("paper_position_unavailable")
+            current_qty = _decimal(current["remaining_token_quantity"], "current_quantity")
+            current_basis = _decimal(current["remaining_cost_basis_sol"], "current_cost_basis")
+            current_pnl = _decimal(current["realized_net_pnl_sol"], "current_realized_net_pnl")
+            sold_qty = _decimal(fill["token_quantity"], "token_quantity")
+            if sold_qty <= 0 or sold_qty > current_qty:
+                raise ValueError("exit_fill_exceeds_open_quantity")
+            expected_qty = current_qty - sold_qty
+            expected_basis = (current_basis * expected_qty / current_qty) if current_qty else Decimal("0")
+            expected_pnl = current_pnl + _decimal(fill["realized_net_pnl_sol"], "realized_net_pnl_sol")
+            actual_qty = _decimal(position["remaining_token_quantity"], "remaining_token_quantity")
+            actual_basis = _decimal(position["remaining_cost_basis_sol"], "remaining_cost_basis_sol")
+            actual_pnl = _decimal(position["realized_net_pnl_sol"], "realized_net_pnl_sol")
+            if (abs(actual_qty - expected_qty) > Decimal("0.000000000001")
+                    or abs(actual_basis - expected_basis) > Decimal("0.000000000001")
+                    or actual_pnl != expected_pnl
+                    or closed != (expected_qty == 0)):
+                raise ValueError("exit_position_does_not_reconcile_to_fill")
             await conn.execute(
                 """UPDATE paper_positions SET status=$2,remaining_token_quantity=$3,
                    remaining_cost_basis_sol=$4,realized_net_pnl_sol=$5,
