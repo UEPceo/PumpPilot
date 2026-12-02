@@ -473,6 +473,44 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Decimal(pnl), Decimal("-0.030"))
 
 
+    async def test_closed_trade_persists_indicator_vector_for_adaptive_learning(self):
+        payload = self.entry_payload("paper-indicator-learning-009")
+        payload["evidence"]["adaptive_edge"] = {"regime": 1, "setup": 7}
+        payload["evidence"]["indicator_intelligence"] = {
+            "version": 1, "regime": 1, "alignment": 0,
+            "bullish_votes": 9, "bearish_votes": 1,
+            "conflict_ratio": 0.1, "trend_strength": 0.4,
+            "volatility_ratio": 1.1, "values": [0.25] * 16,
+        }
+        await self.persist_entry(payload)
+        await record_exit(
+            self.pool, account_id=self.account_id,
+            position_id=payload["position"]["position_id"],
+            request={"idempotency_key": "paper-indicator-learning-009:exit"},
+            fill={
+                "filled_size_sol": "0.05", "token_quantity": "0.0398",
+                "effective_price": "1.30", "fee_sol": "0.00005",
+                "slippage_fraction": "0.004", "realized_net_pnl_sol": "0.001",
+            },
+            position={
+                "remaining_token_quantity": "0", "remaining_cost_basis_sol": "0",
+                "realized_net_pnl_sol": "0.001", "closed": True,
+            },
+        )
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT regime,setup,indicator_features FROM paper_edge_outcomes WHERE position_id=$1",
+                payload["position"]["position_id"],
+            )
+        self.assertEqual(row["regime"], 1)
+        self.assertEqual(row["setup"], 7)
+        features = row["indicator_features"]
+        if isinstance(features, str):
+            features = json.loads(features)
+        self.assertEqual(features["version"], 1)
+        self.assertEqual(len(features["values"]), 16)
+        self.assertEqual(features["values"], [0.25] * 16)
+
     async def test_partial_position_recovers_after_pool_restart(self):
         payload = self.entry_payload("paper-restart-partial-005")
         await self.persist_entry(payload)
