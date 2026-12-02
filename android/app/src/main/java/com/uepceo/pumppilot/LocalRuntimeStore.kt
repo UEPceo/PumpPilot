@@ -669,20 +669,3 @@ data class StrategyDecision(
 
 data class ProviderQuorumRecord(val signature: String, val primarySlot: Long?, val secondarySlot: Long?, val conflict: Boolean)
 data class BackfillCursor(val providerId: String, val programId: String, val signature: String, val slot: Long)
-
-
-data class ProviderEventQuorumSnapshot(
-    val signature: String,
-    val primarySlot: Long?,
-    val secondarySlot: Long?,
-    val conflict: Boolean,
-) {
-    val matched: Boolean get() = !conflict && primarySlot != null && primarySlot == secondarySlot
-}
-
-data class FeedBackfillCursor(
-    val providerId: String,
-    val programId: String,
-    val signature: String,
-    val slot: Long,
-)
