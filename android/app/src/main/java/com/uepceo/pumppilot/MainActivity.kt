@@ -151,6 +151,8 @@ fun PumpPilotScreen() {
     var pumpfunReadStatus by remember { mutableStateOf("Wallet no vinculada") }
     var pumpfunWalletLabel by remember { mutableStateOf("") }
     var pumpfunReadAt by remember { mutableStateOf("") }
+    var turnkeyWalletStatus by remember { mutableStateOf("Turnkey sin configurar") }
+    var turnkeyWalletLabel by remember { mutableStateOf("") }
 
     LaunchedEffect(brainExpanded, accessToken) {
         val token = accessToken
@@ -196,6 +198,18 @@ fun PumpPilotScreen() {
                     } ?: ""
                     pumpfunReadAt = pumpfun?.optLong("fetched_at_ms", 0L)?.takeIf { it > 0L }?.let {
                         java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date(it))
+                    } ?: ""
+                    val turnkey = telemetry.optJSONObject("turnkey_wallet")
+                    turnkeyWalletStatus = when (turnkey?.optString("status")) {
+                        "connected" -> "Turnkey conectado · firma deshabilitada"
+                        "not_configured" -> "Turnkey pendiente de configuración"
+                        "signer_dependency_missing" -> "Falta dependencia del firmante"
+                        "preflight_timeout" -> "Turnkey: tiempo de espera agotado"
+                        "unavailable_or_key_mismatch" -> "Turnkey: wallet o credenciales no verificadas"
+                        else -> "Turnkey: preflight no disponible"
+                    }
+                    turnkeyWalletLabel = turnkey?.optString("wallet_public_key", "")?.let {
+                        if (it.length > 12) it.take(6) + "…" + it.takeLast(4) else it
                     } ?: ""
                 } catch (_: Exception) {
                     brainHealth = "Telemetría no disponible"
@@ -577,6 +591,8 @@ fun PumpPilotScreen() {
                     pumpfunReadStatus = pumpfunReadStatus,
                     pumpfunWalletLabel = pumpfunWalletLabel,
                     pumpfunReadAt = pumpfunReadAt,
+                    turnkeyWalletStatus = turnkeyWalletStatus,
+                    turnkeyWalletLabel = turnkeyWalletLabel,
                 )
             }
         }
@@ -605,6 +621,8 @@ private fun BrainConsole(
     pumpfunReadStatus: String,
     pumpfunWalletLabel: String,
     pumpfunReadAt: String,
+    turnkeyWalletStatus: String,
+    turnkeyWalletLabel: String,
 ) {
     PanelCard {
         Row(
@@ -632,6 +650,9 @@ private fun BrainConsole(
             Text("PUMP.FUN · SOLO LECTURA", color=Cyan, style=MaterialTheme.typography.labelSmall)
             Text(pumpfunReadStatus + if(pumpfunReadAt.isNotBlank()) " · " + pumpfunReadAt else "", color=Muted, fontSize=12.sp)
             if(pumpfunWalletLabel.isNotBlank()) Text("Wallet verificada: "+pumpfunWalletLabel, color=Muted, fontSize=11.sp)
+            Text("WALLET OPERATIVA · TURNKEY", color=Cyan, style=MaterialTheme.typography.labelSmall)
+            Text(turnkeyWalletStatus, color=Muted, fontSize=12.sp)
+            if(turnkeyWalletLabel.isNotBlank()) Text("Wallet del bot: "+turnkeyWalletLabel, color=Muted, fontSize=11.sp)
             if(actions.isNotEmpty()) {
                 Text("ÚLTIMAS DECISIONES DEL MOTOR", color=Cyan, style=MaterialTheme.typography.labelSmall)
                 actions.forEach { Text(it, color=Muted, fontSize=11.sp) }
