@@ -88,3 +88,7 @@ PostgreSQL sequence values are allocated before transaction commit, so a plain `
 
 ### Idle-session revocation
 The lab WSS receiver must not rely on client messages to revalidate credentials: an idle socket is also reauthenticated on a 30-second timeout. A revoked/expired session receives an error and is closed. Disconnect cleanup marks the consented lab session ended, including process-loss and network-loss cases. The Android revoke action explicitly ends any active lab session and closes its socket before revoking the device refresh token.
+
+
+### Wallet balance ledger API semantics
+The ledger endpoint is an evidence view, not a performance report. Token and quote amounts are owner-level net transaction deltas from pre/post balances and can include unrelated transfers or other instructions in the same transaction. Native SOL deltas can include rent and unrelated transfers. Transaction fee fields do not decompose priority fees. Missing/ambiguous values stay null. Do not derive instruction-level execution price, cost basis, realized/unrealized PnL, win rate or strategy edge from these rows without instruction-level attribution, transfer/rent accounting, and independently validated fixtures.
