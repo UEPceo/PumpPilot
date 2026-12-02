@@ -1,0 +1,85 @@
+from __future__ import annotations
+
+import unittest
+from datetime import datetime, timedelta, timezone
+
+from collector.onchain_flows import aggregate_token_flows, classify_flow_regime, trace_funding_paths
+
+WSOL = "So11111111111111111111111111111111111111112"
+
+
+def event(signature: str, index: int, wallet: str, relation: str, delta: int, *, mint: str = WSOL):
+    return {
+        "signature": signature, "event_index": index, "program_id": "pump-program",
+        "actor_wallet": wallet, "relation": relation, "quote_mint": mint,
+        "quote_delta_raw": -delta if relation == "bought" else delta,
+        "quote_decimals": 9, "balance_status": "complete",
+        "direction_consistent": True, "quote_direction_consistent": True,
+        "quote_delta_attribution": "owner_net_transaction_delta_not_instruction_amount",
+    }
+
+
+class OnchainFlowsTests(unittest.TestCase):
+    def test_aggregates_reconciled_buy_and_sell_quote_flows(self):
+        report = aggregate_token_flows([
+            event("buy-1", 0, "wallet-a", "bought", 2_000_000_000),
+            event("buy-2", 0, "wallet-b", "bought", 1_000_000_000),
+            event("sell-1", 0, "wallet-c", "sold", 500_000_000),
+        ])
+        pair = report["pairs"][0]
+        self.assertEqual(pair["buy_quote_raw"], "3000000000")
+        self.assertEqual(pair["sell_quote_raw"], "500000000")
+        self.assertEqual(pair["net_quote_raw"], "2500000000")
+        self.assertEqual(pair["unique_buyers"], 2)
+        self.assertEqual(pair["unique_sellers"], 1)
+        self.assertFalse(report["native_sol_lamport_deltas_used_as_swap_notional"])
+
+    def test_excludes_multiple_swaps_in_one_wallet_transaction(self):
+        report = aggregate_token_flows([
+            event("multi", 0, "wallet-a", "bought", 2_000_000_000),
+            event("multi", 1, "wallet-a", "bought", 1_000_000_000),
+        ])
+        self.assertEqual(report["pairs"], [])
+        self.assertEqual(report["excluded_event_count"], 2)
+        self.assertEqual(report["exclusion_reasons"]["multiple_same_actor_swaps_in_transaction"], 2)
+
+    def test_excludes_unreconciled_and_unknown_quote_assets(self):
+        bad = event("bad", 0, "wallet-a", "bought", 10)
+        bad["balance_status"] = "quote_delta_ambiguous"
+        unknown = event("unknown", 0, "wallet-b", "sold", 10, mint="unknown")
+        report = aggregate_token_flows([bad, unknown])
+        self.assertEqual(report["pairs"], [])
+        self.assertEqual(report["excluded_event_count"], 2)
+
+    def test_deduplicates_same_instruction(self):
+        row = event("same", 0, "wallet-a", "bought", 100)
+        report = aggregate_token_flows([row, dict(row)])
+        self.assertEqual(report["pairs"][0]["reconciled_event_count"], 1)
+
+    def test_flow_regime_does_not_ignore_concentration(self):
+        self.assertEqual(
+            classify_flow_regime(100, 50, 8, 2, __import__("decimal").Decimal("0.7")),
+            "positive_net_flow_concentrated",
+        )
+        self.assertEqual(
+            classify_flow_regime(-100, 50, 1, 8, None),
+            "negative_net_flow_distribution",
+        )
+
+    def test_funding_trace_is_bounded_and_cycle_safe(self):
+        now = datetime.now(timezone.utc)
+        transfers = [
+            {"source_wallet": "a", "destination_wallet": "b", "evidence_status": "direct_transfer", "observed_at": now.isoformat()},
+            {"source_wallet": "b", "destination_wallet": "c", "evidence_status": "direct_transfer", "observed_at": now.isoformat()},
+            {"source_wallet": "c", "destination_wallet": "a", "evidence_status": "direct_transfer", "observed_at": now.isoformat()},
+            {"source_wallet": "a", "destination_wallet": "d", "evidence_status": "associated_account_inference", "observed_at": now.isoformat()},
+        ]
+        result = trace_funding_paths(transfers, "a", max_hops=3)
+        paths = result["paths"]
+        self.assertTrue(any(path["wallet_path"] == ["a", "b", "c"] for path in paths))
+        self.assertFalse(any(path["wallet_path"][-1] == "a" for path in paths))
+        self.assertFalse(any(path["wallet_path"] == ["a", "d"] for path in paths))
+
+
+if __name__ == "__main__":
+    unittest.main()
