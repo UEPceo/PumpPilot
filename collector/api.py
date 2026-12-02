@@ -338,9 +338,8 @@ async def wallet_funding_paths(request: web.Request) -> web.Response:
                WHERE provider_agreement_count=2
                  AND observed_at >= now()-($1::int * interval '1 second')
                  AND observed_at <= now()
-                 AND (source_wallet=$2 OR destination_wallet=$2)
-               ORDER BY observed_at DESC LIMIT 1000""",
-            max_age_seconds, wallet,
+               ORDER BY observed_at DESC LIMIT 5000""",
+            max_age_seconds,
         )
     from .onchain_flows import trace_funding_paths
     transfers = [dict(row) for row in rows]
