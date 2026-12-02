@@ -187,49 +187,41 @@ def simulate_tier(
     base_slippage_bps: Decimal = D("20"),
     impact_multiplier: Decimal = D("0.25"),
     max_slippage_bps: Decimal = D("500"),
+    max_open_positions: int = 5,
+    max_single_position_fraction: Decimal = D("0.10"),
+    max_aggregate_exposure_fraction: Decimal = D("0.60"),
+    reserve_fraction: Decimal = D("0.30"),
 ) -> dict:
-    balance = starting_balance_usd
-    peak = balance
+    cash = starting_balance_usd
+    peak = starting_balance_usd
     max_drawdown = D(0)
     gross_profit = D(0)
     gross_loss = D(0)
     wins = losses = 0
     total_notional = D(0)
     records = []
-    previous_exit: datetime | None = None
-    skipped_overlap = 0
+    active: list[dict] = []
+    skipped_open_limit = skipped_exposure = skipped_reserve = skipped_same_mint = 0
+    max_open_observed = 0
     fee_fraction = fee_bps / D(10000)
 
-    for candidate in candidates:
-        if len(records) >= transactions:
-            break
-        if previous_exit is not None and candidate.entry_at < previous_exit:
-            skipped_overlap += 1
-            continue
-        notional = balance * position_fraction
-        if notional <= 0 or notional * (D(1) + fee_fraction) > balance:
-            break
-        entry_impact = min(max_slippage_bps, base_slippage_bps
-                           + notional / candidate.entry_liquidity * D(10000) * impact_multiplier)
-        exit_impact = min(max_slippage_bps, base_slippage_bps
-                          + notional / candidate.exit_liquidity * D(10000) * impact_multiplier)
-        entry_slip = entry_impact / D(10000)
-        exit_slip = exit_impact / D(10000)
-        entry_fee = notional * fee_fraction
-        token_quantity = notional / (candidate.entry_price * (D(1) + entry_slip))
-        gross_exit = token_quantity * candidate.exit_price * (D(1) - exit_slip)
-        exit_fee = gross_exit * fee_fraction
-        net_pnl = gross_exit - exit_fee - notional - entry_fee
-        balance += net_pnl
-        total_notional += notional
+    def equity_now() -> Decimal:
+        return cash + sum((p["committed_cost"] for p in active), D(0))
+
+    def settle(position: dict) -> None:
+        nonlocal cash, peak, max_drawdown, gross_profit, gross_loss, wins, losses
+        cash += position["net_exit_proceeds"]
+        net_pnl = position["net_pnl"]
         if net_pnl >= 0:
             wins += 1
             gross_profit += net_pnl
         else:
             losses += 1
             gross_loss += -net_pnl
-        peak = max(peak, balance)
-        max_drawdown = max(max_drawdown, peak - balance)
+        equity = equity_now()
+        peak = max(peak, equity)
+        max_drawdown = max(max_drawdown, peak - equity)
+        candidate = position["candidate"]
         records.append({
             "sequence": len(records) + 1,
             "entry_snapshot_id": candidate.entry_snapshot_id,
@@ -245,28 +237,78 @@ def simulate_tier(
             "onchain_unique_sellers_30s": candidate.unique_sellers_30s,
             "onchain_provider_agreement_coverage_pct": str(candidate.provider_agreement_coverage_pct) if candidate.provider_agreement_coverage_pct is not None else None,
             "onchain_creator_sold_60s": candidate.creator_sold_60s,
-            "notional_usd": str(notional),
-            "entry_fee_usd": str(entry_fee),
-            "exit_fee_usd": str(exit_fee),
-            "entry_slippage_bps_estimated": str(entry_impact),
-            "exit_slippage_bps_estimated": str(exit_impact),
+            "notional_usd": str(position["notional"]),
+            "entry_fee_usd": str(position["entry_fee"]),
+            "exit_fee_usd": str(position["exit_fee"]),
+            "entry_slippage_bps_estimated": str(position["entry_impact"]),
+            "exit_slippage_bps_estimated": str(position["exit_impact"]),
             "net_pnl_usd": str(net_pnl),
-            "balance_after_usd": str(balance),
+            "balance_after_usd": str(cash),
             "market_data_source": "persisted_dexscreener_snapshots",
             "execution_quote": False,
         })
-        previous_exit = candidate.exit_at
 
+    for candidate in candidates:
+        due = sorted((p for p in active if p["candidate"].exit_at <= candidate.entry_at),
+                     key=lambda p: (p["candidate"].exit_at, p["candidate"].mint))
+        for position in due:
+            settle(position)
+            active.remove(position)
+        if len(records) + len(active) >= transactions:
+            break
+        if len(active) >= max_open_positions:
+            skipped_open_limit += 1
+            continue
+        if any(p["candidate"].mint == candidate.mint for p in active):
+            skipped_same_mint += 1
+            continue
+        equity = equity_now()
+        open_exposure = sum((p["committed_cost"] for p in active), D(0))
+        notional = equity * position_fraction
+        entry_fee = notional * fee_fraction
+        committed_cost = notional + entry_fee
+        if committed_cost > equity * max_single_position_fraction:
+            skipped_exposure += 1
+            continue
+        if open_exposure + committed_cost > equity * max_aggregate_exposure_fraction:
+            skipped_exposure += 1
+            continue
+        if cash - committed_cost < equity * reserve_fraction:
+            skipped_reserve += 1
+            continue
+        entry_impact = min(max_slippage_bps, base_slippage_bps
+                           + notional / candidate.entry_liquidity * D(10000) * impact_multiplier)
+        exit_impact = min(max_slippage_bps, base_slippage_bps
+                          + notional / candidate.exit_liquidity * D(10000) * impact_multiplier)
+        entry_slip = entry_impact / D(10000)
+        exit_slip = exit_impact / D(10000)
+        token_quantity = notional / (candidate.entry_price * (D(1) + entry_slip))
+        gross_exit = token_quantity * candidate.exit_price * (D(1) - exit_slip)
+        exit_fee = gross_exit * fee_fraction
+        net_exit_proceeds = gross_exit - exit_fee
+        net_pnl = net_exit_proceeds - committed_cost
+        cash -= committed_cost
+        total_notional += notional
+        active.append({
+            "candidate": candidate, "notional": notional, "entry_fee": entry_fee,
+            "exit_fee": exit_fee, "entry_impact": entry_impact, "exit_impact": exit_impact,
+            "committed_cost": committed_cost, "net_exit_proceeds": net_exit_proceeds,
+            "net_pnl": net_pnl,
+        })
+        max_open_observed = max(max_open_observed, len(active))
+
+    for position in sorted(active, key=lambda p: (p["candidate"].exit_at, p["candidate"].mint)):
+        settle(position)
     count = len(records)
-    gross_profit_loss_ratio = (gross_profit / gross_loss) if gross_loss > 0 else None
-    net_pnl = balance - starting_balance_usd
+    profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else None
+    net_pnl = cash - starting_balance_usd
     return {
         "requested_round_trips": transactions,
         "completed_round_trips": count,
         "data_sufficient": count == transactions,
-        "profitability_gate": "pass" if net_pnl > 0 and gross_loss > 0 and gross_profit / gross_loss > D("1.2") else "fail",
+        "profitability_gate": "pass" if net_pnl > 0 and profit_factor is not None and profit_factor > D("1.2") else "fail",
         "starting_balance_usd": str(starting_balance_usd),
-        "ending_balance_usd": str(balance),
+        "ending_balance_usd": str(cash),
         "net_pnl_usd": str(net_pnl),
         "return_pct": str(net_pnl / starting_balance_usd * D(100)),
         "wins": wins,
@@ -274,18 +316,26 @@ def simulate_tier(
         "win_rate_pct": str(D(wins) / D(count) * D(100)) if count else None,
         "gross_profit_usd": str(gross_profit),
         "gross_loss_usd": str(gross_loss),
-        "profit_factor": str(gross_profit_loss_ratio) if gross_profit_loss_ratio is not None else None,
+        "profit_factor": str(profit_factor) if profit_factor is not None else None,
         "expectancy_usd_per_trade": str(net_pnl / D(count)) if count else None,
         "total_entry_notional_usd": str(total_notional),
         "max_drawdown_usd": str(max_drawdown),
-        "skipped_overlapping_candidates": skipped_overlap,
+        "max_open_positions_observed": max_open_observed,
+        "skipped_open_position_limit": skipped_open_limit,
+        "skipped_same_mint_already_open": skipped_same_mint,
+        "skipped_exposure_limit": skipped_exposure,
+        "skipped_reserve_limit": skipped_reserve,
         "assumptions": {
-            "position_fraction_of_current_balance": str(position_fraction),
+            "position_fraction_of_equity": str(position_fraction),
             "fee_bps_per_side": str(fee_bps),
             "base_slippage_bps_per_side": str(base_slippage_bps),
             "liquidity_impact_multiplier": str(impact_multiplier),
             "max_slippage_bps_per_side": str(max_slippage_bps),
-            "max_one_open_position": True,
+            "max_open_positions": max_open_positions,
+            "max_single_position_fraction": str(max_single_position_fraction),
+            "max_aggregate_exposure_fraction": str(max_aggregate_exposure_fraction),
+            "reserve_fraction": str(reserve_fraction),
+            "one_position_per_mint": True,
         },
         "market_data_source": "persisted_dexscreener_snapshots",
         "execution_quote": False,
