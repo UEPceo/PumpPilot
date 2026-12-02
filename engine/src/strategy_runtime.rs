@@ -97,6 +97,45 @@ impl AdaptiveNetEdgeRuntime {
         Ok(total)
     }
 
+    /// Append only newly committed outcomes after the last durable cursor. The API uses
+    /// a monotonic outcome_id order; a total-count regression or changing total is fail-closed.
+    pub fn refresh_learner_history(
+        &mut self, client: &PaperLedgerClient, account_id: &str,
+    ) -> Result<usize, String> {
+        let mut offset = self.learner.recorded_count();
+        let mut added = 0usize;
+        let mut expected_total = None;
+        loop {
+            let page = client.edge_history_page(account_id, offset, 500)
+                .map_err(|error| error.to_string())?;
+            if page.offset != offset {
+                return Err("edge_history_offset_mismatch".into());
+            }
+            if page.total < offset {
+                return Err("edge_history_total_regressed".into());
+            }
+            match expected_total {
+                Some(total) if total != page.total => return Err("edge_history_changed_during_refresh".into()),
+                None => expected_total = Some(page.total),
+                _ => {}
+            }
+            let count = page.outcomes.len();
+            for outcome in page.outcomes {
+                self.learner.record_closed(outcome).map_err(|e| e.to_string())?;
+            }
+            offset = offset.checked_add(count).ok_or("edge_history_offset_overflow")?;
+            added = added.checked_add(count).ok_or("edge_history_added_overflow")?;
+            if !page.has_more {
+                if Some(offset) != expected_total {
+                    return Err("edge_history_incomplete".into());
+                }
+                break;
+            }
+            if count == 0 { return Err("edge_history_empty_nonterminal_page".into()); }
+        }
+        Ok(added)
+    }
+
     /// Accept an outcome only when the corresponding PaperBook position is closed and its
     /// realized SOL PnL has the same sign as the supplied ledger-derived net return.
     /// The caller must construct the fraction from reconciled fills and total entry notional.
