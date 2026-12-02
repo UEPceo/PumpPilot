@@ -161,7 +161,8 @@ fun PumpPilotScreen() {
                     val candidates = telemetry.optJSONObject("candidate_counts")
                     candidateSummary = if (candidates == null) "Candidatos: sin datos" else
                         "En espera de evidencias: " + candidates.optInt("awaiting_evidence") +
-                        " · Preseleccionados pendientes del motor: " + candidates.optInt("awaiting_engine_input")
+                        " · Pendientes del motor: " + candidates.optInt("awaiting_engine_input") +
+                        " · Bloqueados por riesgo: " + candidates.optInt("blocked")
                     val decisions = telemetry.optJSONArray("recent_decisions")
                     val items = mutableListOf<String>()
                     if (decisions != null) {
