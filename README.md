@@ -1,42 +1,42 @@
-# PumpPilot — Android nativo
+# PumpPilot — Rust VPS runtime + Android control app
 
-PumpPilot se desarrolla como aplicación **Android nativa (Kotlin + Jetpack Compose)** con motor de análisis Rust. La arquitectura aprobada es **local-first y sin servidor propio**: el teléfono ejecuta runtime, persistencia y simulación. Internet sigue siendo necesario para Solana RPC, pump.fun y Turnkey.
+PumpPilot evoluciona hacia una arquitectura **VPS-first**: el motor y el runtime continuo se ejecutan como proceso Rust en Linux; Android queda como consola de control, configuración, alertas y supervisión. El mismo core Rust puede compilarse como biblioteca JNI para análisis local, pero el teléfono no es el host competitivo de trading.
 
 ## Objetivo principal: generar beneficios netos
 
-La meta final de PumpPilot es generar beneficios netos verificables mediante una operativa disciplinada en Solana/Pump.fun. **El primer hito de producto es cerrar la primera operación LIVE con beneficio neto realizado y reconciliado en cadena**, después de descontar comisiones de protocolo/DEX, prioridad, slippage y cualquier otro coste de ejecución. No se considerará cumplido por una subida de precio, una posición abierta, PnL no realizado, resultados sintéticos ni una simulación paper.
+La meta final es generar beneficios netos verificables. **El primer hito de producto es cerrar la primera operación LIVE con beneficio neto realizado y reconciliado en cadena**, después de descontar comisiones DEX/protocolo, priority fees, propinas, slippage y cualquier otro coste. No cuenta una subida de precio, una posición abierta, PnL no realizado, resultados sintéticos ni paper trading.
 
-Este hito es un objetivo pendiente, no un resultado ya conseguido ni una promesa de rentabilidad. Antes de habilitar capital real deben superarse replay out-of-sample, paper con datos reales, controles de riesgo, pruebas de compra y venta, reconciliación de balances/fills, revisión de seguridad de la wallet y una activación manual explícita. Si no existe ventaja neta demostrable, PumpPilot debe permanecer sin operar.
+Este hito sigue pendiente: no es una promesa de rentabilidad. LIVE permanecerá bloqueado hasta demostrar edge neto out-of-sample y en paper con datos reales, validar ejecución y ventas, reconciliar balances/fills, superar auditoría de seguridad y requerir activación manual explícita. Si no hay evidencia suficiente, no se opera.
 
-## Arquitectura actual y objetivo
+## Arquitectura
 
-- `android/`: interfaz y cliente móvil. Actualmente conserva componentes heredados que dependen de API HTTPS/WSS externa; la migración a runtime local está pendiente.
-- `engine/`: biblioteca Rust de análisis, replay y riesgo. Incluye un puente JNI inicial para Android; el pipeline de evidencias → evaluación → paper todavía no está conectado de extremo a extremo.
-- `collector/`: implementación Python de referencia para ingestión, decodificación, API y persistencia PostgreSQL. No se ejecuta dentro de la APK y debe portarse por etapas a Kotlin/Room.
-- Persistencia objetivo: Room/SQLite local, no PostgreSQL dentro del teléfono.
-- Runtime objetivo: foreground service visible, con Start/Pause/Stop, recuperación segura y límites de batería/temperatura.
-- Turnkey objetivo: SDK Kotlin oficial, autenticación de usuario/passkey y wallet operativa separada. No incluir credenciales API privadas de servidor ni JSON de API key en la APK.
+- `engine/`: core Rust compartido, estrategias, replay, riesgo, paper ledger y binarios Linux/Android.
+- `runtime/` (en migración): supervisor VPS, ingestión de datos, persistencia, health checks, métricas y API autenticada para la app.
+- `android/`: panel de control; no debe ser necesario mantener la app abierta para que el runtime VPS procese el mercado.
+- `collector/`: herramientas Python de investigación/ingestión que se irán sustituyendo o aislando tras validar equivalencia con Rust.
+- Datos externos: Pump.fun/PumpSwap y Solana RPC en lectura. Cualquier firma y broadcast pertenecerán a un módulo de ejecución separado y explícitamente autorizado.
+- Despliegue: Linux x86_64/arm64, systemd o contenedor, usuario sin privilegios, secretos inyectados en runtime y almacenamiento persistente.
 
-La migración y sus restricciones están documentadas en [ANDROID_LOCAL_RUNTIME_MIGRATION.md](docs/ANDROID_LOCAL_RUNTIME_MIGRATION.md). La arquitectura local aprobada sustituye la antigua idea de un colector remoto obligatorio.
+El repositorio ya contiene un daemon paper Linux y un Dockerfile de referencia. El daemon actual **no es aún un runtime autónomo de mercado**: requiere `PUMPPILOT_INTERNAL_API_URL` y un secreto interno, reconcilia el ledger mediante esa API y consulta contexto de mercado sin cotización ejecutable. La migración debe eliminar esa dependencia como requisito del motor, no ocultarla tras otro servicio.
 
-## Estado funcional
+## Estado actual y límites
 
-El repositorio contiene motor Rust y módulos Python de investigación/ingestión, pero la aplicación Android todavía no ejecuta el pipeline completo localmente. La UI actual depende de endpoints remotos para pairing, feed, telemetría y chat. La app ya dispone de runtime local de solo lectura, decodificación conservadora, recuperación acotada y copia portátil cifrada de memoria; faltan la conexión del motor a evidencias suficientes, el ledger paper end-to-end, Turnkey Kotlin y pruebas físicas. No afirmar que el bot local está operativo hasta completar M1–M6 y probarlo en el dispositivo.
+La rama de trabajo añade feed Solana Android de solo lectura, decoder Pump/PumpSwap, quorum/backfill, memoria portátil cifrada y un puente JNI inicial. Esas piezas no equivalen a un pipeline de trading completo. Faltan integración del feed con snapshots normalizados, ingestión/almacenamiento VPS autónomos, backtest walk-forward sobre datos reales, paper end-to-end con fills/costes realistas, API segura de control y pruebas de despliegue. Turnkey Android/VPS y firma siguen fuera del alcance LIVE.
 
-Paper/research únicamente. No hay autorización para live trading, firma ni broadcast. La integración Turnkey Python existente es un preflight server-side y no es válida como integración Android.
+## Validación de edge
 
-## Laboratorio sin móvil
+Publicar por estrategia y tier: número de operaciones, expectancy neta, profit factor, Sharpe/Sortino, max drawdown, win rate, duración, MAE/MFE, comisiones, priority fees, tip Jito, slippage y rechazos/fills parciales. Separar train/validation/test temporal, evitar leakage y survivorship bias, incluir launches fallidos y tokens no vendibles. Comparar baseline conservador con tier temprano de tamaño reducido. Ningún tier se habilita por un score sintético.
 
-Ejecuta el laboratorio virtual desde un entorno de desarrollo con Rust:
+## Seguridad
+
+Feed Pump.fun y RPC de mercado son solo lectura. El ejecutor de wallet es un límite de confianza separado. No guardar seed phrases, claves privadas ni API keys privadas en APK, repositorio o logs. Secrets solo mediante gestor del VPS/variables protegidas. Live apagado por defecto, sin activación automática tras reinicio, con límites diarios, kill switch y reconciliación on-chain. No confundir disponibilidad del VPS con garantía de rentabilidad.
+
+## Laboratorio
+
 ```bash
 cd engine
 cargo test --locked
 cargo run --locked --bin virtual_lab -- --repeat 3
 ```
-El laboratorio sintético valida reglas deterministas, no datos reales ni rentabilidad.
 
-## Seguridad
-
-Fail-closed ante datos críticos desconocidos, feeds obsoletos, desacuerdo de proveedores, autoridades activas, salida no verificable o límites excedidos. Nunca incorporar seed phrases ni claves privadas a código, recursos o logs. La app debe pausar al detectar huecos de datos, pérdida de quorum, errores de persistencia o presión térmica/memoria.
-
-Una decisión local rápida no equivale a ejecución end-to-end en microsegundos. Ningún score garantiza rentabilidad ni capacidad de venta.
+El laboratorio sintético valida reglas deterministas, no demuestra edge. Ver [VPS_RUNTIME_MIGRATION.md](docs/VPS_RUNTIME_MIGRATION.md) y [ARCHITECTURE.md](docs/ARCHITECTURE.md).
