@@ -108,7 +108,12 @@ private class AssistantChatClient(
 }
 
 class MainActivity : ComponentActivity() {
-    override fun onCreate(savedInstanceState: Bundle?) { super.onCreate(savedInstanceState); setContent { PumpPilotScreen() } }
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // A persisted ACTIVE state from an earlier process is never resumed automatically.
+        LocalRuntimeStore(applicationContext).use { it.pauseIfInterrupted() }
+        setContent { PumpPilotScreen() }
+    }
 }
 
 private enum class Tab { RADAR, MAP, LAB }
@@ -558,6 +563,7 @@ fun PumpPilotScreen() {
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(padding).padding(horizontal=16.dp, vertical=12.dp), verticalArrangement=Arrangement.spacedBy(12.dp)) {
                 Text("PUMPPILOT", style=MaterialTheme.typography.titleLarge, color=Color.White)
                 Text("SOLANA  /  PUMP.FUN  /  PAPER RESEARCH", style=MaterialTheme.typography.labelSmall, color=Muted)
+                LocalRuntimePanel()
                 when(tab) {
                     Tab.RADAR -> RadarScreen(
                         running, connected, status, pairingCode, authStatus, accessToken != null,
