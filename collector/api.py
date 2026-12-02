@@ -71,6 +71,18 @@ async def authenticate(request: web.Request, required_scope: str) -> dict:
     return claims
 
 
+async def _turnkey_status_for_response() -> dict:
+    from .turnkey_signer import turnkey_connection_status
+    return await turnkey_connection_status()
+
+
+async def turnkey_wallet_status(request: web.Request) -> web.Response:
+    """Expose redacted Turnkey connectivity only; this endpoint cannot sign or send."""
+    await authenticate(request, "wallet:read")
+    from .turnkey_signer import turnkey_connection_status
+    return web.json_response(await turnkey_connection_status())
+
+
 async def strategy_telemetry(request: web.Request) -> web.Response:
     await authenticate(request, "strategy:read")
     async with request.app[POOL_KEY].acquire() as conn:
@@ -140,6 +152,7 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
             "reasons": row["reasons"], "observed_at_ms": row["observed_at_ms"],
         } for row in decisions],
         "candidate_counts": dict(candidate_counts),
+        "turnkey_wallet": await _turnkey_status_for_response(),
         "pumpfun_readonly": ({
             "wallet": pumpfun_observation["public_key"],
             "status": pumpfun_observation["status"] or "pending",
@@ -249,6 +262,7 @@ async def assistant_chat(request: web.Request) -> web.Response:
             "mint": row["mint"], "action": row["action"], "score": row["score"],
             "reasons": row["reasons"], "observed_at_ms": row["observed_at_ms"],
         } for row in recent_decisions],
+        "turnkey_wallet": await _turnkey_status_for_response(),
         "pumpfun_readonly": ({
             "wallet": pumpfun_observation["public_key"],
             "status": pumpfun_observation["status"] or "pending",
@@ -2103,6 +2117,7 @@ def create_app(
     app[GRAPH_STREAM_SLOTS_KEY] = asyncio.Semaphore(50)
     app.router.add_get("/health", health)
     app.router.add_get("/v1/strategy/telemetry", strategy_telemetry)
+    app.router.add_get("/v1/wallet/turnkey/status", turnkey_wallet_status)
     app.router.add_post("/v1/assistant/chat", assistant_chat)
     app.router.add_post("/v1/device/pair", pair_device)
     app.router.add_post("/v1/device/refresh", refresh_device)
