@@ -1,6 +1,7 @@
 import asyncio
 import os
 import unittest
+from decimal import Decimal
 from datetime import datetime, timezone
 
 import asyncpg
@@ -28,7 +29,8 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.pool.close()
 
-    def entry_payload(self, key="paper-entry-unique-001"):
+    def entry_payload(self, key=None):
+        key = key or f"paper-entry-{self.account_id}"
         return {
             "decision": {
                 "action": "EnterPaper", "score": 86, "research_mode": False,
@@ -128,8 +130,8 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 exit_request["idempotency_key"],
             )
         self.assertEqual(row["status"], "closed")
-        self.assertEqual(str(row["remaining_token_quantity"]), "0")
-        self.assertEqual(str(row["realized_net_pnl_sol"]), "0.004")
+        self.assertEqual(Decimal(row["remaining_token_quantity"]), Decimal("0"))
+        self.assertEqual(Decimal(row["realized_net_pnl_sol"]), Decimal("0.004"))
         self.assertEqual(row["version"], 2)
         self.assertEqual(fills, 1)
 
@@ -165,7 +167,7 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 "SELECT realized_net_pnl_sol FROM paper_positions WHERE position_id=$1",
                 payload["position"]["position_id"],
             )
-        self.assertEqual(str(pnl), "-0.030")
+        self.assertEqual(Decimal(pnl), Decimal("-0.030"))
 
 
 if __name__ == "__main__":
