@@ -77,3 +77,5 @@ pub mod wallet_graph;
 pub mod lab;
 
 pub mod indicator_intelligence;
+
+pub mod statistics;
