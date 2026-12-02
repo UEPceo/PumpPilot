@@ -35,6 +35,16 @@ class LocalRuntimeRepository(context: Context) : AutoCloseable {
         }.flowOn(Dispatchers.IO)
     }
 
+    fun observeMemorySummary(intervalMs: Long = 3_000L): Flow<RuntimeMemorySummary> {
+        require(intervalMs in 1_000L..30_000L)
+        return flow {
+            while (true) {
+                emit(store.readMemorySummary())
+                delay(intervalMs)
+            }
+        }.flowOn(Dispatchers.IO)
+    }
+
     fun observeSnapshots(
         tokenMint: String,
         limit: Int = 100,
