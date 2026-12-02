@@ -1,5 +1,6 @@
 //! Headless virtual-lab runner used by developers and CI. No phone or live market feed required.
 use pumppilot_engine::lab::run_suite;
+use pumppilot_engine::adaptive_lab::run_suite as run_adaptive_suite;
 use std::env;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -14,9 +15,12 @@ fn main() -> ExitCode {
     let mut total_failed = 0usize;
     for iteration in 1..=repeat {
         let report = run_suite();
-        total_passed += report.passed;
-        total_failed += report.failed;
-        println!("iteration={iteration}/{repeat} passed={} failed={}", report.passed, report.failed);
+        let adaptive = run_adaptive_suite();
+        let passed = report.passed + adaptive.passed;
+        let failed = report.failed + adaptive.failed;
+        total_passed += passed;
+        total_failed += failed;
+        println!("iteration={iteration}/{repeat} passed={passed} failed={failed} (rugpull={} adaptive={})", report.passed, adaptive.passed);
         for run in report.runs {
             println!(
                 "scenario={} expected_block={} actual_block={} result={} severity={:?} risk={} coverage={} flags={:?}",
@@ -24,6 +28,14 @@ fn main() -> ExitCode {
                 if run.expectation_met { "PASS" } else { "FAIL" },
                 run.assessment.severity, run.assessment.risk_index,
                 run.assessment.data_coverage_pct, run.assessment.flags
+            );
+        }
+        for run in adaptive.runs {
+            println!(
+                "scenario={} result={} decisions={} final_regime={:?} actions={:?}",
+                run.scenario.name(), if run.expectation_met { "PASS" } else { "FAIL" },
+                run.decisions.len(), run.decisions.last().map(|d| d.regime),
+                run.decisions.last().map(|d| d.actions.clone())
             );
         }
     }
