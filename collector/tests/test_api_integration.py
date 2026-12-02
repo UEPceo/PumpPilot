@@ -147,21 +147,23 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                    last_heartbeat_at=$1 WHERE provider_id='integration-provider'""",
                 now, now,
             )
-            for signature, relation, quote_delta, status in (
-                ("8" * 64, "bought", -250_000_000, "complete"),
-                ("9" * 64, "sold", 100_000_000, "complete"),
-                ("A" * 64, "bought", -999_000_000, "quote_delta_ambiguous"),
+            for signature, event_index, relation, quote_delta, status in (
+                ("8" * 64, 0, "bought", -250_000_000, "complete"),
+                ("8" * 64, 1, "bought", -250_000_000, "complete"),
+                ("7" * 64, 0, "bought", -50_000_000, "complete"),
+                ("9" * 64, 0, "sold", 100_000_000, "complete"),
+                ("A" * 64, 0, "bought", -999_000_000, "quote_delta_ambiguous"),
             ):
                 await conn.execute(
                     """INSERT INTO collector_event_balance_deltas
                        (signature,slot,event_index,program_id,provider_id,actor_wallet,mint,relation,
                         quote_mint,quote_delta_raw,quote_decimals,quote_delta_attribution,
                         quote_direction_consistent,balance_status,details,observed_at,received_at)
-                       VALUES($1,300,0,$2,'integration-provider',$3,$4,$5,$6,$7,9,
+                       VALUES($1,300,$2,$3,'integration-provider',$4,$5,$6,$7,$8,9,
                               'owner_net_transaction_delta_not_instruction_amount',
                               $8,$9,'{}'::jsonb,$10,$10)
                        ON CONFLICT(signature,event_index,program_id) DO NOTHING""",
-                    signature, PROGRAM, WALLET, MINT, relation,
+                    signature, event_index, PROGRAM, WALLET, MINT, relation,
                     "So11111111111111111111111111111111111111112",
                     quote_delta, status == "complete", status, now,
                 )
@@ -173,15 +175,16 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         result = await response.json()
         self.assertEqual(result["mint"], MINT)
-        self.assertEqual(result["flows"][0]["buy_events"], 2)
+        self.assertEqual(result["flows"][0]["buy_events"], 4)
         self.assertEqual(result["flows"][0]["sell_events"], 1)
         self.assertEqual(result["flows"][0]["unique_buyers"], 1)
         self.assertEqual(result["flows"][0]["unique_sellers"], 1)
-        self.assertEqual(result["flows"][0]["buy_quote_raw"], "250000000")
+        self.assertEqual(result["flows"][0]["buy_quote_raw"], "50000000")
         self.assertEqual(result["flows"][0]["sell_quote_raw"], "100000000")
-        self.assertEqual(result["flows"][0]["net_quote_flow_raw"], "-150000000")
-        self.assertEqual(result["flows"][0]["complete_events"], 2)
+        self.assertEqual(result["flows"][0]["net_quote_flow_raw"], "50000000")
+        self.assertEqual(result["flows"][0]["complete_events"], 4)
         self.assertEqual(result["flows"][0]["incomplete_events"], 1)
+        self.assertEqual(result["flows"][0]["excluded_multi_instruction_events"], 2)
         self.assertFalse(result["limitations"]["price_available"])
         self.assertIn("not established", result["limitations"]["provider_consensus"])
         self.assertFalse(result["feed_health"]["healthy_for_two_provider_observation"])
