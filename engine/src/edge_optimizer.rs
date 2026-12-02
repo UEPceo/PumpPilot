@@ -1,0 +1,215 @@
+//! Conservative, closed-trade-only adaptation of strategy eligibility.
+//! Outcomes must be realized net returns after all fees, slippage and failed-fill costs.
+//! This module does not predict returns and never changes production thresholds automatically.
+use std::collections::VecDeque;
+
+const WINDOW: usize = 200;
+const MIN_SAMPLES: usize = 30;
+const MAX_BUCKETS: usize = 128;
+const MAX_CONSECUTIVE_LOSSES: u8 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetupKey {
+    pub regime: u8,
+    pub setup: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClosedTradeOutcome {
+    pub key: SetupKey,
+    /// Realized net return / entry notional, after every cost. Only closed trades are accepted.
+    pub net_return_fraction: f64,
+    pub closed_at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeAction {
+    AllowValidated,
+    ReduceResearchOnly,
+    Block,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EdgeAssessment {
+    pub action: EdgeAction,
+    pub sample_count: usize,
+    pub mean_net_return: Option<f64>,
+    pub lower_confidence_bound: Option<f64>,
+    pub risk_multiplier: f64,
+    pub reason: &'static str,
+}
+
+#[derive(Clone, Debug)]
+struct Bucket {
+    key: SetupKey,
+    outcomes: VecDeque<(u64, f64)>,
+    consecutive_losses: u8,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NetEdgeLearner {
+    buckets: Vec<Bucket>,
+}
+
+impl NetEdgeLearner {
+    /// Record one fully closed trade. Open/unrealized positions must never be fed here.
+    /// Invalid or implausible observations are rejected rather than silently clipped.
+    pub fn record_closed(&mut self, outcome: ClosedTradeOutcome) -> Result<(), &'static str> {
+        let r = outcome.net_return_fraction;
+        if !r.is_finite() || !(-1.0..=10.0).contains(&r) {
+            return Err("invalid_net_return");
+        }
+        if outcome.closed_at_ms == 0 {
+            return Err("missing_close_timestamp");
+        }
+        let idx = match self.buckets.iter().position(|b| b.key == outcome.key) {
+            Some(i) => i,
+            None => {
+                if self.buckets.len() >= MAX_BUCKETS {
+                    return Err("bucket_capacity_reached");
+                }
+                self.buckets.push(Bucket {
+                    key: outcome.key,
+                    outcomes: VecDeque::with_capacity(WINDOW),
+                    consecutive_losses: 0,
+                });
+                self.buckets.len() - 1
+            }
+        };
+        let bucket = &mut self.buckets[idx];
+        if bucket.outcomes.back().map(|(ts, _)| outcome.closed_at_ms < *ts).unwrap_or(false) {
+            return Err("out_of_order_close_timestamp");
+        }
+        if r < 0.0 {
+            bucket.consecutive_losses = bucket.consecutive_losses.saturating_add(1);
+        } else {
+            bucket.consecutive_losses = 0;
+        }
+        bucket.outcomes.push_back((outcome.closed_at_ms, r));
+        while bucket.outcomes.len() > WINDOW {
+            bucket.outcomes.pop_front();
+        }
+        Ok(())
+    }
+
+    pub fn assess(&self, key: SetupKey) -> EdgeAssessment {
+        let Some(b) = self.buckets.iter().find(|b| b.key == key) else {
+            return EdgeAssessment {
+                action: EdgeAction::ReduceResearchOnly, sample_count: 0,
+                mean_net_return: None, lower_confidence_bound: None,
+                risk_multiplier: 0.10, reason: "unproven_setup_research_only",
+            };
+        };
+        let n = b.outcomes.len();
+        if b.consecutive_losses >= MAX_CONSECUTIVE_LOSSES {
+            return EdgeAssessment {
+                action: EdgeAction::Block, sample_count: n, mean_net_return: None,
+                lower_confidence_bound: None, risk_multiplier: 0.0,
+                reason: "five_consecutive_net_losses_cooldown",
+            };
+        }
+        if n < MIN_SAMPLES {
+            return EdgeAssessment {
+                action: EdgeAction::ReduceResearchOnly, sample_count: n,
+                mean_net_return: None, lower_confidence_bound: None,
+                risk_multiplier: 0.10, reason: "insufficient_closed_trade_sample",
+            };
+        }
+        let values: Vec<f64> = b.outcomes.iter().map(|(_, r)| *r).collect();
+        let mean = values.iter().sum::<f64>() / n as f64;
+        let variance = values.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (n - 1) as f64;
+        let se = (variance / n as f64).sqrt();
+        // Conservative normal lower bound; a screening statistic, not a calibrated probability.
+        let lcb = mean - 1.96 * se;
+        if !mean.is_finite() || !lcb.is_finite() {
+            return EdgeAssessment {
+                action: EdgeAction::Block, sample_count: n, mean_net_return: None,
+                lower_confidence_bound: None, risk_multiplier: 0.0,
+                reason: "non_finite_edge_statistics",
+            };
+        }
+        if mean <= 0.0 {
+            EdgeAssessment {
+                action: EdgeAction::Block, sample_count: n, mean_net_return: Some(mean),
+                lower_confidence_bound: Some(lcb), risk_multiplier: 0.0,
+                reason: "negative_or_zero_mean_net_edge",
+            }
+        } else if lcb <= 0.0 {
+            EdgeAssessment {
+                action: EdgeAction::ReduceResearchOnly, sample_count: n,
+                mean_net_return: Some(mean), lower_confidence_bound: Some(lcb),
+                risk_multiplier: 0.25, reason: "positive_mean_but_edge_not_statistically_clear",
+            }
+        } else {
+            EdgeAssessment {
+                action: EdgeAction::AllowValidated, sample_count: n,
+                mean_net_return: Some(mean), lower_confidence_bound: Some(lcb),
+                risk_multiplier: 1.0, reason: "positive_lower_bound_net_edge",
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn key() -> SetupKey { SetupKey { regime: 2, setup: 17 } }
+    fn feed(learner: &mut NetEdgeLearner, n: usize, r: f64) {
+        for i in 0..n {
+            learner.record_closed(ClosedTradeOutcome {
+                key: key(), net_return_fraction: r, closed_at_ms: i as u64 + 1,
+            }).unwrap();
+        }
+    }
+    #[test]
+    fn unknown_setup_is_research_only() {
+        let a = NetEdgeLearner::default().assess(key());
+        assert_eq!(a.action, EdgeAction::ReduceResearchOnly);
+        assert_eq!(a.risk_multiplier, 0.10);
+    }
+    #[test]
+    fn negative_net_edge_blocks_setup() {
+        let mut l = NetEdgeLearner::default(); feed(&mut l, 40, -0.01);
+        assert_eq!(l.assess(key()).action, EdgeAction::Block);
+    }
+    #[test]
+    fn positive_consistent_net_edge_can_pass() {
+        let mut l = NetEdgeLearner::default(); feed(&mut l, 40, 0.02);
+        assert_eq!(l.assess(key()).action, EdgeAction::AllowValidated);
+    }
+    #[test]
+    fn mixed_results_reduce_risk_when_uncertain() {
+        let mut l = NetEdgeLearner::default();
+        for i in 0..40 {
+            l.record_closed(ClosedTradeOutcome { key: key(),
+                net_return_fraction: if i % 2 == 0 { 0.02 } else { -0.015 },
+                closed_at_ms: i as u64 + 1 }).unwrap();
+        }
+        assert_eq!(l.assess(key()).action, EdgeAction::ReduceResearchOnly);
+    }
+    #[test]
+    fn five_consecutive_losses_trigger_cooldown() {
+        let mut l = NetEdgeLearner::default(); feed(&mut l, 30, 0.01);
+        for i in 0..5 {
+            l.record_closed(ClosedTradeOutcome { key: key(),
+                net_return_fraction: -0.02, closed_at_ms: 31 + i as u64 }).unwrap();
+        }
+        assert_eq!(l.assess(key()).action, EdgeAction::Block);
+    }
+    #[test]
+    fn rejects_invalid_and_out_of_order_observations() {
+        let mut l = NetEdgeLearner::default();
+        assert_eq!(l.record_closed(ClosedTradeOutcome { key: key(),
+            net_return_fraction: f64::NAN, closed_at_ms: 1 }), Err("invalid_net_return"));
+        l.record_closed(ClosedTradeOutcome { key: key(),
+            net_return_fraction: 0.01, closed_at_ms: 5 }).unwrap();
+        assert_eq!(l.record_closed(ClosedTradeOutcome { key: key(),
+            net_return_fraction: 0.01, closed_at_ms: 4 }), Err("out_of_order_close_timestamp"));
+    }
+    #[test]
+    fn buckets_are_isolated_by_regime_and_setup() {
+        let mut l = NetEdgeLearner::default(); feed(&mut l, 40, 0.02);
+        let other = SetupKey { regime: 3, setup: 17 };
+        assert_eq!(l.assess(other).action, EdgeAction::ReduceResearchOnly);
+    }
+}
