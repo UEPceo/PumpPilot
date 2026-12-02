@@ -202,7 +202,13 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         graph_ws = await self.client.ws_connect(
             "/v1/graph/stream?after_id=0", headers=headers
         )
-        graph_event = await graph_ws.receive_json(timeout=3)
+        graph_event = None
+        for _ in range(10):
+            candidate = await graph_ws.receive_json(timeout=3)
+            if candidate.get("signature") == SIGNATURE:
+                graph_event = candidate
+                break
+        self.assertIsNotNone(graph_event)
         self.assertEqual(graph_event["type"], "wallet.graph.edge")
         self.assertEqual(graph_event["from"], WALLET)
         await graph_ws.close()
