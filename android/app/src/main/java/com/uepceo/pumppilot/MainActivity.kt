@@ -133,7 +133,7 @@ private enum class Tab { RADAR, MAP, LAB }
 
 private data class LabScenario(val name:String,val expected:String,val dangerous:Boolean)
 
-private data class GraphUiEvent(val from:String,val to:String,val relation:String,val signature:String,val eventIndex:Int,val providerId:String,val slot:Long,val observedAtMs:Long,val confidence:Float,val amount:Double?)
+private data class GraphUiEvent(val eventId:Long,val from:String,val to:String,val relation:String,val signature:String,val eventIndex:Int,val providerId:String,val slot:Long,val observedAtMs:Long,val providerAgreementCount:Int,val providerQuorum:Boolean,val amount:Double?)
 private data class GraphMarketLink(val from:String,val to:String,val slot:Long,val reserveSol:Double?,val quoteQuorum:Boolean,val ageMs:Long?)
 
 @Composable
@@ -541,11 +541,12 @@ fun PumpPilotScreen() {
                         val json = JSONObject(text)
                         if (json.optString("type") == "wallet.graph.edge") {
                             val event = GraphUiEvent(
-                                json.getString("from"), json.getString("to"),
+                                json.optLong("event_id", 0L), json.getString("from"), json.getString("to"),
                                 json.getString("relation"), json.getString("signature"),
                                 json.optInt("event_index", 0), json.getString("provider_id"),
                                 json.getLong("slot"), json.getLong("observed_at_ms"),
-                                json.optDouble("confidence", 0.0).toFloat(),
+                                json.optInt("provider_agreement_count", 0),
+                                json.optBoolean("provider_quorum", false),
                                 if (json.has("amount_quote")) json.optDouble("amount_quote") else null,
                             )
                             Handler(Looper.getMainLooper()).post {
@@ -709,7 +710,8 @@ private fun BrainConsole(
             if(recentEvents.isEmpty()) Text("Sin eventos on-chain recientes.", color=Muted, fontSize=12.sp)
             recentEvents.forEach { event ->
                 Text(
-                    event.from.take(8)+" → "+event.to.take(8)+" · "+event.relation+" · slot "+event.slot,
+                    event.from.take(8)+" → "+event.to.take(8)+" · "+event.relation+" · slot "+event.slot+
+                        " · "+event.providerAgreementCount+"/2 proveedores"+(if(event.providerQuorum) " · quorum" else " · pendiente"),
                     color=Muted, fontSize=11.sp,
                 )
             }
@@ -866,7 +868,11 @@ private fun WalletMapScreen(
                             } catch (_: Exception) { null },
                         )
                     }
-                    val evidence = edge.optJSONArray("evidence")?.optJSONObject(0) ?: continue
+                    val evidenceRows = edge.optJSONArray("evidence") ?: continue
+                    val evidence = evidenceRows.optJSONObject(0) ?: continue
+                    val providerCount = (0 until evidenceRows.length()).mapNotNull { index ->
+                        evidenceRows.optJSONObject(index)?.optString("provider_id")?.takeIf { it.isNotBlank() }
+                    }.distinct().size
                     val observedAt = evidence.optString("observed_at")
                     val observedMs = try {
                         java.time.Instant.parse(observedAt).toEpochMilli()
@@ -874,10 +880,9 @@ private fun WalletMapScreen(
                         0L
                     }
                     snapshot += GraphUiEvent(
-                        from, to, edge.getString("relation"), evidence.getString("signature"),
+                        edge.optLong("id", 0L), from, to, edge.getString("relation"), evidence.getString("signature"),
                         evidence.optInt("event_index", 0), evidence.getString("provider_id"),
-                        evidence.optLong("slot", 0L), observedMs,
-                        evidence.optDouble("confidence", 0.0).toFloat(), null,
+                        evidence.optLong("slot", 0L), observedMs, providerCount, providerCount >= 2, null,
                     )
                 }
                 liquidityLinks = marketLinks
