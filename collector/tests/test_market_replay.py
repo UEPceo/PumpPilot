@@ -109,7 +109,7 @@ class MarketReplayTests(unittest.TestCase):
         self.assertEqual(accepted[0].provider_agreement_coverage_pct, D("100"))
         self.assertEqual(stats["accepted_candidates"], 1)
 
-        uncorroborated = [dict(event, _provider_count=1) for event in events]
+        uncorroborated = [dict(event, provider_id="rpc-a", _provider_count=1) for event in events if event["provider_id"] == "rpc-a"]
         accepted, stats = filter_candidates_by_onchain_evidence([candidate], uncorroborated)
         self.assertEqual(accepted, [])
         self.assertEqual(stats["rejected_by_onchain_signal"], 1)
