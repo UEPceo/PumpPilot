@@ -30,7 +30,7 @@ class StagingPreflightTests(unittest.IsolatedAsyncioTestCase):
             "Pump111111111111111111111111111111111111",
             "AMM111111111111111111111111111111111111",
         }))
-        database.assert_awaited_once_with("postgresql://test")
+        database.assert_awaited_once_with("postgresql://test", {"a", "b"})
         self.assertIn("No paper orders", " ".join(result["limitations"]))
 
     async def test_preflight_fails_closed_when_one_provider_is_unavailable(self):
