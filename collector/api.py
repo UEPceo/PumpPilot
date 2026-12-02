@@ -443,7 +443,9 @@ async def internal_market_context(request: web.Request) -> web.Response:
                  WHERE e.mint=$1 AND e.observed_at >= now()-interval '5 minutes'
                    AND e.observed_at <= now()
                ), creator AS (
-                 SELECT creator FROM token_launches WHERE mint=$1
+                 SELECT actor_wallet AS creator FROM collector_decoded_events
+               WHERE mint=$1 AND relation='created'
+               ORDER BY observed_at ASC NULLS LAST,slot ASC,event_index ASC LIMIT 1
                )
                SELECT COUNT(*) AS event_count_5m,
                       COUNT(DISTINCT actor_wallet) FILTER (
