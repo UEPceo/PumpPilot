@@ -141,7 +141,7 @@ impl NetEdgeLearner {
         if n < MIN_SAMPLES {
             return EdgeAssessment {
                 action: EdgeAction::ReduceResearchOnly, sample_count: n,
-                mean_net_return: None, lower_confidence_bound: None,
+                mean_net_return: None, mean_profit_score: None, lower_confidence_bound: None,
                 risk_multiplier: 0.10, reason: "insufficient_closed_trade_sample",
             };
         }
@@ -150,7 +150,7 @@ impl NetEdgeLearner {
         let values: Vec<f64> = b.outcomes.iter().map(|(_, r)| *r).collect();
         let Some(estimate) = mean_hac_lower_bound_95(&values) else {
             return EdgeAssessment {
-                action: EdgeAction::Block, sample_count: n, mean_net_return: None,
+                action: EdgeAction::Block, sample_count: n, mean_net_return: None, mean_profit_score: None,
                 lower_confidence_bound: None, risk_multiplier: 0.0,
                 reason: "invalid_hac_edge_statistics",
             };
@@ -159,7 +159,7 @@ impl NetEdgeLearner {
         let lcb = estimate.lower_bound_95;
         if !mean.is_finite() || !lcb.is_finite() {
             return EdgeAssessment {
-                action: EdgeAction::Block, sample_count: n, mean_net_return: None,
+                action: EdgeAction::Block, sample_count: n, mean_net_return: None, mean_profit_score: None,
                 lower_confidence_bound: None, risk_multiplier: 0.0,
                 reason: "non_finite_edge_statistics",
             };
@@ -179,7 +179,7 @@ impl NetEdgeLearner {
         } else {
             EdgeAssessment {
                 action: EdgeAction::AllowValidated, sample_count: n,
-                mean_net_return: Some(mean), lower_confidence_bound: Some(lcb),
+                mean_net_return: Some(mean), mean_profit_score: Some(mean_profit_score), lower_confidence_bound: Some(lcb),
                 risk_multiplier: 1.0, reason: "positive_lower_bound_net_edge",
             }
         }
