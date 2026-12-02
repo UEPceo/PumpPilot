@@ -123,3 +123,5 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [x] Feed the full rug-pull screen into entry decisions: token-2022 controls, creator/related-wallet selling, holder concentration, liquidity withdrawal, drawdown, wash-trade and size-specific exit flags.
 
 - [x] Separate validated paper entries from exploratory research samples: unproven strategies may generate clearly labeled paper-only samples at <=0.1% risk, while losing cohorts are rejected; validated entries retain the <=1% cap.
+
+- [x] Define PostgreSQL schema for paper accounts, immutable decision evidence, positions, idempotent order requests and fills; schema is not yet wired to runtime transactions.
