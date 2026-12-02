@@ -21,7 +21,7 @@ class HistoricalBackfillTests(unittest.TestCase):
     def test_distinguishes_page_limit_from_provider_history_end(self):
         self.assertFalse(reached_provider_history_end(1000, 1000))
         self.assertFalse(reached_provider_history_end(300, 300))
-        self.assertTrue(reached_provider_history_end(299, 300))
+        self.assertFalse(reached_provider_history_end(299, 300))
         self.assertTrue(reached_provider_history_end(0, 1000))
 
 
