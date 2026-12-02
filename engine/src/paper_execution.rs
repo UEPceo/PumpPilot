@@ -304,6 +304,9 @@ mod tests {
         assert!(f.partial);
         assert!((f.token_quantity/f.remaining_token_quantity-1.0/3.0).abs()<1e-8);
         assert_eq!(b.position("mint-A-entry-1").unwrap().requested_reduction_bps,0);
+        let retry=b.execute_requested_reduction("adaptive-cut-1".into(),"mint-A-entry-1",
+            1.8,200,true,0.001,0.01).unwrap();
+        assert_eq!(retry,f);
     }
     #[test] fn stale_quote_cannot_execute_adaptive_reduction() {
         let mut b=PaperBook::default();b.open(open_request()).unwrap();
