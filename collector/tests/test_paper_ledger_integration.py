@@ -13,6 +13,7 @@ from collector.paper_ledger import (
     record_entry,
     record_exit,
 )
+from collector.paper_recovery import PaperLedgerCorruption, recover_account_snapshot
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 
@@ -166,6 +167,77 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 payload["position"]["position_id"],
             )
         self.assertEqual(str(pnl), "-0.030")
+
+
+    async def test_partial_position_recovers_after_pool_restart(self):
+        payload = self.entry_payload("paper-restart-partial-005")
+        await self.persist_entry(payload)
+        first_exit = {
+            "idempotency_key": "paper-restart-partial-005:exit-1",
+            "exit_quote_price": "1.50", "quote_age_ms": 100,
+        }
+        await record_exit(
+            self.pool, account_id=self.account_id,
+            position_id=payload["position"]["position_id"],
+            request=first_exit,
+            fill={
+                "filled_size_sol": "0.03", "token_quantity": "0.0199",
+                "effective_price": "1.50", "fee_sol": "0.00003",
+                "slippage_fraction": "0.002", "realized_net_pnl_sol": "0.002",
+            },
+            position={
+                "remaining_token_quantity": "0.0199",
+                "remaining_cost_basis_sol": "0.025025",
+                "realized_net_pnl_sol": "0.002", "closed": False,
+                "requested_reduction_bps": 0, "exit_review_required": False,
+            },
+        )
+
+        # A fresh pool models a collector process restart: recovery reads only
+        # committed PostgreSQL state, not the previous process's in-memory book.
+        await self.pool.close()
+        self.pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
+        recovered = await recover_account_snapshot(self.pool, self.account_id)
+        self.assertEqual(recovered["reconciliation"], "passed")
+        self.assertEqual(recovered["open_position_count"], 1)
+        position = recovered["positions"][0]
+        self.assertEqual(position["remaining_token_quantity"], "0.0199")
+        self.assertEqual(position["remaining_cost_basis_sol"], "0.025025")
+        self.assertEqual(position["realized_net_pnl_sol"], "0.002")
+        self.assertEqual(position["fill_count"], 2)
+
+        second_exit = {"idempotency_key": "paper-restart-partial-005:exit-2"}
+        await record_exit(
+            self.pool, account_id=self.account_id,
+            position_id=payload["position"]["position_id"],
+            request=second_exit,
+            fill={
+                "filled_size_sol": "0.03", "token_quantity": "0.0199",
+                "effective_price": "1.51", "fee_sol": "0.00003",
+                "slippage_fraction": "0.002", "realized_net_pnl_sol": "0.003",
+            },
+            position={
+                "remaining_token_quantity": "0", "remaining_cost_basis_sol": "0",
+                "realized_net_pnl_sol": "0.005", "closed": True,
+                "requested_reduction_bps": 0, "exit_review_required": False,
+            },
+        )
+        recovered_closed = await recover_account_snapshot(self.pool, self.account_id)
+        self.assertEqual(recovered_closed["open_position_count"], 0)
+        self.assertEqual(recovered_closed["closed_position_count"], 1)
+        self.assertEqual(recovered_closed["positions"][0]["realized_net_pnl_sol"], "0.005")
+        self.assertEqual(recovered_closed["positions"][0]["fill_count"], 3)
+
+    async def test_recovery_fails_closed_on_position_snapshot_drift(self):
+        payload = self.entry_payload("paper-recovery-corruption-006")
+        await self.persist_entry(payload)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE paper_positions SET remaining_cost_basis_sol=0.99 WHERE position_id=$1",
+                payload["position"]["position_id"],
+            )
+        with self.assertRaises(PaperLedgerCorruption):
+            await recover_account_snapshot(self.pool, self.account_id)
 
 
 if __name__ == "__main__":
