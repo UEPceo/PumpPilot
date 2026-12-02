@@ -7,6 +7,7 @@ use crate::edge_optimizer::SetupKey;
 use crate::strategy_runtime::{apply_strategy_health_gate, AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
 use crate::indicator_intelligence::analyze as analyze_indicators;
 use crate::paper_ledger_client::PaperLedgerClient;
+use crate::strategy_input_builder::{build_strategy_input, StrategyInputParts};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaperOpenRequest {
@@ -253,7 +254,28 @@ impl PaperBook {
             latest_event_age_ms: context.graph_latest_event_age_ms,
         };
         let strategy_input = input.with_onchain_graph(graph_evidence);
-        request.decision = runtime.evaluate_entry_with_onchain_flow(&strategy_input, key, &flow_evidence);
+        let observed_at_ms = SystemTime::now().duration_since(UNIX_EPOCH)
+            .unwrap_or_default().as_millis().min(u64::MAX as u128) as u64;
+        let assembled = build_strategy_input(StrategyInputParts {
+            snapshot: Some(strategy_input.snapshot.clone()),
+            onchain_graph: Some(strategy_input.onchain_graph.clone()),
+            behaviour: Some(strategy_input.behaviour.clone()),
+            rugpull: Some(strategy_input.rugpull.clone()),
+            candles: Some(strategy_input.candles.clone()),
+            execution: Some(strategy_input.execution.clone()),
+            account: Some(strategy_input.account.clone()),
+            strategy_cohort: strategy_input.strategy_cohort,
+        }, observed_at_ms).map_err(|missing| {
+            format!("strategy_input_missing_components:{}", missing.join(","))
+        })?;
+        let builder_blockers = assembled.missing_evidence;
+        request.decision = runtime.evaluate_entry_with_onchain_flow(&assembled.input, key, &flow_evidence);
+        if !builder_blockers.is_empty() {
+            request.decision.action = EntryAction::Watch;
+            request.decision.estimated_position_sol = 0.0;
+            request.decision.research_mode = false;
+            request.decision.reasons.push("strategy_input_builder_evidence_incomplete");
+        }
         // Strategy-quality reports are computed continuously from reconciled closed trades.
         // Critical degradation blocks entries; degraded cohorts receive a 75% size reduction.
         let strategy_health = client.strategy_health_status(account_id).map_err(|error| error.to_string())?;
@@ -267,8 +289,17 @@ impl PaperBook {
             return Err("evidence_must_be_object_without_reserved_adaptive_fields".into());
         }
         let separator = if trimmed == "{}" { "" } else { "," };
-        let indicator_json = analyze_indicators(&input.candles)
+        let indicator_json = analyze_indicators(&assembled.input.candles)
             .map(|analysis| analysis.to_json()).unwrap_or_else(|| "null".to_string());
+        let builder_blockers_json = format!(
+            "[{}]",
+            builder_blockers.iter().map(|reason| format!("\"{}\"", reason)).collect::<Vec<_>>().join(",")
+        );
+        let builder_json = format!(
+            "{{\"assembled\":true,\"missing_evidence\":{},\"entry_gate\":\"{}\"}}",
+            builder_blockers_json,
+            if builder_blockers.is_empty() { "evaluator" } else { "watch_only" },
+        );
         let graph_json = format!(
             "{{\"edge_count\":{},\"connected_wallets\":{},\"event_count\":{},\"evidence_count\":{},\"relation_types\":{},\"latest_event_age_ms\":{}}}",
             context.graph_edge_count, context.graph_connected_wallets, context.graph_event_count,
@@ -287,11 +318,9 @@ impl PaperBook {
             optional_number_json(context.price_change_pct), graph_json,
         );
         let enriched_evidence = format!(
-            "{}{},\"adaptive_edge\":{{\"regime\":{},\"setup\":{}}},\"indicator_intelligence\":{},\"onchain_intelligence\":{}",
-            &trimmed[..trimmed.len()-1], separator, key.regime, key.setup, indicator_json, onchain_json
+            "{}{},\"adaptive_edge\":{{\"regime\":{},\"setup\":{}}},\"indicator_intelligence\":{},\"onchain_intelligence\":{},\"strategy_input_builder\":{}",
+            &trimmed[..trimmed.len()-1], separator, key.regime, key.setup, indicator_json, onchain_json, builder_json
         );
-        let observed_at_ms = SystemTime::now().duration_since(UNIX_EPOCH)
-            .unwrap_or_default().as_millis().min(u64::MAX as u128) as u64;
         client.record_strategy_observation(
             account_id, &request, &enriched_evidence, engine_version, observed_at_ms
         ).map_err(|error| error.to_string())?;
