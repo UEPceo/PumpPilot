@@ -172,10 +172,11 @@ async def claim_next_pair(pool: asyncpg.Pool) -> tuple[str, str] | None:
             await conn.execute(
                 """INSERT INTO collector_ohlcv_poll_state
                    (pair_address,token_mint,last_polled_at,last_status,last_error,updated_at)
-                   VALUES($1,$2,NULL,'pending',NULL,now())
+                   VALUES($1,$2,now(),'pending',NULL,now())
                    ON CONFLICT(pair_address) DO UPDATE SET
                      token_mint=EXCLUDED.token_mint,
-                     last_status='pending',last_error=NULL,updated_at=now()""",
+                     last_polled_at=now(),last_status='pending',
+                     last_error=NULL,updated_at=now()""",
                 row["pair_address"], row["token_mint"],
             )
             return row["token_mint"], row["pair_address"]
@@ -224,15 +225,32 @@ async def mark_ohlcv_error(pool: asyncpg.Pool, mint: str, pair: str, error: str)
         )
 
 
+async def reserve_global_request_slot(pool: asyncpg.Pool) -> datetime:
+    """Reserve a provider-wide request slot durably across workers and restarts."""
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984212)
+            return await conn.fetchval(
+                """UPDATE collector_provider_rate_limits
+                   SET next_request_at=GREATEST(next_request_at,now())
+                       + ($2::double precision * interval '1 second'),
+                       updated_at=now()
+                   WHERE provider='geckoterminal'
+                   RETURNING next_request_at
+                       - ($2::double precision * interval '1 second')""",
+                MIN_REQUEST_INTERVAL_SECONDS,
+            )
+
+
 async def run_ohlcv_loop(pool: asyncpg.Pool, session: aiohttp.ClientSession) -> None:
-    next_request_at = 0.0
     while True:
         target = await claim_next_pair(pool)
         if target is None:
             await asyncio.sleep(5)
             continue
         mint, pair = target
-        delay = next_request_at - asyncio.get_running_loop().time()
+        scheduled_at = await reserve_global_request_slot(pool)
+        delay = (scheduled_at - datetime.now(timezone.utc)).total_seconds()
         if delay > 0:
             await asyncio.sleep(delay)
         fetched_at = datetime.now(timezone.utc)
@@ -249,7 +267,6 @@ async def run_ohlcv_loop(pool: asyncpg.Pool, session: aiohttp.ClientSession) -> 
         except Exception as exc:
             await mark_ohlcv_error(pool, mint, pair, type(exc).__name__)
             LOG.warning("ohlcv poll failed pair=%s type=%s", pair, type(exc).__name__)
-        next_request_at = asyncio.get_running_loop().time() + MIN_REQUEST_INTERVAL_SECONDS
 
 
 async def start_ohlcv_task(pool: asyncpg.Pool, session: aiohttp.ClientSession) -> asyncio.Task:
