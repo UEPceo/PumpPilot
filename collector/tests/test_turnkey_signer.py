@@ -19,6 +19,7 @@ class TurnkeyPreflightTests(unittest.IsolatedAsyncioTestCase):
             "TURNKEY_ORGANIZATION_ID": "",
             "TURNKEY_PRIVATE_KEY_ID": "",
             "TURNKEY_SOLANA_PUBLIC_KEY": "",
+            "TURNKEY_PAPER_ACCOUNT_ID": "",
         }, clear=False):
             result = await turnkey_connection_status(force_refresh=True)
         self.assertEqual(result["status"], "not_configured")
@@ -35,6 +36,7 @@ class TurnkeyPreflightTests(unittest.IsolatedAsyncioTestCase):
             "TURNKEY_ORGANIZATION_ID": "org-placeholder",
             "TURNKEY_PRIVATE_KEY_ID": "key-placeholder",
             "TURNKEY_SOLANA_PUBLIC_KEY": "11111111111111111111111111111111",
+            "TURNKEY_PAPER_ACCOUNT_ID": "account-placeholder",
             "TURNKEY_API_BASE_URL": "http://localhost:3000",
         }, clear=False):
             result = await turnkey_connection_status(force_refresh=True)
