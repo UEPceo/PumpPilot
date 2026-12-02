@@ -266,6 +266,132 @@ class SolanaReadOnlyFeed(
     }
 
     /** Fetches the transaction from the same provider; raw evidence remains primary. */
+    /**
+     * Recover a bounded range after reconnect using the provider's durable signature cursor.
+     * The cursor advances only when the old cursor is found in the returned page; otherwise
+     * the feed reports a gap and retains the old cursor so missing history is never hidden.
+     * A new installation only establishes a baseline and does not import unbounded history.
+     */
+    private fun backfillRecentSignatures(provider: Provider, programId: String) {
+        if (closed.get() || !provider.backfillInFlight.add(programId)) return
+        val cursor = eventStore.readBackfillCursor(provider.id, programId)
+        val config = JSONObject().put("limit", MAX_BACKFILL_SIGNATURES)
+        val body = JSONObject()
+            .put("jsonrpc", "2.0")
+            .put("id", 3)
+            .put("method", "getSignaturesForAddress")
+            .put("params", org.json.JSONArray().put(programId).put(config))
+            .toString()
+            .toRequestBody(JSON_MEDIA_TYPE)
+        val request = Request.Builder().url(provider.rpcUrl).post(body).build()
+        rpcClient.newCall(request).enqueue(object : okhttp3.Callback {
+            override fun onFailure(call: okhttp3.Call, error: java.io.IOException) {
+                provider.backfillStatus = "backfill RPC error"
+                provider.backfillInFlight.remove(programId)
+                reportHealth()
+            }
+
+            override fun onResponse(call: okhttp3.Call, response: Response) {
+                try {
+                    response.use {
+                        if (closed.get() || !it.isSuccessful) {
+                            provider.backfillStatus = "backfill HTTP error"
+                            return
+                        }
+                        val raw = it.body?.string().orEmpty()
+                        if (raw.isBlank() || raw.length > MAX_BACKFILL_RESPONSE_CHARS) {
+                            provider.backfillStatus = "backfill response invalid/large"
+                            return
+                        }
+                        val root = JSONObject(raw)
+                        if (!root.isNull("error")) {
+                            provider.backfillStatus = "backfill RPC rejected"
+                            return
+                        }
+                        val rows = root.optJSONArray("result")
+                        if (rows == null || rows.length() == 0) {
+                            provider.backfillStatus = if (cursor == null) "backfill no history" else "backfill empty; cursor retained"
+                            return
+                        }
+                        val newest = rows.optJSONObject(0)
+                        val newestSignature = newest?.optString("signature").orEmpty()
+                        val newestSlot = newest?.optLong("slot", -1L) ?: -1L
+                        if (cursor == null) {
+                            if (newestSignature.isNotBlank() && newestSlot > 0L) {
+                                eventStore.saveBackfillCursor(
+                                    BackfillCursor(provider.id, programId, newestSignature, newestSlot),
+                                    System.currentTimeMillis(),
+                                )
+                                provider.backfillStatus = "backfill baseline set"
+                            } else {
+                                provider.backfillStatus = "backfill baseline invalid"
+                            }
+                            return
+                        }
+
+                        var cursorIndex = -1
+                        for (index in 0 until rows.length()) {
+                            if (rows.optJSONObject(index)?.optString("signature") == cursor.signature) {
+                                cursorIndex = index
+                                break
+                            }
+                        }
+                        val cursorFound = cursorIndex >= 0
+                        val replayCount = if (cursorFound) cursorIndex else rows.length()
+                        var replayed = 0
+                        for (index in 0 until replayCount) {
+                            val row = rows.optJSONObject(index) ?: continue
+                            if (!row.isNull("err")) continue
+                            val signature = row.optString("signature")
+                            val slot = row.optLong("slot", -1L)
+                            if (signature.length !in 80..100 || slot <= 0L) continue
+                            if (!signature.all { ch -> ch in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" }) continue
+                            val observedAt = System.currentTimeMillis()
+                            val inserted = synchronized(eventStoreLock) {
+                                if (closed.get()) false else {
+                                    val quorum = eventStore.recordProviderObservation(provider.id, signature, slot, observedAt)
+                                    eventQuorum.restore(quorum)
+                                    eventStore.insertObservedEvent(
+                                        ObservedEvent(
+                                            providerId = provider.id,
+                                            signature = signature,
+                                            eventIndex = BACKFILL_EVENT_INDEX,
+                                            slot = slot,
+                                            observedAtMs = observedAt,
+                                            eventType = "pumpfun_signature_backfill",
+                                            payload = row.toString(),
+                                        ),
+                                    )
+                                }
+                            }
+                            if (inserted) {
+                                fetchAndStoreDecodedTransaction(
+                                    provider,
+                                    LogObservation(signature, slot, programId, row.toString()),
+                                )
+                                replayed++
+                            }
+                        }
+                        if (cursorFound && newestSignature.isNotBlank() && newestSlot > 0L) {
+                            eventStore.saveBackfillCursor(
+                                BackfillCursor(provider.id, programId, newestSignature, newestSlot),
+                                System.currentTimeMillis(),
+                            )
+                            provider.backfillStatus = "backfill recovered $replayed"
+                        } else {
+                            provider.backfillStatus = "backfill gap >$MAX_BACKFILL_SIGNATURES; cursor retained"
+                        }
+                    }
+                } catch (_: Exception) {
+                    provider.backfillStatus = "backfill parse/storage error"
+                } finally {
+                    provider.backfillInFlight.remove(programId)
+                    reportHealth()
+                }
+            }
+        })
+    }
+
     private fun fetchAndStoreDecodedTransaction(provider: Provider, observation: LogObservation) {
         if (closed.get() || !provider.decodingInFlight.add(observation.signature)) return
         val body = JSONObject()
@@ -384,7 +510,6 @@ class SolanaReadOnlyFeed(
         private const val DECODED_EVENT_INDEX_BASE = 1000
         private const val BACKFILL_EVENT_INDEX = 2000
         private const val MAX_BACKFILL_SIGNATURES = 100
-        private const val MAX_BACKFILL_RESPONSE_CHARS = 1_000_000
         private const val MAX_TRANSACTION_RESPONSE_CHARS = 2_000_000
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
