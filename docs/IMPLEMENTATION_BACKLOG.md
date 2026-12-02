@@ -161,8 +161,8 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [x] Add PostgreSQL integration tests for concurrent duplicate entry, conflicting idempotency reuse, duplicate exit and frozen-account rejection.
 - [x] Verify PostgreSQL integration tests and pool-restart recovery against persisted positions.
 - [ ] Add process-kill/restart chaos tests against a running collector process.
-- [ ] Wire trusted Rust paper-engine decisions/fills into this adapter through an authenticated internal runtime boundary; do not accept client-authored fills or decisions.
-- [ ] Add periodic reconciliation between in-memory Rust state and PostgreSQL before enabling continuous paper execution.
+- [x] Wire trusted Rust paper-engine decisions/fills into this adapter through an authenticated internal runtime boundary; do not accept client-authored fills or decisions.
+- [x] Add periodic reconciliation between in-memory Rust state and PostgreSQL; integrity failures durably pause/freeze the account and append an audit event.
 
 
 ## Paper-ledger recovery and reconciliation
@@ -182,7 +182,16 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [x] Add a bounded strict Rust JSON decoder for authenticated recovery snapshots; reject malformed, unreconciled, missing, duplicate-key and non-finite data.
 - [x] Add mandatory-callable `PaperBook::restore_persisted` bootstrap from the authenticated ledger API, restoring positions, adaptive directives, pause/freeze flags and idempotency keys.
 - [x] Add periodic snapshot comparison for positions, account controls and idempotency keys; any transport error or divergence freezes entries and pauses the strategy.
-- [ ] Wire a supervised Rust paper-runtime process into Compose with internal secret injection, health checks, bounded retry/backoff and shutdown recovery.
-- [ ] Persist adaptive position directives and account-level pause/kill-switch state through the same authenticated boundary.
-- [ ] Add cross-process restart, lost-response, duplicate/reordered request and concurrent paper-runtime chaos tests.
-- [ ] Keep all execution paper-only; the current collector still lacks validated price/reserve reconstruction and fresh size-specific sell quotes.
+- [x] Wire a supervised Rust paper-runtime process into Compose with internal secret injection and restart policy; service performs mandatory restore and periodic reconciliation.\n- [x] Persist closed-trade net-edge outcomes from reconciled PostgreSQL fills, expose authenticated paginated history and rebuild the learner before the runtime reports ready.
+- [x] Persist account-level pause/freeze latch and audit reason through the authenticated boundary.\n- [ ] Persist every adaptive position directive and its quote/fill execution lifecycle.
+- [ ] Extend the current pool-restart and runtime-bootstrap tests into a real subprocess kill/restart plus lost-response/concurrent-supervisor chaos test.
+- [ ] Keep all execution paper-only; the current collector still lacks validated price/reserve reconstruction and fresh size-specific sell quotes. The supervisor intentionally creates no positions until this adapter exists.
+
+
+## Adaptive learner comparative simulation
+
+- [x] Add prequential synthetic comparison at 10k/50k/100k opportunities; first 30 closed outcomes per setup are calibration-only and all comparison metrics are measured out-of-sample after both segments have reached the minimum sample.
+- [x] Compare fixed baseline with adaptive filter using identical deterministic synthetic returns and explicit entry/exit fee + slippage assumptions.
+- [x] Report PnL, expectancy, win rate, profit factor, drawdown, return on notional, candidate blocks, reduced-risk samples and validated samples.
+- [ ] Run the new CI tier and inspect published summaries before claiming measured improvement.
+- [ ] Repeat on timestamped mainnet replay with dead launches, provider gaps, realistic quote depth and size-dependent fees/slippage before drawing any profitability conclusion.
