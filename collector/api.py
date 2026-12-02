@@ -392,6 +392,84 @@ async def wallet_balance_ledger(request: web.Request) -> web.Response:
 
 
 
+async def internal_market_context(request: web.Request) -> web.Response:
+    """HMAC-authenticated, read-only market context for the paper supervisor."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    mint = request.match_info.get("mint", "")
+    if not 32 <= len(mint) <= 64 or any(
+        char not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        for char in mint
+    ):
+        raise web.HTTPBadRequest(text="mint must be a base58 public key")
+    async with request.app[POOL_KEY].acquire() as conn:
+        rows = await conn.fetch(
+            "WITH ranked AS (
+                 SELECT pair_address,price_usd,liquidity_usd,observed_at,
+                        row_number() OVER (PARTITION BY pair_address ORDER BY observed_at DESC) AS rn
+                 FROM collector_market_snapshots
+                 WHERE token_mint=$1 AND target_is_base=TRUE
+                   AND observed_at >= now()-interval '1 hour'
+               ), best AS (
+                 SELECT pair_address FROM ranked WHERE rn=1
+                 ORDER BY liquidity_usd DESC NULLS LAST,observed_at DESC LIMIT 1
+               )
+               SELECT r.pair_address,r.price_usd::text AS price_usd,
+                      r.liquidity_usd::text AS liquidity_usd,r.observed_at,r.rn
+               FROM ranked r JOIN best b USING(pair_address)
+               WHERE r.rn<=2 ORDER BY r.rn",
+            mint,
+        )
+        feeds = await conn.fetch(
+            "SELECT connected,integrity_blocked,last_heartbeat_at
+               FROM collector_feeds WHERE enabled=TRUE"
+        )
+    now = datetime.now(timezone.utc)
+    current = rows[0] if rows else None
+    previous = rows[1] if len(rows) > 1 else None
+    age_ms = max(0, int((now-current["observed_at"]).total_seconds()*1000)) if current else None
+    price_change_pct = None
+    liquidity_drop_pct = None
+    if current and previous:
+        try:
+            old_price = Decimal(previous["price_usd"]) if previous["price_usd"] else None
+            new_price = Decimal(current["price_usd"]) if current["price_usd"] else None
+            old_liquidity = Decimal(previous["liquidity_usd"]) if previous["liquidity_usd"] else None
+            new_liquidity = Decimal(current["liquidity_usd"]) if current["liquidity_usd"] else None
+            if old_price is not None and new_price is not None and old_price > 0:
+                value = float((new_price-old_price)/old_price*Decimal(100))
+                price_change_pct = value if math.isfinite(value) else None
+            if old_liquidity is not None and new_liquidity is not None and old_liquidity > 0:
+                value = float(max(Decimal(0),(old_liquidity-new_liquidity)/old_liquidity*Decimal(100)))
+                liquidity_drop_pct = min(100.0,value) if math.isfinite(value) else None
+        except (InvalidOperation, ValueError, TypeError, OverflowError):
+            price_change_pct = None
+            liquidity_drop_pct = None
+    fresh_feeds = sum(
+        bool(row["connected"]) and not bool(row["integrity_blocked"])
+        and row["last_heartbeat_at"] is not None
+        and (now-row["last_heartbeat_at"]).total_seconds() <= 30
+        for row in feeds
+    )
+    return web.json_response({
+        "mint": mint, "source": "dexscreener",
+        "pair_address": current["pair_address"] if current else None,
+        "observed_at": _json_time(current["observed_at"]) if current else None,
+        "snapshot_age_ms": age_ms,
+        "market_data_fresh": age_ms is not None and age_ms <= 120000,
+        "feed_healthy": len(feeds) == 2 and fresh_feeds == 2,
+        "price_usd": current["price_usd"] if current else None,
+        "previous_price_usd": previous["price_usd"] if previous else None,
+        "liquidity_usd": current["liquidity_usd"] if current else None,
+        "previous_liquidity_usd": previous["liquidity_usd"] if previous else None,
+        "price_change_pct": price_change_pct,
+        "liquidity_drop_pct": liquidity_drop_pct,
+        "sell_quote_fresh": False,
+        "limitations": {"single_market_context_source": True, "ohlcv_available": False,
+            "on_chain_reserves_available": False, "size_specific_sell_quote_available": False,
+            "automatic_exit_allowed": False},
+    })
+
 async def market_flow_observation(request: web.Request) -> web.Response:
     """Expose observed token flow only; no inferred price, liquidity or executable quote."""
     claims = await authenticate(request, "market:read")
@@ -958,6 +1036,7 @@ def create_app(
     app.router.add_get("/v1/graph/neighborhood", graph_neighborhood)
     app.router.add_get("/v1/wallet/balance-ledger", wallet_balance_ledger)
     app.router.add_get("/v1/market/flow", market_flow_observation)
+    app.router.add_get("/internal/v1/market/{mint}/context", internal_market_context)
     app.router.add_get("/v1/graph/stream", graph_stream)
     app.router.add_post("/internal/v1/paper/entry", internal_paper_entry)
     app.router.add_post("/internal/v1/paper/exit", internal_paper_exit)
