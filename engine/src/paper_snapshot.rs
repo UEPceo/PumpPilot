@@ -2,6 +2,7 @@
 //! No third-party parser dependency; unknown fields are ignored after full syntax validation.
 use std::collections::HashMap;
 use crate::paper_execution::{PaperRecoverySnapshot, RecoveredPaperPosition};
+use crate::market::Candle;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Value { Object(HashMap<String, Value>), Array(Vec<Value>), String(String), Number(String), Bool(bool), Null }
@@ -169,6 +170,84 @@ pub struct MarketContextSnapshot {
     pub onchain_buyer_change_pct: Option<f64>,
     pub onchain_creator_sold_60s: Option<bool>,
     pub onchain_provider_agreement_coverage_pct: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OhlcvHistory {
+    pub pair_address: Option<String>,
+    pub fresh: bool,
+    pub reason: Option<String>,
+    pub latest_age_seconds: Option<f64>,
+    pub candles: Vec<(u64, Candle)>,
+}
+
+fn optional_string(map: &HashMap<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        _ => Err(format!("invalid_ohlcv_string_type:{key}")),
+    }
+}
+
+pub fn parse_ohlcv_history(input: &str) -> Result<OhlcvHistory, String> {
+    let root = Parser::new(input).finish()?;
+    let root = object(&root)?;
+    if string(root, "source")? != "geckoterminal" {
+        return Err("unexpected_ohlcv_source".into());
+    }
+    if number(root, "timeframe_seconds")? != 60.0 {
+        return Err("unsupported_ohlcv_timeframe".into());
+    }
+    let provider_fresh = boolean(root, "fresh")?;
+    let pair_address = optional_string(root, "pair_address")?;
+    let reason = optional_string(root, "reason")?;
+    let latest_age_seconds = optional_number(root, "latest_age_seconds")?;
+    let mut candles = Vec::new();
+    let mut prior_timestamp = None;
+    let mut contiguous = true;
+    for raw in array(field(root, "candles")?)? {
+        let row = object(raw)?;
+        let timestamp = number(row, "opened_at_ms")?;
+        if timestamp <= 0.0 || timestamp.fract() != 0.0 || timestamp > u64::MAX as f64 {
+            return Err("invalid_ohlcv_timestamp".into());
+        }
+        let timestamp = timestamp as u64;
+        if let Some(previous) = prior_timestamp {
+            if timestamp <= previous {
+                return Err("ohlcv_timestamps_not_strictly_increasing".into());
+            }
+            if timestamp - previous != 60_000 { contiguous = false; }
+        }
+        let candle = Candle {
+            open: number(row, "open")?,
+            high: number(row, "high")?,
+            low: number(row, "low")?,
+            close: number(row, "close")?,
+            volume: number(row, "volume")?,
+        };
+        if !candle.is_valid() {
+            return Err("invalid_ohlcv_candle_values".into());
+        }
+        candles.push((timestamp, candle));
+        prior_timestamp = Some(timestamp);
+        if candles.len() > 300 {
+            return Err("ohlcv_history_exceeds_limit".into());
+        }
+    }
+    let age_valid = latest_age_seconds
+        .map(|age| age.is_finite() && (0.0..=120.0).contains(&age))
+        .unwrap_or(false);
+    let fresh = provider_fresh && candles.len() >= 35 && age_valid && contiguous;
+    let reason = if fresh { None } else {
+        reason.or_else(|| Some(if candles.len() < 35 {
+            "insufficient_closed_candles".into()
+        } else if !contiguous {
+            "candle_gap".into()
+        } else {
+            "stale_or_unverified_ohlcv".into()
+        }))
+    };
+    Ok(OhlcvHistory { pair_address, fresh, reason, latest_age_seconds, candles })
 }
 
 fn optional_number(map: &HashMap<String, Value>, key: &str) -> Result<Option<f64>, String> {
