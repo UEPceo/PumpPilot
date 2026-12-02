@@ -165,12 +165,12 @@ impl PaperBook {
             return Err("adaptive_edge_gate_rejected_entry".into());
         }
         let trimmed = evidence_json.trim();
-        if !trimmed.starts_with('{') || !trimmed.ends_with('}') || trimmed.contains("\\\"adaptive_edge\\\"") {
+        if !trimmed.starts_with('{') || !trimmed.ends_with('}') || trimmed.contains("\"adaptive_edge\"") {
             return Err("evidence_must_be_object_without_adaptive_edge".into());
         }
         let separator = if trimmed == "{}" { "" } else { "," };
         let enriched_evidence = format!(
-            "{}{}\\\"adaptive_edge\\\":{{\\\"regime\\\":{},\\\"setup\\\":{}}}}}",
+            "{}{},\"adaptive_edge\":{{\"regime\":{},\"setup\":{}}}",
             &trimmed[..trimmed.len()-1], separator, key.regime, key.setup
         );
         self.open_persisted(client, account_id, request, &enriched_evidence, engine_version)
