@@ -641,4 +641,14 @@ mod tests {
         assert!(parse_market_context(bad_coverage).is_err());
     }
 
+    #[test] fn validates_persisted_profit_score_against_net_return() {
+        let valid = r#"{"reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
+            "offset":0,"limit":500,"total":1,"has_more":false,"outcomes":[{
+            "position_id":"closed-1","regime":1,"setup":7,"net_return_fraction":"0.05",
+            "profit_score":88,"closed_at_ms":1700000000000,"indicator_features":null}]}"#;
+        assert!(parse_edge_history_page(valid).is_ok());
+        let invalid = valid.replace("\"profit_score\":88", "\"profit_score\":87");
+        assert!(parse_edge_history_page(&invalid).is_err());
+    }
+
 }
