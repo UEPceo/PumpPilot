@@ -147,6 +147,13 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                    last_heartbeat_at=$1 WHERE provider_id='integration-provider'""",
                 now,
             )
+            await conn.execute(
+                """INSERT INTO collector_feeds(provider_id,endpoint_label,enabled,connected,
+                   integrity_blocked,last_heartbeat_at)
+                   VALUES('integration-provider-b','integration-test-b',TRUE,FALSE,FALSE,$1)
+                   ON CONFLICT(provider_id) DO NOTHING""",
+                now,
+            )
             for signature, event_index, relation, quote_delta, status in (
                 ("8" * 64, 0, "bought", -250_000_000, "complete"),
                 ("8" * 64, 1, "bought", -250_000_000, "complete"),
@@ -167,6 +174,28 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     "So11111111111111111111111111111111111111112",
                     quote_delta, status == "complete", status, now,
                 )
+            await conn.execute(
+                """INSERT INTO collector_decoded_event_sources
+                   (signature,slot,event_index,program_id,provider_id,instruction_name,
+                    relation,actor_wallet,mint,decoder_version,observed_at,received_at,account_map)
+                   VALUES($1,300,$2,$3,'integration-provider',$4,$5,$6,$7,'test-decoder',
+                          $8,$8,'{}'::jsonb)
+                   ON CONFLICT(provider_id,signature,event_index,program_id) DO NOTHING""",
+                signature, event_index, PROGRAM, "buy" if relation == "bought" else "sell",
+                relation, WALLET, MINT, now,
+            )
+            if signature in {"7" * 64, "9" * 64}:
+                await conn.execute(
+                    """INSERT INTO collector_decoded_event_sources
+                       (signature,slot,event_index,program_id,provider_id,instruction_name,
+                        relation,actor_wallet,mint,decoder_version,observed_at,received_at,account_map)
+                       VALUES($1,300,$2,$3,'integration-provider-b',$4,$5,$6,$7,'test-decoder',
+                              $8,$8,'{}'::jsonb)
+                       ON CONFLICT(provider_id,signature,event_index,program_id) DO NOTHING""",
+                    signature, event_index, PROGRAM, "buy" if relation == "bought" else "sell",
+                    relation, ("33333333333333333333333333333333" if signature == "9" * 64 else WALLET),
+                    MINT, now,
+                )
         response = await self.client.get(
             "/v1/market/flow",
             params={"mint": MINT, "window_minutes": "5"},
@@ -185,6 +214,9 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["flows"][0]["complete_events"], 4)
         self.assertEqual(result["flows"][0]["incomplete_events"], 1)
         self.assertEqual(result["flows"][0]["excluded_multi_instruction_events"], 2)
+        self.assertEqual(result["flows"][0]["observed_provider_count"], 2)
+        self.assertEqual(result["flows"][0]["matching_provider_count"], 2)
+        self.assertEqual(result["flows"][0]["mismatched_provider_count"], 1)
         self.assertFalse(result["limitations"]["price_available"])
         self.assertIn("not established", result["limitations"]["provider_consensus"])
         self.assertFalse(result["feed_health"]["healthy_for_two_provider_observation"])
