@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 import asyncpg
-from aiohttp import WSMsgType, web
+from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
 
 from .auth import (
     ACCESS_TTL_SECONDS, hash_secret, has_scope, issue_access_token,
@@ -69,6 +69,96 @@ async def authenticate(request: web.Request, required_scope: str) -> dict:
             or not set(claims["scopes"]).issubset(set(session["scopes"]))):
         raise web.HTTPUnauthorized(text="device session is revoked or expired")
     return claims
+
+
+async def assistant_chat(request: web.Request) -> web.Response:
+    claims = await authenticate(request, "assistant:chat")
+    body = await _body(request)
+    message = body.get("message")
+    history = body.get("history", [])
+    if not isinstance(message, str) or not 1 <= len(message.strip()) <= 2000:
+        raise web.HTTPBadRequest(text="message_must_be_1_to_2000_characters")
+    if not isinstance(history, list) or len(history) > 12:
+        raise web.HTTPBadRequest(text="history_must_contain_at_most_12_messages")
+    messages = []
+    for item in history:
+        if (not isinstance(item, dict) or set(item) != {"role", "content"}
+                or item["role"] not in {"user", "assistant"}
+                or not isinstance(item["content"], str) or len(item["content"]) > 2000):
+            raise web.HTTPBadRequest(text="invalid_chat_history")
+        messages.append({"role": item["role"], "content": item["content"]})
+    base_url = os.getenv("PUMPPILOT_ASSISTANT_API_URL", "").strip()
+    api_key = os.getenv("PUMPPILOT_ASSISTANT_API_KEY", "").strip()
+    model = os.getenv("PUMPPILOT_ASSISTANT_MODEL", "").strip()
+    if not base_url.startswith("https://") or not api_key or not model:
+        raise web.HTTPServiceUnavailable(text="assistant_model_not_configured")
+    async with request.app[POOL_KEY].acquire() as conn:
+        account = await conn.fetchrow(
+            """SELECT account_id,strategy_health_status,strategy_health_reason,entries_frozen
+               FROM paper_accounts ORDER BY strategy_health_updated_at DESC NULLS LAST,created_at DESC LIMIT 1"""
+        )
+        health = None
+        recent_decisions = []
+        if account is not None:
+            health = await conn.fetchrow(
+                """SELECT status,recent_trade_count,recent_mean_return::text,
+                          recent_profit_factor::text,recent_mean_profit_score::text,
+                          recommended_action,reasons,
+                          (EXTRACT(EPOCH FROM evaluated_at)*1000)::BIGINT AS evaluated_at_ms
+                   FROM paper_strategy_health_reports
+                   WHERE account_id=$1 ORDER BY evaluated_at DESC,report_id DESC LIMIT 1""",
+                account["account_id"],
+            )
+            recent_decisions = await conn.fetch(
+                """SELECT mint,action,score,reasons,observed_at
+                   FROM paper_decisions WHERE account_id=$1
+                   ORDER BY observed_at DESC,decision_id DESC LIMIT 8""",
+                account["account_id"],
+            )
+    context = {
+        "account_id": str(account["account_id"]) if account else None,
+        "strategy_health": dict(health) if health else {
+            "status": account["strategy_health_status"] if account else "unavailable"
+        },
+        "entries_frozen": bool(account["entries_frozen"]) if account else True,
+        "recent_decisions": [{
+            "mint": row["mint"], "action": row["action"], "score": row["score"],
+            "reasons": row["reasons"], "observed_at": _json_time(row["observed_at"]),
+        } for row in recent_decisions],
+    }
+    system = (
+        "Eres el asistente operativo de PumpPilot, un sistema de análisis y trading Solana. "
+        "Responde en español, de forma breve y verificable. Usa el contexto de estado adjunto. "
+        "Distingue datos reales reconciliados, señales on-chain y etiquetas shadow. "
+        "No inventes cotizaciones, operaciones, saldos ni resultados. No afirmes que hay trading real activo. "
+        "El modo live permanece deshabilitado hasta que se verifiquen wallet, firma, límites y autorización. "
+        "No reveles razonamiento interno privado; ofrece únicamente motivos resumidos, reglas aplicadas y acciones observables. "
+        "Si faltan datos, dilo explícitamente. Contexto actual: " + json.dumps(context, separators=(",", ":"), default=str)
+    )
+    outbound = [{"role": "system", "content": system}]
+    outbound.extend(messages[-12:])
+    outbound.append({"role": "user", "content": message.strip()})
+    timeout = ClientTimeout(total=20)
+    try:
+        async with ClientSession(timeout=timeout) as session:
+            async with session.post(
+                base_url,
+                headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
+                json={"model": model, "messages": outbound, "temperature": 0.2},
+            ) as response:
+                if response.status >= 500 or response.status == 429:
+                    raise web.HTTPServiceUnavailable(text="assistant_provider_temporarily_unavailable")
+                if response.status != 200:
+                    raise web.HTTPBadGateway(text="assistant_provider_request_failed")
+                payload = await response.json(content_type=None)
+        answer = payload["choices"][0]["message"]["content"]
+        if not isinstance(answer, str) or not answer.strip() or len(answer) > 8000:
+            raise ValueError("invalid_assistant_response")
+    except web.HTTPException:
+        raise
+    except Exception:
+        raise web.HTTPBadGateway(text="assistant_response_unavailable") from None
+    return web.json_response({"answer": answer.strip(), "context": context})
 
 
 async def health(request: web.Request) -> web.Response:
@@ -1823,6 +1913,7 @@ def create_app(
     app[INTERNAL_PAPER_SECRET_KEY] = internal_paper_secret
     app[GRAPH_STREAM_SLOTS_KEY] = asyncio.Semaphore(50)
     app.router.add_get("/health", health)
+    app.router.add_post("/v1/assistant/chat", assistant_chat)
     app.router.add_post("/v1/device/pair", pair_device)
     app.router.add_post("/v1/device/refresh", refresh_device)
     app.router.add_post("/v1/device/revoke", revoke_device)
