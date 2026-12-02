@@ -9,11 +9,12 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal as D
-from statistics import mean, stdev
+from statistics import mean
 from typing import Iterable
 
 COST_STRESS_MULTIPLIER = D("1.5")
 
+from collector.portfolio_allocation import _lcb95
 from collector.market_replay import (
     Candidate,
     build_candidates,
@@ -90,7 +91,7 @@ def _evaluate(candidates: list[Candidate], events: list[dict], *,
     ]
     n = len(returns)
     expectancy = mean(returns) if n else 0.0
-    lower_bound = expectancy - 1.96 * stdev(returns) / (n ** 0.5) if n > 1 else None
+    lower_bound = _lcb95(returns)
     wins = sum(1 for row in trace if D(row["net_pnl_usd"]) > 0)
     losses = sum(1 for row in trace if D(row["net_pnl_usd"]) < 0)
     gross_profit = D(report["gross_profit_usd"])
@@ -109,7 +110,7 @@ def _evaluate(candidates: list[Candidate], events: list[dict], *,
         "win_rate_pct": float(D(wins) / D(n) * D(100)) if n else None,
         "net_pnl_usd": str(pnl),
         "expectancy_per_notional": expectancy,
-        "expectancy_lcb_95_approx": lower_bound,
+        "expectancy_lcb_95_hac": lower_bound,
         "profit_factor": str(profit_factor) if profit_factor is not None else None,
         "max_drawdown_usd": report["max_drawdown_usd"],
         "max_drawdown_pct_starting_equity": str(drawdown_pct),
@@ -282,7 +283,7 @@ def run_walk_forward(series: dict, events: list[dict], *,
         for row in all_oos_trace if D(row["notional_usd"]) > 0
     ]
     oos_mean = mean(oos_returns) if oos_returns else 0.0
-    oos_lcb = oos_mean - 1.96 * stdev(oos_returns) / (len(oos_returns) ** 0.5) if len(oos_returns) > 1 else None
+    oos_lcb = _lcb95(oos_returns)
     sufficient_folds = sum(1 for fold in folds if fold.get("test", {}).get("trades", 0) >= 150)
     oos_max_drawdown_pct = max(
         (D(fold.get("test", {}).get("max_drawdown_pct_starting_equity", "0"))
@@ -316,7 +317,7 @@ def run_walk_forward(series: dict, events: list[dict], *,
             "minimum_training_expectancy_lower_bound": ">0",
             "maximum_training_drawdown_pct_starting_equity": "15",
             "minimum_training_trades": min_train_trades,
-            "selection_metric": "highest_approximate_95pct_lower_bound_of_net_return_on_notional",
+            "selection_metric": "highest_newey_west_hac_95pct_lower_bound_of_net_return_on_notional",
             "fallback": "no_trade",
         },
         "out_of_sample": {
@@ -327,7 +328,7 @@ def run_walk_forward(series: dict, events: list[dict], *,
             "net_pnl_usd": str(total_pnl),
             "profit_factor": str(pf) if pf is not None else None,
             "expectancy_per_notional": oos_mean,
-            "expectancy_lcb_95_approx": oos_lcb,
+            "expectancy_lcb_95_hac": oos_lcb,
             "eligible_test_folds": sufficient_folds,
             "fold_count": len(folds),
             "profitability_gate": "pass" if gate_pass else "fail",
@@ -338,5 +339,5 @@ def run_walk_forward(series: dict, events: list[dict], *,
         "no_trade_baseline": {"trades": 0, "net_pnl_usd": "0", "return_pct": "0"},
         "folds": folds,
         "selection_audit": selection_audit,
-        "warning": "Approximate normal lower bound is a screening heuristic, not calibrated statistical inference. No real-market dataset means no strategy profitability claim.",
+        "warning": "Newey-West HAC lower bound is a screening statistic, not calibrated proof of profitability. No real-market dataset means no strategy profitability claim.",
     }
