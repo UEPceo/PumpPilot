@@ -389,7 +389,7 @@ mod tests {
     #[test] fn rejects_stale_actionable_market_metrics_and_bad_liquidity() {
         let suffix = r#","onchain_evidence_fresh":false,"onchain_event_count_5m":0,
             "onchain_unique_buyers_30s":0,"onchain_unique_sellers_30s":0,
-            "onchain_creator_sold_60s":null,"onchain_provider_agreement_coverage_pct":null}"#;
+            "onchain_creator_sold_60s":null,"onchain_provider_agreement_coverage_pct":null"#;
         let stale = format!(r#"{{"source":"dexscreener","feed_healthy":true,"market_data_fresh":false,
             "price_change_pct":-2.0,"liquidity_drop_pct":null{suffix}}}"#);
         assert!(parse_market_context(&stale).is_err());
