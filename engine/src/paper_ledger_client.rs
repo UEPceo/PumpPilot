@@ -76,6 +76,44 @@ impl PaperLedgerClient {
     /// Persist an entry before committing the candidate PaperBook to memory.
     /// If the response is lost after the database commit, retrying the same
     /// idempotency key replays the original fill and remains safe.
+    /// Persist every evaluated candidate, including Watch and Reject, before any paper action.
+    pub fn record_strategy_observation(
+        &self,
+        account_id: &str,
+        request: &PaperOpenRequest,
+        evidence_json: &str,
+        engine_version: &str,
+        observed_at_ms: u64,
+    ) -> Result<String, PaperLedgerClientError> {
+        if request.idempotency_key.is_empty() || request.idempotency_key.len() > 128
+            || request.mint.is_empty() || request.mint.len() > 128
+            || engine_version.is_empty() || engine_version.len() > 64
+            || observed_at_ms == 0 || !is_json_object(evidence_json) {
+            return Err(PaperLedgerClientError("invalid strategy observation payload".into()));
+        }
+        let action = match request.decision.action {
+            EntryAction::Reject => "Reject",
+            EntryAction::Watch => "Watch",
+            EntryAction::EnterPaper => "EnterPaper",
+            EntryAction::EnterPaperResearch => "EnterPaperResearch",
+        };
+        let reasons = request.decision.reasons.iter()
+            .map(|reason| format!("\"{}\"", escape_json(reason)))
+            .collect::<Vec<_>>().join(",");
+        let decision_json = format!(
+            "{{\"action\":\"{}\",\"score\":{},\"research_mode\":{},\"stages_passed\":{},\"stages_total\":{},\"reasons\":[{}]}}",
+            action, request.decision.score, request.decision.research_mode,
+            request.decision.stages_passed, request.decision.stages_total, reasons
+        );
+        let body = format!(
+            "{{\"account_id\":\"{}\",\"observation_id\":\"{}\",\"mint\":\"{}\",\"decision\":{},\"evidence\":{},\"engine_version\":\"{}\",\"observed_at_ms\":{}}}",
+            escape_json(account_id), escape_json(&request.idempotency_key),
+            escape_json(&request.mint), decision_json, evidence_json,
+            escape_json(engine_version), observed_at_ms
+        );
+        self.send("POST", "/internal/v1/paper/observation", body.as_bytes())
+    }
+
     pub fn record_entry(
         &self,
         account_id: &str,
