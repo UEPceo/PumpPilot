@@ -373,10 +373,10 @@ impl PaperLedgerClient {
         }
         let age = market_data_age_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
         let evidence = format!(
-            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"readiness_evidence\":{},\"missing_evidence\":{},\"strategy_input_ready\":false,\"entry_authorized\":false}}",
+            "{{\\"source\\":\\"collector_autonomous_candidate_preselection\\",\\"candidate_state\\":\\"{}\\",\\"preselection_score\\":{},\\"dual_provider_flow_events\\":{},\\"unique_buyers_5m\\":{},\\"unique_sellers_5m\\":{},\\"candles_1m_count\\":{},\\"market_data_age_ms\\":{},\\"readiness_evidence\\":{},\\"missing_evidence\\":{},\\"pumpfun_curve_quote\\":{},\\"strategy_input_ready\\":false,\\"entry_authorized\\":false}}",
             candidate_state, preselection_score, dual_provider_flow_events,
             unique_buyers_5m, unique_sellers_5m, candles_1m_count, age,
-            readiness_evidence_json, missing_evidence_json
+            readiness_evidence_json, missing_evidence_json, pumpfun_curve_quote_json
         );
         let body = format!(
             "{{\"account_id\":\"{}\",\"observation_id\":\"{}\",\"mint\":\"{}\",\"decision\":{{\"action\":\"Watch\",\"score\":0,\"research_mode\":false,\"stages_passed\":0,\"stages_total\":7,\"reasons\":[\"rust_strategy_input_not_constructed\"]}},\"evidence\":{},\"engine_version\":\"{}\",\"observed_at_ms\":{}}}",
