@@ -158,7 +158,10 @@ async def record_entry(
             if replay is not None:
                 return replay
             account = await conn.fetchrow(
-                """SELECT account_mode,paused,entries_frozen
+                """SELECT account_mode,paused,entries_frozen,starting_capital_sol,
+                          max_open_positions,max_positions_per_mint,
+                          max_single_position_fraction,max_aggregate_exposure_fraction,
+                          reserve_fraction
                    FROM paper_accounts WHERE account_id=$1 FOR UPDATE""",
                 account_id,
             )
@@ -166,6 +169,45 @@ async def record_entry(
             if (account is None or account["paused"] or account["entries_frozen"]
                     or account["account_mode"] != expected_mode):
                 raise PaperAccountUnavailable("paper_account_unavailable")
+
+            # The account row lock serializes all entries for this account, so two
+            # concurrent requests cannot both spend the same remaining paper capital.
+            committed_cost = (
+                _decimal(fill["filled_size_sol"], "filled_size_sol")
+                + _decimal(fill["fee_sol"], "fee_sol")
+            )
+            starting_capital = _decimal(account["starting_capital_sol"], "starting_capital_sol")
+            realized = await conn.fetchval(
+                "SELECT COALESCE(SUM(realized_net_pnl_sol),0) FROM paper_positions WHERE account_id=$1",
+                account_id,
+            )
+            equity = starting_capital + _decimal(realized, "realized_pnl")
+            open_state = await conn.fetchrow(
+                """SELECT COUNT(*) FILTER (WHERE status='open') AS open_count,
+                          COUNT(*) FILTER (WHERE status='open' AND mint=$2) AS mint_count,
+                          COALESCE(SUM(remaining_cost_basis_sol) FILTER (WHERE status='open'),0) AS exposure
+                   FROM paper_positions WHERE account_id=$1""",
+                account_id, mint,
+            )
+            open_count = int(open_state["open_count"])
+            mint_count = int(open_state["mint_count"])
+            exposure = _decimal(open_state["exposure"], "open_exposure")
+            single_cap = equity * _decimal(account["max_single_position_fraction"], "max_single_position_fraction")
+            aggregate_cap = equity * _decimal(account["max_aggregate_exposure_fraction"], "max_aggregate_exposure_fraction")
+            reserve = equity * _decimal(account["reserve_fraction"], "reserve_fraction")
+            if equity <= 0:
+                raise PaperAccountUnavailable("paper_equity_depleted")
+            if open_count >= int(account["max_open_positions"]):
+                raise PaperAccountUnavailable("portfolio_max_open_positions_reached")
+            if mint_count >= int(account["max_positions_per_mint"]):
+                raise PaperAccountUnavailable("portfolio_max_positions_per_mint_reached")
+            if committed_cost > single_cap:
+                raise PaperAccountUnavailable("portfolio_single_position_cap_exceeded")
+            if exposure + committed_cost > aggregate_cap:
+                raise PaperAccountUnavailable("portfolio_aggregate_exposure_cap_exceeded")
+            if exposure + committed_cost > equity - reserve:
+                raise PaperAccountUnavailable("portfolio_reserve_would_be_breached")
+
             decision_id = await conn.fetchval(
                 """INSERT INTO paper_decisions
                    (account_id,mint,action,score,research_mode,stages_passed,stages_total,
