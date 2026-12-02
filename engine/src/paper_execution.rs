@@ -55,6 +55,7 @@ pub struct PaperPosition {
     pub remaining_cost_basis_sol: f64,
     pub realized_net_pnl_sol: f64,
     pub closed: bool,
+    pub research_mode: bool,
     pub exit_review_required: bool,
     pub requested_reduction_bps: u16,
 }
@@ -113,7 +114,7 @@ impl PaperBook {
             || request.mint.is_empty() || request.mint.len() > 64 {
             return Err("invalid_order_identity");
         }
-        if request.decision.action != EntryAction::EnterPaper
+        if !matches!(request.decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch)
             || !request.decision.estimated_position_sol.is_finite()
             || request.decision.estimated_position_sol <= 0.0 {
             return Err("strategy_did_not_authorize_paper_entry");
@@ -145,7 +146,8 @@ impl PaperBook {
         self.positions.insert(position_id.clone(), PaperPosition {
             position_id, mint: request.mint.clone(), remaining_token_quantity: token_quantity,
             remaining_cost_basis_sol: filled_size + fee, realized_net_pnl_sol: 0.0,
-            closed: false, exit_review_required: false, requested_reduction_bps: 0,
+            closed: false, research_mode: request.decision.research_mode,
+            exit_review_required: false, requested_reduction_bps: 0,
         });
         self.open_requests.insert(request.idempotency_key.clone(), (request, fill.clone()));
         Ok(fill)
