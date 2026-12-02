@@ -54,8 +54,8 @@ fn run() -> Result<(), String> {
             // The book remains paused/frozen and the same latch is written to PostgreSQL.
             continue;
         }
-        // Reload from a complete, stable, server-reconciled history. Never retain a
-        // partially fetched model if pagination, integrity or transport fails.
+        // Append only newly committed outcomes after the full position snapshot reconciles.
+        // Any partial page or integrity failure durably freezes the account.
         match runtime.refresh_learner_history(&client, &account_id) {
             Ok(outcomes) => println!(
                 "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"healthy\",\"cycle\":{},\"positions\":{},\"new_closed_outcomes\":{},\"entries_frozen\":{},\"strategy_paused\":{},\"market_adapter\":\"not_configured_no_entries\"}}",
