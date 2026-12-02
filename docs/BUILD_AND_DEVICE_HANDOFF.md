@@ -50,9 +50,9 @@ If the current main commit has no successful run, do not treat an older artifact
 ## Next implementation gates
 
 1. M2c: provider event matching, slot-gap/backfill recovery, fork/commitment handling, duplicate suppression across providers and stale-feed fail-closed state.
-3. M3: compile the Rust engine for supported Android ABIs and expose a narrow JNI boundary; prove parity against headless fixtures.
-4. M4: connect verified, timestamped market evidence to the Rust evaluator and local paper ledger; restart recovery and risk reconciliation must fail closed.
-5. M5: integrate the official Turnkey Android/Kotlin user-authentication and Solana wallet flow. Never embed server API-key JSON, seed phrases, or exported private keys.
-6. M6: replace legacy remote-only UI paths with local repositories, expose provider/slot/decoder/quorum/engine/database health, and test Doze, screen-off, thermal and memory pressure on the target phone.
+2. M3: compile the Rust engine for supported Android ABIs and expose a narrow JNI boundary; prove parity against headless fixtures.
+3. M4: connect verified, timestamped market evidence to the Rust evaluator and local paper ledger; restart recovery and risk reconciliation must fail closed.
+4. M5: integrate the official Turnkey Android/Kotlin user-authentication and Solana wallet flow. Never embed server API-key JSON, seed phrases, or exported private keys.
+5. M6: replace legacy remote-only UI paths with local repositories, expose provider/slot/decoder/quorum/engine/database health, and test Doze, screen-off, thermal and memory pressure on the target phone.
 
 The Android app must not claim continuous 24/7 execution. The foreground service remains explicitly user-started and must pause safely on provider disagreement, slot regression, process restart, missing evidence or stale feed. This M2 release is read-only and is not ready for automated trading.
