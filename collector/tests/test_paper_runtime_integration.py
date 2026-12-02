@@ -224,7 +224,10 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         }
         closed, _, _ = await self.post_signed_json(exit_path, exit_payload)
         self.assertEqual(closed.status, 200)
-        self.assertEqual((await closed.json())["status"], "closed")
+        closed_body = await closed.json()
+        self.assertEqual(closed_body["status"], "closed")
+        self.assertIsNotNone(closed_body["trade_score"])
+        self.assertGreater(closed_body["trade_score"]["profit_score"], 50)
         async with self.pool.acquire() as conn:
             score = await conn.fetchrow(
                 """SELECT profit_score,grade,net_return_fraction,scoring_version
