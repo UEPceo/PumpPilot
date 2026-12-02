@@ -385,6 +385,110 @@ async def wallet_balance_ledger(request: web.Request) -> web.Response:
     })
 
 
+
+async def market_flow_observation(request: web.Request) -> web.Response:
+    """Expose observed token flow only; no inferred price, liquidity or executable quote."""
+    claims = await authenticate(request, "market:read")
+    mint = request.query.get("mint", "")
+    if not 32 <= len(mint) <= 64 or any(
+        char not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        for char in mint
+    ):
+        raise web.HTTPBadRequest(text="mint must be a base58 public key")
+    try:
+        window_minutes = int(request.query.get("window_minutes", "5"))
+    except ValueError:
+        raise web.HTTPBadRequest(text="window_minutes must be an integer")
+    if not 1 <= window_minutes <= 60:
+        raise web.HTTPBadRequest(text="window_minutes must be 1..60")
+
+    async with request.app[POOL_KEY].acquire() as conn:
+        aggregates = await conn.fetch(
+            """SELECT quote_mint,quote_decimals,
+                      COUNT(*) FILTER (WHERE relation='bought') AS buy_events,
+                      COUNT(*) FILTER (WHERE relation='sold') AS sell_events,
+                      COUNT(DISTINCT actor_wallet) FILTER (WHERE relation='bought') AS unique_buyers,
+                      COUNT(DISTINCT actor_wallet) FILTER (WHERE relation='sold') AS unique_sellers,
+                      SUM(ABS(quote_delta_raw)) FILTER
+                        (WHERE relation='bought' AND balance_status='complete'
+                         AND quote_direction_consistent=TRUE)::text AS buy_quote_raw,
+                      SUM(ABS(quote_delta_raw)) FILTER
+                        (WHERE relation='sold' AND balance_status='complete'
+                         AND quote_direction_consistent=TRUE)::text AS sell_quote_raw,
+                      SUM(quote_delta_raw) FILTER
+                        (WHERE balance_status='complete'
+                         AND quote_direction_consistent=TRUE)::text AS net_quote_flow_raw,
+                      COUNT(*) FILTER (WHERE balance_status='complete') AS complete_events,
+                      COUNT(*) FILTER (WHERE balance_status<>'complete') AS incomplete_events,
+                      COUNT(DISTINCT provider_id) AS observed_provider_count,
+                      MAX(received_at) AS latest_received_at,
+                      MAX(observed_at) AS latest_observed_at
+               FROM collector_event_balance_deltas
+               WHERE mint=$1 AND received_at >= now()-($2 * interval '1 minute')
+               GROUP BY quote_mint,quote_decimals
+               ORDER BY quote_mint NULLS LAST,quote_decimals NULLS LAST""",
+            mint, window_minutes,
+        )
+        feeds = await conn.fetch(
+            """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
+               FROM collector_feeds WHERE enabled=TRUE ORDER BY provider_id"""
+        )
+    now = datetime.now(timezone.utc)
+    feed_states = [{
+        "provider_id": row["provider_id"],
+        "connected": bool(row["connected"]),
+        "integrity_blocked": bool(row["integrity_blocked"]),
+        "heartbeat_age_seconds": (
+            max(0, int((now - row["last_heartbeat_at"]).total_seconds()))
+            if row["last_heartbeat_at"] is not None else None
+        ),
+    } for row in feeds]
+    healthy_feeds = sum(
+        item["connected"] and not item["integrity_blocked"]
+        and item["heartbeat_age_seconds"] is not None
+        and item["heartbeat_age_seconds"] <= 30
+        for item in feed_states
+    )
+    return web.json_response({
+        "mint": mint,
+        "window_minutes": window_minutes,
+        "observed_at": now.isoformat(),
+        "feed_health": {
+            "configured_provider_count": len(feed_states),
+            "fresh_connected_provider_count": healthy_feeds,
+            "healthy_for_two_provider_observation": len(feed_states) == 2 and healthy_feeds == 2,
+            "providers": feed_states,
+        },
+        "flows": [{
+            "quote_mint": row["quote_mint"],
+            "quote_decimals": row["quote_decimals"],
+            "buy_events": int(row["buy_events"] or 0),
+            "sell_events": int(row["sell_events"] or 0),
+            "unique_buyers": int(row["unique_buyers"] or 0),
+            "unique_sellers": int(row["unique_sellers"] or 0),
+            "buy_quote_raw": row["buy_quote_raw"],
+            "sell_quote_raw": row["sell_quote_raw"],
+            "net_quote_flow_raw": row["net_quote_flow_raw"],
+            "complete_events": int(row["complete_events"] or 0),
+            "incomplete_events": int(row["incomplete_events"] or 0),
+            "observed_provider_count": int(row["observed_provider_count"] or 0),
+            "latest_received_at": _json_time(row["latest_received_at"]),
+            "latest_observed_at": _json_time(row["latest_observed_at"]),
+        } for row in aggregates],
+        "limitations": {
+            "price_available": False,
+            "liquidity_available": False,
+            "sell_quote_available": False,
+            "realized_pnl_available": False,
+            "amount_semantics": "owner-level net transaction deltas; not instruction-level swap amounts",
+            "native_sol": "native SOL balance changes are excluded from quote flow because rent and unrelated transfers may be included",
+            "provider_consensus": "not established; deduplicated event rows retain one provider attribution",
+            "incomplete_balance_rows": "counted but excluded from quote-flow sums",
+        },
+        "requested_by": claims["sub"],
+    })
+
+
 async def create_lab_session(request: web.Request) -> web.Response:
     claims = await authenticate(request, "lab:write")
     body = await _body(request)
@@ -594,6 +698,7 @@ def create_app(pool: asyncpg.Pool, jwt_secret: str) -> web.Application:
     app.router.add_get("/v1/graph/cursor", graph_cursor)
     app.router.add_get("/v1/graph/neighborhood", graph_neighborhood)
     app.router.add_get("/v1/wallet/balance-ledger", wallet_balance_ledger)
+    app.router.add_get("/v1/market/flow", market_flow_observation)
     app.router.add_get("/v1/graph/stream", graph_stream)
     app.router.add_post("/v1/lab/sessions", create_lab_session)
     app.router.add_get("/v1/lab/sessions/{session_id}/events", list_lab_events)
