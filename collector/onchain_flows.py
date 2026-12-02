@@ -8,7 +8,8 @@ quote asset. Ambiguous events remain visible as exclusions.
 from __future__ import annotations
 
 from collections import defaultdict
-from decimal import Decimal, InvalidOperation
+from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any
 
 SUPPORTED_QUOTE_MINTS = {
@@ -164,8 +165,19 @@ def trace_funding_paths(
     if not 1 <= max_hops <= 5 or not 1 <= max_age_seconds <= 86400:
         raise ValueError("invalid_trace_bounds")
     adjacency: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    now = datetime.now(timezone.utc)
     for row in transfers:
         if row.get("evidence_status") != "direct_transfer":
+            continue
+        observed = row.get("observed_at")
+        try:
+            observed_at = datetime.fromisoformat(str(observed).replace("Z", "+00:00"))
+            if observed_at.tzinfo is None:
+                continue
+            age = (now - observed_at.astimezone(timezone.utc)).total_seconds()
+        except (TypeError, ValueError):
+            continue
+        if age < -30 or age > max_age_seconds:
             continue
         if row.get("source_wallet") and row.get("destination_wallet"):
             adjacency[str(row["source_wallet"])].append(row)
