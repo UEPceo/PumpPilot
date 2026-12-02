@@ -681,6 +681,55 @@ async def internal_paper_account_snapshot(request: web.Request) -> web.Response:
     return web.json_response(_json_safe(snapshot))
 
 
+async def internal_paper_edge_history(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+        offset = int(request.query.get("offset", "0"))
+        limit = int(request.query.get("limit", "500"))
+        if offset < 0 or not 1 <= limit <= 1000:
+            raise ValueError()
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_edge_history_pagination")
+    pool = request.app[POOL_KEY]
+    # Do not expose a partially reconciled history. Verify the complete fill ledger first.
+    try:
+        await recover_account_snapshot(pool, account_id)
+    except PaperAccountUnavailable:
+        raise web.HTTPNotFound(text="paper_account_not_found")
+    except PaperLedgerCorruption:
+        raise web.HTTPConflict(text="paper_ledger_reconciliation_failed")
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT position_id,regime,setup,net_return_fraction,
+                      (EXTRACT(EPOCH FROM closed_at)*1000)::BIGINT AS closed_at_ms
+               FROM paper_edge_outcomes
+               WHERE account_id=$1
+               ORDER BY closed_at,position_id
+               OFFSET $2 LIMIT $3""",
+            account_id, offset, limit,
+        )
+        total = await conn.fetchval(
+            "SELECT count(*) FROM paper_edge_outcomes WHERE account_id=$1", account_id
+        )
+    return web.json_response({
+        "reconciliation": "passed",
+        "source": "postgresql_reconciled_paper_edge_outcomes",
+        "offset": offset,
+        "limit": limit,
+        "total": total,
+        "has_more": offset + len(rows) < total,
+        "outcomes": [{
+            "position_id": row["position_id"],
+            "regime": row["regime"],
+            "setup": row["setup"],
+            "net_return_fraction": str(row["net_return_fraction"]),
+            "closed_at_ms": row["closed_at_ms"],
+        } for row in rows],
+    })
+
+
 async def create_lab_session(request: web.Request) -> web.Response:
     claims = await authenticate(request, "lab:write")
     body = await _body(request)
