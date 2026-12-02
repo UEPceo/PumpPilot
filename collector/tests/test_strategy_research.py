@@ -52,14 +52,14 @@ class StrategyResearchTests(unittest.TestCase):
             "trades": 40,
             "net_pnl_usd": "20",
             "profit_factor": "1.5",
-            "expectancy_lcb_95_approx": 0.0001,
+            "expectancy_lcb_95_hac": 0.0001,
             "max_drawdown_pct_starting_equity": "4",
         }
         self.assertTrue(_eligible(base, 30))
         self.assertFalse(_eligible({**base, "trades": 29}, 30))
         self.assertFalse(_eligible({**base, "profit_factor": "1.29"}, 30))
         self.assertFalse(_eligible({**base, "max_drawdown_pct_starting_equity": "15.1"}, 30))
-        self.assertFalse(_eligible({**base, "expectancy_lcb_95_approx": -0.0001}, 30))
+        self.assertFalse(_eligible({**base, "expectancy_lcb_95_hac": -0.0001}, 30))
         self.assertFalse(_eligible({**base, "net_pnl_usd": "-1"}, 30))
         self.assertFalse(_eligible({**base, "unresolved_exit_data_candidates": 1}, 30))
 
