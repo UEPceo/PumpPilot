@@ -37,6 +37,54 @@ fn json_field<'a>(object: &'a str, key: &str) -> Option<&'a str> {
     }
 }
 
+fn json_raw_value<'a>(object: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{}\":", key);
+    let start = object.find(&needle)? + needle.len();
+    let tail = object[start..].trim_start();
+    let offset = object.len() - tail.len();
+    let bytes = tail.as_bytes();
+    let first = *bytes.first()?;
+    let end = match first {
+        b'"' => {
+            let mut escaped = false;
+            let mut found = None;
+            for (index, byte) in bytes.iter().enumerate().skip(1) {
+                if escaped { escaped = false; continue; }
+                if *byte == b'\\' { escaped = true; continue; }
+                if *byte == b'"' { found = Some(index + 1); break; }
+            }
+            found?
+        }
+        b'{' | b'[' => {
+            let mut stack = Vec::new();
+            let mut in_string = false;
+            let mut escaped = false;
+            let mut found = None;
+            for (index, byte) in bytes.iter().enumerate() {
+                if in_string {
+                    if escaped { escaped = false; }
+                    else if *byte == b'\\' { escaped = true; }
+                    else if *byte == b'"' { in_string = false; }
+                    continue;
+                }
+                match *byte {
+                    b'"' => in_string = true,
+                    b'{' => stack.push(b'}'),
+                    b'[' => stack.push(b']'),
+                    b'}' | b']' => {
+                        if stack.pop() != Some(*byte) { return None; }
+                        if stack.is_empty() { found = Some(index + 1); break; }
+                    }
+                    _ => {}
+                }
+            }
+            found?
+        }
+        _ => bytes.iter().position(|b| *b == b',' || *b == b'}')?,
+    };
+    Some(&object[offset..offset + end])
+}
+
 fn candidate_objects(body: &str) -> Result<Vec<&str>, String> {
     let marker = "\"candidates\":[";
     let start = body.find(marker).ok_or("candidate_queue_missing_array")? + marker.len();
@@ -112,18 +160,24 @@ fn process_candidate_preselection(
         };
         let last_seen = json_field(object, "last_seen_at_ms").ok_or("candidate_missing_last_seen")?
             .parse::<u64>().map_err(|_| "candidate_invalid_last_seen")?;
+        let readiness_evidence = json_raw_value(object, "readiness_evidence")
+            .filter(|value| value.starts_with('{') && value.ends_with('}'))
+            .ok_or("candidate_missing_readiness_evidence")?;
+        let missing_evidence = json_raw_value(object, "missing_evidence")
+            .filter(|value| value.starts_with('[') && value.ends_with(']'))
+            .ok_or("candidate_missing_evidence_gaps")?;
         if json_field(object, "strategy_input_ready") != Some("false")
             || json_field(object, "entry_authorized") != Some("false") {
             return Err("candidate_authorization_invariant_violation".into());
         }
-        let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen);
+        let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence);
         let fingerprint_hash = fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
             (hash ^ byte as u64).wrapping_mul(0x100000001b3)
         });
         let observation_id = format!("preselect-{:016x}", fingerprint_hash);
         client.record_candidate_preselection_watch(
             account_id, mint, &observation_id, state, score, flow, buyers, sellers,
-            candles, age, now_ms(),
+            candles, age, readiness_evidence, missing_evidence, now_ms(),
         ).map_err(|e| format!("candidate_watch_persist:{e}"))?;
         persisted += 1;
     }
@@ -314,6 +368,25 @@ mod tests {
     #[test]
     fn candidate_queue_parser_rejects_malformed_array() {
         assert!(candidate_objects(r#"{"candidates":[{"mint":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn candidate_evidence_parser_preserves_nested_json_values() {
+        let object = r#"{"readiness_evidence":{"price_usd":"1.25","nested":{"safe":true}},"missing_evidence":["token_controls","sell_quote"]}"#;
+        assert_eq!(
+            json_raw_value(object, "readiness_evidence"),
+            Some(r#"{"price_usd":"1.25","nested":{"safe":true}}"#)
+        );
+        assert_eq!(
+            json_raw_value(object, "missing_evidence"),
+            Some(r#"["token_controls","sell_quote"]"#)
+        );
+    }
+
+    #[test]
+    fn candidate_evidence_parser_rejects_unterminated_json() {
+        let object = r#"{"readiness_evidence":{"nested":[1,2]}"#;
+        assert_eq!(json_raw_value(object, "readiness_evidence"), None);
     }
 
     #[test]
