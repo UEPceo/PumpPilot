@@ -54,6 +54,12 @@ def _sum_owner_mint(rows: Any, owner: str, mint: str) -> tuple[int, int] | None:
     return sum(amounts), next(iter(decimals))
 
 
+def _exact_nonnegative_int(value: Any, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"invalid {field}")
+    return value
+
+
 def _wallet_lamport_delta(transaction: dict[str, Any], owner: str) -> tuple[int | None, int | None, int | None, str | None]:
     meta = transaction.get("meta") or {}
     keys = _keys(transaction)
@@ -65,12 +71,11 @@ def _wallet_lamport_delta(transaction: dict[str, Any], owner: str) -> tuple[int 
     post = meta.get("postBalances") or []
     delta = None
     if index >= 0 and index < len(pre) and index < len(post):
-        try:
-            delta = int(post[index]) - int(pre[index])
-        except (TypeError, ValueError):
-            raise ValueError("invalid native lamport balances")
+        pre_value = _exact_nonnegative_int(pre[index], "pre lamport balance")
+        post_value = _exact_nonnegative_int(post[index], "post lamport balance")
+        delta = post_value - pre_value
     fee = meta.get("fee")
-    fee_value = int(fee) if fee is not None else None
+    fee_value = _exact_nonnegative_int(fee, "transaction fee") if fee is not None else None
     fee_payer = keys[0] if keys else None
     actor_fee = fee_value if fee_value is not None and fee_payer == owner else 0
     return delta, fee_value, actor_fee, fee_payer
