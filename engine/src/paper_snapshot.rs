@@ -172,7 +172,7 @@ pub struct MarketContextSnapshot {
     pub onchain_provider_agreement_coverage_pct: Option<f64>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct OhlcvHistory {
     pub pair_address: Option<String>,
     pub fresh: bool,
