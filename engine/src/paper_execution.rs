@@ -240,6 +240,9 @@ impl PaperBook {
             unique_sellers_30s: context.onchain_unique_sellers_30s,
             net_flow_ratio_pct: context.onchain_net_flow_ratio_pct,
             top_wallet_share_pct: context.onchain_top_wallet_share_pct,
+            buyer_change_pct: context.onchain_buyer_change_pct,
+            creator_sold_60s: context.onchain_creator_sold_60s,
+            price_change_pct: context.price_change_pct,
         };
         request.decision = runtime.evaluate_entry_with_onchain_flow(input, key, &flow_evidence);
         let trimmed = evidence_json.trim();
@@ -253,7 +256,7 @@ impl PaperBook {
         let indicator_json = analyze_indicators(&input.candles)
             .map(|analysis| analysis.to_json()).unwrap_or_else(|| "null".to_string());
         let onchain_json = format!(
-            "{{\"fresh\":{},\"event_count_5m\":{},\"unique_buyers_30s\":{},\"unique_sellers_30s\":{},\"buyer_change_pct\":{},\"creator_sold_60s\":{},\"provider_coverage_pct\":{},\"net_flow_ratio_pct\":{},\"top_wallet_share_pct\":{}}}",
+            "{{\"fresh\":{},\"event_count_5m\":{},\"unique_buyers_30s\":{},\"unique_sellers_30s\":{},\"buyer_change_pct\":{},\"creator_sold_60s\":{},\"provider_coverage_pct\":{},\"net_flow_ratio_pct\":{},\"top_wallet_share_pct\":{},\"price_change_pct\":{}}}",
             context.onchain_evidence_fresh, context.onchain_event_count_5m,
             context.onchain_unique_buyers_30s, context.onchain_unique_sellers_30s,
             optional_number_json(context.onchain_buyer_change_pct),
@@ -261,6 +264,7 @@ impl PaperBook {
             optional_number_json(context.onchain_provider_agreement_coverage_pct),
             optional_number_json(context.onchain_net_flow_ratio_pct),
             optional_number_json(context.onchain_top_wallet_share_pct),
+            optional_number_json(context.price_change_pct),
         );
         let enriched_evidence = format!(
             "{}{},\"adaptive_edge\":{{\"regime\":{},\"setup\":{}}},\"indicator_intelligence\":{},\"onchain_intelligence\":{}",
