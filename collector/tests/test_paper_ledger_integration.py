@@ -387,6 +387,37 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(row["action"], "Reject")
             self.assertEqual(row["score"], 12)
             self.assertTrue(row["research_mode"])
+
+            observed_at = datetime.fromtimestamp(body["observed_at_ms"] / 1000, tz=timezone.utc)
+            prices = ["1.0", "1.1", "0.9", "1.2", "1.05", "1.1"]
+            async with self.pool.acquire() as conn:
+                for index, price in enumerate(prices):
+                    await conn.execute(
+                        """INSERT INTO collector_market_snapshots
+                           (token_mint,pair_address,target_is_base,price_usd,liquidity_usd,
+                            observed_at,raw_payload)
+                           VALUES($1,'ShadowPair111',TRUE,$2,10000,$3,'{}'::jsonb)""",
+                        body["mint"], Decimal(price), observed_at + timedelta(seconds=index * 60),
+                    )
+            from collector.shadow_outcomes import label_matured_observations
+            labelled = await label_matured_observations(self.pool)
+            self.assertEqual(labelled, 1)
+            async with self.pool.acquire() as conn:
+                shadow = await conn.fetchrow(
+                    """SELECT horizon_seconds,sample_count,max_gap_seconds,
+                              shadow_return_fraction,indicator_features,label_source
+                       FROM paper_strategy_shadow_outcomes
+                       WHERE account_id=$1 AND observation_id=$2""",
+                    self.account_id, body["observation_id"],
+                )
+            self.assertEqual(shadow["horizon_seconds"], 300)
+            self.assertEqual(shadow["sample_count"], 6)
+            self.assertEqual(shadow["max_gap_seconds"], 60)
+            self.assertEqual(shadow["label_source"], "dexscreener_same_pair_snapshot_path")
+            features = shadow["indicator_features"]
+            if isinstance(features, str):
+                features = json.loads(features)
+            self.assertEqual(features["version"], 1)
         finally:
             await client.close()
 
