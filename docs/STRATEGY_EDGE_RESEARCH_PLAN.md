@@ -32,7 +32,11 @@ DATABASE_URL="$PUMPPILOT_READONLY_DATABASE_URL" \
 
 The report checks that each closed position's realized PnL matches the sum of its sell-fill realized PnL, reports fee and slippage fields, and flags mismatches instead of repairing them. Shadow returns are never included in realized PnL, win rate or profit factor.
 
-Known schema limitation found during implementation: `paper_fills` does not persist an explicit exit trigger/reason or structured per-exit decision context. Therefore the report deliberately labels loss attribution as unclassified instead of inferring that a loss came from selection, timing, stop logic or liquidity. Adding reliable exit-reason provenance is a prerequisite for causal loss attribution. The exporter is read-only and has not been run against a configured paper database in this work session.
+Known schema limitation found during implementation: `paper_fills` does not persist an explicit exit trigger/reason or structured per-exit decision context. Therefore the report deliberately labels loss attribution as unclassified instead of inferring that a loss came from selection, timing, stop logic or liquidity. Adding reliable exit-reason provenance is a prerequisite for causal loss attribution. The exporter is read-only and has not been run against a configured paper database in this work session. The new unit tests have been added but have not been executed; no CI workflow was triggered.
+
+## Replay integrity correction
+
+The replay candidate builder previously used the future exit snapshot's liquidity as an entry filter and rejected candidates when any future mark-path gap exceeded the configured threshold. Both conditions leak information that is unavailable at entry and can create survivorship bias. Entry eligibility now checks only the historical lookback and entry-time liquidity. Future exit liquidity remains an exit-time impact input; future path gaps mark the candidate as unresolved and the simulator excludes it from completed-trade profitability metrics. Walk-forward training eligibility fails closed if unresolved exit-data candidates are present. A dedicated regression test covers future liquidity collapse, and the gap test now verifies that the entry is retained but its outcome is marked incomplete.
 
 ## Phase 0 — Freeze and reproduce the baseline
 
