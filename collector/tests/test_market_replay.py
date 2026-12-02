@@ -120,6 +120,26 @@ class MarketReplayTests(unittest.TestCase):
         self.assertEqual(accepted, [])
         self.assertEqual(stats["insufficient_onchain_evidence"], 1)
 
+    def test_replay_drawdown_marks_interim_adverse_price_before_recovery(self):
+        path = (
+            (self.start, D("1.0")),
+            (self.start + timedelta(minutes=1), D("0.80")),
+            (self.start + timedelta(minutes=2), D("1.10")),
+        )
+        candidate = Candidate(
+            1, 3, "mint-drawdown", "pair-drawdown", self.start,
+            self.start + timedelta(minutes=2), D("1.0"), D("1.10"),
+            D("50000"), D("50000"), D("200"), mark_path=path,
+        )
+        report = simulate_tier(
+            [candidate], 1, starting_balance_usd=D("10000"),
+            position_fraction=D("0.01"), base_slippage_bps=D("0"),
+            fee_bps=D("0"), impact_multiplier=D("0"),
+        )
+        self.assertEqual(report["completed_round_trips"], 1)
+        self.assertGreater(D(report["max_drawdown_usd"]), D("10"))
+        self.assertGreater(D(report["net_pnl_usd"]), D("0"))
+
     def test_paper_balance_charges_both_sides_and_records_net_pnl(self):
         candidate = build_candidates(
             load_series(self.rows(["1", "1", "1", "1.02", "1.03", "1.04", "1.05", "1.06"])),
