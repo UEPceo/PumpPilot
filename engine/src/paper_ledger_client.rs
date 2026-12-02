@@ -6,7 +6,7 @@
 use crate::paper_execution::{PaperCloseRequest, PaperFill, PaperOpenRequest, PaperPosition, PaperSide};
 use crate::strategy::EntryAction;
 use crate::paper_execution::PaperRecoverySnapshot;
-use crate::paper_snapshot::{parse_recovery_snapshot, parse_edge_history_page, PaperEdgeHistoryPage};
+use crate::paper_snapshot::{parse_recovery_snapshot, parse_edge_history_page, parse_market_context, PaperEdgeHistoryPage, MarketContextSnapshot};
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -208,9 +208,21 @@ impl PaperLedgerClient {
         parse_edge_history_page(&body).map_err(PaperLedgerClientError)
     }
 
+    /// Fetch current DEX context for an open paper position. Observation-only; no executable sell quote.
+    pub fn market_context(&self, mint: &str) -> Result<MarketContextSnapshot, PaperLedgerClientError> {
+        if mint.len() < 32 || mint.len() > 64 || !mint.bytes().all(
+            |b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'I' | b'O' | b'l')
+        ) { return Err(PaperLedgerClientError("invalid market mint".into())); }
+        let path = format!("/internal/v1/market/{}/context", mint);
+        let body = self.send("GET", &path, b"")?;
+        parse_market_context(&body).map_err(PaperLedgerClientError)
+    }
+
     fn send(&self, method: &str, path: &str, body: &[u8]) -> Result<String, PaperLedgerClientError> {
-        if body.len() > MAX_REQUEST_BYTES || !path.starts_with("/internal/v1/paper/") {
-            return Err(PaperLedgerClientError("internal paper request exceeds bounds".into()));
+        let allowed_path = path.starts_with("/internal/v1/paper/")
+            || path.starts_with("/internal/v1/market/");
+        if body.len() > MAX_REQUEST_BYTES || !allowed_path {
+            return Err(PaperLedgerClientError("internal service request exceeds bounds".into()));
         }
         let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)
             .map_err(|_| PaperLedgerClientError("system clock before unix epoch".into()))?
