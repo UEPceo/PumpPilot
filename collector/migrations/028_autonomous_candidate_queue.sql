@@ -6,7 +6,7 @@ CREATE TABLE IF NOT EXISTS paper_candidate_queue (
   last_seen_at TIMESTAMPTZ NOT NULL,
   last_event_slot BIGINT NOT NULL DEFAULT 0 CHECK (last_event_slot >= 0),
   latest_market_snapshot_id BIGINT REFERENCES collector_market_snapshots(snapshot_id),
-  candidate_state TEXT NOT NULL CHECK (candidate_state IN ('awaiting_evidence','awaiting_engine_input','expired')),
+  candidate_state TEXT NOT NULL CHECK (candidate_state IN ('awaiting_evidence','awaiting_engine_input','blocked','expired')),
   preselection_score SMALLINT NOT NULL CHECK (preselection_score BETWEEN 0 AND 100),
   dual_provider_flow_events INTEGER NOT NULL DEFAULT 0 CHECK (dual_provider_flow_events >= 0),
   unique_buyers_5m INTEGER NOT NULL DEFAULT 0 CHECK (unique_buyers_5m >= 0),
