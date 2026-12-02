@@ -341,6 +341,11 @@ impl PaperLedgerClient {
     }
 
 
+    /// Read the current first-open calibration gate. Missing/unavailable status must fail closed.
+    pub fn learning_calibration_status(&self) -> Result<String, PaperLedgerClientError> {
+        self.send("GET", "/internal/v1/runtime/calibration", b"")
+    }
+
     /// Read the collector's informational candidate queue. This endpoint cannot authorize entries.
     pub fn candidate_queue(&self, limit: usize) -> Result<String, PaperLedgerClientError> {
         if !(1..=200).contains(&limit) {
@@ -389,7 +394,8 @@ impl PaperLedgerClient {
     fn send(&self, method: &str, path: &str, body: &[u8]) -> Result<String, PaperLedgerClientError> {
         let allowed_path = path.starts_with("/internal/v1/paper/")
             || path.starts_with("/internal/v1/market/")
-            || path.starts_with("/internal/v1/candidates/");
+            || path.starts_with("/internal/v1/candidates/")
+            || path.starts_with("/internal/v1/runtime/");
         if body.len() > MAX_REQUEST_BYTES || !allowed_path {
             return Err(PaperLedgerClientError("internal service request exceeds bounds".into()));
         }

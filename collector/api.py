@@ -149,6 +149,7 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
         "strategy_health_reason": account["strategy_health_reason"] if account else None,
         "strategy_health_updated_at": _json_time(account["strategy_health_updated_at"]) if account else None,
         "entries_frozen": bool(account["entries_frozen"]) if account else True,
+        "learning_calibration": await _runtime_calibration_status(request.app[POOL_KEY]),
         "health_report": dict(health) if health else None,
         "recent_decisions": [{
             "mint": row["mint"], "action": row["action"], "score": row["score"],
@@ -998,8 +999,39 @@ async def internal_market_context(request: web.Request) -> web.Response:
                             "token2022_transfer_fees_not_included", "priority_fees_not_included",
                             "not_an_executable_quote"],
         }
+    async with request.app[POOL_KEY].acquire() as conn:
+        graph = await conn.fetchrow(
+            """SELECT COUNT(*) AS edge_count,
+                      COUNT(DISTINCT CASE WHEN from_entity_id=$1 THEN to_entity_id
+                                          ELSE from_entity_id END) AS connected_wallets,
+                      COALESCE(SUM(event_count),0) AS event_count,
+                      COUNT(DISTINCT relation) AS relation_types,
+                      MAX(last_seen_at) AS latest_event_at
+               FROM wallet_graph_edges
+               WHERE from_entity_id=$1 OR to_entity_id=$1""", mint
+        )
+        graph_evidence = await conn.fetchval(
+            """SELECT COUNT(*) FROM wallet_graph_evidence e
+               JOIN wallet_graph_edges g ON g.id=e.edge_id
+               WHERE g.from_entity_id=$1 OR g.to_entity_id=$1""", mint
+        )
+    graph_age_ms = (
+        max(0, int((now-graph["latest_event_at"]).total_seconds()*1000))
+        if graph["latest_event_at"] else None
+    )
     return web.json_response({
         "mint": mint, "source": "dexscreener", "pumpfun_curve_quote": curve_quote_json,
+        "onchain_graph": {
+            "source": "wallet_graph_evidence",
+            "edge_count": int(graph["edge_count"] or 0),
+            "connected_wallets": int(graph["connected_wallets"] or 0),
+            "event_count": int(graph["event_count"] or 0),
+            "evidence_count": int(graph_evidence or 0),
+            "relation_types": int(graph["relation_types"] or 0),
+            "latest_event_age_ms": graph_age_ms,
+            "scope": "direct_wallet_token_edges_only",
+            "confidence_semantics": "observed instruction evidence, not beneficial ownership",
+        },
         "pair_address": current["pair_address"] if current else None,
         "observed_at": _json_time(current["observed_at"]) if current else None,
         "snapshot_age_ms": age_ms,
@@ -1520,6 +1552,15 @@ async def internal_strategy_observation(request: web.Request) -> web.Response:
 
 async def internal_paper_entry(request: web.Request) -> web.Response:
     body = await _internal_json_body(request)
+    async with request.app[POOL_KEY].acquire() as conn:
+        calibration = await _runtime_calibration_status(conn)
+    if not calibration.get("ready", False):
+        raise web.HTTPConflict(
+            text=json.dumps({"error":"learning_calibration_locked",
+                             "remaining_seconds":calibration.get("remaining_seconds"),
+                             "blocking_reasons":calibration.get("blocking_reasons",
+                                 ["awaiting_first_app_open"])})
+        )
     required = {"account_id", "decision", "evidence", "request", "fill",
                 "position", "engine_version"}
     if not required.issubset(body) or set(body) - (required | {"observed_at"}):
@@ -1808,6 +1849,96 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
         } for row in rows],
     })
 
+
+
+async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -> dict:
+    if start_if_missing:
+        await conn.execute(
+            """INSERT INTO runtime_learning_calibration(id,started_at)
+               VALUES(1,now()) ON CONFLICT(id) DO NOTHING"""
+        )
+    config = await conn.fetchrow(
+        """SELECT started_at,min_duration_seconds,required_decoded_events,
+                  required_graph_edges,required_curve_quotes,required_market_snapshots,
+                  completed_at
+           FROM runtime_learning_calibration WHERE id=1"""
+    )
+    if config is None:
+        return {
+            "started": False, "ready": False, "remaining_seconds": 86400,
+            "reason": "awaiting_first_app_open",
+            "counts": {"decoded_events": 0, "graph_edges": 0,
+                       "curve_quotes": 0, "market_snapshots": 0},
+            "requirements": {"duration_seconds": 86400, "decoded_events": 5000,
+                             "graph_edges": 500, "curve_quotes": 500,
+                             "market_snapshots": 100},
+        }
+    counts = await conn.fetchrow(
+        """SELECT
+             (SELECT count(*) FROM collector_decoded_events WHERE observed_at >= $1) AS decoded_events,
+             (SELECT count(*) FROM wallet_graph_edges WHERE first_seen_at >= $1) AS graph_edges,
+             (SELECT count(*) FROM pumpfun_curve_quotes WHERE observed_at >= $1) AS curve_quotes,
+             (SELECT count(*) FROM collector_market_snapshots WHERE observed_at >= $1) AS market_snapshots""",
+        config["started_at"],
+    )
+    feeds = await conn.fetchrow(
+        """SELECT count(*) FILTER (WHERE connected AND NOT integrity_blocked
+                    AND last_heartbeat_at >= now()-interval '30 seconds') AS healthy
+           FROM collector_feeds WHERE enabled=TRUE"""
+    )
+    elapsed = max(0, int((datetime.now(timezone.utc)-config["started_at"]).total_seconds()))
+    remaining = max(0, int(config["min_duration_seconds"])-elapsed)
+    checks = {
+        "duration": remaining == 0,
+        "decoded_events": int(counts["decoded_events"]) >= int(config["required_decoded_events"]),
+        "graph_edges": int(counts["graph_edges"]) >= int(config["required_graph_edges"]),
+        "curve_quotes": int(counts["curve_quotes"]) >= int(config["required_curve_quotes"]),
+        "market_snapshots": int(counts["market_snapshots"]) >= int(config["required_market_snapshots"]),
+        "dual_feeds_healthy": int(feeds["healthy"] or 0) >= 2,
+    }
+    ready = all(checks.values())
+    if ready and config["completed_at"] is None:
+        await conn.execute(
+            """UPDATE runtime_learning_calibration SET completed_at=now(),
+                      last_evaluated_at=now() WHERE id=1 AND completed_at IS NULL"""
+        )
+    else:
+        await conn.execute(
+            "UPDATE runtime_learning_calibration SET last_evaluated_at=now() WHERE id=1"
+        )
+    reasons = [name for name, passed in checks.items() if not passed]
+    return {
+        "started": True, "ready": ready,
+        "started_at": _json_time(config["started_at"]),
+        "elapsed_seconds": elapsed, "remaining_seconds": remaining,
+        "completed_at": _json_time(config["completed_at"]) if config["completed_at"] else (_json_time(datetime.now(timezone.utc)) if ready else None),
+        "counts": {key: int(counts[key] or 0) for key in
+                   ("decoded_events","graph_edges","curve_quotes","market_snapshots")},
+        "requirements": {
+            "duration_seconds": int(config["min_duration_seconds"]),
+            "decoded_events": int(config["required_decoded_events"]),
+            "graph_edges": int(config["required_graph_edges"]),
+            "curve_quotes": int(config["required_curve_quotes"]),
+            "market_snapshots": int(config["required_market_snapshots"]),
+        },
+        "checks": checks, "blocking_reasons": reasons,
+        "healthy_solana_providers": int(feeds["healthy"] or 0),
+    }
+
+
+async def runtime_first_open(request: web.Request) -> web.Response:
+    await authenticate(request, "strategy:read")
+    async with request.app[POOL_KEY].acquire() as conn:
+        status = await _runtime_calibration_status(conn, start_if_missing=True)
+    return web.json_response(status)
+
+
+async def internal_runtime_calibration_status(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    async with request.app[POOL_KEY].acquire() as conn:
+        status = await _runtime_calibration_status(conn)
+    return web.json_response(status)
 
 async def internal_candidate_queue(request: web.Request) -> web.Response:
     raw = await request.read()
@@ -2180,6 +2311,8 @@ def create_app(
     app[GRAPH_STREAM_SLOTS_KEY] = asyncio.Semaphore(50)
     app.router.add_get("/health", health)
     app.router.add_get("/v1/strategy/telemetry", strategy_telemetry)
+    app.router.add_post("/v1/runtime/first-open", runtime_first_open)
+    app.router.add_get("/internal/v1/runtime/calibration", internal_runtime_calibration_status)
     app.router.add_get("/v1/wallet/turnkey/status", turnkey_wallet_status)
     app.router.add_post("/v1/assistant/chat", assistant_chat)
     app.router.add_post("/v1/device/pair", pair_device)

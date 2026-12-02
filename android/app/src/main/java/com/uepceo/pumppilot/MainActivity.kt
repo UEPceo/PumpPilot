@@ -66,6 +66,21 @@ private class AssistantChatClient(
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).build(),
 ) {
+    fun startFirstOpenCalibration(token: String): JSONObject {
+        if (!apiBaseUrl.startsWith("https://") || apiBaseUrl.contains(".invalid"))
+            throw IllegalStateException("Backend HTTPS no configurado.")
+        val request = Request.Builder()
+            .url(apiBaseUrl.trimEnd('/') + "/v1/runtime/first-open")
+            .header("Authorization", "Bearer " + token)
+            .post("{}".toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        client.newCall(request).execute().use { response ->
+            val raw = response.body?.string().orEmpty()
+            if (!response.isSuccessful) throw IllegalStateException("Inicio de calibración no disponible (" + response.code + ").")
+            return JSONObject(raw)
+        }
+    }
+
     fun telemetry(token: String): JSONObject {
         if (!apiBaseUrl.startsWith("https://") || apiBaseUrl.contains(".invalid"))
             throw IllegalStateException("Backend HTTPS no configurado.")
@@ -259,6 +274,11 @@ fun PumpPilotScreen() {
         accessToken = token
         if (token != null) {
             authStatus = "Dispositivo vinculado. Sesión segura disponible."
+            try {
+                withContext(Dispatchers.IO) { assistantClient.startFirstOpenCalibration(token) }
+            } catch (_: Exception) {
+                authStatus = "Sesión vinculada; calibración pendiente de sincronización."
+            }
             try {
                 graphCursor = withContext(Dispatchers.IO) { sessionManager.currentGraphCursor(token) }
             } catch (_: Exception) {
