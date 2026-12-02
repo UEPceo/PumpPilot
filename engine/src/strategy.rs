@@ -15,7 +15,13 @@ pub struct ExecutionReadiness {
     pub sell_quote_fresh: bool,
     pub sell_quote_age_ms: Option<u64>,
     pub sell_depth_to_position_ratio: Option<f64>,
+    /// All-in round-trip cost fraction: AMM/provider/network/priority fees,
+    /// token transfer fees, spread, price impact and slippage for this size.
     pub round_trip_cost_fraction: Option<f64>,
+    /// Conservative expected gross move for this exact strategy setup, before costs.
+    pub expected_gross_edge_fraction: Option<f64>,
+    /// Additional net edge buffer required after all-in costs (model uncertainty).
+    pub minimum_net_edge_fraction: Option<f64>,
     pub estimated_entry_impact_pct: Option<f64>,
     pub estimated_exit_impact_pct: Option<f64>,
 }
@@ -161,13 +167,21 @@ pub fn evaluate_entry(x: &StrategyInput) -> StrategyDecision {
         .zip(x.execution.estimated_exit_impact_pct)
         .map(|(a,b)| a.is_finite() && b.is_finite() && a >= 0.0 && b >= 0.0 && a <= 3.0 && b <= 5.0)
         .unwrap_or(false);
-    let cost_ok = x.execution.round_trip_cost_fraction
-        .map(|v| v.is_finite() && (0.0..=0.08).contains(&v)).unwrap_or(false);
+    let all_in_cost = x.execution.round_trip_cost_fraction;
+    let edge_buffer = x.execution.minimum_net_edge_fraction;
+    let gross_edge = x.execution.expected_gross_edge_fraction;
+    let cost_ok = all_in_cost.zip(edge_buffer).zip(gross_edge)
+        .map(|((cost, buffer), edge)| {
+            cost.is_finite() && (0.0..=0.20).contains(&cost)
+                && buffer.is_finite() && (0.0..=0.10).contains(&buffer)
+                && edge.is_finite() && (0.0..=1.0).contains(&edge)
+                && edge > cost + buffer
+        }).unwrap_or(false);
     if x.execution.sell_quote_fresh && quote_age_ok && depth_ok && impact_ok && cost_ok {
         stages += 1;
         score += 15;
     } else {
-        reasons.push("size_specific_exit_or_cost_check_failed");
+        reasons.push("exitability_or_net_edge_after_all_in_costs_failed");
         watch = true;
     }
 
