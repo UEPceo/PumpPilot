@@ -107,11 +107,12 @@ fun LocalRuntimePanel() {
                 ) { Text("ELIMINAR CREDENCIALES") }
             }
             Text(
-                "M2: ingesta de logs crudos del programa Pump.fun desde dos WebSocket. Aún no decodifica transacciones ni ejecuta estrategias, firma o envía operaciones.",
+                "Feed de solo lectura: recibe eventos Pump/PumpSwap, recupera firmas perdidas y decodifica instrucciones compatibles. No firma ni envía operaciones.",
                 color = RuntimeMuted,
             )
         }
     }
+    PortableLearningMemoryPanel()
 }
 
 private fun sendRuntimeCommand(context: Context, action: String) {
