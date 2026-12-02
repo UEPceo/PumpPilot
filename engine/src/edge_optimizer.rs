@@ -214,8 +214,8 @@ mod tests {
         let mut alternating = NetEdgeLearner::default();
         let mut clustered = NetEdgeLearner::default();
         for i in 0..80 {
-            let alternating_return = if i % 2 == 0 { 0.012 } else { -0.002 };
-            let clustered_return = if (i / 10) % 2 == 0 { 0.012 } else { -0.002 };
+            let alternating_return = if i % 2 == 0 { 0.007 } else { -0.005 };
+            let clustered_return = if (i / 4) % 2 == 0 { 0.007 } else { -0.005 };
             alternating.record_closed(ClosedTradeOutcome {
                 key: key(), position_id: format!("alt-{i}"),
                 net_return_fraction: alternating_return, closed_at_ms: i as u64 + 1,
