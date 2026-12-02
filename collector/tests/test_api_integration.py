@@ -145,7 +145,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await conn.execute(
                 """UPDATE collector_feeds SET connected=TRUE,integrity_blocked=FALSE,
                    last_heartbeat_at=$1 WHERE provider_id='integration-provider'""",
-                now, now,
+                now,
             )
             for signature, event_index, relation, quote_delta, status in (
                 ("8" * 64, 0, "bought", -250_000_000, "complete"),
@@ -161,7 +161,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         quote_direction_consistent,balance_status,details,observed_at,received_at)
                        VALUES($1,300,$2,$3,'integration-provider',$4,$5,$6,$7,$8,9,
                               'owner_net_transaction_delta_not_instruction_amount',
-                              $8,$9,'{}'::jsonb,$10,$10)
+                              $9,$10,'{}'::jsonb,$11,$11)
                        ON CONFLICT(signature,event_index,program_id) DO NOTHING""",
                     signature, event_index, PROGRAM, WALLET, MINT, relation,
                     "So11111111111111111111111111111111111111112",
