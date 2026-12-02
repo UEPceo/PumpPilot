@@ -50,7 +50,7 @@ La orden, además, usa `position_size_with_costs` y el peso de `paper_allocation
 
 ## Ventana inicial de aprendizaje LIVE
 
-Cuando una llamada futura y válida a `try_arm` active LIVE, se inicia automáticamente una ventana de aprendizaje de 30 minutos (`LIVE_LEARNING_PERIOD_MS`). Durante ese intervalo `submit_order` rechaza nuevas entradas con `learning_period_active`. La ventana tiene un vencimiento absoluto basado en el reloj monotónico lógico del runtime (milisegundos del snapshot); al alcanzarlo, las entradas dejan de estar bloqueadas sin una acción manual. El periodo no puede prolongarse indefinidamente.
+Cuando una llamada futura y válida a `try_arm` active LIVE, se inicia automáticamente una ventana de aprendizaje de 30 minutos (`LIVE_LEARNING_PERIOD_MS`). Durante ese intervalo `submit_order` rechaza nuevas entradas con `learning_period_active`. La ventana vence al alcanzar la marca temporal del snapshot (`now_ms`) más 30 minutos; al alcanzarla, las entradas dejan de estar bloqueadas automáticamente dentro de esa instancia. Este estado todavía es de memoria: antes de habilitar un daemon LIVE persistente habrá que guardar el inicio y vencimiento en el ledger y reconciliarlos al reiniciar, con reloj validado, para que un reinicio no reinicie ni eluda la ventana.
 
 La observación de mercado y las actualizaciones del learner no se bloquean durante esa ventana: `observe` sigue validando feeds, régimen, salud y evidencia. Si alguna compuerta crítica falla, se aplica el desarme normal. La ventana no sustituye los gates OOS ni los límites de riesgo. El daemon distribuido sigue arrancando en PAPER y `--arm` sigue rechazando porque no carga evidencia ni secretos; esta funcionalidad queda cubierta en el runtime para una futura ruta de armado validada.
 
