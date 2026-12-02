@@ -60,6 +60,7 @@ class StrategyResearchTests(unittest.TestCase):
         self.assertFalse(_eligible({**base, "profit_factor": "1.19"}, 30))
         self.assertFalse(_eligible({**base, "expectancy_lcb_95_approx": -0.0001}, 30))
         self.assertFalse(_eligible({**base, "net_pnl_usd": "-1"}, 30))
+        self.assertFalse(_eligible({**base, "unresolved_exit_data_candidates": 1}, 30))
 
     def test_no_candidate_history_falls_back_to_no_trade(self):
         series = {
