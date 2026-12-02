@@ -28,6 +28,12 @@ pub struct RegimeObservation {
     /// Strategy's rolling net expectancy in basis points, only from fully closed trades.
     pub strategy_expectancy_bps: Option<f64>,
     pub strategy_closed_trade_count: u32,
+    pub onchain_evidence_fresh: bool,
+    pub onchain_event_count_5m: u32,
+    pub unique_buyers_30s: u32,
+    pub unique_sellers_30s: u32,
+    pub creator_sold_60s: Option<bool>,
+    pub provider_agreement_coverage_pct: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,17 +112,30 @@ impl AdaptiveController {
             x.organic_buyers_change_pct,
             x.volatility_ratio,
             x.strategy_expectancy_bps,
+            x.provider_agreement_coverage_pct,
         ];
         let malformed = numeric.iter().flatten().any(|v| !v.is_finite())
             || x.liquidity_drop_pct.map(|v| !(0.0..=100.0).contains(&v)).unwrap_or(false)
             || x.drawdown_from_peak_pct.map(|v| !(0.0..=100.0).contains(&v)).unwrap_or(false)
-            || x.volatility_ratio.map(|v| v < 0.0).unwrap_or(false);
+            || x.volatility_ratio.map(|v| v < 0.0).unwrap_or(false)
+            || x.provider_agreement_coverage_pct.map(|v| !(0.0..=100.0).contains(&v)).unwrap_or(false);
 
-        if !x.feed_healthy || malformed {
+        let onchain_quorum_valid = x.onchain_evidence_fresh
+            && x.onchain_event_count_5m > 0
+            && x.provider_agreement_coverage_pct == Some(100.0)
+            && x.creator_sold_60s.is_some();
+        if !x.feed_healthy || malformed || !onchain_quorum_valid {
             self.adverse_observations = self.adverse_observations.saturating_add(1);
             actions.push(PositionAction::FreezeNewEntries);
-            reasons.push(if !x.feed_healthy { "feed_unhealthy" } else { "invalid_market_measurement" });
-            // A stale or broken feed is not a valid basis for an automated market sell.
+            if !x.feed_healthy {
+                reasons.push("feed_unhealthy");
+            } else if malformed {
+                reasons.push("invalid_market_measurement");
+            } else {
+                reasons.push("onchain_evidence_stale_incomplete_or_unconfirmed");
+            }
+            // Missing or mismatched chain evidence freezes entries; it is not
+            // sufficient evidence for an automated market sell.
             actions.push(PositionAction::Hold);
             return AdaptiveDecision {
                 regime: MarketRegime::Unknown,
@@ -129,10 +148,14 @@ impl AdaptiveController {
         let liquidity_drop = x.liquidity_drop_pct;
         let drawdown = x.drawdown_from_peak_pct;
         let buyer_drop = x.organic_buyers_change_pct.map(|v| v <= -self.config.organic_buyer_drop_pct).unwrap_or(false);
-        let critical = liquidity_drop.map(|v| v >= self.config.critical_liquidity_drop_pct).unwrap_or(false)
+        let creator_selling = x.creator_sold_60s == Some(true);
+        let seller_dominance = x.unique_sellers_30s > x.unique_buyers_30s;
+        let critical = creator_selling
+            || liquidity_drop.map(|v| v >= self.config.critical_liquidity_drop_pct).unwrap_or(false)
             || drawdown.map(|v| v >= self.config.critical_drawdown_pct).unwrap_or(false);
         let distribution = liquidity_drop.map(|v| v >= self.config.distribution_liquidity_drop_pct).unwrap_or(false)
             || drawdown.map(|v| v >= self.config.distribution_drawdown_pct).unwrap_or(false)
+            || seller_dominance
             || (buyer_drop && x.price_change_pct.map(|v| v < 0.0).unwrap_or(false));
         let high_volatility = x.volatility_ratio
             .map(|v| v >= self.config.high_volatility_ratio).unwrap_or(false);
@@ -202,6 +225,9 @@ mod tests {
             price_change_pct: Some(4.0), organic_buyers_change_pct: Some(12.0),
             volatility_ratio: Some(1.1), strategy_expectancy_bps: Some(8.0),
             strategy_closed_trade_count: 40,
+            onchain_evidence_fresh: true, onchain_event_count_5m: 12,
+            unique_buyers_30s: 8, unique_sellers_30s: 3,
+            creator_sold_60s: Some(false), provider_agreement_coverage_pct: Some(100.0),
         }
     }
 
@@ -280,6 +306,42 @@ mod tests {
         let d = c.evaluate(&x);
         assert!(d.actions.contains(&PositionAction::FreezeNewEntries));
         assert!(d.reasons.contains(&"sell_quote_stale_or_unavailable"));
+    }
+
+    #[test]
+    fn creator_sale_triggers_immediate_exit_review_and_freezes_entries() {
+        let mut c = AdaptiveController::default();
+        let mut x = healthy();
+        x.creator_sold_60s = Some(true);
+        let d = c.evaluate(&x);
+        assert!(d.actions.contains(&PositionAction::ExitReview));
+        assert!(d.actions.contains(&PositionAction::FreezeNewEntries));
+        assert!(d.reasons.contains(&"creator_wallet_selling_detected"));
+    }
+
+    #[test]
+    fn seller_dominance_triggers_distribution_and_hysteresis() {
+        let mut c = AdaptiveController::default();
+        let mut x = healthy();
+        x.unique_buyers_30s = 2;
+        x.unique_sellers_30s = 7;
+        let first = c.evaluate(&x);
+        assert_eq!(first.regime, MarketRegime::Distribution);
+        assert!(first.actions.contains(&PositionAction::TightenRisk));
+        let second = c.evaluate(&x);
+        assert!(second.actions.contains(&PositionAction::ReduceExposure { basis_points: 2_500 }));
+    }
+
+    #[test]
+    fn missing_provider_quorum_freezes_entries_without_fabricating_exit() {
+        let mut c = AdaptiveController::default();
+        let mut x = healthy();
+        x.provider_agreement_coverage_pct = Some(75.0);
+        let d = c.evaluate(&x);
+        assert_eq!(d.regime, MarketRegime::Unknown);
+        assert!(d.actions.contains(&PositionAction::FreezeNewEntries));
+        assert!(d.actions.contains(&PositionAction::Hold));
+        assert!(!d.actions.contains(&PositionAction::ExitReview));
     }
 
     #[test]
