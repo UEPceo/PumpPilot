@@ -12,7 +12,7 @@ The default build URL is deliberately `https://api-not-configured.invalid`; the 
 ## Pairing
 1. Deploy the collector API behind TLS and set a random server-only `PUMPPILOT_JWT_SECRET`.
 2. Issue a one-time code from the server/operator environment:
-   `docker compose -f docker-compose.collector.yml run --rm collector python -m collector.pairing_admin issue --scopes graph:read,lab:read,lab:write --ttl-minutes 10`
+   `docker compose -f docker-compose.collector.yml run --rm collector python -m collector.pairing_admin issue --scopes graph:read,lab:read,lab:write,assistant:chat,strategy:read --ttl-minutes 10`
 3. Enter the code in Radar > Vinculación > Vincular. The code is used once and is not stored.
 4. The access token stays in process memory for 15 minutes. The rotating refresh token is encrypted using AES-GCM with a non-exportable Android Keystore key. App backup is disabled.
 5. Use Revocar to invalidate the server session and clear local refresh-token storage.
@@ -30,3 +30,15 @@ Sharing is disabled by default. In Laboratorio the user must tick the consent ch
 The app has not been tested against a deployed production endpoint in this change. Android CI covers compilation, unit tests and debug APK assembly. Before using a real endpoint, verify TLS, reverse-proxy WSS upgrade, PostgreSQL migrations, two independent RPC providers and one-time pairing. ChatGPT does not attach itself to the relay automatically; share the session export or retrieve the session through an explicitly authorized integration.
 
 The API/worker migrations are serialized with a PostgreSQL advisory lock; both long-running services can start concurrently without racing schema changes.
+
+
+## PumpPilot brain console
+
+The Laboratorio tab is hidden from the normal navigation; its synthetic scenarios and consented relay remain internal-only. The expandable "PumpPilot · Cerebro" panel polls `/v1/strategy/telemetry` every five seconds while expanded and shows the latest strategy-health state, entry freeze, candidate queue counts and recent recorded decisions. It shows concise rules/actions, not private internal chain-of-thought.
+
+The chat calls `POST /v1/assistant/chat` through the collector API. Configure these server-only variables:
+- `PUMPPILOT_ASSISTANT_API_URL`: HTTPS OpenAI-compatible chat-completions endpoint.
+- `PUMPPILOT_ASSISTANT_API_KEY`: provider key, never shipped to Android.
+- `PUMPPILOT_ASSISTANT_MODEL`: model identifier.
+
+Issue a new device pairing code including `assistant:chat` and `strategy:read`; existing tokens do not gain scopes automatically. If the model variables are absent, the chat returns service-unavailable and does not fabricate an answer.
