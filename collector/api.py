@@ -102,7 +102,8 @@ async def assistant_chat(request: web.Request) -> web.Response:
         if account is not None:
             health = await conn.fetchrow(
                 """SELECT status,recent_trade_count,recent_mean_return::text,
-                          recent_profit_factor::text,recent_mean_profit_score::text,
+                          recent_profit_factor::text,recent_mean_profit_score::text,shadow_5m_count,shadow_5m_mean_return::text,
+                          shadow_15m_count,shadow_15m_mean_return::text,
                           recommended_action,reasons,
                           (EXTRACT(EPOCH FROM evaluated_at)*1000)::BIGINT AS evaluated_at_ms
                    FROM paper_strategy_health_reports
