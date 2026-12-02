@@ -28,6 +28,71 @@ def _positive_int(value: Any) -> int | None:
     return number if number > 0 else None
 
 
+def classify_capital_flow_event(
+    relation: str, balance_delta: dict[str, Any] | None, same_actor_token_swap_count: int,
+) -> dict[str, Any]:
+    """Map one decoded swap to an auditable flow row without inventing notional."""
+    if relation not in {"bought", "sold"}:
+        raise ValueError("unsupported_flow_relation")
+    if same_actor_token_swap_count < 1:
+        raise ValueError("invalid_same_actor_token_swap_count")
+    status = "unreconciled_token_delta"
+    quote_mint = None
+    amount_raw = None
+    decimals = None
+    source = "none"
+    details = {"same_actor_token_swap_count": same_actor_token_swap_count}
+    if same_actor_token_swap_count > 1:
+        status = "ambiguous_transaction_quote"
+    elif balance_delta is None:
+        status = "missing_quote"
+    elif balance_delta.get("balance_status") != "complete":
+        status = (
+            "ambiguous_transaction_quote"
+            if balance_delta.get("balance_status") == "quote_delta_ambiguous"
+            else "missing_quote"
+        )
+    else:
+        quote_mint = balance_delta.get("quote_mint")
+        raw = balance_delta.get("quote_delta_raw")
+        if isinstance(raw, bool):
+            raw = None
+        try:
+            amount_raw = abs(int(raw)) if raw is not None else None
+        except (TypeError, ValueError, OverflowError):
+            amount_raw = None
+        decimals = balance_delta.get("quote_decimals")
+        source = balance_delta.get("quote_delta_attribution") or "unknown"
+        if amount_raw is None or amount_raw <= 0 or not isinstance(decimals, int) or isinstance(decimals, bool) or not 0 <= decimals <= 18:
+            status = "missing_quote"
+            quote_mint = None
+            amount_raw = None
+            decimals = None
+        elif quote_mint not in SUPPORTED_QUOTE_MINTS:
+            status = "unsupported_quote_asset"
+        elif balance_delta.get("direction_consistent") is not True or balance_delta.get("quote_direction_consistent") is not True:
+            status = "unreconciled_token_delta"
+            quote_mint = None
+            amount_raw = None
+            decimals = None
+        elif source != "owner_net_transaction_delta_not_instruction_amount":
+            status = "missing_quote"
+            quote_mint = None
+            amount_raw = None
+            decimals = None
+        else:
+            status = "single_swap_quote_reconciled"
+    return {
+        "attribution_status": status,
+        "quote_mint": quote_mint,
+        "quote_amount_raw": amount_raw,
+        "quote_decimals": decimals,
+        "source_attribution": source,
+        "direction": "inflow_to_token" if relation == "bought" else "outflow_from_token",
+        "details": details,
+    }
+
+
 def aggregate_token_flows(events: list[dict[str, Any]]) -> dict[str, Any]:
     """Summarize one token/quote pair without imputing ambiguous quote amounts.
 
