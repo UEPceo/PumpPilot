@@ -217,8 +217,10 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_authenticated_market_context_uses_fresh_pair_snapshots_and_rpc_health(self):
         mint = "TokenMint111111111111111111111111111111111"
-        provider_a = Provider("rpc-a", "wss://rpc-a.example", "https://rpc-a.example")
-        provider_b = Provider("rpc-b", "wss://rpc-b.example", "https://rpc-b.example")
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE collector_feeds SET enabled=FALSE")
+        provider_a = Provider(f"rpc-a-{self.account_id.hex}", "wss://rpc-a.example", "https://rpc-a.example")
+        provider_b = Provider(f"rpc-b-{self.account_id.hex}", "wss://rpc-b.example", "https://rpc-b.example")
         for provider in (provider_a, provider_b):
             await register_provider(self.pool, provider)
             await mark_provider_connected(self.pool, provider.provider_id)
