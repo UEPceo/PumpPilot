@@ -43,6 +43,7 @@ class MarketReplayTests(unittest.TestCase):
     def test_stale_gap_and_low_liquidity_do_not_generate_candidate(self):
         rows = self.rows(["1", "1", "1", "1.1", "1.2", "1.3", "1.4", "1.5"])
         rows[4]["observed_at"] += timedelta(hours=1)
+        rows[5]["observed_at"] += timedelta(minutes=10)
         series = load_series(rows)
         candidates = build_candidates(series, lookback=3, holding_snapshots=3,
                                       momentum_threshold_bps=D("100"), max_gap_seconds=180)
