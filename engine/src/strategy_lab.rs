@@ -145,7 +145,7 @@ mod tests {
         assert!(a.is_success(),"{} strategy scenarios failed",a.failed);
         assert_eq!(a,b);
         assert_eq!(a.passed,14);
-        assert!(a.runs.iter().filter(|x|x.decision.action!=EntryAction::EnterPaper)
+        assert!(a.runs.iter().filter(|x|!matches!(x.decision.action,EntryAction::EnterPaper|EntryAction::EnterPaperResearch))
             .all(|x|x.decision.estimated_position_sol==0.0));
     }
 }
