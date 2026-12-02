@@ -369,6 +369,59 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_adaptive_controller_state_is_durable_monotonic_and_idempotent(self):
+        payload = self.entry_payload("paper-controller-state-001")
+        await self.persist_entry(payload)
+        secret = "internal-paper-integration-secret-000000"
+        app = create_app(self.pool, "jwt-integration-secret-000000000000000000", secret)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            position_id = payload["position"]["position_id"]
+            post_path = "/internal/v1/paper/controller-state"
+            body = {
+                "account_id": str(self.account_id), "position_id": position_id,
+                "adverse_observations": 2, "observed_at_ms": 1000,
+            }
+            raw = json.dumps(body, separators=(",", ":")).encode()
+            for replay in (False, True):
+                timestamp = str(int(time.time()))
+                nonce = "nonce-" + uuid.uuid4().hex
+                signature = internal_request_signature(secret, timestamp, nonce, "POST", post_path, raw)
+                response = await client.post(post_path, data=raw, headers={
+                    "Content-Type": "application/json", "X-PumpPilot-Timestamp": timestamp,
+                    "X-PumpPilot-Nonce": nonce, "X-PumpPilot-Signature": signature,
+                })
+                self.assertEqual(response.status, 200)
+                self.assertEqual((await response.json())["idempotent_replay"], replay)
+
+            stale = dict(body, adverse_observations=1, observed_at_ms=999)
+            raw_stale = json.dumps(stale, separators=(",", ":")).encode()
+            timestamp = str(int(time.time()))
+            nonce = "nonce-" + uuid.uuid4().hex
+            signature = internal_request_signature(secret, timestamp, nonce, "POST", post_path, raw_stale)
+            response = await client.post(post_path, data=raw_stale, headers={
+                "Content-Type": "application/json", "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce, "X-PumpPilot-Signature": signature,
+            })
+            self.assertEqual(response.status, 409)
+
+            get_path = f"/internal/v1/paper/accounts/{self.account_id}/positions/{position_id}/controller-state"
+            timestamp = str(int(time.time()))
+            nonce = "nonce-" + uuid.uuid4().hex
+            signature = internal_request_signature(secret, timestamp, nonce, "GET", get_path, b"")
+            response = await client.get(get_path, headers={
+                "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce, "X-PumpPilot-Signature": signature,
+            })
+            self.assertEqual(response.status, 200)
+            state = await response.json()
+            self.assertTrue(state["restored"])
+            self.assertEqual(state["adverse_observations"], 2)
+            self.assertEqual(state["observed_at_ms"], 1000)
+        finally:
+            await client.close()
+
     async def test_integrity_freeze_is_durable_and_audited(self):
         await freeze_paper_account(self.pool, self.account_id, "test_integrity_failure")
         async with self.pool.acquire() as conn:
