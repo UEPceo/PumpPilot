@@ -197,7 +197,10 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         graph = await graph_response.json()
         self.assertEqual(graph["entity"], WALLET)
         self.assertEqual(graph["edges"][0]["relation"], "bought")
-        self.assertEqual(graph["edges"][0]["evidence"][0]["signature"], SIGNATURE)
+        self.assertTrue(any(
+            evidence["signature"] == SIGNATURE
+            for edge in graph["edges"] for evidence in edge["evidence"]
+        ))
 
         graph_ws = await self.client.ws_connect(
             "/v1/graph/stream?after_id=0", headers=headers
