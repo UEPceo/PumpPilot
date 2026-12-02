@@ -23,10 +23,10 @@ pub enum StrategyScenario {
 }
 
 impl StrategyScenario {
-    pub const ALL: [Self;14] = [
+    pub const ALL: [Self;16] = [
         Self::EvidenceCompletePaperEntry,Self::UnprovenStrategyResearchEntry,Self::SingleProvider,Self::ProviderDisagreement,
         Self::PartialProviderCoverage,Self::CreatorDump,Self::WashTrading,Self::OrganicDemandCollapse,Self::StaleExitQuote,
-        Self::ExcessiveExitImpact,Self::LosingStrategy,Self::ExcessiveRisk,
+        Self::ExcessiveExitImpact,Self::GrossEdgeBelowAllInCosts,Self::MissingCostEvidence,Self::LosingStrategy,Self::ExcessiveRisk,
         Self::MissingCriticalData,Self::FeedGap,
     ];
     pub fn name(self)->&'static str {
@@ -40,7 +40,7 @@ impl StrategyScenario {
             Self::WashTrading=>"research_wash_trading_reject",
             Self::OrganicDemandCollapse=>"research_organic_demand_watch",
             Self::StaleExitQuote=>"research_stale_exit_quote_watch",
-            Self::ExcessiveExitImpact=>"research_exit_impact_watch",
+            Self::ExcessiveExitImpact=>"research_exit_impact_watch",\n            Self::GrossEdgeBelowAllInCosts=>"research_expected_edge_below_all_in_costs_watch",\n            Self::MissingCostEvidence=>"research_missing_cost_or_edge_evidence_watch",
             Self::LosingStrategy=>"research_losing_strategy_reject",
             Self::ExcessiveRisk=>"research_excessive_risk_reject",
             Self::MissingCriticalData=>"research_missing_data_reject",
@@ -118,7 +118,7 @@ pub fn run_scenario(s:StrategyScenario)->StrategyLabResult {
         StrategyScenario::WashTrading=>{x.behaviour.wash_trade_suspected=Some(true);EntryAction::Reject},
         StrategyScenario::OrganicDemandCollapse=>{x.behaviour.organic_buyers_30s=Some(1);EntryAction::Watch},
         StrategyScenario::StaleExitQuote=>{x.execution.sell_quote_fresh=false;EntryAction::Watch},
-        StrategyScenario::ExcessiveExitImpact=>{x.execution.estimated_exit_impact_pct=Some(12.0);EntryAction::Watch},
+        StrategyScenario::ExcessiveExitImpact=>{x.execution.estimated_exit_impact_pct=Some(12.0);EntryAction::Watch},\n        StrategyScenario::GrossEdgeBelowAllInCosts=>{x.execution.expected_gross_edge_fraction=Some(0.02);EntryAction::Watch},\n        StrategyScenario::MissingCostEvidence=>{x.execution.round_trip_cost_fraction=None;EntryAction::Watch},
         StrategyScenario::LosingStrategy=>{x.strategy_cohort=Some(TraderCohort::Losing);EntryAction::Reject},
         StrategyScenario::ExcessiveRisk=>{x.account.risk_fraction=0.02;EntryAction::Reject},
         StrategyScenario::MissingCriticalData=>{x.behaviour.creator_bundle_supply_pct=None;EntryAction::Reject},
@@ -144,7 +144,7 @@ mod tests {
         let a=run_suite();let b=run_suite();
         assert!(a.is_success(),"{} strategy scenarios failed",a.failed);
         assert_eq!(a,b);
-        assert_eq!(a.passed,14);
+        assert_eq!(a.passed,16);
         assert!(a.runs.iter().filter(|x|!matches!(x.decision.action,EntryAction::EnterPaper|EntryAction::EnterPaperResearch))
             .all(|x|x.decision.estimated_position_sol==0.0));
     }
