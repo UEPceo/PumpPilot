@@ -52,12 +52,3 @@ fn parse_args() -> Result<(u64, Option<u64>), String> {
     Ok((interval, max_cycles))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn rejects_zero_interval() {
-        // Keep argument parsing isolated from process arguments in production.
-        assert!(!(1..=86_400).contains(&0u64));
-    }
-}
