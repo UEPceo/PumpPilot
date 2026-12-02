@@ -451,7 +451,7 @@ async def record_exit(
                            (position_id,account_id,regime,setup,net_return_fraction,closed_at,indicator_features,profit_score)
                            VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8)
                            ON CONFLICT(position_id) DO NOTHING""",
-                        position_id, account_id, regime, setup, str(net_return), learning["closed_at"],
+                        position_id, account_id, regime, setup, score_result["net_return_fraction"], learning["closed_at"],
                         _json(indicator_features) if indicator_features is not None else None,
                         score_result["profit_score"],
                     )
