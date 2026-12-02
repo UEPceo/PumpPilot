@@ -171,6 +171,21 @@ pub fn evaluate_entry(x: &StrategyInput) -> StrategyDecision {
         watch = true;
     }
 
+    // 7. Strategy health. A losing/unproven strategy may observe but not open new risk.
+    let research_mode = match x.strategy_cohort {
+        Some(TraderCohort::ConsistentlyProfitable) => { stages += 1; score += 5; false }
+        Some(TraderCohort::Losing) => {
+            reasons.push("strategy_closed_trade_cohort_losing");
+            reject = true;
+            false
+        }
+        Some(TraderCohort::Unproven) | None => {
+            reasons.push("strategy_edge_not_yet_proven_research_sample_only");
+            stages += 1;
+            true
+        }
+    };
+
     // 6. Account risk. Reject instead of silently clipping invalid risk parameters.
     let entry = x.candles.last().map(|c| c.close).unwrap_or(f64::NAN);
     let stop = entry * (1.0 - x.account.stop_distance_fraction);
@@ -206,21 +221,6 @@ pub fn evaluate_entry(x: &StrategyInput) -> StrategyDecision {
         reasons.push("account_risk_or_position_size_invalid");
         reject = true;
     }
-
-    // 7. Strategy health. A losing/unproven strategy may observe but not open new risk.
-    let research_mode = match x.strategy_cohort {
-        Some(TraderCohort::ConsistentlyProfitable) => { stages += 1; score += 5; false }
-        Some(TraderCohort::Losing) => {
-            reasons.push("strategy_closed_trade_cohort_losing");
-            reject = true;
-            false
-        }
-        Some(TraderCohort::Unproven) | None => {
-            reasons.push("strategy_edge_not_yet_proven_research_sample_only");
-            stages += 1;
-            true
-        }
-    };
 
     let action = if reject {
         EntryAction::Reject
