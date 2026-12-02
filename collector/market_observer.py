@@ -16,11 +16,15 @@ from typing import Any
 import aiohttp
 import asyncpg
 
+from .shadow_outcomes import label_matured_observations
+
 LOG = logging.getLogger("pumppilot.market_observer")
 BASE_URL = "https://api.dexscreener.com"
 BATCH_SIZE = 30
 POLL_INTERVAL_SECONDS = max(2, int(os.getenv("MARKET_POLL_INTERVAL_SECONDS", "2")))
 TOKEN_REFRESH_SECONDS = max(60, int(os.getenv("MARKET_TOKEN_REFRESH_SECONDS", "60")))
+SHADOW_LABEL_INTERVAL_SECONDS = max(15, int(os.getenv("SHADOW_LABEL_INTERVAL_SECONDS", "30")))
+
 
 
 def decimal_or_none(value: Any, *, positive: bool = False) -> Decimal | None:
@@ -190,6 +194,7 @@ async def run() -> None:
     timeout = aiohttp.ClientTimeout(total=8)
     connector = aiohttp.TCPConnector(limit=4, ttl_dns_cache=300)
     try:
+        next_shadow_label_at = 0.0
         async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
             while True:
                 mints = await claim_tokens(pool)
@@ -204,6 +209,17 @@ async def run() -> None:
                     except Exception as exc:
                         await mark_batch_error(pool, mints, type(exc).__name__)
                         LOG.warning("market snapshot batch failed type=%s", type(exc).__name__)
+                loop_now = asyncio.get_running_loop().time()
+                if loop_now >= next_shadow_label_at:
+                    try:
+                        labelled = await label_matured_observations(pool)
+                        if labelled:
+                            LOG.info("strategy shadow outcomes labelled=%d", labelled)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        LOG.warning("strategy shadow labeler failed type=%s", type(exc).__name__)
+                    next_shadow_label_at = loop_now + SHADOW_LABEL_INTERVAL_SECONDS
                 await asyncio.sleep(POLL_INTERVAL_SECONDS)
     finally:
         await pool.close()
