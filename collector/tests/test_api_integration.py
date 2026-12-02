@@ -161,7 +161,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 ("9" * 64, 0, "sold", 100_000_000, "complete"),
                 ("A" * 64, 0, "bought", -999_000_000, "quote_delta_ambiguous"),
             ):
-                await conn.execute(
+                inserted = await conn.execute(
                     """INSERT INTO collector_event_balance_deltas
                        (signature,slot,event_index,program_id,provider_id,actor_wallet,mint,relation,
                         quote_mint,quote_delta_raw,quote_decimals,quote_delta_attribution,
@@ -174,6 +174,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     "So11111111111111111111111111111111111111112",
                     quote_delta, status == "complete", status, now,
                 )
+                self.assertEqual(inserted, "INSERT 0 1", f"balance fixture insert failed for {signature}:{event_index}")
             await conn.execute(
                 """INSERT INTO collector_decoded_event_sources
                    (signature,slot,event_index,program_id,provider_id,instruction_name,
@@ -204,7 +205,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         result = await response.json()
         self.assertEqual(result["mint"], MINT)
-        self.assertEqual(result["flows"][0]["buy_events"], 4)
+        self.assertEqual(result["flows"][0]["buy_events"], 4, result["flows"])
         self.assertEqual(result["flows"][0]["sell_events"], 1)
         self.assertEqual(result["flows"][0]["unique_buyers"], 1)
         self.assertEqual(result["flows"][0]["unique_sellers"], 1)
