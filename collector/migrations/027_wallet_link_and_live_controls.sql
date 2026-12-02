@@ -35,3 +35,23 @@ CREATE TABLE IF NOT EXISTS live_execution_controls (
   CHECK ((mode='armed') = (armed_by_user AND armed_at IS NOT NULL)),
   CHECK (mode <> 'armed' OR (max_trade_sol > 0 AND max_daily_loss_sol > 0 AND max_open_positions > 0))
 );
+
+-- Every paper account receives an explicit disabled live-control row by default.
+CREATE OR REPLACE FUNCTION ensure_live_execution_control_row()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO live_execution_controls(account_id,mode,cluster,max_trade_sol,max_daily_loss_sol,max_open_positions)
+  VALUES(NEW.account_id,'disabled','mainnet-beta',0,0,0)
+  ON CONFLICT(account_id) DO NOTHING;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS paper_account_live_controls_default ON paper_accounts;
+CREATE TRIGGER paper_account_live_controls_default
+AFTER INSERT ON paper_accounts
+FOR EACH ROW EXECUTE FUNCTION ensure_live_execution_control_row();
+
+INSERT INTO live_execution_controls(account_id,mode,cluster,max_trade_sol,max_daily_loss_sol,max_open_positions)
+SELECT account_id,'disabled','mainnet-beta',0,0,0 FROM paper_accounts
+ON CONFLICT(account_id) DO NOTHING;
