@@ -115,6 +115,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(page["entries"]), 1)
         self.assertTrue(page["has_more"])
         self.assertEqual(page["entries"][0]["token_delta_raw"], "100")
+        self.assertIsInstance(page["entries"][0]["details"], dict)
         self.assertFalse(page["interpretation"]["is_realized_pnl"])
         self.assertNotIn("realized_pnl", page)
         second = await self.client.get(
