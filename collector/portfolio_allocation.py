@@ -94,7 +94,8 @@ def _net_returns(observation: StrategyObservation) -> list[float] | None:
 
 
 def evaluate_strategy(
-    key: str, observation: StrategyObservation, regime: str,
+    key: str, observation: StrategyObservation, regime: str, *,
+    edge_assessment: dict | None = None,
 ) -> dict:
     """Apply the same OOS gate to every strategy; missing evidence fails closed."""
     policy = STRATEGY_POLICIES.get(key)
@@ -140,6 +141,10 @@ def evaluate_strategy(
         reasons.append("consecutive_loss_limit_exceeded")
     if observation.health != "healthy":
         reasons.append("strategy_health_not_healthy")
+    # The Rust NetEdgeLearner (HAC/Student-t) is an additional required gate.
+    # This stricter OOS gate never overrides a non-validated Rust assessment.
+    if not isinstance(edge_assessment, dict) or edge_assessment.get("action") != "AllowValidated":
+        reasons.append("rust_edge_optimizer_not_validated")
     if regime not in policy.allowed_regimes:
         reasons.append("strategy_not_allowed_in_current_regime")
     if paused:
@@ -167,6 +172,7 @@ def evaluate_strategy(
         "max_consecutive_losses": observation.max_consecutive_losses,
         "cost_stress_multiplier": COST_STRESS_MULTIPLIER,
         "regime": regime,
+        "edge_optimizer_action": edge_assessment.get("action") if isinstance(edge_assessment, dict) else None,
         "reasons": reasons,
         "net_returns_stressed": net,
     }
@@ -262,13 +268,17 @@ def allocate_capital(
     regime: str,
     *,
     fractional_kelly: float = 0.25,
+    edge_assessments: dict[str, dict] | None = None,
 ) -> dict:
     """Allocate only to gated strategies; reserve unallocated capital as cash."""
     if not isfinite(fractional_kelly) or not 0.25 <= fractional_kelly <= 0.50:
         raise ValueError("fractional_kelly_must_be_between_0_25_and_0_50")
 
+    edge_assessments = edge_assessments or {}
     reports = {
-        key: evaluate_strategy(key, observation, regime)
+        key: evaluate_strategy(
+            key, observation, regime, edge_assessment=edge_assessments.get(key)
+        )
         for key, observation in observations.items()
     }
     eligible = [key for key, report in reports.items() if report["eligible"]]
