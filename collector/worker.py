@@ -19,6 +19,7 @@ import websockets
 
 from .decoder import DECODER_VERSION, decode_transaction, load_registry
 from .balance_deltas import extract_event_balance_deltas
+from .onchain_flows import classify_capital_flow_event
 
 LOG = logging.getLogger("pumppilot.collector")
 COMMITMENT = os.getenv("COLLECTOR_COMMITMENT", "confirmed")
@@ -309,34 +310,9 @@ async def persist_decoded_event(
                 )
 
             if relation in {"bought", "sold"}:
-                flow_status = "unreconciled_token_delta"
-                quote_mint = None
-                quote_amount_raw = None
-                quote_decimals = None
-                source_attribution = "none"
-                flow_details = {"same_actor_token_swap_count": same_actor_token_swap_count}
-                if same_actor_token_swap_count > 1:
-                    flow_status = "ambiguous_transaction_quote"
-                elif balance_delta is None:
-                    flow_status = "missing_quote"
-                elif balance_delta.get("balance_status") != "complete":
-                    flow_status = (
-                        "ambiguous_transaction_quote"
-                        if balance_delta.get("balance_status") == "quote_delta_ambiguous"
-                        else "missing_quote"
-                    )
-                else:
-                    quote_mint = balance_delta.get("quote_mint")
-                    quote_amount_raw = abs(int(balance_delta["quote_delta_raw"]))
-                    quote_decimals = balance_delta.get("quote_decimals")
-                    source_attribution = balance_delta.get("quote_delta_attribution") or "unknown"
-                    if quote_mint not in {
-                        "So11111111111111111111111111111111111111112",
-                        "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
-                    }:
-                        flow_status = "unsupported_quote_asset"
-                    else:
-                        flow_status = "single_swap_quote_reconciled"
+                flow = classify_capital_flow_event(
+                    relation, balance_delta, same_actor_token_swap_count,
+                )
                 await conn.execute(
                     """INSERT INTO collector_capital_flow_events
                        (signature,slot,event_index,program_id,provider_id,actor_wallet,
@@ -345,10 +321,10 @@ async def persist_decoded_event(
                        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb)
                        ON CONFLICT(signature,event_index,program_id) DO NOTHING""",
                     signature, slot, event_index, event["program_id"], provider_id,
-                    actor, mint, quote_mint,
-                    "inflow_to_token" if relation == "bought" else "outflow_from_token",
-                    quote_amount_raw, quote_decimals, flow_status, source_attribution,
-                    evidence_time, event["decoder_version"], json.dumps(flow_details),
+                    actor, mint, flow["quote_mint"], flow["direction"],
+                    flow["quote_amount_raw"], flow["quote_decimals"],
+                    flow["attribution_status"], flow["source_attribution"],
+                    evidence_time, event["decoder_version"], json.dumps(flow["details"]),
                 )
             return True
 
