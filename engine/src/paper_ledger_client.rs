@@ -177,6 +177,18 @@ impl PaperLedgerClient {
         parse_recovery_snapshot(&body).map_err(PaperLedgerClientError)
     }
 
+    /// Persist an account-wide integrity pause. This latch survives process restarts.
+    pub fn freeze_account(&self, account_id: &str, reason: &str) -> Result<(), PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64 || reason.is_empty() || reason.len() > 160 {
+            return Err(PaperLedgerClientError("invalid paper freeze request".into()));
+        }
+        let body = format!(
+            "{{\"account_id\":\"{}\",\"reason\":\"{}\"}}",
+            escape_json(account_id), escape_json(reason)
+        );
+        self.send("POST", "/internal/v1/paper/freeze", body.as_bytes()).map(|_| ())
+    }
+
     /// Fetch one bounded page of reconciled closed-trade learner outcomes.
     pub fn edge_history_page(
         &self, account_id: &str, offset: usize, limit: usize,
