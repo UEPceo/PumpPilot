@@ -56,3 +56,14 @@ If the current main commit has no successful run, do not treat an older artifact
 5. M6: replace legacy remote-only UI paths with local repositories, expose provider/slot/decoder/quorum/engine/database health, and test Doze, screen-off, thermal and memory pressure on the target phone.
 
 The Android app must not claim continuous 24/7 execution. The foreground service remains explicitly user-started and must pause safely on provider disagreement, slot regression, process restart, missing evidence or stale feed. This M2 release is read-only and is not ready for automated trading.
+
+
+## Portable learning memory (Android schema v4)
+
+The Android local database now includes a structured `learning_memory` table and a portable snapshot path. The export includes learned-memory records, strategy decisions and evidence, observed Pump/PumpSwap events, market snapshots, provider quorum/backfill cursors, and the paper account/position/fill ledger. It deliberately excludes device runtime state (an imported backup never resumes an ACTIVE session) and device-bound RPC credentials.
+
+The user exports a `.ppmem` file through Android's Storage Access Framework and protects it with a user-supplied passphrase. The format uses PBKDF2-HMAC-SHA256 (210,000 iterations) and AES-256-GCM with a random salt and IV; authentication failure rejects the file. Import validates format/version, row and byte limits, then merges only missing records inside one SQLite transaction. Existing local rows are not overwritten. The Android Keystore is intentionally not used for the portable file because its device key is lost on uninstall. The passphrase is never stored; losing it means the backup cannot be decrypted.
+
+Before uninstalling, export the memory file and copy it to a separate safe location (for example, cloud drive or another device). After reinstalling, configure the two RPC providers again, then import the file. Do not store API credentials, private keys or seed phrases in the memory backup.
+
+This backup/restore code is now implemented in source and covered by crypto unit tests; the current branch still requires a successful GitHub Actions run and a device-level export/uninstall/reinstall/import test. It is not yet a claim that the full local strategy engine or learning loop is complete.
