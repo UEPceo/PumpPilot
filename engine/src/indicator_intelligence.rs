@@ -77,8 +77,7 @@ pub fn analyze(candles: &[Candle]) -> Option<IndicatorAnalysis> {
     let recent_closes: Vec<f64> = recent.iter().map(|c| c.close).collect();
     let band_mean = safe_mean(&recent_closes)?;
     let band_sd = standard_deviation(&recent_closes, band_mean)?;
-    if last.close <= 0.0 || band_sd.is_none() { return None; }
-    let band_sd = band_sd?;
+    if last.close <= 0.0 || !band_sd.is_finite() { return None; }
     let band_position = if band_sd > 0.0 { (last.close - band_mean) / (2.0 * band_sd) } else { 0.0 };
     let band_width = 4.0 * band_sd / band_mean;
     let vwap_volume = recent.iter().map(|c| c.volume).sum::<f64>();
