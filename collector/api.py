@@ -1556,11 +1556,12 @@ async def internal_paper_entry(request: web.Request) -> web.Response:
     async with request.app[POOL_KEY].acquire() as conn:
         calibration = await _runtime_calibration_status(conn)
     if not calibration.get("ready", False):
-        raise web.HTTPConflict(
-            text=json.dumps({"error":"learning_calibration_locked",
-                             "remaining_seconds":calibration.get("remaining_seconds"),
-                             "blocking_reasons":calibration.get("blocking_reasons",
-                                 ["awaiting_first_app_open"])})
+        return web.json_response(
+            {"error":"learning_calibration_locked",
+             "remaining_seconds":calibration.get("remaining_seconds"),
+             "blocking_reasons":calibration.get("blocking_reasons",
+                 ["awaiting_first_app_open"])},
+            status=409,
         )
     required = {"account_id", "decision", "evidence", "request", "fill",
                 "position", "engine_version"}
