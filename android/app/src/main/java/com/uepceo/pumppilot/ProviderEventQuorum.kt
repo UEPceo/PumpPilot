@@ -24,8 +24,6 @@ class ProviderEventQuorum(
     private data class Evidence(val providerSlots: MutableMap<String, Long> = linkedMapOf(), var conflict: Boolean = false)
 
     private val evidence = LinkedHashMap<String, Evidence>()
-    private var conflictCount = 0L
-    private var matchedCount = 0L
 
     @Synchronized
     fun observe(providerId: String, signature: String, slot: Long): Result {
@@ -44,8 +42,6 @@ class ProviderEventQuorum(
             item.providerSlots.size < providerIds.size -> State.PENDING
             else -> State.MATCHED
         }
-        if (state == State.CONFLICT) conflictCount++
-        if (state == State.MATCHED) matchedCount++
 
         while (evidence.size > maxTrackedSignatures) {
             val first = evidence.entries.iterator()
@@ -63,7 +59,7 @@ class ProviderEventQuorum(
             item.conflict || (item.providerSlots.size == providerIds.size && item.providerSlots.values.toSet().size != 1)
         }
         val matched = evidence.values.count { item ->
-            item.providerSlots.size == providerIds.size && item.providerSlots.values.toSet().size == 1
+            !item.conflict && item.providerSlots.size == providerIds.size && item.providerSlots.values.toSet().size == 1
         }
         return "quorum matched=$matched pending=$pending conflicts=$conflicts"
     }
