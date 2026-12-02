@@ -266,6 +266,28 @@ mod tests {
         assert!(parse_recovery_snapshot(r#"{"reconciliation":"passed","source":"postgresql_fill_ledger","account":{"account_mode":"validated","paused":false,"entries_frozen":false},"positions":[],"seen_idempotency_keys":[],"extra":NaN}"#).is_err());
         assert!(parse_recovery_snapshot(&SNAPSHOT.replace("\"1.25\"", "\"NaN\"")).is_err());
     }
+    #[test] fn parses_paginated_reconciled_edge_history() {
+        let body = r#"{ "reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
+            "offset":0,"limit":2,"total":3,"has_more":true,
+            "outcomes":[
+              {"position_id":"closed-1","regime":2,"setup":17,"net_return_fraction":"0.0125","closed_at_ms":1000},
+              {"position_id":"closed-2","regime":2,"setup":17,"net_return_fraction":"-0.004","closed_at_ms":2000}
+            ]}"#;
+        let page = parse_edge_history_page(body).unwrap();
+        assert_eq!(page.outcomes.len(), 2);
+        assert_eq!(page.total, 3);
+        assert!(page.has_more);
+        assert_eq!(page.outcomes[0].key.regime, 2);
+        assert_eq!(page.outcomes[1].net_return_fraction, -0.004);
+    }
+
+    #[test] fn rejects_inconsistent_edge_history_pages() {
+        let body = r#"{ "reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
+            "offset":0,"limit":2,"total":1,"has_more":true,
+            "outcomes":[{"position_id":"x","regime":2,"setup":17,"net_return_fraction":"0.1","closed_at_ms":1}]}"#;
+        assert!(parse_edge_history_page(body).is_err());
+    }
+
     #[test] fn rejects_duplicate_json_keys_and_trailing_data() {
         assert!(Parser::new(r#"{"a":1,"a":2}"#).finish().is_err());
         assert!(Parser::new(r#"{"a":1}garbage"#).finish().is_err());
