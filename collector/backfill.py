@@ -81,7 +81,8 @@ def parse_signature_page(page: object) -> list[dict]:
 def reached_provider_history_end(page_count: int, requested_limit: int) -> bool:
     if requested_limit < 1 or page_count < 0 or page_count > requested_limit:
         raise ValueError("invalid_signature_page_bounds")
-    return page_count < requested_limit
+    # A short page may be a provider-specific cap; only an empty follow-up proves exhaustion.
+    return page_count == 0
 
 
 async def load_cursor(pool: asyncpg.Pool, provider_id: str, program_id: str) -> dict:
@@ -165,11 +166,8 @@ async def scan_provider_program(
         if not isinstance(before, str) or not before:
             raise RuntimeError("missing_page_cursor_signature")
         pages += 1
-        reached_end = reached_provider_history_end(len(page), requested_limit)
+        reached_end = False  # Continue with before=last signature; a later empty page proves exhaustion.
         await save_cursor(pool, provider.provider_id, program_id, before, len(page), reached_end)
-        if reached_end:
-            complete = True
-            break
         # A short run is deliberately bounded. Restarting resumes from the last
         # fully persisted page rather than scanning the same history from genesis.
     return {"provider_id": provider.provider_id, "program_id": program_id,
