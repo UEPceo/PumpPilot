@@ -100,10 +100,9 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
                 account["account_id"],
             )
             decisions = await conn.fetch(
-                """SELECT mint,action,score,reasons,
-                          (EXTRACT(EPOCH FROM observed_at)*1000)::BIGINT AS observed_at_ms
-                   FROM paper_decisions WHERE account_id=$1
-                   ORDER BY observed_at DESC,decision_id DESC LIMIT 12""",
+                """SELECT mint,action,score,reasons,observed_at_ms
+                   FROM paper_strategy_observations WHERE account_id=$1
+                   ORDER BY observed_at_ms DESC,observation_id DESC LIMIT 12""",
                 account["account_id"],
             )
         candidate_counts = await conn.fetchrow(
@@ -166,9 +165,9 @@ async def assistant_chat(request: web.Request) -> web.Response:
                 account["account_id"],
             )
             recent_decisions = await conn.fetch(
-                """SELECT mint,action,score,reasons,observed_at
-                   FROM paper_decisions WHERE account_id=$1
-                   ORDER BY observed_at DESC,decision_id DESC LIMIT 8""",
+                """SELECT mint,action,score,reasons,observed_at_ms
+                   FROM paper_strategy_observations WHERE account_id=$1
+                   ORDER BY observed_at_ms DESC,observation_id DESC LIMIT 8""",
                 account["account_id"],
             )
     async with request.app[POOL_KEY].acquire() as conn:
@@ -186,7 +185,7 @@ async def assistant_chat(request: web.Request) -> web.Response:
         "entries_frozen": bool(account["entries_frozen"]) if account else True,
         "recent_decisions": [{
             "mint": row["mint"], "action": row["action"], "score": row["score"],
-            "reasons": row["reasons"], "observed_at": _json_time(row["observed_at"]),
+            "reasons": row["reasons"], "observed_at_ms": row["observed_at_ms"],
         } for row in recent_decisions],
     }
     system = (
