@@ -23,7 +23,12 @@ fn now_ms() -> u64 {
 }
 
 fn unhealthy_context() -> MarketContextSnapshot {
-    MarketContextSnapshot { feed_healthy: false, market_data_fresh: false, price_change_pct: None, liquidity_drop_pct: None }
+    MarketContextSnapshot {
+        feed_healthy: false, market_data_fresh: false, price_change_pct: None, liquidity_drop_pct: None,
+        onchain_evidence_fresh: false, onchain_event_count_5m: 0,
+        onchain_unique_buyers_30s: 0, onchain_unique_sellers_30s: 0,
+        onchain_creator_sold_60s: None, onchain_provider_agreement_coverage_pct: None,
+    }
 }
 
 fn load_market_contexts<F>(mints: &[String], concurrency: usize, fetch: F) -> HashMap<String, MarketContextSnapshot>
@@ -75,6 +80,12 @@ fn persist_and_apply_market_directives(
             drawdown_from_peak_pct: None, price_change_pct: context.price_change_pct,
             organic_buyers_change_pct: None, volatility_ratio: None,
             strategy_expectancy_bps: None, strategy_closed_trade_count: 0,
+            onchain_evidence_fresh: context.onchain_evidence_fresh,
+            onchain_event_count_5m: context.onchain_event_count_5m,
+            unique_buyers_30s: context.onchain_unique_buyers_30s,
+            unique_sellers_30s: context.onchain_unique_sellers_30s,
+            creator_sold_60s: context.onchain_creator_sold_60s,
+            provider_agreement_coverage_pct: context.onchain_provider_agreement_coverage_pct,
         };
         let decision = runtime.evaluate_position_market(&position_id, &observation);
         let reason = if decision.reasons.is_empty() { "market_observation".to_string() } else { decision.reasons.join("|") };
