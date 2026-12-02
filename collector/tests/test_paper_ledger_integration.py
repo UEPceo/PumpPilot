@@ -11,6 +11,7 @@ from collector.paper_ledger import (
     IdempotencyConflict,
     PaperAccountUnavailable,
     create_paper_account,
+    freeze_paper_account,
     record_entry,
     record_exit,
 )
@@ -135,6 +136,51 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Decimal(row["realized_net_pnl_sol"]), Decimal("0.004"))
         self.assertEqual(row["version"], 2)
         self.assertEqual(fills, 1)
+
+    async def test_closed_adaptive_trade_persists_net_edge_outcome_once(self):
+        payload = self.entry_payload("paper-edge-history-001")
+        payload["evidence"]["adaptive_edge"] = {"regime": 2, "setup": 17}
+        await self.persist_entry(payload)
+        await record_exit(
+            self.pool, account_id=self.account_id,
+            position_id=payload["position"]["position_id"],
+            request={"idempotency_key": "paper-edge-history-001:exit"},
+            fill={"filled_size_sol": "0.055", "token_quantity": "0.0398",
+                  "effective_price": "1.397", "fee_sol": "0.000055",
+                  "slippage_fraction": "0.002", "realized_net_pnl_sol": "0.004"},
+            position={"remaining_token_quantity": "0", "remaining_cost_basis_sol": "0",
+                      "realized_net_pnl_sol": "0.004", "closed": True},
+        )
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT regime,setup,net_return_fraction,source FROM paper_edge_outcomes WHERE position_id=$1",
+                payload["position"]["position_id"],
+            )
+            count = await conn.fetchval(
+                "SELECT count(*) FROM paper_edge_outcomes WHERE position_id=$1",
+                payload["position"]["position_id"],
+            )
+        self.assertEqual(row["regime"], 2)
+        self.assertEqual(row["setup"], 17)
+        self.assertAlmostEqual(float(row["net_return_fraction"]), 0.004 / 0.05005, places=10)
+        self.assertEqual(row["source"], "reconciled_paper_fill_ledger")
+        self.assertEqual(count, 1)
+
+    async def test_integrity_freeze_is_durable_and_audited(self):
+        await freeze_paper_account(self.pool, self.account_id, "test_integrity_failure")
+        async with self.pool.acquire() as conn:
+            account = await conn.fetchrow(
+                "SELECT paused,entries_frozen FROM paper_accounts WHERE account_id=$1",
+                self.account_id,
+            )
+            event = await conn.fetchrow(
+                "SELECT event_type,reason FROM paper_integrity_events WHERE account_id=$1 ORDER BY event_id DESC LIMIT 1",
+                self.account_id,
+            )
+        self.assertTrue(account["paused"])
+        self.assertTrue(account["entries_frozen"])
+        self.assertEqual(event["event_type"], "supervisor_freeze")
+        self.assertEqual(event["reason"], "test_integrity_failure")
 
     async def test_frozen_account_rejects_new_entry(self):
         async with self.pool.acquire() as conn:
