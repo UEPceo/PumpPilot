@@ -92,3 +92,14 @@ The lab WSS receiver must not rely on client messages to revalidate credentials:
 
 ### Wallet balance ledger API semantics
 The ledger endpoint is an evidence view, not a performance report. Token and quote amounts are owner-level net transaction deltas from pre/post balances and can include unrelated transfers or other instructions in the same transaction. Native SOL deltas can include rent and unrelated transfers. Transaction fee fields do not decompose priority fees. Missing/ambiguous values stay null. Do not derive instruction-level execution price, cost basis, realized/unrealized PnL, win rate or strategy edge from these rows without instruction-level attribution, transfer/rent accounting, and independently validated fixtures.
+
+
+## Staging preflight (read-only)
+
+After provisioning two independent provider accounts, applying migrations, and starting the collector/API stack, run:
+
+`docker compose -f docker-compose.collector.yml run --rm collector python -m collector.preflight`
+
+The command checks both HTTPS RPC endpoints (`getVersion`, confirmed `getSlot`), opens each WSS endpoint and requires acknowledgements for the pinned Pump/PumpSwap log subscriptions and slot subscription, then verifies that PostgreSQL has every migration and exactly the configured provider identities with no integrity latch. It fails closed if either provider is unavailable or the database does not match configuration. It prints provider IDs, hostnames, Solana versions and slots; it never prints credentials.
+
+This is a connectivity/schema preflight, not a proof of complete market data. It does not validate historical backfill, fork reconciliation, price/liquidity reconstruction, a fresh size-specific sell quote, paper fills or controller-to-position execution. CI uses mocked provider/database boundaries and does not connect to mainnet. Real staging readiness requires operator-supplied secrets and an actual successful preflight run.
