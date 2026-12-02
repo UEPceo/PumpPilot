@@ -116,6 +116,8 @@ class OnchainFlowsTests(unittest.TestCase):
         self.assertTrue(any(path["wallet_path"] == ["a", "b", "c"] for path in paths))
         self.assertFalse(any(path["wallet_path"][-1] == "a" for path in paths))
         self.assertFalse(any(path["wallet_path"] == ["a", "d"] for path in paths))
+        upstream = trace_funding_paths(transfers, "c", max_hops=3, direction="incoming")
+        self.assertTrue(any(path["wallet_path"] == ["c", "b", "a"] for path in upstream["paths"]))
 
 
 if __name__ == "__main__":
