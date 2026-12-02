@@ -172,9 +172,9 @@ async def claim_next_pair(pool: asyncpg.Pool) -> tuple[str, str] | None:
             await conn.execute(
                 """INSERT INTO collector_ohlcv_poll_state
                    (pair_address,token_mint,last_polled_at,last_status,last_error,updated_at)
-                   VALUES($1,$2,now(),'pending',NULL,now())
+                   VALUES($1,$2,NULL,'pending',NULL,now())
                    ON CONFLICT(pair_address) DO UPDATE SET
-                     token_mint=EXCLUDED.token_mint,last_polled_at=now(),
+                     token_mint=EXCLUDED.token_mint,
                      last_status='pending',last_error=NULL,updated_at=now()""",
                 row["pair_address"], row["token_mint"],
             )
