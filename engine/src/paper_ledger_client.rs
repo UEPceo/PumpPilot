@@ -254,8 +254,8 @@ impl PaperLedgerClient {
             return Err(PaperLedgerClientError("invalid controller state".into()));
         }
         let body = format!(
-            "{{\"account_id\":\"{}\",\"position_id\":\"{}\",\"adverse_observations\":{},\"observed_at_ms\":{}}}",
-            escape_json(account_id), escape_json(position_id), adverse_observations, observed_at_ms
+            "{{\"account_id\":\"{}\",\"position_id\":\"{}\",\"adverse_observations\":{},\"observed_at_ms\":{},\"expected_previous_observed_at_ms\":{}}}",
+            escape_json(account_id), escape_json(position_id), adverse_observations, observed_at_ms, expected_previous_observed_at_ms
         );
         self.send("POST", "/internal/v1/paper/controller-state", body.as_bytes()).map(|_| ())
     }
