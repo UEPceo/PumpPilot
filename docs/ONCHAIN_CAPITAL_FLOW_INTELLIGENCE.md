@@ -1,0 +1,64 @@
+# PumpPilot — On-chain capital-flow intelligence
+
+Date: 2026-12-02
+Branch: `strategy-edge-research-plan`
+Status: ingestion and read APIs implemented; not yet wired into the Rust candidate-entry decision loop. Paper/research only.
+
+## Objective
+
+Track where quote-denominated capital is entering and leaving tokens, which wallets are active across launches, and how activity rotates across tokens. Preserve evidence and uncertainty. Wallet addresses are pseudonymous identifiers; common beneficial ownership or intent must never be asserted from proximity alone.
+
+## Implemented in this phase
+
+1. `collector/migrations/023_onchain_capital_flows.sql`
+   - Append-only capital-flow event ledger.
+   - Window aggregate schema for 30s, 60s, 5m, 15m and 1h windows.
+   - Direct wallet funding-link schema for future SOL/SPL transfer tracing.
+2. `collector/onchain_flows.py`
+   - Strict event classifier.
+   - Aggregation by quote asset, unique buyers/sellers, net quote flow and wallet concentration (HHI/top-wallet share).
+   - Descriptive regimes: positive/accelerating, concentrated positive, distribution, mixed, balanced.
+   - Bounded, cycle-safe direct funding path traversal (only accepts direct-transfer evidence and fresh observations).
+3. `collector/worker.py`
+   - Automatically classifies and persists each decoded buy/sell event as part of the existing dual-provider ingestion pipeline.
+   - Multiple swaps by the same actor in the same token transaction are excluded from quote notional.
+   - Missing, ambiguous, unsupported or direction-inconsistent quote evidence is persisted as excluded evidence, not silently discarded.
+4. `collector/api.py`
+   - HMAC-authenticated `GET /internal/v1/market/{mint}/capital-flows?window_seconds=300`: buy/sell/net quote units, unique buyers/sellers, excluded events, top wallets.
+   - HMAC-authenticated `GET /internal/v1/wallet/{wallet}/capital-rotation?window_seconds=3600`: the wallet's observed buy/sell/net quote activity across tokens.
+   - Both APIs require matching observations from two independent providers before including notional. They return raw quote units plus decimals, not fabricated USD or SOL conversions.
+
+## Attribution rules
+
+- Only Pump/PumpSwap buy/sell instructions decoded using the pinned IDL are considered.
+- Token and quote amounts originate from pre/post owner token-balance deltas.
+- Quote delta is transaction-level wallet net flow, not a per-instruction fill amount. It is eligible only when exactly one decoded swap for that actor and token exists in the transaction, direction checks pass, and the quote asset is supported (WSOL or USDC).
+- Native SOL lamport balance deltas are not swap notional: they can include network fees, rent, tips and unrelated transfers.
+- Two independent provider observations are required by the read API. A single provider's event is not treated as quorum.
+- Multiple same-actor same-token swaps, multiple quote assets, missing balances, direction mismatch and unsupported quote assets are excluded.
+- Wallet volume concentration is an activity statistic, not proof of coordinated ownership.
+- Net quote flow into a token is not automatically net new capital into the Solana ecosystem: wallet internal transfers and cross-token rotations are different concepts.
+
+## Current limitations
+
+- The funding-link table and path traversal helper are groundwork only; the worker does not yet decode and persist System Program SOL transfers or SPL Token/Token-2022 transfer edges. Therefore multi-hop source-of-funds paths are not yet populated.
+- Cross-token rotation API reports a wallet's reconciled swap activity; it does not yet establish where that wallet's SOL originally came from.
+- The API exposes raw quote units and decimals. A normalized SOL/USD value needs a time-aligned, independently sourced quote conversion and must retain its source/age.
+- The 2-provider quorum confirms the decoded instruction observation, but the quote amount itself remains owner-level transaction delta. It is not a pool-vault reconciliation or executable quote.
+- Flow APIs are not yet called by the Rust paper supervisor or candidate-entry worker. They do not currently alter entry scores, position sizing or exits.
+- No live provider credentials, database or on-chain feed were available in this work session; no live flow data has been observed.
+- No local tests or CI were executed.
+
+## Next integration work
+
+1. Add validated System Program SOL transfer and SPL Token/Token-2022 transfer decoding, preserving outer/inner instruction index, stack height, source/destination account, mint, raw amount, decimals and provider agreement.
+2. Persist funding links only when source/destination ownership is explicit and transfer amount is exact. Keep associated-account inference in a separate lower-confidence class.
+3. Add a bounded wallet-activity service: first funding source, launch participation, creator/cluster links, repeated coordinated timing, wallet capital rotation and realised historical outcomes when independently reconciled.
+4. Extend candidate observations with flow acceleration, buyer/seller breadth, concentration, creator/related-wallet net selling and funding provenance. Every feature must carry age, provider coverage and attribution status.
+5. Connect these features to the Rust entry strategy as independent risk/demand evidence, not a single "whale bought" trigger. Missing or stale flow data returns `unknown`.
+6. Persist the exact flow feature vector with each decision; update models only after reconciled paper outcomes. Keep descriptive flow labels separate from calibrated predictive probabilities.
+7. Replay historical opportunities with identical event cohorts and fees; compare against the existing strategy and a no-flow baseline before promotion.
+
+## Safety
+
+No wallet signing, live trading, automatic copying of wallets, or direct trade action from a transfer observation. The system observes public chain activity only. A flow signal can inform paper research but cannot bypass integrity, token risk, quote/depth, strategy edge or portfolio gates.
