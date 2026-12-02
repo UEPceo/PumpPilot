@@ -309,6 +309,39 @@ async def record_exit(
                 str(fill["effective_price"]), str(fill["fee_sol"]),
                 str(fill["slippage_fraction"]), str(fill["realized_net_pnl_sol"]),
             )
+            if closed:
+                learning = await conn.fetchrow(
+                    """SELECT d.evidence->'adaptive_edge' AS adaptive_edge,
+                              p.realized_net_pnl_sol,
+                              COALESCE(SUM(f.filled_size_sol + f.fee_sol)
+                                FILTER (WHERE f.side='buy'),0) AS entry_notional,
+                              p.closed_at
+                       FROM paper_positions p
+                       JOIN paper_decisions d ON d.decision_id=p.decision_id
+                       JOIN paper_fills f ON f.position_id=p.position_id
+                       WHERE p.position_id=$1
+                       GROUP BY d.evidence,p.realized_net_pnl_sol,p.closed_at""",
+                    position_id,
+                )
+                metadata = learning["adaptive_edge"] if learning else None
+                if isinstance(metadata, dict):
+                    regime = metadata.get("regime")
+                    setup = metadata.get("setup")
+                    notional = _decimal(learning["entry_notional"], "entry_notional")
+                    if (isinstance(regime, int) and not isinstance(regime, bool)
+                            and 0 <= regime <= 255
+                            and isinstance(setup, int) and not isinstance(setup, bool)
+                            and 0 <= setup <= 65535 and notional > 0):
+                        net_return = _decimal(learning["realized_net_pnl_sol"], "realized_net_pnl") / notional
+                        if not net_return.is_finite() or not Decimal("-1") <= net_return <= Decimal("10"):
+                            raise ValueError("closed_trade_net_return_out_of_range")
+                        await conn.execute(
+                            """INSERT INTO paper_edge_outcomes
+                               (position_id,account_id,regime,setup,net_return_fraction,closed_at)
+                               VALUES($1,$2,$3,$4,$5,$6)
+                               ON CONFLICT(position_id) DO NOTHING""",
+                            position_id, account_id, regime, setup, str(net_return), learning["closed_at"],
+                        )
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """SELECT fill_index,position_id,side,filled_size_sol,token_quantity,
