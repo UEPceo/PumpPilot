@@ -162,3 +162,15 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - Any mismatch in remaining token quantity, cost basis, realized net PnL or closed/open state raises PaperLedgerCorruption; recovery does not silently repair or overwrite the database.
 - The current restart integration test closes and recreates the asyncpg pool to model a new collector process reading committed state. A real subprocess kill/restart and concurrent crash-injection test remains pending.
 - The recovery adapter is not yet called by the running collector or Rust engine. Do not enable continuous paper execution until the authenticated runtime boundary, startup recovery gate and periodic reconciliation are wired and tested.
+
+
+## Rust paper runtime client boundary
+
+- [x] Add Rust HMAC-SHA256 request signing that matches the Python API verifier's canonical method/path/timestamp/nonce/body-digest format.
+- [x] Add a bounded private-network HTTP client for authenticated entry, exit and account snapshot routes; no mobile token or wallet credential path.
+- [x] Add copy-on-write PaperBook open_persisted/close_persisted methods: in-memory state changes only after the PostgreSQL API acknowledges persistence.
+- [ ] Add robust startup snapshot decoding and restore all open/closed positions plus account pause/freeze state before the paper loop starts.
+- [ ] Wire a supervised Rust paper-runtime process into Compose with internal secret injection, health checks, bounded retry/backoff and shutdown recovery.
+- [ ] Persist adaptive position directives and account-level pause/kill-switch state through the same authenticated boundary.
+- [ ] Add cross-process restart, lost-response, duplicate/reordered request and concurrent paper-runtime chaos tests.
+- [ ] Keep all execution paper-only; the current collector still lacks validated price/reserve reconstruction and fresh size-specific sell quotes.
