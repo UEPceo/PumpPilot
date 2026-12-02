@@ -32,7 +32,7 @@ fn run() -> Result<(), String> {
         }
     };
     let mut runtime = AdaptiveNetEdgeRuntime::default();
-    let restored = match runtime.restore_learner_history(&client, &account_id) {
+    let restored = match runtime.refresh_learner_history(&client, &account_id) {
         Ok(count) => count,
         Err(error) => {
             let _ = client.freeze_account(&account_id, "startup_edge_history_recovery_failed");
