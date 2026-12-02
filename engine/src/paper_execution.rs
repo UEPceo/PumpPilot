@@ -199,12 +199,14 @@ impl PaperBook {
             Err(error) => {
                 self.risk_state.new_entries_frozen = true;
                 self.risk_state.strategy_paused = true;
+                let _ = client.freeze_account(account_id, "snapshot_transport_or_validation_failure");
                 return Err(error.to_string());
             }
         };
         if self.reconcile_snapshot(snapshot).is_err() {
             self.risk_state.new_entries_frozen = true;
             self.risk_state.strategy_paused = true;
+            let _ = client.freeze_account(account_id, "local_remote_reconciliation_divergence");
             return Err("paper_ledger_reconciliation_failed".into());
         }
         Ok(())
