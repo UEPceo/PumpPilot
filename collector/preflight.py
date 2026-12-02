@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import json
+from pathlib import Path
 from urllib.parse import urlparse
 
 import aiohttp
@@ -50,7 +52,7 @@ async def probe_provider(provider, program_ids: list[str], timeout: float = 8.0)
     ) as ws:
         subscriptions = list(enumerate(program_ids, start=1))
         for request_id, program_id in subscriptions:
-            await ws.send(__import__("json").dumps({
+            await ws.send(json.dumps({
                 "jsonrpc": "2.0", "id": request_id, "method": "logsSubscribe",
                 "params": [{"mentions": [program_id]}, {"commitment": "confirmed"}],
             }))
@@ -60,7 +62,7 @@ async def probe_provider(provider, program_ids: list[str], timeout: float = 8.0)
         }))
         pending = set(range(1, slot_request_id + 1))
         while pending:
-            message = __import__("json").loads(await asyncio.wait_for(ws.recv(), timeout=timeout))
+            message = json.loads(await asyncio.wait_for(ws.recv(), timeout=timeout))
             if message.get("id") in pending:
                 if message.get("error") or not isinstance(message.get("result"), int):
                     raise RuntimeError("WebSocket subscription rejected")
@@ -69,15 +71,11 @@ async def probe_provider(provider, program_ids: list[str], timeout: float = 8.0)
             "solana_core": version, "confirmed_slot": slot, "subscriptions_acknowledged": slot_request_id}
 
 
-async def check_database(database_url: str) -> dict:
+async def check_database(database_url: str, expected_provider_ids: set[str]) -> dict:
     conn = await asyncpg.connect(database_url, timeout=8)
     try:
         applied = set(await conn.fetch("SELECT version FROM schema_migrations"))
-        expected = {"000_base_schema.sql", "001_durable_solana_ingestion.sql",
-                    "002_raw_retry_state.sql", "003_provider_integrity_latch.sql",
-                    "004_provider_observed_slot.sql", "005_retry_exhaustion.sql",
-                    "006_raw_transaction_payload.sql", "007_device_pairing_sessions.sql",
-                    "008_event_balance_deltas.sql"}
+        expected = {path.name for path in (Path(__file__).with_name("migrations")).glob("*.sql")}
         missing = sorted(expected - {row["version"] for row in applied})
         if missing:
             raise RuntimeError("database migrations missing: " + ", ".join(missing))
@@ -87,6 +85,9 @@ async def check_database(database_url: str) -> dict:
         )
         if len(feeds) != 2:
             raise RuntimeError("database must contain exactly two registered providers")
+        registered = {row["provider_id"] for row in feeds}
+        if registered != expected_provider_ids:
+            raise RuntimeError("database provider IDs do not match configured provider IDs")
         blocked = [row["provider_id"] for row in feeds if row["integrity_blocked"]]
         if blocked:
             raise RuntimeError("provider integrity latch is active: " + ", ".join(blocked))
@@ -109,7 +110,7 @@ async def run_preflight() -> dict:
     results = await asyncio.gather(
         *(probe_provider(provider, program_ids) for provider in providers)
     )
-    database = await check_database(database_url)
+    database = await check_database(database_url, {p.provider_id for p in providers})
     return {"ready_for_observation": True, "mode": "read-only-observation",
             "providers": results, "database": database,
             "limitations": ["No price/liquidity oracle or executable sell quote is validated.",
