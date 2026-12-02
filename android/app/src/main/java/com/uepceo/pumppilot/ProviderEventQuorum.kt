@@ -1,12 +1,8 @@
 package com.uepceo.pumppilot
 
 /**
- * In-memory cross-provider reconciliation for confirmed program-log observations.
- *
- * A signature is considered corroborated only when both configured providers report
- * the same signature at the same slot. A slot disagreement is a conflict, never a
- * majority vote. This is deliberately not a substitute for transaction backfill,
- * blockhash/fork ancestry validation, or a persistent quorum ledger.
+ * Bounded view of durable provider observations. Durable truth lives in SQLite;
+ * this class only supplies fast in-memory health summaries.
  */
 class ProviderEventQuorum(
     private val providerIds: Set<String> = setOf("primary", "secondary"),
@@ -21,7 +17,10 @@ class ProviderEventQuorum(
         val slots: Set<Long>,
     )
 
-    private data class Evidence(val providerSlots: MutableMap<String, Long> = linkedMapOf(), var conflict: Boolean = false)
+    private data class Evidence(
+        val providerSlots: MutableMap<String, Long> = linkedMapOf(),
+        var conflict: Boolean = false,
+    )
 
     private val evidence = LinkedHashMap<String, Evidence>()
 
@@ -31,12 +30,7 @@ class ProviderEventQuorum(
         record.primarySlot?.let { slots["primary"] = it }
         record.secondarySlot?.let { slots["secondary"] = it }
         evidence[record.signature] = Evidence(slots, record.conflict)
-        while (evidence.size > maxTrackedSignatures) {
-            val iterator = evidence.entries.iterator()
-            if (!iterator.hasNext()) break
-            iterator.next()
-            iterator.remove()
-        }
+        trim()
     }
 
     @Synchronized
@@ -44,38 +38,40 @@ class ProviderEventQuorum(
         require(providerId in providerIds) { "Unknown provider" }
         require(signature.isNotBlank())
         require(slot > 0L)
-
         val item = evidence.getOrPut(signature) { Evidence() }
         val previous = item.providerSlots[providerId]
-        // A provider changing the slot for the same signature is itself a conflict.
         if (previous != null && previous != slot) item.conflict = true
         if (previous == null) item.providerSlots[providerId] = slot
-
+        trim()
         val slots = item.providerSlots.values.toSet()
         val state = when {
             item.conflict || (item.providerSlots.size == providerIds.size && slots.size != 1) -> State.CONFLICT
             item.providerSlots.size < providerIds.size -> State.PENDING
             else -> State.MATCHED
         }
-
-        while (evidence.size > maxTrackedSignatures) {
-            val first = evidence.entries.iterator()
-            if (!first.hasNext()) break
-            first.next()
-            first.remove()
-        }
         return Result(signature, state, item.providerSlots.keys.toSet(), slots)
     }
 
     @Synchronized
     fun summary(): String {
-        val pending = evidence.values.count { it.providerSlots.size < providerIds.size }
         val conflicts = evidence.values.count { item ->
             item.conflict || (item.providerSlots.size == providerIds.size && item.providerSlots.values.toSet().size != 1)
         }
         val matched = evidence.values.count { item ->
             !item.conflict && item.providerSlots.size == providerIds.size && item.providerSlots.values.toSet().size == 1
         }
+        val pending = evidence.values.count { item ->
+            !item.conflict && item.providerSlots.size < providerIds.size
+        }
         return "quorum matched=$matched pending=$pending conflicts=$conflicts"
+    }
+
+    private fun trim() {
+        while (evidence.size > maxTrackedSignatures) {
+            val iterator = evidence.entries.iterator()
+            if (!iterator.hasNext()) break
+            iterator.next()
+            iterator.remove()
+        }
     }
 }
