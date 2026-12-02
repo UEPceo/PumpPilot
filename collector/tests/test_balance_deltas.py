@@ -154,6 +154,7 @@ class BalanceDeltaTests(unittest.TestCase):
         )
         base["meta"].pop("fee")
         result = extract_event_balance_deltas(base, event())
+        self.assertEqual(result["balance_status"], "complete")
         self.assertIsNone(result["transaction_fee_lamports"])
         self.assertIsNone(result["actor_paid_fee_lamports"])
 
