@@ -147,6 +147,64 @@ fn number(map: &HashMap<String, Value>, key: &str) -> Result<f64, String> {
     Ok(value)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaperEdgeHistoryPage {
+    pub outcomes: Vec<crate::edge_optimizer::ClosedTradeOutcome>,
+    pub offset: usize,
+    pub total: usize,
+    pub has_more: bool,
+}
+
+pub fn parse_edge_history_page(input: &str) -> Result<PaperEdgeHistoryPage, String> {
+    let root = Parser::new(input).finish()?;
+    let root = object(&root)?;
+    if string(root, "reconciliation")? != "passed"
+        || string(root, "source")? != "postgresql_reconciled_paper_edge_outcomes" {
+        return Err("paper_edge_history_not_reconciled".into());
+    }
+    let integer = |key: &str| -> Result<usize, String> {
+        let v = number(root, key)?;
+        if v < 0.0 || v.fract() != 0.0 || v > usize::MAX as f64 {
+            return Err(format!("invalid_edge_history_{key}"));
+        }
+        Ok(v as usize)
+    };
+    let offset = integer("offset")?;
+    let total = integer("total")?;
+    let has_more = boolean(root, "has_more")?;
+    let mut outcomes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for value in array(field(root, "outcomes")?)? {
+        let row = object(value)?;
+        let regime = number(row, "regime")?;
+        let setup = number(row, "setup")?;
+        let closed_at_ms = number(row, "closed_at_ms")?;
+        if regime.fract() != 0.0 || !(0.0..=255.0).contains(&regime)
+            || setup.fract() != 0.0 || !(0.0..=65535.0).contains(&setup)
+            || closed_at_ms.fract() != 0.0 || closed_at_ms <= 0.0 {
+            return Err("invalid_edge_history_key_or_timestamp".into());
+        }
+        let net_return_fraction = number(row, "net_return_fraction")?;
+        if !(-1.0..=10.0).contains(&net_return_fraction) {
+            return Err("invalid_edge_history_net_return".into());
+        }
+        let position_id = string(row, "position_id")?;
+        if position_id.is_empty() || position_id.len() > 128 || !seen.insert(position_id.clone()) {
+            return Err("duplicate_or_invalid_edge_history_position".into());
+        }
+        outcomes.push(crate::edge_optimizer::ClosedTradeOutcome {
+            key: crate::edge_optimizer::SetupKey { regime: regime as u8, setup: setup as u16 },
+            position_id,
+            net_return_fraction,
+            closed_at_ms: closed_at_ms as u64,
+        });
+    }
+    if offset + outcomes.len() > total || (has_more != (offset + outcomes.len() < total)) {
+        return Err("inconsistent_edge_history_pagination".into());
+    }
+    Ok(PaperEdgeHistoryPage { outcomes, offset, total, has_more })
+}
+
 pub fn parse_recovery_snapshot(input: &str) -> Result<PaperRecoverySnapshot, String> {
     let root = Parser::new(input).finish()?;
     let root = object(&root)?;
