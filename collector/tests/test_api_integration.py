@@ -1,3 +1,4 @@
+import asyncio
 import os
 import secrets
 import unittest
@@ -77,6 +78,40 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 SIGNATURE, PROGRAM, WALLET, MINT, now,
             )
 
+
+
+    async def test_graph_cursor_cannot_skip_an_uncommitted_lower_sequence(self):
+        signature = "7" * 64
+        event = {
+            "actor_wallet": WALLET, "mint": "22222222222222222222222222222222",
+            "relation": "bought", "event_index": 0, "program_id": PROGRAM,
+            "instruction_name": "buy", "decoder_version": "cursor-test",
+            "account_map": {},
+        }
+        transaction = {
+            "transaction": {"message": {"accountKeys": [WALLET, PROGRAM], "instructions": []}},
+            "meta": {"err": None, "preTokenBalances": [], "postTokenBalances": [],
+                     "preBalances": [100, 0], "postBalances": [95, 0], "fee": 5},
+        }
+        async with self.pool.acquire() as lock_conn:
+            async with lock_conn.transaction():
+                await lock_conn.execute("SELECT pg_advisory_xact_lock($1)", 731984206)
+                before = await lock_conn.fetchval(
+                    "SELECT COALESCE(MAX(id),0) FROM collector_decoded_events"
+                )
+                pending = asyncio.create_task(persist_decoded_event(
+                    self.pool, "integration-provider", signature, 101,
+                    datetime.now(timezone.utc), datetime.now(timezone.utc),
+                    event, transaction,
+                ))
+                await asyncio.sleep(0.05)
+                self.assertFalse(pending.done())
+            self.assertTrue(await pending)
+        async with self.pool.acquire() as conn:
+            event_id = await conn.fetchval(
+                "SELECT id FROM collector_decoded_events WHERE signature=$1", signature
+            )
+        self.assertGreater(event_id, before)
 
     async def test_persists_balance_deltas_with_decoded_wallet_event(self):
         now = datetime.now(timezone.utc)
