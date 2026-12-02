@@ -12,7 +12,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -23,7 +23,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
-import kotlinx.coroutines.delay
 
 private val RuntimeCyan = Color(0xFF53D8E8)
 private val RuntimeMuted = Color(0xFF94A3B8)
@@ -32,17 +31,12 @@ private val RuntimePanel = Color(0xFF111827)
 @Composable
 fun LocalRuntimePanel() {
     val context = LocalContext.current
-    val store = remember(context) { LocalRuntimeStore(context) }
-    var snapshot by remember { mutableStateOf(RuntimeSnapshot(LocalRuntimeStore.STOPPED, 0L, "Local state ready")) }
-
-    LaunchedEffect(store) {
-        while (true) {
-            snapshot = store.readState()
-            delay(1000)
-        }
-    }
-    DisposableEffect(store) {
-        onDispose { store.close() }
+    val repository = remember(context) { LocalRuntimeRepository(context) }
+    val snapshot by repository.observeRuntimeState().collectAsState(
+        initial = RuntimeSnapshot(LocalRuntimeStore.STOPPED, 0L, "Local state ready"),
+    )
+    DisposableEffect(repository) {
+        onDispose { repository.close() }
     }
 
     Card(
