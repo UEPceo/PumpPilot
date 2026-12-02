@@ -12,7 +12,6 @@ TOKEN_PROGRAMS = {
     "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
     "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
 }
-TOKEN_ACCOUNT_PROGRAMS = TOKEN_PROGRAMS
 NATIVE_SOL = "native:SOL"
 
 
@@ -32,8 +31,16 @@ def _b58decode(value: str) -> bytes | None:
 
 def _account_keys(transaction: dict[str, Any]) -> list[str]:
     message = ((transaction.get("transaction") or {}).get("message") or {})
+    meta = transaction.get("meta") or {}
     keys = message.get("accountKeys") or []
-    return [item.get("pubkey") if isinstance(item, dict) else item for item in keys]
+    resolved = [item.get("pubkey") if isinstance(item, dict) else item for item in keys]
+    # Compiled v0 instruction indices address static keys followed by loaded writable
+    # and readonly keys. json encoding exposes the latter under meta.loadedAddresses.
+    loaded = meta.get("loadedAddresses") or {}
+    for address in (loaded.get("writable") or []) + (loaded.get("readonly") or []):
+        if isinstance(address, str):
+            resolved.append(address)
+    return resolved
 
 
 def _token_accounts(transaction: dict[str, Any]) -> dict[int, tuple[str, str, int]]:
