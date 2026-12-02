@@ -4,6 +4,7 @@ use crate::adaptive::{AdaptiveDecision, PositionAction};
 use crate::strategy::{EntryAction, StrategyDecision, StrategyInput};
 use crate::edge_optimizer::SetupKey;
 use crate::strategy_runtime::AdaptiveNetEdgeRuntime;
+use crate::indicator_intelligence::analyze as analyze_indicators;
 use crate::paper_ledger_client::PaperLedgerClient;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -225,13 +226,18 @@ impl PaperBook {
             return Err("adaptive_edge_gate_rejected_entry".into());
         }
         let trimmed = evidence_json.trim();
-        if !trimmed.starts_with('{') || !trimmed.ends_with('}') || trimmed.contains("\"adaptive_edge\"") {
-            return Err("evidence_must_be_object_without_adaptive_edge".into());
+        if !trimmed.starts_with('{') || !trimmed.ends_with('}')
+            || trimmed.contains("\"adaptive_edge\"")
+            || trimmed.contains("\"indicator_intelligence\"") {
+            return Err("evidence_must_be_object_without_reserved_adaptive_fields".into());
         }
+        let indicators = analyze_indicators(&input.candles)
+            .ok_or("indicator_history_missing_or_invalid")?;
         let separator = if trimmed == "{}" { "" } else { "," };
+        let indicator_json = indicators.to_json();
         let enriched_evidence = format!(
-            "{}{},\"adaptive_edge\":{{\"regime\":{},\"setup\":{}}}",
-            &trimmed[..trimmed.len()-1], separator, key.regime, key.setup
+            "{}{},\"adaptive_edge\":{{\"regime\":{},\"setup\":{}}},\"indicator_intelligence\":{}",
+            &trimmed[..trimmed.len()-1], separator, key.regime, key.setup, indicator_json
         );
         self.open_persisted(client, account_id, request, &enriched_evidence, engine_version)
     }
