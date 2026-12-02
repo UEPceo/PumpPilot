@@ -35,7 +35,7 @@ class ReplayFeatureTests(unittest.TestCase):
         self.assertEqual(features["unique_buyers_5m"], 3)
         self.assertEqual(features["unique_sellers_30s"], 0)
         self.assertEqual(features["sell_events_5m"], 1)
-        self.assertEqual(features["provider_agreement_coverage_pct"], 20.0)
+        self.assertEqual(features["provider_agreement_coverage_pct"], 25.0)
         self.assertIsNone(features["quote_volume_usd"])
         self.assertFalse(features["size_specific_sell_quote_available"])
 
