@@ -28,6 +28,7 @@ class SolanaReadOnlyFeed(
     private val appContext = context.applicationContext
     private val eventStore = LocalRuntimeStore(appContext)
     private val eventStoreLock = Any()
+    private val eventQuorum = ProviderEventQuorum()
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -97,7 +98,11 @@ class SolanaReadOnlyFeed(
                         ),
                     )
                 }
-                if (inserted) fetchAndStoreDecodedTransaction(provider, observation)
+                if (inserted) {
+                    eventQuorum.observe(provider.id, observation.signature, observation.slot)
+                    fetchAndStoreDecodedTransaction(provider, observation)
+                    reportHealth()
+                }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -237,7 +242,7 @@ class SolanaReadOnlyFeed(
             slotSpread!! > MAX_SLOT_SPREAD -> "RPC divergente ($slotSpread slots); datos no fiables"
             else -> "RPC alineados · diferencia $slotSpread slots"
         }
-        onStatus("WebSocket $online/2 · $rpcStatus · solo observación")
+        onStatus("WebSocket $online/2 · $rpcStatus · ${eventQuorum.summary()} · solo observación")
     }
 
     override fun close() {
