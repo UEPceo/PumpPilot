@@ -288,6 +288,14 @@ async def record_exit(
             replay = await _existing_request(conn, key, fingerprint)
             if replay is not None:
                 return replay
+            # Serialize closes with entries on the account row. This keeps
+            # realized equity and available-capital calculations transactionally ordered.
+            account = await conn.fetchrow(
+                "SELECT account_id FROM paper_accounts WHERE account_id=$1 FOR UPDATE",
+                account_id,
+            )
+            if account is None:
+                raise PaperAccountUnavailable("paper_account_unavailable")
             current = await conn.fetchrow(
                 """SELECT account_id,status FROM paper_positions
                    WHERE position_id=$1 FOR UPDATE""",
