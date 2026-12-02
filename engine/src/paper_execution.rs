@@ -733,6 +733,64 @@ mod tests {
         assert_eq!(book.open(open_request()), Err("new_entries_disabled"));
     }
 
+    #[test] fn portfolio_caps_open_positions_and_reports_remaining_capacity() {
+        let mut book = PaperBook::default();
+        book.configure_portfolio(PortfolioRiskConfig {
+            starting_capital_sol: 1.0,
+            max_open_positions: 2,
+            max_positions_per_mint: 1,
+            max_single_position_fraction: 0.25,
+            max_aggregate_exposure_fraction: 0.60,
+            reserve_fraction: 0.30,
+        }).unwrap();
+        let first = book.open(open_request()).unwrap();
+        let mut second_request = open_request();
+        second_request.idempotency_key = "mint-B-entry-1".into();
+        second_request.mint = "mint-B".into();
+        book.open(second_request).unwrap();
+        let snapshot = book.portfolio_risk_snapshot().unwrap();
+        assert_eq!(snapshot.open_positions, 2);
+        assert_eq!(snapshot.remaining_position_slots, 0);
+        assert!((snapshot.open_exposure_sol - 0.4004).abs() < 1e-9);
+        let mut third = open_request();
+        third.idempotency_key = "mint-C-entry-1".into();
+        third.mint = "mint-C".into();
+        assert_eq!(book.open(third), Err("portfolio_max_open_positions_reached"));
+        assert!(book.position(&first.position_id).is_some());
+    }
+
+    #[test] fn portfolio_rejects_duplicate_mint_and_single_position_over_cap() {
+        let mut book = PaperBook::default();
+        let mut same_mint = open_request();
+        book.open(same_mint.clone()).unwrap();
+        same_mint.idempotency_key = "mint-A-entry-2".into();
+        assert_eq!(book.open(same_mint), Err("portfolio_max_positions_per_mint_reached"));
+
+        let mut small = PaperBook::default();
+        small.configure_portfolio(PortfolioRiskConfig {
+            starting_capital_sol: 1.0,
+            max_open_positions: 5,
+            max_positions_per_mint: 1,
+            max_single_position_fraction: 0.10,
+            max_aggregate_exposure_fraction: 0.60,
+            reserve_fraction: 0.30,
+        }).unwrap();
+        assert_eq!(small.open(open_request()), Err("portfolio_single_position_cap_exceeded"));
+    }
+
+    #[test] fn portfolio_configuration_rejects_exposure_that_consumes_reserve() {
+        let mut book = PaperBook::default();
+        let invalid = PortfolioRiskConfig {
+            starting_capital_sol: 1.0,
+            max_open_positions: 5,
+            max_positions_per_mint: 1,
+            max_single_position_fraction: 0.5,
+            max_aggregate_exposure_fraction: 0.8,
+            reserve_fraction: 0.3,
+        };
+        assert_eq!(book.configure_portfolio(invalid), Err("invalid_portfolio_risk_config"));
+    }
+
     #[test] fn paper_entry_creates_position_and_accounts_entry_costs() {
         let mut b=PaperBook::default();let f=b.open(open_request()).unwrap();
         assert_eq!(f.side,PaperSide::Buy);assert!(!f.partial);
