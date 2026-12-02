@@ -106,7 +106,8 @@ impl PaperLedgerClient {
         let request_json = format!(
             "{{\"idempotency_key\":\"{}\",\"mint\":\"{}\",\"entry_quote_price\":{},\"quote_age_ms\":{}}}",
             escape_json(&request.idempotency_key), escape_json(&request.mint),
-            number(request.entry_quote_price)?, request.quote_age_ms
+            number(request.entry_quote_price)?, request.quote_age_ms, request.quote_fresh,
+            number(request.fill_fraction)?, number(request.fee_fraction)?, number(request.slippage_fraction)?
         );
         let fill_json = format!(
             "{{\"filled_size_sol\":{},\"token_quantity\":{},\"effective_price\":{},\"fee_sol\":{},\"slippage_fraction\":{},\"partial\":{}}}",
@@ -138,7 +139,8 @@ impl PaperLedgerClient {
         let request_json = format!(
             "{{\"idempotency_key\":\"{}\",\"exit_quote_price\":{},\"quote_age_ms\":{}}}",
             escape_json(&request.idempotency_key), number(request.exit_quote_price)?,
-            request.quote_age_ms
+            request.quote_age_ms, request.quote_fresh, number(request.close_fraction)?,
+            number(request.fee_fraction)?, number(request.slippage_fraction)?
         );
         let fill_json = format!(
             "{{\"filled_size_sol\":{},\"token_quantity\":{},\"effective_price\":{},\"fee_sol\":{},\"slippage_fraction\":{},\"realized_net_pnl_sol\":{}}}",
