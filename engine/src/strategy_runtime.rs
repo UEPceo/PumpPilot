@@ -3,6 +3,7 @@
 use crate::adaptive::{AdaptiveController, AdaptiveDecision, RegimeObservation};
 use crate::edge_optimizer::{ClosedTradeOutcome, EdgeAction, EdgeAssessment, NetEdgeLearner, SetupKey};
 use crate::paper_execution::PaperBook;
+use crate::paper_ledger_client::PaperLedgerClient;
 use crate::strategy::{evaluate_entry, EntryAction, StrategyDecision, StrategyInput};
 
 pub fn apply_edge_gate(mut decision: StrategyDecision, edge: &EdgeAssessment) -> StrategyDecision {
@@ -57,6 +58,43 @@ pub struct AdaptiveNetEdgeRuntime {
 impl AdaptiveNetEdgeRuntime {
     pub fn evaluate_entry(&self, input: &StrategyInput, key: SetupKey) -> StrategyDecision {
         evaluate_entry_with_edge(input, key, &self.learner)
+    }
+
+    /// Rebuild learner state from every page of the reconciled PostgreSQL fill ledger.
+    /// The learner is replaced only after the complete history has been fetched and validated.
+    pub fn restore_learner_history(
+        &mut self, client: &PaperLedgerClient, account_id: &str,
+    ) -> Result<usize, String> {
+        let mut rebuilt = NetEdgeLearner::default();
+        let mut offset = 0usize;
+        let mut expected_total = None;
+        loop {
+            let page = client.edge_history_page(account_id, offset, 500)
+                .map_err(|error| error.to_string())?;
+            if page.offset != offset {
+                return Err("edge_history_offset_mismatch".into());
+            }
+            match expected_total {
+                Some(total) if total != page.total => return Err("edge_history_changed_during_bootstrap".into()),
+                None => expected_total = Some(page.total),
+                _ => {}
+            }
+            let count = page.outcomes.len();
+            for outcome in page.outcomes {
+                rebuilt.record_closed(outcome).map_err(|e| e.to_string())?;
+            }
+            offset = offset.checked_add(count).ok_or("edge_history_offset_overflow")?;
+            if !page.has_more {
+                if Some(offset) != expected_total {
+                    return Err("edge_history_incomplete".into());
+                }
+                break;
+            }
+            if count == 0 { return Err("edge_history_empty_nonterminal_page".into()); }
+        }
+        let total = offset;
+        self.learner = rebuilt;
+        Ok(total)
     }
 
     /// Accept an outcome only when the corresponding PaperBook position is closed and its
