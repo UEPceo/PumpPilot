@@ -26,7 +26,7 @@ def assess_candidate(row: dict) -> dict:
         liquidity_ok = liquidity.is_finite() and liquidity > 0
     except (TypeError, ValueError):
         price_ok = liquidity_ok = False
-    if age is None or age < 0 or age > 30_000 or not price_ok or not liquidity_ok:
+    if age is None or age < 0 or age > 75_000 or not price_ok or not liquidity_ok:
         missing.append("fresh_market_snapshot")
     else:
         score += 20
