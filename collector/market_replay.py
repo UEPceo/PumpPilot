@@ -252,8 +252,8 @@ def simulate_tier(
         due = sorted((p for p in active if p["candidate"].exit_at <= candidate.entry_at),
                      key=lambda p: (p["candidate"].exit_at, p["candidate"].mint))
         for position in due:
-            settle(position)
             active.remove(position)
+            settle(position)
         if len(records) + len(active) >= transactions:
             break
         if len(active) >= max_open_positions:
@@ -297,7 +297,8 @@ def simulate_tier(
         })
         max_open_observed = max(max_open_observed, len(active))
 
-    for position in sorted(active, key=lambda p: (p["candidate"].exit_at, p["candidate"].mint)):
+    for position in sorted(list(active), key=lambda p: (p["candidate"].exit_at, p["candidate"].mint)):
+        active.remove(position)
         settle(position)
     count = len(records)
     profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else None
