@@ -110,8 +110,6 @@ private class AssistantChatClient(
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // A persisted ACTIVE state from an earlier process is never resumed automatically.
-        LocalRuntimeStore(applicationContext).use { it.pauseIfInterrupted() }
         setContent { PumpPilotScreen() }
     }
 }
