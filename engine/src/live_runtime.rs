@@ -2175,6 +2175,7 @@ mod tests {
         assert_eq!(runtime.sign_attempts(), 0);
         assert_eq!(runtime.network_sends(), 0);
         runtime.try_arm(request).unwrap();
+        runtime.learning_until_ms = Some(0); // test the post-learning execution path
         let first = runtime
             .submit_order(sample_order("order-1"), 10_000)
             .unwrap();
@@ -2301,6 +2302,7 @@ mod tests {
         request.evidence.as_mut().unwrap().strategy_id = SECRET.into();
         let mut runtime = LiveRuntime::boot(config);
         runtime.try_arm(request).unwrap();
+        runtime.learning_until_ms = Some(0); // test audit redaction after the learning window
         let mut leaked = sample_order("order-1");
         leaked.mint = "mint-test".into();
         leaked.client_order_id = SECRET.into();
