@@ -27,7 +27,7 @@ def _b58decode(value: str) -> bytes | None:
             return None
         number = number * 58 + digit
     body = number.to_bytes((number.bit_length() + 7) // 8, "big") if number else b""
-    return b"\\x00" * (len(value) - len(value.lstrip("1"))) + body
+    return b"\x00" * (len(value) - len(value.lstrip("1"))) + body
 
 
 def _account_keys(transaction: dict[str, Any]) -> list[str]:
