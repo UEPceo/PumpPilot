@@ -29,6 +29,11 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
         createMarketTables(db)
     }
 
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        db.setForeignKeyConstraintsEnabled(true)
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) createMarketTables(db)
     }
@@ -251,6 +256,96 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
         return writableDatabase.insertWithOnConflict(
             "paper_fills", null, values, SQLiteDatabase.CONFLICT_IGNORE,
         ) != -1L
+    }
+
+    @Synchronized
+    fun readRecentEvents(limit: Int = 100): List<ObservedEvent> {
+        require(limit in 1..MAX_EVENTS)
+        val rows = mutableListOf<ObservedEvent>()
+        readableDatabase.rawQuery(
+            "SELECT provider_id, signature, event_index, slot, observed_at_ms, event_type, payload FROM observed_events ORDER BY id DESC LIMIT ?",
+            arrayOf(limit.toString()),
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                rows += ObservedEvent(
+                    cursor.getString(0), cursor.getString(1), cursor.getInt(2),
+                    cursor.getLong(3), cursor.getLong(4), cursor.getString(5), cursor.getString(6),
+                )
+            }
+        }
+        return rows
+    }
+
+    @Synchronized
+    fun readRecentSnapshots(tokenMint: String, limit: Int = 100): List<MarketSnapshot> {
+        require(tokenMint.isNotBlank())
+        require(limit in 1..MAX_SNAPSHOTS)
+        val rows = mutableListOf<MarketSnapshot>()
+        readableDatabase.rawQuery(
+            "SELECT provider_id, token_mint, slot, observed_at_ms, price_quote, liquidity_quote, volume_quote, payload FROM market_snapshots WHERE token_mint = ? ORDER BY slot DESC LIMIT ?",
+            arrayOf(tokenMint, limit.toString()),
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                rows += MarketSnapshot(
+                    cursor.getString(0), cursor.getString(1), cursor.getLong(2),
+                    cursor.getLong(3), cursor.getString(4), cursor.getString(5),
+                    cursor.getString(6), cursor.getString(7),
+                )
+            }
+        }
+        return rows
+    }
+
+    @Synchronized
+    fun readPaperAccount(accountId: String): PaperAccount? {
+        readableDatabase.rawQuery(
+            "SELECT account_id, quote_asset, initial_balance, available_balance, updated_at_ms FROM paper_accounts WHERE account_id = ?",
+            arrayOf(accountId),
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) return null
+            return PaperAccount(
+                cursor.getString(0), cursor.getString(1), cursor.getString(2),
+                cursor.getString(3), cursor.getLong(4),
+            )
+        }
+    }
+
+    @Synchronized
+    fun readPaperPositions(accountId: String): List<PaperPosition> {
+        val rows = mutableListOf<PaperPosition>()
+        readableDatabase.rawQuery(
+            "SELECT position_id, account_id, token_mint, quantity, average_entry_price, status, opened_at_ms, updated_at_ms FROM paper_positions WHERE account_id = ? ORDER BY opened_at_ms DESC",
+            arrayOf(accountId),
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                rows += PaperPosition(
+                    cursor.getString(0), cursor.getString(1), cursor.getString(2),
+                    cursor.getString(3), cursor.getString(4), cursor.getString(5),
+                    cursor.getLong(6), cursor.getLong(7),
+                )
+            }
+        }
+        return rows
+    }
+
+    @Synchronized
+    fun readRecentFills(accountId: String, limit: Int = 100): List<PaperFill> {
+        require(limit in 1..5000)
+        val rows = mutableListOf<PaperFill>()
+        readableDatabase.rawQuery(
+            "SELECT fill_id, account_id, position_id, token_mint, side, quantity, price, fee_quote, slippage_bps, observed_at_ms FROM paper_fills WHERE account_id = ? ORDER BY observed_at_ms DESC LIMIT ?",
+            arrayOf(accountId, limit.toString()),
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                rows += PaperFill(
+                    cursor.getString(0), cursor.getString(1), cursor.getString(2),
+                    cursor.getString(3), cursor.getString(4), cursor.getString(5),
+                    cursor.getString(6), cursor.getString(7), cursor.getString(8),
+                    cursor.getLong(9),
+                )
+            }
+        }
+        return rows
     }
 
     @Synchronized
