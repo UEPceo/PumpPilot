@@ -5,6 +5,7 @@ use crate::edge_optimizer::{ClosedTradeOutcome, EdgeAction, EdgeAssessment, NetE
 use crate::paper_execution::PaperBook;
 use crate::paper_ledger_client::PaperLedgerClient;
 use crate::strategy::{evaluate_entry, EntryAction, StrategyDecision, StrategyInput};
+use crate::indicator_intelligence::{analyze as analyze_indicators, AdaptiveIndicatorLearner};
 use std::collections::HashMap;
 
 pub fn apply_edge_gate(mut decision: StrategyDecision, edge: &EdgeAssessment) -> StrategyDecision {
@@ -53,6 +54,7 @@ pub fn evaluate_entry_with_edge(
 #[derive(Clone, Debug, Default)]
 pub struct AdaptiveNetEdgeRuntime {
     pub learner: NetEdgeLearner,
+    pub indicator_learner: AdaptiveIndicatorLearner,
     pub controller: AdaptiveController,
     position_controllers: HashMap<String, AdaptiveController>,
     position_state_timestamps: HashMap<String, u64>,
@@ -60,7 +62,34 @@ pub struct AdaptiveNetEdgeRuntime {
 
 impl AdaptiveNetEdgeRuntime {
     pub fn evaluate_entry(&self, input: &StrategyInput, key: SetupKey) -> StrategyDecision {
-        evaluate_entry_with_edge(input, key, &self.learner)
+        let mut decision = evaluate_entry_with_edge(input, key, &self.learner);
+        if !matches!(decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch) {
+            return decision;
+        }
+        let Some(indicators) = analyze_indicators(&input.candles) else {
+            decision.action = EntryAction::Watch;
+            decision.estimated_position_sol = 0.0;
+            decision.research_mode = false;
+            decision.reasons.push("indicator_history_missing_or_invalid");
+            return decision;
+        };
+        let assessment = self.indicator_learner.assess(key, &indicators.values);
+        if assessment.allow_validated {
+            decision.reasons.push("indicator_model_positive_net_edge");
+        } else if assessment.research_only {
+            if decision.action == EntryAction::EnterPaper {
+                decision.action = EntryAction::EnterPaperResearch;
+                decision.research_mode = true;
+                decision.estimated_position_sol *= 0.10;
+            }
+            decision.reasons.push(assessment.reason);
+        } else {
+            decision.action = EntryAction::Reject;
+            decision.estimated_position_sol = 0.0;
+            decision.research_mode = false;
+            decision.reasons.push(assessment.reason);
+        }
+        decision
     }
 
     /// Rebuild learner state from every page of the reconciled PostgreSQL fill ledger.
@@ -69,6 +98,7 @@ impl AdaptiveNetEdgeRuntime {
         &mut self, client: &PaperLedgerClient, account_id: &str,
     ) -> Result<usize, String> {
         let mut rebuilt = NetEdgeLearner::default();
+        let mut rebuilt_indicators = AdaptiveIndicatorLearner::default();
         let mut offset = 0usize;
         let mut expected_total = None;
         loop {
@@ -86,6 +116,9 @@ impl AdaptiveNetEdgeRuntime {
             for outcome in page.outcomes {
                 rebuilt.record_closed(outcome).map_err(|e| e.to_string())?;
             }
+            for sample in page.indicator_samples {
+                rebuilt_indicators.record_closed(sample).map_err(|e| e.to_string())?;
+            }
             offset = offset.checked_add(count).ok_or("edge_history_offset_overflow")?;
             if !page.has_more {
                 if Some(offset) != expected_total {
@@ -97,6 +130,7 @@ impl AdaptiveNetEdgeRuntime {
         }
         let total = offset;
         self.learner = rebuilt;
+        self.indicator_learner = rebuilt_indicators;
         Ok(total)
     }
 
@@ -105,7 +139,9 @@ impl AdaptiveNetEdgeRuntime {
     pub fn refresh_learner_history(
         &mut self, client: &PaperLedgerClient, account_id: &str,
     ) -> Result<usize, String> {
-        let mut offset = self.learner.recorded_count();
+        let mut next_learner = self.learner.clone();
+        let mut next_indicators = self.indicator_learner.clone();
+        let mut offset = next_learner.recorded_count();
         let mut added = 0usize;
         let mut expected_total = None;
         loop {
@@ -124,7 +160,10 @@ impl AdaptiveNetEdgeRuntime {
             }
             let count = page.outcomes.len();
             for outcome in page.outcomes {
-                self.learner.record_closed(outcome).map_err(|e| e.to_string())?;
+                next_learner.record_closed(outcome).map_err(|e| e.to_string())?;
+            }
+            for sample in page.indicator_samples {
+                next_indicators.record_closed(sample).map_err(|e| e.to_string())?;
             }
             offset = offset.checked_add(count).ok_or("edge_history_offset_overflow")?;
             added = added.checked_add(count).ok_or("edge_history_added_overflow")?;
@@ -136,6 +175,8 @@ impl AdaptiveNetEdgeRuntime {
             }
             if count == 0 { return Err("edge_history_empty_nonterminal_page".into()); }
         }
+        self.learner = next_learner;
+        self.indicator_learner = next_indicators;
         Ok(added)
     }
 
