@@ -74,3 +74,8 @@ Apply migrations in order through `029`. Android hides the synthetic lab from no
 ## Official pump.fun read-only integration
 
 Collector can poll the official pump.fun Developer API portfolio summary for verified mainnet wallet links. Configure PUMPFUN_API_KEY server-side and PUMPFUN_READ_POLL_SECONDS (default 60). The key is never included in Android builds. This is supplementary portfolio/social context only; live market data continues to come from dual-provider Solana RPC and reconciled chain observations. See docs/WALLET_INTEGRATION_PLAN.md.
+
+
+## Turnkey bot wallet preparation
+
+PumpPilot has a separate Turnkey signer connectivity preflight for a dedicated bot wallet. Configure the `TURNKEY_*` secrets only in the collector API server environment. The personal wallet remains separate. Current integration checks provider connectivity and public-key/resource matching only; it does not sign or broadcast transactions. Live execution remains disabled. See `docs/WALLET_INTEGRATION_PLAN.md` for account setup and release gates.
