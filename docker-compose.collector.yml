@@ -127,7 +127,7 @@ services:
       - ALL
 
   market-observer:
-    profiles: ["market-data", "paper-runtime"]
+    profiles: ["market-data", "paper-runtime", "market-replay"]
     build:
       context: .
       dockerfile: collector/Dockerfile
@@ -148,3 +148,32 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+
+
+  market-replay:
+    profiles: ["market-replay"]
+    build:
+      context: .
+      dockerfile: collector/Dockerfile
+    command: ["python", "-m", "collector.market_replay", "--output-dir", "/output"]
+    restart: "no"
+    depends_on:
+      api:
+        condition: service_started
+      market-observer:
+        condition: service_started
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - market-replay-results:/output
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  market-replay-results:
