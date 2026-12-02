@@ -324,6 +324,38 @@ mod tests {
         }
     }
 
+    fn healthy_observation() -> RegimeObservation {
+        RegimeObservation {
+            feed_healthy: true, sell_quote_fresh: true,
+            liquidity_drop_pct: Some(0.0), drawdown_from_peak_pct: Some(1.0),
+            price_change_pct: Some(0.5), organic_buyers_change_pct: Some(5.0),
+            volatility_ratio: Some(1.0), strategy_expectancy_bps: Some(10.0),
+            strategy_closed_trade_count: 100, onchain_evidence_fresh: true,
+            onchain_event_count_5m: 20, unique_buyers_30s: 10,
+            unique_sellers_30s: 3, creator_sold_60s: Some(false),
+            provider_agreement_coverage_pct: Some(100.0),
+        }
+    }
+
+    #[test]
+    fn bearish_chart_indicators_trigger_position_review_not_automatic_sale() {
+        let mut runtime = AdaptiveNetEdgeRuntime::default();
+        let candles = (0..40).map(|i| {
+            let close = 20.0 - i as f64 * 0.2;
+            crate::market::Candle {
+                open: close + 0.1, high: close + 0.2, low: close - 0.2,
+                close, volume: 100.0 + i as f64,
+            }
+        }).collect::<Vec<_>>();
+        let decision = runtime.evaluate_position_indicators(
+            "position-1", &healthy_observation(), &candles,
+            SetupKey { regime: 2, setup: 7 },
+        );
+        assert!(decision.actions.contains(&PositionAction::FreezeNewEntries));
+        assert!(decision.actions.contains(&PositionAction::ExitReview));
+        assert!(!decision.actions.iter().any(|action| matches!(action, PositionAction::ReduceExposure { .. })));
+    }
+
     #[test]
     fn unknown_edge_downgrades_validated_entry_to_research_size() {
         let mut d = paper_decision();
