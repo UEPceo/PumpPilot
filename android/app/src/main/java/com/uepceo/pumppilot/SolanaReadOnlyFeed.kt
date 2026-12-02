@@ -28,7 +28,6 @@ class SolanaReadOnlyFeed(
     private val appContext = context.applicationContext
     private val eventStore = LocalRuntimeStore(appContext)
     private val eventStoreLock = Any()
-    private val eventQuorum = ProviderEventQuorum()
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -279,14 +278,18 @@ class SolanaReadOnlyFeed(
         val decodingInFlight: MutableSet<String> = ConcurrentHashMap.newKeySet()\n        val backfillInFlight: MutableSet<String> = ConcurrentHashMap.newKeySet()\n        @Volatile var backfillStatus: String = "backfill pendiente"
     }
 
-    data class LogObservation(val signature: String, val slot: Long, val rawJson: String)
+    data class LogObservation(val signature: String, val slot: Long, val programId: String, val rawJson: String)
 
     companion object {
         const val PUMP_FUN_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
         private const val SUBSCRIPTION_ID = 4102
         private const val MAX_SLOT_SPREAD = 32L
-        private const val DECODED_EVENT_INDEX_BASE = 1000\n        private const val BACKFILL_EVENT_INDEX = 2000\n        private const val MAX_BACKFILL_SIGNATURES = 100\n        private const val MAX_BACKFILL_RESPONSE_CHARS = 1_000_000
+        private const val DECODED_EVENT_INDEX_BASE = 1000
+        private const val BACKFILL_EVENT_INDEX = 1\n        private const val BACKFILL_EVENT_INDEX = 2000\n        private const val MAX_BACKFILL_SIGNATURES = 100\n        private const val MAX_BACKFILL_RESPONSE_CHARS = 1_000_000
         private const val MAX_TRANSACTION_RESPONSE_CHARS = 2_000_000
+        private const val MAX_BACKFILL_RESPONSE_CHARS = 2_000_000
+        private const val BACKFILL_PAGE_SIZE = 1000
+        private const val MAX_BACKFILL_PAGES = 3
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         data class BackfillSignature(val signature: String, val slot: Long)\n\n        fun parseSignatureBackfillResponse(raw: String): List<BackfillSignature> {\n            return try {\n                val root = JSONObject(raw)\n                if (!root.isNull("error")) return emptyList()\n                val result = root.optJSONArray("result") ?: return emptyList()\n                if (result.length() > MAX_BACKFILL_SIGNATURES) return emptyList()\n                buildList {\n                    for (index in 0 until result.length()) {\n                        val item = result.optJSONObject(index) ?: continue\n                        if (!item.isNull("err")) continue\n                        val signature = item.optString("signature")\n                        val slot = item.optLong("slot", -1L)\n                        if (signature.length in 80..100 && signature.all { it in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" } && slot > 0L) {\n                            add(BackfillSignature(signature, slot))\n                        }\n                    }\n                }\n            } catch (_: Exception) { emptyList() }\n        }\n\n        /** Strictly accepts logsNotification payloads; subscription acknowledgements and errors are ignored. */
@@ -304,12 +307,16 @@ class SolanaReadOnlyFeed(
                 if (!signature.all { it in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" }) return null
                 val logs = value.optJSONArray("logs") ?: return null
                 if (logs.length() !in 1..200) return null
-                val mentionsProgram = (0 until logs.length()).any { index ->
-                    val line = logs.optString(index)
-                    line.contains(PUMP_FUN_PROGRAM_ID) || line.contains(PumpTransactionDecoder.PUMP_AMM_PROGRAM)
-                }
-                if (!mentionsProgram) return null
-                LogObservation(signature, slot, raw.take(64_000))
+                val programId = (0 until logs.length()).asSequence()
+                    .map { logs.optString(it) }
+                    .firstNotNullOfOrNull { line ->
+                        when {
+                            line.contains(PUMP_FUN_PROGRAM_ID) -> PUMP_FUN_PROGRAM_ID
+                            line.contains(PumpTransactionDecoder.PUMP_AMM_PROGRAM) -> PumpTransactionDecoder.PUMP_AMM_PROGRAM
+                            else -> null
+                        }
+                    } ?: return null
+                LogObservation(signature, slot, programId, raw.take(64_000))
             } catch (_: Exception) {
                 null
             }
