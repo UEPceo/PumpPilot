@@ -14,7 +14,14 @@ M2 read-only ingestion is now implemented in Android:
 - Raw, timestamped Pump.fun log notifications are persisted to the existing SQLite event store with provider/signature deduplication.
 - Reconnect uses bounded exponential backoff.
 
-M2 is not a full market feed yet. The app does not decode Pump/PumpSwap transactions into token lifecycle, trades, balances or price/liquidity observations. The two providers are not yet fork-reconciled or used as a complete event quorum. The Rust engine is not called through JNI, and there is no complete strategy-to-paper-ledger loop on Android. Radar/graph/assistant screens still contain legacy HTTPS/WSS backend dependencies. Turnkey is not integrated into Android; server signer/preflight code must not be copied into the APK.
+M2b transaction interpretation is now implemented conservatively in Android:
+- The app separately subscribes to Pump and PumpSwap program logs and fetches each newly observed transaction from the same provider using confirmed `getTransaction`.
+- A Kotlin decoder is pinned to the checked-in Pump public IDL snapshot and recognizes supported create/buy/sell instruction discriminators and account layouts, including Pump v2 and PumpSwap buy/sell layouts.
+- Decoded instruction/account relationships are stored as separate local observations. Raw log notifications remain the primary evidence and are retained even when the RPC request fails or the decoder does not recognize a layout.
+- Failed transactions, unknown discriminators, incomplete account lists and malformed data are not interpreted. Decoder output identifies an instruction relation and wallet/mint accounts only; it does not claim an executed fill, token price, balance delta or liquidity change.
+- Duplicate raw notifications from the same provider/signature are prevented from triggering repeated transaction RPC requests.
+
+M2b is not a complete market feed. The two providers are not yet fork-reconciled or used as a complete event quorum; slot-gap/backfill recovery is pending. The Rust engine is not called through JNI, and there is no complete strategy-to-paper-ledger loop on Android. Radar/graph/assistant screens still contain legacy HTTPS/WSS backend dependencies. Turnkey is not integrated into Android; server signer/preflight code must not be copied into the APK.
 
 Live signing, transaction broadcast, order creation and real trading must remain disabled.
 
@@ -42,11 +49,10 @@ If the current main commit has no successful run, do not treat an older artifact
 
 ## Next implementation gates
 
-1. M2b: decode raw transaction signatures using confirmed RPC `getTransaction`; validate Pump/PumpSwap instruction/account layouts, token mints, creator, bonding-curve lifecycle and swap direction. Keep unknown layouts as raw evidence, never inferred trades.
-2. M2c: provider event matching, slot-gap/backfill recovery, fork/commitment handling, duplicate suppression across providers and stale-feed fail-closed state.
-3. M3: compile the Rust engine for supported Android ABIs and expose a narrow JNI boundary; prove parity against headless fixtures.
-4. M4: connect verified, timestamped market evidence to the Rust evaluator and local paper ledger; restart recovery and risk reconciliation must fail closed.
-5. M5: integrate the official Turnkey Android/Kotlin user-authentication and Solana wallet flow. Never embed server API-key JSON, seed phrases, or exported private keys.
-6. M6: replace legacy remote-only UI paths with local repositories, expose provider/slot/decoder/quorum/engine/database health, and test Doze, screen-off, thermal and memory pressure on the target phone.
+1. M2c: provider event matching, slot-gap/backfill recovery, fork/commitment handling, duplicate suppression across providers and stale-feed fail-closed state.
+2. M3: compile the Rust engine for supported Android ABIs and expose a narrow JNI boundary; prove parity against headless fixtures.
+3. M4: connect verified, timestamped market evidence to the Rust evaluator and local paper ledger; restart recovery and risk reconciliation must fail closed.
+4. M5: integrate the official Turnkey Android/Kotlin user-authentication and Solana wallet flow. Never embed server API-key JSON, seed phrases, or exported private keys.
+5. M6: replace legacy remote-only UI paths with local repositories, expose provider/slot/decoder/quorum/engine/database health, and test Doze, screen-off, thermal and memory pressure on the target phone.
 
 The Android app must not claim continuous 24/7 execution. The foreground service remains explicitly user-started and must pause safely on provider disagreement, slot regression, process restart, missing evidence or stale feed. This M2 release is read-only and is not ready for automated trading.

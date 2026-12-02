@@ -12,6 +12,7 @@ import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -66,36 +67,37 @@ class SolanaReadOnlyFeed(
                 provider.failures = 0
                 provider.connecting.set(false)
                 provider.connected = true
-                webSocket.send(
-                    JSONObject()
-                        .put("jsonrpc", "2.0")
-                        .put("id", SUBSCRIPTION_ID)
-                        .put("method", "logsSubscribe")
-                        .put("params", org.json.JSONArray().put(
-                            JSONObject().put("mentions", org.json.JSONArray().put(PUMP_FUN_PROGRAM_ID)),
-                        ).put(JSONObject().put("commitment", "confirmed")))
-                        .toString(),
-                )
+                listOf(PUMP_FUN_PROGRAM_ID, PumpTransactionDecoder.PUMP_AMM_PROGRAM).forEachIndexed { index, programId ->
+                    webSocket.send(
+                        JSONObject()
+                            .put("jsonrpc", "2.0")
+                            .put("id", SUBSCRIPTION_ID + index)
+                            .put("method", "logsSubscribe")
+                            .put("params", org.json.JSONArray().put(
+                                JSONObject().put("mentions", org.json.JSONArray().put(programId)),
+                            ).put(JSONObject().put("commitment", "confirmed")))
+                            .toString(),
+                    )
+                }
                 reportHealth()
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val observation = parseLogNotification(text) ?: return
-                synchronized(eventStoreLock) {
-                    if (!closed.get()) {
-                        eventStore.insertObservedEvent(
-                            ObservedEvent(
-                                providerId = provider.id,
-                                signature = observation.signature,
-                                eventIndex = 0,
-                                slot = observation.slot,
-                                observedAtMs = System.currentTimeMillis(),
-                                eventType = "pumpfun_program_log",
-                                payload = observation.rawJson,
-                            ),
-                        )
-                    }
+                val inserted = synchronized(eventStoreLock) {
+                    if (closed.get()) false else eventStore.insertObservedEvent(
+                        ObservedEvent(
+                            providerId = provider.id,
+                            signature = observation.signature,
+                            eventIndex = 0,
+                            slot = observation.slot,
+                            observedAtMs = System.currentTimeMillis(),
+                            eventType = "pumpfun_program_log",
+                            payload = observation.rawJson,
+                        ),
+                    )
                 }
+                if (inserted) fetchAndStoreDecodedTransaction(provider, observation)
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -163,6 +165,67 @@ class SolanaReadOnlyFeed(
         })
     }
 
+    /**
+     * Fetches the confirmed transaction from the same provider that observed the log.
+     * Raw logs are retained regardless of RPC/decoder outcome; unknown layouts stay raw.
+     */
+    private fun fetchAndStoreDecodedTransaction(provider: Provider, observation: LogObservation) {
+        if (closed.get() || !provider.decodingInFlight.add(observation.signature)) return
+        val body = JSONObject()
+            .put("jsonrpc", "2.0")
+            .put("id", 2)
+            .put("method", "getTransaction")
+            .put("params", org.json.JSONArray()
+                .put(observation.signature)
+                .put(JSONObject()
+                    .put("commitment", "confirmed")
+                    .put("encoding", "json")
+                    .put("maxSupportedTransactionVersion", 0)))
+            .toString()
+            .toRequestBody(JSON_MEDIA_TYPE)
+        val request = Request.Builder().url(provider.rpcUrl).post(body).build()
+        rpcClient.newCall(request).enqueue(object : okhttp3.Callback {
+            override fun onFailure(call: okhttp3.Call, error: java.io.IOException) {
+                provider.decodingInFlight.remove(observation.signature)
+            }
+
+            override fun onResponse(call: okhttp3.Call, response: Response) {
+                try {
+                    response.use {
+                        if (closed.get() || !it.isSuccessful) return
+                        val raw = it.body?.string().orEmpty()
+                        if (raw.isBlank() || raw.length > MAX_TRANSACTION_RESPONSE_CHARS) return
+                        val decoded = PumpTransactionDecoder.decodeRpcResponse(raw)
+                        if (decoded.isEmpty()) return
+                        synchronized(eventStoreLock) {
+                            if (closed.get()) return
+                            decoded.forEach { event ->
+                                val payload = JSONObject(event.toJson())
+                                    .put("signature", observation.signature)
+                                    .put("slot", observation.slot)
+                                    .put("observed_at_ms", System.currentTimeMillis())
+                                    .toString()
+                                eventStore.insertObservedEvent(
+                                    ObservedEvent(
+                                        providerId = provider.id,
+                                        signature = observation.signature,
+                                        eventIndex = DECODED_EVENT_INDEX_BASE + event.eventIndex,
+                                        slot = observation.slot,
+                                        observedAtMs = System.currentTimeMillis(),
+                                        eventType = "pumpfun_instruction_decoded",
+                                        payload = payload,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                } finally {
+                    provider.decodingInFlight.remove(observation.signature)
+                }
+            }
+        })
+    }
+
     private fun reportHealth() {
         if (closed.get()) return
         val online = providers.count { it.connected }
@@ -201,6 +264,7 @@ class SolanaReadOnlyFeed(
         @Volatile var failures: Int = 0
         val connecting = AtomicBoolean(false)
         val reconnectScheduled = AtomicBoolean(false)
+        val decodingInFlight: MutableSet<String> = ConcurrentHashMap.newKeySet()
     }
 
     data class LogObservation(val signature: String, val slot: Long, val rawJson: String)
@@ -209,6 +273,8 @@ class SolanaReadOnlyFeed(
         const val PUMP_FUN_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
         private const val SUBSCRIPTION_ID = 4102
         private const val MAX_SLOT_SPREAD = 32L
+        private const val DECODED_EVENT_INDEX_BASE = 1000
+        private const val MAX_TRANSACTION_RESPONSE_CHARS = 2_000_000
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         /** Strictly accepts logsNotification payloads; subscription acknowledgements and errors are ignored. */
@@ -227,7 +293,8 @@ class SolanaReadOnlyFeed(
                 val logs = value.optJSONArray("logs") ?: return null
                 if (logs.length() !in 1..200) return null
                 val mentionsProgram = (0 until logs.length()).any { index ->
-                    logs.optString(index).contains(PUMP_FUN_PROGRAM_ID)
+                    val line = logs.optString(index)
+                    line.contains(PUMP_FUN_PROGRAM_ID) || line.contains(PumpTransactionDecoder.PUMP_AMM_PROGRAM)
                 }
                 if (!mentionsProgram) return null
                 LogObservation(signature, slot, raw.take(64_000))
