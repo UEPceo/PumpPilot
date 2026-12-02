@@ -205,7 +205,7 @@ def transaction_observed_at(transaction: dict) -> datetime | None:
 async def persist_decoded_event(
     pool: asyncpg.Pool, provider_id: str, signature: str, slot: int,
     observed_at: datetime | None, received_at: datetime, event: dict,
-    transaction: dict,
+    transaction: dict, same_actor_token_swap_count: int = 1,
 ) -> bool:
     balance_delta = extract_event_balance_deltas(transaction, event)
     actor = event["actor_wallet"]
@@ -307,6 +307,49 @@ async def persist_decoded_event(
                     balance_delta["balance_status"], json.dumps(balance_delta["details"]),
                     observed_at, received_at,
                 )
+
+            if relation in {"bought", "sold"}:
+                flow_status = "unreconciled_token_delta"
+                quote_mint = None
+                quote_amount_raw = None
+                quote_decimals = None
+                source_attribution = "none"
+                flow_details = {"same_actor_token_swap_count": same_actor_token_swap_count}
+                if same_actor_token_swap_count > 1:
+                    flow_status = "ambiguous_transaction_quote"
+                elif balance_delta is None:
+                    flow_status = "missing_quote"
+                elif balance_delta.get("balance_status") != "complete":
+                    flow_status = (
+                        "ambiguous_transaction_quote"
+                        if balance_delta.get("balance_status") == "quote_delta_ambiguous"
+                        else "missing_quote"
+                    )
+                else:
+                    quote_mint = balance_delta.get("quote_mint")
+                    quote_amount_raw = abs(int(balance_delta["quote_delta_raw"]))
+                    quote_decimals = balance_delta.get("quote_decimals")
+                    source_attribution = balance_delta.get("quote_delta_attribution") or "unknown"
+                    if quote_mint not in {
+                        "So11111111111111111111111111111111111111112",
+                        "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                    }:
+                        flow_status = "unsupported_quote_asset"
+                    else:
+                        flow_status = "single_swap_quote_reconciled"
+                await conn.execute(
+                    """INSERT INTO collector_capital_flow_events
+                       (signature,slot,event_index,program_id,provider_id,actor_wallet,
+                        token_mint,quote_mint,direction,quote_amount_raw,quote_decimals,
+                        attribution_status,source_attribution,observed_at,decoder_version,details)
+                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb)
+                       ON CONFLICT(signature,event_index,program_id) DO NOTHING""",
+                    signature, slot, event_index, event["program_id"], provider_id,
+                    actor, mint, quote_mint,
+                    "inflow_to_token" if relation == "bought" else "outflow_from_token",
+                    quote_amount_raw, quote_decimals, flow_status, source_attribution,
+                    evidence_time, event["decoder_version"], json.dumps(flow_details),
+                )
             return True
 
 
@@ -338,10 +381,16 @@ async def decode_and_persist(
         try:
             events = decode_transaction(transaction, registry)
             status = "decoded" if events else "no_matching_instruction"
+            swap_counts = {}
+            for decoded_event in events:
+                if decoded_event["relation"] in {"bought", "sold"}:
+                    key = (decoded_event["actor_wallet"], decoded_event["mint"])
+                    swap_counts[key] = swap_counts.get(key, 0) + 1
             for event in events:
                 await persist_decoded_event(
                     pool, provider.provider_id, signature, slot,
                     observed_at, received_at, event, transaction,
+                    swap_counts.get((event["actor_wallet"], event["mint"]), 1),
                 )
         except (KeyError, TypeError, ValueError, IndexError) as exc:
             LOG.exception("decode error provider=%s signature=%s", provider.provider_id, signature[:10])
