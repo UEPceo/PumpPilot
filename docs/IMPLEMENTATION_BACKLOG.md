@@ -125,3 +125,14 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [x] Separate validated paper entries from exploratory research samples: unproven strategies may generate clearly labeled paper-only samples at <=0.1% risk, while losing cohorts are rejected; validated entries retain the <=1% cap.
 
 - [x] Define PostgreSQL schema for paper accounts, immutable decision evidence, positions, idempotent order requests and fills; schema is not yet wired to runtime transactions.
+
+
+## 10,000-operation traceable paper soak
+
+- [x] Add a deterministic Rust soak runner for 10,000 synthetic paper round trips using the same in-memory PaperBook entry/exit lifecycle.
+- [x] Emit two JSONL audit events per round trip (entry fill and exit fill), with stable trade/event/idempotency IDs, quote/fill measurements, fees, slippage, realized net PnL and explicit synthetic-data labeling.
+- [x] Chain each trace record with a previous-hash reference and FNV-1a integrity checksum; publish the final chain head in the summary.
+- [x] Retry every entry and exit idempotently and assert retries return the original fill; assert every position closes with zero residual quantity and finite realized PnL.
+- [x] Add the 10,000-operation soak to CI and publish the JSONL trace and summary as a 30-day artifact.
+- [ ] Verify the new runner on CI and inspect the full artifact for count, sequence continuity, hash-chain integrity, duplicate IDs, PnL reconciliation and resource use.
+- [ ] This is a deterministic lifecycle/ledger stress test, not a market replay, profitability test, persistent PostgreSQL test or mainnet validation. It does not create actual Solana transactions.
