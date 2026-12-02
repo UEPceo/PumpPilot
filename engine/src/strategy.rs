@@ -344,6 +344,19 @@ mod tests {
         }
     }
 
+    #[test] fn missing_or_stale_onchain_graph_blocks_entry() {
+        let mut x = fixture();
+        x.onchain_graph.evidence_count = 0;
+        let decision = evaluate_entry(&x);
+        assert_eq!(decision.action, EntryAction::Watch);
+        assert!(decision.reasons.contains(&"onchain_wallet_graph_missing_or_stale"));
+        let mut stale = fixture();
+        stale.onchain_graph.latest_event_age_ms = Some(120_001);
+        let decision = evaluate_entry(&stale);
+        assert_eq!(decision.action, EntryAction::Watch);
+        assert!(decision.reasons.contains(&"onchain_wallet_graph_missing_or_stale"));
+    }
+
     #[test] fn complete_evidence_can_only_authorize_paper_entry() {
         let d=evaluate_entry(&fixture());
         assert_eq!(d.action,EntryAction::EnterPaper);
