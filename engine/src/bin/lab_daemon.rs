@@ -1,6 +1,7 @@
 //! Long-running headless lab supervisor. Runs deterministic suites on a schedule.
 use pumppilot_engine::adaptive_lab::run_suite as run_adaptive_suite;
 use pumppilot_engine::lab::run_suite;
+use pumppilot_engine::strategy_lab::run_suite as run_strategy_suite;
 use std::env;
 use std::process::ExitCode;
 use std::thread;
@@ -17,11 +18,12 @@ fn main() -> ExitCode {
         let started = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let base = run_suite();
         let adaptive = run_adaptive_suite();
-        let passed = base.passed + adaptive.passed;
-        let failed = base.failed + adaptive.failed;
+        let strategy = run_strategy_suite();
+        let passed = base.passed + adaptive.passed + strategy.passed;
+        let failed = base.failed + adaptive.failed + strategy.failed;
         println!(
             "{{\"service\":\"pumppilot-headless-lab\",\"cycle\":{cycle},\"started_at_unix\":{started},\"passed\":{passed},\"failed\":{failed},\"base_scenarios\":{},\"adaptive_scenarios\":{},\"status\":\"{}\"}}",
-            base.runs.len(), adaptive.runs.len(), if failed == 0 { "healthy" } else { "failed" }
+            base.runs.len(), adaptive.runs.len(), strategy.runs.len(), if failed == 0 { "healthy" } else { "failed" }
         );
         if failed != 0 { return ExitCode::FAILURE; }
         if max_cycles.map(|limit| cycle >= limit).unwrap_or(false) { return ExitCode::SUCCESS; }
