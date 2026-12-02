@@ -157,11 +157,6 @@ services:
       dockerfile: collector/Dockerfile
     command: ["python", "-m", "collector.market_replay", "--output-dir", "/output"]
     restart: "no"
-    depends_on:
-      api:
-        condition: service_started
-      market-observer:
-        condition: service_started
     environment:
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
