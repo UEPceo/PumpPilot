@@ -423,6 +423,89 @@ mod tests {
         server.join().unwrap();
     }
 
+
+    fn mock_http_server(status: u16, body: &'static str) -> (u16, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut received = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let count = socket.read(&mut chunk).unwrap();
+                if count == 0 { break; }
+                received.extend_from_slice(&chunk[..count]);
+                if let Some(split) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let header = String::from_utf8_lossy(&received[..split]);
+                    let length = header.lines()
+                        .find(|line| line.to_ascii_lowercase().starts_with("content-length:"))
+                        .and_then(|line| line.split_once(':'))
+                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if received.len() >= split + 4 + length { break; }
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status, body.len(), body
+            );
+            socket.write_all(response.as_bytes()).unwrap();
+        });
+        (port, server)
+    }
+
+    fn valid_open_request() -> PaperOpenRequest {
+        use crate::market::Pattern;
+        use crate::strategy::{EntryAction, StrategyDecision};
+        PaperOpenRequest {
+            idempotency_key: "rust-client-open-001".into(),
+            mint: "synthetic-client-mint".into(),
+            decision: StrategyDecision {
+                action: EntryAction::EnterPaper, score: 80,
+                estimated_position_sol: 0.1, pattern: Pattern::BullishBreakout,
+                reasons: vec!["synthetic_test"], stages_passed: 7,
+                stages_total: 7, research_mode: false,
+            },
+            entry_quote_price: 1.0, quote_age_ms: 100, quote_fresh: true,
+            fill_fraction: 1.0, fee_fraction: 0.001, slippage_fraction: 0.002,
+        }
+    }
+
+    #[test]
+    fn persisted_open_commits_candidate_only_after_database_ack() {
+        let (port, server) = mock_http_server(200, r#"{"replayed":false}"#);
+        let client = PaperLedgerClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            &"runtime-client-secret-long-enough-for-hmac".to_string(),
+            Duration::from_secs(2),
+        ).unwrap();
+        let mut book = crate::paper_execution::PaperBook::default();
+        let request = valid_open_request();
+        let result = book.open_persisted(
+            &client, "account-uuid", request, "{}", "unit-test-engine"
+        );
+        assert!(result.is_ok());
+        assert_eq!(book.positions().len(), 1);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn persisted_open_does_not_publish_candidate_when_database_rejects_it() {
+        let (port, server) = mock_http_server(503, r#"{"error":"unavailable"}"#);
+        let client = PaperLedgerClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            &"runtime-client-secret-long-enough-for-hmac".to_string(),
+            Duration::from_secs(2),
+        ).unwrap();
+        let mut book = crate::paper_execution::PaperBook::default();
+        let result = book.open_persisted(
+            &client, "account-uuid", valid_open_request(), "{}", "unit-test-engine"
+        );
+        assert!(result.is_err());
+        assert!(book.positions().is_empty());
+        server.join().unwrap();
+    }
+
     #[test]
     fn json_string_escaping_handles_control_characters() {
         assert_eq!(escape_json("a\"b\nc"), "a\\\"b\\nc");
