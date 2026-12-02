@@ -119,6 +119,10 @@ impl PaperBook {
             || request.decision.estimated_position_sol <= 0.0 {
             return Err("strategy_did_not_authorize_paper_entry");
         }
+        if (request.decision.action == EntryAction::EnterPaperResearch)
+            != request.decision.research_mode {
+            return Err("paper_mode_mismatch");
+        }
         if !request.quote_fresh || request.quote_age_ms > 3_000 {
             return Err("entry_quote_stale");
         }
