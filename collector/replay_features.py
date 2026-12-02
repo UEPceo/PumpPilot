@@ -114,19 +114,11 @@ async def fetch_replay_features(conn, mints: list[str], as_of: datetime) -> dict
     expanded = []
     for row in rows:
         event = dict(row)
-        provider_count = int(event.pop("provider_count", 0))
-        # Expand only the provenance count needed by the pure aggregator. Provider
-        # identity is retained; the query returns one canonical row per event.
-        event["provider_id"] = event["provider_id"] if provider_count >= 1 else None
-        event["_provider_count"] = provider_count
+        event["_provider_count"] = int(event.pop("provider_count", 0))
         expanded.append(event)
-    # The canonical event table has one row per event. Use its independent-source
-    # count directly to avoid pretending one canonical row equals one provider.
-    normalized = []
-    for event in expanded:
-        normalized.append({**event, "provider_id": None})
-    features = build_replay_features(normalized, as_of)
-    by_mint = {row["mint"]: row for row in expanded}
+    # The canonical event table has one row per event. Its independent-source
+    # count is authoritative; one canonical provider_id alone is not quorum.
+    features = build_replay_features(expanded, as_of)
     # Recompute matched coverage using the exact provider_count returned by SQL.
     for mint, feature in features.items():
         mint_rows = [row for row in expanded if row["mint"] == mint]
