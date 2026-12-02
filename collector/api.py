@@ -328,8 +328,11 @@ async def wallet_funding_paths(request: web.Request) -> web.Response:
         max_age_seconds = int(request.query.get("max_age_seconds", "3600"))
     except ValueError:
         raise web.HTTPBadRequest(text="invalid funding path bounds")
+    direction = request.query.get("direction", "incoming")
     if not 1 <= max_hops <= 5 or not 1 <= max_age_seconds <= 86400:
         raise web.HTTPBadRequest(text="funding path bounds out of range")
+    if direction not in {"incoming", "outgoing"}:
+        raise web.HTTPBadRequest(text="direction must be incoming or outgoing")
     async with request.app[POOL_KEY].acquire() as conn:
         rows = await conn.fetch(
             """SELECT source_wallet,destination_wallet,asset_mint,amount_raw::text AS amount_raw,
@@ -344,7 +347,7 @@ async def wallet_funding_paths(request: web.Request) -> web.Response:
     from .onchain_flows import trace_funding_paths
     transfers = [dict(row) for row in rows]
     result = trace_funding_paths(transfers, wallet, max_hops=max_hops,
-                                 max_age_seconds=max_age_seconds)
+                                 max_age_seconds=max_age_seconds, direction=direction)
     return web.json_response({
         **result,
         "provider_agreement_required": 2,
