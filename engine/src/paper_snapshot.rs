@@ -161,6 +161,12 @@ pub struct MarketContextSnapshot {
     pub market_data_fresh: bool,
     pub price_change_pct: Option<f64>,
     pub liquidity_drop_pct: Option<f64>,
+    pub onchain_evidence_fresh: bool,
+    pub onchain_event_count_5m: u32,
+    pub onchain_unique_buyers_30s: u32,
+    pub onchain_unique_sellers_30s: u32,
+    pub onchain_creator_sold_60s: Option<bool>,
+    pub onchain_provider_agreement_coverage_pct: Option<f64>,
 }
 
 fn optional_number(map: &HashMap<String, Value>, key: &str) -> Result<Option<f64>, String> {
@@ -175,6 +181,22 @@ fn optional_number(map: &HashMap<String, Value>, key: &str) -> Result<Option<f64
     }
 }
 
+fn optional_boolean(map: &HashMap<String, Value>, key: &str) -> Result<Option<bool>, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        _ => Err(format!("invalid_market_context_boolean_type:{key}")),
+    }
+}
+
+fn required_u32(map: &HashMap<String, Value>, key: &str) -> Result<u32, String> {
+    let value = number(map, key)?;
+    if value < 0.0 || value.fract() != 0.0 || value > u32::MAX as f64 {
+        return Err(format!("invalid_market_context_integer:{key}"));
+    }
+    Ok(value as u32)
+}
+
 pub fn parse_market_context(input: &str) -> Result<MarketContextSnapshot, String> {
     let root = Parser::new(input).finish()?;
     let root = object(&root)?;
@@ -183,13 +205,32 @@ pub fn parse_market_context(input: &str) -> Result<MarketContextSnapshot, String
     let market_data_fresh = boolean(root, "market_data_fresh")?;
     let price_change_pct = optional_number(root, "price_change_pct")?;
     let liquidity_drop_pct = optional_number(root, "liquidity_drop_pct")?;
+    let onchain_evidence_fresh = boolean(root, "onchain_evidence_fresh")?;
+    let onchain_event_count_5m = required_u32(root, "onchain_event_count_5m")?;
+    let onchain_unique_buyers_30s = required_u32(root, "onchain_unique_buyers_30s")?;
+    let onchain_unique_sellers_30s = required_u32(root, "onchain_unique_sellers_30s")?;
+    let onchain_creator_sold_60s = optional_boolean(root, "onchain_creator_sold_60s")?;
+    let onchain_provider_agreement_coverage_pct =
+        optional_number(root, "onchain_provider_agreement_coverage_pct")?;
     if liquidity_drop_pct.map(|v| !(0.0..=100.0).contains(&v)).unwrap_or(false) {
         return Err("market_context_liquidity_drop_out_of_range".into());
+    }
+    if onchain_provider_agreement_coverage_pct
+        .map(|v| !(0.0..=100.0).contains(&v)).unwrap_or(false) {
+        return Err("market_context_provider_coverage_out_of_range".into());
+    }
+    if onchain_evidence_fresh && onchain_provider_agreement_coverage_pct.is_none() {
+        return Err("fresh_onchain_context_missing_provider_coverage".into());
     }
     if !market_data_fresh && (price_change_pct.is_some() || liquidity_drop_pct.is_some()) {
         return Err("stale_market_context_contains_actionable_metrics".into());
     }
-    Ok(MarketContextSnapshot { feed_healthy, market_data_fresh, price_change_pct, liquidity_drop_pct })
+    Ok(MarketContextSnapshot {
+        feed_healthy, market_data_fresh, price_change_pct, liquidity_drop_pct,
+        onchain_evidence_fresh, onchain_event_count_5m, onchain_unique_buyers_30s,
+        onchain_unique_sellers_30s, onchain_creator_sold_60s,
+        onchain_provider_agreement_coverage_pct,
+    })
 }
 
 pub fn parse_edge_history_page(input: &str) -> Result<PaperEdgeHistoryPage, String> {
@@ -332,23 +373,37 @@ mod tests {
     }
     #[test] fn parses_fresh_market_context_metrics() {
         let body = r#"{"source":"dexscreener","feed_healthy":true,"market_data_fresh":true,
-            "price_change_pct":-18.5,"liquidity_drop_pct":42.0,"snapshot_age_ms":1200}"#;
+            "price_change_pct":-18.5,"liquidity_drop_pct":42.0,"snapshot_age_ms":1200,
+            "onchain_evidence_fresh":true,"onchain_event_count_5m":12,
+            "onchain_unique_buyers_30s":8,"onchain_unique_sellers_30s":3,
+            "onchain_creator_sold_60s":false,"onchain_provider_agreement_coverage_pct":100.0}"#;
         let x = parse_market_context(body).unwrap();
         assert!(x.feed_healthy && x.market_data_fresh);
         assert_eq!(x.price_change_pct, Some(-18.5));
         assert_eq!(x.liquidity_drop_pct, Some(42.0));
+        assert_eq!(x.onchain_unique_buyers_30s, 8);
+        assert_eq!(x.onchain_creator_sold_60s, Some(false));
+        assert_eq!(x.onchain_provider_agreement_coverage_pct, Some(100.0));
     }
 
     #[test] fn rejects_stale_actionable_market_metrics_and_bad_liquidity() {
-        let stale = r#"{"source":"dexscreener","feed_healthy":true,"market_data_fresh":false,
-            "price_change_pct":-2.0,"liquidity_drop_pct":null}"#;
-        assert!(parse_market_context(stale).is_err());
-        let bad = r#"{"source":"dexscreener","feed_healthy":true,"market_data_fresh":true,
-            "price_change_pct":null,"liquidity_drop_pct":101.0}"#;
-        assert!(parse_market_context(bad).is_err());
-        let wrong_source = r#"{"source":"unknown","feed_healthy":true,"market_data_fresh":true,
-            "price_change_pct":null,"liquidity_drop_pct":null}"#;
-        assert!(parse_market_context(wrong_source).is_err());
+        let suffix = r#","onchain_evidence_fresh":false,"onchain_event_count_5m":0,
+            "onchain_unique_buyers_30s":0,"onchain_unique_sellers_30s":0,
+            "onchain_creator_sold_60s":null,"onchain_provider_agreement_coverage_pct":null}"#;
+        let stale = format!(r#"{{"source":"dexscreener","feed_healthy":true,"market_data_fresh":false,
+            "price_change_pct":-2.0,"liquidity_drop_pct":null{suffix}}}"#);
+        assert!(parse_market_context(&stale).is_err());
+        let bad = format!(r#"{{"source":"dexscreener","feed_healthy":true,"market_data_fresh":true,
+            "price_change_pct":null,"liquidity_drop_pct":101.0{suffix}}}"#);
+        assert!(parse_market_context(&bad).is_err());
+        let wrong_source = format!(r#"{{"source":"unknown","feed_healthy":true,"market_data_fresh":true,
+            "price_change_pct":null,"liquidity_drop_pct":null{suffix}}}"#);
+        assert!(parse_market_context(&wrong_source).is_err());
+        let bad_coverage = r#"{"source":"dexscreener","feed_healthy":true,"market_data_fresh":true,
+            "price_change_pct":null,"liquidity_drop_pct":null,"onchain_evidence_fresh":true,
+            "onchain_event_count_5m":1,"onchain_unique_buyers_30s":0,"onchain_unique_sellers_30s":0,
+            "onchain_creator_sold_60s":false,"onchain_provider_agreement_coverage_pct":120}"#;
+        assert!(parse_market_context(bad_coverage).is_err());
     }
 
 }
