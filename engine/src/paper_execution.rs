@@ -280,6 +280,12 @@ mod tests {
         let p=b.position("mint-A-entry-1").unwrap();
         assert!((p.remaining_cost_basis_sol-0.2002).abs()<1e-9);
     }
+    #[test] fn exploratory_research_entry_is_labeled_and_stays_paper_only() {
+        let mut b=PaperBook::default();let mut r=open_request();
+        r.decision.action=EntryAction::EnterPaperResearch;r.decision.research_mode=true;
+        let f=b.open(r).unwrap();
+        assert!(b.position(&f.position_id).unwrap().research_mode);
+    }
     #[test] fn partial_entry_cancels_unfilled_remainder() {
         let mut b=PaperBook::default();let mut r=open_request();r.fill_fraction=0.4;
         let f=b.open(r).unwrap();assert!(f.partial);assert!((f.filled_size_sol-0.08).abs()<1e-9);
