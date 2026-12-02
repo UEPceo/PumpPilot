@@ -6,7 +6,7 @@
 use crate::paper_execution::{PaperCloseRequest, PaperFill, PaperOpenRequest, PaperPosition, PaperSide};
 use crate::strategy::EntryAction;
 use crate::paper_execution::PaperRecoverySnapshot;
-use crate::paper_snapshot::{parse_recovery_snapshot, parse_edge_history_page, parse_market_context, PaperEdgeHistoryPage, MarketContextSnapshot};
+use crate::paper_snapshot::{parse_recovery_snapshot, parse_edge_history_page, parse_market_context, parse_position_controller_state, PaperEdgeHistoryPage, MarketContextSnapshot, PaperPositionControllerState};
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -229,6 +229,37 @@ impl PaperLedgerClient {
         );
         self.send("POST", "/internal/v1/paper/position-directive", body.as_bytes()).map(|_| ())
     }
+    /// Restore one position's adaptive hysteresis counter from the authenticated ledger.
+    pub fn position_controller_state(
+        &self, account_id: &str, position_id: &str,
+    ) -> Result<PaperPositionControllerState, PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64 || position_id.is_empty()
+            || position_id.len() > 128 || !position_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return Err(PaperLedgerClientError("invalid controller state identity".into()));
+        }
+        let path = format!("/internal/v1/paper/accounts/{}/positions/{}/controller-state", account_id, position_id);
+        let body = self.send("GET", &path, b"")?;
+        parse_position_controller_state(&body).map_err(PaperLedgerClientError)
+    }
+
+    /// Persist the latest per-position hysteresis counter. The server rejects stale timestamps
+    /// and accepts exact retries, so a lost HTTP response cannot double-increment the counter.
+    pub fn record_position_controller_state(
+        &self, account_id: &str, position_id: &str, adverse_observations: u8,
+        observed_at_ms: u64,
+    ) -> Result<(), PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64 || position_id.is_empty()
+            || position_id.len() > 128 || !position_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || observed_at_ms == 0 {
+            return Err(PaperLedgerClientError("invalid controller state".into()));
+        }
+        let body = format!(
+            "{{\"account_id\":\"{}\",\"position_id\":\"{}\",\"adverse_observations\":{},\"observed_at_ms\":{}}}",
+            escape_json(account_id), escape_json(position_id), adverse_observations, observed_at_ms
+        );
+        self.send("POST", "/internal/v1/paper/controller-state", body.as_bytes()).map(|_| ())
+    }
+
     /// Fetch current DEX context for an open paper position. Observation-only; no executable sell quote.
     pub fn market_context(&self, mint: &str) -> Result<MarketContextSnapshot, PaperLedgerClientError> {
         if mint.len() < 32 || mint.len() > 64 || !mint.bytes().all(
