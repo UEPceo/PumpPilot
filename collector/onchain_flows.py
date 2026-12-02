@@ -224,11 +224,17 @@ def classify_flow_regime(
 
 def trace_funding_paths(
     transfers: list[dict[str, Any]], start_wallet: str, max_hops: int = 3,
-    max_age_seconds: int = 3600,
+    max_age_seconds: int = 3600, direction: str = "outgoing",
 ) -> dict[str, Any]:
-    """Return bounded direct-transfer paths; cycles and stale links are excluded."""
+    """Return bounded direct-transfer paths; cycles and stale links are excluded.
+
+    outgoing follows funds sent by the start wallet; incoming walks backward to
+    observed funders. Neither direction establishes beneficial ownership.
+    """
     if not 1 <= max_hops <= 5 or not 1 <= max_age_seconds <= 86400:
         raise ValueError("invalid_trace_bounds")
+    if direction not in {"outgoing", "incoming"}:
+        raise ValueError("invalid_trace_direction")
     adjacency: dict[str, list[dict[str, Any]]] = defaultdict(list)
     now = datetime.now(timezone.utc)
     for row in transfers:
@@ -245,7 +251,8 @@ def trace_funding_paths(
         if age < -30 or age > max_age_seconds:
             continue
         if row.get("source_wallet") and row.get("destination_wallet"):
-            adjacency[str(row["source_wallet"])].append(row)
+            origin = str(row["source_wallet"] if direction == "outgoing" else row["destination_wallet"])
+            adjacency[origin].append(row)
 
     paths: list[dict[str, Any]] = []
     stack = [(start_wallet, [start_wallet], [], 0)]
@@ -254,7 +261,7 @@ def trace_funding_paths(
         if hops >= max_hops:
             continue
         for edge in adjacency.get(wallet, []):
-            destination = str(edge["destination_wallet"])
+            destination = str(edge["destination_wallet"] if direction == "outgoing" else edge["source_wallet"])
             if destination in nodes:
                 continue
             next_nodes = nodes + [destination]
@@ -266,6 +273,7 @@ def trace_funding_paths(
                 "trace_semantics": "observed_direct_transfers_not_proven_common_ownership",
             })
             stack.append((destination, next_nodes, next_edges, hops + 1))
-    return {"start_wallet": start_wallet, "max_hops": max_hops, "paths": paths}
+    return {"start_wallet": start_wallet, "max_hops": max_hops,
+            "direction": direction, "paths": paths}
 
 
