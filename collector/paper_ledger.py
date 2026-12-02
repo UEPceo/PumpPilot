@@ -94,11 +94,20 @@ async def _existing_request(conn, key: str, fingerprint: str):
            FROM paper_fills WHERE idempotency_key=$1 ORDER BY fill_index""",
         key,
     )
+    trade_score = None
+    if row["position_id"] and row["status"] == "filled":
+        score_row = await conn.fetchrow(
+            """SELECT profit_score,grade,net_return_fraction,scoring_version
+               FROM paper_trade_scores WHERE position_id=$1""",
+            row["position_id"],
+        )
+        trade_score = dict(score_row) if score_row else None
     return {
         "replayed": True,
         "status": row["status"],
         "position_id": row["position_id"],
         "fills": [dict(fill) for fill in fills],
+        "trade_score": trade_score,
     }
 
 
@@ -462,8 +471,14 @@ async def record_exit(
                FROM paper_fills WHERE idempotency_key=$1 ORDER BY fill_index""",
             key,
         )
+        score_row = await conn.fetchrow(
+            """SELECT profit_score,grade,net_return_fraction,scoring_version
+               FROM paper_trade_scores WHERE position_id=$1""",
+            position_id,
+        ) if closed else None
     return {"replayed": False, "status": "closed" if closed else "partially_filled",
-            "position_id": position_id, "fills": [dict(row) for row in rows]}
+            "position_id": position_id, "fills": [dict(row) for row in rows],
+            "trade_score": dict(score_row) if score_row else None}
 
 
 async def freeze_paper_account(pool, account_id: UUID, reason: str) -> None:
