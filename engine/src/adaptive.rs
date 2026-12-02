@@ -321,6 +321,18 @@ mod tests {
     }
 
     #[test]
+    fn falling_onchain_buyer_momentum_with_price_weakness_triggers_distribution() {
+        let mut c = AdaptiveController::default();
+        let mut x = healthy();
+        x.organic_buyers_change_pct = Some(-65.0);
+        x.price_change_pct = Some(-4.0);
+        let d = c.evaluate(&x);
+        assert_eq!(d.regime, MarketRegime::Distribution);
+        assert!(d.actions.contains(&PositionAction::FreezeNewEntries));
+        assert!(d.actions.contains(&PositionAction::TightenRisk));
+    }
+
+    #[test]
     fn seller_dominance_triggers_distribution_and_hysteresis() {
         let mut c = AdaptiveController::default();
         let mut x = healthy();
