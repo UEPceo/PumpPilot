@@ -924,7 +924,7 @@ async def internal_paper_controller_state(request: web.Request) -> web.Response:
 
 async def internal_paper_controller_state_update(request: web.Request) -> web.Response:
     body = await _internal_json_body(request)
-    required = {"account_id", "position_id", "adverse_observations", "observed_at_ms"}
+    required = {"account_id", "position_id", "adverse_observations", "observed_at_ms", "expected_previous_observed_at_ms"}
     if set(body) != required:
         raise web.HTTPBadRequest(text="invalid_controller_state_fields")
     try:
@@ -934,9 +934,11 @@ async def internal_paper_controller_state_update(request: web.Request) -> web.Re
         position_id = body["position_id"]
         count = body["adverse_observations"]
         observed_at_ms = body["observed_at_ms"]
+        expected_previous = body["expected_previous_observed_at_ms"]
         if (not 1 <= len(position_id) <= 128
                 or isinstance(count, bool) or not isinstance(count, int) or not 0 <= count <= 255
-                or isinstance(observed_at_ms, bool) or not isinstance(observed_at_ms, int) or observed_at_ms <= 0):
+                or isinstance(observed_at_ms, bool) or not isinstance(observed_at_ms, int) or observed_at_ms <= 0
+                or isinstance(expected_previous, bool) or not isinstance(expected_previous, int) or expected_previous < 0):
             raise ValueError()
     except (ValueError, TypeError):
         raise web.HTTPBadRequest(text="invalid_controller_state")
@@ -954,12 +956,15 @@ async def internal_paper_controller_state_update(request: web.Request) -> web.Re
                    WHERE account_id=$1 AND position_id=$2 FOR UPDATE""",
                 account_id, position_id,
             )
-            if current is not None and observed_at_ms < current["observed_at_ms"]:
-                raise web.HTTPConflict(text="stale_controller_state_update")
-            if current is not None and observed_at_ms == current["observed_at_ms"]:
+            current_timestamp = 0 if current is None else current["observed_at_ms"]
+            if current is not None and observed_at_ms == current_timestamp:
                 if count != current["adverse_observations"]:
                     raise web.HTTPConflict(text="controller_state_timestamp_conflict")
                 return web.json_response({"persisted": True, "idempotent_replay": True})
+            if expected_previous != current_timestamp:
+                raise web.HTTPConflict(text="controller_state_compare_and_swap_conflict")
+            if observed_at_ms <= current_timestamp:
+                raise web.HTTPConflict(text="stale_controller_state_update")
             await conn.execute(
                 """INSERT INTO paper_position_controller_state
                    (account_id,position_id,adverse_observations,observed_at_ms)
