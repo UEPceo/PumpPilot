@@ -211,7 +211,7 @@ pub fn parse_market_context(input: &str) -> Result<MarketContextSnapshot, String
     let onchain_unique_buyers_30s = required_u32(root, "onchain_unique_buyers_30s")?;
     let onchain_unique_sellers_30s = required_u32(root, "onchain_unique_sellers_30s")?;
     let onchain_buyer_change_pct = optional_number(root, "onchain_buyer_change_pct")?;
-    if onchain_buyer_change_pct.map(|v| !(-100.0..=1000.0).contains(&v)).unwrap_or(false) {
+    if onchain_buyer_change_pct.map(|v| v < -100.0).unwrap_or(false) {
         return Err("market_context_buyer_change_out_of_range".into());
     }
     let onchain_creator_sold_60s = optional_boolean(root, "onchain_creator_sold_60s")?;
