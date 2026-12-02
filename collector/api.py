@@ -368,7 +368,7 @@ async def wallet_balance_ledger(request: web.Request) -> web.Response:
             "fee_payer_wallet": row["fee_payer_wallet"],
             "direction_consistent": row["direction_consistent"],
             "quote_direction_consistent": row["quote_direction_consistent"],
-            "balance_status": row["balance_status"], "details": row["details"],
+            "balance_status": row["balance_status"], "details": (json.loads(row["details"]) if isinstance(row["details"], str) else row["details"]),
             "observed_at": _json_time(row["observed_at"]),
             "received_at": _json_time(row["received_at"]),
         } for row in page],
