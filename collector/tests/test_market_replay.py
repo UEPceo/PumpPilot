@@ -69,6 +69,19 @@ class MarketReplayTests(unittest.TestCase):
         low = load_series(self.rows(["1", "1", "1", "1.1", "1.2", "1.3", "1.4", "1.5"], liquidity="100"))
         self.assertEqual(build_candidates(low, min_liquidity_usd=D("10000")), [])
 
+    def test_simulator_does_not_turn_incomplete_exit_path_into_a_fill(self):
+        candidate = Candidate(
+            1, 2, "mint-gap", "pair-gap", self.start,
+            self.start + timedelta(minutes=5), D("1"), D("1.5"),
+            D("50000"), D("100"), D("5000"),
+            exit_path_complete=False,
+        )
+        report = simulate_tier([candidate], 1)
+        self.assertEqual(report["completed_round_trips"], 0)
+        self.assertEqual(report["skipped_unresolved_exit_data"], 1)
+        self.assertFalse(report["data_sufficient"])
+        self.assertEqual(report["net_pnl_usd"], "0")
+
     def test_portfolio_simulator_allows_bounded_concurrency_and_blocks_overflow(self):
         candidates = [
             Candidate(i, i + 10, f"mint-{i}", f"pair-{i}", self.start,
