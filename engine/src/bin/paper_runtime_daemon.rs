@@ -88,6 +88,9 @@ fn persist_and_apply_market_directives(
             provider_agreement_coverage_pct: context.onchain_provider_agreement_coverage_pct,
         };
         let decision = runtime.evaluate_position_market(&position_id, &observation);
+        // Persist the updated hysteresis counter before persisting/applying any resulting directive.
+        runtime.persist_position_controller_state(client, account_id, &position_id, now_ms())
+            .map_err(|error| format!("persist_adaptive_controller_state:{error}"))?;
         let reason = if decision.reasons.is_empty() { "market_observation".to_string() } else { decision.reasons.join("|") };
         for action in &decision.actions {
             let already_applied = match action {
@@ -184,6 +187,12 @@ fn run() -> Result<(), String> {
         }
     };
     let mut runtime = AdaptiveNetEdgeRuntime::default();
+    for position in book.positions().into_iter().filter(|position| !position.closed) {
+        if let Err(error) = runtime.restore_position_controller_state(&client, &account_id, &position.position_id) {
+            let _ = client.freeze_account(&account_id, "startup_adaptive_controller_state_recovery_failed");
+            return Err(format!("startup_adaptive_controller_state_recovery_failed:{}:{error}", position.position_id));
+        }
+    }
     let restored = match runtime.restore_learner_history(&client, &account_id) {
         Ok(count) => count,
         Err(error) => {
