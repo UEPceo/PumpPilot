@@ -11,6 +11,20 @@ from collector.portfolio_allocation import (
 )
 
 
+EDGE_OK = {"action": "AllowValidated", "risk_multiplier": 1.0}
+
+
+def evaluate(key, obs, regime):
+    return evaluate_strategy(key, obs, regime, edge_assessment=EDGE_OK)
+
+
+def allocate(observations, regime, **kwargs):
+    assessments = {key: EDGE_OK for key in observations}
+    return allocate_capital(
+        observations, regime, edge_assessments=assessments, **kwargs
+    )
+
+
 def observation(*, gross=None, costs=None, drawdown=0.05, losses=2, health="healthy"):
     gross = tuple(gross if gross is not None else [0.02 + (i % 3) * 0.001 for i in range(300)])
     costs = tuple(costs if costs is not None else [0.001] * len(gross))
@@ -27,7 +41,7 @@ class MultiStrategyPortfolioTests(unittest.TestCase):
         self.assertIn("mean_reversion_range", STRATEGY_POLICIES)
 
     def test_strategy_passes_only_with_three_hundred_oos_trades_and_positive_lcb(self):
-        report = evaluate_strategy("selective_launch", observation(), "Expansion")
+        report = evaluate("selective_launch", observation(), "Expansion")
         self.assertTrue(report["eligible"])
         self.assertEqual(report["trades"], 300)
         self.assertGreater(report["expectancy_lcb95_net_stressed"], 0)
@@ -36,6 +50,11 @@ class MultiStrategyPortfolioTests(unittest.TestCase):
         self.assertEqual(report["rolling_100_trades"], 100)
         self.assertIsNotNone(report["fee_drag_pct_gross_pnl"])
         json.dumps(report, allow_nan=False)
+
+    def test_strategy_fails_closed_without_rust_edge_optimizer_approval(self):
+        report = evaluate_strategy("selective_launch", observation(), "Expansion")
+        self.assertFalse(report["eligible"])
+        self.assertIn("rust_edge_optimizer_not_validated", report["reasons"])
 
     def test_two_hundred_ninety_nine_oos_trades_are_rejected(self):
         report = evaluate_strategy(
@@ -87,8 +106,8 @@ class MultiStrategyPortfolioTests(unittest.TestCase):
         self.assertIn("strategy_health_not_healthy", report["reasons"])
 
     def test_regime_filter_blocks_strategies_outside_their_regime(self):
-        launch = evaluate_strategy("selective_launch", observation(), "Range")
-        mean_reversion = evaluate_strategy("mean_reversion_range", observation(), "Range")
+        launch = evaluate("selective_launch", observation(), "Range")
+        mean_reversion = evaluate("mean_reversion_range", observation(), "Range")
         self.assertFalse(launch["eligible"])
         self.assertTrue(mean_reversion["eligible"])
 
@@ -137,7 +156,7 @@ class MultiStrategyPortfolioTests(unittest.TestCase):
         self.assertIn("wallet_90d_consistency_below_60pct_or_missing", report["reasons"])
 
     def test_allocator_only_assigns_capital_to_eligible_strategies_and_keeps_cash(self):
-        result = allocate_capital(
+        result = allocate(
             {
                 "selective_launch": observation(),
                 "liquidity_range": observation(),
