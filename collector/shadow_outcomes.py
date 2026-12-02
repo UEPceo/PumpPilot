@@ -116,7 +116,7 @@ async def label_matured_observations(pool, *, limit: int = 200) -> int:
                           o.evidence,o.observed_at_ms,
                           ARRAY(
                             SELECT h.seconds FROM unnest(ARRAY[300,900,3600]::int[]) h(seconds)
-                            WHERE o.observed_at_ms <= $2 - (h.seconds+120)*1000
+                            WHERE o.observed_at_ms <= $2::bigint - (h.seconds+120)::bigint*1000
                               AND NOT EXISTS (
                                 SELECT 1 FROM paper_strategy_shadow_outcomes x
                                 WHERE x.account_id=o.account_id
