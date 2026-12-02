@@ -1013,6 +1013,10 @@ impl LiveRuntime {
         }
         if reasons.is_empty() {
             self.last_good_ms = Some(snapshot.now_ms);
+            // Keep the adaptive learner and setup context fresh even while entries
+            // are blocked by the initial learning window.
+            self.armed_learner = snapshot.learner.clone();
+            self.armed_setup = snapshot.setup_key;
             let _ = self.record("observe_ok", &[]);
             Ok(())
         } else {
