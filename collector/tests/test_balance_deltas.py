@@ -127,6 +127,25 @@ class BalanceDeltaTests(unittest.TestCase):
         result = extract_event_balance_deltas(transaction, event())
         self.assertEqual(result["balance_status"], "invalid_balances")
 
+
+    def test_rejects_non_integer_or_negative_lamport_metadata(self):
+        base = tx([balance(WALLET, TOKEN, 0, 6)],
+                  [balance(WALLET, TOKEN, 1, 6)])
+        for bad in (True, 1.5, "100", -1):
+            transaction = {**base, "meta": {**base["meta"], "preBalances": [bad, 0]}}
+            result = extract_event_balance_deltas(transaction, event())
+            self.assertEqual(result["balance_status"], "invalid_balances")
+            self.assertIsNone(result["wallet_lamport_delta_raw"])
+
+    def test_rejects_invalid_transaction_fee_type(self):
+        base = tx([balance(WALLET, TOKEN, 0, 6)],
+                  [balance(WALLET, TOKEN, 1, 6)])
+        for bad in (True, 1.5, "5000", -1):
+            transaction = {**base, "meta": {**base["meta"], "fee": bad}}
+            result = extract_event_balance_deltas(transaction, event())
+            self.assertEqual(result["balance_status"], "invalid_balances")
+            self.assertIsNone(result["transaction_fee_lamports"])
+
     def test_create_instruction_has_no_trade_balance_record(self):
         self.assertIsNone(extract_event_balance_deltas({}, event("created")))
 
