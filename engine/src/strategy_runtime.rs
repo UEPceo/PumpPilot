@@ -55,6 +55,7 @@ pub struct AdaptiveNetEdgeRuntime {
     pub learner: NetEdgeLearner,
     pub controller: AdaptiveController,
     position_controllers: HashMap<String, AdaptiveController>,
+    position_state_timestamps: HashMap<String, u64>,
 }
 
 impl AdaptiveNetEdgeRuntime {
@@ -136,6 +137,35 @@ impl AdaptiveNetEdgeRuntime {
             if count == 0 { return Err("edge_history_empty_nonterminal_page".into()); }
         }
         Ok(added)
+    }
+
+    /// Restore the persisted hysteresis state before the position is evaluated again.
+    pub fn restore_position_controller_state(
+        &mut self, client: &PaperLedgerClient, account_id: &str, position_id: &str,
+    ) -> Result<u8, String> {
+        let state = client.position_controller_state(account_id, position_id)
+            .map_err(|error| error.to_string())?;
+        let controller = self.position_controllers.entry(position_id.to_string())
+            .or_insert_with(AdaptiveController::default);
+        controller.restore_adverse_observations(state.adverse_observations);
+        self.position_state_timestamps.insert(position_id.to_string(), state.observed_at_ms);
+        Ok(state.adverse_observations)
+    }
+
+    /// Persist the latest counter before any directive derived from this observation is applied.
+    /// The timestamp is monotonic per position, including after wall-clock rollback.
+    pub fn persist_position_controller_state(
+        &mut self, client: &PaperLedgerClient, account_id: &str, position_id: &str,
+        wall_clock_ms: u64,
+    ) -> Result<u8, String> {
+        let count = self.position_controllers.get(position_id)
+            .map(AdaptiveController::adverse_observations).unwrap_or(0);
+        let previous = self.position_state_timestamps.get(position_id).copied().unwrap_or(0);
+        let observed_at_ms = wall_clock_ms.max(previous.saturating_add(1)).max(1);
+        client.record_position_controller_state(account_id, position_id, count, observed_at_ms)
+            .map_err(|error| error.to_string())?;
+        self.position_state_timestamps.insert(position_id.to_string(), observed_at_ms);
+        Ok(count)
     }
 
     /// Evaluate market deterioration independently per open position. The caller must
