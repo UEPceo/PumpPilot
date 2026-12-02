@@ -1915,7 +1915,7 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
     counts = await conn.fetchrow(
         """SELECT
              (SELECT count(*) FROM collector_decoded_events WHERE observed_at >= $1) AS decoded_events,
-             (SELECT count(*) FROM wallet_graph_edges WHERE first_seen_at >= $1) AS graph_edges,
+             (SELECT count(DISTINCT edge_id) FROM wallet_graph_evidence WHERE observed_at >= $1) AS graph_edges,
              (SELECT count(*) FROM pumpfun_curve_quotes WHERE observed_at >= $1) AS curve_quotes,
              (SELECT count(*) FROM collector_market_snapshots WHERE observed_at >= $1) AS market_snapshots""",
         config["started_at"],
