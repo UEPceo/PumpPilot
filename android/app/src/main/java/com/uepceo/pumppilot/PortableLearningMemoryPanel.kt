@@ -63,6 +63,7 @@ fun PortableLearningMemoryPanel() {
                     status = error.message ?: "No se pudo exportar la memoria"
                 } finally {
                     secret.fill('\u0000')
+                    passphrase = ""
                     busy = false
                 }
             }
