@@ -22,6 +22,7 @@ from collector.paper_ledger import (
     record_exit,
 )
 from collector.paper_recovery import PaperLedgerCorruption, recover_account_snapshot
+from collector.worker import Provider, register_provider, mark_provider_connected, update_heartbeat
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 
@@ -210,6 +211,45 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(body["outcomes"][0]["position_id"], "paper-edge-api-001")
             self.assertEqual(body["outcomes"][0]["regime"], 2)
             self.assertEqual(body["outcomes"][0]["setup"], 17)
+        finally:
+            await client.close()
+
+    async def test_authenticated_market_context_uses_fresh_pair_snapshots_and_rpc_health(self):
+        mint = "TokenMint111111111111111111111111111111111"
+        provider_a = Provider("rpc-a", "wss://rpc-a.example", "https://rpc-a.example")
+        provider_b = Provider("rpc-b", "wss://rpc-b.example", "https://rpc-b.example")
+        for provider in (provider_a, provider_b):
+            await register_provider(self.pool, provider)
+            await mark_provider_connected(self.pool, provider.provider_id)
+            await update_heartbeat(self.pool, provider.provider_id, 1000)
+        now = datetime.now(timezone.utc)
+        async with self.pool.acquire() as conn:
+            for minutes_ago, price, liquidity in ((2, "1.0", "10000"), (1, "0.8", "5000")):
+                await conn.execute(
+                    "INSERT INTO collector_market_snapshots(token_mint,pair_address,target_is_base,price_usd,liquidity_usd,observed_at,raw_payload) VALUES($1,'pair-context-1',TRUE,$2,$3,$4,'{}'::jsonb)",
+                    mint, price, liquidity, now - __import__("datetime").timedelta(minutes=minutes_ago),
+                )
+        secret = "internal-paper-integration-secret-000000"
+        app = create_app(self.pool, "jwt-integration-secret-000000000000000000", secret)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            path = f"/internal/v1/market/{mint}/context"
+            timestamp = str(int(time.time()))
+            nonce = "nonce-" + uuid.uuid4().hex
+            signature = internal_request_signature(secret, timestamp, nonce, "GET", path, b"")
+            response = await client.get(path, headers={
+                "X-PumpPilot-Timestamp": timestamp, "X-PumpPilot-Nonce": nonce,
+                "X-PumpPilot-Signature": signature,
+            })
+            self.assertEqual(response.status, 200)
+            body = await response.json()
+            self.assertTrue(body["feed_healthy"])
+            self.assertTrue(body["market_data_fresh"])
+            self.assertAlmostEqual(body["price_change_pct"], -20.0, places=6)
+            self.assertAlmostEqual(body["liquidity_drop_pct"], 50.0, places=6)
+            self.assertFalse(body["sell_quote_fresh"])
+            self.assertFalse(body["limitations"]["automatic_exit_allowed"])
         finally:
             await client.close()
 
