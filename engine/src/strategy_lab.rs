@@ -9,6 +9,7 @@ pub enum StrategyScenario {
     EvidenceCompletePaperEntry,
     SingleProvider,
     ProviderDisagreement,
+    PartialProviderCoverage,
     CreatorDump,
     WashTrading,
     OrganicDemandCollapse,
@@ -21,9 +22,9 @@ pub enum StrategyScenario {
 }
 
 impl StrategyScenario {
-    pub const ALL: [Self;12] = [
+    pub const ALL: [Self;13] = [
         Self::EvidenceCompletePaperEntry,Self::SingleProvider,Self::ProviderDisagreement,
-        Self::CreatorDump,Self::WashTrading,Self::OrganicDemandCollapse,Self::StaleExitQuote,
+        Self::PartialProviderCoverage,Self::CreatorDump,Self::WashTrading,Self::OrganicDemandCollapse,Self::StaleExitQuote,
         Self::ExcessiveExitImpact,Self::LosingStrategy,Self::ExcessiveRisk,
         Self::MissingCriticalData,Self::FeedGap,
     ];
@@ -32,6 +33,7 @@ impl StrategyScenario {
             Self::EvidenceCompletePaperEntry=>"research_complete_evidence_paper_entry",
             Self::SingleProvider=>"research_single_provider_watch",
             Self::ProviderDisagreement=>"research_provider_disagreement_watch",
+            Self::PartialProviderCoverage=>"research_partial_provider_coverage_watch",
             Self::CreatorDump=>"research_creator_dump_reject",
             Self::WashTrading=>"research_wash_trading_reject",
             Self::OrganicDemandCollapse=>"research_organic_demand_watch",
@@ -90,6 +92,7 @@ pub fn run_scenario(s:StrategyScenario)->StrategyLabResult {
         StrategyScenario::EvidenceCompletePaperEntry=>EntryAction::EnterPaper,
         StrategyScenario::SingleProvider=>{x.execution.provider_count=1;EntryAction::Watch},
         StrategyScenario::ProviderDisagreement=>{x.execution.mismatched_provider_count=1;EntryAction::Watch},
+        StrategyScenario::PartialProviderCoverage=>{x.execution.provider_agreement_coverage_pct=Some(80.0);EntryAction::Watch},
         StrategyScenario::CreatorDump=>{x.behaviour.creator_sold_within_60s=Some(true);EntryAction::Reject},
         StrategyScenario::WashTrading=>{x.behaviour.wash_trade_suspected=Some(true);EntryAction::Reject},
         StrategyScenario::OrganicDemandCollapse=>{x.behaviour.organic_buyers_30s=Some(1);EntryAction::Watch},
@@ -119,7 +122,7 @@ mod tests {
         let a=run_suite();let b=run_suite();
         assert!(a.is_success(),"{} strategy scenarios failed",a.failed);
         assert_eq!(a,b);
-        assert_eq!(a.passed,12);
+        assert_eq!(a.passed,13);
         assert!(a.runs.iter().filter(|x|x.decision.action!=EntryAction::EnterPaper)
             .all(|x|x.decision.estimated_position_sol==0.0));
     }
