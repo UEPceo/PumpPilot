@@ -222,7 +222,7 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
             put("available_balance", account.availableBalance)
             put("updated_at_ms", account.updatedAtMs)
         }
-        writableDatabase.insertWithOnConflict("paper_accounts", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        writableDatabase.insertWithOnConflict("paper_accounts", null, values, SQLiteDatabase.CONFLICT_IGNORE)
     }
 
     @Synchronized
