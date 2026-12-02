@@ -1,7 +1,7 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from collector.replay_features import build_replay_features
+from collector.replay_features import build_replay_features, fetch_replay_event_history
 
 
 class ReplayFeatureTests(unittest.TestCase):
@@ -54,6 +54,30 @@ class ReplayFeatureTests(unittest.TestCase):
         ]
         features = build_replay_features(events, self.as_of)["mint-a"]
         self.assertEqual(features["unique_buyers_5m"], 1)
+
+
+    async def test_history_query_counts_only_exact_provider_event_agreement(self):
+        class FakeConnection:
+            query = None
+            async def fetch(self, query, *args):
+                self.query = query
+                return [{
+                    "mint": "mint-a", "signature": "sig-a", "event_index": 1,
+                    "program_id": "pump-program", "actor_wallet": "wallet-a",
+                    "relation": "bought", "provider_id": "rpc-a",
+                    "observed_at": self.as_of, "creator": "creator-a",
+                    "provider_count": 1,
+                }]
+        conn = FakeConnection()
+        conn.as_of = self.as_of
+        events = await fetch_replay_event_history(
+            conn, ["mint-a"], self.as_of - timedelta(minutes=1), self.as_of,
+        )
+        self.assertIn("LEFT JOIN LATERAL", conn.query)
+        self.assertIn("s.actor_wallet=e.actor_wallet", conn.query)
+        self.assertIn("s.relation=e.relation", conn.query)
+        self.assertIn("s.instruction_name=e.instruction_name", conn.query)
+        self.assertEqual(events[0]["_provider_count"], 1)
 
     def test_naive_timestamp_is_rejected(self):
         with self.assertRaises(ValueError):
