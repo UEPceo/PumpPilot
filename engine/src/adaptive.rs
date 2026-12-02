@@ -100,6 +100,15 @@ impl AdaptiveController {
         Self { config, adverse_observations: 0 }
     }
 
+    /// Durable hysteresis state; bounded to the controller's u8 counter.
+    pub fn adverse_observations(&self) -> u8 { self.adverse_observations }
+
+    /// Restore only a validated persisted counter. Missing state is represented by zero
+    /// only when the caller has confirmed that the position has no persisted row.
+    pub fn restore_adverse_observations(&mut self, value: u8) {
+        self.adverse_observations = value;
+    }
+
     pub fn evaluate(&mut self, x: &RegimeObservation) -> AdaptiveDecision {
         let mut actions = Vec::new();
         let mut reasons = Vec::new();
