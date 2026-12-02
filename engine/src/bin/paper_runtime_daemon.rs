@@ -51,6 +51,17 @@ fn persist_and_apply_market_directives(
         let reason = if decision.reasons.is_empty() { "market_observation".to_string() }
             else { decision.reasons.join("|") };
         for action in &decision.actions {
+            let already_applied = match action {
+                PositionAction::FreezeNewEntries => book.risk_state().new_entries_frozen,
+                PositionAction::PauseStrategy => book.risk_state().strategy_paused,
+                PositionAction::TightenRisk => true,
+                PositionAction::ReduceExposure { basis_points } => book.position(&position_id)
+                    .map(|p| p.requested_reduction_bps >= *basis_points).unwrap_or(false),
+                PositionAction::ExitReview => book.position(&position_id)
+                    .map(|p| p.exit_review_required).unwrap_or(false),
+                PositionAction::Hold => true,
+            };
+            if already_applied { continue; }
             let (name, basis_points) = match action {
                 PositionAction::FreezeNewEntries => ("freeze_new_entries", None),
                 PositionAction::PauseStrategy => ("pause_strategy", None),
