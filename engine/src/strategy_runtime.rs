@@ -503,7 +503,7 @@ mod tests {
     fn unknown_edge_downgrades_validated_entry_to_research_size() {
         let mut d = paper_decision();
         let a = EdgeAssessment { action: EdgeAction::ReduceResearchOnly, sample_count: 0,
-            mean_net_return: None, lower_confidence_bound: None, risk_multiplier: 0.10,
+            mean_net_return: None, mean_profit_score: None, lower_confidence_bound: None, risk_multiplier: 0.10,
             reason: "unproven_setup_research_only" };
         d = apply_edge_gate(d, &a);
         assert_eq!(d.action, EntryAction::EnterPaperResearch);
@@ -514,7 +514,7 @@ mod tests {
     #[test]
     fn negative_edge_rejects_even_high_score_entry() {
         let a = EdgeAssessment { action: EdgeAction::Block, sample_count: 40,
-            mean_net_return: Some(-0.01), lower_confidence_bound: Some(-0.02),
+            mean_net_return: Some(-0.01), mean_profit_score: None, lower_confidence_bound: Some(-0.02),
             risk_multiplier: 0.0, reason: "negative_or_zero_mean_net_edge" };
         let d = apply_edge_gate(paper_decision(), &a);
         assert_eq!(d.action, EntryAction::Reject);
@@ -524,7 +524,7 @@ mod tests {
     #[test]
     fn uncertain_edge_reduces_size_and_never_promotes_research() {
         let a = EdgeAssessment { action: EdgeAction::ReduceResearchOnly, sample_count: 35,
-            mean_net_return: Some(0.001), lower_confidence_bound: Some(-0.001),
+            mean_net_return: Some(0.001), mean_profit_score: None, lower_confidence_bound: Some(-0.001),
             risk_multiplier: 0.25, reason: "positive_mean_but_edge_not_statistically_clear" };
         let d = apply_edge_gate(paper_decision(), &a);
         assert_eq!(d.action, EntryAction::EnterPaperResearch);
@@ -536,7 +536,7 @@ mod tests {
         let mut d = paper_decision();
         d.action = EntryAction::EnterPaperResearch; d.research_mode = true;
         let a = EdgeAssessment { action: EdgeAction::AllowValidated, sample_count: 80,
-            mean_net_return: Some(0.02), lower_confidence_bound: Some(0.01),
+            mean_net_return: Some(0.02), mean_profit_score: None, lower_confidence_bound: Some(0.01),
             risk_multiplier: 1.0, reason: "positive_lower_bound_net_edge" };
         let d = apply_edge_gate(d, &a);
         assert_eq!(d.action, EntryAction::EnterPaperResearch);
