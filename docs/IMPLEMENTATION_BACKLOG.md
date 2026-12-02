@@ -127,14 +127,17 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [x] Define PostgreSQL schema for paper accounts, immutable decision evidence, positions, idempotent order requests and fills; schema is not yet wired to runtime transactions.
 
 
-## 10,000-operation traceable paper soak
+## Scaled traceable paper soak (10k / 50k / 100k)
 
 - [x] Add a deterministic Rust soak runner for 10,000 synthetic paper round trips using the same in-memory PaperBook entry/exit lifecycle.
 - [x] Emit two JSONL audit events per round trip (entry fill and exit fill), with stable trade/event/idempotency IDs, quote/fill measurements, fees, slippage, realized net PnL and explicit synthetic-data labeling.
 - [x] Chain each trace record with a previous-hash reference and FNV-1a integrity checksum; publish the final chain head in the summary.
 - [x] Retry every entry and exit idempotently and assert retries return the original fill; assert every position closes with zero residual quantity and finite realized PnL.
 - [x] Add the 10,000-operation soak to CI and publish the JSONL trace and summary as a 30-day artifact.
-- [ ] Verify the new runner on CI and inspect the full artifact for count, sequence continuity, hash-chain integrity, duplicate IDs, PnL reconciliation and resource use.
+- [x] Verify CI artifact for all three tiers: exact event counts, contiguous sequence numbers, unique event IDs, FNV-1a hash-chain continuity and final chain-head match.
+- [x] Reconcile the sum of exit-fill net PnL against each summary within floating-point accumulation tolerance; all positions closed and idempotent retries completed.
+- [x] Record elapsed times from CI summaries: 10k 56 ms, 50k 286 ms, 100k 584 ms. Peak memory/RSS was not emitted, so resource profiling remains open.
+- [x] Record synthetic fixture outcomes: 10k -0.556165115260 SOL; 50k -2.920475959766 SOL; 100k -5.886174965091 SOL. These are deterministic generated fixtures, not market results or strategy-performance evidence.
 - [ ] This is a deterministic lifecycle/ledger stress test, not a market replay, profitability test, persistent PostgreSQL test or mainnet validation. It does not create actual Solana transactions.
 
 
@@ -146,6 +149,16 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [x] Serialize same-key requests with PostgreSQL transaction advisory locks; exact retries replay existing fills, conflicting payloads fail closed.
 - [x] Refuse entry when the account is paused/frozen or research/validated mode does not match the strategy decision.
 - [x] Add PostgreSQL integration tests for concurrent duplicate entry, conflicting idempotency reuse, duplicate exit and frozen-account rejection.
-- [ ] Verify CI integration tests and add process-kill/restart recovery tests against persisted positions.
+- [x] Verify PostgreSQL integration tests and pool-restart recovery against persisted positions.
+- [ ] Add process-kill/restart chaos tests against a running collector process.
 - [ ] Wire trusted Rust paper-engine decisions/fills into this adapter through an authenticated internal runtime boundary; do not accept client-authored fills or decisions.
 - [ ] Add periodic reconciliation between in-memory Rust state and PostgreSQL before enabling continuous paper execution.
+
+
+## Paper-ledger recovery and reconciliation
+
+- Recovery reads account, position snapshots and fill history in one PostgreSQL repeatable-read, read-only transaction.
+- Position state is independently reconstructed in fill order: buys add filled SOL plus fees to cost basis; sells remove proportional average cost basis; realized net PnL is accumulated from sell fills.
+- Any mismatch in remaining token quantity, cost basis, realized net PnL or closed/open state raises PaperLedgerCorruption; recovery does not silently repair or overwrite the database.
+- The current restart integration test closes and recreates the asyncpg pool to model a new collector process reading committed state. A real subprocess kill/restart and concurrent crash-injection test remains pending.
+- The recovery adapter is not yet called by the running collector or Rust engine. Do not enable continuous paper execution until the authenticated runtime boundary, startup recovery gate and periodic reconciliation are wired and tested.
