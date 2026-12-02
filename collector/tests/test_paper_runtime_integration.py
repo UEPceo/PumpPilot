@@ -198,23 +198,40 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                                ) VALUES($1,1,$2,$3,$4,$5,$6,$7,$8,'test-decoder',now(),'{}'::jsonb)""",
                             signature, event_index, program, provider, instruction, relation, actor, mint,
                         )
+                previous_buyer = b58encode(uuid.uuid4().bytes * 2)
+                previous_signature = f"sig-previous-buy-{uuid.uuid4().hex}"
+                await conn.execute(
+                    """INSERT INTO collector_decoded_events(
+                         signature,slot,event_index,program_id,instruction_name,relation,
+                         actor_wallet,mint,provider_id,observed_at,decoder_version,account_map
+                       ) VALUES($1,1,3,$2,'buy','bought',$3,$4,$5,now()-interval '45 seconds','test-decoder','{}'::jsonb)""",
+                    previous_signature, program, previous_buyer, mint, provider_a,
+                )
+                for provider in (provider_a, provider_b):
+                    await conn.execute(
+                        """INSERT INTO collector_decoded_event_sources(
+                             signature,slot,event_index,program_id,provider_id,instruction_name,
+                             relation,actor_wallet,mint,decoder_version,observed_at,account_map
+                           ) VALUES($1,1,3,$2,$3,'buy','bought',$4,$5,'test-decoder',now()-interval '45 seconds','{}'::jsonb)""",
+                        previous_signature, program, provider, previous_buyer, mint,
+                    )
             path = f"/internal/v1/market/{mint}/context"
             response = await self.client.get(path, headers=self.signed_headers("GET", path))
             self.assertEqual(response.status, 200)
             result = await response.json()
             self.assertTrue(result["onchain_evidence_fresh"])
-            self.assertEqual(result["onchain_event_count_5m"], 2)
+            self.assertEqual(result["onchain_event_count_5m"], 3)
             self.assertEqual(result["onchain_unique_buyers_30s"], 1)
             self.assertEqual(result["onchain_unique_sellers_30s"], 1)
-            self.assertEqual(result["onchain_unique_buyers_previous_30s"], 0)
-            self.assertIsNone(result["onchain_buyer_change_pct"])
+            self.assertEqual(result["onchain_unique_buyers_previous_30s"], 1)
+            self.assertEqual(result["onchain_buyer_change_pct"], 0.0)
             self.assertTrue(result["onchain_creator_sold_60s"])
             self.assertEqual(result["onchain_provider_agreement_coverage_pct"], 100.0)
         finally:
             async with self.pool.acquire() as conn:
                 await conn.execute(
                     "DELETE FROM collector_decoded_event_sources WHERE signature=ANY($1::text[])",
-                    [signature_buy, signature_sell],
+                    [signature_buy, signature_sell, previous_signature],
                 )
                 await conn.execute(
                     "DELETE FROM collector_decoded_events WHERE signature=ANY($1::text[])",
