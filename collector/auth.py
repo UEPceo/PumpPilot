@@ -11,7 +11,7 @@ from typing import Any
 
 ISSUER = "pumppilot"
 ACCESS_TTL_SECONDS = 900
-ALLOWED_SCOPES = {"graph:read", "lab:read", "lab:write", "wallet:read"}
+ALLOWED_SCOPES = {"graph:read", "lab:read", "lab:write", "wallet:read", "market:read"}
 ALLOWED_LAB_EVENT_TYPES = {
     "session_started", "session_ended", "lab_scenario",
     "wallet_graph_view", "collector_status", "paper_trade", "risk_decision",
