@@ -25,6 +25,7 @@ class SolanaReadOnlyFeed(
     private val onStatus: (String) -> Unit = {},
 ) : AutoCloseable {
     private val appContext = context.applicationContext
+    private val eventStore = LocalRuntimeStore(appContext)
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -79,22 +80,18 @@ class SolanaReadOnlyFeed(
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val observation = parseLogNotification(text) ?: return
-                val store = LocalRuntimeStore(appContext)
-                try {
-                    store.insertObservedEvent(
-                        ObservedEvent(
-                            providerId = provider.id,
-                            signature = observation.signature,
-                            eventIndex = 0,
-                            slot = observation.slot,
-                            observedAtMs = System.currentTimeMillis(),
-                            eventType = "pumpfun_program_log",
-                            payload = observation.rawJson,
-                        ),
-                    )
-                } finally {
-                    store.close()
-                }
+                if (closed.get()) return
+                eventStore.insertObservedEvent(
+                    ObservedEvent(
+                        providerId = provider.id,
+                        signature = observation.signature,
+                        eventIndex = 0,
+                        slot = observation.slot,
+                        observedAtMs = System.currentTimeMillis(),
+                        eventType = "pumpfun_program_log",
+                        payload = observation.rawJson,
+                    ),
+                )
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -150,6 +147,11 @@ class SolanaReadOnlyFeed(
                         if (!it.isSuccessful) null
                         else JSONObject(it.body?.string().orEmpty()).optLong("result", -1L).takeIf { value -> value > 0L }
                     }.getOrNull()
+                    if (slot != null) {
+                        val previous = provider.lastRpcSlot
+                        if (previous != null && slot < previous) provider.slotRegression = true
+                        if (previous == null || slot >= previous) provider.lastRpcSlot = slot
+                    }
                     provider.rpcSlot = slot
                     reportHealth()
                 }
@@ -162,6 +164,7 @@ class SolanaReadOnlyFeed(
         val slots = providers.mapNotNull { it.rpcSlot }
         val slotSpread = if (slots.size == 2) kotlin.math.abs(slots[0] - slots[1]) else null
         val rpcStatus = when {
+            providers.any { it.slotRegression } -> "Regresión de slot detectada; proveedor no fiable"
             slots.size != 2 -> "RPC pendiente/no disponible"
             slotSpread!! > MAX_SLOT_SPREAD -> "RPC divergente ($slotSpread slots); datos no fiables"
             else -> "RPC alineados · diferencia $slotSpread slots"
@@ -176,6 +179,7 @@ class SolanaReadOnlyFeed(
             it.connected = false
         }
         scheduler.shutdownNow()
+        eventStore.close()
         client.dispatcher.cancelAll()
         rpcClient.dispatcher.cancelAll()
         client.connectionPool.evictAll()
@@ -187,6 +191,8 @@ class SolanaReadOnlyFeed(
         @Volatile var socket: WebSocket? = null
         @Volatile var connected: Boolean = false
         @Volatile var rpcSlot: Long? = null
+        @Volatile var lastRpcSlot: Long? = null
+        @Volatile var slotRegression: Boolean = false
         @Volatile var failures: Int = 0
         val connecting = AtomicBoolean(false)
         val reconnectScheduled = AtomicBoolean(false)
