@@ -79,3 +79,68 @@ pub mod lab;
 pub mod indicator_intelligence;
 
 pub mod statistics;
+
+
+/// Narrow JNI bridge for Android. Missing evidence is represented by NaN / -1 and
+/// therefore remains missing in the evaluator; the bridge never invents defaults.
+#[cfg(target_os = "android")]
+mod android_jni {
+    use core::ffi::c_void;
+    use crate::{assess, TokenSnapshot};
+
+    fn optional(value: f64) -> Option<f64> {
+        if value.is_finite() { Some(value) } else { None }
+    }
+
+    fn optional_bool(value: i32) -> Option<bool> {
+        match value {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_uepceo_pumppilot_NativeEngine_nativeEngineVersion(
+        _env: *mut c_void,
+        _receiver: *mut c_void,
+    ) -> i32 {
+        1
+    }
+
+    #[no_mangle]
+    #[allow(clippy::too_many_arguments)]
+    pub extern "system" fn Java_com_uepceo_pumppilot_NativeEngine_nativeAssess(
+        _env: *mut c_void,
+        _receiver: *mut c_void,
+        age_seconds: i64,
+        liquidity_sol: f64,
+        market_cap_sol: f64,
+        mint_authority_active: i32,
+        freeze_authority_active: i32,
+        top10_holder_pct: f64,
+        creator_rug_rate: f64,
+        buy_sell_ratio: f64,
+        volume_5m_sol: f64,
+        volume_1h_sol: f64,
+        source_lag_ms: i64,
+    ) -> i32 {
+        let snapshot = TokenSnapshot {
+            age_seconds: age_seconds.max(0) as u64,
+            liquidity_sol: optional(liquidity_sol),
+            market_cap_sol: optional(market_cap_sol),
+            mint_authority_active: optional_bool(mint_authority_active),
+            freeze_authority_active: optional_bool(freeze_authority_active),
+            top10_holder_pct: optional(top10_holder_pct),
+            creator_rug_rate: optional(creator_rug_rate),
+            buy_sell_ratio: optional(buy_sell_ratio),
+            volume_5m_sol: optional(volume_5m_sol),
+            volume_1h_sol: optional(volume_1h_sol),
+            source_lag_ms: source_lag_ms.max(0) as u64,
+        };
+        let result = assess(&snapshot);
+        ((if result.accepted { 1 } else { 0 }) << 24)
+            | ((result.score as i32) << 16)
+            | (result.reasons.len().min(0xFFFF) as i32)
+    }
+}
