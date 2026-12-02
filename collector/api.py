@@ -645,45 +645,63 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
 
     async with request.app[POOL_KEY].acquire() as conn:
         rows = await conn.fetch(
-            """SELECT quote_mint,quote_decimals,
-                      COUNT(*) FILTER (WHERE attribution_status='single_swap_quote_reconciled') AS valid_events,
-                      COUNT(*) FILTER (WHERE attribution_status<>'single_swap_quote_reconciled') AS excluded_events,
+            """WITH evidence AS (
+                 SELECT f.*,
+                        COALESCE(src.provider_count,0) AS matching_provider_count
+                 FROM collector_capital_flow_events f
+                 LEFT JOIN LATERAL (
+                   SELECT COUNT(DISTINCT provider_id) AS provider_count
+                   FROM collector_decoded_event_sources s
+                   WHERE s.signature=f.signature AND s.event_index=f.event_index
+                     AND s.program_id=f.program_id
+                 ) src ON TRUE
+                 WHERE f.token_mint=$1
+                   AND f.observed_at >= now()-($2::int * interval '1 second')
+                   AND f.observed_at <= now()
+               )
+               SELECT quote_mint,quote_decimals,
+                      COUNT(*) FILTER (WHERE attribution_status='single_swap_quote_reconciled'
+                                        AND matching_provider_count=2) AS valid_events,
+                      COUNT(*) FILTER (WHERE attribution_status<>'single_swap_quote_reconciled'
+                                        OR matching_provider_count<>2) AS excluded_events,
                       COALESCE(SUM(quote_amount_raw) FILTER (
                         WHERE attribution_status='single_swap_quote_reconciled'
-                          AND direction='inflow_to_token'),0)::text AS buy_quote_raw,
+                          AND matching_provider_count=2 AND direction='inflow_to_token'),0)::text AS buy_quote_raw,
                       COALESCE(SUM(quote_amount_raw) FILTER (
                         WHERE attribution_status='single_swap_quote_reconciled'
-                          AND direction='outflow_from_token'),0)::text AS sell_quote_raw,
+                          AND matching_provider_count=2 AND direction='outflow_from_token'),0)::text AS sell_quote_raw,
                       COUNT(DISTINCT actor_wallet) FILTER (
                         WHERE attribution_status='single_swap_quote_reconciled'
-                          AND direction='inflow_to_token') AS unique_buyers,
+                          AND matching_provider_count=2 AND direction='inflow_to_token') AS unique_buyers,
                       COUNT(DISTINCT actor_wallet) FILTER (
                         WHERE attribution_status='single_swap_quote_reconciled'
-                          AND direction='outflow_from_token') AS unique_sellers,
-                      COUNT(DISTINCT provider_id) AS provider_count,
+                          AND matching_provider_count=2 AND direction='outflow_from_token') AS unique_sellers,
+                      MAX(matching_provider_count) AS provider_count,
                       COUNT(DISTINCT actor_wallet) FILTER (
-                        WHERE attribution_status='single_swap_quote_reconciled') AS unique_wallets,
+                        WHERE attribution_status='single_swap_quote_reconciled'
+                          AND matching_provider_count=2) AS unique_wallets,
                       MAX(observed_at) AS latest_observed_at
-               FROM collector_capital_flow_events
-               WHERE token_mint=$1
-                 AND observed_at >= now()-($2::int * interval '1 second')
-                 AND observed_at <= now()
+               FROM evidence
                GROUP BY quote_mint,quote_decimals
                ORDER BY COALESCE(SUM(quote_amount_raw),0) DESC""",
             mint, window_seconds,
         )
         top_wallets = await conn.fetch(
-            """SELECT actor_wallet,
-                      SUM(quote_amount_raw)::text AS gross_quote_raw,
-                      COALESCE(SUM(quote_amount_raw) FILTER (WHERE direction='inflow_to_token'),0)::text AS buy_quote_raw,
-                      COALESCE(SUM(quote_amount_raw) FILTER (WHERE direction='outflow_from_token'),0)::text AS sell_quote_raw,
+            """SELECT f.actor_wallet,
+                      SUM(f.quote_amount_raw)::text AS gross_quote_raw,
+                      COALESCE(SUM(f.quote_amount_raw) FILTER (WHERE f.direction='inflow_to_token'),0)::text AS buy_quote_raw,
+                      COALESCE(SUM(f.quote_amount_raw) FILTER (WHERE f.direction='outflow_from_token'),0)::text AS sell_quote_raw,
                       COUNT(*) AS event_count
-               FROM collector_capital_flow_events
-               WHERE token_mint=$1 AND attribution_status='single_swap_quote_reconciled'
-                 AND observed_at >= now()-($2::int * interval '1 second')
-                 AND observed_at <= now()
-               GROUP BY actor_wallet
-               ORDER BY SUM(quote_amount_raw) DESC LIMIT 20""",
+               FROM collector_capital_flow_events f
+               WHERE f.token_mint=$1 AND f.attribution_status='single_swap_quote_reconciled'
+                 AND f.observed_at >= now()-($2::int * interval '1 second')
+                 AND f.observed_at <= now()
+                 AND (SELECT COUNT(DISTINCT s.provider_id)
+                      FROM collector_decoded_event_sources s
+                      WHERE s.signature=f.signature AND s.event_index=f.event_index
+                        AND s.program_id=f.program_id)=2
+               GROUP BY f.actor_wallet
+               ORDER BY SUM(f.quote_amount_raw) DESC LIMIT 20""",
             mint, window_seconds,
         )
     pairs = []
