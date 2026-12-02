@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from uuid import UUID
 
@@ -33,18 +34,29 @@ def _fingerprint(account_id: UUID, payload: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _decimal(value: Any, field: str) -> Decimal:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{field}_invalid")
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError(f"{field}_invalid") from None
+    if not number.is_finite():
+        raise ValueError(f"{field}_not_finite")
+    return number
+
+
 def _number(
     value: Any, field: str, *, allow_zero: bool = False, allow_negative: bool = False
 ) -> str:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        raise ValueError(f"{field}_invalid") from None
-    if not number == number or number in (float("inf"), float("-inf")):
-        raise ValueError(f"{field}_not_finite")
+    number = _decimal(value, field)
     if (number < 0 and not allow_negative) or (number == 0 and not allow_zero):
         raise ValueError(f"{field}_out_of_range")
     return str(value)
+
+
+def _matches(actual: Decimal, expected: Decimal) -> bool:
+    return abs(actual - expected) <= Decimal("0.000000000001")
 
 
 def _json(value: dict[str, Any]) -> str:
@@ -120,7 +132,18 @@ async def record_entry(
     _number(position.get("remaining_token_quantity"), "remaining_token_quantity")
     _number(position.get("remaining_cost_basis_sol"), "remaining_cost_basis_sol", allow_zero=True)
     _number(position.get("realized_net_pnl_sol", 0), "realized_net_pnl_sol", allow_zero=True, allow_negative=True)
-    fingerprint = _fingerprint(account_id, request)
+    if not _matches(_decimal(position["remaining_token_quantity"], "remaining_token_quantity"),
+                    _decimal(fill["token_quantity"], "token_quantity")):
+        raise ValueError("entry_position_quantity_mismatch")
+    expected_basis = _decimal(fill["filled_size_sol"], "filled_size_sol") + _decimal(fill["fee_sol"], "fee_sol")
+    if not _matches(_decimal(position["remaining_cost_basis_sol"], "remaining_cost_basis_sol"), expected_basis):
+        raise ValueError("entry_position_cost_basis_mismatch")
+    if _decimal(position.get("realized_net_pnl_sol", 0), "realized_net_pnl_sol") != 0:
+        raise ValueError("entry_position_realized_pnl_must_be_zero")
+    fingerprint = _fingerprint(account_id, {
+        "request": request, "decision": decision, "evidence": evidence,
+        "fill": fill, "position": position, "engine_version": engine_version,
+    })
     observed_at = observed_at or datetime.now(timezone.utc)
     position_id = position.get("position_id")
     mint = request.get("mint")
@@ -214,7 +237,9 @@ async def record_exit(
     closed = position.get("closed")
     if not isinstance(closed, bool):
         raise ValueError("invalid_closed_state")
-    fingerprint = _fingerprint(account_id, {"position_id": position_id, **request})
+    fingerprint = _fingerprint(account_id, {
+        "position_id": position_id, "request": request, "fill": fill, "position": position,
+    })
     async with pool.acquire() as conn:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", key)
@@ -228,6 +253,32 @@ async def record_exit(
             )
             if current is None or current["account_id"] != account_id or current["status"] != "open":
                 raise PaperAccountUnavailable("paper_position_unavailable")
+            current_state = await conn.fetchrow(
+                """SELECT remaining_token_quantity,remaining_cost_basis_sol,realized_net_pnl_sol
+                   FROM paper_positions WHERE position_id=$1""",
+                position_id,
+            )
+            current_quantity = _decimal(current_state["remaining_token_quantity"], "current_quantity")
+            current_basis = _decimal(current_state["remaining_cost_basis_sol"], "current_cost_basis")
+            current_pnl = _decimal(current_state["realized_net_pnl_sol"], "current_realized_pnl")
+            sold_quantity = _decimal(fill["token_quantity"], "fill_token_quantity")
+            if sold_quantity > current_quantity or sold_quantity <= 0:
+                raise ValueError("exit_fill_exceeds_position")
+            expected_quantity = current_quantity - sold_quantity
+            allocated_basis = current_basis * sold_quantity / current_quantity
+            expected_basis = current_basis - allocated_basis
+            expected_pnl = current_pnl + _decimal(fill["realized_net_pnl_sol"], "fill_realized_net_pnl")
+            if expected_quantity <= Decimal("0.000000000001"):
+                expected_quantity = Decimal("0")
+                expected_basis = Decimal("0")
+            if not _matches(_decimal(position["remaining_token_quantity"], "remaining_token_quantity"), expected_quantity):
+                raise ValueError("exit_position_quantity_mismatch")
+            if not _matches(_decimal(position["remaining_cost_basis_sol"], "remaining_cost_basis_sol"), expected_basis):
+                raise ValueError("exit_position_cost_basis_mismatch")
+            if not _matches(_decimal(position["realized_net_pnl_sol"], "realized_net_pnl_sol"), expected_pnl):
+                raise ValueError("exit_position_realized_pnl_mismatch")
+            if closed != (expected_quantity == 0):
+                raise ValueError("exit_closed_state_mismatch")
             await conn.execute(
                 """UPDATE paper_positions SET status=$2,remaining_token_quantity=$3,
                    remaining_cost_basis_sol=$4,realized_net_pnl_sol=$5,
