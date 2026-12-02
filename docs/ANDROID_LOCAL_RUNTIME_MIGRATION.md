@@ -72,7 +72,11 @@ No pedir ni guardar la frase semilla ni private key exportada. El JSON API-key d
 - [x] Añadido SQLite local mínimo para persistir estado del runtime (STOPPED/ACTIVE/PAUSED).
 - [x] Añadido foreground service iniciado explícitamente por el usuario, con notificación y acciones Pausar/Detener.
 - [x] La app convierte un estado ACTIVE heredado de un proceso anterior en PAUSED; no hay reanudación automática.
-- [ ] Repositorios locales de tokens, eventos, snapshots, paper accounts, positions, fills y decisiones.
+- [x] Esquema SQLite versionado con eventos observados, snapshots de mercado, paper accounts, posiciones, fills y decisiones.
+- [x] Operaciones locales básicas de escritura/lectura; deduplicación por proveedor/firma/índice, snapshot por proveedor/token/slot y fill por ID.
+- [x] Retención acotada para eventos, snapshots y decisiones; claves foráneas habilitadas.
+- [ ] Repositorios Flow/StateFlow para conectar las pantallas y el runtime a estos datos.
+- [ ] Transacciones de ledger que actualicen balance, posición y fill de forma atómica.
 - [ ] Watchdog, recuperación tras reinicio y migraciones de esquema probadas.
 - [ ] Pruebas automatizadas de proceso, reinicio, límites y persistencia.
 
@@ -125,6 +129,6 @@ Nota: el servicio usa el tipo Android specialUse porque el runtime local continu
 
 ## Estado real
 
-M1 tiene una primera base de código en la rama de trabajo: SQLite para el estado del runtime, foreground service con controles visibles y recuperación conservadora a PAUSED al abrir la app tras una interrupción. El servicio no consume todavía RPC y no hay repositorios de mercado, watchdog completo ni ledger local. La interfaz heredada de Radar/Cerebro/On-chain aún conserva dependencias del backend remoto; por tanto, la app todavía no funciona íntegramente en modo local.
+M1 ya incluye SQLite versionado con tablas locales para eventos, snapshots, cuentas y posiciones de paper trading, fills idempotentes y decisiones; también ofrece operaciones básicas de lectura/escritura y límites de retención. El foreground service mantiene controles visibles y la recuperación conservadora a PAUSED. Aún faltan transacciones atómicas de ledger, repositorios reactivos, watchdog y pruebas de migración. El servicio no consume todavía RPC y la interfaz heredada de Radar/Cerebro/On-chain conserva dependencias del backend remoto; por tanto, la app todavía no funciona íntegramente en modo local.
 
 No se ha ejecutado Gradle, no se ha compilado APK y no se han ejecutado pruebas Android. No se ha lanzado CI ni GitHub Actions. No hay firma, broadcast ni trading real habilitados. El siguiente paso es completar persistencia de datos de mercado y validar el ciclo de vida en el dispositivo antes de iniciar M2.
