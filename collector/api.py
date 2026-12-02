@@ -412,7 +412,7 @@ async def revoke_device(request: web.Request) -> web.Response:
 async def graph_cursor(request: web.Request) -> web.Response:
     await authenticate(request, "graph:read")
     async with request.app[POOL_KEY].acquire() as conn:
-        cursor = await conn.fetchval("SELECT COALESCE(MAX(id),0) FROM collector_decoded_events")
+        cursor = await conn.fetchval("SELECT COALESCE(MAX(id),0) FROM collector_decoded_event_sources")
     return web.json_response({"stream_cursor": int(cursor or 0)})
 
 
@@ -436,7 +436,7 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
         # Capture the cursor before the neighborhood snapshot. Any event committed
         # after this point is replayed by the stream, even if the edge summary also sees it.
         stream_cursor = await conn.fetchval(
-            "SELECT COALESCE(MAX(id),0) FROM collector_decoded_events"
+            "SELECT COALESCE(MAX(id),0) FROM collector_decoded_event_sources"
         )
         edges = await conn.fetch(
             """SELECT g.id,g.from_entity_id,g.to_entity_id,g.relation,g.first_seen_at,g.last_seen_at,
@@ -554,7 +554,7 @@ async def graph_stream(request: web.Request) -> web.StreamResponse:
         pool = request.app[POOL_KEY]
         if cursor is None:
             async with pool.acquire() as conn:
-                cursor = int(await conn.fetchval("SELECT COALESCE(MAX(id),0) FROM collector_decoded_events") or 0)
+                cursor = int(await conn.fetchval("SELECT COALESCE(MAX(id),0) FROM collector_decoded_event_sources") or 0)
         last_auth_check = asyncio.get_running_loop().time()
         while not ws.closed:
             now = asyncio.get_running_loop().time()
@@ -568,10 +568,21 @@ async def graph_stream(request: web.Request) -> web.StreamResponse:
                 last_auth_check = now
             async with pool.acquire() as conn:
                 rows = await conn.fetch(
-                    """SELECT id,signature,event_index,program_id,relation,actor_wallet,mint,
-                              provider_id,slot,observed_at,received_at
-                       FROM collector_decoded_events WHERE id>$1
-                       ORDER BY id LIMIT 100""",
+                    """SELECT s.id,s.signature,s.event_index,s.program_id,s.relation,
+                              s.actor_wallet,s.mint,s.provider_id,s.slot,
+                              COALESCE(s.observed_at,e.observed_at) AS observed_at,s.received_at,
+                              (SELECT COUNT(DISTINCT q.provider_id)
+                               FROM collector_decoded_event_sources q
+                               WHERE q.signature=s.signature AND q.event_index=s.event_index
+                                 AND q.program_id=s.program_id AND q.slot=s.slot
+                                 AND q.mint=s.mint AND q.actor_wallet=s.actor_wallet
+                                 AND q.relation=s.relation AND q.instruction_name=s.instruction_name) AS provider_agreement_count
+                       FROM collector_decoded_event_sources s
+                       JOIN collector_decoded_events e
+                         ON e.signature=s.signature AND e.event_index=s.event_index
+                        AND e.program_id=s.program_id
+                       WHERE s.id>$1
+                       ORDER BY s.id LIMIT 100""",
                     cursor,
                 )
             if rows:
@@ -579,12 +590,20 @@ async def graph_stream(request: web.Request) -> web.StreamResponse:
                     observed = row["observed_at"] or row["received_at"]
                     await ws.send_json({
                         "type": "wallet.graph.edge",
+                        "event_id": int(row["id"]), "stream_cursor": int(row["id"]),
                         "from": row["actor_wallet"], "to": row["mint"],
                         "relation": row["relation"], "signature": row["signature"],
                         "event_index": row["event_index"], "provider_id": row["provider_id"],
                         "slot": row["slot"],
                         "observed_at_ms": int(observed.timestamp() * 1000),
-                        "confidence": 1.0,
+                        "provider_agreement_count": int(row["provider_agreement_count"] or 0),
+                        "provider_quorum": int(row["provider_agreement_count"] or 0) >= 2,
+                        "evidence_status": (
+                            "dual_provider_confirmed"
+                            if int(row["provider_agreement_count"] or 0) >= 2
+                            else "single_provider_observation"
+                        ),
+                        "confidence_semantics": "provider quorum status, not a probability",
                         "program_id": row["program_id"],
                     })
                     cursor = int(row["id"])

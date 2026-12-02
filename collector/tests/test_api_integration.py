@@ -78,6 +78,15 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                    ON CONFLICT(signature,event_index,program_id) DO NOTHING""",
                 SIGNATURE, PROGRAM, WALLET, MINT, now,
             )
+            await conn.execute(
+                """INSERT INTO collector_decoded_event_sources
+                   (signature,slot,event_index,program_id,provider_id,instruction_name,
+                    relation,actor_wallet,mint,decoder_version,observed_at,account_map)
+                   VALUES($1,100,0,$2,'integration-provider','buy','bought',$3,$4,
+                          'integration-test',$5,'{}'::jsonb)
+                   ON CONFLICT(provider_id,signature,event_index,program_id) DO NOTHING""",
+                SIGNATURE, PROGRAM, WALLET, MINT, now,
+            )
 
 
 
@@ -437,6 +446,11 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         access = paired["access_token"]
         refresh = paired["refresh_token"]
         headers = {"Authorization": "Bearer " + access}
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM collector_decoded_event_sources WHERE signature=$1 AND provider_id=$2",
+                SIGNATURE, "integration-provider-b",
+            )
 
         # Pairing codes are single-use.
         replay = await self.client.post(
@@ -455,6 +469,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(graph_response.status, 200)
         graph = await graph_response.json()
         self.assertEqual(graph["entity"], WALLET)
+        self.assertEqual(graph["stream_cursor"], cursor)
         self.assertEqual(graph["edges"][0]["relation"], "bought")
         self.assertTrue(any(
             evidence["signature"] == SIGNATURE
@@ -473,7 +488,46 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(graph_event)
         self.assertEqual(graph_event["type"], "wallet.graph.edge")
         self.assertEqual(graph_event["from"], WALLET)
+        self.assertGreater(graph_event["event_id"], 0)
+        self.assertEqual(graph_event["stream_cursor"], graph_event["event_id"])
+        self.assertEqual(graph_event["provider_agreement_count"], 1)
+        self.assertFalse(graph_event["provider_quorum"])
+        self.assertEqual(graph_event["evidence_status"], "single_provider_observation")
+        self.assertNotIn("confidence", graph_event)
+
+        # A second provider observation must arrive as a new cursor item and
+        # upgrade the same logical event to a two-provider quorum.
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_feeds(provider_id,endpoint_label,enabled)
+                   VALUES('integration-provider-b','integration-test-b',TRUE)
+                   ON CONFLICT(provider_id) DO NOTHING"""
+            )
+            await conn.execute(
+                """INSERT INTO collector_decoded_event_sources
+                   (signature,slot,event_index,program_id,provider_id,instruction_name,
+                    relation,actor_wallet,mint,decoder_version,observed_at,account_map)
+                   VALUES($1,100,0,$2,'integration-provider-b','buy','bought',$3,$4,
+                          'integration-test-b',now(),'{}'::jsonb)
+                   ON CONFLICT(provider_id,signature,event_index,program_id) DO NOTHING""",
+                SIGNATURE, PROGRAM, WALLET, MINT,
+            )
+        quorum_event = None
+        for _ in range(10):
+            candidate = await graph_ws.receive_json(timeout=3)
+            if candidate.get("signature") == SIGNATURE and candidate.get("provider_quorum"):
+                quorum_event = candidate
+                break
+        self.assertIsNotNone(quorum_event)
+        self.assertEqual(quorum_event["provider_agreement_count"], 2)
+        self.assertEqual(quorum_event["evidence_status"], "dual_provider_confirmed")
+        self.assertGreater(quorum_event["event_id"], graph_event["event_id"])
         await graph_ws.close()
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM collector_decoded_event_sources WHERE signature=$1 AND provider_id=$2",
+                SIGNATURE, "integration-provider-b",
+            )
 
         # Consent is mandatory before a lab session exists.
         denied = await self.client.post(
