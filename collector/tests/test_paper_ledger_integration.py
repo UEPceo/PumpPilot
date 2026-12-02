@@ -328,6 +328,66 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_strategy_observation_audits_rejects_and_is_idempotent(self):
+        secret = "internal-paper-integration-secret-000000"
+        app = create_app(self.pool, "jwt-integration-secret-000000000000000000", secret)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            path = "/internal/v1/paper/observation"
+            body = {
+                "account_id": str(self.account_id),
+                "observation_id": "candidate-observation-reject-001",
+                "mint": "TokenMint111111111111111111111111111111111",
+                "decision": {
+                    "action": "Reject", "score": 12, "research_mode": True,
+                    "stages_passed": 2, "stages_total": 7,
+                    "reasons": ["organic_demand_not_confirmed"],
+                },
+                "evidence": {
+                    "indicator_intelligence": {"version": 1, "values": [0.1] * 16},
+                    "provider_agreement_coverage_pct": 100.0,
+                },
+                "engine_version": "test-adaptive-indicators",
+                "observed_at_ms": 1796198400000,
+            }
+            raw = json.dumps(body, separators=(",", ":")).encode()
+            statuses = []
+            for _ in range(2):
+                timestamp = str(int(time.time()))
+                nonce = "nonce-" + uuid.uuid4().hex
+                signature = internal_request_signature(secret, timestamp, nonce, "POST", path, raw)
+                response = await client.post(path, data=raw, headers={
+                    "Content-Type": "application/json", "X-PumpPilot-Timestamp": timestamp,
+                    "X-PumpPilot-Nonce": nonce, "X-PumpPilot-Signature": signature,
+                })
+                statuses.append(response.status)
+                result = await response.json()
+            self.assertEqual(statuses, [201, 200])
+            self.assertTrue(result["idempotent_replay"])
+
+            conflicting = dict(body)
+            conflicting["decision"] = dict(body["decision"], score=13)
+            raw_conflict = json.dumps(conflicting, separators=(",", ":")).encode()
+            timestamp = str(int(time.time()))
+            nonce = "nonce-" + uuid.uuid4().hex
+            signature = internal_request_signature(secret, timestamp, nonce, "POST", path, raw_conflict)
+            response = await client.post(path, data=raw_conflict, headers={
+                "Content-Type": "application/json", "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce, "X-PumpPilot-Signature": signature,
+            })
+            self.assertEqual(response.status, 409)
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    "SELECT action,score,research_mode FROM paper_strategy_observations WHERE account_id=$1 AND observation_id=$2",
+                    self.account_id, body["observation_id"],
+                )
+            self.assertEqual(row["action"], "Reject")
+            self.assertEqual(row["score"], 12)
+            self.assertTrue(row["research_mode"])
+        finally:
+            await client.close()
+
     async def test_authenticated_position_directive_persists_reduction_and_is_idempotent(self):
         payload = self.entry_payload("paper-directive-001")
         await self.persist_entry(payload)
