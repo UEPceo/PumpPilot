@@ -51,6 +51,8 @@ pub const MIN_HEALTH_SCORE: u8 = 70;
 pub const MAX_SLIPPAGE_BPS: u32 = 300;
 /// Same streak that `edge_optimizer` blocks on (`MAX_CONSECUTIVE_LOSSES`).
 pub const MAX_CONSECUTIVE_LOSSES: usize = 5;
+/// LIVE starts with a bounded 30-minute observation-only learning window.
+pub const LIVE_LEARNING_PERIOD_MS: u64 = 30 * 60 * 1_000;
 const MIN_CONFIRMATION_TOKEN_LEN: usize = 16;
 const MAX_SIGNER_SECRET_LEN: usize = 4096;
 
@@ -846,6 +848,7 @@ pub struct LiveRuntime {
     armed_learner: Option<NetEdgeLearner>,
     armed_setup: SetupKey,
     last_good_ms: Option<u64>,
+    learning_until_ms: Option<u64>,
     orders: HashMap<String, StoredOrder>,
     audit: Vec<String>,
     audit_path: Option<PathBuf>,
@@ -881,6 +884,7 @@ impl LiveRuntime {
                 setup: 0,
             },
             last_good_ms: None,
+            learning_until_ms: None,
             orders: HashMap::new(),
             audit: Vec::new(),
             audit_path,
@@ -965,6 +969,7 @@ impl LiveRuntime {
             self.signer = SignerKind::Unavailable;
             self.armed_learner = None;
             self.last_good_ms = None;
+            self.learning_until_ms = None;
             let _ = self.record("arm_refused", &reasons);
             return Err(ArmingRefusal { reasons });
         }
@@ -973,11 +978,13 @@ impl LiveRuntime {
         self.armed_learner = request.snapshot.learner.clone();
         self.armed_setup = request.snapshot.setup_key;
         self.last_good_ms = Some(request.snapshot.now_ms);
-        if self.record("armed", &[]).is_err() {
+        self.learning_until_ms = Some(request.snapshot.now_ms.saturating_add(LIVE_LEARNING_PERIOD_MS));
+        if self.record("learning_period_started", &[]).is_err() || self.record("armed", &[]).is_err() {
             self.mode = TradingMode::Paper;
             self.signer = SignerKind::Unavailable;
             self.armed_learner = None;
             self.last_good_ms = None;
+            self.learning_until_ms = None;
             return Err(ArmingRefusal {
                 reasons: vec!["audit_log_unavailable"],
             });
@@ -989,6 +996,7 @@ impl LiveRuntime {
         self.kill_latched = true;
         self.mode = TradingMode::Paper;
         self.last_good_ms = None;
+        self.learning_until_ms = None;
         self.cancel_open_orders();
         let _ = self.record("kill_switch", &[reason]);
     }
@@ -1024,6 +1032,9 @@ impl LiveRuntime {
         }
         if !self.is_armed() {
             return Err(OrderRefusal::one("live_not_armed"));
+        }
+        if self.learning_until_ms.is_some_and(|until| now_ms < until) {
+            return Err(OrderRefusal::one("learning_period_active"));
         }
         if !valid_order_id(&order.client_order_id) {
             return Err(OrderRefusal::one("invalid_client_order_id"));
