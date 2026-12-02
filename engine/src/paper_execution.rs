@@ -119,6 +119,17 @@ impl PaperBook {
 
     /// Apply an exit to a candidate book, persist it, and only then publish the
     /// updated position. If persistence fails, the caller retains the prior state.
+    /// Explicit synthetic-only entry path for deterministic benchmark binaries.
+    /// Production paper orchestration must use open_adaptive/open_adaptive_persisted.
+    #[doc(hidden)]
+    pub fn open_synthetic_for_lab(&mut self, request: PaperOpenRequest) -> Result<PaperFill, &'static str> {
+        if !request.mint.starts_with("synthetic-")
+            || !request.decision.reasons.iter().any(|reason| *reason == "synthetic_soak_fixture") {
+            return Err("synthetic_lab_entry_requires_synthetic_fixture");
+        }
+        self.open(request)
+    }
+
     pub fn close_persisted(
         &mut self,
         client: &PaperLedgerClient,
