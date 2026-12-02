@@ -107,7 +107,8 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
             )
         candidate_counts = await conn.fetchrow(
             """SELECT count(*) FILTER (WHERE candidate_state='awaiting_evidence') AS awaiting_evidence,
-                      count(*) FILTER (WHERE candidate_state='awaiting_engine_input') AS awaiting_engine_input
+                      count(*) FILTER (WHERE candidate_state='awaiting_engine_input') AS awaiting_engine_input,
+                      count(*) FILTER (WHERE candidate_state='blocked') AS blocked
                FROM paper_candidate_queue WHERE candidate_state<>'expired'"""
         )
     return web.json_response({
