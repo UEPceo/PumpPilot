@@ -2,7 +2,7 @@
 //! This is an auditable decision pipeline, not an ML model or a live order executor.
 use crate::behavior::{assess_with_behaviour, LaunchBehaviour, TraderCohort};
 use crate::market::{detect_pattern, position_size_with_costs, Candle, Pattern};
-use crate::{Assessment, TokenSnapshot};
+use crate::TokenSnapshot;
 
 #[derive(Clone, Debug)]
 pub struct ExecutionReadiness {
