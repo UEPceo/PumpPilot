@@ -1,5 +1,5 @@
 //! Deterministic paper-only position lifecycle. No RPC, wallet or transaction signer.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use crate::adaptive::{AdaptiveDecision, PositionAction};
 use crate::strategy::{EntryAction, StrategyDecision};
 use crate::paper_ledger_client::PaperLedgerClient;
@@ -67,6 +67,21 @@ pub struct PaperRiskState {
     pub strategy_paused: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecoveredPaperPosition {
+    pub position_id: String, pub mint: String,
+    pub remaining_token_quantity: f64, pub remaining_cost_basis_sol: f64,
+    pub realized_net_pnl_sol: f64, pub closed: bool, pub research_mode: bool,
+    pub exit_review_required: bool, pub requested_reduction_bps: u16,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaperRecoverySnapshot {
+    pub account_mode: String, pub paused: bool, pub entries_frozen: bool,
+    pub positions: Vec<RecoveredPaperPosition>,
+    pub seen_idempotency_keys: Vec<String>,
+}
+
 #[derive(Clone, Default)]
 pub struct PaperBook {
     positions: HashMap<String, PaperPosition>,
@@ -74,6 +89,7 @@ pub struct PaperBook {
     close_requests: HashMap<String, (PaperCloseRequest, PaperFill)>,
     adaptive_reductions: HashMap<String, (String, PaperFill)>,
     risk_state: PaperRiskState,
+    recovered_idempotency_keys: HashSet<String>,
 }
 
 impl PaperBook {
@@ -121,6 +137,47 @@ impl PaperBook {
     pub fn position(&self, id: &str) -> Option<&PaperPosition> { self.positions.get(id) }
     pub fn positions(&self) -> Vec<&PaperPosition> { self.positions.values().collect() }
 
+    /// Bootstrap only from a collector snapshot already reconciled against immutable fills.
+    pub fn from_recovery(snapshot: PaperRecoverySnapshot) -> Result<Self, &'static str> {
+        if !matches!(snapshot.account_mode.as_str(), "research" | "validated") {
+            return Err("invalid_recovered_account_mode");
+        }
+        let mut book = Self::default();
+        book.risk_state.new_entries_frozen = snapshot.paused || snapshot.entries_frozen;
+        book.risk_state.strategy_paused = snapshot.paused;
+        for item in snapshot.positions {
+            let values = [item.remaining_token_quantity, item.remaining_cost_basis_sol, item.realized_net_pnl_sol];
+            if item.position_id.is_empty() || item.position_id.len() > 128
+                || item.mint.is_empty() || item.mint.len() > 64
+                || values.iter().any(|v| !v.is_finite())
+                || item.remaining_token_quantity < 0.0 || item.remaining_cost_basis_sol < 0.0
+                || item.requested_reduction_bps > 10_000
+                || item.research_mode != (snapshot.account_mode == "research")
+                || (item.closed && (item.remaining_token_quantity > 1e-12 || item.remaining_cost_basis_sol > 1e-12))
+                || (!item.closed && item.remaining_token_quantity <= 0.0) {
+                return Err("invalid_recovered_position");
+            }
+            let id = item.position_id.clone();
+            let position = PaperPosition {
+                position_id: id.clone(), mint: item.mint,
+                remaining_token_quantity: item.remaining_token_quantity,
+                remaining_cost_basis_sol: item.remaining_cost_basis_sol,
+                realized_net_pnl_sol: item.realized_net_pnl_sol, closed: item.closed,
+                research_mode: item.research_mode, exit_review_required: item.exit_review_required,
+                requested_reduction_bps: item.requested_reduction_bps,
+            };
+            if book.positions.insert(id, position).is_some() {
+                return Err("duplicate_recovered_position");
+            }
+        }
+        for key in snapshot.seen_idempotency_keys {
+            if key.is_empty() || key.len() > 128 || !book.recovered_idempotency_keys.insert(key) {
+                return Err("invalid_recovered_idempotency_keys");
+            }
+        }
+        Ok(book)
+    }
+
     /// Convert adaptive instructions into persistent paper-book controls. Exposure reduction
     /// and exit review remain instructions until a fresh executable quote is supplied to close().
     pub fn apply_adaptive_decision(&mut self, decision: &AdaptiveDecision) {
@@ -145,6 +202,9 @@ impl PaperBook {
     }
 
     pub fn open(&mut self, request: PaperOpenRequest) -> Result<PaperFill, &'static str> {
+        if self.recovered_idempotency_keys.contains(&request.idempotency_key) {
+            return Err("recovered_idempotency_key_requires_ledger_replay");
+        }
         if let Some((prior, fill)) = self.open_requests.get(&request.idempotency_key) {
             return if prior == &request { Ok(fill.clone()) } else { Err("idempotency_key_conflict") };
         }
@@ -226,6 +286,9 @@ impl PaperBook {
     }
 
     pub fn close(&mut self, request: PaperCloseRequest) -> Result<PaperFill, &'static str> {
+        if self.recovered_idempotency_keys.contains(&request.idempotency_key) {
+            return Err("recovered_idempotency_key_requires_ledger_replay");
+        }
         if let Some((prior, fill)) = self.close_requests.get(&request.idempotency_key) {
             return if prior == &request { Ok(fill.clone()) } else { Err("idempotency_key_conflict") };
         }
@@ -318,6 +381,43 @@ mod tests {
         PaperOpenRequest{idempotency_key:"mint-A-entry-1".into(),mint:"mint-A".into(),decision:decision(),
             entry_quote_price:2.0,quote_age_ms:200,quote_fresh:true,fill_fraction:1.0,
             fee_fraction:0.001,slippage_fraction:0.01}
+    }
+    #[test] fn recovery_restores_positions_and_blocks_replayed_keys() {
+        let snapshot = PaperRecoverySnapshot {
+            account_mode: "validated".into(), paused: false, entries_frozen: false,
+            positions: vec![RecoveredPaperPosition {
+                position_id: "restored-1".into(), mint: "mint-A".into(),
+                remaining_token_quantity: 2.0, remaining_cost_basis_sol: 0.2,
+                realized_net_pnl_sol: -0.01, closed: false, research_mode: false,
+                exit_review_required: true, requested_reduction_bps: 2500,
+            }],
+            seen_idempotency_keys: vec!["old-entry".into(), "old-exit".into()],
+        };
+        let mut book = PaperBook::from_recovery(snapshot).unwrap();
+        assert_eq!(book.position("restored-1").unwrap().remaining_token_quantity, 2.0);
+        let mut req = open_request(); req.idempotency_key = "old-entry".into();
+        assert_eq!(book.open(req), Err("recovered_idempotency_key_requires_ledger_replay"));
+        let close = PaperCloseRequest { idempotency_key: "old-exit".into(),
+            position_id: "restored-1".into(), exit_quote_price: 2.0, quote_age_ms: 10,
+            quote_fresh: true, close_fraction: 1.0, fee_fraction: 0.001, slippage_fraction: 0.0 };
+        assert_eq!(book.close(close), Err("recovered_idempotency_key_requires_ledger_replay"));
+    }
+    #[test] fn recovery_freezes_entries_for_paused_account() {
+        let snapshot = PaperRecoverySnapshot { account_mode: "validated".into(), paused: true,
+            entries_frozen: false, positions: vec![], seen_idempotency_keys: vec![] };
+        let mut book = PaperBook::from_recovery(snapshot).unwrap();
+        assert!(book.risk_state().new_entries_frozen);
+        assert!(book.risk_state().strategy_paused);
+        assert_eq!(book.open(open_request()), Err("new_entries_disabled"));
+    }
+    #[test] fn recovery_rejects_non_finite_position_state() {
+        let snapshot = PaperRecoverySnapshot { account_mode: "validated".into(), paused: false,
+            entries_frozen: false, positions: vec![RecoveredPaperPosition {
+                position_id: "x".into(), mint: "mint".into(), remaining_token_quantity: f64::NAN,
+                remaining_cost_basis_sol: 0.1, realized_net_pnl_sol: 0.0, closed: false,
+                research_mode: false, exit_review_required: false, requested_reduction_bps: 0,
+            }], seen_idempotency_keys: vec![] };
+        assert_eq!(PaperBook::from_recovery(snapshot).err(), Some("invalid_recovered_position"));
     }
     #[test] fn paper_entry_creates_position_and_accounts_entry_costs() {
         let mut b=PaperBook::default();let f=b.open(open_request()).unwrap();
