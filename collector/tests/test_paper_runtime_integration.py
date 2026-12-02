@@ -206,6 +206,8 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["onchain_event_count_5m"], 2)
             self.assertEqual(result["onchain_unique_buyers_30s"], 1)
             self.assertEqual(result["onchain_unique_sellers_30s"], 1)
+            self.assertEqual(result["onchain_unique_buyers_previous_30s"], 0)
+            self.assertIsNone(result["onchain_buyer_change_pct"])
             self.assertTrue(result["onchain_creator_sold_60s"])
             self.assertEqual(result["onchain_provider_agreement_coverage_pct"], 100.0)
         finally:
