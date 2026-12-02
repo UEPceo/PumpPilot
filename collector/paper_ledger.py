@@ -33,14 +33,16 @@ def _fingerprint(account_id: UUID, payload: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def _positive_number(value: Any, field: str, *, allow_zero: bool = False) -> str:
+def _number(
+    value: Any, field: str, *, allow_zero: bool = False, allow_negative: bool = False
+) -> str:
     try:
         number = float(value)
     except (TypeError, ValueError):
         raise ValueError(f"{field}_invalid") from None
     if not number == number or number in (float("inf"), float("-inf")):
         raise ValueError(f"{field}_not_finite")
-    if number < 0 or (number == 0 and not allow_zero):
+    if (number < 0 and not allow_negative) or (number == 0 and not allow_zero):
         raise ValueError(f"{field}_out_of_range")
     return str(value)
 
@@ -110,14 +112,14 @@ async def record_entry(
         raise ValueError("invalid_paper_payload")
     if not isinstance(engine_version, str) or not 1 <= len(engine_version) <= 64:
         raise ValueError("invalid_engine_version")
-    _positive_number(fill.get("filled_size_sol"), "filled_size_sol")
+    _number(fill.get("filled_size_sol"), "filled_size_sol")
     _positive_number(fill.get("token_quantity"), "token_quantity")
     _positive_number(fill.get("effective_price"), "effective_price")
     _positive_number(fill.get("fee_sol"), "fee_sol", allow_zero=True)
     _positive_number(fill.get("slippage_fraction"), "slippage_fraction", allow_zero=True)
     _positive_number(position.get("remaining_token_quantity"), "remaining_token_quantity")
     _positive_number(position.get("remaining_cost_basis_sol"), "remaining_cost_basis_sol", allow_zero=True)
-    _positive_number(position.get("realized_net_pnl_sol", 0), "realized_net_pnl_sol", allow_zero=True)
+    _positive_number(position.get("realized_net_pnl_sol", 0), "realized_net_pnl_sol", allow_zero=True, allow_negative=True)
     fingerprint = _fingerprint(account_id, request)
     observed_at = observed_at or datetime.now(timezone.utc)
     position_id = position.get("position_id")
@@ -198,9 +200,9 @@ async def record_exit(
         raise ValueError("invalid_idempotency_key")
     for field in ("filled_size_sol", "token_quantity", "effective_price", "fee_sol",
                   "slippage_fraction", "realized_net_pnl_sol"):
-        _positive_number(fill.get(field), field, allow_zero=(field in {"fee_sol", "slippage_fraction", "realized_net_pnl_sol"}))
+        _positive_number(fill.get(field), field, allow_zero=(field in {"fee_sol", "slippage_fraction", "realized_net_pnl_sol"}), allow_negative=(field == "realized_net_pnl_sol"))
     for field in ("remaining_token_quantity", "remaining_cost_basis_sol", "realized_net_pnl_sol"):
-        _positive_number(position.get(field), field, allow_zero=True)
+        _positive_number(position.get(field), field, allow_zero=True, allow_negative=(field == "realized_net_pnl_sol"))
     closed = position.get("closed")
     if not isinstance(closed, bool):
         raise ValueError("invalid_closed_state")
