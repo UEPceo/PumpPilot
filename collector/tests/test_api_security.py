@@ -20,6 +20,7 @@ class AuthTests(unittest.TestCase):
         self.assertIn("/v1/graph/cursor", paths)
         self.assertIn("/v1/graph/neighborhood", paths)
         self.assertIn("/v1/graph/stream", paths)
+        self.assertIn("/internal/v1/paper/observation", paths)
         self.assertIn("/internal/v1/paper/entry", paths)
         self.assertIn("/internal/v1/paper/exit", paths)
         self.assertIn("/internal/v1/paper/accounts/{account_id}/edge-history", paths)
