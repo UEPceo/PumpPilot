@@ -159,8 +159,13 @@ class SolanaReadOnlyFeed(
             val signature = value.optString("signature")
             val slot = context.optLong("slot", -1L)
             if (signature.length !in 80..100 || slot <= 0L) return null
+            if (!signature.all { it in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" }) return null
             val logs = value.optJSONArray("logs") ?: return null
-            if (logs.length() > 200) return null
+            if (logs.length() !in 1..200) return null
+            val mentionsProgram = (0 until logs.length()).any { index ->
+                logs.optString(index).contains(PUMP_FUN_PROGRAM_ID)
+            }
+            if (!mentionsProgram) return null
             LogObservation(signature, slot, raw.take(64_000))
         } catch (_: Exception) {
             null
