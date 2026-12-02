@@ -1,8 +1,10 @@
 package com.uepceo.pumppilot
 
 import android.content.Context
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -28,11 +30,16 @@ class SolanaReadOnlyFeed(
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
+    private val rpcClient = OkHttpClient.Builder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(10, TimeUnit.SECONDS)
+        .build()
     private val scheduler: ScheduledExecutorService = Executors.newScheduledThreadPool(2)
     private val closed = AtomicBoolean(false)
     private val providers = listOf(
-        Provider("primary", config.primaryWsUrl),
-        Provider("secondary", config.secondaryWsUrl),
+        Provider("primary", config.primaryRpcUrl, config.primaryWsUrl),
+        Provider("secondary", config.secondaryRpcUrl, config.secondaryWsUrl),
     )
 
     init { config.validate() }
@@ -40,14 +47,18 @@ class SolanaReadOnlyFeed(
     @Synchronized
     fun start() {
         check(!closed.get()) { "Feed has been closed" }
-        providers.forEach { connect(it) }
+        providers.forEach { provider ->
+            connect(provider)
+            probeRpc(provider)
+        }
+        scheduler.scheduleAtFixedRate({ providers.forEach { probeRpc(it) } }, 15, 15, TimeUnit.SECONDS)
         onStatus("Conectando a dos proveedores Solana · solo lectura")
     }
 
     @Synchronized
     private fun connect(provider: Provider) {
         if (closed.get() || provider.connecting.getAndSet(true)) return
-        val request = Request.Builder().url(provider.url).build()
+        val request = Request.Builder().url(provider.wsUrl).build()
         provider.socket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 provider.failures = 0
@@ -117,9 +128,45 @@ class SolanaReadOnlyFeed(
         }, delaySeconds, TimeUnit.SECONDS)
     }
 
+    private fun probeRpc(provider: Provider) {
+        if (closed.get()) return
+        val body = JSONObject()
+            .put("jsonrpc", "2.0")
+            .put("id", 1)
+            .put("method", "getSlot")
+            .put("params", org.json.JSONArray().put(JSONObject().put("commitment", "confirmed")))
+            .toString()
+            .toRequestBody(JSON_MEDIA_TYPE)
+        val request = Request.Builder().url(provider.rpcUrl).post(body).build()
+        rpcClient.newCall(request).enqueue(object : okhttp3.Callback {
+            override fun onFailure(call: okhttp3.Call, error: java.io.IOException) {
+                provider.rpcSlot = null
+                reportHealth()
+            }
+
+            override fun onResponse(call: okhttp3.Call, response: Response) {
+                response.use {
+                    val slot = runCatching {
+                        if (!it.isSuccessful) null
+                        else JSONObject(it.body?.string().orEmpty()).optLong("result", -1L).takeIf { value -> value > 0L }
+                    }.getOrNull()
+                    provider.rpcSlot = slot
+                    reportHealth()
+                }
+            }
+        })
+    }
+
     private fun reportHealth() {
         val online = providers.count { it.connected }
-        onStatus("Proveedores Solana conectados: $online/2 · observación sin operaciones")
+        val slots = providers.mapNotNull { it.rpcSlot }
+        val slotSpread = if (slots.size == 2) kotlin.math.abs(slots[0] - slots[1]) else null
+        val rpcStatus = when {
+            slots.size != 2 -> "RPC pendiente/no disponible"
+            slotSpread!! > MAX_SLOT_SPREAD -> "RPC divergente ($slotSpread slots); datos no fiables"
+            else -> "RPC alineados · diferencia $slotSpread slots"
+        }
+        onStatus("WebSocket $online/2 · $rpcStatus · solo observación")
     }
 
     override fun close() {
@@ -130,13 +177,16 @@ class SolanaReadOnlyFeed(
         }
         scheduler.shutdownNow()
         client.dispatcher.cancelAll()
+        rpcClient.dispatcher.cancelAll()
         client.connectionPool.evictAll()
+        rpcClient.connectionPool.evictAll()
         onStatus("Feed Solana detenido")
     }
 
-    private class Provider(val id: String, val url: String) {
+    private class Provider(val id: String, val rpcUrl: String, val wsUrl: String) {
         @Volatile var socket: WebSocket? = null
         @Volatile var connected: Boolean = false
+        @Volatile var rpcSlot: Long? = null
         @Volatile var failures: Int = 0
         val connecting = AtomicBoolean(false)
         val reconnectScheduled = AtomicBoolean(false)
@@ -147,6 +197,8 @@ class SolanaReadOnlyFeed(
     companion object {
         const val PUMP_FUN_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
         private const val SUBSCRIPTION_ID = 4102
+        private const val MAX_SLOT_SPREAD = 32L
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         /** Strictly accepts logsNotification payloads; subscription acknowledgements and errors are ignored. */
         fun parseLogNotification(raw: String): LogObservation? {
