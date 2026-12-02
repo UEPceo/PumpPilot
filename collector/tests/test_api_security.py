@@ -22,6 +22,8 @@ class AuthTests(unittest.TestCase):
         self.assertIn("/v1/graph/stream", paths)
         self.assertIn("/internal/v1/paper/entry", paths)
         self.assertIn("/internal/v1/paper/exit", paths)
+        self.assertIn("/internal/v1/paper/accounts/{account_id}/edge-history", paths)
+        self.assertIn("/internal/v1/paper/freeze", paths)
         self.assertIn("/v1/lab/sessions/{session_id}/end", paths)
         self.assertIn("/v1/lab/sessions/{session_id}/ws", paths)
         with self.assertRaises(ValueError):
