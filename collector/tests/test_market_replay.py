@@ -81,6 +81,7 @@ class MarketReplayTests(unittest.TestCase):
         self.assertEqual(report["skipped_unresolved_exit_data"], 1)
         self.assertFalse(report["data_sufficient"])
         self.assertEqual(report["net_pnl_usd"], "0")
+        self.assertEqual(report["profitability_gate"], "fail")
 
     def test_portfolio_simulator_allows_bounded_concurrency_and_blocks_overflow(self):
         candidates = [
