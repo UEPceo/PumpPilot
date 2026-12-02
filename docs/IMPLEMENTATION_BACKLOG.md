@@ -58,6 +58,16 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
    - Bind paper replay and feed observations to the same Rust engine; export reproducible fixtures and reports.
    - Never send private keys, seed phrases, signing payloads or provider credentials to lab telemetry.
 
+## Adaptive closed-trade net-edge learner
+- [x] Add bounded per-setup/per-regime learning from fully closed net-of-cost paper outcomes.
+- [x] Apply learner decisions after the seven-stage entry evaluator: block negative edge, downgrade uncertain/unproven setups to research-only, and reduce their size.
+- [x] Feed the selected setup's closed-trade expectancy into the adaptive position controller and apply risk instructions to the paper book.
+- [x] Guard outcome ingestion with closed-position checks, realized-PnL sign agreement and stable position-ID deduplication.
+- [ ] Add authenticated, paginated API access to reconciled historical closed fills and rebuild learner state before enabling the paper loop after restart.
+- [ ] Persist model/segment metadata and audit every learning update; fail closed if history is incomplete or ledger reconciliation fails.
+- [ ] Calibrate segment definitions and confidence thresholds on time-split historical replay; compare against no-trade and fixed-strategy baselines.
+- [ ] Add end-to-end integration tests covering entry -> persisted paper close -> learner update -> restart/rebuild -> next entry gate.
+
 ## Adaptive regime control
 - [x] Add deterministic Rust regime classifier for expansion, range, distribution, capitulation, high volatility and unknown conditions.
 - [x] Add stateful hysteresis, fail-closed feed handling, strategy pause based only on closed-trade expectancy, and risk-reducing actions for open paper positions.
