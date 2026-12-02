@@ -1,0 +1,316 @@
+//! Research-driven, deterministic paper-entry orchestration.
+//! This is an auditable decision pipeline, not an ML model or a live order executor.
+use crate::behavior::{assess_with_behaviour, LaunchBehaviour, TraderCohort};
+use crate::market::{detect_pattern, position_size_with_costs, Candle, Pattern};
+use crate::{Assessment, TokenSnapshot};
+
+#[derive(Clone, Debug)]
+pub struct ExecutionReadiness {
+    pub provider_count: u8,
+    pub matching_provider_count: u8,
+    pub mismatched_provider_count: u8,
+    pub slot_gap_detected: bool,
+    pub sell_quote_fresh: bool,
+    pub sell_quote_age_ms: Option<u64>,
+    pub sell_depth_to_position_ratio: Option<f64>,
+    pub round_trip_cost_fraction: Option<f64>,
+    pub estimated_entry_impact_pct: Option<f64>,
+    pub estimated_exit_impact_pct: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AccountRisk {
+    pub equity_sol: f64,
+    pub risk_fraction: f64,
+    pub stop_distance_fraction: f64,
+    pub max_position_sol: f64,
+    pub current_exposure_sol: f64,
+    pub max_exposure_sol: f64,
+    pub daily_loss_fraction: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct StrategyInput {
+    pub snapshot: TokenSnapshot,
+    pub behaviour: LaunchBehaviour,
+    pub candles: Vec<Candle>,
+    pub execution: ExecutionReadiness,
+    pub account: AccountRisk,
+    /// Optional profile derived only from fully closed, net-of-cost trades.
+    pub strategy_cohort: Option<TraderCohort>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryAction {
+    Reject,
+    Watch,
+    EnterPaper,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrategyDecision {
+    pub action: EntryAction,
+    /// Heuristic ranking score, not a probability or calibrated expected return.
+    pub score: u8,
+    pub estimated_position_sol: f64,
+    pub pattern: Pattern,
+    pub reasons: Vec<&'static str>,
+    pub stages_passed: u8,
+    pub stages_total: u8,
+}
+
+fn valid_positive(v: Option<f64>) -> bool {
+    v.map(|x| x.is_finite() && x > 0.0).unwrap_or(false)
+}
+
+/// Evaluate in strict order: integrity -> token/launch risk -> organic demand
+/// -> price structure -> exitability/cost -> account risk -> paper entry.
+pub fn evaluate_entry(x: &StrategyInput) -> StrategyDecision {
+    let mut reasons = Vec::new();
+    let mut stages = 0u8;
+    let total = 7u8;
+    let mut score = 0i32;
+    let mut reject = false;
+    let mut watch = false;
+
+    // 1. Data integrity and independent-provider agreement.
+    if x.execution.slot_gap_detected || x.behaviour.feed_gap_detected {
+        reasons.push("feed_gap_detected");
+        reject = true;
+    } else if x.snapshot.source_lag_ms > 2_000 {
+        reasons.push("stale_market_feed");
+        reject = true;
+    } else if x.execution.provider_count < 2
+        || x.execution.matching_provider_count < 2
+        || x.execution.mismatched_provider_count > 0 {
+        reasons.push("independent_provider_agreement_missing");
+        watch = true;
+    } else {
+        stages += 1;
+        score += 15;
+    }
+
+    // 2. Token controls, concentration, creator behaviour and critical coverage.
+    let combined = assess_with_behaviour(&x.snapshot, &x.behaviour);
+    if !combined.market.accepted {
+        reasons.push("token_market_risk_screen_failed");
+        reject = true;
+    }
+    if !combined.behaviour.eligible_for_paper_review {
+        reasons.push("launch_behaviour_screen_failed_or_incomplete");
+        reject = true;
+    }
+    if combined.market.accepted && combined.behaviour.eligible_for_paper_review {
+        stages += 1;
+        score += 20;
+    }
+
+    // 3. Demand quality: buyers must be broadening, not just one large buy spike.
+    let ratio = x.snapshot.buy_sell_ratio;
+    let organic_buyers = x.behaviour.organic_buyers_30s;
+    let unique_buyers = x.behaviour.unique_buyers_5m;
+    let demand_ok = ratio.map(|v| v.is_finite() && (1.10..=3.0).contains(&v)).unwrap_or(false)
+        && organic_buyers.map(|v| v >= 8).unwrap_or(false)
+        && unique_buyers.map(|v| v >= 20).unwrap_or(false)
+        && x.behaviour.first_block_external_buyers.map(|v| v >= 2).unwrap_or(false)
+        && x.behaviour.sniper_wallets_first_3_blocks.map(|v| v <= 3).unwrap_or(false)
+        && x.behaviour.wash_trade_suspected == Some(false);
+    if demand_ok {
+        stages += 1;
+        score += 20;
+    } else {
+        reasons.push("organic_demand_not_confirmed");
+        watch = true;
+    }
+
+    // 4. Price action: require structure and volume confirmation, not a raw buy spike.
+    let pattern = detect_pattern(&x.candles, 5);
+    let volume_ratio = crate::market::volume_ratio(&x.candles, 5);
+    let price_action_ok = matches!(pattern, Pattern::BullishBreakout | Pattern::BullishPullback)
+        && volume_ratio.map(|v| v.is_finite() && v >= 1.2 && v <= 5.0).unwrap_or(false);
+    if price_action_ok {
+        stages += 1;
+        score += 15;
+    } else {
+        reasons.push("bullish_structure_or_volume_confirmation_missing");
+        watch = true;
+    }
+
+    // 5. Exitability. A displayed liquidity figure is not a substitute for a fresh,
+    // size-specific sell quote and enough depth for the intended position.
+    let quote_age_ok = x.execution.sell_quote_age_ms.map(|v| v <= 3_000).unwrap_or(false);
+    let depth_ok = x.execution.sell_depth_to_position_ratio
+        .map(|v| v.is_finite() && v >= 2.0).unwrap_or(false);
+    let impact_ok = x.execution.estimated_entry_impact_pct
+        .zip(x.execution.estimated_exit_impact_pct)
+        .map(|(a,b)| a.is_finite() && b.is_finite() && a >= 0.0 && b >= 0.0 && a <= 3.0 && b <= 5.0)
+        .unwrap_or(false);
+    let cost_ok = x.execution.round_trip_cost_fraction
+        .map(|v| v.is_finite() && (0.0..=0.08).contains(&v)).unwrap_or(false);
+    if x.execution.sell_quote_fresh && quote_age_ok && depth_ok && impact_ok && cost_ok {
+        stages += 1;
+        score += 15;
+    } else {
+        reasons.push("size_specific_exit_or_cost_check_failed");
+        watch = true;
+    }
+
+    // 6. Account risk. Reject instead of silently clipping invalid risk parameters.
+    let entry = x.candles.last().map(|c| c.close).unwrap_or(f64::NAN);
+    let stop = entry * (1.0 - x.account.stop_distance_fraction);
+    let account_values = [
+        x.account.equity_sol, x.account.risk_fraction, x.account.stop_distance_fraction,
+        x.account.max_position_sol, x.account.current_exposure_sol, x.account.max_exposure_sol,
+        x.account.daily_loss_fraction, entry,
+    ];
+    let account_valid = account_values.iter().all(|v| v.is_finite())
+        && x.account.equity_sol > 0.0
+        && x.account.risk_fraction > 0.0 && x.account.risk_fraction <= 0.01
+        && x.account.stop_distance_fraction > 0.0 && x.account.stop_distance_fraction < 0.50
+        && x.account.max_position_sol > 0.0
+        && x.account.current_exposure_sol >= 0.0
+        && x.account.max_exposure_sol > x.account.current_exposure_sol
+        && (0.0..0.03).contains(&x.account.daily_loss_fraction)
+        && valid_positive(x.execution.round_trip_cost_fraction);
+    let size = if account_valid {
+        position_size_with_costs(
+            x.account.equity_sol, x.account.risk_fraction, entry, stop,
+            x.execution.round_trip_cost_fraction.unwrap(),
+            x.account.max_position_sol, x.account.current_exposure_sol,
+            x.account.max_exposure_sol, x.account.daily_loss_fraction,
+        )
+    } else { 0.0 };
+    if size.is_finite() && size > 0.0 {
+        stages += 1;
+        score += 10;
+    } else {
+        reasons.push("account_risk_or_position_size_invalid");
+        reject = true;
+    }
+
+    // 7. Strategy health. A losing/unproven strategy may observe but not open new risk.
+    match x.strategy_cohort {
+        Some(TraderCohort::ConsistentlyProfitable) => { stages += 1; score += 5; }
+        Some(TraderCohort::Losing) => {
+            reasons.push("strategy_closed_trade_cohort_losing");
+            reject = true;
+        }
+        Some(TraderCohort::Unproven) | None => {
+            reasons.push("strategy_edge_not_yet_proven");
+            watch = true;
+        }
+    }
+
+    let action = if reject {
+        EntryAction::Reject
+    } else if watch || stages < total {
+        EntryAction::Watch
+    } else {
+        EntryAction::EnterPaper
+    };
+    StrategyDecision {
+        action,
+        score: score.clamp(0, 100) as u8,
+        estimated_position_sol: if action == EntryAction::EnterPaper { size } else { 0.0 },
+        pattern,
+        reasons,
+        stages_passed: stages,
+        stages_total: total,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::behavior::TraderCohort;
+
+    fn fixture() -> StrategyInput {
+        let candles = vec![
+            Candle{open:10.0,high:10.2,low:9.9,close:10.1,volume:10.0},
+            Candle{open:10.1,high:10.3,low:10.0,close:10.2,volume:10.0},
+            Candle{open:10.2,high:10.4,low:10.1,close:10.3,volume:10.0},
+            Candle{open:10.3,high:10.5,low:10.2,close:10.4,volume:10.0},
+            Candle{open:10.4,high:10.6,low:10.3,close:10.5,volume:10.0},
+            Candle{open:10.5,high:11.2,low:10.4,close:11.0,volume:20.0},
+        ];
+        StrategyInput {
+            snapshot: TokenSnapshot{age_seconds:90,liquidity_sol:Some(50.0),market_cap_sol:Some(500.0),
+                mint_authority_active:Some(false),freeze_authority_active:Some(false),top10_holder_pct:Some(20.0),
+                creator_rug_rate:Some(0.0),buy_sell_ratio:Some(1.5),volume_5m_sol:Some(20.0),
+                volume_1h_sol:Some(100.0),source_lag_ms:100},
+            behaviour: LaunchBehaviour{age_seconds:90,feed_gap_detected:false,creator_prior_launches_60m:Some(0),
+                creator_sold_within_60s:Some(false),creator_bundle_supply_pct:Some(2.0),
+                first_block_external_buyers:Some(3),sniper_wallets_first_3_blocks:Some(1),
+                organic_buyers_30s:Some(15),unique_buyers_5m:Some(40),top10_holder_pct:Some(20.0),
+                sell_depth_to_position_ratio:Some(3.0),wash_trade_suspected:Some(false),metadata_host:None},
+            candles,
+            execution:ExecutionReadiness{provider_count:2,matching_provider_count:2,mismatched_provider_count:0,
+                slot_gap_detected:false,sell_quote_fresh:true,sell_quote_age_ms:Some(500),
+                sell_depth_to_position_ratio:Some(3.0),round_trip_cost_fraction:Some(0.02),
+                estimated_entry_impact_pct:Some(1.0),estimated_exit_impact_pct:Some(2.0)},
+            account:AccountRisk{equity_sol:10.0,risk_fraction:0.005,stop_distance_fraction:0.15,
+                max_position_sol:0.25,current_exposure_sol:0.0,max_exposure_sol:1.0,daily_loss_fraction:0.0},
+            strategy_cohort:Some(TraderCohort::ConsistentlyProfitable),
+        }
+    }
+
+    #[test] fn complete_evidence_can_only_authorize_paper_entry() {
+        let d=evaluate_entry(&fixture());
+        assert_eq!(d.action,EntryAction::EnterPaper);
+        assert!(d.estimated_position_sol>0.0 && d.estimated_position_sol<=0.25);
+        assert_eq!(d.stages_passed,7);
+    }
+    #[test] fn missing_provider_agreement_never_enters() {
+        let mut x=fixture(); x.execution.provider_count=1;
+        let d=evaluate_entry(&x); assert_eq!(d.action,EntryAction::Watch);
+        assert_eq!(d.estimated_position_sol,0.0);
+    }
+    #[test] fn provider_disagreement_blocks_new_entry() {
+        let mut x=fixture(); x.execution.mismatched_provider_count=1;
+        assert_eq!(evaluate_entry(&x).action,EntryAction::Watch);
+    }
+    #[test] fn feed_gap_rejects_candidate() {
+        let mut x=fixture(); x.execution.slot_gap_detected=true;
+        assert_eq!(evaluate_entry(&x).action,EntryAction::Reject);
+    }
+    #[test] fn creator_fast_sell_rejects_candidate() {
+        let mut x=fixture(); x.behaviour.creator_sold_within_60s=Some(true);
+        assert_eq!(evaluate_entry(&x).action,EntryAction::Reject);
+    }
+    #[test] fn suspected_wash_trading_cannot_enter() {
+        let mut x=fixture(); x.behaviour.wash_trade_suspected=Some(true);
+        assert_eq!(evaluate_entry(&x).action,EntryAction::Reject);
+    }
+    #[test] fn weak_unique_buyers_remains_watch_only() {
+        let mut x=fixture(); x.behaviour.unique_buyers_5m=Some(5);
+        assert_eq!(evaluate_entry(&x).action,EntryAction::Watch);
+    }
+    #[test] fn stale_sell_quote_prevents_entry() {
+        let mut x=fixture(); x.execution.sell_quote_fresh=false;
+        assert_eq!(evaluate_entry(&x).action,EntryAction::Watch);
+    }
+    #[test] fn high_exit_impact_prevents_entry() {
+        let mut x=fixture(); x.execution.estimated_exit_impact_pct=Some(12.0);
+        assert_eq!(evaluate_entry(&x).action,EntryAction::Watch);
+    }
+    #[test] fn losing_strategy_is_rejected() {
+        let mut x=fixture(); x.strategy_cohort=Some(TraderCohort::Losing);
+        assert_eq!(evaluate_entry(&x).action,EntryAction::Reject);
+    }
+    #[test] fn unproven_strategy_never_enters() {
+        let mut x=fixture(); x.strategy_cohort=Some(TraderCohort::Unproven);
+        assert_eq!(evaluate_entry(&x).action,EntryAction::Watch);
+    }
+    #[test] fn account_risk_over_one_percent_rejects() {
+        let mut x=fixture(); x.account.risk_fraction=0.02;
+        assert_eq!(evaluate_entry(&x).action,EntryAction::Reject);
+    }
+    #[test] fn bullish_pattern_without_volume_is_watch_only() {
+        let mut x=fixture(); x.candles.last_mut().unwrap().volume=11.0;
+        assert_eq!(evaluate_entry(&x).action,EntryAction::Watch);
+    }
+    #[test] fn missing_critical_launch_fields_reject() {
+        let mut x=fixture(); x.behaviour.creator_bundle_supply_pct=None;
+        assert_eq!(evaluate_entry(&x).action,EntryAction::Reject);
+    }
+}
