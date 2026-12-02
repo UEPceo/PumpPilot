@@ -785,7 +785,8 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
     return web.json_response({
         "mint": mint, "window_seconds": window_seconds, "pairs": pairs,
         "top_wallets": [{
-            "wallet": row["actor_wallet"], "quote_mint": row["quote_mint"],\n            "quote_decimals": row["quote_decimals"], "gross_quote_raw": row["gross_quote_raw"],
+            "wallet": row["actor_wallet"], "quote_mint": row["quote_mint"],
+            "quote_decimals": row["quote_decimals"], "gross_quote_raw": row["gross_quote_raw"],
             "buy_quote_raw": row["buy_quote_raw"], "sell_quote_raw": row["sell_quote_raw"],
             "event_count": int(row["event_count"]),
             "identity_semantics": "wallet_address_not_proven_beneficial_owner",
