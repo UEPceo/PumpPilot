@@ -778,6 +778,8 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
             "provider_event_quorum", "provider_backfill_cursor", "provider_backfill_progress",
         )
         val tables = root.getJSONObject("tables")
+        val tableKeys = tables.keys()
+        while (tableKeys.hasNext()) require(tableKeys.next() in allowed) { "Unexpected table in backup" }
         val prepared = linkedMapOf<String, List<org.json.JSONObject>>()
         var totalRows = 0
         for (table in allowed) {
