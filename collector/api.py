@@ -626,6 +626,65 @@ async def internal_market_context(request: web.Request) -> web.Response:
             "automatic_exit_allowed": False},
     })
 
+async def internal_wallet_capital_rotation(request: web.Request) -> web.Response:
+    """Trace one wallet's observed quote-denominated rotation across tokens."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    wallet = request.match_info.get("wallet", "")
+    if not 32 <= len(wallet) <= 64 or any(
+        char not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        for char in wallet
+    ):
+        raise web.HTTPBadRequest(text="wallet must be a base58 public key")
+    try:
+        window_seconds = int(request.query.get("window_seconds", "3600"))
+    except ValueError:
+        raise web.HTTPBadRequest(text="window_seconds must be an integer")
+    if window_seconds not in {300, 900, 3600, 21600, 86400}:
+        raise web.HTTPBadRequest(text="window_seconds must be 300,900,3600,21600,86400")
+    async with request.app[POOL_KEY].acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT f.token_mint,f.quote_mint,f.quote_decimals,
+                      COALESCE(SUM(f.quote_amount_raw) FILTER (
+                        WHERE f.direction='inflow_to_token'),0)::text AS buy_quote_raw,
+                      COALESCE(SUM(f.quote_amount_raw) FILTER (
+                        WHERE f.direction='outflow_from_token'),0)::text AS sell_quote_raw,
+                      COUNT(*) AS reconciled_events,
+                      MIN(f.observed_at) AS first_observed_at,
+                      MAX(f.observed_at) AS last_observed_at
+               FROM collector_capital_flow_events f
+               WHERE f.actor_wallet=$1
+                 AND f.attribution_status='single_swap_quote_reconciled'
+                 AND f.observed_at >= now()-($2::int * interval '1 second')
+                 AND f.observed_at <= now()
+                 AND (SELECT COUNT(DISTINCT s.provider_id)
+                      FROM collector_decoded_event_sources s
+                      WHERE s.signature=f.signature AND s.event_index=f.event_index
+                        AND s.program_id=f.program_id)=2
+               GROUP BY f.token_mint,f.quote_mint,f.quote_decimals
+               ORDER BY MAX(f.observed_at) DESC LIMIT 100""",
+            wallet, window_seconds,
+        )
+    return web.json_response({
+        "wallet": wallet,
+        "window_seconds": window_seconds,
+        "token_flows": [{
+            "token_mint": row["token_mint"],
+            "quote_mint": row["quote_mint"],
+            "quote_decimals": row["quote_decimals"],
+            "buy_quote_raw": row["buy_quote_raw"],
+            "sell_quote_raw": row["sell_quote_raw"],
+            "net_quote_raw": str(int(row["buy_quote_raw"])-int(row["sell_quote_raw"])),
+            "reconciled_events": int(row["reconciled_events"]),
+            "first_observed_at": _json_time(row["first_observed_at"]),
+            "last_observed_at": _json_time(row["last_observed_at"]),
+        } for row in rows],
+        "interpretation": "observed_wallet_activity_not_beneficial_owner_identity_or_wallet_intent",
+        "only_dual_provider_single_swap_quote_reconciled_events": True,
+        "native_sol_lamport_deltas_used_as_swap_notional": False,
+    })
+
+
 async def internal_capital_flows(request: web.Request) -> web.Response:
     """HMAC-authenticated capital-flow aggregates; only single-swap quote evidence counts as notional."""
     raw = await request.read()
@@ -1544,6 +1603,7 @@ def create_app(
     app.router.add_get("/v1/market/flow", market_flow_observation)
     app.router.add_get("/internal/v1/market/{mint}/context", internal_market_context)
     app.router.add_get("/internal/v1/market/{mint}/capital-flows", internal_capital_flows)
+    app.router.add_get("/internal/v1/wallet/{wallet}/capital-rotation", internal_wallet_capital_rotation)
     app.router.add_get("/internal/v1/market/{mint}/ohlcv", internal_ohlcv_candles)
     app.router.add_get("/v1/graph/stream", graph_stream)
     app.router.add_post("/internal/v1/paper/observation", internal_strategy_observation)
