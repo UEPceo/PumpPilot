@@ -26,6 +26,7 @@ class SolanaReadOnlyFeed(
 ) : AutoCloseable {
     private val appContext = context.applicationContext
     private val eventStore = LocalRuntimeStore(appContext)
+    private val eventStoreLock = Any()
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -80,18 +81,21 @@ class SolanaReadOnlyFeed(
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val observation = parseLogNotification(text) ?: return
-                if (closed.get()) return
-                eventStore.insertObservedEvent(
-                    ObservedEvent(
-                        providerId = provider.id,
-                        signature = observation.signature,
-                        eventIndex = 0,
-                        slot = observation.slot,
-                        observedAtMs = System.currentTimeMillis(),
-                        eventType = "pumpfun_program_log",
-                        payload = observation.rawJson,
-                    ),
-                )
+                synchronized(eventStoreLock) {
+                    if (!closed.get()) {
+                        eventStore.insertObservedEvent(
+                            ObservedEvent(
+                                providerId = provider.id,
+                                signature = observation.signature,
+                                eventIndex = 0,
+                                slot = observation.slot,
+                                observedAtMs = System.currentTimeMillis(),
+                                eventType = "pumpfun_program_log",
+                                payload = observation.rawJson,
+                            ),
+                        )
+                    }
+                }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -160,6 +164,7 @@ class SolanaReadOnlyFeed(
     }
 
     private fun reportHealth() {
+        if (closed.get()) return
         val online = providers.count { it.connected }
         val slots = providers.mapNotNull { it.rpcSlot }
         val slotSpread = if (slots.size == 2) kotlin.math.abs(slots[0] - slots[1]) else null
@@ -179,11 +184,11 @@ class SolanaReadOnlyFeed(
             it.connected = false
         }
         scheduler.shutdownNow()
-        eventStore.close()
         client.dispatcher.cancelAll()
         rpcClient.dispatcher.cancelAll()
         client.connectionPool.evictAll()
         rpcClient.connectionPool.evictAll()
+        synchronized(eventStoreLock) { eventStore.close() }
         onStatus("Feed Solana detenido")
     }
 
