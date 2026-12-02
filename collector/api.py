@@ -833,7 +833,6 @@ async def internal_strategy_observation(request: web.Request) -> web.Response:
                     and existing["stages_passed"] == stages_passed and existing["stages_total"] == stages_total
                     and stored_reasons == reasons and stored_evidence == evidence
                     and existing["engine_version"] == engine_version
-                    and existing["observed_at_ms"] == observed_at_ms
                 )
                 if not same:
                     raise web.HTTPConflict(text="strategy_observation_idempotency_conflict")
