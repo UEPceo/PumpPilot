@@ -112,7 +112,7 @@ async def claim_tokens(pool: asyncpg.Pool) -> list[str]:
             await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984209)
             rows = await conn.fetch(
                 """WITH candidates AS (
-                     SELECT e.mint, max(e.observed_at) AS last_seen
+                     SELECT e.mint, max(COALESCE(e.observed_at,e.received_at)) AS last_seen
                      FROM collector_decoded_events e
                      WHERE e.relation IN ('created','bought','sold')
                      GROUP BY e.mint
@@ -194,9 +194,9 @@ async def run() -> None:
             while True:
                 mints = await claim_tokens(pool)
                 if mints:
-                    observed_at = datetime.now(timezone.utc)
                     try:
                         pairs = await fetch_pairs(session, mints)
+                        observed_at = datetime.now(timezone.utc)
                         inserted = await persist_batch(pool, mints, pairs, observed_at)
                         LOG.info("market snapshot batch tokens=%d pairs=%d", len(mints), inserted)
                     except asyncio.CancelledError:
