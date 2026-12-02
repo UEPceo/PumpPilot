@@ -1,0 +1,196 @@
+"""Autonomous candidate discovery and conservative preselection queue.
+
+The queue is informational only: it cannot authorize an entry. Full Rust StrategyInput
+construction and execution-readiness validation remain separate mandatory gates.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from datetime import datetime, timezone
+
+LOG = logging.getLogger("pumppilot.candidate_discovery")
+DISCOVERY_INTERVAL_SECONDS = 10
+CANDIDATE_LOOKBACK_MINUTES = 10
+
+
+def assess_candidate(row: dict) -> dict:
+    missing = []
+    score = 0
+    age = row.get("market_data_age_ms")
+    if age is None or age > 30_000 or row.get("price_usd") is None or row.get("liquidity_usd") is None:
+        missing.append("fresh_market_snapshot")
+    else:
+        score += 20
+    if int(row.get("dual_provider_flow_events") or 0) < 8:
+        missing.append("dual_provider_reconciled_flow")
+    else:
+        score += 25
+    if int(row.get("unique_buyers_5m") or 0) < 3:
+        missing.append("minimum_unique_buyers")
+    else:
+        score += 10
+    if int(row.get("candles_1m_count") or 0) < 20:
+        missing.append("one_minute_candle_history")
+    else:
+        score += 15
+    if row.get("launch_completeness") != "complete":
+        missing.append("complete_launch_metadata")
+    else:
+        score += 10
+    if row.get("checkpoint_completeness") != "complete":
+        missing.append("complete_launch_risk_checkpoint")
+    else:
+        score += 10
+    if row.get("sell_quote_available") is not True:
+        missing.append("executable_size_specific_sell_quote")
+    elif (row.get("sell_quote_age_ms") is None or row["sell_quote_age_ms"] > 3000
+          or row.get("sell_depth_to_position_ratio") is None
+          or row["sell_depth_to_position_ratio"] < 2
+          or row.get("sell_price_impact_pct") is None
+          or row["sell_price_impact_pct"] > 5):
+        missing.append("fresh_exit_quote_depth_and_impact")
+    else:
+        score += 10
+    # Deliberately never set ready: the complete seven-stage Rust StrategyInput
+    # builder is not yet connected to this collector-side candidate queue.
+    missing.append("rust_strategy_input_adapter")
+    return {
+        "candidate_state": "awaiting_engine_input" if score >= 70 and len(missing) == 1 else "awaiting_evidence",
+        "preselection_score": min(100, score),
+        "missing_evidence": missing,
+        "strategy_input_ready": False,
+        "entry_authorized": False,
+    }
+
+
+async def discover_candidates(pool, *, limit: int = 100) -> int:
+    if not 1 <= limit <= 500:
+        raise ValueError("candidate_discovery_limit_out_of_range")
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """WITH recent AS (
+                 SELECT mint,max(COALESCE(observed_at,received_at)) AS last_seen,
+                        max(slot) AS last_slot
+                 FROM collector_decoded_events
+                 WHERE received_at >= now()-($1::int*interval '1 minute')
+                 GROUP BY mint
+               ),
+               market AS (
+                 SELECT DISTINCT ON (token_mint) token_mint,snapshot_id,price_usd,
+                        liquidity_usd,observed_at
+                 FROM collector_market_snapshots
+                 WHERE target_is_base=TRUE
+                 ORDER BY token_mint,observed_at DESC,snapshot_id DESC
+               ),
+               flow AS (
+                 SELECT e.token_mint,count(*) AS event_count,
+                        count(DISTINCT e.actor_wallet) FILTER (WHERE e.direction='inflow_to_token') AS buyers,
+                        count(DISTINCT e.actor_wallet) FILTER (WHERE e.direction='outflow_from_token') AS sellers
+                 FROM collector_capital_flow_events e
+                 JOIN LATERAL (
+                   SELECT count(DISTINCT s.provider_id) AS providers
+                   FROM collector_decoded_event_sources s
+                   WHERE s.signature=e.signature AND s.event_index=e.event_index
+                     AND s.program_id=e.program_id
+                 ) src ON src.providers>=2
+                 WHERE e.attribution_status='single_swap_quote_reconciled'
+                   AND e.observed_at >= now()-interval '5 minutes'
+                 GROUP BY e.token_mint
+               ),
+               candles AS (
+                 SELECT token_mint,count(*) AS candle_count
+                 FROM collector_ohlcv_candles
+                 WHERE timeframe_seconds=60 AND candle_opened_at >= now()-interval '30 minutes'
+                 GROUP BY token_mint
+               ),
+               checkpoints AS (
+                 SELECT DISTINCT ON (mint) mint,completeness,sell_quote_available,
+                        sell_quote_age_ms,sell_depth_to_position_ratio,sell_price_impact_pct
+                 FROM launch_checkpoints
+                 ORDER BY mint,captured_at DESC,checkpoint_name DESC
+               )
+               SELECT r.mint,r.last_seen,r.last_slot,
+                      m.snapshot_id,m.price_usd::text,m.liquidity_usd::text,
+                      CASE WHEN m.observed_at IS NULL THEN NULL
+                           ELSE (EXTRACT(EPOCH FROM (now()-m.observed_at))*1000)::BIGINT END AS market_data_age_ms,
+                      COALESCE(f.event_count,0) AS dual_provider_flow_events,
+                      COALESCE(f.buyers,0) AS unique_buyers_5m,
+                      COALESCE(f.sellers,0) AS unique_sellers_5m,
+                      COALESCE(c.candle_count,0) AS candles_1m_count,
+                      COALESCE(t.completeness,'partial') AS launch_completeness,
+                      COALESCE(k.completeness,'partial') AS checkpoint_completeness,
+                      k.sell_quote_available,k.sell_quote_age_ms,
+                      k.sell_depth_to_position_ratio,k.sell_price_impact_pct
+               FROM recent r
+               LEFT JOIN market m ON m.token_mint=r.mint
+               LEFT JOIN flow f ON f.token_mint=r.mint
+               LEFT JOIN candles c ON c.token_mint=r.mint
+               LEFT JOIN token_launches t ON t.mint=r.mint
+               LEFT JOIN checkpoints k ON k.mint=r.mint
+               ORDER BY r.last_seen DESC LIMIT $2""",
+            CANDIDATE_LOOKBACK_MINUTES, limit,
+        )
+        count = 0
+        async with conn.transaction():
+            for source in rows:
+                row = dict(source)
+                readiness = assess_candidate(row)
+                await conn.execute(
+                    """INSERT INTO paper_candidate_queue
+                       (mint,last_seen_at,last_event_slot,latest_market_snapshot_id,
+                        candidate_state,preselection_score,dual_provider_flow_events,
+                        unique_buyers_5m,unique_sellers_5m,candles_1m_count,market_data_age_ms,
+                        missing_evidence,readiness_evidence,strategy_input_ready,entry_authorized)
+                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,FALSE,FALSE)
+                       ON CONFLICT(mint) DO UPDATE SET
+                         last_seen_at=EXCLUDED.last_seen_at,last_event_slot=EXCLUDED.last_event_slot,
+                         latest_market_snapshot_id=EXCLUDED.latest_market_snapshot_id,
+                         candidate_state=EXCLUDED.candidate_state,
+                         preselection_score=EXCLUDED.preselection_score,
+                         dual_provider_flow_events=EXCLUDED.dual_provider_flow_events,
+                         unique_buyers_5m=EXCLUDED.unique_buyers_5m,
+                         unique_sellers_5m=EXCLUDED.unique_sellers_5m,
+                         candles_1m_count=EXCLUDED.candles_1m_count,
+                         market_data_age_ms=EXCLUDED.market_data_age_ms,
+                         missing_evidence=EXCLUDED.missing_evidence,
+                         readiness_evidence=EXCLUDED.readiness_evidence,
+                         strategy_input_ready=FALSE,entry_authorized=FALSE,updated_at=now()""",
+                    row["mint"], row["last_seen"], int(row["last_slot"] or 0),
+                    row["snapshot_id"], readiness["candidate_state"],
+                    readiness["preselection_score"], int(row["dual_provider_flow_events"] or 0),
+                    int(row["unique_buyers_5m"] or 0), int(row["unique_sellers_5m"] or 0),
+                    int(row["candles_1m_count"] or 0), row["market_data_age_ms"],
+                    json.dumps(readiness["missing_evidence"]),
+                    json.dumps({
+                        "price_usd": row["price_usd"], "liquidity_usd": row["liquidity_usd"],
+                        "launch_completeness": row["launch_completeness"],
+                        "checkpoint_completeness": row["checkpoint_completeness"],
+                        "sell_quote_available": row["sell_quote_available"],
+                        "sell_quote_age_ms": row["sell_quote_age_ms"],
+                        "sell_depth_to_position_ratio": row["sell_depth_to_position_ratio"],
+                        "sell_price_impact_pct": row["sell_price_impact_pct"],
+                        "source": "collector_preselection_only",
+                    }),
+                )
+                count += 1
+            await conn.execute(
+                """UPDATE paper_candidate_queue SET candidate_state='expired',updated_at=now()
+                   WHERE last_seen_at < now()-interval '15 minutes'
+                     AND candidate_state<>'expired'"""
+            )
+        return count
+
+
+async def discovery_loop(pool) -> None:
+    while True:
+        try:
+            count = await discover_candidates(pool)
+            if count:
+                LOG.info("candidate_discovery_refresh_count=%s", count)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOG.exception("candidate_discovery_failed error_type=%s", type(exc).__name__)
+        await asyncio.sleep(DISCOVERY_INTERVAL_SECONDS)
