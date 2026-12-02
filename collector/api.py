@@ -419,6 +419,16 @@ async def _owned_lab_session(pool, session_id: uuid.UUID, device_id: str):
         )
 
 
+
+async def _close_lab_session(pool, session_id: uuid.UUID, device_id: str) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """UPDATE lab_sessions SET ended_at=COALESCE(ended_at,now())
+               WHERE session_id=$1 AND app_instance_id=$2""",
+            session_id, device_id,
+        )
+
+
 async def lab_events_socket(request: web.Request) -> web.StreamResponse:
     claims = await authenticate(request, "lab:write")
     try:
@@ -509,14 +519,19 @@ async def lab_events_socket(request: web.Request) -> web.StreamResponse:
             elif message.type == WSMsgType.ERROR:
                 break
     finally:
-        # Always close the server-side consented session, including task cancellation,
-        # client disconnect, auth expiry and malformed websocket termination.
-        async with request.app[POOL_KEY].acquire() as conn:
-            await conn.execute(
-                """UPDATE lab_sessions SET ended_at=COALESCE(ended_at,now())
-                   WHERE session_id=$1 AND app_instance_id=$2""",
-                session_id, claims["sub"],
-            )
+        # The HTTP server may cancel this handler as the peer disconnects. Run
+        # cleanup in its own task and shield it so cancellation cannot interrupt
+        # the database update halfway through.
+        cleanup_task = asyncio.create_task(
+            _close_lab_session(request.app[POOL_KEY], session_id, claims["sub"])
+        )
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            try:
+                await cleanup_task
+            finally:
+                raise
     return ws
 
 
