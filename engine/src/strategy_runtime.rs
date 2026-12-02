@@ -73,7 +73,8 @@ impl AdaptiveNetEdgeRuntime {
             decision.reasons.push("indicator_history_missing_or_invalid");
             return decision;
         };
-        let assessment = self.indicator_learner.assess(key, &indicators.values);
+        let indicator_key = SetupKey { regime: indicators.regime as u8, setup: key.setup };
+        let assessment = self.indicator_learner.assess(indicator_key, &indicators.values);
         if assessment.allow_validated {
             decision.reasons.push("indicator_model_positive_net_edge");
         } else if assessment.research_only {
@@ -239,7 +240,8 @@ impl AdaptiveNetEdgeRuntime {
             crate::indicator_intelligence::IndicatorRegime::Distribution => MarketRegime::Distribution,
             crate::indicator_intelligence::IndicatorRegime::HighVolatility => MarketRegime::HighVolatility,
         };
-        let assessment = self.indicator_learner.assess(key, &indicators.values);
+        let indicator_key = SetupKey { regime: indicators.regime as u8, setup: key.setup };
+        let assessment = self.indicator_learner.assess(indicator_key, &indicators.values);
         match indicators.alignment {
             crate::indicator_intelligence::IndicatorAlignment::Bearish => {
                 decision.actions.push(PositionAction::FreezeNewEntries);
