@@ -116,6 +116,33 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.05)
         self.assertIsNotNone(ended_at)
 
+
+    async def test_client_disconnect_ends_consented_lab_session(self):
+        _, paired = await self.pair_device()
+        headers = {"Authorization": "Bearer " + paired["access_token"]}
+        created = await self.client.post(
+            "/v1/lab/sessions",
+            json={"mode": "synthetic", "build_version": "test", "consented_to_share": True},
+            headers=headers,
+        )
+        self.assertEqual(created.status, 201)
+        session_id = (await created.json())["session_id"]
+        ws = await self.client.ws_connect(
+            "/v1/lab/sessions/" + session_id + "/ws", headers=headers
+        )
+        await ws.close()
+        ended_at = None
+        for _ in range(60):
+            async with self.pool.acquire() as conn:
+                ended_at = await conn.fetchval(
+                    "SELECT ended_at FROM lab_sessions WHERE session_id=$1",
+                    uuid.UUID(session_id),
+                )
+            if ended_at is not None:
+                break
+            await asyncio.sleep(0.05)
+        self.assertIsNotNone(ended_at)
+
     async def test_graph_cursor_cannot_skip_an_uncommitted_lower_sequence(self):
         signature = "7" * 64
         event = {
