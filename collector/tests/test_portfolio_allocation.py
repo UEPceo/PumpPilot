@@ -60,6 +60,15 @@ class MultiStrategyPortfolioTests(unittest.TestCase):
         self.assertFalse(report["eligible"])
         self.assertIn("rust_edge_optimizer_not_validated", report["reasons"])
 
+    def test_constant_oos_sample_does_not_manufacture_zero_uncertainty(self):
+        report = evaluate(
+            "selective_launch",
+            observation(gross=[0.02] * 300, costs=[0.001] * 300),
+            "Expansion",
+        )
+        self.assertFalse(report["eligible"])
+        self.assertIsNone(report["expectancy_lcb95_net_stressed"])
+
     def test_two_hundred_ninety_nine_oos_trades_are_rejected(self):
         report = evaluate_strategy(
             "momentum_breakout_htf",
