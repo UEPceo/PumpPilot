@@ -402,7 +402,7 @@ def simulate_tier(
         "completed_round_trips": count,
         "data_sufficient": count == transactions and skipped_unresolved_exit_data == 0,
         "skipped_unresolved_exit_data": skipped_unresolved_exit_data,
-        "profitability_gate": "pass" if net_pnl > 0 and profit_factor is not None and profit_factor > D("1.2") else "fail",
+        "profitability_gate": "pass" if count == transactions and skipped_unresolved_exit_data == 0 and net_pnl > 0 and profit_factor is not None and profit_factor > D("1.2") else "fail",
         "starting_balance_usd": str(starting_balance_usd),
         "ending_balance_usd": str(cash),
         "net_pnl_usd": str(net_pnl),
