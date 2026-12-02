@@ -42,17 +42,26 @@ jobs:
       - name: Smoke-test persistent lab supervisor
         working-directory: engine
         run: cargo run --locked --bin lab_daemon -- --interval-seconds 1 --max-cycles 1
-      - name: Execute 10,000 traceable paper transactions
+      - name: Execute 10k, 50k and 100k traceable paper transactions
         working-directory: engine
-        run: cargo run --locked --bin paper_soak -- --transactions 10000 --output paper-soak-trace.jsonl | tee paper-soak-summary.json
-      - name: Publish virtual-lab and paper-soak evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          for n in 10000 50000 100000; do
+            cargo run --locked --release --bin paper_soak -- --transactions "$n" --output "paper-soak-$n.jsonl" | tee "paper-soak-$n-summary.json"
+          done
+      - name: Publish virtual-lab and scaled paper-soak evidence
         uses: actions/upload-artifact@v4
         with:
-          name: pumppilot-virtual-lab-and-10k-paper-soak
+          name: pumppilot-virtual-lab-and-10k-50k-100k-paper-soak
           path: |
             engine/virtual-lab-report.txt
-            engine/paper-soak-trace.jsonl
-            engine/paper-soak-summary.json
+            engine/paper-soak-10000.jsonl
+            engine/paper-soak-10000-summary.json
+            engine/paper-soak-50000.jsonl
+            engine/paper-soak-50000-summary.json
+            engine/paper-soak-100000.jsonl
+            engine/paper-soak-100000-summary.json
           if-no-files-found: error
           retention-days: 30
 
