@@ -297,7 +297,8 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
                         put("account_id", fill.accountId)
                         put("token_mint", fill.tokenMint)
                         put("quantity", quantity.toPlainString())
-                        put("average_entry_price", price.toPlainString())
+                        // Entry cost basis includes the buy-side quote fee.
+                        put("average_entry_price", notional.add(fee).divide(quantity, MathContext.DECIMAL128).stripTrailingZeros().toPlainString())
                         put("status", "OPEN")
                         put("opened_at_ms", fill.observedAtMs)
                         put("updated_at_ms", fill.observedAtMs)
@@ -311,6 +312,7 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
                     val combinedQuantity = oldQuantity.add(quantity)
                     val weightedPrice = oldQuantity.multiply(BigDecimal(existing.averageEntryPrice))
                         .add(notional)
+                        .add(fee)
                         .divide(combinedQuantity, MathContext.DECIMAL128)
                     val values = ContentValues().apply {
                         put("quantity", combinedQuantity.toPlainString())
@@ -380,26 +382,6 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
         } finally {
             db.endTransaction()
         }
-    }
-
-    /** Fill IDs are idempotency keys; a repeated fill is ignored. */
-    @Synchronized
-    fun insertPaperFill(fill: PaperFill): Boolean {
-        val values = ContentValues().apply {
-            put("fill_id", fill.fillId)
-            put("account_id", fill.accountId)
-            put("position_id", fill.positionId)
-            put("token_mint", fill.tokenMint)
-            put("side", fill.side)
-            put("quantity", fill.quantity)
-            put("price", fill.price)
-            put("fee_quote", fill.feeQuote)
-            put("slippage_bps", fill.slippageBps)
-            put("observed_at_ms", fill.observedAtMs)
-        }
-        return writableDatabase.insertWithOnConflict(
-            "paper_fills", null, values, SQLiteDatabase.CONFLICT_IGNORE,
-        ) != -1L
     }
 
     @Synchronized
