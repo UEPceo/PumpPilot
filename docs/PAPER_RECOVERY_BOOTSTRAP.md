@@ -30,7 +30,7 @@ The caller/supervisor must invoke startup restoration before starting its paper 
 
 Adaptive entries now attach `adaptive_edge.regime` and `adaptive_edge.setup` to immutable decision evidence. When a position closes, the collector derives its net return from the reconciled realized PnL divided by the sum of buy fills plus entry fees, then inserts one row into `paper_edge_outcomes` (unique by position ID). The collector does not accept a client-supplied return label. The outcome is created in the same PostgreSQL transaction as the final sell fill.
 
-The authenticated `GET /internal/v1/paper/accounts/{account_id}/edge-history?offset=0&limit=500` endpoint verifies the complete account fill ledger before returning a bounded page. The Rust client validates source/reconciliation markers, pagination consistency, setup/regime ranges, finite net returns, timestamps and duplicate position IDs. The runtime rebuilds a replacement learner from every page and only swaps it into service after the complete history is read successfully.
+The authenticated `GET /internal/v1/paper/accounts/{account_id}/edge-history?offset=0&limit=500` endpoint returns bounded pages from the immutable outcomes table using a monotonic outcome cursor. The Rust client validates source/reconciliation markers, pagination consistency, setup/regime ranges, finite net returns, timestamps and duplicate position IDs. Startup first performs full position/fill reconciliation, then rebuilds a replacement learner from every page before readiness. Subsequent cycles reconcile the complete position/fill snapshot and fetch only newly committed outcomes.
 
 ## Persistent supervisor
 
@@ -45,6 +45,6 @@ Start with:
 Inspect:
 `docker compose -f docker-compose.collector.yml --profile paper-runtime logs -f paper-runtime`
 
-Startup restores positions and learner history before emitting ready. Every cycle reconciles the in-memory book against PostgreSQL and reloads the complete closed-trade history. Any transport, reconciliation or history failure freezes the local book and writes a durable account pause/freeze plus an audit row in `paper_integrity_events`. The latch survives process restart and must be cleared only by a separate explicit operator recovery procedure.
+Startup restores positions and learner history before emitting ready. Every cycle reconciles the in-memory book against PostgreSQL and incrementally fetches only newly committed closed-trade outcomes. Any transport, reconciliation or history failure freezes the local book and writes a durable account pause/freeze plus an audit row in `paper_integrity_events`. The latch survives process restart and must be cleared only by a separate explicit operator recovery procedure.
 
 **Execution boundary:** the supervisor currently has no market-data/quote adapter. It is a persistent recovery, learning and integrity process and deliberately does not open or close positions. It does not claim continuous autonomous trading. New paper entries must use `PaperBook::open_adaptive` or `open_adaptive_persisted`; raw open methods are crate-private, while the separate synthetic benchmark path only accepts clearly labeled synthetic fixtures.
