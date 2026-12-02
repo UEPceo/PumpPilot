@@ -358,10 +358,16 @@ async def freeze_paper_account(pool, account_id: UUID, reason: str) -> None:
     if not isinstance(reason, str) or not 1 <= len(reason) <= 160:
         raise ValueError("invalid_freeze_reason")
     async with pool.acquire() as conn:
-        result = await conn.execute(
-            """UPDATE paper_accounts SET paused=TRUE,entries_frozen=TRUE
-               WHERE account_id=$1""",
-            account_id,
-        )
-    if result.endswith(" 0"):
-        raise PaperAccountUnavailable("paper_account_unavailable")
+        async with conn.transaction():
+            result = await conn.execute(
+                """UPDATE paper_accounts SET paused=TRUE,entries_frozen=TRUE
+                   WHERE account_id=$1""",
+                account_id,
+            )
+            if result.endswith(" 0"):
+                raise PaperAccountUnavailable("paper_account_unavailable")
+            await conn.execute(
+                """INSERT INTO paper_integrity_events(account_id,event_type,reason)
+                   VALUES($1,'supervisor_freeze',$2)""",
+                account_id, reason,
+            )
