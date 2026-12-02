@@ -314,6 +314,45 @@ async def graph_stream(request: web.Request) -> web.StreamResponse:
 
 
 
+async def wallet_funding_paths(request: web.Request) -> web.Response:
+    """Return bounded, dual-provider-confirmed direct transfer paths for a wallet."""
+    await authenticate(request, "wallet:read")
+    wallet = request.query.get("wallet", "")
+    if not 32 <= len(wallet) <= 64 or any(
+        char not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        for char in wallet
+    ):
+        raise web.HTTPBadRequest(text="wallet must be a base58 public key")
+    try:
+        max_hops = int(request.query.get("max_hops", "3"))
+        max_age_seconds = int(request.query.get("max_age_seconds", "3600"))
+    except ValueError:
+        raise web.HTTPBadRequest(text="invalid funding path bounds")
+    if not 1 <= max_hops <= 5 or not 1 <= max_age_seconds <= 86400:
+        raise web.HTTPBadRequest(text="funding path bounds out of range")
+    async with request.app[POOL_KEY].acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT source_wallet,destination_wallet,asset_mint,amount_raw::text AS amount_raw,
+                      decimals,transfer_kind,observed_at,evidence_status
+               FROM collector_wallet_funding_links
+               WHERE provider_agreement_count=2
+                 AND observed_at >= now()-($1::int * interval '1 second')
+                 AND observed_at <= now()
+                 AND (source_wallet=$2 OR destination_wallet=$2)
+               ORDER BY observed_at DESC LIMIT 1000""",
+            max_age_seconds, wallet,
+        )
+    from .onchain_flows import trace_funding_paths
+    transfers = [dict(row) for row in rows]
+    result = trace_funding_paths(transfers, wallet, max_hops=max_hops,
+                                 max_age_seconds=max_age_seconds)
+    return web.json_response({
+        **result,
+        "provider_agreement_required": 2,
+        "interpretation": "observed_direct_transfers_not_proven_common_ownership_or_source_of_wealth",
+    })
+
+
 async def wallet_balance_ledger(request: web.Request) -> web.Response:
     """Expose raw observed balance deltas; never aggregate them into realized PnL."""
     claims = await authenticate(request, "wallet:read")
@@ -599,6 +638,34 @@ async def internal_market_context(request: web.Request) -> web.Response:
                FROM evidence""",
             mint,
         )
+        flow_metrics = await conn.fetchrow(
+            """WITH valid AS (
+                 SELECT f.* FROM collector_capital_flow_events f
+                 WHERE f.token_mint=$1 AND f.attribution_status='single_swap_quote_reconciled'
+                   AND f.observed_at >= now()-interval '5 minutes' AND f.observed_at <= now()
+                   AND (SELECT COUNT(DISTINCT s.provider_id) FROM collector_decoded_event_sources s
+                        WHERE s.signature=f.signature AND s.event_index=f.event_index
+                          AND s.program_id=f.program_id)=2
+               ), pair AS (
+                 SELECT quote_mint,quote_decimals,
+                        COALESCE(SUM(quote_amount_raw) FILTER (WHERE direction='inflow_to_token'),0) AS buys,
+                        COALESCE(SUM(quote_amount_raw) FILTER (WHERE direction='outflow_from_token'),0) AS sells
+                 FROM valid GROUP BY quote_mint,quote_decimals
+                 ORDER BY COALESCE(SUM(quote_amount_raw),0) DESC LIMIT 1
+               ), wallets AS (
+                 SELECT v.actor_wallet,SUM(v.quote_amount_raw) AS gross
+                 FROM valid v JOIN pair p USING(quote_mint,quote_decimals)
+                 GROUP BY v.actor_wallet
+               )
+               SELECT p.quote_mint,p.quote_decimals,p.buys::text AS buy_quote_raw,
+                      p.sells::text AS sell_quote_raw,
+                      CASE WHEN p.buys+p.sells=0 THEN NULL
+                           ELSE ((p.buys-p.sells)*100.0/(p.buys+p.sells))::text END AS net_flow_ratio_pct,
+                      CASE WHEN p.buys+p.sells=0 THEN NULL
+                           ELSE ((SELECT MAX(gross) FROM wallets)*100.0/(p.buys+p.sells))::text END AS top_wallet_share_pct
+               FROM pair p"""
+            , mint,
+        )
     now = datetime.now(timezone.utc)
     current = rows[0] if rows else None
     previous = rows[1] if len(rows) > 1 else None
@@ -677,6 +744,18 @@ async def internal_market_context(request: web.Request) -> web.Response:
         "onchain_provider_agreement_coverage_pct": (
             flow_provider_coverage
             if flow_provider_coverage is not None else None
+        ),
+        "onchain_provider_agreement_coverage_pct": (
+            flow_provider_coverage
+            if flow_provider_coverage is not None else None
+        ),
+        "onchain_net_flow_ratio_pct": (
+            float(flow_metrics["net_flow_ratio_pct"])
+            if flow_metrics and flow_metrics["net_flow_ratio_pct"] is not None else None
+        ),
+        "onchain_top_wallet_share_pct": (
+            float(flow_metrics["top_wallet_share_pct"])
+            if flow_metrics and flow_metrics["top_wallet_share_pct"] is not None else None
         ),
         "sell_quote_fresh": False,
         "limitations": {"single_market_context_source": True, "ohlcv_available": False,
@@ -1659,6 +1738,7 @@ def create_app(
     app.router.add_get("/v1/graph/cursor", graph_cursor)
     app.router.add_get("/v1/graph/neighborhood", graph_neighborhood)
     app.router.add_get("/v1/wallet/balance-ledger", wallet_balance_ledger)
+    app.router.add_get("/v1/wallet/funding-paths", wallet_funding_paths)
     app.router.add_get("/v1/market/flow", market_flow_observation)
     app.router.add_get("/internal/v1/market/{mint}/context", internal_market_context)
     app.router.add_get("/internal/v1/market/{mint}/capital-flows", internal_capital_flows)
