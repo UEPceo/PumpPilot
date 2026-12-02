@@ -152,6 +152,18 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_provider_quorum_updated ON provider_event_quorum(updated_at_ms)")
         db.execSQL(
+            """CREATE TABLE IF NOT EXISTS provider_backfill_progress (
+                provider_id TEXT NOT NULL,
+                program_id TEXT NOT NULL,
+                target_signature TEXT NOT NULL,
+                before_signature TEXT,
+                newest_signature TEXT,
+                newest_slot INTEGER,
+                updated_at_ms INTEGER NOT NULL,
+                PRIMARY KEY(provider_id, program_id)
+            )""".trimIndent(),
+        )
+        db.execSQL(
             """CREATE TABLE IF NOT EXISTS provider_backfill_cursor (
                 provider_id TEXT NOT NULL,
                 program_id TEXT NOT NULL,
@@ -263,6 +275,52 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
                 "provider_backfill_cursor", null, values, SQLiteDatabase.CONFLICT_REPLACE,
             )
         }
+    }
+
+
+    @Synchronized
+    fun readBackfillProgress(providerId: String, programId: String): BackfillProgress? {
+        readableDatabase.rawQuery(
+            "SELECT target_signature, before_signature, newest_signature, newest_slot FROM provider_backfill_progress WHERE provider_id = ? AND program_id = ?",
+            arrayOf(providerId, programId),
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) return null
+            return BackfillProgress(
+                providerId,
+                programId,
+                cursor.getString(0),
+                if (cursor.isNull(1)) null else cursor.getString(1),
+                if (cursor.isNull(2)) null else cursor.getString(2),
+                if (cursor.isNull(3)) null else cursor.getLong(3),
+            )
+        }
+    }
+
+    @Synchronized
+    fun saveBackfillProgress(progress: BackfillProgress, updatedAtMs: Long) {
+        require(progress.providerId == "primary" || progress.providerId == "secondary")
+        require(progress.programId.isNotBlank() && progress.targetSignature.isNotBlank())
+        val values = ContentValues().apply {
+            put("provider_id", progress.providerId)
+            put("program_id", progress.programId)
+            put("target_signature", progress.targetSignature)
+            put("before_signature", progress.beforeSignature)
+            put("newest_signature", progress.newestSignature)
+            if (progress.newestSlot == null) putNull("newest_slot") else put("newest_slot", progress.newestSlot)
+            put("updated_at_ms", updatedAtMs)
+        }
+        writableDatabase.insertWithOnConflict(
+            "provider_backfill_progress", null, values, SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    @Synchronized
+    fun clearBackfillProgress(providerId: String, programId: String) {
+        writableDatabase.delete(
+            "provider_backfill_progress",
+            "provider_id = ? AND program_id = ?",
+            arrayOf(providerId, programId),
+        )
     }
 
     @Synchronized
@@ -672,3 +730,12 @@ data class StrategyDecision(
 
 data class ProviderQuorumRecord(val signature: String, val primarySlot: Long?, val secondarySlot: Long?, val conflict: Boolean)
 data class BackfillCursor(val providerId: String, val programId: String, val signature: String, val slot: Long)
+
+data class BackfillProgress(
+    val providerId: String,
+    val programId: String,
+    val targetSignature: String,
+    val beforeSignature: String?,
+    val newestSignature: String?,
+    val newestSlot: Long?,
+)
