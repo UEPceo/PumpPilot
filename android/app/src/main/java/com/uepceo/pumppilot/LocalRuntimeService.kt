@@ -9,7 +9,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.IBinder
 
-/** User-started on-device service. M2 currently ingests raw Pump.fun logs only. */
+/** User-started on-device service. Pump/PumpSwap ingestion and decoding remain strictly read-only. */
 class LocalRuntimeService : Service() {
     companion object {
         const val ACTION_START = "com.uepceo.pumppilot.runtime.START"
@@ -45,7 +45,7 @@ class LocalRuntimeService : Service() {
                                 store.setState(LocalRuntimeStore.ACTIVE, health)
                             }
                         }.also { it.start() }
-                        store.setState(LocalRuntimeStore.ACTIVE, "Feed Solana iniciado · Pump.fun · solo lectura")
+                        store.setState(LocalRuntimeStore.ACTIVE, "Feed Solana iniciado · Pump/PumpSwap · solo lectura")
                     }.onFailure { error ->
                         feed?.close()
                         feed = null
@@ -122,7 +122,7 @@ class LocalRuntimeService : Service() {
         )
         return builder.setSmallIcon(android.R.drawable.ic_media_play)
             .setContentTitle("PumpPilot · feed local")
-            .setContentText("Pump.fun · Solana · solo lectura")
+            .setContentText("Pump.fun / PumpSwap · Solana · solo lectura")
             .setContentIntent(openApp)
             .addAction(android.R.drawable.ic_media_pause, "Pausar", pauseIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Detener", stopIntent)

@@ -82,6 +82,7 @@ fn safe_rugpull()->crate::rugpull::RugpullSnapshot {
 }
 fn fixture()->StrategyInput {
     StrategyInput {
+        onchain_graph:crate::strategy::OnchainGraphEvidence{edge_count:4,connected_wallets:3,event_count:12,evidence_count:12,relation_types:3,latest_event_age_ms:Some(250)},
         snapshot:TokenSnapshot{age_seconds:90,liquidity_sol:Some(50.0),market_cap_sol:Some(500.0),
             mint_authority_active:Some(false),freeze_authority_active:Some(false),top10_holder_pct:Some(20.0),
             creator_rug_rate:Some(0.0),buy_sell_ratio:Some(1.5),volume_5m_sol:Some(20.0),

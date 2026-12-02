@@ -23,6 +23,170 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
+
+fn json_field<'a>(object: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{}\":", key);
+    let start = object.find(&needle)? + needle.len();
+    let tail = object[start..].trim_start();
+    if let Some(value) = tail.strip_prefix('"') {
+        let end = value.find('"')?;
+        Some(&value[..end])
+    } else {
+        let end = tail.find(|ch: char| ch == ',' || ch == '}' || ch.is_whitespace()).unwrap_or(tail.len());
+        if end == 0 { None } else { Some(&tail[..end]) }
+    }
+}
+
+fn json_raw_value<'a>(object: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{}\":", key);
+    let start = object.find(&needle)? + needle.len();
+    let tail = object[start..].trim_start();
+    let offset = object.len() - tail.len();
+    let bytes = tail.as_bytes();
+    let first = *bytes.first()?;
+    let end = match first {
+        b'"' => {
+            let mut escaped = false;
+            let mut found = None;
+            for (index, byte) in bytes.iter().enumerate().skip(1) {
+                if escaped { escaped = false; continue; }
+                if *byte == b'\\' { escaped = true; continue; }
+                if *byte == b'"' { found = Some(index + 1); break; }
+            }
+            found?
+        }
+        b'{' | b'[' => {
+            let mut stack = Vec::new();
+            let mut in_string = false;
+            let mut escaped = false;
+            let mut found = None;
+            for (index, byte) in bytes.iter().enumerate() {
+                if in_string {
+                    if escaped { escaped = false; }
+                    else if *byte == b'\\' { escaped = true; }
+                    else if *byte == b'"' { in_string = false; }
+                    continue;
+                }
+                match *byte {
+                    b'"' => in_string = true,
+                    b'{' => stack.push(b'}'),
+                    b'[' => stack.push(b']'),
+                    b'}' | b']' => {
+                        if stack.pop() != Some(*byte) { return None; }
+                        if stack.is_empty() { found = Some(index + 1); break; }
+                    }
+                    _ => {}
+                }
+            }
+            found?
+        }
+        _ => bytes.iter().position(|b| *b == b',' || *b == b'}')?,
+    };
+    Some(&object[offset..offset + end])
+}
+
+fn candidate_objects(body: &str) -> Result<Vec<&str>, String> {
+    let marker = "\"candidates\":[";
+    let start = body.find(marker).ok_or("candidate_queue_missing_array")? + marker.len();
+    let bytes = body.as_bytes();
+    let mut index = start;
+    let mut objects = Vec::new();
+    while index < bytes.len() {
+        match bytes[index] {
+            b']' => return Ok(objects),
+            b' ' | b'\n' | b'\r' | b'\t' | b',' => index += 1,
+            b'{' => {
+                let object_start = index;
+                let mut depth = 0usize;
+                let mut in_string = false;
+                let mut escaped = false;
+                while index < bytes.len() {
+                    let byte = bytes[index];
+                    if in_string {
+                        if escaped { escaped = false; }
+                        else if byte == b'\\' { escaped = true; }
+                        else if byte == b'"' { in_string = false; }
+                    } else {
+                        match byte {
+                            b'"' => in_string = true,
+                            b'{' => depth += 1,
+                            b'}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    index += 1;
+                                    objects.push(&body[object_start..index]);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    index += 1;
+                }
+                if depth != 0 || in_string { return Err("candidate_queue_malformed_object".into()); }
+            }
+            _ => return Err("candidate_queue_invalid_array_item".into()),
+        }
+    }
+    Err("candidate_queue_unterminated_array".into())
+}
+
+fn process_candidate_preselection(
+    client: &PaperLedgerClient, account_id: &str,
+) -> Result<usize, String> {
+    let body = client.candidate_queue(100).map_err(|e| format!("candidate_queue_fetch:{e}"))?;
+    if !body.contains("\"entry_authorization_supported\":false") {
+        return Err("candidate_queue_authorization_contract_violation".into());
+    }
+    let candidates = candidate_objects(&body)?;
+    let mut persisted = 0usize;
+    for object in candidates {
+        let mint = json_field(object, "mint").ok_or("candidate_missing_mint")?;
+        let state = json_field(object, "state").ok_or("candidate_missing_state")?;
+        let score = json_field(object, "preselection_score").ok_or("candidate_missing_score")?
+            .parse::<u8>().map_err(|_| "candidate_invalid_score")?;
+        let flow = json_field(object, "dual_provider_flow_events").ok_or("candidate_missing_flow_count")?
+            .parse::<u32>().map_err(|_| "candidate_invalid_flow_count")?;
+        let buyers = json_field(object, "unique_buyers_5m").ok_or("candidate_missing_buyers")?
+            .parse::<u32>().map_err(|_| "candidate_invalid_buyers")?;
+        let sellers = json_field(object, "unique_sellers_5m").ok_or("candidate_missing_sellers")?
+            .parse::<u32>().map_err(|_| "candidate_invalid_sellers")?;
+        let candles = json_field(object, "candles_1m_count").ok_or("candidate_missing_candles")?
+            .parse::<u32>().map_err(|_| "candidate_invalid_candles")?;
+        let age = match json_field(object, "market_data_age_ms") {
+            Some("null") => None,
+            Some(value) => Some(value.parse::<u64>().map_err(|_| "candidate_invalid_market_age")?),
+            None => return Err("candidate_missing_market_age".into()),
+        };
+        let last_seen = json_field(object, "last_seen_at_ms").ok_or("candidate_missing_last_seen")?
+            .parse::<u64>().map_err(|_| "candidate_invalid_last_seen")?;
+        let readiness_evidence = json_raw_value(object, "readiness_evidence")
+            .filter(|value| value.starts_with('{') && value.ends_with('}'))
+            .ok_or("candidate_missing_readiness_evidence")?;
+        let missing_evidence = json_raw_value(object, "missing_evidence")
+            .filter(|value| value.starts_with('[') && value.ends_with(']'))
+            .ok_or("candidate_missing_evidence_gaps")?;
+        let pumpfun_curve_quote = json_raw_value(object, "pumpfun_curve_quote")
+            .filter(|value| value.starts_with('{') && value.ends_with('}'))
+            .unwrap_or("null");
+        if json_field(object, "strategy_input_ready") != Some("false")
+            || json_field(object, "entry_authorized") != Some("false") {
+            return Err("candidate_authorization_invariant_violation".into());
+        }
+        let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote);
+        let fingerprint_hash = fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+            (hash ^ byte as u64).wrapping_mul(0x100000001b3)
+        });
+        let observation_id = format!("preselect-{:016x}", fingerprint_hash);
+        client.record_candidate_preselection_watch(
+            account_id, mint, &observation_id, state, score, flow, buyers, sellers,
+            candles, age, readiness_evidence, missing_evidence, pumpfun_curve_quote, now_ms(),
+        ).map_err(|e| format!("candidate_watch_persist:{e}"))?;
+        persisted += 1;
+    }
+    Ok(persisted)
+}
+
 fn unhealthy_context() -> MarketContextSnapshot {
     MarketContextSnapshot {
         feed_healthy: false, market_data_fresh: false, price_change_pct: None, liquidity_drop_pct: None,
@@ -30,6 +194,8 @@ fn unhealthy_context() -> MarketContextSnapshot {
         onchain_unique_buyers_30s: 0, onchain_unique_sellers_30s: 0,
         onchain_buyer_change_pct: None, onchain_creator_sold_60s: None, onchain_provider_agreement_coverage_pct: None,
         onchain_net_flow_ratio_pct: None, onchain_top_wallet_share_pct: None,
+        graph_edge_count: 0, graph_connected_wallets: 0, graph_event_count: 0,
+        graph_evidence_count: 0, graph_relation_types: 0, graph_latest_event_age_ms: None,
     }
 }
 
@@ -196,6 +362,39 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn candidate_queue_parser_extracts_objects_with_nested_evidence() {
+        let body = r#"{"entry_authorization_supported":false,"candidates":[{"mint":"11111111111111111111111111111111","state":"awaiting_engine_input","preselection_score":80,"readiness_evidence":{"nested":{"x":1}},"strategy_input_ready":false,"entry_authorized":false,"last_seen_at_ms":123},{"mint":"So11111111111111111111111111111111111111112","state":"blocked","preselection_score":10,"strategy_input_ready":false,"entry_authorized":false,"last_seen_at_ms":456}]}"#;
+        let objects = candidate_objects(body).unwrap();
+        assert_eq!(objects.len(), 2);
+        assert_eq!(json_field(objects[0], "mint"), Some("11111111111111111111111111111111"));
+        assert_eq!(json_field(objects[1], "state"), Some("blocked"));
+    }
+
+    #[test]
+    fn candidate_queue_parser_rejects_malformed_array() {
+        assert!(candidate_objects(r#"{"candidates":[{"mint":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn candidate_evidence_parser_preserves_nested_json_values() {
+        let object = r#"{"readiness_evidence":{"price_usd":"1.25","nested":{"safe":true}},"missing_evidence":["token_controls","sell_quote"]}"#;
+        assert_eq!(
+            json_raw_value(object, "readiness_evidence"),
+            Some(r#"{"price_usd":"1.25","nested":{"safe":true}}"#)
+        );
+        assert_eq!(
+            json_raw_value(object, "missing_evidence"),
+            Some(r#"["token_controls","sell_quote"]"#)
+        );
+    }
+
+    #[test]
+    fn candidate_evidence_parser_rejects_unterminated_json() {
+        let object = r#"{"readiness_evidence":{"nested":[1,2}"#;
+        assert_eq!(json_raw_value(object, "readiness_evidence"), None);
+    }
+
+    #[test]
     fn market_context_fetch_is_deduplicated_and_bounded_parallel() {
         let mints = (0..12).map(|i| format!("mint-{i}")).chain(["mint-1".to_string(), "mint-4".to_string()]).collect::<Vec<_>>();
         let active = AtomicUsize::new(0);
@@ -214,6 +413,9 @@ mod tests {
                 onchain_creator_sold_60s: Some(false),
                 onchain_provider_agreement_coverage_pct: Some(100.0),
                 onchain_net_flow_ratio_pct: Some(15.0), onchain_top_wallet_share_pct: Some(20.0),
+                graph_edge_count: 2, graph_connected_wallets: 2, graph_event_count: 4,
+                graph_evidence_count: 4, graph_relation_types: 2,
+                graph_latest_event_age_ms: Some(100),
             }
         });
         assert_eq!(contexts.len(), 12);
@@ -282,6 +484,38 @@ fn run() -> Result<(), String> {
             continue;
         }
         let reconcile_ms = reconcile_started.elapsed().as_millis();
+
+        // Refresh adaptive learning from newly closed, reconciled ledger outcomes on
+        // every healthy cycle. The runtime validates pagination, ordering and duplicates
+        // before swapping in the updated learner state. A broken history refresh freezes
+        // new entries but does not stop management/reconciliation of existing positions.
+        let learned_outcomes = match runtime.refresh_learner_history(&client, &account_id) {
+            Ok(count) => count,
+            Err(error) => {
+                let _ = client.freeze_account(&account_id, "adaptive_learning_history_refresh_failed");
+                eprintln!("paper_runtime_adaptive_learning_refresh_failed={error}");
+                0
+            }
+        };
+        if learned_outcomes > 0 {
+            println!(
+                "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"adaptive_learning_refreshed\",\"new_closed_outcomes\":{},\"total_closed_outcomes\":{},\"entries_frozen_on_error\":true}}",
+                learned_outcomes, runtime.learner.recorded_count()
+            );
+        }
+
+        let candidate_observations = match process_candidate_preselection(&client, &account_id) {
+            Ok(count) => count,
+            Err(error) => {
+                // Candidate ingestion is advisory only. Existing positions continue to be
+                // managed, but an unavailable queue can never be treated as entry evidence.
+                eprintln!("paper_runtime_candidate_observation_degraded={error}");
+                0
+            }
+        };
+        if candidate_observations > 0 {
+            println!("{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"candidate_preselection_observed\",\"count\":{},\"entry_authorized\":false}}", candidate_observations);
+        }
         let (directives, market_fetch_ms, position_processing_ms) =
             match persist_and_apply_market_directives(&client, &account_id, &mut book, &mut runtime, market_concurrency) {
                 Ok(result) => result,

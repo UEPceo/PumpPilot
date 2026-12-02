@@ -44,6 +44,10 @@ fun LocalRuntimePanel() {
     val snapshot by repository.observeRuntimeState().collectAsState(
         initial = RuntimeSnapshot(LocalRuntimeStore.STOPPED, 0L, "Estado local listo"),
     )
+    val recentEvents by repository.observeRecentEvents(limit = 20).collectAsState(initial = emptyList())
+    val memorySummary by repository.observeMemorySummary().collectAsState(
+        initial = RuntimeMemorySummary(0, 0, 0, 0, 0),
+    )
     DisposableEffect(repository) { onDispose { repository.close() } }
 
     Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = RuntimePanel)) {
@@ -107,11 +111,45 @@ fun LocalRuntimePanel() {
                 ) { Text("ELIMINAR CREDENCIALES") }
             }
             Text(
-                "M2: ingesta de logs crudos del programa Pump.fun desde dos WebSocket. Aún no decodifica transacciones ni ejecuta estrategias, firma o envía operaciones.",
+                "Feed de solo lectura: recibe eventos Pump/PumpSwap, recupera firmas perdidas y decodifica instrucciones compatibles. No firma ni envía operaciones.",
+                color = RuntimeMuted,
+            )
+            Text(NativeEngine.status(), color = if (NativeEngine.status().startsWith("Motor Rust JNI cargado")) RuntimeCyan else RuntimeMuted)
+        }
+    }
+    Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = RuntimePanel)) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("MEMORIA LOCAL · DATOS PERSISTENTES", color = RuntimeCyan)
+            Text(
+                "Aprendizajes: ${memorySummary.learnedRecords} · Decisiones: ${memorySummary.decisions}",
+                color = Color.White,
+            )
+            Text(
+                "Eventos: ${memorySummary.observedEvents} · Paper fills: ${memorySummary.paperFills} · Posiciones abiertas: ${memorySummary.openPositions}",
+                color = RuntimeMuted,
+            )
+            Text(
+                "Estos registros permanecen en el dispositivo. Para sobrevivir a una desinstalación, exporta la copia cifrada en el panel inferior.",
                 color = RuntimeMuted,
             )
         }
     }
+    if (recentEvents.isNotEmpty()) {
+        Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = RuntimePanel)) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("EVIDENCIA LOCAL RECIENTE · ${recentEvents.size}", color = RuntimeCyan)
+                recentEvents.take(6).forEach { event ->
+                    Text(
+                        "${event.eventType} · ${event.providerId} · slot ${event.slot} · ${event.signature.take(12)}…",
+                        color = Color.White,
+                    )
+                }
+            }
+        }
+    } else {
+        Text("Aún no hay eventos locales guardados. Configura los dos RPC e inicia el feed.", color = RuntimeMuted)
+    }
+    PortableLearningMemoryPanel()
 }
 
 private fun sendRuntimeCommand(context: Context, action: String) {

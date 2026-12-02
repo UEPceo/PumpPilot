@@ -2,7 +2,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 use crate::adaptive::{AdaptiveDecision, PositionAction};
-use crate::strategy::{EntryAction, StrategyDecision, StrategyInput};
+use crate::strategy::{EntryAction, OnchainGraphEvidence, StrategyDecision, StrategyInput};
 use crate::edge_optimizer::SetupKey;
 use crate::strategy_runtime::{apply_strategy_health_gate, AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
 use crate::indicator_intelligence::analyze as analyze_indicators;
@@ -244,7 +244,16 @@ impl PaperBook {
             creator_sold_60s: context.onchain_creator_sold_60s,
             price_change_pct: context.price_change_pct,
         };
-        request.decision = runtime.evaluate_entry_with_onchain_flow(input, key, &flow_evidence);
+        let graph_evidence = OnchainGraphEvidence {
+            edge_count: context.graph_edge_count,
+            connected_wallets: context.graph_connected_wallets,
+            event_count: context.graph_event_count,
+            evidence_count: context.graph_evidence_count,
+            relation_types: context.graph_relation_types,
+            latest_event_age_ms: context.graph_latest_event_age_ms,
+        };
+        let strategy_input = input.with_onchain_graph(graph_evidence);
+        request.decision = runtime.evaluate_entry_with_onchain_flow(&strategy_input, key, &flow_evidence);
         // Strategy-quality reports are computed continuously from reconciled closed trades.
         // Critical degradation blocks entries; degraded cohorts receive a 75% size reduction.
         let strategy_health = client.strategy_health_status(account_id).map_err(|error| error.to_string())?;
@@ -260,8 +269,14 @@ impl PaperBook {
         let separator = if trimmed == "{}" { "" } else { "," };
         let indicator_json = analyze_indicators(&input.candles)
             .map(|analysis| analysis.to_json()).unwrap_or_else(|| "null".to_string());
+        let graph_json = format!(
+            "{{\"edge_count\":{},\"connected_wallets\":{},\"event_count\":{},\"evidence_count\":{},\"relation_types\":{},\"latest_event_age_ms\":{}}}",
+            context.graph_edge_count, context.graph_connected_wallets, context.graph_event_count,
+            context.graph_evidence_count, context.graph_relation_types,
+            context.graph_latest_event_age_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+        );
         let onchain_json = format!(
-            "{{\"fresh\":{},\"event_count_5m\":{},\"unique_buyers_30s\":{},\"unique_sellers_30s\":{},\"buyer_change_pct\":{},\"creator_sold_60s\":{},\"provider_coverage_pct\":{},\"net_flow_ratio_pct\":{},\"top_wallet_share_pct\":{},\"price_change_pct\":{}}}",
+            "{{\"fresh\":{},\"event_count_5m\":{},\"unique_buyers_30s\":{},\"unique_sellers_30s\":{},\"buyer_change_pct\":{},\"creator_sold_60s\":{},\"provider_coverage_pct\":{},\"net_flow_ratio_pct\":{},\"top_wallet_share_pct\":{},\"price_change_pct\":{},\"graph\":{}}}",
             context.onchain_evidence_fresh, context.onchain_event_count_5m,
             context.onchain_unique_buyers_30s, context.onchain_unique_sellers_30s,
             optional_number_json(context.onchain_buyer_change_pct),
@@ -269,7 +284,7 @@ impl PaperBook {
             optional_number_json(context.onchain_provider_agreement_coverage_pct),
             optional_number_json(context.onchain_net_flow_ratio_pct),
             optional_number_json(context.onchain_top_wallet_share_pct),
-            optional_number_json(context.price_change_pct),
+            optional_number_json(context.price_change_pct), graph_json,
         );
         let enriched_evidence = format!(
             "{}{},\"adaptive_edge\":{{\"regime\":{},\"setup\":{}}},\"indicator_intelligence\":{},\"onchain_intelligence\":{}",

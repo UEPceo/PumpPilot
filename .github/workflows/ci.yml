@@ -16,6 +16,15 @@ permissions:
   contents: read
 
 jobs:
+  deployment-config:
+    name: Validate VPS Compose configuration
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate deployment Compose model
+        run: docker compose --env-file deployment/.env.example -f deployment/docker-compose.yml config --quiet
+
   engine-tests:
     name: Rust engine tests
     runs-on: ubuntu-latest
@@ -90,10 +99,20 @@ jobs:
           cache: gradle
       - uses: android-actions/setup-android@v3
         with:
-          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018'
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+      - name: Configure Android NDK
+        run: echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> $GITHUB_ENV
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Build Rust engine for Android ABIs
+        working-directory: engine
+        run: cargo ndk -t arm64-v8a -t armeabi-v7a -o ../android/app/src/main/jniLibs build --release
       - name: Run Android unit tests and assemble APK
         working-directory: android
         run: gradle --no-daemon --stacktrace testDebugUnitTest assembleDebug

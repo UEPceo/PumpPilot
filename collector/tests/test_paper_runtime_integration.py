@@ -4,6 +4,7 @@ import time
 import unittest
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal
 
 import asyncpg
 from aiohttp.test_utils import TestClient, TestServer
@@ -14,6 +15,7 @@ from collector.paper_ledger import create_paper_account
 from collector.auth import internal_request_signature
 from collector.decoder import b58encode
 from collector.gecko_ohlcv import MIN_REQUEST_INTERVAL_SECONDS, claim_next_pair, reserve_global_request_slot
+from collector.pumpfun_curve_quotes import CurveState, persist_quote, PUMP_PROGRAM_ID
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 JWT_SECRET = "runtime-integration-jwt-secret-" + ("j" * 40)
@@ -29,6 +31,14 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.account_id = await create_paper_account(
             self.pool, "validated", "internal runtime integration account"
         )
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO runtime_learning_calibration
+                   (id,started_at,min_duration_seconds,required_decoded_events,
+                    required_graph_edges,required_curve_quotes,required_market_snapshots,completed_at)
+                   VALUES(1,now()-interval '2 days',3600,1,1,1,1,now())
+                   ON CONFLICT(id) DO UPDATE SET completed_at=EXCLUDED.completed_at"""
+            )
         self.client = TestClient(TestServer(
             create_app(self.pool, JWT_SECRET, INTERNAL_SECRET)
         ))
@@ -83,6 +93,56 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         headers = self.signed_headers("POST", path, raw, nonce)
         headers["Content-Type"] = "application/json"
         return await self.client.post(path, data=raw, headers=headers), headers, raw
+
+    async def test_pump_curve_quote_creates_pool_node_and_graph_edge(self):
+        mint = b58encode(bytes([9] * 32))
+        creator = b58encode(bytes([8] * 32))
+        curve = b58encode(bytes([7] * 32))
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO token_launches
+                   (mint,creator,created_slot,program_id,decoder_version,completeness)
+                   VALUES($1,$2,100,$3,'integration-test','complete')
+                   ON CONFLICT(mint) DO NOTHING""",
+                mint, creator, PUMP_PROGRAM_ID,
+            )
+        state = CurveState(
+            mint=mint, address=curve, slot=123,
+            virtual_token_reserves=1_000_000_000_000,
+            virtual_quote_reserves=30_000_000_000,
+            real_token_reserves=800_000_000_000,
+            real_quote_reserves=1_000_000_000,
+            token_total_supply=1_000_000_000_000_000,
+            complete=False, creator=creator, quote_mint=None,
+        )
+        await persist_quote(self.pool, state, Decimal("0.1"))
+        async with self.pool.acquire() as conn:
+            edge = await conn.fetchrow(
+                """SELECT relation,event_count,confidence FROM wallet_graph_edges
+                   WHERE from_entity_id=$1 AND to_entity_id=$2""", mint, curve
+            )
+            pool_kind = await conn.fetchval(
+                "SELECT entity_kind FROM wallet_graph_nodes WHERE entity_id=$1", curve
+            )
+            quote_count = await conn.fetchval(
+                "SELECT count(*) FROM pumpfun_curve_quotes WHERE mint=$1", mint
+            )
+        self.assertIsNotNone(edge)
+        self.assertEqual(edge["relation"], "trades_in")
+        self.assertEqual(edge["event_count"], 0)
+        self.assertGreaterEqual(edge["confidence"], 0.9)
+        self.assertEqual(pool_kind, "pool")
+        self.assertEqual(quote_count, 1)
+
+    async def test_paper_entry_is_locked_until_first_open_calibration_is_complete(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute("DELETE FROM runtime_learning_calibration WHERE id=1")
+        response, _, _ = await self.post_signed_json(
+            "/internal/v1/paper/entry", self.entry_body()
+        )
+        self.assertEqual(response.status, 409)
+        payload = await response.json()
+        self.assertEqual(payload["error"], "learning_calibration_locked")
 
     async def test_gecko_global_request_slots_are_durable_and_spaced(self):
         async with self.pool.acquire() as conn:

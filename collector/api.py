@@ -126,6 +126,7 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
                       count(*) FILTER (WHERE candidate_state='blocked') AS blocked
                FROM paper_candidate_queue WHERE candidate_state<>'expired'"""
         )
+        learning_calibration = await _runtime_calibration_status(conn)
         pumpfun_observation = None
         if account is not None:
             pumpfun_observation = await conn.fetchrow(
@@ -149,6 +150,7 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
         "strategy_health_reason": account["strategy_health_reason"] if account else None,
         "strategy_health_updated_at": _json_time(account["strategy_health_updated_at"]) if account else None,
         "entries_frozen": bool(account["entries_frozen"]) if account else True,
+        "learning_calibration": learning_calibration,
         "health_report": dict(health) if health else None,
         "recent_decisions": [{
             "mint": row["mint"], "action": row["action"], "score": row["score"],
@@ -437,11 +439,29 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
             "SELECT COALESCE(MAX(id),0) FROM collector_decoded_events"
         )
         edges = await conn.fetch(
-            """SELECT id,from_entity_id,to_entity_id,relation,first_seen_at,last_seen_at,
-                      event_count,confidence,amount_quote_total
-               FROM wallet_graph_edges
-               WHERE from_entity_id=$1 OR to_entity_id=$1
-               ORDER BY last_seen_at DESC LIMIT $2""",
+            """SELECT g.id,g.from_entity_id,g.to_entity_id,g.relation,g.first_seen_at,g.last_seen_at,
+                      g.event_count,g.confidence,g.amount_quote_total,
+                      q.curve_address,q.slot AS liquidity_slot,
+                      q.virtual_token_reserves::text AS virtual_token_reserves,
+                      q.virtual_quote_reserves::text AS virtual_quote_reserves,
+                      q.real_token_reserves::text AS real_token_reserves,
+                      q.real_quote_reserves::text AS real_quote_reserves,
+                      q.quote_size_lamports,q.buy_tokens_raw_gross::text AS buy_tokens_raw_gross,
+                      q.sell_quote_lamports_gross::text AS sell_quote_lamports_gross,
+                      q.buy_impact_pct_gross::text AS buy_impact_pct_gross,
+                      q.sell_impact_pct_gross::text AS sell_impact_pct_gross,
+                      q.provider_quorum AS liquidity_provider_quorum,
+                      q.fee_schedule_complete AS liquidity_fee_schedule_complete,
+                      q.execution_ready AS liquidity_execution_ready,q.observed_at AS liquidity_observed_at
+               FROM wallet_graph_edges g
+               LEFT JOIN LATERAL (
+                 SELECT * FROM pumpfun_curve_quotes
+                 WHERE curve_address=$1 OR curve_address=CASE
+                   WHEN g.from_entity_id=$1 THEN g.to_entity_id ELSE g.from_entity_id END
+                 ORDER BY observed_at DESC,quote_id DESC LIMIT 1
+               ) q ON TRUE
+               WHERE g.from_entity_id=$1 OR g.to_entity_id=$1
+               ORDER BY g.last_seen_at DESC LIMIT $2""",
             entity_id, limit,
         )
         edge_ids = [int(edge["id"]) for edge in edges]
@@ -486,6 +506,25 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
             "confidence": e["confidence"],
             "first_seen_at": _json_time(e["first_seen_at"]),
             "last_seen_at": _json_time(e["last_seen_at"]),
+            "derived_market_structure": e["relation"] == "trades_in" and int(e["event_count"]) == 0,
+            "liquidity": ({
+                "source": "pumpfun_bonding_curve_onchain_rpc",
+                "curve_address": e["curve_address"],
+                "slot": e["liquidity_slot"],
+                "virtual_token_reserves": e["virtual_token_reserves"],
+                "virtual_quote_reserves": e["virtual_quote_reserves"],
+                "real_token_reserves": e["real_token_reserves"],
+                "real_quote_reserves": e["real_quote_reserves"],
+                "quote_size_lamports": e["quote_size_lamports"],
+                "buy_tokens_raw_gross": e["buy_tokens_raw_gross"],
+                "sell_quote_lamports_gross": e["sell_quote_lamports_gross"],
+                "buy_impact_pct_gross": e["buy_impact_pct_gross"],
+                "sell_impact_pct_gross": e["sell_impact_pct_gross"],
+                "provider_quorum": e["liquidity_provider_quorum"],
+                "fee_schedule_complete": e["liquidity_fee_schedule_complete"],
+                "execution_ready": e["liquidity_execution_ready"],
+                "observed_at": _json_time(e["liquidity_observed_at"]),
+            } if e["curve_address"] else None),
             "evidence": evidence_by_edge.get(int(e["id"]), []),
         } for e in edges],
         "stream_cursor": int(stream_cursor or 0),
@@ -964,8 +1003,73 @@ async def internal_market_context(request: web.Request) -> web.Response:
         and flow_provider_coverage == 100.0
         and all_flow_events == valid_flow_events
     )
+    async with request.app[POOL_KEY].acquire() as conn:
+        curve_quote = await conn.fetchrow(
+            """SELECT curve_address,slot,virtual_token_reserves::text,
+                      virtual_quote_reserves::text,real_token_reserves::text,
+                      real_quote_reserves::text,quote_size_lamports,
+                      buy_tokens_raw_gross::text,sell_quote_lamports_gross::text,
+                      buy_impact_pct_gross::text,sell_impact_pct_gross::text,
+                      round_trip_gross_return_pct::text,provider_quorum,
+                      fee_schedule_complete,execution_ready,observed_at
+               FROM pumpfun_curve_quotes WHERE mint=$1
+               ORDER BY observed_at DESC,quote_id DESC LIMIT 1""", mint
+        )
+    curve_quote_json = None
+    if curve_quote:
+        quote_age_ms = max(0, int((now-curve_quote["observed_at"]).total_seconds()*1000))
+        curve_quote_json = {
+            "source": "pumpfun_bonding_curve_onchain_rpc",
+            "curve_address": curve_quote["curve_address"],
+            "slot": curve_quote["slot"],
+            "observed_at": _json_time(curve_quote["observed_at"]),
+            "age_ms": quote_age_ms,
+            "quote_size_lamports": curve_quote["quote_size_lamports"],
+            "buy_tokens_raw_gross": curve_quote["buy_tokens_raw_gross"],
+            "sell_quote_lamports_gross": curve_quote["sell_quote_lamports_gross"],
+            "buy_impact_pct_gross": curve_quote["buy_impact_pct_gross"],
+            "sell_impact_pct_gross": curve_quote["sell_impact_pct_gross"],
+            "round_trip_gross_return_pct": curve_quote["round_trip_gross_return_pct"],
+            "provider_quorum": curve_quote["provider_quorum"],
+            "fee_schedule_complete": curve_quote["fee_schedule_complete"],
+            "execution_ready": curve_quote["execution_ready"],
+            "limitations": ["gross_curve_math_only", "protocol_creator_fees_not_included",
+                            "token2022_transfer_fees_not_included", "priority_fees_not_included",
+                            "not_an_executable_quote"],
+        }
+    async with request.app[POOL_KEY].acquire() as conn:
+        graph = await conn.fetchrow(
+            """SELECT COUNT(*) AS edge_count,
+                      COUNT(DISTINCT CASE WHEN from_entity_id=$1 THEN to_entity_id
+                                          ELSE from_entity_id END) AS connected_wallets,
+                      COALESCE(SUM(event_count),0) AS event_count,
+                      COUNT(DISTINCT relation) AS relation_types,
+                      MAX(last_seen_at) AS latest_event_at
+               FROM wallet_graph_edges
+               WHERE from_entity_id=$1 OR to_entity_id=$1""", mint
+        )
+        graph_evidence = await conn.fetchval(
+            """SELECT COUNT(*) FROM wallet_graph_evidence e
+               JOIN wallet_graph_edges g ON g.id=e.edge_id
+               WHERE g.from_entity_id=$1 OR g.to_entity_id=$1""", mint
+        )
+    graph_age_ms = (
+        max(0, int((now-graph["latest_event_at"]).total_seconds()*1000))
+        if graph["latest_event_at"] else None
+    )
     return web.json_response({
-        "mint": mint, "source": "dexscreener",
+        "mint": mint, "source": "dexscreener", "pumpfun_curve_quote": curve_quote_json,
+        "onchain_graph": {
+            "source": "wallet_graph_evidence",
+            "edge_count": int(graph["edge_count"] or 0),
+            "connected_wallets": int(graph["connected_wallets"] or 0),
+            "event_count": int(graph["event_count"] or 0),
+            "evidence_count": int(graph_evidence or 0),
+            "relation_types": int(graph["relation_types"] or 0),
+            "latest_event_age_ms": graph_age_ms,
+            "scope": "direct_wallet_token_edges_only",
+            "confidence_semantics": "observed instruction evidence, not beneficial ownership",
+        },
         "pair_address": current["pair_address"] if current else None,
         "observed_at": _json_time(current["observed_at"]) if current else None,
         "snapshot_age_ms": age_ms,
@@ -1486,6 +1590,16 @@ async def internal_strategy_observation(request: web.Request) -> web.Response:
 
 async def internal_paper_entry(request: web.Request) -> web.Response:
     body = await _internal_json_body(request)
+    async with request.app[POOL_KEY].acquire() as conn:
+        calibration = await _runtime_calibration_status(conn)
+    if not calibration.get("ready", False):
+        return web.json_response(
+            {"error":"learning_calibration_locked",
+             "remaining_seconds":calibration.get("remaining_seconds"),
+             "blocking_reasons":calibration.get("blocking_reasons",
+                 ["awaiting_first_app_open"])},
+            status=409,
+        )
     required = {"account_id", "decision", "evidence", "request", "fill",
                 "position", "engine_version"}
     if not required.issubset(body) or set(body) - (required | {"observed_at"}):
@@ -1775,6 +1889,115 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
     })
 
 
+
+async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -> dict:
+    if start_if_missing:
+        await conn.execute(
+            """INSERT INTO runtime_learning_calibration(id,started_at)
+               VALUES(1,now()) ON CONFLICT(id) DO NOTHING"""
+        )
+    config = await conn.fetchrow(
+        """SELECT started_at,min_duration_seconds,required_decoded_events,
+                  required_graph_edges,required_curve_quotes,required_market_snapshots,
+                  completed_at
+           FROM runtime_learning_calibration WHERE id=1"""
+    )
+    if config is None:
+        return {
+            "started": False, "ready": False, "remaining_seconds": 86400,
+            "reason": "awaiting_first_app_open",
+            "counts": {"decoded_events": 0, "graph_edges": 0,
+                       "curve_quotes": 0, "market_snapshots": 0},
+            "requirements": {"duration_seconds": 86400, "decoded_events": 5000,
+                             "graph_edges": 500, "curve_quotes": 500,
+                             "market_snapshots": 100},
+        }
+    counts = await conn.fetchrow(
+        """SELECT
+             (SELECT count(*) FROM collector_decoded_events WHERE observed_at >= $1) AS decoded_events,
+             (SELECT count(DISTINCT edge_id) FROM wallet_graph_evidence WHERE observed_at >= $1) AS graph_edges,
+             (SELECT count(*) FROM pumpfun_curve_quotes WHERE observed_at >= $1) AS curve_quotes,
+             (SELECT count(*) FROM collector_market_snapshots WHERE observed_at >= $1) AS market_snapshots""",
+        config["started_at"],
+    )
+    feeds = await conn.fetchrow(
+        """SELECT count(*) FILTER (WHERE connected AND NOT integrity_blocked
+                    AND last_heartbeat_at >= now()-interval '30 seconds') AS healthy
+           FROM collector_feeds WHERE enabled=TRUE"""
+    )
+    elapsed = max(0, int((datetime.now(timezone.utc)-config["started_at"]).total_seconds()))
+    remaining = max(0, int(config["min_duration_seconds"])-elapsed)
+    if config["completed_at"] is not None:
+        return {
+            "started": True, "ready": True,
+            "started_at": _json_time(config["started_at"]),
+            "elapsed_seconds": elapsed, "remaining_seconds": 0,
+            "completed_at": _json_time(config["completed_at"]),
+            "counts": {key: int(counts[key] or 0) for key in
+                       ("decoded_events","graph_edges","curve_quotes","market_snapshots")},
+            "requirements": {
+                "duration_seconds": int(config["min_duration_seconds"]),
+                "decoded_events": int(config["required_decoded_events"]),
+                "graph_edges": int(config["required_graph_edges"]),
+                "curve_quotes": int(config["required_curve_quotes"]),
+                "market_snapshots": int(config["required_market_snapshots"]),
+            },
+            "checks": {"duration": True, "decoded_events": True, "graph_edges": True,
+                       "curve_quotes": True, "market_snapshots": True, "dual_feeds_healthy": True},
+            "blocking_reasons": [], "healthy_solana_providers": int(feeds["healthy"] or 0),
+        }
+    checks = {
+        "duration": remaining == 0,
+        "decoded_events": int(counts["decoded_events"]) >= int(config["required_decoded_events"]),
+        "graph_edges": int(counts["graph_edges"]) >= int(config["required_graph_edges"]),
+        "curve_quotes": int(counts["curve_quotes"]) >= int(config["required_curve_quotes"]),
+        "market_snapshots": int(counts["market_snapshots"]) >= int(config["required_market_snapshots"]),
+        "dual_feeds_healthy": int(feeds["healthy"] or 0) >= 2,
+    }
+    ready = all(checks.values())
+    if ready and config["completed_at"] is None:
+        await conn.execute(
+            """UPDATE runtime_learning_calibration SET completed_at=now(),
+                      last_evaluated_at=now() WHERE id=1 AND completed_at IS NULL"""
+        )
+    else:
+        await conn.execute(
+            "UPDATE runtime_learning_calibration SET last_evaluated_at=now() WHERE id=1"
+        )
+    reasons = [name for name, passed in checks.items() if not passed]
+    return {
+        "started": True, "ready": ready,
+        "started_at": _json_time(config["started_at"]),
+        "elapsed_seconds": elapsed, "remaining_seconds": remaining,
+        "completed_at": _json_time(config["completed_at"]) if config["completed_at"] else (_json_time(datetime.now(timezone.utc)) if ready else None),
+        "counts": {key: int(counts[key] or 0) for key in
+                   ("decoded_events","graph_edges","curve_quotes","market_snapshots")},
+        "requirements": {
+            "duration_seconds": int(config["min_duration_seconds"]),
+            "decoded_events": int(config["required_decoded_events"]),
+            "graph_edges": int(config["required_graph_edges"]),
+            "curve_quotes": int(config["required_curve_quotes"]),
+            "market_snapshots": int(config["required_market_snapshots"]),
+        },
+        "checks": checks, "blocking_reasons": reasons,
+        "healthy_solana_providers": int(feeds["healthy"] or 0),
+    }
+
+
+async def runtime_first_open(request: web.Request) -> web.Response:
+    await authenticate(request, "strategy:read")
+    async with request.app[POOL_KEY].acquire() as conn:
+        status = await _runtime_calibration_status(conn, start_if_missing=True)
+    return web.json_response(status)
+
+
+async def internal_runtime_calibration_status(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    async with request.app[POOL_KEY].acquire() as conn:
+        status = await _runtime_calibration_status(conn)
+    return web.json_response(status)
+
 async def internal_candidate_queue(request: web.Request) -> web.Response:
     raw = await request.read()
     await authenticate_internal_paper(request, raw)
@@ -1784,14 +2007,51 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text="invalid_candidate_queue_limit")
     async with request.app[POOL_KEY].acquire() as conn:
         rows = await conn.fetch(
-            """SELECT mint,candidate_state,preselection_score,dual_provider_flow_events,
-                      unique_buyers_5m,unique_sellers_5m,candles_1m_count,
-                      market_data_age_ms,missing_evidence,readiness_evidence,
-                      strategy_input_ready,entry_authorized,
-                      (EXTRACT(EPOCH FROM last_seen_at)*1000)::BIGINT AS last_seen_at_ms
-               FROM paper_candidate_queue
-               WHERE candidate_state<>'expired'
-               ORDER BY preselection_score DESC,last_seen_at DESC LIMIT $1""",
+            """SELECT c.mint,c.candidate_state,c.preselection_score,c.dual_provider_flow_events,
+                      c.unique_buyers_5m,c.unique_sellers_5m,c.candles_1m_count,
+                      c.market_data_age_ms,c.missing_evidence,
+                      jsonb_set(c.readiness_evidence,'{onchain_graph}',
+                        jsonb_build_object(
+                          'edge_count',g.edge_count,
+                          'connected_wallets',g.connected_wallets,
+                          'event_count',g.event_count,
+                          'evidence_count',g.evidence_count,
+                          'relation_types',g.relation_types,
+                          'latest_event_age_ms',CASE WHEN g.latest_event_at IS NULL THEN NULL
+                            ELSE GREATEST(0,(EXTRACT(EPOCH FROM (now()-g.latest_event_at))*1000)::BIGINT) END,
+                          'scope','direct_wallet_token_edges_only',
+                          'confidence_semantics','observed instruction evidence, not beneficial ownership'
+                        ),TRUE) AS readiness_evidence,
+                      c.strategy_input_ready,c.entry_authorized,
+                      (EXTRACT(EPOCH FROM c.last_seen_at)*1000)::BIGINT AS last_seen_at_ms,
+                      q.curve_address,q.slot AS curve_slot,q.quote_size_lamports,
+                      q.buy_tokens_raw_gross::text AS buy_tokens_raw_gross,
+                      q.sell_quote_lamports_gross::text AS sell_quote_lamports_gross,
+                      q.buy_impact_pct_gross::text AS buy_impact_pct_gross,
+                      q.sell_impact_pct_gross::text AS sell_impact_pct_gross,
+                      q.provider_quorum AS curve_provider_quorum,
+                      q.fee_schedule_complete,q.execution_ready AS curve_execution_ready,
+                      (EXTRACT(EPOCH FROM q.observed_at)*1000)::BIGINT AS curve_observed_at_ms
+               FROM paper_candidate_queue c
+               LEFT JOIN LATERAL (
+                 SELECT * FROM pumpfun_curve_quotes WHERE mint=c.mint
+                 ORDER BY observed_at DESC,quote_id DESC LIMIT 1
+               ) q ON TRUE
+               LEFT JOIN LATERAL (
+                 SELECT COUNT(*) AS edge_count,
+                        COUNT(DISTINCT CASE WHEN from_entity_id=c.mint THEN to_entity_id
+                                            ELSE from_entity_id END) AS connected_wallets,
+                        COALESCE(SUM(event_count),0) AS event_count,
+                        COUNT(DISTINCT relation) AS relation_types,
+                        MAX(last_seen_at) AS latest_event_at,
+                        (SELECT COUNT(*) FROM wallet_graph_evidence e
+                         JOIN wallet_graph_edges ge ON ge.id=e.edge_id
+                         WHERE ge.from_entity_id=c.mint OR ge.to_entity_id=c.mint) AS evidence_count
+                 FROM wallet_graph_edges
+                 WHERE from_entity_id=c.mint OR to_entity_id=c.mint
+               ) g ON TRUE
+               WHERE c.candidate_state<>'expired'
+               ORDER BY c.preselection_score DESC,c.last_seen_at DESC LIMIT $1""",
             limit,
         )
         counts = await conn.fetchrow(
@@ -1817,6 +2077,20 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
             "strategy_input_ready": row["strategy_input_ready"],
             "entry_authorized": row["entry_authorized"],
             "last_seen_at_ms": row["last_seen_at_ms"],
+            "pumpfun_curve_quote": ({
+                "source": "pumpfun_bonding_curve_onchain_rpc",
+                "curve_address": row["curve_address"],
+                "slot": row["curve_slot"],
+                "quote_size_lamports": row["quote_size_lamports"],
+                "buy_tokens_raw_gross": row["buy_tokens_raw_gross"],
+                "sell_quote_lamports_gross": row["sell_quote_lamports_gross"],
+                "buy_impact_pct_gross": row["buy_impact_pct_gross"],
+                "sell_impact_pct_gross": row["sell_impact_pct_gross"],
+                "provider_quorum": row["curve_provider_quorum"],
+                "fee_schedule_complete": row["fee_schedule_complete"],
+                "execution_ready": row["curve_execution_ready"],
+                "observed_at_ms": row["curve_observed_at_ms"],
+            } if row["curve_address"] else None),
         } for row in rows],
     })
 
@@ -2120,6 +2394,8 @@ def create_app(
     app[GRAPH_STREAM_SLOTS_KEY] = asyncio.Semaphore(50)
     app.router.add_get("/health", health)
     app.router.add_get("/v1/strategy/telemetry", strategy_telemetry)
+    app.router.add_post("/v1/runtime/first-open", runtime_first_open)
+    app.router.add_get("/internal/v1/runtime/calibration", internal_runtime_calibration_status)
     app.router.add_get("/v1/wallet/turnkey/status", turnkey_wallet_status)
     app.router.add_post("/v1/assistant/chat", assistant_chat)
     app.router.add_post("/v1/device/pair", pair_device)

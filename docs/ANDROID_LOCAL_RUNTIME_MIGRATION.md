@@ -83,16 +83,18 @@ No pedir ni guardar la frase semilla ni private key exportada. El JSON API-key d
 Nota: el servicio usa el tipo Android specialUse porque el runtime local continuo no encaja en dataSync, mediaPlayback ni otros tipos estándar. La justificación está declarada en el manifiesto; su distribución por Google Play puede requerir revisión y aprobación del caso de uso. El servicio M1 es solo un contenedor visible: todavía no consume RPC ni ejecuta el motor.
 
 ### M2 — Feed Solana local
-- Implementar cliente JSON-RPC HTTPS y suscripciones WebSocket en Kotlin.
-- Soportar dos proveedores independientes, backoff con jitter, heartbeats, deduplicación, slots y detección de gaps.
+- [x] Cliente JSON-RPC HTTPS y suscripciones WebSocket en Kotlin para Pump.fun y PumpSwap.
+- [x] Dos proveedores independientes, backoff de reconexión, heartbeat por getSlot y persistencia de observaciones.
+- [x] Deduplicación, slots, quorum persistente por firma y recuperación paginada acotada con cursor durable.
 - No incrustar API keys de proveedores en el APK. El usuario las introduce en la app y se guardan cifradas con Android Keystore.
-- Añadir parser/decoder para las instrucciones Pump/PumpSwap usando los IDL versionados existentes.
-- Fail closed cuando no haya quorum o falte evidencia crítica.
+- [x] Parser/decoder conservador de instrucciones Pump/PumpSwap con IDL versionados.
+- [ ] Fail closed integrado en el evaluador cuando no haya quorum o falte evidencia crítica; la telemetría de quorum aún no alimenta decisiones.
 
 ### M3 — Motor Rust en Android
-- Compilar engine como Android NDK library para ABIs soportadas y exponer API JNI estrecha.
+- [x] Primer puente JNI versionado para el evaluador base y empaquetado CI previsto para arm64-v8a/armeabi-v7a.
+- [ ] Completar contratos StrategyInput/StrategyOutput y conectar el engine al flujo local.
 - Portar solo los módulos necesarios al camino crítico; no cargar binarios Linux de los Dockerfiles.
-- Compartir fixtures entre tests Rust headless y Android.
+- [ ] Compartir fixtures entre tests Rust headless y Android.
 - Verificar compatibilidad ARM64 del teléfono y medir CPU, memoria, temperatura y latencia.
 - No afirmar que todo el motor está integrado hasta cubrir los contratos de entrada/salida de StrategyInput.
 
@@ -129,6 +131,25 @@ Nota: el servicio usa el tipo Android specialUse porque el runtime local continu
 
 ## Estado real
 
-M1 ya incluye SQLite versionado con tablas locales para eventos, snapshots, cuentas y posiciones de paper trading, fills idempotentes y decisiones; también ofrece operaciones básicas de lectura/escritura y límites de retención. `applyPaperFill` aplica BUY/SELL, actualiza balance, posición y fill dentro de una única transacción; rechaza saldo insuficiente, ventas superiores a la posición, fees inválidas y posiciones incompatibles. Los IDs de fill duplicados no vuelven a afectar el ledger. El alta de cuenta no reemplaza destructivamente una cuenta existente. El foreground service mantiene controles visibles y la recuperación conservadora a PAUSED. Aún faltan watchdog, pruebas de migración y pruebas de integración del ledger/repositorio. El servicio no consume todavía RPC y la interfaz heredada de Radar/Cerebro/On-chain conserva dependencias del backend remoto; por tanto, la app todavía no funciona íntegramente en modo local.
+M1 ya incluye SQLite versionado con tablas locales para eventos, snapshots, cuentas y posiciones de paper trading, fills idempotentes y decisiones; también ofrece operaciones básicas de lectura/escritura y límites de retención. `applyPaperFill` aplica BUY/SELL, actualiza balance, posición y fill dentro de una única transacción; rechaza saldo insuficiente, ventas superiores a la posición, fees inválidas y posiciones incompatibles. Los IDs de fill duplicados no vuelven a afectar el ledger. El alta de cuenta no reemplaza destructivamente una cuenta existente. El foreground service mantiene controles visibles y la recuperación conservadora a PAUSED. Aún faltan watchdog, pruebas de migración y pruebas de integración del ledger/repositorio. El servicio local ya consume dos RPC independientes, suscribe logs Pump/PumpSwap, recupera firmas confirmadas y decodifica de forma conservadora; estos cambios están pendientes de CI. La pantalla local expone runtime, configuración de proveedores, estado inicial del JNI y copia portátil de memoria. Sin embargo, el quorum aún no gobierna decisiones y el feed no proporciona todos los datos críticos del evaluador. La interfaz heredada de Radar/Cerebro/On-chain conserva dependencias del backend remoto; por tanto, la app todavía no funciona íntegramente en modo local.
 
-No se ha ejecutado Gradle, no se ha compilado APK y no se han ejecutado pruebas Android. En el repositorio no existe `gradlew` ni `gradle/wrapper/gradle-wrapper.properties`, y el entorno de trabajo tampoco dispone de Gradle ni Android SDK; por ello no es posible verificar aquí la compilación sin preparar primero el wrapper y un entorno Android. La revisión estática detectó y corrigió el import `getValue` requerido por el delegado Compose; también se eliminó la inserción directa de fills y la escritura directa de posiciones para obligar a pasar por el ledger atómico. La comisión de compra se incorpora al precio medio de entrada. No se ha lanzado CI ni GitHub Actions. No hay firma, broadcast ni trading real habilitados. El repositorio y el ledger siguen pendientes de compilación y pruebas de integración en un entorno Android.
+El repositorio no incluye Gradle Wrapper; CI instala Gradle 8.9 y ahora también NDK/cargo-ndk para compilar el puente JNI. Para esta rama todavía no se ha obtenido un run de GitHub Actions, por lo que la compilación y los tests Android siguen sin verificar. No hay firma, broadcast ni trading real habilitados. El ledger paper tiene operaciones SQLite atómicas, pero aún no está conectado al evaluador y al flujo de mercado local.
+
+
+## Memoria de aprendizaje y reinstalación
+
+La base local incorpora una tabla `learning_memory` para perfiles, patrones y resultados estructurados que se conecten al aprendizaje adaptativo. La exportación portátil incluye además decisiones, evidencias, eventos, snapshots, quorum de proveedores y el ledger paper. La copia se cifra con una contraseña elegida por el usuario (PBKDF2-HMAC-SHA256 + AES-256-GCM), se guarda mediante el selector de archivos de Android y puede importarse después de reinstalar. La importación fusiona registros nuevos sin sobrescribir los que ya existan. No incluye credenciales RPC ni secretos de wallet, y nunca restaura una sesión activa.
+
+La copia debe exportarse antes de desinstalar y almacenarse fuera del teléfono. Tras reinstalar, se vuelven a introducir los dos endpoints RPC y se restaura el archivo `.ppmem`. El usuario debe conservar la contraseña; no existe recuperación de la copia sin ella. La prueba física de ciclo exportar/desinstalar/reinstalar/importar queda como gate obligatorio de laboratorio.
+
+
+## JNI Android: primer enlace M3
+
+Se ha añadido un puente JNI estrecho y versionado entre Kotlin y el evaluador Rust existente. La CI compila `libpumppilot_engine.so` para `arm64-v8a` y `armeabi-v7a` con NDK/cargo-ndk y lo empaqueta en la APK. Kotlin consulta la versión ABI y dispone de una fachada tipada para enviar un `NativeTokenSnapshot`; los campos desconocidos se representan como NaN/-1 y el motor los trata como datos ausentes, nunca como ceros o falsos inventados.
+
+Este es un enlace inicial del evaluador base, no el pipeline completo. El feed Android actual todavía no aporta autoridades, distribución de holders, liquidez ejecutable, identidad/risco del creador ni una cotización de salida verificable. Por ello, no se invoca el evaluador automáticamente ni se generan candidatos de entrada. Antes de conectarlo al runtime hacen falta fixtures de paridad Kotlin/Rust, trazabilidad de cada campo hasta su fuente, y gates fail-closed para lag, quorum y datos ausentes.
+
+
+## Local repository boundary and memory observability
+
+The Compose runtime panel now displays live counts for structured learning records, strategy decisions, observed chain events, paper fills and open paper positions. `LocalRuntimeRepository` exposes suspend operations for initializing the paper account, applying atomic paper fills, recording strategy decisions and persisting structured learning-memory records, alongside reactive local event/state/summary flows. These are local persistence interfaces; the signal evaluator is not yet allowed to create paper fills until complete market evidence and risk gates are connected.

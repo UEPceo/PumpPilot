@@ -172,6 +172,12 @@ pub struct MarketContextSnapshot {
     pub onchain_provider_agreement_coverage_pct: Option<f64>,
     pub onchain_net_flow_ratio_pct: Option<f64>,
     pub onchain_top_wallet_share_pct: Option<f64>,
+    pub graph_edge_count: u64,
+    pub graph_connected_wallets: u64,
+    pub graph_event_count: u64,
+    pub graph_evidence_count: u64,
+    pub graph_relation_types: u64,
+    pub graph_latest_event_age_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -301,6 +307,31 @@ pub fn parse_market_context(input: &str) -> Result<MarketContextSnapshot, String
         optional_number(root, "onchain_provider_agreement_coverage_pct")?;
     let onchain_net_flow_ratio_pct = optional_number(root, "onchain_net_flow_ratio_pct")?;
     let onchain_top_wallet_share_pct = optional_number(root, "onchain_top_wallet_share_pct")?;
+    let empty_graph = HashMap::new();
+    let graph = match root.get("onchain_graph") {
+        Some(Value::Object(value)) => value,
+        None | Some(Value::Null) => &empty_graph,
+        _ => return Err("invalid_market_context_onchain_graph".into()),
+    };
+    let graph_u64 = |key: &str| -> Result<u64, String> {
+        match graph.get(key) {
+            None => Ok(0),
+            Some(Value::Number(raw)) => raw.parse::<u64>().map_err(|_| format!("invalid_graph_{key}")),
+            _ => Err(format!("invalid_graph_{key}")),
+        }
+    };
+    let graph_edge_count = graph_u64("edge_count")?;
+    let graph_connected_wallets = graph_u64("connected_wallets")?;
+    let graph_event_count = graph_u64("event_count")?;
+    let graph_evidence_count = graph_u64("evidence_count")?;
+    let graph_relation_types = graph_u64("relation_types")?;
+    let graph_latest_event_age_ms = match graph.get("latest_event_age_ms") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(raw)) => raw.parse::<u64>()
+            .map(Some).map_err(|_| "invalid_graph_age".to_string()),
+        _ => Err("invalid_graph_latest_event_age_ms".into()),
+    }?;
+
     if onchain_net_flow_ratio_pct.map(|v| !(-100.0..=100.0).contains(&v)).unwrap_or(false) {
         return Err("market_context_net_flow_ratio_out_of_range".into());
     }
@@ -325,7 +356,8 @@ pub fn parse_market_context(input: &str) -> Result<MarketContextSnapshot, String
         onchain_evidence_fresh, onchain_event_count_5m, onchain_unique_buyers_30s,
         onchain_unique_sellers_30s, onchain_buyer_change_pct, onchain_creator_sold_60s,
         onchain_provider_agreement_coverage_pct, onchain_net_flow_ratio_pct,
-        onchain_top_wallet_share_pct,
+        onchain_top_wallet_share_pct, graph_edge_count, graph_connected_wallets,
+        graph_event_count, graph_evidence_count, graph_relation_types, graph_latest_event_age_ms,
     })
 }
 

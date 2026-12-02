@@ -5,4 +5,5 @@ edition = "2021"
 [lib]
 name = "pumppilot_engine"
 path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
 [dependencies]
