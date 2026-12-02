@@ -4,6 +4,8 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import java.math.BigDecimal
+import java.math.MathContext
 
 /**
  * Durable on-device storage. Financial quantities are stored as decimal strings,
@@ -236,6 +238,148 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
             put("updated_at_ms", position.updatedAtMs)
         }
         writableDatabase.insertWithOnConflict("paper_positions", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    /**
+     * Applies a simulated fill and its balance/position effects in one SQLite transaction.
+     * Returns false when fillId was already applied. This method never signs or broadcasts.
+     */
+    @Synchronized
+    fun applyPaperFill(fill: PaperFill): Boolean {
+        require(fill.fillId.isNotBlank() && fill.accountId.isNotBlank() && fill.tokenMint.isNotBlank())
+        val positionId = requireNotNull(fill.positionId) { "A paper position ID is required" }
+        val quantity = BigDecimal(fill.quantity)
+        val price = BigDecimal(fill.price)
+        val fee = BigDecimal(fill.feeQuote)
+        val slippage = BigDecimal(fill.slippageBps)
+        require(quantity.signum() > 0) { "Quantity must be positive" }
+        require(price.signum() > 0) { "Price must be positive" }
+        require(fee.signum() >= 0) { "Fee cannot be negative" }
+        require(slippage.signum() >= 0) { "Slippage cannot be negative" }
+        require(fill.side == "BUY" || fill.side == "SELL") { "Side must be BUY or SELL" }
+
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.rawQuery(
+                "SELECT 1 FROM paper_fills WHERE fill_id = ?",
+                arrayOf(fill.fillId),
+            ).use { if (it.moveToFirst()) return false }
+
+            val account = db.rawQuery(
+                "SELECT available_balance FROM paper_accounts WHERE account_id = ?",
+                arrayOf(fill.accountId),
+            ).use { cursor ->
+                check(cursor.moveToFirst()) { "Paper account does not exist" }
+                BigDecimal(cursor.getString(0))
+            }
+            val notional = quantity.multiply(price)
+            val newBalance: BigDecimal
+
+            if (fill.side == "BUY") {
+                val totalCost = notional.add(fee)
+                check(account >= totalCost) { "Insufficient paper balance" }
+                newBalance = account.subtract(totalCost)
+
+                val existing = db.rawQuery(
+                    "SELECT token_mint, quantity, average_entry_price, status, opened_at_ms FROM paper_positions WHERE position_id = ? AND account_id = ?",
+                    arrayOf(positionId, fill.accountId),
+                ).use { cursor ->
+                    if (!cursor.moveToFirst()) null else PaperPosition(
+                        positionId, fill.accountId, cursor.getString(0), cursor.getString(1),
+                        cursor.getString(2), cursor.getString(3), cursor.getLong(4), fill.observedAtMs,
+                    )
+                }
+
+                if (existing == null) {
+                    val values = ContentValues().apply {
+                        put("position_id", positionId)
+                        put("account_id", fill.accountId)
+                        put("token_mint", fill.tokenMint)
+                        put("quantity", quantity.toPlainString())
+                        put("average_entry_price", price.toPlainString())
+                        put("status", "OPEN")
+                        put("opened_at_ms", fill.observedAtMs)
+                        put("updated_at_ms", fill.observedAtMs)
+                    }
+                    check(db.insert("paper_positions", null, values) != -1L) { "Could not create paper position" }
+                } else {
+                    check(existing.tokenMint == fill.tokenMint && existing.status == "OPEN") {
+                        "Paper position does not match token or is not open"
+                    }
+                    val oldQuantity = BigDecimal(existing.quantity)
+                    val combinedQuantity = oldQuantity.add(quantity)
+                    val weightedPrice = oldQuantity.multiply(BigDecimal(existing.averageEntryPrice))
+                        .add(notional)
+                        .divide(combinedQuantity, MathContext.DECIMAL128)
+                    val values = ContentValues().apply {
+                        put("quantity", combinedQuantity.toPlainString())
+                        put("average_entry_price", weightedPrice.stripTrailingZeros().toPlainString())
+                        put("updated_at_ms", fill.observedAtMs)
+                    }
+                    check(db.update(
+                        "paper_positions", values, "position_id = ? AND account_id = ?",
+                        arrayOf(positionId, fill.accountId),
+                    ) == 1) { "Could not update paper position" }
+                }
+            } else {
+                check(notional >= fee) { "Sell proceeds cannot be lower than the fee" }
+                val existing = db.rawQuery(
+                    "SELECT token_mint, quantity, average_entry_price, status FROM paper_positions WHERE position_id = ? AND account_id = ?",
+                    arrayOf(positionId, fill.accountId),
+                ).use { cursor ->
+                    check(cursor.moveToFirst()) { "Paper position does not exist" }
+                    PaperPosition(
+                        positionId, fill.accountId, cursor.getString(0), cursor.getString(1),
+                        cursor.getString(2), cursor.getString(3), 0L, fill.observedAtMs,
+                    )
+                }
+                check(existing.tokenMint == fill.tokenMint && existing.status == "OPEN") {
+                    "Paper position does not match token or is not open"
+                }
+                val remaining = BigDecimal(existing.quantity).subtract(quantity)
+                check(remaining.signum() >= 0) { "Cannot sell more than the open paper quantity" }
+                val values = ContentValues().apply {
+                    put("quantity", remaining.toPlainString())
+                    put("status", if (remaining.signum() == 0) "CLOSED" else "OPEN")
+                    put("updated_at_ms", fill.observedAtMs)
+                }
+                check(db.update(
+                    "paper_positions", values, "position_id = ? AND account_id = ?",
+                    arrayOf(positionId, fill.accountId),
+                ) == 1) { "Could not update paper position" }
+                newBalance = account.add(notional.subtract(fee))
+            }
+
+            val accountValues = ContentValues().apply {
+                put("available_balance", newBalance.toPlainString())
+                put("updated_at_ms", fill.observedAtMs)
+            }
+            check(db.update(
+                "paper_accounts", accountValues, "account_id = ?", arrayOf(fill.accountId),
+            ) == 1) { "Could not update paper account" }
+
+            val fillValues = ContentValues().apply {
+                put("fill_id", fill.fillId)
+                put("account_id", fill.accountId)
+                put("position_id", positionId)
+                put("token_mint", fill.tokenMint)
+                put("side", fill.side)
+                put("quantity", quantity.toPlainString())
+                put("price", price.toPlainString())
+                put("fee_quote", fee.toPlainString())
+                put("slippage_bps", slippage.toPlainString())
+                put("observed_at_ms", fill.observedAtMs)
+            }
+            check(db.insertWithOnConflict(
+                "paper_fills", null, fillValues, SQLiteDatabase.CONFLICT_IGNORE,
+            ) != -1L) { "Paper fill was concurrently duplicated" }
+
+            db.setTransactionSuccessful()
+            return true
+        } finally {
+            db.endTransaction()
+        }
     }
 
     /** Fill IDs are idempotency keys; a repeated fill is ignored. */
