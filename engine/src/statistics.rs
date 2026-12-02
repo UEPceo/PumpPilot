@@ -77,6 +77,9 @@ pub fn mean_hac_lower_bound_95(values: &[f64]) -> Option<MeanEstimate> {
     }
     let centered = values.iter().map(|value| value - mean).collect::<Vec<_>>();
     let gamma_zero = centered.iter().map(|value| value * value).sum::<f64>() / n as f64;
+    // A perfectly constant finite sample cannot estimate uncertainty. Returning a zero
+    // standard error would manufacture certainty, so fail closed instead.
+    if gamma_zero == 0.0 { return None; }
     let raw_bandwidth = (4.0 * ((n as f64 / 100.0).powf(2.0 / 9.0))).floor() as usize;
     let lag = raw_bandwidth.max(1).min(n - 1);
 
@@ -122,12 +125,9 @@ mod tests {
     }
 
     #[test]
-    fn constant_positive_sample_has_zero_sampling_error() {
+    fn constant_sample_does_not_manufacture_zero_uncertainty() {
         let values = vec![0.02; 40];
-        let estimate = mean_hac_lower_bound_95(&values).unwrap();
-        assert!((estimate.mean - 0.02).abs() < 1e-12);
-        assert!(estimate.standard_error.abs() < 1e-12);
-        assert!((estimate.lower_bound_95 - 0.02).abs() < 1e-12);
+        assert!(mean_hac_lower_bound_95(&values).is_none());
     }
 
     #[test]
