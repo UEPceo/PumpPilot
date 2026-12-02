@@ -213,6 +213,47 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_authenticated_position_directive_persists_reduction_and_is_idempotent(self):
+        payload = self.entry_payload("paper-directive-001")
+        await self.persist_entry(payload)
+        secret = "internal-paper-integration-secret-000000"
+        app = create_app(self.pool, "jwt-integration-secret-000000000000000000", secret)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            path = "/internal/v1/paper/position-directive"
+            body = {
+                "directive_id": "directive-paper-directive-001",
+                "account_id": str(self.account_id),
+                "position_id": payload["position"]["position_id"],
+                "action": "reduce_exposure", "basis_points": 2500,
+                "reason": "persistent_liquidity_decline",
+            }
+            raw = __import__("json").dumps(body, separators=(",", ":")).encode()
+            for replay in (False, True):
+                timestamp = str(int(time.time()))
+                nonce = "nonce-" + uuid.uuid4().hex
+                signature = internal_request_signature(secret, timestamp, nonce, "POST", path, raw)
+                response = await client.post(path, data=raw, headers={
+                    "Content-Type": "application/json", "X-PumpPilot-Timestamp": timestamp,
+                    "X-PumpPilot-Nonce": nonce, "X-PumpPilot-Signature": signature,
+                })
+                self.assertEqual(response.status, 200)
+                self.assertEqual((await response.json())["idempotent_replay"], replay)
+            async with self.pool.acquire() as conn:
+                position = await conn.fetchrow(
+                    "SELECT requested_reduction_bps FROM paper_positions WHERE position_id=$1",
+                    payload["position"]["position_id"],
+                )
+                count = await conn.fetchval(
+                    "SELECT count(*) FROM paper_position_directives WHERE directive_id=$1",
+                    body["directive_id"],
+                )
+            self.assertEqual(position["requested_reduction_bps"], 2500)
+            self.assertEqual(count, 1)
+        finally:
+            await client.close()
+
     async def test_integrity_freeze_is_durable_and_audited(self):
         await freeze_paper_account(self.pool, self.account_id, "test_integrity_failure")
         async with self.pool.acquire() as conn:
