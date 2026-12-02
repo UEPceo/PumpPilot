@@ -14,7 +14,7 @@ pub struct SetupKey {
     pub setup: u16,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ClosedTradeOutcome {
     pub key: SetupKey,
     /// Stable paper position ID; prevents duplicate learning on retry/replay.
