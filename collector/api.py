@@ -686,6 +686,8 @@ async def internal_paper_freeze(request: web.Request) -> web.Response:
     if set(body) != {"account_id", "reason"} or not isinstance(body["reason"], str):
         raise web.HTTPBadRequest(text="invalid_internal_paper_freeze")
     try:
+        if not isinstance(body["account_id"], str):
+            raise ValueError("invalid_account_id")
         account_id = uuid.UUID(body["account_id"])
         await freeze_paper_account(request.app[POOL_KEY], account_id, body["reason"])
     except PaperAccountUnavailable:
