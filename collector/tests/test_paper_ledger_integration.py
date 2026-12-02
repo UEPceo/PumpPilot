@@ -247,7 +247,7 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             })
             self.assertEqual(response.status, 200)
             body = await response.json()
-            self.assertTrue(body["feed_healthy"])
+            self.assertTrue(body["feed_healthy"], body)
             self.assertTrue(body["market_data_fresh"])
             self.assertAlmostEqual(body["price_change_pct"], -20.0, places=6)
             self.assertAlmostEqual(body["liquidity_drop_pct"], 50.0, places=6)
