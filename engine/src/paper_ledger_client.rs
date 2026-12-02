@@ -197,6 +197,26 @@ impl PaperLedgerClient {
     }
 
     /// Retrieve the PostgreSQL snapshot and run server-side fill reconciliation.
+    /// Fetch the latest server-computed health state for the strategy account.
+    pub fn strategy_health_status(&self, account_id: &str) -> Result<String, PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64 {
+            return Err(PaperLedgerClientError("invalid strategy health account id".into()));
+        }
+        let safe_id = escape_path_segment(account_id);
+        if safe_id != account_id {
+            return Err(PaperLedgerClientError("invalid strategy health account id".into()));
+        }
+        let path = format!("/internal/v1/paper/accounts/{}/strategy-health", safe_id);
+        let body = self.send("GET", &path, b"")?;
+        for status in ["critical", "degraded", "healthy", "insufficient_data"] {
+            if body.contains(&format!("\"status\":\"{}\" ", status))
+                || body.contains(&format!("\"status\":\"{}\"", status)) {
+                return Ok(status.to_string());
+            }
+        }
+        Err(PaperLedgerClientError("invalid strategy health response".into()))
+    }
+
     pub fn account_snapshot(&self, account_id: &str) -> Result<String, PaperLedgerClientError> {
         if account_id.is_empty() || account_id.len() > 64 {
             return Err(PaperLedgerClientError("invalid paper account id".into()));
