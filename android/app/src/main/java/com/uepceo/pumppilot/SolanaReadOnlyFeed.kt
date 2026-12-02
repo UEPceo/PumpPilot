@@ -28,6 +28,8 @@ class SolanaReadOnlyFeed(
     private val appContext = context.applicationContext
     private val eventStore = LocalRuntimeStore(appContext)
     private val eventStoreLock = Any()
+    private val reconciler = ProviderEventReconciler()
+    @Volatile private var reconciliationStatus = "quorum pendiente"
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -97,7 +99,20 @@ class SolanaReadOnlyFeed(
                         ),
                     )
                 }
-                if (inserted) fetchAndStoreDecodedTransaction(provider, observation)
+                if (inserted) {
+                    val reconciliation = reconciler.observe(
+                        provider.id, observation.signature, observation.slot, System.currentTimeMillis(),
+                    )
+                    reconciliationStatus = when (reconciliation.status) {
+                        ProviderEventReconciler.Status.WAITING_FOR_SECOND_PROVIDER -> "observaciones esperando segundo proveedor"
+                        ProviderEventReconciler.Status.QUORUM_CONFIRMED -> "quorum confirmado"
+                        ProviderEventReconciler.Status.SLOT_CONFLICT -> "conflicto de slot; evidencia no fiable"
+                        ProviderEventReconciler.Status.DUPLICATE -> "observación duplicada"
+                        ProviderEventReconciler.Status.UNKNOWN_PROVIDER -> "proveedor desconocido"
+                    }
+                    fetchAndStoreDecodedTransaction(provider, observation)
+                    reportHealth()
+                }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -237,7 +252,7 @@ class SolanaReadOnlyFeed(
             slotSpread!! > MAX_SLOT_SPREAD -> "RPC divergente ($slotSpread slots); datos no fiables"
             else -> "RPC alineados · diferencia $slotSpread slots"
         }
-        onStatus("WebSocket $online/2 · $rpcStatus · solo observación")
+        onStatus("WebSocket $online/2 · $rpcStatus · eventos: $reconciliationStatus · solo observación")
     }
 
     override fun close() {
