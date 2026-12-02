@@ -121,6 +121,17 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(payload["candles"]), 40)
         self.assertEqual(payload["candles"][0]["open"], "1.000000000000000000")
         self.assertEqual(payload["max_gap_seconds"], 60)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """DELETE FROM collector_ohlcv_candles
+                   WHERE pair_address=$1 AND candle_opened_at=$2""",
+                pair, minute - __import__("datetime").timedelta(minutes=20),
+            )
+        gapped = await self.client.get(path, headers=self.signed_headers("GET", path.split("?")[0]))
+        self.assertEqual(gapped.status, 200)
+        gap_payload = await gapped.json()
+        self.assertFalse(gap_payload["fresh"])
+        self.assertEqual(gap_payload["reason"], "candle_gap")
 
     async def test_authenticated_entry_snapshot_exit_and_idempotent_retry(self):
         entry_path = "/internal/v1/paper/entry"
