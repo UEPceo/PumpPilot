@@ -62,7 +62,7 @@ fun PortableLearningMemoryPanel() {
                 } catch (error: Exception) {
                     status = error.message ?: "No se pudo exportar la memoria"
                 } finally {
-                    secret.fill('\u0000')
+                    secret.fill('\\u0000')
                     passphrase = ""
                     busy = false
                 }
@@ -100,7 +100,8 @@ fun PortableLearningMemoryPanel() {
                 } catch (error: Exception) {
                     status = error.message ?: "No se pudo importar la memoria"
                 } finally {
-                    secret.fill('\u0000')
+                    secret.fill('\\u0000')
+                    passphrase = ""
                     busy = false
                 }
             }
