@@ -75,6 +75,28 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             observed_at=datetime.now(timezone.utc),
         )
 
+    async def test_concurrent_distinct_entries_cannot_exceed_open_position_limit(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE paper_accounts SET max_open_positions=1,max_positions_per_mint=2 WHERE account_id=$1",
+                self.account_id,
+            )
+        payloads = [self.entry_payload(f"concurrent-cap-{index}") for index in range(2)]
+        for index, payload in enumerate(payloads):
+            payload["request"]["mint"] = f"synthetic-concurrent-mint-{index}"
+        results = await asyncio.gather(
+            *(self.persist_entry(payload) for payload in payloads),
+            return_exceptions=True,
+        )
+        self.assertEqual(sum(isinstance(result, dict) for result in results), 1)
+        self.assertEqual(sum(isinstance(result, PaperAccountUnavailable) for result in results), 1)
+        async with self.pool.acquire() as conn:
+            open_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM paper_positions WHERE account_id=$1 AND status='open'",
+                self.account_id,
+            )
+        self.assertEqual(open_count, 1)
+
     async def test_account_rejects_entries_after_open_position_limit(self):
         async with self.pool.acquire() as conn:
             await conn.execute(
