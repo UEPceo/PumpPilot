@@ -471,17 +471,20 @@ async def run(args) -> int:
         "rejected_by_onchain_signal": 0, "insufficient_onchain_evidence": len(candidates),
         "status": "no_market_candidates" if not candidates else "not_loaded",
     }
-    if candidates:
-        mint_list = sorted({candidate.mint for candidate in candidates})
+    mint_list = sorted({key[0] for key in series})
+    event_history = []
+    if mint_list and series:
+        all_snapshots = [snapshot for snapshots in series.values() for snapshot in snapshots]
         conn = await asyncpg.connect(database_url)
         try:
             event_history = await fetch_replay_event_history(
                 conn, mint_list,
-                min(candidate.entry_at for candidate in candidates),
-                max(candidate.entry_at for candidate in candidates),
+                min(snapshot.observed_at for snapshot in all_snapshots),
+                max(snapshot.observed_at for snapshot in all_snapshots),
             )
         finally:
             await conn.close()
+    if candidates:
         candidates, onchain_stats = filter_candidates_by_onchain_evidence(
             candidates, event_history,
             min_unique_buyers_30s=args.min_unique_buyers_30s,
@@ -489,6 +492,19 @@ async def run(args) -> int:
         )
         onchain_stats["event_rows_loaded"] = len(event_history)
         onchain_stats["status"] = "applied"
+
+    from collector.strategy_research import run_walk_forward
+    walk_forward = run_walk_forward(
+        series, event_history,
+        starting_balance_usd=D(str(args.starting_balance_usd)),
+        position_fraction=D(str(args.position_fraction)),
+        fee_bps=D(str(args.fee_bps)),
+        base_slippage_bps=D(str(args.base_slippage_bps)),
+        impact_multiplier=D(str(args.impact_multiplier)),
+        max_slippage_bps=D(str(args.max_slippage_bps)),
+        max_gap_seconds=args.max_gap_seconds,
+        min_train_trades=args.min_train_trades,
+    )
     tiers = {}
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -552,14 +568,14 @@ def parse_args():
     parser.add_argument("--min-liquidity-usd", type=Decimal, default=D("10000"))
     parser.add_argument("--max-gap-seconds", type=int, default=180)
     parser.add_argument("--min-unique-buyers-30s", type=int, default=2)
-    parser.add_argument("--min-provider-coverage-pct", type=Decimal, default=D("100"))
+    parser.add_argument("--min-provider-coverage-pct", type=Decimal, default=D("100"))\n    parser.add_argument("--min-train-trades", type=int, default=30)
     parser.add_argument("--fee-bps", type=Decimal, default=D("25"))
     parser.add_argument("--base-slippage-bps", type=Decimal, default=D("20"))
     parser.add_argument("--impact-multiplier", type=Decimal, default=D("0.25"))
     parser.add_argument("--max-slippage-bps", type=Decimal, default=D("500"))
     args = parser.parse_args()
-    if args.max_snapshots < 1 or args.lookback < 1 or args.holding_snapshots < 1 or args.max_gap_seconds < 1 or args.min_unique_buyers_30s < 1:
-        parser.error("snapshot limits, lookback, holding snapshots, max gap and buyer threshold must be positive")
+    if args.max_snapshots < 1 or args.lookback < 1 or args.holding_snapshots < 1 or args.max_gap_seconds < 1 or args.min_unique_buyers_30s < 1 or args.min_train_trades < 10:
+        parser.error("snapshot limits, lookback, holding snapshots, max gap and buyer threshold must be positive; min train trades must be >=10")
     if not D(0) < args.min_provider_coverage_pct <= D(100):
         parser.error("minimum provider agreement coverage must be in (0, 100]")
     if args.starting_balance_usd <= 0 or not D(0) < args.position_fraction <= D("0.01"):
