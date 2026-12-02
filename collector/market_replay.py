@@ -10,6 +10,7 @@ import argparse
 import asyncio
 import json
 import os
+import hashlib
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -25,6 +26,7 @@ TIERS = (10_000, 50_000, 100_000)
 
 @dataclass(frozen=True)
 class Snapshot:
+    snapshot_id: int
     mint: str
     pair: str
     observed_at: datetime
@@ -34,6 +36,8 @@ class Snapshot:
 
 @dataclass(frozen=True)
 class Candidate:
+    entry_snapshot_id: int
+    exit_snapshot_id: int
     mint: str
     pair: str
     entry_at: datetime
@@ -65,7 +69,7 @@ def load_series(rows: Iterable[dict]) -> dict[tuple[str, str], list[Snapshot]]:
                 or liquidity is None or liquidity <= 0 or not isinstance(observed, datetime)):
             continue
         key = (row["token_mint"], row["pair_address"])
-        grouped[key].append(Snapshot(key[0], key[1], observed, price, liquidity))
+        grouped[key].append(Snapshot(int(row.get("snapshot_id", 0)), key[0], key[1], observed, price, liquidity))
     for snapshots in grouped.values():
         snapshots.sort(key=lambda x: x.observed_at)
     return grouped
@@ -98,7 +102,7 @@ def build_candidates(
                     and entry.liquidity_usd >= min_liquidity_usd
                     and exit_snapshot.liquidity_usd >= min_liquidity_usd):
                 candidates.append(Candidate(
-                    entry.mint, entry.pair, entry.observed_at, exit_snapshot.observed_at,
+                    entry.snapshot_id, exit_snapshot.snapshot_id, entry.mint, entry.pair, entry.observed_at, exit_snapshot.observed_at,
                     entry.price_usd, exit_snapshot.price_usd,
                     entry.liquidity_usd, exit_snapshot.liquidity_usd, momentum,
                 ))
@@ -163,6 +167,8 @@ def simulate_tier(
         max_drawdown = max(max_drawdown, peak - balance)
         records.append({
             "sequence": len(records) + 1,
+            "entry_snapshot_id": candidate.entry_snapshot_id,
+            "exit_snapshot_id": candidate.exit_snapshot_id,
             "mint": candidate.mint,
             "pair": candidate.pair,
             "entry_at": candidate.entry_at.isoformat(),
@@ -189,6 +195,7 @@ def simulate_tier(
         "requested_round_trips": transactions,
         "completed_round_trips": count,
         "data_sufficient": count == transactions,
+        "profitability_gate": "pass" if net_pnl > 0 and gross_loss > 0 and gross_profit / gross_loss > D("1.2") else "fail",
         "starting_balance_usd": str(starting_balance_usd),
         "ending_balance_usd": str(balance),
         "net_pnl_usd": str(net_pnl),
@@ -224,7 +231,7 @@ async def fetch_snapshots(database_url: str, since: datetime | None, limit: int)
     try:
         async with pool.acquire() as conn:
             return await conn.fetch(
-                """SELECT token_mint,pair_address,target_is_base,price_usd,liquidity_usd,observed_at
+                """SELECT snapshot_id,token_mint,pair_address,target_is_base,price_usd,liquidity_usd,observed_at
                    FROM collector_market_snapshots
                    WHERE source='dexscreener' AND target_is_base=true
                      AND price_usd IS NOT NULL AND liquidity_usd IS NOT NULL
@@ -249,6 +256,9 @@ async def run(args) -> int:
         since = since.astimezone(timezone.utc)
     rows = await fetch_snapshots(database_url, since, args.max_snapshots)
     series = load_series(rows)
+    dataset_digest = hashlib.sha256("\\n".join(
+        f"{r['snapshot_id']}|{r['token_mint']}|{r['pair_address']}|{r['observed_at']}|{r['price_usd']}|{r['liquidity_usd']}" for r in rows
+    ).encode("utf-8")).hexdigest()
     candidates = build_candidates(
         series, lookback=args.lookback, holding_snapshots=args.holding_snapshots,
         momentum_threshold_bps=D(str(args.momentum_threshold_bps)),
@@ -269,6 +279,7 @@ async def run(args) -> int:
         )
         report["tier"] = tier
         report["snapshot_rows_loaded"] = len(rows)
+        report["dataset_sha256"] = dataset_digest
         report["distinct_mints"] = len({key[0] for key in series})
         report["distinct_pairs"] = len(series)
         report["eligible_candidate_round_trips"] = len(candidates)
