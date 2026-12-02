@@ -150,6 +150,29 @@ impl PaperBook {
         Ok(fill)
     }
 
+    /// Execute a previously requested partial risk reduction only against a fresh quote.
+    /// ExitReview is deliberately not auto-executed; it requires a separate explicit decision.
+    pub fn execute_requested_reduction(
+        &mut self, idempotency_key: String, position_id: &str,
+        exit_quote_price: f64, quote_age_ms: u64, quote_fresh: bool,
+        fee_fraction: f64, slippage_fraction: f64,
+    ) -> Result<PaperFill, &'static str> {
+        let basis_points = self.positions.get(position_id)
+            .ok_or("position_not_found")?.requested_reduction_bps;
+        if basis_points == 0 { return Err("no_reduction_requested"); }
+        let request = PaperCloseRequest {
+            idempotency_key, position_id: position_id.to_string(),
+            exit_quote_price, quote_age_ms, quote_fresh,
+            close_fraction: basis_points as f64 / 10_000.0,
+            fee_fraction, slippage_fraction,
+        };
+        let fill = self.close(request)?;
+        if let Some(position) = self.positions.get_mut(position_id) {
+            position.requested_reduction_bps = 0;
+        }
+        Ok(fill)
+    }
+
     pub fn close(&mut self, request: PaperCloseRequest) -> Result<PaperFill, &'static str> {
         if let Some((prior, fill)) = self.close_requests.get(&request.idempotency_key) {
             return if prior == &request { Ok(fill.clone()) } else { Err("idempotency_key_conflict") };
@@ -264,6 +287,37 @@ mod tests {
             fee_fraction:0.001,slippage_fraction:0.01};
         let f=b.close(r).unwrap();assert_eq!(f.remaining_token_quantity,0.0);
         assert!(b.position("mint-A-entry-1").unwrap().closed);
+    }
+    #[test] fn adaptive_reduction_executes_only_with_fresh_quote() {
+        let mut b=PaperBook::default();b.open(open_request()).unwrap();
+        let d=AdaptiveDecision{regime:MarketRegime::Distribution,
+            actions:vec![PositionAction::ReduceExposure{basis_points:2500}],
+            adverse_observations:2,reasons:vec!["market_distribution_detected"]};
+        b.apply_adaptive_decision(&d);
+        let f=b.execute_requested_reduction("adaptive-cut-1".into(),"mint-A-entry-1",
+            1.8,200,true,0.001,0.01).unwrap();
+        assert!(f.partial);
+        assert!((f.token_quantity/f.remaining_token_quantity-1.0/3.0).abs()<1e-8);
+        assert_eq!(b.position("mint-A-entry-1").unwrap().requested_reduction_bps,0);
+    }
+    #[test] fn stale_quote_cannot_execute_adaptive_reduction() {
+        let mut b=PaperBook::default();b.open(open_request()).unwrap();
+        let d=AdaptiveDecision{regime:MarketRegime::Distribution,
+            actions:vec![PositionAction::ReduceExposure{basis_points:2500}],
+            adverse_observations:2,reasons:vec!["market_distribution_detected"]};
+        b.apply_adaptive_decision(&d);
+        assert_eq!(b.execute_requested_reduction("adaptive-cut-1".into(),"mint-A-entry-1",
+            1.8,5000,false,0.001,0.01),Err("exit_quote_stale"));
+        assert!(!b.position("mint-A-entry-1").unwrap().closed);
+    }
+    #[test] fn exit_review_is_not_an_automatic_full_exit() {
+        let mut b=PaperBook::default();b.open(open_request()).unwrap();
+        let d=AdaptiveDecision{regime:MarketRegime::Capitulation,
+            actions:vec![PositionAction::ExitReview],adverse_observations:1,
+            reasons:vec!["critical_liquidity_or_price_deterioration"]};
+        b.apply_adaptive_decision(&d);
+        let p=b.position("mint-A-entry-1").unwrap();
+        assert!(p.exit_review_required);assert!(!p.closed);
     }
     #[test] fn adaptive_actions_freeze_entries_and_mark_open_positions() {
         let mut b=PaperBook::default();b.open(open_request()).unwrap();
