@@ -13,7 +13,7 @@ from collector.api import create_app
 from collector.paper_ledger import create_paper_account
 from collector.auth import internal_request_signature
 from collector.decoder import b58encode
-from collector.gecko_ohlcv import MIN_REQUEST_INTERVAL_SECONDS, reserve_global_request_slot
+from collector.gecko_ohlcv import MIN_REQUEST_INTERVAL_SECONDS, claim_next_pair, reserve_global_request_slot
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 JWT_SECRET = "runtime-integration-jwt-secret-" + ("j" * 40)
@@ -100,6 +100,34 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                    WHERE provider='geckoterminal'"""
             )
         self.assertGreaterEqual((stored-second).total_seconds(), MIN_REQUEST_INTERVAL_SECONDS - 0.001)
+
+    async def test_gecko_claims_recent_launch_pool_before_any_paper_decision(self):
+        mint = b58encode(bytes([3] * 32))
+        pair = "FreshLaunchPool111"
+        provider = "launch-queue-test-provider"
+        now = datetime.now(timezone.utc)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_feeds(provider_id,endpoint_label,enabled)
+                   VALUES($1,'integration-test',TRUE) ON CONFLICT(provider_id) DO NOTHING""",
+                provider,
+            )
+            await conn.execute(
+                """INSERT INTO collector_decoded_events
+                   (signature,slot,event_index,program_id,instruction_name,relation,
+                    actor_wallet,mint,provider_id,observed_at,decoder_version,account_map)
+                   VALUES($1,100,0,'PumpProgram','create','created',$2,$3,$4,$5,'test', '{}'::jsonb)""",
+                "launch-signature-" + mint, b58encode(bytes([4] * 32)), mint, provider, now,
+            )
+            await conn.execute(
+                """INSERT INTO collector_market_snapshots
+                   (token_mint,pair_address,target_is_base,price_usd,liquidity_usd,
+                    observed_at,raw_payload)
+                   VALUES($1,$2,TRUE,0.00001,25000,$3,'{}'::jsonb)""",
+                mint, pair, now,
+            )
+        claimed = await claim_next_pair(self.pool)
+        self.assertEqual(claimed, (mint, pair))
 
     async def test_internal_ohlcv_endpoint_requires_hmac_and_returns_only_closed_contiguous_candles(self):
         mint = b58encode(bytes([2] * 32))
