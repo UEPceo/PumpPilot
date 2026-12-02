@@ -136,3 +136,16 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [x] Add the 10,000-operation soak to CI and publish the JSONL trace and summary as a 30-day artifact.
 - [ ] Verify the new runner on CI and inspect the full artifact for count, sequence continuity, hash-chain integrity, duplicate IDs, PnL reconciliation and resource use.
 - [ ] This is a deterministic lifecycle/ledger stress test, not a market replay, profitability test, persistent PostgreSQL test or mainnet validation. It does not create actual Solana transactions.
+
+
+## PostgreSQL paper-ledger persistence — adapter foundation
+
+- [x] Add an internal asyncpg persistence adapter for paper accounts, immutable strategy decisions/evidence, positions, idempotent order requests and fills using migration 010.
+- [x] Persist entry decision + position + buy request + fill atomically in one transaction.
+- [x] Persist partial/full exit position snapshots + sell request + fill atomically, with row locking and version increments.
+- [x] Serialize same-key requests with PostgreSQL transaction advisory locks; exact retries replay existing fills, conflicting payloads fail closed.
+- [x] Refuse entry when the account is paused/frozen or research/validated mode does not match the strategy decision.
+- [x] Add PostgreSQL integration tests for concurrent duplicate entry, conflicting idempotency reuse, duplicate exit and frozen-account rejection.
+- [ ] Verify CI integration tests and add process-kill/restart recovery tests against persisted positions.
+- [ ] Wire trusted Rust paper-engine decisions/fills into this adapter through an authenticated internal runtime boundary; do not accept client-authored fills or decisions.
+- [ ] Add periodic reconciliation between in-memory Rust state and PostgreSQL before enabling continuous paper execution.
