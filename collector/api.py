@@ -409,15 +409,9 @@ async def market_flow_observation(request: web.Request) -> web.Response:
                       COUNT(*) FILTER (WHERE relation='sold') AS sell_events,
                       COUNT(DISTINCT actor_wallet) FILTER (WHERE relation='bought') AS unique_buyers,
                       COUNT(DISTINCT actor_wallet) FILTER (WHERE relation='sold') AS unique_sellers,
-                      SUM(ABS(quote_delta_raw)) FILTER
-                        (WHERE relation='bought' AND balance_status='complete'
-                         AND quote_direction_consistent=TRUE)::text AS buy_quote_raw,
-                      SUM(ABS(quote_delta_raw)) FILTER
-                        (WHERE relation='sold' AND balance_status='complete'
-                         AND quote_direction_consistent=TRUE)::text AS sell_quote_raw,
-                      SUM(quote_delta_raw) FILTER
-                        (WHERE balance_status='complete'
-                         AND quote_direction_consistent=TRUE)::text AS net_quote_flow_raw,
+                      (SUM(ABS(quote_delta_raw)) FILTER (WHERE relation='bought' AND balance_status='complete' AND quote_direction_consistent=TRUE))::text AS buy_quote_raw,
+                      (SUM(ABS(quote_delta_raw)) FILTER (WHERE relation='sold' AND balance_status='complete' AND quote_direction_consistent=TRUE))::text AS sell_quote_raw,
+                      (SUM(quote_delta_raw) FILTER (WHERE balance_status='complete' AND quote_direction_consistent=TRUE))::text AS net_quote_flow_raw,
                       COUNT(*) FILTER (WHERE balance_status='complete') AS complete_events,
                       COUNT(*) FILTER (WHERE balance_status<>'complete') AS incomplete_events,
                       COUNT(DISTINCT provider_id) AS observed_provider_count,
