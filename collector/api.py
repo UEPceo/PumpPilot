@@ -7,14 +7,19 @@ import os
 import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 import asyncpg
 from aiohttp import WSMsgType, web
 
 from .auth import (
     ACCESS_TTL_SECONDS, hash_secret, has_scope, issue_access_token,
-    validate_lab_event, verify_access_token,
+    validate_lab_event, verify_access_token, verify_internal_request,
 )
+from .paper_ledger import (
+    IdempotencyConflict, PaperAccountUnavailable, record_entry, record_exit,
+)
+from .paper_recovery import PaperLedgerCorruption, recover_account_snapshot
 
 REFRESH_TTL_DAYS = 30
 MAX_GRAPH_EDGES = 100
@@ -22,6 +27,7 @@ MAX_LAB_PAGE = 500
 LAB_AUTH_RECHECK_SECONDS = 30
 POOL_KEY = web.AppKey("pool", object)
 JWT_SECRET_KEY = web.AppKey("jwt_secret", str)
+INTERNAL_PAPER_SECRET_KEY = web.AppKey("internal_paper_secret", str)
 GRAPH_STREAM_SLOTS_KEY = web.AppKey("graph_stream_slots", asyncio.Semaphore)
 
 
@@ -538,6 +544,143 @@ async def market_flow_observation(request: web.Request) -> web.Response:
     })
 
 
+def _json_safe(value):
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+async def authenticate_internal_paper(request: web.Request, body: bytes) -> None:
+    secret = request.app[INTERNAL_PAPER_SECRET_KEY]
+    if len(secret.encode("utf-8")) < 32:
+        raise web.HTTPServiceUnavailable(text="internal paper runtime is disabled")
+    timestamp = request.headers.get("X-PumpPilot-Timestamp", "")
+    nonce = request.headers.get("X-PumpPilot-Nonce", "")
+    signature = request.headers.get("X-PumpPilot-Signature", "")
+    try:
+        verify_internal_request(
+            secret, timestamp, nonce, request.method, request.path, body, signature,
+        )
+    except ValueError:
+        raise web.HTTPUnauthorized(text="invalid internal paper request")
+    async with request.app[POOL_KEY].acquire() as conn:
+        async with conn.transaction():
+            inserted = await conn.fetchval(
+                """INSERT INTO paper_internal_nonces(nonce,expires_at)
+                   VALUES($1,now()+interval '2 minutes')
+                   ON CONFLICT(nonce) DO NOTHING RETURNING nonce""",
+                nonce,
+            )
+            if inserted is None:
+                raise web.HTTPUnauthorized(text="internal paper request replayed")
+            await conn.execute(
+                "DELETE FROM paper_internal_nonces WHERE expires_at < now()"
+            )
+
+
+async def _internal_json_body(request: web.Request) -> dict:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        value = json.loads(raw)
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid internal paper JSON")
+    if not isinstance(value, dict):
+        raise web.HTTPBadRequest(text="internal paper body must be an object")
+    return value
+
+
+def _required_object(body: dict, key: str) -> dict:
+    value = body.get(key)
+    if not isinstance(value, dict):
+        raise web.HTTPBadRequest(text=f"{key} must be an object")
+    return value
+
+
+async def internal_paper_entry(request: web.Request) -> web.Response:
+    body = await _internal_json_body(request)
+    required = {"account_id", "decision", "evidence", "request", "fill",
+                "position", "engine_version"}
+    if not required.issubset(body) or set(body) - (required | {"observed_at"}):
+        raise web.HTTPBadRequest(text="invalid internal paper entry fields")
+    try:
+        account_id = uuid.UUID(body["account_id"])
+        observed_at = None
+        if body.get("observed_at") is not None:
+            observed_at = datetime.fromisoformat(
+                str(body["observed_at"]).replace("Z", "+00:00")
+            )
+            if observed_at.tzinfo is None:
+                raise ValueError("observed_at_timezone_required")
+        result = await record_entry(
+            request.app[POOL_KEY],
+            account_id=account_id,
+            decision=_required_object(body, "decision"),
+            evidence=_required_object(body, "evidence"),
+            request=_required_object(body, "request"),
+            fill=_required_object(body, "fill"),
+            position=_required_object(body, "position"),
+            engine_version=body["engine_version"],
+            observed_at=observed_at,
+        )
+    except IdempotencyConflict:
+        raise web.HTTPConflict(text="paper_idempotency_conflict")
+    except PaperAccountUnavailable:
+        raise web.HTTPConflict(text="paper_account_unavailable")
+    except (ValueError, TypeError, KeyError):
+        raise web.HTTPBadRequest(text="invalid_internal_paper_entry")
+    return web.json_response(_json_safe(result))
+
+
+async def internal_paper_exit(request: web.Request) -> web.Response:
+    body = await _internal_json_body(request)
+    required = {"account_id", "position_id", "request", "fill", "position"}
+    if set(body) != required:
+        raise web.HTTPBadRequest(text="invalid internal paper exit fields")
+    try:
+        account_id = uuid.UUID(body["account_id"])
+        if not isinstance(body["position_id"], str):
+            raise ValueError("invalid_position_id")
+        result = await record_exit(
+            request.app[POOL_KEY],
+            account_id=account_id,
+            position_id=body["position_id"],
+            request=_required_object(body, "request"),
+            fill=_required_object(body, "fill"),
+            position=_required_object(body, "position"),
+        )
+    except IdempotencyConflict:
+        raise web.HTTPConflict(text="paper_idempotency_conflict")
+    except PaperAccountUnavailable:
+        raise web.HTTPConflict(text="paper_position_unavailable")
+    except (ValueError, TypeError, KeyError):
+        raise web.HTTPBadRequest(text="invalid_internal_paper_exit")
+    return web.json_response(_json_safe(result))
+
+
+async def internal_paper_account_snapshot(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+        snapshot = await recover_account_snapshot(request.app[POOL_KEY], account_id)
+    except ValueError:
+        raise web.HTTPBadRequest(text="invalid_account_id")
+    except PaperAccountUnavailable:
+        raise web.HTTPNotFound(text="paper_account_not_found")
+    except PaperLedgerCorruption:
+        raise web.HTTPConflict(text="paper_ledger_reconciliation_failed")
+    return web.json_response(_json_safe(snapshot))
+
+
 async def create_lab_session(request: web.Request) -> web.Response:
     claims = await authenticate(request, "lab:write")
     body = await _body(request)
@@ -733,12 +876,15 @@ async def list_lab_events(request: web.Request) -> web.Response:
     } for row in rows]})
 
 
-def create_app(pool: asyncpg.Pool, jwt_secret: str) -> web.Application:
+def create_app(
+    pool: asyncpg.Pool, jwt_secret: str, internal_paper_secret: str = "",
+) -> web.Application:
     if len(jwt_secret.encode("utf-8")) < 32:
         raise ValueError("PUMPPILOT_JWT_SECRET must contain at least 32 bytes")
     app = web.Application(client_max_size=64 * 1024)
     app[POOL_KEY] = pool
     app[JWT_SECRET_KEY] = jwt_secret
+    app[INTERNAL_PAPER_SECRET_KEY] = internal_paper_secret
     app[GRAPH_STREAM_SLOTS_KEY] = asyncio.Semaphore(50)
     app.router.add_get("/health", health)
     app.router.add_post("/v1/device/pair", pair_device)
@@ -749,6 +895,9 @@ def create_app(pool: asyncpg.Pool, jwt_secret: str) -> web.Application:
     app.router.add_get("/v1/wallet/balance-ledger", wallet_balance_ledger)
     app.router.add_get("/v1/market/flow", market_flow_observation)
     app.router.add_get("/v1/graph/stream", graph_stream)
+    app.router.add_post("/internal/v1/paper/entry", internal_paper_entry)
+    app.router.add_post("/internal/v1/paper/exit", internal_paper_exit)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/snapshot", internal_paper_account_snapshot)
     app.router.add_post("/v1/lab/sessions", create_lab_session)
     app.router.add_get("/v1/lab/sessions/{session_id}/events", list_lab_events)
     app.router.add_post("/v1/lab/sessions/{session_id}/end", end_lab_session)
@@ -759,10 +908,11 @@ def create_app(pool: asyncpg.Pool, jwt_secret: str) -> web.Application:
 async def main() -> None:
     database_url = os.getenv("DATABASE_URL", "").strip()
     jwt_secret = os.getenv("PUMPPILOT_JWT_SECRET", "")
+    internal_paper_secret = os.getenv("PUMPPILOT_INTERNAL_PAPER_SECRET", "")
     if not database_url:
         raise RuntimeError("DATABASE_URL is required")
     pool = await asyncpg.create_pool(database_url, min_size=2, max_size=12, command_timeout=15)
-    app = create_app(pool, jwt_secret)
+    app = create_app(pool, jwt_secret, internal_paper_secret)
 
     async def close_pool(_app):
         await pool.close()
