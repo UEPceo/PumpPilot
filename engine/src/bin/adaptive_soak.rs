@@ -43,11 +43,14 @@ fn run(transactions:u64)->Result<(),String>{
     let mut first_oos=0u64;
     for n in 1..=transactions {
         let setup=if n%2==0 {1u16}else{2u16};
-        let key=SetupKey{regime:1,setup};
+        let phase_len=(transactions/2).max(1);
+        let regime=if n<=phase_len {1u8}else{2u8};
+        let key=SetupKey{regime,setup};
         let noise=(lcg(n)%101) as i64-50;
-        // Synthetic cohorts with intentionally different latent edge:
-        // setup 1 has +200 bps gross drift; setup 2 has -100 bps gross drift.
-        let gross_move_bps=(if setup==1 {200i64}else{-100i64})+noise;
+        // Synthetic regime reversal: setup 1 leads in regime 1; setup 2 leads
+        // in regime 2. Each new regime must independently earn its own evidence.
+        let setup_is_winner=(regime==1 && setup==1)||(regime==2 && setup==2);
+        let gross_move_bps=(if setup_is_winner {200i64}else{-100i64})+noise;
         let entry_size=0.01f64;
         let entry_slip=0.002f64; let exit_slip=0.002f64;
         let fee=0.001f64;
@@ -71,9 +74,10 @@ fn run(transactions:u64)->Result<(),String>{
         baseline.add(pnl,entry_size);
         if multiplier>0.0 { adaptive.add(pnl*multiplier,entry_size*multiplier); }
 
-        // OOS begins only after both setup cohorts have accumulated 30 closed observations.
+        // OOS begins independently in each regime only after both setup cohorts
+        // have accumulated 30 closed outcomes in that regime.
         let current_samples=learner.assess(key).sample_count;
-        let is_oos=current_samples>=30 && n>60;
+        let is_oos=current_samples>=30;
         if is_oos {
             if first_oos==0 { first_oos=n; }
             baseline_oos.add(pnl,entry_size);
