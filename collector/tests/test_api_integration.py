@@ -82,6 +82,59 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
 
 
+
+    async def test_wallet_balance_ledger_is_scoped_paginated_and_not_pnl(self):
+        _, paired = await self.pair_device()
+        headers = {"Authorization": "Bearer " + paired["access_token"]}
+        now = datetime.now(timezone.utc)
+        async with self.pool.acquire() as conn:
+            ids = []
+            for index in range(2):
+                row = await conn.fetchrow(
+                    """INSERT INTO collector_event_balance_deltas
+                       (signature,slot,event_index,program_id,provider_id,actor_wallet,mint,relation,
+                        token_delta_raw,token_decimals,quote_mint,quote_delta_raw,quote_decimals,
+                        quote_delta_attribution,wallet_lamport_delta_raw,transaction_fee_lamports,
+                        actor_paid_fee_lamports,fee_payer_wallet,direction_consistent,
+                        quote_direction_consistent,balance_status,details,observed_at)
+                       VALUES($1,$2,0,$3,'integration-provider',$4,$5,'bought',
+                              100,6,$6,-200,9,'owner_net_transaction_delta_not_instruction_amount',
+                              -5000,5000,5000,$4,TRUE,TRUE,'complete','{}'::jsonb,$7)
+                       RETURNING id""",
+                    str(index + 1) * 64, 200 + index, PROGRAM, WALLET, MINT,
+                    "So11111111111111111111111111111111111111112", now,
+                )
+                ids.append(int(row["id"]))
+        first = await self.client.get(
+            "/v1/wallet/balance-ledger",
+            params={"wallet": WALLET, "mint": MINT, "limit": "1"},
+            headers=headers,
+        )
+        self.assertEqual(first.status, 200)
+        page = await first.json()
+        self.assertEqual(len(page["entries"]), 1)
+        self.assertTrue(page["has_more"])
+        self.assertEqual(page["entries"][0]["token_delta_raw"], "100")
+        self.assertFalse(page["interpretation"]["is_realized_pnl"])
+        self.assertNotIn("realized_pnl", page)
+        second = await self.client.get(
+            "/v1/wallet/balance-ledger",
+            params={"wallet": WALLET, "mint": MINT, "limit": "1",
+                    "before_id": str(page["next_before_id"])},
+            headers=headers,
+        )
+        self.assertEqual(second.status, 200)
+        self.assertEqual(len((await second.json())["entries"]), 1)
+        invalid = await self.client.get(
+            "/v1/wallet/balance-ledger", params={"wallet": "not-a-public-key"},
+            headers=headers,
+        )
+        self.assertEqual(invalid.status, 400)
+        unpaired = await self.client.get(
+            "/v1/wallet/balance-ledger", params={"wallet": WALLET}
+        )
+        self.assertEqual(unpaired.status, 401)
+
     async def test_lab_socket_revalidates_revoked_session_while_idle(self):
         _, paired = await self.pair_device()
         headers = {"Authorization": "Bearer " + paired["access_token"]}
@@ -228,7 +281,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await conn.execute(
                 """INSERT INTO collector_pairing_codes(id,code_hash,scopes,expires_at)
                    VALUES($1,$2,$3,now()+interval '10 minutes')""",
-                uuid.uuid4(), hash_secret(code), ["graph:read", "lab:read", "lab:write"],
+                uuid.uuid4(), hash_secret(code), ["graph:read", "lab:read", "lab:write", "wallet:read"],
             )
         response = await self.client.post(
             "/v1/device/pair", json={"pairing_code": code, "device_id": "integration-device"}
