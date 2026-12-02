@@ -121,13 +121,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let win_rate_pct = wins as f64 * 100.0 / transactions as f64;
     let average_win = if wins > 0 { gross_profit / wins as f64 } else { 0.0 };
     let average_loss = if losses > 0 { gross_loss / losses as f64 } else { 0.0 };
-    let profit_factor = if gross_loss > 0.0 { gross_profit / gross_loss } else { f64::INFINITY };
+    let profit_factor = if gross_loss > 0.0 {
+        format!("{:.8}", gross_profit / gross_loss)
+    } else {
+        "null".to_string()
+    };
     let return_on_entry_notional_pct = if total_entry_notional > 0.0 {
         net_pnl / total_entry_notional * 100.0
     } else { 0.0 };
     let profitability_gate = if net_pnl > 0.0 && expectancy > 0.0 { "pass" } else { "fail" };
     println!(
-        "{{\"service\":\"pumppilot-paper-soak\",\"mode\":\"synthetic-paper-only\",\"transactions\":{},\"trace_events\":{},\"wins\":{},\"losses\":{},\"win_rate_pct\":{:.6},\"gross_profit_sol\":{:.12},\"gross_loss_sol\":{:.12},\"average_win_sol\":{:.12},\"average_loss_sol\":{:.12},\"profit_factor\":{:.8},\"net_pnl_sol\":{:.12},\"expectancy_per_trade_sol\":{:.12},\"total_entry_notional_sol\":{:.12},\"return_on_entry_notional_pct\":{:.8},\"max_drawdown_sol\":{:.12},\"profitability_gate\":\"{}\",\"idempotency_retries\":{},\"open_positions\":0,\"trace_file\":\"{}\",\"trace_chain_head\":\"{:016x}\",\"elapsed_ms\":{},\"execution_integrity_status\":\"passed\"}}",
+        "{{\"service\":\"pumppilot-paper-soak\",\"mode\":\"synthetic-paper-only\",\"transactions\":{},\"trace_events\":{},\"wins\":{},\"losses\":{},\"win_rate_pct\":{:.6},\"gross_profit_sol\":{:.12},\"gross_loss_sol\":{:.12},\"average_win_sol\":{:.12},\"average_loss_sol\":{:.12},\"profit_factor\":{},\"net_pnl_sol\":{:.12},\"expectancy_per_trade_sol\":{:.12},\"total_entry_notional_sol\":{:.12},\"return_on_entry_notional_pct\":{:.8},\"max_drawdown_sol\":{:.12},\"profitability_gate\":\"{}\",\"idempotency_retries\":{},\"open_positions\":0,\"trace_file\":\"{}\",\"trace_chain_head\":\"{:016x}\",\"elapsed_ms\":{},\"execution_integrity_status\":\"passed\"}}",
         transactions, trace_events, wins, losses, win_rate_pct, gross_profit, gross_loss,
         average_win, average_loss, profit_factor, net_pnl, expectancy, total_entry_notional,
         return_on_entry_notional_pct, max_drawdown, profitability_gate, transactions * 2,
