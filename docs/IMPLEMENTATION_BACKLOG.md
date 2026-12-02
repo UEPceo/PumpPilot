@@ -94,3 +94,6 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [x] Add an authenticated `market:read` endpoint exposing recent decoded buy/sell flow and feed health without inventing price, liquidity, executable sell quotes, PnL, or provider quorum.
 - [ ] Add independent per-provider event evidence and transaction-level reconciliation before claiming provider consensus.
 - [ ] Add token price reconstruction, pool reserve/liquidity snapshots, and fresh size-specific sell quotes; validate against independent sources before feeding position controls.
+
+- [x] Preserve each provider's decoded observation independently of canonical event deduplication; expose matching and mismatched source counts for token flow.
+- [ ] Add slot/fork reconciliation and provider gap backfill before using source agreement as a hard market-data confidence gate.
