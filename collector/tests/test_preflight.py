@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from collector import preflight
@@ -6,7 +7,7 @@ from collector import preflight
 
 class StagingPreflightTests(unittest.IsolatedAsyncioTestCase):
     async def test_preflight_requires_both_independent_provider_probes_and_database(self):
-        providers = [object(), object()]
+        providers = [SimpleNamespace(provider_id="a"), SimpleNamespace(provider_id="b")]
         registry = {
             "pump_buy": {"program_id": "Pump111111111111111111111111111111111111"},
             "pump_amm_buy": {"program_id": "AMM111111111111111111111111111111111111"},
@@ -52,7 +53,7 @@ class StagingPreflightTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_preflight_rejects_empty_decoder_registry(self):
         with patch.dict("os.environ", {"DATABASE_URL": "postgresql://test"}, clear=True):
-            with patch.object(preflight, "load_providers", return_value=[object(), object()]):
+            with patch.object(preflight, "load_providers", return_value=[SimpleNamespace(provider_id="a"), SimpleNamespace(provider_id="b")]):
                 with patch.object(preflight, "load_registry", return_value={}):
                     with self.assertRaisesRegex(RuntimeError, "no program IDs"):
                         await preflight.run_preflight()
