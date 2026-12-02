@@ -25,6 +25,12 @@ pub struct RegimeObservation {
     pub organic_buyers_change_pct: Option<f64>,
     /// Current realized volatility divided by its rolling baseline.
     pub volatility_ratio: Option<f64>,
+    /// Fresh, closed, contiguous OHLCV history was validated for this position.
+    pub indicator_data_fresh: bool,
+    /// 0=bullish, 1=mixed, 2=bearish, as computed by the multi-indicator analyzer.
+    pub indicator_alignment: Option<u8>,
+    pub indicator_conflict_ratio: Option<f64>,
+    pub indicator_trend_strength: Option<f64>,
     /// Strategy's rolling net expectancy in basis points, only from fully closed trades.
     pub strategy_expectancy_bps: Option<f64>,
     pub strategy_closed_trade_count: u32,
@@ -120,6 +126,8 @@ impl AdaptiveController {
             x.price_change_pct,
             x.organic_buyers_change_pct,
             x.volatility_ratio,
+            x.indicator_conflict_ratio,
+            x.indicator_trend_strength,
             x.strategy_expectancy_bps,
             x.provider_agreement_coverage_pct,
         ];
@@ -127,6 +135,9 @@ impl AdaptiveController {
             || x.liquidity_drop_pct.map(|v| !(0.0..=100.0).contains(&v)).unwrap_or(false)
             || x.drawdown_from_peak_pct.map(|v| !(0.0..=100.0).contains(&v)).unwrap_or(false)
             || x.volatility_ratio.map(|v| v < 0.0).unwrap_or(false)
+            || x.indicator_conflict_ratio.map(|v| !(0.0..=0.5).contains(&v)).unwrap_or(false)
+            || x.indicator_trend_strength.map(|v| !(0.0..=1.0).contains(&v)).unwrap_or(false)
+            || x.indicator_alignment.map(|v| v > 2).unwrap_or(false)
             || x.provider_agreement_coverage_pct.map(|v| !(0.0..=100.0).contains(&v)).unwrap_or(false);
 
         let onchain_quorum_valid = x.onchain_evidence_fresh
@@ -154,6 +165,22 @@ impl AdaptiveController {
             };
         }
 
+        let indicator_valid = x.indicator_data_fresh
+            && x.indicator_alignment.is_some()
+            && x.indicator_conflict_ratio.is_some()
+            && x.indicator_trend_strength.is_some()
+            && x.volatility_ratio.is_some();
+        if !indicator_valid {
+            actions.push(PositionAction::FreezeNewEntries);
+            reasons.push("indicator_candles_stale_incomplete_or_unavailable");
+        }
+        let bearish_indicator = indicator_valid
+            && x.indicator_alignment == Some(2)
+            && x.indicator_trend_strength.map(|v| v >= 0.25).unwrap_or(false)
+            && x.indicator_conflict_ratio.map(|v| v <= 0.20).unwrap_or(false);
+        let conflicting_indicators = indicator_valid
+            && x.indicator_conflict_ratio.map(|v| v >= 0.35).unwrap_or(false);
+
         let liquidity_drop = x.liquidity_drop_pct;
         let drawdown = x.drawdown_from_peak_pct;
         let buyer_drop = x.organic_buyers_change_pct.map(|v| v <= -self.config.organic_buyer_drop_pct).unwrap_or(false);
@@ -165,9 +192,11 @@ impl AdaptiveController {
         let distribution = liquidity_drop.map(|v| v >= self.config.distribution_liquidity_drop_pct).unwrap_or(false)
             || drawdown.map(|v| v >= self.config.distribution_drawdown_pct).unwrap_or(false)
             || seller_dominance
-            || (buyer_drop && x.price_change_pct.map(|v| v < 0.0).unwrap_or(false));
+            || (buyer_drop && x.price_change_pct.map(|v| v < 0.0).unwrap_or(false))
+            || bearish_indicator;
         let high_volatility = x.volatility_ratio
-            .map(|v| v >= self.config.high_volatility_ratio).unwrap_or(false);
+            .map(|v| v >= self.config.high_volatility_ratio).unwrap_or(false)
+            || conflicting_indicators;
 
         let poor_strategy = x.strategy_closed_trade_count >= self.config.minimum_closed_trades
             && x.strategy_expectancy_bps
@@ -179,9 +208,13 @@ impl AdaptiveController {
             MarketRegime::Capitulation
         } else if distribution {
             reasons.push("market_distribution_detected");
+            if bearish_indicator { reasons.push("multi_indicator_bearish_alignment"); }
             MarketRegime::Distribution
         } else if high_volatility {
-            reasons.push("volatility_regime_shift");
+            if conflicting_indicators { reasons.push("multi_indicator_signal_conflict"); }
+            if x.volatility_ratio.map(|v| v >= self.config.high_volatility_ratio).unwrap_or(false) {
+                reasons.push("volatility_regime_shift");
+            }
             MarketRegime::HighVolatility
         } else if x.price_change_pct.map(|v| v > 0.0).unwrap_or(false) && !buyer_drop {
             MarketRegime::Expansion
@@ -233,7 +266,9 @@ mod tests {
             feed_healthy: true, sell_quote_fresh: true,
             liquidity_drop_pct: Some(2.0), drawdown_from_peak_pct: Some(3.0),
             price_change_pct: Some(4.0), organic_buyers_change_pct: Some(12.0),
-            volatility_ratio: Some(1.1), strategy_expectancy_bps: Some(8.0),
+            volatility_ratio: Some(1.1), indicator_data_fresh: true,
+            indicator_alignment: Some(0), indicator_conflict_ratio: Some(0.05),
+            indicator_trend_strength: Some(0.5), strategy_expectancy_bps: Some(8.0),
             strategy_closed_trade_count: 40,
             onchain_evidence_fresh: true, onchain_event_count_5m: 12,
             unique_buyers_30s: 8, unique_sellers_30s: 3,
