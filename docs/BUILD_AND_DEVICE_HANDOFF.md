@@ -49,8 +49,7 @@ If the current main commit has no successful run, do not treat an older artifact
 
 ## Next implementation gates
 
-1. M2b: decode raw transaction signatures using confirmed RPC `getTransaction`; validate Pump/PumpSwap instruction/account layouts, token mints, creator, bonding-curve lifecycle and swap direction. Keep unknown layouts as raw evidence, never inferred trades.
-2. M2c: provider event matching, slot-gap/backfill recovery, fork/commitment handling, duplicate suppression across providers and stale-feed fail-closed state.
+1. M2c: provider event matching, slot-gap/backfill recovery, fork/commitment handling, duplicate suppression across providers and stale-feed fail-closed state.
 3. M3: compile the Rust engine for supported Android ABIs and expose a narrow JNI boundary; prove parity against headless fixtures.
 4. M4: connect verified, timestamped market evidence to the Rust evaluator and local paper ledger; restart recovery and risk reconciliation must fail closed.
 5. M5: integrate the official Turnkey Android/Kotlin user-authentication and Solana wallet flow. Never embed server API-key JSON, seed phrases, or exported private keys.
