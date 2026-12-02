@@ -29,6 +29,7 @@ fn unhealthy_context() -> MarketContextSnapshot {
         onchain_evidence_fresh: false, onchain_event_count_5m: 0,
         onchain_unique_buyers_30s: 0, onchain_unique_sellers_30s: 0,
         onchain_buyer_change_pct: None, onchain_creator_sold_60s: None, onchain_provider_agreement_coverage_pct: None,
+        onchain_net_flow_ratio_pct: None, onchain_top_wallet_share_pct: None,
     }
 }
 
@@ -139,6 +140,8 @@ fn persist_and_apply_market_directives(
             unique_sellers_30s: context.onchain_unique_sellers_30s,
             creator_sold_60s: context.onchain_creator_sold_60s,
             provider_agreement_coverage_pct: context.onchain_provider_agreement_coverage_pct,
+            net_quote_flow_ratio_pct: context.onchain_net_flow_ratio_pct,
+            top_wallet_flow_share_pct: context.onchain_top_wallet_share_pct,
         };
         let decision = runtime.evaluate_position_market(&position_id, &observation);
         // Persist the updated hysteresis counter before persisting/applying any resulting directive.
@@ -209,6 +212,7 @@ mod tests {
                 onchain_unique_sellers_30s: 1, onchain_buyer_change_pct: Some(0.0),
                 onchain_creator_sold_60s: Some(false),
                 onchain_provider_agreement_coverage_pct: Some(100.0),
+                onchain_net_flow_ratio_pct: Some(15.0), onchain_top_wallet_share_pct: Some(20.0),
             }
         });
         assert_eq!(contexts.len(), 12);
