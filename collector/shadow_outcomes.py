@@ -1,0 +1,210 @@
+"""Counterfactual labels for evaluated candidates, isolated from realized paper fills.
+
+Labels use same-pair DEX price snapshots only. They are not OHLCV, executable
+quotes, net PnL, or inputs to the realized-trade learner.
+"""
+from __future__ import annotations
+
+import json
+import math
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any
+
+HORIZONS_SECONDS = (300, 900, 3600)
+ENTRY_LOOKAHEAD_SECONDS = 120
+ENDPOINT_GRACE_SECONDS = 120
+MAX_GAP_SECONDS = 120
+MIN_SAMPLES = 3
+
+
+def _json_object(value: Any) -> dict:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _decimal(value: Any) -> Decimal | None:
+    try:
+        result = Decimal(str(value))
+    except Exception:
+        return None
+    return result if result.is_finite() and result > 0 else None
+
+
+def build_shadow_label(observation: dict, snapshots: list[dict], horizon_seconds: int) -> dict | None:
+    """Build a label only when the same pair has a sufficiently dense, mature path."""
+    if horizon_seconds not in HORIZONS_SECONDS:
+        raise ValueError("unsupported_shadow_horizon")
+    if not snapshots:
+        return None
+    observed_at = datetime.fromtimestamp(observation["observed_at_ms"] / 1000, tz=timezone.utc)
+    entry = next((
+        row for row in snapshots
+        if observed_at <= row["observed_at"] <= observed_at + timedelta(seconds=ENTRY_LOOKAHEAD_SECONDS)
+    ), None)
+    if entry is None:
+        return None
+    entry_price = _decimal(entry["price_usd"])
+    if entry_price is None:
+        return None
+    target = entry["observed_at"] + timedelta(seconds=horizon_seconds)
+    deadline = target + timedelta(seconds=ENDPOINT_GRACE_SECONDS)
+    path = [
+        row for row in snapshots
+        if entry["observed_at"] <= row["observed_at"] <= deadline
+        and _decimal(row["price_usd"]) is not None
+    ]
+    endpoints = [row for row in path if target <= row["observed_at"] <= deadline]
+    if not endpoints:
+        return None
+    exit_row = endpoints[0]
+    exit_price = _decimal(exit_row["price_usd"])
+    if exit_price is None:
+        return None
+    # Include the endpoint only; later snapshots cannot leak into this horizon.
+    path = [row for row in path if row["observed_at"] <= exit_row["observed_at"]]
+    if len(path) < MIN_SAMPLES:
+        return None
+    gaps = [
+        (b["observed_at"] - a["observed_at"]).total_seconds()
+        for a, b in zip(path, path[1:])
+    ]
+    max_gap = math.ceil(max(gaps, default=0.0))
+    if max_gap > MAX_GAP_SECONDS:
+        return None
+    prices = [_decimal(row["price_usd"]) for row in path]
+    if any(price is None for price in prices):
+        return None
+    max_price, min_price = max(prices), min(prices)
+    shadow_return = exit_price / entry_price - Decimal(1)
+    favorable = max(Decimal(0), max_price / entry_price - Decimal(1))
+    adverse = min(Decimal(0), min_price / entry_price - Decimal(1))
+    return {
+        "entry_snapshot_id": int(entry["snapshot_id"]),
+        "exit_snapshot_id": int(exit_row["snapshot_id"]),
+        "pair_address": entry["pair_address"],
+        "entry_price_usd": str(entry_price),
+        "exit_price_usd": str(exit_price),
+        "max_price_usd": str(max_price),
+        "min_price_usd": str(min_price),
+        "sample_count": len(path),
+        "max_gap_seconds": max_gap,
+        "shadow_return_fraction": str(shadow_return),
+        "max_favorable_excursion_fraction": str(favorable),
+        "max_adverse_excursion_fraction": str(adverse),
+        "indicator_features": _json_object(observation.get("evidence")).get("indicator_intelligence"),
+        "decision_action": observation["action"],
+        "decision_score": int(observation["score"]),
+    }
+
+
+async def label_matured_observations(pool, *, limit: int = 200) -> int:
+    """Persist matured 5m/15m/60m labels; duplicate runs are idempotent."""
+    if not 1 <= limit <= 1000:
+        raise ValueError("shadow_label_limit_out_of_range")
+    inserted = 0
+    now = datetime.now(timezone.utc)
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984210)
+            observations = await conn.fetch(
+                """SELECT o.account_id,o.observation_id,o.mint,o.action,o.score,
+                          o.evidence,o.observed_at_ms,
+                          ARRAY(
+                            SELECT h.seconds FROM unnest(ARRAY[300,900,3600]::int[]) h(seconds)
+                            WHERE o.observed_at_ms <= $2::bigint - (h.seconds+120)::bigint*1000
+                              AND NOT EXISTS (
+                                SELECT 1 FROM paper_strategy_shadow_outcomes x
+                                WHERE x.account_id=o.account_id
+                                  AND x.observation_id=o.observation_id
+                                  AND x.horizon_seconds=h.seconds
+                              )
+                          ) AS missing_horizons
+                   FROM paper_strategy_observations o
+                   WHERE o.observed_at_ms <= $1
+                     AND EXISTS (
+                       SELECT 1 FROM collector_market_snapshots s
+                       WHERE s.token_mint=o.mint AND s.target_is_base=TRUE
+                         AND s.price_usd>0 AND s.liquidity_usd>0
+                         AND s.observed_at >= to_timestamp(o.observed_at_ms/1000.0)
+                         AND s.observed_at <= to_timestamp(o.observed_at_ms/1000.0)
+                             + interval '120 seconds'
+                     )
+                     AND EXISTS (
+                       SELECT 1 FROM unnest(ARRAY[300,900,3600]::int[]) h(seconds)
+                       WHERE o.observed_at_ms <= $2 - (h.seconds+120)*1000
+                         AND NOT EXISTS (
+                           SELECT 1 FROM paper_strategy_shadow_outcomes x
+                           WHERE x.account_id=o.account_id
+                             AND x.observation_id=o.observation_id
+                             AND x.horizon_seconds=h.seconds
+                         )
+                     )
+                   ORDER BY o.observed_at_ms
+                   LIMIT $3""",
+                int(now.timestamp() * 1000),
+                int(now.timestamp() * 1000),
+                limit,
+            )
+            for observation in observations:
+                observed_at = datetime.fromtimestamp(
+                    observation["observed_at_ms"] / 1000, tz=timezone.utc
+                )
+                entry = await conn.fetchrow(
+                    """SELECT snapshot_id,pair_address,price_usd,observed_at
+                       FROM collector_market_snapshots
+                       WHERE token_mint=$1 AND target_is_base=TRUE
+                         AND price_usd>0 AND liquidity_usd>0
+                         AND observed_at >= $2
+                         AND observed_at <= $2 + interval '120 seconds'
+                       ORDER BY observed_at ASC,liquidity_usd DESC
+                       LIMIT 1""",
+                    observation["mint"], observed_at,
+                )
+                if entry is None:
+                    continue
+                rows = await conn.fetch(
+                    """SELECT snapshot_id,pair_address,price_usd,observed_at
+                       FROM collector_market_snapshots
+                       WHERE token_mint=$1 AND pair_address=$2 AND target_is_base=TRUE
+                         AND price_usd>0 AND liquidity_usd>0
+                         AND observed_at >= $3
+                         AND observed_at <= $3 + interval '3720 seconds'
+                       ORDER BY observed_at ASC,snapshot_id ASC""",
+                    observation["mint"], entry["pair_address"], entry["observed_at"],
+                )
+                snapshot_path = [dict(row) for row in rows]
+                for horizon in observation["missing_horizons"]:
+                    if horizon not in HORIZONS_SECONDS:
+                        continue
+                    label = build_shadow_label(dict(observation), snapshot_path, horizon)
+                    if label is None:
+                        continue
+                    await conn.execute(
+                        """INSERT INTO paper_strategy_shadow_outcomes
+                           (account_id,observation_id,mint,pair_address,horizon_seconds,
+                            observed_at_ms,entry_snapshot_id,exit_snapshot_id,
+                            entry_price_usd,exit_price_usd,max_price_usd,min_price_usd,
+                            sample_count,max_gap_seconds,shadow_return_fraction,
+                            max_favorable_excursion_fraction,max_adverse_excursion_fraction,
+                            indicator_features,decision_action,decision_score)
+                           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,
+                                  $15,$16,$17,$18::jsonb,$19,$20)
+                           ON CONFLICT(account_id,observation_id,horizon_seconds) DO NOTHING""",
+                        observation["account_id"], observation["observation_id"],
+                        observation["mint"], label["pair_address"], horizon,
+                        observation["observed_at_ms"], label["entry_snapshot_id"],
+                        label["exit_snapshot_id"], label["entry_price_usd"],
+                        label["exit_price_usd"], label["max_price_usd"], label["min_price_usd"],
+                        label["sample_count"], label["max_gap_seconds"],
+                        label["shadow_return_fraction"], label["max_favorable_excursion_fraction"],
+                        label["max_adverse_excursion_fraction"],
+                        json.dumps(label["indicator_features"]) if label["indicator_features"] is not None else None,
+                        label["decision_action"], label["decision_score"],
+                    )
+                    inserted += 1
+    return inserted

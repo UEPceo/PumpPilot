@@ -1,0 +1,721 @@
+import asyncio
+import json
+import os
+import time
+import uuid
+import unittest
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+
+import asyncpg
+from aiohttp.test_utils import TestClient, TestServer
+
+from collector.api import create_app
+from collector.auth import internal_request_signature
+
+from collector import migrate
+from collector.paper_ledger import (
+    IdempotencyConflict,
+    PaperAccountUnavailable,
+    create_paper_account,
+    freeze_paper_account,
+    record_entry,
+    record_exit,
+)
+from collector.paper_recovery import PaperLedgerCorruption, recover_account_snapshot
+from collector.worker import Provider, register_provider, mark_provider_connected, update_heartbeat
+
+DATABASE_URL = os.getenv("DATABASE_URL")
+
+
+@unittest.skipUnless(DATABASE_URL, "requires PostgreSQL integration service")
+class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        os.environ["DATABASE_URL"] = DATABASE_URL
+        await migrate.main()
+        self.pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
+        self.account_id = await create_paper_account(self.pool, "validated", "integration paper account")
+
+    async def asyncTearDown(self):
+        await self.pool.close()
+
+    def entry_payload(self, key=None):
+        key = key or f"paper-entry-{self.account_id}"
+        return {
+            "decision": {
+                "action": "EnterPaper", "score": 86, "research_mode": False,
+                "stages_passed": 7, "stages_total": 7, "reasons": [],
+            },
+            "evidence": {
+                "provider_agreement_coverage_pct": 100.0,
+                "provider_count": 2, "slot_gap_detected": False,
+                "synthetic": True, "fixture_id": "paper-ledger-integration",
+            },
+            "request": {
+                "idempotency_key": key, "mint": "synthetic-mint-ledger",
+                "entry_quote_price": "1.25", "quote_age_ms": 100,
+            },
+            "fill": {
+                "filled_size_sol": "0.05", "token_quantity": "0.0398",
+                "effective_price": "1.255", "fee_sol": "0.00005",
+                "slippage_fraction": "0.004", "partial": False,
+            },
+            "position": {
+                "position_id": key, "remaining_token_quantity": "0.0398",
+                "remaining_cost_basis_sol": "0.05005", "realized_net_pnl_sol": "0",
+            },
+        }
+
+    async def persist_entry(self, payload):
+        return await record_entry(
+            self.pool, account_id=self.account_id,
+            decision=payload["decision"], evidence=payload["evidence"],
+            request=payload["request"], fill=payload["fill"],
+            position=payload["position"], engine_version="integration-test",
+            observed_at=datetime.now(timezone.utc),
+        )
+
+    async def test_concurrent_distinct_entries_cannot_exceed_open_position_limit(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE paper_accounts SET max_open_positions=1,max_positions_per_mint=2 WHERE account_id=$1",
+                self.account_id,
+            )
+        payloads = [self.entry_payload(f"concurrent-cap-{index}") for index in range(2)]
+        for index, payload in enumerate(payloads):
+            payload["request"]["mint"] = f"synthetic-concurrent-mint-{index}"
+        results = await asyncio.gather(
+            *(self.persist_entry(payload) for payload in payloads),
+            return_exceptions=True,
+        )
+        self.assertEqual(sum(isinstance(result, dict) for result in results), 1)
+        self.assertEqual(sum(isinstance(result, PaperAccountUnavailable) for result in results), 1)
+        async with self.pool.acquire() as conn:
+            open_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM paper_positions WHERE account_id=$1 AND status='open'",
+                self.account_id,
+            )
+        self.assertEqual(open_count, 1)
+
+    async def test_account_rejects_entries_after_open_position_limit(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE paper_accounts SET max_open_positions=2,max_positions_per_mint=3 WHERE account_id=$1",
+                self.account_id,
+            )
+        for index in range(2):
+            payload = self.entry_payload(f"position-cap-{index}")
+            payload["request"]["mint"] = f"synthetic-mint-cap-{index}"
+            await self.persist_entry(payload)
+        payload = self.entry_payload("position-cap-overflow")
+        payload["request"]["mint"] = "synthetic-mint-cap-overflow"
+        with self.assertRaisesRegex(PaperAccountUnavailable, "portfolio_max_open_positions_reached"):
+            await self.persist_entry(payload)
+
+    async def test_account_aggregate_exposure_cap_preserves_capital_reserve(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE paper_accounts
+                   SET starting_capital_sol=0.1,max_open_positions=10,max_positions_per_mint=10,
+                       max_single_position_fraction=0.10,max_aggregate_exposure_fraction=0.60,
+                       reserve_fraction=0.30
+                   WHERE account_id=$1""",
+                self.account_id,
+            )
+        for index in range(7):
+            payload = self.entry_payload(f"capital-cap-{index}")
+            payload["request"]["mint"] = f"synthetic-mint-capital-{index}"
+            payload["fill"].update({
+                "filled_size_sol": "0.008", "fee_sol": "0.000008",
+                "token_quantity": "0.00637",
+            })
+            payload["position"].update({
+                "remaining_token_quantity": "0.00637",
+                "remaining_cost_basis_sol": "0.008008",
+            })
+            await self.persist_entry(payload)
+        payload = self.entry_payload("capital-cap-overflow")
+        payload["request"]["mint"] = "synthetic-mint-capital-overflow"
+        payload["fill"].update({
+            "filled_size_sol": "0.008", "fee_sol": "0.000008",
+            "token_quantity": "0.00637",
+        })
+        payload["position"].update({
+            "remaining_token_quantity": "0.00637",
+            "remaining_cost_basis_sol": "0.008008",
+        })
+        with self.assertRaisesRegex(PaperAccountUnavailable, "portfolio_aggregate_exposure_cap_exceeded"):
+            await self.persist_entry(payload)
+
+    async def test_concurrent_duplicate_entry_is_written_once(self):
+        payload = self.entry_payload()
+        first, second = await asyncio.gather(
+            self.persist_entry(payload), self.persist_entry(payload)
+        )
+        self.assertEqual({first["replayed"], second["replayed"]}, {False, True})
+        async with self.pool.acquire() as conn:
+            decisions = await conn.fetchval(
+                "SELECT COUNT(*) FROM paper_decisions WHERE account_id=$1", self.account_id
+            )
+            positions = await conn.fetchval(
+                "SELECT COUNT(*) FROM paper_positions WHERE account_id=$1", self.account_id
+            )
+            fills = await conn.fetchval(
+                "SELECT COUNT(*) FROM paper_fills WHERE idempotency_key=$1",
+                payload["request"]["idempotency_key"],
+            )
+        self.assertEqual(decisions, 1)
+        self.assertEqual(positions, 1)
+        self.assertEqual(fills, 1)
+
+    async def test_reusing_entry_key_with_different_payload_is_rejected(self):
+        payload = self.entry_payload()
+        await self.persist_entry(payload)
+        conflicting = self.entry_payload()
+        conflicting["request"]["entry_quote_price"] = "9.99"
+        with self.assertRaises(IdempotencyConflict):
+            await self.persist_entry(conflicting)
+
+    async def test_entry_exit_and_duplicate_exit_reconcile_position(self):
+        payload = self.entry_payload("paper-roundtrip-002")
+        await self.persist_entry(payload)
+        exit_request = {
+            "idempotency_key": "paper-roundtrip-002:exit",
+            "exit_quote_price": "1.40", "quote_age_ms": 120,
+        }
+        exit_fill = {
+            "filled_size_sol": "0.055", "token_quantity": "0.0398",
+            "effective_price": "1.397", "fee_sol": "0.000055",
+            "slippage_fraction": "0.002", "realized_net_pnl_sol": "0.004",
+        }
+        closed_position = {
+            "remaining_token_quantity": "0", "remaining_cost_basis_sol": "0",
+            "realized_net_pnl_sol": "0.004", "closed": True,
+            "requested_reduction_bps": 0, "exit_review_required": False,
+        }
+        kwargs = dict(
+            account_id=self.account_id, position_id=payload["position"]["position_id"],
+            request=exit_request, fill=exit_fill, position=closed_position,
+        )
+        first, second = await asyncio.gather(
+            record_exit(self.pool, **kwargs), record_exit(self.pool, **kwargs)
+        )
+        self.assertEqual({first["replayed"], second["replayed"]}, {False, True})
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT status,remaining_token_quantity,realized_net_pnl_sol,version "
+                "FROM paper_positions WHERE position_id=$1",
+                payload["position"]["position_id"],
+            )
+            fills = await conn.fetchval(
+                "SELECT COUNT(*) FROM paper_fills WHERE idempotency_key=$1",
+                exit_request["idempotency_key"],
+            )
+        self.assertEqual(row["status"], "closed")
+        self.assertEqual(Decimal(row["remaining_token_quantity"]), Decimal("0"))
+        self.assertEqual(Decimal(row["realized_net_pnl_sol"]), Decimal("0.004"))
+        self.assertEqual(row["version"], 2)
+        self.assertEqual(fills, 1)
+
+    async def test_closed_adaptive_trade_persists_net_edge_outcome_once(self):
+        payload = self.entry_payload("paper-edge-history-001")
+        payload["evidence"]["adaptive_edge"] = {"regime": 2, "setup": 17}
+        await self.persist_entry(payload)
+        await record_exit(
+            self.pool, account_id=self.account_id,
+            position_id=payload["position"]["position_id"],
+            request={"idempotency_key": "paper-edge-history-001:exit"},
+            fill={"filled_size_sol": "0.055", "token_quantity": "0.0398",
+                  "effective_price": "1.397", "fee_sol": "0.000055",
+                  "slippage_fraction": "0.002", "realized_net_pnl_sol": "0.004"},
+            position={"remaining_token_quantity": "0", "remaining_cost_basis_sol": "0",
+                      "realized_net_pnl_sol": "0.004", "closed": True},
+        )
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT regime,setup,net_return_fraction,source FROM paper_edge_outcomes WHERE position_id=$1",
+                payload["position"]["position_id"],
+            )
+            count = await conn.fetchval(
+                "SELECT count(*) FROM paper_edge_outcomes WHERE position_id=$1",
+                payload["position"]["position_id"],
+            )
+        self.assertEqual(row["regime"], 2)
+        self.assertEqual(row["setup"], 17)
+        self.assertAlmostEqual(float(row["net_return_fraction"]), 0.004 / 0.05005, places=10)
+        self.assertEqual(row["source"], "reconciled_paper_fill_ledger")
+        self.assertEqual(count, 1)
+
+    async def test_authenticated_edge_history_api_returns_reconciled_persisted_outcomes(self):
+        payload = self.entry_payload("paper-edge-api-001")
+        payload["evidence"]["adaptive_edge"] = {"regime": 2, "setup": 17}
+        await self.persist_entry(payload)
+        await record_exit(
+            self.pool, account_id=self.account_id,
+            position_id=payload["position"]["position_id"],
+            request={"idempotency_key": "paper-edge-api-001:exit"},
+            fill={"filled_size_sol": "0.055", "token_quantity": "0.0398",
+                  "effective_price": "1.397", "fee_sol": "0.000055",
+                  "slippage_fraction": "0.002", "realized_net_pnl_sol": "0.004"},
+            position={"remaining_token_quantity": "0", "remaining_cost_basis_sol": "0",
+                      "realized_net_pnl_sol": "0.004", "closed": True},
+        )
+        secret = "internal-paper-integration-secret-000000"
+        app = create_app(self.pool, "jwt-integration-secret-000000000000000000", secret)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            path = f"/internal/v1/paper/accounts/{self.account_id}/edge-history"
+            timestamp = str(int(time.time()))
+            nonce = "nonce-" + uuid.uuid4().hex
+            signature = internal_request_signature(secret, timestamp, nonce, "GET", path, b"")
+            response = await client.get(
+                path + "?offset=0&limit=10",
+                headers={
+                    "X-PumpPilot-Timestamp": timestamp,
+                    "X-PumpPilot-Nonce": nonce,
+                    "X-PumpPilot-Signature": signature,
+                },
+            )
+            self.assertEqual(response.status, 200)
+            body = await response.json()
+            self.assertEqual(body["reconciliation"], "passed")
+            self.assertEqual(body["total"], 1)
+            self.assertEqual(body["outcomes"][0]["position_id"], "paper-edge-api-001")
+            self.assertEqual(body["outcomes"][0]["regime"], 2)
+            self.assertEqual(body["outcomes"][0]["setup"], 17)
+        finally:
+            await client.close()
+
+    async def test_authenticated_market_context_uses_fresh_pair_snapshots_and_rpc_health(self):
+        mint = "TokenMint111111111111111111111111111111111"
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE collector_feeds SET enabled=FALSE")
+        provider_a = Provider(f"rpc-a-{self.account_id.hex}", "wss://rpc-a.example", "https://rpc-a.example")
+        provider_b = Provider(f"rpc-b-{self.account_id.hex}", "wss://rpc-b.example", "https://rpc-b.example")
+        for provider in (provider_a, provider_b):
+            await register_provider(self.pool, provider)
+            await mark_provider_connected(self.pool, provider.provider_id)
+            await update_heartbeat(self.pool, provider.provider_id, 1000)
+        now = datetime.now(timezone.utc)
+        async with self.pool.acquire() as conn:
+            for minutes_ago, price, liquidity in ((2, "1.0", "10000"), (1, "0.8", "5000")):
+                await conn.execute(
+                    "INSERT INTO collector_market_snapshots(token_mint,pair_address,target_is_base,price_usd,liquidity_usd,observed_at,raw_payload) VALUES($1,'pair-context-1',TRUE,$2,$3,$4,'{}'::jsonb)",
+                    mint, price, liquidity, now - timedelta(minutes=minutes_ago),
+                )
+        secret = "internal-paper-integration-secret-000000"
+        app = create_app(self.pool, "jwt-integration-secret-000000000000000000", secret)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            path = f"/internal/v1/market/{mint}/context"
+            timestamp = str(int(time.time()))
+            nonce = "nonce-" + uuid.uuid4().hex
+            signature = internal_request_signature(secret, timestamp, nonce, "GET", path, b"")
+            response = await client.get(path, headers={
+                "X-PumpPilot-Timestamp": timestamp, "X-PumpPilot-Nonce": nonce,
+                "X-PumpPilot-Signature": signature,
+            })
+            self.assertEqual(response.status, 200)
+            body = await response.json()
+            self.assertTrue(body["feed_healthy"], body)
+            self.assertTrue(body["market_data_fresh"])
+            self.assertAlmostEqual(body["price_change_pct"], -20.0, places=6)
+            self.assertAlmostEqual(body["liquidity_drop_pct"], 50.0, places=6)
+            self.assertFalse(body["sell_quote_fresh"])
+            self.assertFalse(body["limitations"]["automatic_exit_allowed"])
+        finally:
+            await client.close()
+
+    async def test_strategy_observation_audits_rejects_and_is_idempotent(self):
+        secret = "internal-paper-integration-secret-000000"
+        app = create_app(self.pool, "jwt-integration-secret-000000000000000000", secret)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            path = "/internal/v1/paper/observation"
+            body = {
+                "account_id": str(self.account_id),
+                "observation_id": "candidate-observation-reject-001",
+                "mint": "TokenMint111111111111111111111111111111111",
+                "decision": {
+                    "action": "Reject", "score": 12, "research_mode": True,
+                    "stages_passed": 2, "stages_total": 7,
+                    "reasons": ["organic_demand_not_confirmed"],
+                },
+                "evidence": {
+                    "indicator_intelligence": {"version": 1, "values": [0.1] * 16},
+                    "provider_agreement_coverage_pct": 100.0,
+                },
+                "engine_version": "test-adaptive-indicators",
+                "observed_at_ms": 1796198400000,
+            }
+            raw = json.dumps(body, separators=(",", ":")).encode()
+            replay_body = dict(body, observed_at_ms=body["observed_at_ms"] + 5000)
+            replay_raw = json.dumps(replay_body, separators=(",", ":")).encode()
+            statuses = []
+            for payload_raw in (raw, replay_raw):
+                timestamp = str(int(time.time()))
+                nonce = "nonce-" + uuid.uuid4().hex
+                signature = internal_request_signature(secret, timestamp, nonce, "POST", path, payload_raw)
+                response = await client.post(path, data=payload_raw, headers={
+                    "Content-Type": "application/json", "X-PumpPilot-Timestamp": timestamp,
+                    "X-PumpPilot-Nonce": nonce, "X-PumpPilot-Signature": signature,
+                })
+                statuses.append(response.status)
+                result = await response.json()
+            self.assertEqual(statuses, [201, 200])
+            self.assertTrue(result["idempotent_replay"])
+
+            conflicting = dict(body)
+            conflicting["decision"] = dict(body["decision"], score=13)
+            raw_conflict = json.dumps(conflicting, separators=(",", ":")).encode()
+            timestamp = str(int(time.time()))
+            nonce = "nonce-" + uuid.uuid4().hex
+            signature = internal_request_signature(secret, timestamp, nonce, "POST", path, raw_conflict)
+            response = await client.post(path, data=raw_conflict, headers={
+                "Content-Type": "application/json", "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce, "X-PumpPilot-Signature": signature,
+            })
+            self.assertEqual(response.status, 409)
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    "SELECT action,score,research_mode FROM paper_strategy_observations WHERE account_id=$1 AND observation_id=$2",
+                    self.account_id, body["observation_id"],
+                )
+            self.assertEqual(row["action"], "Reject")
+            self.assertEqual(row["score"], 12)
+            self.assertTrue(row["research_mode"])
+
+            observed_at = datetime.fromtimestamp(body["observed_at_ms"] / 1000, tz=timezone.utc)
+            prices = ["1.0", "1.1", "0.9", "1.2", "1.05", "1.1"]
+            async with self.pool.acquire() as conn:
+                for index, price in enumerate(prices):
+                    await conn.execute(
+                        """INSERT INTO collector_market_snapshots
+                           (token_mint,pair_address,target_is_base,price_usd,liquidity_usd,
+                            observed_at,raw_payload)
+                           VALUES($1,'ShadowPair111',TRUE,$2,10000,$3,'{}'::jsonb)""",
+                        body["mint"], Decimal(price), observed_at + timedelta(seconds=index * 60),
+                    )
+            from collector.shadow_outcomes import label_matured_observations
+            labelled = await label_matured_observations(self.pool)
+            self.assertEqual(labelled, 1)
+            async with self.pool.acquire() as conn:
+                shadow = await conn.fetchrow(
+                    """SELECT horizon_seconds,sample_count,max_gap_seconds,
+                              shadow_return_fraction,indicator_features,label_source
+                       FROM paper_strategy_shadow_outcomes
+                       WHERE account_id=$1 AND observation_id=$2""",
+                    self.account_id, body["observation_id"],
+                )
+            self.assertEqual(shadow["horizon_seconds"], 300)
+            self.assertEqual(shadow["sample_count"], 6)
+            self.assertEqual(shadow["max_gap_seconds"], 60)
+            self.assertEqual(shadow["label_source"], "dexscreener_same_pair_snapshot_path")
+            features = shadow["indicator_features"]
+            if isinstance(features, str):
+                features = json.loads(features)
+            self.assertEqual(features["version"], 1)
+        finally:
+            await client.close()
+
+    async def test_authenticated_position_directive_persists_reduction_and_is_idempotent(self):
+        payload = self.entry_payload("paper-directive-001")
+        await self.persist_entry(payload)
+        secret = "internal-paper-integration-secret-000000"
+        app = create_app(self.pool, "jwt-integration-secret-000000000000000000", secret)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            path = "/internal/v1/paper/position-directive"
+            body = {
+                "directive_id": "directive-paper-directive-001",
+                "account_id": str(self.account_id),
+                "position_id": payload["position"]["position_id"],
+                "action": "reduce_exposure", "basis_points": 2500,
+                "reason": "persistent_liquidity_decline",
+            }
+            raw = json.dumps(body, separators=(",", ":")).encode()
+            for replay in (False, True):
+                timestamp = str(int(time.time()))
+                nonce = "nonce-" + uuid.uuid4().hex
+                signature = internal_request_signature(secret, timestamp, nonce, "POST", path, raw)
+                response = await client.post(path, data=raw, headers={
+                    "Content-Type": "application/json", "X-PumpPilot-Timestamp": timestamp,
+                    "X-PumpPilot-Nonce": nonce, "X-PumpPilot-Signature": signature,
+                })
+                self.assertEqual(response.status, 200)
+                self.assertEqual((await response.json())["idempotent_replay"], replay)
+            async with self.pool.acquire() as conn:
+                position = await conn.fetchrow(
+                    "SELECT requested_reduction_bps FROM paper_positions WHERE position_id=$1",
+                    payload["position"]["position_id"],
+                )
+                count = await conn.fetchval(
+                    "SELECT count(*) FROM paper_position_directives WHERE directive_id=$1",
+                    body["directive_id"],
+                )
+            self.assertEqual(position["requested_reduction_bps"], 2500)
+            self.assertEqual(count, 1)
+        finally:
+            await client.close()
+
+    async def test_adaptive_controller_state_is_durable_monotonic_and_idempotent(self):
+        payload = self.entry_payload("paper-controller-state-001")
+        await self.persist_entry(payload)
+        secret = "internal-paper-integration-secret-000000"
+        app = create_app(self.pool, "jwt-integration-secret-000000000000000000", secret)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            position_id = payload["position"]["position_id"]
+            post_path = "/internal/v1/paper/controller-state"
+            body = {
+                "account_id": str(self.account_id), "position_id": position_id,
+                "adverse_observations": 2, "observed_at_ms": 1000, "expected_previous_observed_at_ms": 0,
+            }
+            raw = json.dumps(body, separators=(",", ":")).encode()
+            for replay in (False, True):
+                timestamp = str(int(time.time()))
+                nonce = "nonce-" + uuid.uuid4().hex
+                signature = internal_request_signature(secret, timestamp, nonce, "POST", post_path, raw)
+                response = await client.post(post_path, data=raw, headers={
+                    "Content-Type": "application/json", "X-PumpPilot-Timestamp": timestamp,
+                    "X-PumpPilot-Nonce": nonce, "X-PumpPilot-Signature": signature,
+                })
+                self.assertEqual(response.status, 200)
+                self.assertEqual((await response.json())["idempotent_replay"], replay)
+
+            stale = dict(body, adverse_observations=1, observed_at_ms=1001, expected_previous_observed_at_ms=0)
+            raw_stale = json.dumps(stale, separators=(",", ":")).encode()
+            timestamp = str(int(time.time()))
+            nonce = "nonce-" + uuid.uuid4().hex
+            signature = internal_request_signature(secret, timestamp, nonce, "POST", post_path, raw_stale)
+            response = await client.post(post_path, data=raw_stale, headers={
+                "Content-Type": "application/json", "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce, "X-PumpPilot-Signature": signature,
+            })
+            self.assertEqual(response.status, 409)
+
+            get_path = f"/internal/v1/paper/accounts/{self.account_id}/positions/{position_id}/controller-state"
+            timestamp = str(int(time.time()))
+            nonce = "nonce-" + uuid.uuid4().hex
+            signature = internal_request_signature(secret, timestamp, nonce, "GET", get_path, b"")
+            response = await client.get(get_path, headers={
+                "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce, "X-PumpPilot-Signature": signature,
+            })
+            self.assertEqual(response.status, 200)
+            state = await response.json()
+            self.assertTrue(state["restored"])
+            self.assertEqual(state["adverse_observations"], 2)
+            self.assertEqual(state["observed_at_ms"], 1000)
+        finally:
+            await client.close()
+
+    async def test_integrity_freeze_is_durable_and_audited(self):
+        await freeze_paper_account(self.pool, self.account_id, "test_integrity_failure")
+        async with self.pool.acquire() as conn:
+            account = await conn.fetchrow(
+                "SELECT paused,entries_frozen FROM paper_accounts WHERE account_id=$1",
+                self.account_id,
+            )
+            event = await conn.fetchrow(
+                "SELECT event_type,reason FROM paper_integrity_events WHERE account_id=$1 ORDER BY event_id DESC LIMIT 1",
+                self.account_id,
+            )
+        self.assertTrue(account["paused"])
+        self.assertTrue(account["entries_frozen"])
+        self.assertEqual(event["event_type"], "supervisor_freeze")
+        self.assertEqual(event["reason"], "test_integrity_failure")
+
+    async def test_frozen_account_rejects_new_entry(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE paper_accounts SET entries_frozen=TRUE WHERE account_id=$1",
+                self.account_id,
+            )
+        with self.assertRaises(PaperAccountUnavailable):
+            await self.persist_entry(self.entry_payload("paper-frozen-003"))
+
+    async def test_negative_realized_pnl_is_persisted_without_clamping(self):
+        payload = self.entry_payload("paper-loss-roundtrip-004")
+        await self.persist_entry(payload)
+        exit_request = {"idempotency_key": "paper-loss-roundtrip-004:exit"}
+        exit_fill = {
+            "filled_size_sol": "0.02", "token_quantity": "0.0398",
+            "effective_price": "0.50", "fee_sol": "0.00002",
+            "slippage_fraction": "0.01", "realized_net_pnl_sol": "-0.030",
+        }
+        closed_position = {
+            "remaining_token_quantity": "0", "remaining_cost_basis_sol": "0",
+            "realized_net_pnl_sol": "-0.030", "closed": True,
+        }
+        await record_exit(
+            self.pool, account_id=self.account_id,
+            position_id=payload["position"]["position_id"],
+            request=exit_request, fill=exit_fill, position=closed_position,
+        )
+        async with self.pool.acquire() as conn:
+            pnl = await conn.fetchval(
+                "SELECT realized_net_pnl_sol FROM paper_positions WHERE position_id=$1",
+                payload["position"]["position_id"],
+            )
+        self.assertEqual(Decimal(pnl), Decimal("-0.030"))
+
+
+    async def test_closed_trade_persists_indicator_vector_for_adaptive_learning(self):
+        payload = self.entry_payload("paper-indicator-learning-009")
+        payload["evidence"]["adaptive_edge"] = {"regime": 1, "setup": 7}
+        payload["evidence"]["indicator_intelligence"] = {
+            "version": 1, "regime": 1, "alignment": 0,
+            "bullish_votes": 9, "bearish_votes": 1,
+            "conflict_ratio": 0.1, "trend_strength": 0.4,
+            "volatility_ratio": 1.1, "values": [0.25] * 16,
+        }
+        await self.persist_entry(payload)
+        await record_exit(
+            self.pool, account_id=self.account_id,
+            position_id=payload["position"]["position_id"],
+            request={"idempotency_key": "paper-indicator-learning-009:exit"},
+            fill={
+                "filled_size_sol": "0.05", "token_quantity": "0.0398",
+                "effective_price": "1.30", "fee_sol": "0.00005",
+                "slippage_fraction": "0.004", "realized_net_pnl_sol": "0.001",
+            },
+            position={
+                "remaining_token_quantity": "0", "remaining_cost_basis_sol": "0",
+                "realized_net_pnl_sol": "0.001", "closed": True,
+            },
+        )
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT regime,setup,indicator_features FROM paper_edge_outcomes WHERE position_id=$1",
+                payload["position"]["position_id"],
+            )
+        self.assertEqual(row["regime"], 1)
+        self.assertEqual(row["setup"], 7)
+        features = row["indicator_features"]
+        if isinstance(features, str):
+            features = json.loads(features)
+        self.assertEqual(features["version"], 1)
+        self.assertEqual(len(features["values"]), 16)
+        self.assertEqual(features["values"], [0.25] * 16)
+
+    async def test_partial_position_recovers_after_pool_restart(self):
+        payload = self.entry_payload("paper-restart-partial-005")
+        await self.persist_entry(payload)
+        first_exit = {
+            "idempotency_key": "paper-restart-partial-005:exit-1",
+            "exit_quote_price": "1.50", "quote_age_ms": 100,
+        }
+        await record_exit(
+            self.pool, account_id=self.account_id,
+            position_id=payload["position"]["position_id"],
+            request=first_exit,
+            fill={
+                "filled_size_sol": "0.03", "token_quantity": "0.0199",
+                "effective_price": "1.50", "fee_sol": "0.00003",
+                "slippage_fraction": "0.002", "realized_net_pnl_sol": "0.002",
+            },
+            position={
+                "remaining_token_quantity": "0.0199",
+                "remaining_cost_basis_sol": "0.025025",
+                "realized_net_pnl_sol": "0.002", "closed": False,
+                "requested_reduction_bps": 0, "exit_review_required": False,
+            },
+        )
+
+        # A fresh pool models a collector process restart: recovery reads only
+        # committed PostgreSQL state, not the previous process's in-memory book.
+        await self.pool.close()
+        self.pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
+        recovered = await recover_account_snapshot(self.pool, self.account_id)
+        self.assertEqual(recovered["reconciliation"], "passed")
+        self.assertEqual(recovered["open_position_count"], 1)
+        position = recovered["positions"][0]
+        self.assertEqual(Decimal(position["remaining_token_quantity"]), Decimal("0.0199"))
+        self.assertEqual(Decimal(position["remaining_cost_basis_sol"]), Decimal("0.025025"))
+        self.assertEqual(Decimal(position["realized_net_pnl_sol"]), Decimal("0.002"))
+        self.assertEqual(position["fill_count"], 2)
+        self.assertEqual(set(recovered["seen_idempotency_keys"]),
+                         {"paper-restart-partial-005", "paper-restart-partial-005:exit-1"})
+
+        second_exit = {"idempotency_key": "paper-restart-partial-005:exit-2"}
+        await record_exit(
+            self.pool, account_id=self.account_id,
+            position_id=payload["position"]["position_id"],
+            request=second_exit,
+            fill={
+                "filled_size_sol": "0.03", "token_quantity": "0.0199",
+                "effective_price": "1.51", "fee_sol": "0.00003",
+                "slippage_fraction": "0.002", "realized_net_pnl_sol": "0.003",
+            },
+            position={
+                "remaining_token_quantity": "0", "remaining_cost_basis_sol": "0",
+                "realized_net_pnl_sol": "0.005", "closed": True,
+                "requested_reduction_bps": 0, "exit_review_required": False,
+            },
+        )
+        recovered_closed = await recover_account_snapshot(self.pool, self.account_id)
+        self.assertEqual(recovered_closed["open_position_count"], 0)
+        self.assertEqual(recovered_closed["closed_position_count"], 1)
+        self.assertEqual(Decimal(recovered_closed["positions"][0]["realized_net_pnl_sol"]), Decimal("0.005"))
+        self.assertEqual(recovered_closed["positions"][0]["fill_count"], 3)
+
+    async def test_recovery_fails_closed_on_position_snapshot_drift(self):
+        payload = self.entry_payload("paper-recovery-corruption-006")
+        await self.persist_entry(payload)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE paper_positions SET remaining_cost_basis_sol=0.99 WHERE position_id=$1",
+                payload["position"]["position_id"],
+            )
+        with self.assertRaises(PaperLedgerCorruption):
+            await recover_account_snapshot(self.pool, self.account_id)
+
+
+    async def test_reusing_entry_key_with_different_fill_is_rejected(self):
+        payload = self.entry_payload("paper-entry-fill-conflict-007")
+        await self.persist_entry(payload)
+        conflicting = self.entry_payload("paper-entry-fill-conflict-007")
+        conflicting["fill"]["fee_sol"] = "0.00006"
+        conflicting["position"]["remaining_cost_basis_sol"] = "0.05006"
+        with self.assertRaises(IdempotencyConflict):
+            await self.persist_entry(conflicting)
+
+    async def test_exit_snapshot_mismatch_is_rejected_without_mutating_position(self):
+        payload = self.entry_payload("paper-exit-snapshot-conflict-008")
+        await self.persist_entry(payload)
+        with self.assertRaises(ValueError):
+            await record_exit(
+                self.pool, account_id=self.account_id,
+                position_id=payload["position"]["position_id"],
+                request={"idempotency_key": "paper-exit-snapshot-conflict-008:exit"},
+                fill={
+                    "filled_size_sol": "0.02", "token_quantity": "0.0199",
+                    "effective_price": "1.0", "fee_sol": "0.00002",
+                    "slippage_fraction": "0.01", "realized_net_pnl_sol": "0.001",
+                },
+                position={
+                    "remaining_token_quantity": "0.01",
+                    "remaining_cost_basis_sol": "0.025025",
+                    "realized_net_pnl_sol": "0.001", "closed": False,
+                },
+            )
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT remaining_token_quantity,remaining_cost_basis_sol,realized_net_pnl_sol,version "
+                "FROM paper_positions WHERE position_id=$1",
+                payload["position"]["position_id"],
+            )
+        self.assertEqual(Decimal(row["remaining_token_quantity"]), Decimal("0.0398"))
+        self.assertEqual(Decimal(row["remaining_cost_basis_sol"]), Decimal("0.05005"))
+        self.assertEqual(Decimal(row["realized_net_pnl_sol"]), Decimal("0"))
+        self.assertEqual(row["version"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

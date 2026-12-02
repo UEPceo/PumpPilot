@@ -1,0 +1,13 @@
+FROM rust:1.85-slim AS build
+WORKDIR /src
+COPY engine/Cargo.toml engine/Cargo.lock ./
+COPY engine/src ./src
+RUN cargo build --locked --release --bin lab_daemon
+
+FROM debian:bookworm-slim
+RUN useradd --system --uid 10001 --no-create-home pumppilot
+COPY --from=build /src/target/release/lab_daemon /usr/local/bin/lab_daemon
+USER 10001:10001
+ENV LAB_INTERVAL_SECONDS=60
+ENTRYPOINT ["/usr/local/bin/lab_daemon"]
+CMD ["--interval-seconds", "60"]

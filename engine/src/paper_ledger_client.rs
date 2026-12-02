@@ -1,0 +1,762 @@
+//! Rust-side client for the authenticated internal paper-ledger API.
+//!
+//! This client is intended for private service-to-service traffic inside the
+//! collector network. It deliberately supports plain HTTP only; never point it
+//! at an internet-facing endpoint. The API's HMAC secret must remain server-side.
+use crate::paper_execution::{PaperCloseRequest, PaperFill, PaperOpenRequest, PaperPosition, PaperSide};
+use crate::strategy::EntryAction;
+use crate::paper_execution::PaperRecoverySnapshot;
+use crate::paper_snapshot::{parse_recovery_snapshot, parse_edge_history_page, parse_market_context, parse_position_controller_state, parse_ohlcv_history, PaperEdgeHistoryPage, MarketContextSnapshot, PaperPositionControllerState, OhlcvHistory};
+use std::fmt;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+static NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug)]
+pub struct PaperLedgerClientError(pub String);
+
+impl fmt::Display for PaperLedgerClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for PaperLedgerClientError {}
+
+#[derive(Clone, Debug)]
+pub struct PaperLedgerClient {
+    host: String,
+    port: u16,
+    authority: String,
+    secret: Vec<u8>,
+    timeout: Duration,
+}
+
+impl PaperLedgerClient {
+    /// Configure an internal Docker-network URL such as http://api:8080.
+    /// TLS is intentionally not implemented here: this client must stay on a
+    /// private service network, never a public or mobile-facing route.
+    pub fn new(base_url: &str, secret: &str, timeout: Duration) -> Result<Self, PaperLedgerClientError> {
+        if secret.as_bytes().len() < 32 {
+            return Err(PaperLedgerClientError("internal paper secret must be at least 32 bytes".into()));
+        }
+        let authority = base_url.strip_prefix("http://")
+            .ok_or_else(|| PaperLedgerClientError("internal runtime URL must use private-network http://".into()))?;
+        if authority.is_empty() || authority.chars().any(|ch| matches!(ch, '/' | '?' | '#' | '@')) {
+            return Err(PaperLedgerClientError("invalid internal runtime authority".into()));
+        }
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, port_text)) if !host.is_empty() => {
+                let port = port_text.parse::<u16>()
+                    .map_err(|_| PaperLedgerClientError("invalid internal runtime port".into()))?;
+                if port == 0 { return Err(PaperLedgerClientError("invalid internal runtime port".into())); }
+                (host.to_string(), port)
+            }
+            _ => (authority.to_string(), 8080),
+        };
+        if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+            return Err(PaperLedgerClientError("invalid internal runtime host".into()));
+        }
+        if timeout.is_zero() {
+            return Err(PaperLedgerClientError("internal runtime timeout must be positive".into()));
+        }
+        Ok(Self {
+            host,
+            port,
+            authority: authority.to_string(),
+            secret: secret.as_bytes().to_vec(),
+            timeout,
+        })
+    }
+
+    /// Persist an entry before committing the candidate PaperBook to memory.
+    /// If the response is lost after the database commit, retrying the same
+    /// idempotency key replays the original fill and remains safe.
+    /// Persist every evaluated candidate, including Watch and Reject, before any paper action.
+    pub fn record_strategy_observation(
+        &self,
+        account_id: &str,
+        request: &PaperOpenRequest,
+        evidence_json: &str,
+        engine_version: &str,
+        observed_at_ms: u64,
+    ) -> Result<String, PaperLedgerClientError> {
+        if request.idempotency_key.is_empty() || request.idempotency_key.len() > 128
+            || request.mint.is_empty() || request.mint.len() > 128
+            || engine_version.is_empty() || engine_version.len() > 64
+            || observed_at_ms == 0 || !is_json_object(evidence_json) {
+            return Err(PaperLedgerClientError("invalid strategy observation payload".into()));
+        }
+        let action = match request.decision.action {
+            EntryAction::Reject => "Reject",
+            EntryAction::Watch => "Watch",
+            EntryAction::EnterPaper => "EnterPaper",
+            EntryAction::EnterPaperResearch => "EnterPaperResearch",
+        };
+        let reasons = request.decision.reasons.iter()
+            .map(|reason| format!("\"{}\"", escape_json(reason)))
+            .collect::<Vec<_>>().join(",");
+        let decision_json = format!(
+            "{{\"action\":\"{}\",\"score\":{},\"research_mode\":{},\"stages_passed\":{},\"stages_total\":{},\"reasons\":[{}]}}",
+            action, request.decision.score, request.decision.research_mode,
+            request.decision.stages_passed, request.decision.stages_total, reasons
+        );
+        let body = format!(
+            "{{\"account_id\":\"{}\",\"observation_id\":\"{}\",\"mint\":\"{}\",\"decision\":{},\"evidence\":{},\"engine_version\":\"{}\",\"observed_at_ms\":{}}}",
+            escape_json(account_id), escape_json(&request.idempotency_key),
+            escape_json(&request.mint), decision_json, evidence_json,
+            escape_json(engine_version), observed_at_ms
+        );
+        self.send("POST", "/internal/v1/paper/observation", body.as_bytes())
+    }
+
+    pub fn record_entry(
+        &self,
+        account_id: &str,
+        request: &PaperOpenRequest,
+        fill: &PaperFill,
+        position: &PaperPosition,
+        evidence_json: &str,
+        engine_version: &str,
+    ) -> Result<String, PaperLedgerClientError> {
+        if fill.side != PaperSide::Buy || position.closed
+            || position.position_id != request.idempotency_key
+            || position.mint != request.mint
+            || position.research_mode != request.decision.research_mode
+            || !is_json_object(evidence_json) {
+            return Err(PaperLedgerClientError("inconsistent paper entry persistence payload".into()));
+        }
+        let action = match request.decision.action {
+            EntryAction::EnterPaper => "EnterPaper",
+            EntryAction::EnterPaperResearch => "EnterPaperResearch",
+            _ => return Err(PaperLedgerClientError("strategy decision does not authorize paper entry".into())),
+        };
+        let reasons = request.decision.reasons.iter()
+            .map(|reason| format!("\"{}\"", escape_json(reason)))
+            .collect::<Vec<_>>().join(",");
+        let decision_json = format!(
+            "{{\"action\":\"{}\",\"score\":{},\"research_mode\":{},\"stages_passed\":{},\"stages_total\":{},\"reasons\":[{}]}}",
+            action, request.decision.score, request.decision.research_mode,
+            request.decision.stages_passed, request.decision.stages_total, reasons
+        );
+        let request_json = format!(
+            "{{\"idempotency_key\":\"{}\",\"mint\":\"{}\",\"entry_quote_price\":{},\"quote_age_ms\":{},\"quote_fresh\":{},\"fill_fraction\":{},\"fee_fraction\":{},\"slippage_fraction\":{}}}",
+            escape_json(&request.idempotency_key), escape_json(&request.mint),
+            number(request.entry_quote_price)?, request.quote_age_ms, request.quote_fresh,
+            number(request.fill_fraction)?, number(request.fee_fraction)?, number(request.slippage_fraction)?
+        );
+        let fill_json = format!(
+            "{{\"filled_size_sol\":{},\"token_quantity\":{},\"effective_price\":{},\"fee_sol\":{},\"slippage_fraction\":{},\"partial\":{}}}",
+            number(fill.filled_size_sol)?, number(fill.token_quantity)?,
+            number(fill.effective_price)?, number(fill.fee_sol)?,
+            number(request.slippage_fraction)?, fill.partial
+        );
+        let position_json = position_json(position)?;
+        let body = format!(
+            "{{\"account_id\":\"{}\",\"decision\":{},\"evidence\":{},\"request\":{},\"fill\":{},\"position\":{},\"engine_version\":\"{}\"}}",
+            escape_json(account_id), decision_json, evidence_json, request_json,
+            fill_json, position_json, escape_json(engine_version)
+        );
+        self.send("POST", "/internal/v1/paper/entry", body.as_bytes())
+    }
+
+    /// Persist a partial or full exit before committing the candidate PaperBook.
+    pub fn record_exit(
+        &self,
+        account_id: &str,
+        request: &PaperCloseRequest,
+        fill: &PaperFill,
+        position: &PaperPosition,
+    ) -> Result<String, PaperLedgerClientError> {
+        if fill.side != PaperSide::Sell || fill.position_id != request.position_id
+            || position.position_id != request.position_id {
+            return Err(PaperLedgerClientError("inconsistent paper exit persistence payload".into()));
+        }
+        let request_json = format!(
+            "{{\"idempotency_key\":\"{}\",\"exit_quote_price\":{},\"quote_age_ms\":{},\"quote_fresh\":{},\"close_fraction\":{},\"fee_fraction\":{},\"slippage_fraction\":{}}}",
+            escape_json(&request.idempotency_key), number(request.exit_quote_price)?,
+            request.quote_age_ms, request.quote_fresh, number(request.close_fraction)?,
+            number(request.fee_fraction)?, number(request.slippage_fraction)?
+        );
+        let fill_json = format!(
+            "{{\"filled_size_sol\":{},\"token_quantity\":{},\"effective_price\":{},\"fee_sol\":{},\"slippage_fraction\":{},\"realized_net_pnl_sol\":{}}}",
+            number(fill.filled_size_sol)?, number(fill.token_quantity)?,
+            number(fill.effective_price)?, number(fill.fee_sol)?,
+            number(request.slippage_fraction)?, number(fill.realized_net_pnl_sol)?
+        );
+        let body = format!(
+            "{{\"account_id\":\"{}\",\"position_id\":\"{}\",\"request\":{},\"fill\":{},\"position\":{}}}",
+            escape_json(account_id), escape_json(&request.position_id), request_json,
+            fill_json, position_json(position)?
+        );
+        self.send("POST", "/internal/v1/paper/exit", body.as_bytes())
+    }
+
+    /// Retrieve the PostgreSQL snapshot and run server-side fill reconciliation.
+    /// Fetch the latest server-computed health state for the strategy account.
+    pub fn strategy_health_status(&self, account_id: &str) -> Result<String, PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64 {
+            return Err(PaperLedgerClientError("invalid strategy health account id".into()));
+        }
+        let safe_id = escape_path_segment(account_id);
+        if safe_id != account_id {
+            return Err(PaperLedgerClientError("invalid strategy health account id".into()));
+        }
+        let path = format!("/internal/v1/paper/accounts/{}/strategy-health", safe_id);
+        let body = self.send("GET", &path, b"")?;
+        for status in ["critical", "degraded", "healthy", "insufficient_data"] {
+            if body.contains(&format!("\"status\":\"{}\" ", status))
+                || body.contains(&format!("\"status\":\"{}\"", status)) {
+                return Ok(status.to_string());
+            }
+        }
+        Err(PaperLedgerClientError("invalid strategy health response".into()))
+    }
+
+    pub fn account_snapshot(&self, account_id: &str) -> Result<String, PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64 {
+            return Err(PaperLedgerClientError("invalid paper account id".into()));
+        }
+        let safe_id = escape_path_segment(account_id);
+        if safe_id != account_id {
+            return Err(PaperLedgerClientError("invalid paper account id".into()));
+        }
+        let path = format!("/internal/v1/paper/accounts/{}/snapshot", safe_id);
+        self.send("GET", &path, b"")
+    }
+
+    /// Fetch and strictly decode the server-reconciled snapshot before enabling paper processing.
+    pub fn recovery_snapshot(&self, account_id: &str) -> Result<PaperRecoverySnapshot, PaperLedgerClientError> {
+        let body = self.account_snapshot(account_id)?;
+        parse_recovery_snapshot(&body).map_err(PaperLedgerClientError)
+    }
+
+    /// Persist an account-wide integrity pause. This latch survives process restarts.
+    pub fn freeze_account(&self, account_id: &str, reason: &str) -> Result<(), PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64 || reason.is_empty() || reason.len() > 160 {
+            return Err(PaperLedgerClientError("invalid paper freeze request".into()));
+        }
+        let body = format!(
+            "{{\"account_id\":\"{}\",\"reason\":\"{}\"}}",
+            escape_json(account_id), escape_json(reason)
+        );
+        self.send("POST", "/internal/v1/paper/freeze", body.as_bytes()).map(|_| ())
+    }
+
+    /// Fetch one bounded page of reconciled closed-trade learner outcomes.
+    pub fn edge_history_page(
+        &self, account_id: &str, offset: usize, limit: usize,
+    ) -> Result<PaperEdgeHistoryPage, PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64 || limit == 0 || limit > 1000 {
+            return Err(PaperLedgerClientError("invalid edge history request".into()));
+        }
+        let safe_id = escape_path_segment(account_id);
+        if safe_id != account_id {
+            return Err(PaperLedgerClientError("invalid paper account id".into()));
+        }
+        let path = format!(
+            "/internal/v1/paper/accounts/{}/edge-history?offset={}&limit={}",
+            safe_id, offset, limit
+        );
+        let body = self.send("GET", &path, b"")?;
+        parse_edge_history_page(&body).map_err(PaperLedgerClientError)
+    }
+
+    /// Persist one idempotent adaptive directive before updating local PaperBook state.
+    pub fn record_position_directive(
+        &self, account_id: &str, position_id: &str, action: &str,
+        basis_points: Option<u16>, reason: &str, observed_at_ms: u64,
+    ) -> Result<(), PaperLedgerClientError> {
+        let allowed = ["freeze_new_entries", "pause_strategy", "tighten_risk", "reduce_exposure", "exit_review"];
+        if account_id.is_empty() || account_id.len() > 64 || position_id.is_empty()
+            || position_id.len() > 128 || reason.is_empty() || reason.len() > 512
+            || !allowed.contains(&action) || (action == "reduce_exposure") != basis_points.is_some()
+            || basis_points.map(|v| v == 0 || v > 10000).unwrap_or(false) {
+            return Err(PaperLedgerClientError("invalid position directive".into()));
+        }
+        let seed = format!("{}|{}|{}|{}", account_id, position_id, action, observed_at_ms);
+        let directive_id = sha256_hex(seed.as_bytes());
+        let bp = basis_points.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
+        let body = format!(
+            "{{\"directive_id\":\"{}\",\"account_id\":\"{}\",\"position_id\":\"{}\",\"action\":\"{}\",\"basis_points\":{},\"reason\":\"{}\"}}",
+            directive_id, escape_json(account_id), escape_json(position_id), action, bp, escape_json(reason)
+        );
+        self.send("POST", "/internal/v1/paper/position-directive", body.as_bytes()).map(|_| ())
+    }
+    /// Restore one position's adaptive hysteresis counter from the authenticated ledger.
+    pub fn position_controller_state(
+        &self, account_id: &str, position_id: &str,
+    ) -> Result<PaperPositionControllerState, PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64 || position_id.is_empty()
+            || position_id.len() > 128 || !position_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return Err(PaperLedgerClientError("invalid controller state identity".into()));
+        }
+        let path = format!("/internal/v1/paper/accounts/{}/positions/{}/controller-state", account_id, position_id);
+        let body = self.send("GET", &path, b"")?;
+        parse_position_controller_state(&body).map_err(PaperLedgerClientError)
+    }
+
+    /// Persist the latest per-position hysteresis counter. The server rejects stale timestamps
+    /// and accepts exact retries, so a lost HTTP response cannot double-increment the counter.
+    pub fn record_position_controller_state(
+        &self, account_id: &str, position_id: &str, adverse_observations: u8,
+        observed_at_ms: u64, expected_previous_observed_at_ms: u64,
+    ) -> Result<(), PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64 || position_id.is_empty()
+            || position_id.len() > 128 || !position_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || observed_at_ms == 0 {
+            return Err(PaperLedgerClientError("invalid controller state".into()));
+        }
+        let body = format!(
+            "{{\"account_id\":\"{}\",\"position_id\":\"{}\",\"adverse_observations\":{},\"observed_at_ms\":{},\"expected_previous_observed_at_ms\":{}}}",
+            escape_json(account_id), escape_json(position_id), adverse_observations, observed_at_ms, expected_previous_observed_at_ms
+        );
+        self.send("POST", "/internal/v1/paper/controller-state", body.as_bytes()).map(|_| ())
+    }
+
+    /// Fetch strictly validated closed one-minute candles from the private collector.
+    pub fn ohlcv_history(&self, mint: &str, limit: usize) -> Result<OhlcvHistory, PaperLedgerClientError> {
+        if mint.len() < 32 || mint.len() > 64 || !mint.bytes().all(
+            |b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'I' | b'O' | b'l')
+        ) || !(35..=300).contains(&limit) {
+            return Err(PaperLedgerClientError("invalid OHLCV history request".into()));
+        }
+        let path = format!("/internal/v1/market/{}/ohlcv?limit={}", mint, limit);
+        let body = self.send("GET", &path, b"")?;
+        parse_ohlcv_history(&body).map_err(PaperLedgerClientError)
+    }
+
+    /// Fetch current DEX context for an open paper position. Observation-only; no executable sell quote.
+    pub fn market_context(&self, mint: &str) -> Result<MarketContextSnapshot, PaperLedgerClientError> {
+        if mint.len() < 32 || mint.len() > 64 || !mint.bytes().all(
+            |b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'I' | b'O' | b'l')
+        ) { return Err(PaperLedgerClientError("invalid market mint".into())); }
+        let path = format!("/internal/v1/market/{}/context", mint);
+        let body = self.send("GET", &path, b"")?;
+        parse_market_context(&body).map_err(PaperLedgerClientError)
+    }
+
+    fn send(&self, method: &str, path: &str, body: &[u8]) -> Result<String, PaperLedgerClientError> {
+        let allowed_path = path.starts_with("/internal/v1/paper/")
+            || path.starts_with("/internal/v1/market/");
+        if body.len() > MAX_REQUEST_BYTES || !allowed_path {
+            return Err(PaperLedgerClientError("internal service request exceeds bounds".into()));
+        }
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)
+            .map_err(|_| PaperLedgerClientError("system clock before unix epoch".into()))?
+            .as_secs().to_string();
+        let nonce = format!(
+            "{:x}-{:x}-{:x}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos(),
+            NONCE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        // aiohttp request.path excludes the query string; sign the same canonical path
+        // while retaining pagination parameters in the HTTP request target.
+        let signed_path = path.split('?').next().unwrap_or(path);
+        let signature = hmac_sha256_hex(
+            &self.secret,
+            format!("{}\n{}\n{}\n{}\n{}", timestamp, nonce, method, signed_path, sha256_hex(body)).as_bytes()
+        );
+        let address = (self.host.as_str(), self.port).to_socket_addrs()
+            .map_err(|e| PaperLedgerClientError(format!("internal runtime DNS: {e}")))?
+            .next().ok_or_else(|| PaperLedgerClientError("internal runtime host did not resolve".into()))?;
+        let mut stream = TcpStream::connect_timeout(&address, self.timeout)
+            .map_err(|e| PaperLedgerClientError(format!("internal runtime connect: {e}")))?;
+        stream.set_read_timeout(Some(self.timeout))
+            .map_err(|e| PaperLedgerClientError(format!("internal runtime read timeout: {e}")))?;
+        stream.set_write_timeout(Some(self.timeout))
+            .map_err(|e| PaperLedgerClientError(format!("internal runtime write timeout: {e}")))?;
+        let header = format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-PumpPilot-Timestamp: {}\r\nX-PumpPilot-Nonce: {}\r\nX-PumpPilot-Signature: {}\r\n\r\n",
+            method, path, self.authority, body.len(), timestamp, nonce, signature
+        );
+        stream.write_all(header.as_bytes())
+            .and_then(|_| stream.write_all(body))
+            .map_err(|e| PaperLedgerClientError(format!("internal runtime write: {e}")))?;
+        let mut response = Vec::new();
+        stream.take((MAX_RESPONSE_BYTES + 1) as u64).read_to_end(&mut response)
+            .map_err(|e| PaperLedgerClientError(format!("internal runtime read: {e}")))?;
+        if response.len() > MAX_RESPONSE_BYTES {
+            return Err(PaperLedgerClientError("internal runtime response too large".into()));
+        }
+        parse_http_response(&response)
+    }
+}
+
+fn position_json(position: &PaperPosition) -> Result<String, PaperLedgerClientError> {
+    Ok(format!(
+        "{{\"position_id\":\"{}\",\"remaining_token_quantity\":{},\"remaining_cost_basis_sol\":{},\"realized_net_pnl_sol\":{},\"closed\":{},\"requested_reduction_bps\":{},\"exit_review_required\":{}}}",
+        escape_json(&position.position_id), number(position.remaining_token_quantity)?,
+        number(position.remaining_cost_basis_sol)?, number(position.realized_net_pnl_sol)?,
+        position.closed, position.requested_reduction_bps, position.exit_review_required
+    ))
+}
+
+fn number(value: f64) -> Result<String, PaperLedgerClientError> {
+    if !value.is_finite() {
+        return Err(PaperLedgerClientError("non-finite paper execution value".into()));
+    }
+    Ok(value.to_string())
+}
+
+fn is_json_object(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.starts_with('{') && trimmed.ends_with('}')
+}
+
+fn escape_json(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c <= '\u{1f}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn escape_path_segment(value: &str) -> String {
+    value.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect()
+}
+
+fn parse_http_response(response: &[u8]) -> Result<String, PaperLedgerClientError> {
+    let split = response.windows(4).position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| PaperLedgerClientError("malformed internal HTTP response".into()))?;
+    let headers = std::str::from_utf8(&response[..split])
+        .map_err(|_| PaperLedgerClientError("invalid internal HTTP headers".into()))?;
+    let status = headers.lines().next().and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| PaperLedgerClientError("missing internal HTTP status".into()))?;
+    let mut body = &response[split + 4..];
+    if let Some(line) = headers.lines().find(|line| line.to_ascii_lowercase().starts_with("content-length:")) {
+        let length = line.split_once(':').and_then(|(_, v)| v.trim().parse::<usize>().ok())
+            .ok_or_else(|| PaperLedgerClientError("invalid internal response length".into()))?;
+        if body.len() < length {
+            return Err(PaperLedgerClientError("truncated internal HTTP response".into()));
+        }
+        body = &body[..length];
+    }
+    let body = String::from_utf8(body.to_vec())
+        .map_err(|_| PaperLedgerClientError("internal response is not UTF-8".into()))?;
+    if !(200..300).contains(&status) {
+        return Err(PaperLedgerClientError(format!("internal paper API returned HTTP {status}: {body}")));
+    }
+    Ok(body)
+}
+
+fn sha256(input: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+    ];
+    let mut h = [0x6a09e667u32,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut data = input.to_vec();
+    data.push(0x80);
+    while data.len() % 64 != 56 { data.push(0); }
+    data.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in data.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[i*4],chunk[i*4+1],chunk[i*4+2],chunk[i*4+3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i-15].rotate_right(7) ^ w[i-15].rotate_right(18) ^ (w[i-15] >> 3);
+            let s1 = w[i-2].rotate_right(17) ^ w[i-2].rotate_right(19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);
+        }
+        let (mut a,mut b,mut c,mut d,mut e,mut f,mut g,mut hh) =
+            (h[0],h[1],h[2],h[3],h[4],h[5],h[6],h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh=g; g=f; f=e; e=d.wrapping_add(temp1);
+            d=c; c=b; b=a; a=temp1.wrapping_add(temp2);
+        }
+        h[0]=h[0].wrapping_add(a); h[1]=h[1].wrapping_add(b);
+        h[2]=h[2].wrapping_add(c); h[3]=h[3].wrapping_add(d);
+        h[4]=h[4].wrapping_add(e); h[5]=h[5].wrapping_add(f);
+        h[6]=h[6].wrapping_add(g); h[7]=h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() { out[i*4..i*4+4].copy_from_slice(&word.to_be_bytes()); }
+    out
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes { out.push(DIGITS[(byte >> 4) as usize] as char); out.push(DIGITS[(byte & 15) as usize] as char); }
+    out
+}
+
+fn sha256_hex(input: &[u8]) -> String { hex(&sha256(input)) }
+
+fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    let mut normalized = [0u8; 64];
+    if key.len() > 64 { normalized[..32].copy_from_slice(&sha256(key)); }
+    else { normalized[..key.len()].copy_from_slice(key); }
+    let mut inner = Vec::with_capacity(64 + message.len());
+    let mut outer = Vec::with_capacity(96);
+    for byte in normalized { inner.push(byte ^ 0x36); outer.push(byte ^ 0x5c); }
+    inner.extend_from_slice(message);
+    outer.extend_from_slice(&sha256(&inner));
+    hex(&sha256(&outer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn hmac_matches_python_api_known_vector() {
+        let secret = vec![b'x'; 48];
+        let body = br#"{"action":"EnterPaper"}"#;
+        let canonical = format!(
+            "1796198400\nnonce-0123456789abcdef\nPOST\n/internal/v1/paper/entry\n{}",
+            sha256_hex(body)
+        );
+        assert_eq!(
+            hmac_sha256_hex(&secret, canonical.as_bytes()),
+            "e8e8c305271fab5107d7700c3e42f302747e29a4e756615bfad835b99439b462"
+        );
+    }
+
+    #[test]
+    fn rejects_public_tls_or_malformed_runtime_urls() {
+        assert!(PaperLedgerClient::new("https://api:8080", &"x".repeat(32), Duration::from_secs(2)).is_err());
+        assert!(PaperLedgerClient::new("http://api:8080/path", &"x".repeat(32), Duration::from_secs(2)).is_err());
+        assert!(PaperLedgerClient::new("http://api:8080", "short", Duration::from_secs(2)).is_err());
+    }
+
+    #[test]
+    fn internal_http_request_is_signed_and_response_is_parsed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let secret = "test-runtime-secret-which-is-longer-than-32-bytes";
+        let server_secret = secret.as_bytes().to_vec();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut received = Vec::new();
+            let mut chunk = [0u8; 512];
+            loop {
+                let count = socket.read(&mut chunk).unwrap();
+                if count == 0 { break; }
+                received.extend_from_slice(&chunk[..count]);
+                if let Some(split) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let header = String::from_utf8_lossy(&received[..split]);
+                    let length = header.lines()
+                        .find(|line| line.to_ascii_lowercase().starts_with("content-length:"))
+                        .and_then(|line| line.split_once(':'))
+                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if received.len() >= split + 4 + length { break; }
+                }
+            }
+            let text = String::from_utf8_lossy(&received);
+            assert!(text.contains("GET /internal/v1/paper/accounts/account-1/snapshot HTTP/1.1"));
+            assert!(text.contains("X-PumpPilot-Signature: "));
+            assert!(text.contains("X-PumpPilot-Nonce: "));
+            let signature_line = text.lines().find(|line| line.starts_with("X-PumpPilot-Signature: ")).unwrap();
+            let signature = signature_line.trim_start_matches("X-PumpPilot-Signature: ");
+            let nonce_line = text.lines().find(|line| line.starts_with("X-PumpPilot-Nonce: ")).unwrap();
+            let nonce = nonce_line.trim_start_matches("X-PumpPilot-Nonce: ");
+            let timestamp_line = text.lines().find(|line| line.starts_with("X-PumpPilot-Timestamp: ")).unwrap();
+            let timestamp = timestamp_line.trim_start_matches("X-PumpPilot-Timestamp: ");
+            let canonical = format!(
+                "{}\n{}\nGET\n/internal/v1/paper/accounts/account-1/snapshot\n{}",
+                timestamp, nonce, sha256_hex(b"")
+            );
+            assert_eq!(signature, hmac_sha256_hex(&server_secret, canonical.as_bytes()));
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+        });
+        let client = PaperLedgerClient::new(
+            &format!("http://127.0.0.1:{port}"), secret, Duration::from_secs(2)
+        ).unwrap();
+        assert_eq!(client.account_snapshot("account-1").unwrap(), "{}");
+        server.join().unwrap();
+    }
+
+
+    fn mock_http_server(status: u16, body: &'static str) -> (u16, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut received = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let count = socket.read(&mut chunk).unwrap();
+                if count == 0 { break; }
+                received.extend_from_slice(&chunk[..count]);
+                if let Some(split) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let header = String::from_utf8_lossy(&received[..split]);
+                    let length = header.lines()
+                        .find(|line| line.to_ascii_lowercase().starts_with("content-length:"))
+                        .and_then(|line| line.split_once(':'))
+                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if received.len() >= split + 4 + length { break; }
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status, body.len(), body
+            );
+            socket.write_all(response.as_bytes()).unwrap();
+        });
+        (port, server)
+    }
+
+    fn valid_open_request() -> PaperOpenRequest {
+        use crate::market::Pattern;
+        use crate::strategy::{EntryAction, StrategyDecision};
+        PaperOpenRequest {
+            idempotency_key: "rust-client-open-001".into(),
+            mint: "synthetic-client-mint".into(),
+            decision: StrategyDecision {
+                action: EntryAction::EnterPaper, score: 80,
+                estimated_position_sol: 0.1, pattern: Pattern::BullishBreakout,
+                reasons: vec!["synthetic_test"], stages_passed: 7,
+                stages_total: 7, research_mode: false,
+            },
+            entry_quote_price: 1.0, quote_age_ms: 100, quote_fresh: true,
+            fill_fraction: 1.0, fee_fraction: 0.001, slippage_fraction: 0.002,
+        }
+    }
+
+    #[test]
+    fn persisted_open_commits_candidate_only_after_database_ack() {
+        let (port, server) = mock_http_server(200, r#"{"replayed":false}"#);
+        let client = PaperLedgerClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            &"runtime-client-secret-long-enough-for-hmac".to_string(),
+            Duration::from_secs(2),
+        ).unwrap();
+        let mut book = crate::paper_execution::PaperBook::default();
+        let request = valid_open_request();
+        let result = book.open_persisted(
+            &client, "account-uuid", request, "{}", "unit-test-engine"
+        );
+        assert!(result.is_ok());
+        assert_eq!(book.positions().len(), 1);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn persisted_open_does_not_publish_candidate_when_database_rejects_it() {
+        let (port, server) = mock_http_server(503, r#"{"error":"unavailable"}"#);
+        let client = PaperLedgerClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            &"runtime-client-secret-long-enough-for-hmac".to_string(),
+            Duration::from_secs(2),
+        ).unwrap();
+        let mut book = crate::paper_execution::PaperBook::default();
+        let result = book.open_persisted(
+            &client, "account-uuid", valid_open_request(), "{}", "unit-test-engine"
+        );
+        assert!(result.is_err());
+        assert!(book.positions().is_empty());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn startup_restore_uses_authenticated_reconciled_snapshot() {
+        let body = r#"{"account":{"account_mode":"validated","paused":false,"entries_frozen":false},"positions":[{"position_id":"restored-position","mint":"restored-mint","position_mode":"validated","status":"open","remaining_token_quantity":"1.5","remaining_cost_basis_sol":"0.2","realized_net_pnl_sol":"-0.01","requested_reduction_bps":1250,"exit_review_required":true}],"seen_idempotency_keys":["rust-client-open-001"],"reconciliation":"passed","source":"postgresql_fill_ledger"}"#;
+        let (port, server) = mock_http_server(200, body);
+        let client = PaperLedgerClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            &"runtime-client-secret-long-enough-for-hmac".to_string(),
+            Duration::from_secs(2),
+        ).unwrap();
+        let mut book = crate::paper_execution::PaperBook::restore_persisted(&client, "account-uuid").unwrap();
+        let position = book.position("restored-position").unwrap();
+        assert_eq!(position.remaining_token_quantity, 1.5);
+        assert_eq!(position.realized_net_pnl_sol, -0.01);
+        assert!(position.exit_review_required);
+        let mut request = valid_open_request();
+        request.idempotency_key = "rust-client-open-001".into();
+        assert_eq!(book.open(request), Err("recovered_idempotency_key_requires_ledger_replay"));
+        server.join().unwrap();
+    }
+
+    fn mock_http_server_owned(status: u16, body: String) -> (u16, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut received = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let count = socket.read(&mut chunk).unwrap();
+                if count == 0 { break; }
+                received.extend_from_slice(&chunk[..count]);
+                if let Some(split) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let header = String::from_utf8_lossy(&received[..split]);
+                    let length = header.lines()
+                        .find(|line| line.to_ascii_lowercase().starts_with("content-length:"))
+                        .and_then(|line| line.split_once(':'))
+                        .and_then(|(_, value)| value.trim().parse::<usize>().ok()).unwrap_or(0);
+                    if received.len() >= split + 4 + length { break; }
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status, body.len(), body
+            );
+            socket.write_all(response.as_bytes()).unwrap();
+        });
+        (port, server)
+    }
+
+    #[test]
+    fn runtime_rebuilds_learner_from_authenticated_persisted_history() {
+        let outcomes = (0..40).map(|i| format!(
+            "{{\"position_id\":\"restored-{i}\",\"regime\":1,\"setup\":7,\"net_return_fraction\":\"0.02\",\"closed_at_ms\":{}}}",
+            i + 1
+        )).collect::<Vec<_>>().join(",");
+        let body = format!(
+            "{{\"reconciliation\":\"passed\",\"source\":\"postgresql_reconciled_paper_edge_outcomes\",\"offset\":0,\"limit\":500,\"total\":40,\"has_more\":false,\"outcomes\":[{}]}}",
+            outcomes
+        );
+        let (port, server) = mock_http_server_owned(200, body);
+        let client = PaperLedgerClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            &"runtime-client-secret-long-enough-for-hmac".to_string(),
+            Duration::from_secs(2),
+        ).unwrap();
+        let mut runtime = crate::strategy_runtime::AdaptiveNetEdgeRuntime::default();
+        assert_eq!(runtime.restore_learner_history(&client, "account-uuid").unwrap(), 40);
+        let assessment = runtime.learner.assess(crate::edge_optimizer::SetupKey { regime: 1, setup: 7 });
+        assert_eq!(assessment.action, crate::edge_optimizer::EdgeAction::AllowValidated);
+        assert_eq!(assessment.sample_count, 40);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn json_string_escaping_handles_control_characters() {
+        assert_eq!(escape_json("a\"b\nc"), "a\\\"b\\nc");
+    }
+}

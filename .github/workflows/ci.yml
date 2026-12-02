@@ -1,18 +1,155 @@
-name: CI
+name: PumpPilot CI
+
 on:
+  pull_request:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
+
+# Keep only the newest CI run per PR/ref. Rapid commits must not leave a queue of
+# obsolete Android SDK/Gradle builds consuming runners.
+concurrency:
+  group: pumppilot-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
-  checks:
+  engine-tests:
+    name: Rust engine tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run risk engine unit tests
+        working-directory: engine
+        run: cargo test --locked
+
+  virtual-lab:
+    name: Headless virtual lab
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Execute deterministic scenarios without Android
+        working-directory: engine
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo run --locked --bin virtual_lab -- --repeat 3 | tee virtual-lab-report.txt
+      - name: Smoke-test persistent lab supervisor
+        working-directory: engine
+        run: cargo run --locked --bin lab_daemon -- --interval-seconds 1 --max-cycles 1
+      - name: Execute 10k, 50k and 100k traceable paper transactions
+        working-directory: engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          for n in 10000 50000 100000; do
+            cargo run --locked --release --bin paper_soak -- --transactions "$n" --output "paper-soak-$n.jsonl" | tee "paper-soak-$n-summary.json"
+          done
+      - name: Compare baseline and adaptive net-edge at 10k, 50k and 100k
+        working-directory: engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          for n in 10000 50000 100000; do
+            cargo run --locked --release --bin adaptive_soak -- --transactions "$n" | tee "adaptive-soak-$n-summary.json"
+          done
+      - name: Publish virtual-lab and scaled paper-soak evidence
+        uses: actions/upload-artifact@v4
         with:
-          node-version: 20
-      - run: npm install
-      - run: npm run typecheck
-      - run: npm run lint
-      - run: npm run build
+          name: pumppilot-virtual-lab-paper-soak-and-adaptive-comparison
+          path: |
+            engine/virtual-lab-report.txt
+            engine/paper-soak-10000.jsonl
+            engine/paper-soak-10000-summary.json
+            engine/paper-soak-50000.jsonl
+            engine/paper-soak-50000-summary.json
+            engine/paper-soak-100000.jsonl
+            engine/paper-soak-100000-summary.json
+            engine/adaptive-soak-10000-summary.json
+            engine/adaptive-soak-50000-summary.json
+            engine/adaptive-soak-100000-summary.json
+          if-no-files-found: error
+          retention-days: 30
+
+  android-tests:
+    name: Android unit tests and APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Run Android unit tests and assemble APK
+        working-directory: android
+        run: gradle --no-daemon --stacktrace testDebugUnitTest assembleDebug
+      - name: Publish debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: pumppilot-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  collector-tests:
+    name: Collector decoder and worker tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: collector/requirements.txt
+      - name: Install pinned collector dependencies
+        run: python -m pip install -r collector/requirements.txt
+      - name: Compile collector
+        run: python -m compileall -q collector
+      - name: Run collector and API security tests
+        run: python -m unittest discover -s collector/tests -v
+
+  collector-integration:
+    name: PostgreSQL API and relay integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: pumppilot
+          POSTGRES_USER: pumppilot
+          POSTGRES_PASSWORD: test-only-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pumppilot -d pumppilot"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://pumppilot:test-only-password@localhost:5432/pumppilot
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install collector dependencies
+        run: python -m pip install -r collector/requirements.txt
+      - name: Apply ordered migrations
+        run: python -m collector.migrate
+      - name: Run PostgreSQL-backed API, graph stream and lab relay tests
+        run: python -m unittest discover -s collector/tests -p 'test_*_integration.py' -v

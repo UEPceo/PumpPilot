@@ -1,0 +1,188 @@
+services:
+  collector:
+    build:
+      context: .
+      dockerfile: collector/Dockerfile
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
+      SOLANA_PROVIDER_A_ID: ${SOLANA_PROVIDER_A_ID:-rpc-a}
+      SOLANA_PROVIDER_A_WS: ${SOLANA_PROVIDER_A_WS:?set provider A WSS}
+      SOLANA_PROVIDER_A_HTTP: ${SOLANA_PROVIDER_A_HTTP:?set provider A HTTPS}
+      SOLANA_PROVIDER_A_BEARER_TOKEN: ${SOLANA_PROVIDER_A_BEARER_TOKEN:-}
+      SOLANA_PROVIDER_B_ID: ${SOLANA_PROVIDER_B_ID:-rpc-b}
+      SOLANA_PROVIDER_B_WS: ${SOLANA_PROVIDER_B_WS:?set provider B WSS}
+      SOLANA_PROVIDER_B_HTTP: ${SOLANA_PROVIDER_B_HTTP:?set provider B HTTPS}
+      SOLANA_PROVIDER_B_BEARER_TOKEN: ${SOLANA_PROVIDER_B_BEARER_TOKEN:-}
+      COLLECTOR_COMMITMENT: ${COLLECTOR_COMMITMENT:-confirmed}
+      COLLECTOR_MAX_HTTP_CONCURRENCY: ${COLLECTOR_MAX_HTTP_CONCURRENCY:-8}
+      COLLECTOR_MAX_PENDING_DECODE: ${COLLECTOR_MAX_PENDING_DECODE:-1000}
+      COLLECTOR_HTTP_TIMEOUT_SECONDS: ${COLLECTOR_HTTP_TIMEOUT_SECONDS:-8}
+      PUMPFUN_API_KEY: ${PUMPFUN_API_KEY:-}
+      PUMPFUN_READ_POLL_SECONDS: ${PUMPFUN_READ_POLL_SECONDS:-60}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  api:
+    build:
+      context: .
+      dockerfile: collector/Dockerfile
+    command: ["sh", "-c", "python -m collector.migrate && python -m collector.api"]
+    restart: unless-stopped
+    depends_on:
+      collector:
+        condition: service_started
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
+      PUMPPILOT_JWT_SECRET: ${PUMPPILOT_JWT_SECRET:?set PUMPPILOT_JWT_SECRET}
+      PUMPPILOT_INTERNAL_PAPER_SECRET: ${PUMPPILOT_INTERNAL_PAPER_SECRET:-}
+      PUMPPILOT_ASSISTANT_API_URL: ${PUMPPILOT_ASSISTANT_API_URL:-}
+      PUMPPILOT_ASSISTANT_API_KEY: ${PUMPPILOT_ASSISTANT_API_KEY:-}
+      PUMPPILOT_ASSISTANT_MODEL: ${PUMPPILOT_ASSISTANT_MODEL:-}
+      TURNKEY_API_PUBLIC_KEY: ${TURNKEY_API_PUBLIC_KEY:-}
+      TURNKEY_API_PRIVATE_KEY: ${TURNKEY_API_PRIVATE_KEY:-}
+      TURNKEY_ORGANIZATION_ID: ${TURNKEY_ORGANIZATION_ID:-}
+      TURNKEY_PRIVATE_KEY_ID: ${TURNKEY_PRIVATE_KEY_ID:-}
+      TURNKEY_SOLANA_PUBLIC_KEY: ${TURNKEY_SOLANA_PUBLIC_KEY:-}
+      TURNKEY_PAPER_ACCOUNT_ID: ${TURNKEY_PAPER_ACCOUNT_ID:-}
+      TURNKEY_API_BASE_URL: ${TURNKEY_API_BASE_URL:-https://api.turnkey.com}
+      COLLECTOR_API_HOST: ${COLLECTOR_API_HOST:-0.0.0.0}
+      COLLECTOR_API_PORT: ${COLLECTOR_API_PORT:-8080}
+    ports:
+      - "127.0.0.1:8080:8080"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  lab:
+    profiles: ["lab"]
+    build:
+      context: .
+      dockerfile: engine/Dockerfile.lab
+    restart: unless-stopped
+    command: ["--interval-seconds", "${LAB_INTERVAL_SECONDS:-60}"]
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  paper-runtime:
+    profiles: ["paper-runtime"]
+    depends_on:
+      api:
+        condition: service_started
+      market-observer:
+        condition: service_started
+    build:
+      context: .
+      dockerfile: engine/Dockerfile.paper-runtime
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_started
+    environment:
+      PUMPPILOT_INTERNAL_API_URL: http://api:8080
+      PUMPPILOT_INTERNAL_PAPER_SECRET: ${PUMPPILOT_INTERNAL_PAPER_SECRET:?set PUMPPILOT_INTERNAL_PAPER_SECRET}
+      PAPER_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:?set PAPER_ACCOUNT_ID}
+      PAPER_RECONCILE_INTERVAL_SECONDS: ${PAPER_RECONCILE_INTERVAL_SECONDS:-15}
+      PAPER_MARKET_CONTEXT_CONCURRENCY: ${PAPER_MARKET_CONTEXT_CONCURRENCY:-8}
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  backfill:
+    profiles: ["backfill"]
+    build:
+      context: .
+      dockerfile: collector/Dockerfile
+    command: ["python", "-m", "collector.backfill", "--max-signatures", "${BACKFILL_MAX_SIGNATURES:-10000}"]
+    restart: "no"
+    depends_on:
+      api:
+        condition: service_started
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
+      SOLANA_PROVIDER_A_ID: ${SOLANA_PROVIDER_A_ID:-rpc-a}
+      SOLANA_PROVIDER_A_WS: ${SOLANA_PROVIDER_A_WS:?set provider A WSS}
+      SOLANA_PROVIDER_A_HTTP: ${SOLANA_PROVIDER_A_HTTP:?set provider A HTTPS}
+      SOLANA_PROVIDER_A_BEARER_TOKEN: ${SOLANA_PROVIDER_A_BEARER_TOKEN:-}
+      SOLANA_PROVIDER_B_ID: ${SOLANA_PROVIDER_B_ID:-rpc-b}
+      SOLANA_PROVIDER_B_WS: ${SOLANA_PROVIDER_B_WS:?set provider B WSS}
+      SOLANA_PROVIDER_B_HTTP: ${SOLANA_PROVIDER_B_HTTP:?set provider B HTTPS}
+      SOLANA_PROVIDER_B_BEARER_TOKEN: ${SOLANA_PROVIDER_B_BEARER_TOKEN:-}
+      COLLECTOR_COMMITMENT: confirmed
+      COLLECTOR_HTTP_TIMEOUT_SECONDS: ${COLLECTOR_HTTP_TIMEOUT_SECONDS:-15}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  market-observer:
+    profiles: ["market-data", "paper-runtime", "market-replay"]
+    build:
+      context: .
+      dockerfile: collector/Dockerfile
+    command: ["python", "-m", "collector.market_observer"]
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_started
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
+      MARKET_POLL_INTERVAL_SECONDS: ${MARKET_POLL_INTERVAL_SECONDS:-2}
+      MARKET_TOKEN_REFRESH_SECONDS: ${MARKET_TOKEN_REFRESH_SECONDS:-60}
+      OHLCV_PAIR_REFRESH_SECONDS: ${OHLCV_PAIR_REFRESH_SECONDS:-60}
+      GECKO_MIN_REQUEST_INTERVAL_SECONDS: ${GECKO_MIN_REQUEST_INTERVAL_SECONDS:-8}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+
+  market-replay:
+    profiles: ["market-replay"]
+    build:
+      context: .
+      dockerfile: collector/Dockerfile
+    command: ["python", "-m", "collector.market_replay", "--output-dir", "/output"]
+    restart: "no"
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - market-replay-results:/output
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  market-replay-results:

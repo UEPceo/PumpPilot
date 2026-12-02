@@ -1,0 +1,654 @@
+//! Strict, bounded JSON decoding for the authenticated paper-account recovery payload.
+//! No third-party parser dependency; unknown fields are ignored after full syntax validation.
+use std::collections::HashMap;
+use crate::paper_execution::{PaperRecoverySnapshot, RecoveredPaperPosition};
+use crate::market::Candle;
+
+#[derive(Debug, Clone, PartialEq)]
+enum Value { Object(HashMap<String, Value>), Array(Vec<Value>), String(String), Number(String), Bool(bool), Null }
+
+struct Parser<'a> { input: &'a str, pos: usize, depth: usize }
+
+impl<'a> Parser<'a> {
+    fn new(input: &'a str) -> Self { Self { input, pos: 0, depth: 0 } }
+    fn ws(&mut self) { while self.pos < self.input.len() && self.input.as_bytes()[self.pos].is_ascii_whitespace() { self.pos += 1; } }
+    fn byte(&self) -> Option<u8> { self.input.as_bytes().get(self.pos).copied() }
+    fn take(&mut self, expected: u8) -> Result<(), String> {
+        self.ws();
+        if self.byte() == Some(expected) { self.pos += 1; Ok(()) } else { Err("invalid_recovery_json_syntax".into()) }
+    }
+    fn string(&mut self) -> Result<String, String> {
+        self.take(b'"')?;
+        let mut out = String::new();
+        loop {
+            let b = self.byte().ok_or("unterminated_recovery_json_string")?;
+            if b == b'"' { self.pos += 1; return Ok(out); }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = self.byte().ok_or("invalid_recovery_json_escape")?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'), b'\\' => out.push('\\'), b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'), b'f' => out.push('\u{000c}'),
+                    b'n' => out.push('\n'), b'r' => out.push('\r'), b't' => out.push('\t'),
+                    b'u' => {
+                        if self.pos + 4 > self.input.len() { return Err("invalid_recovery_json_unicode".into()); }
+                        let hex = &self.input[self.pos..self.pos + 4];
+                        let code = u16::from_str_radix(hex, 16).map_err(|_| "invalid_recovery_json_unicode")?;
+                        self.pos += 4;
+                        let ch = char::from_u32(code as u32).ok_or("invalid_recovery_json_unicode")?;
+                        if (0xD800..=0xDFFF).contains(&code) { return Err("unsupported_recovery_json_surrogate".into()); }
+                        out.push(ch);
+                    }
+                    _ => return Err("invalid_recovery_json_escape".into()),
+                }
+            } else {
+                if b < 0x20 { return Err("invalid_recovery_json_control_character".into()); }
+                let tail = &self.input[self.pos..];
+                let ch = tail.chars().next().ok_or("invalid_recovery_json_utf8")?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+            if out.len() > 4096 { return Err("recovery_json_string_too_long".into()); }
+        }
+    }
+    fn value(&mut self) -> Result<Value, String> {
+        self.ws();
+        self.depth += 1;
+        if self.depth > 32 { return Err("recovery_json_too_deep".into()); }
+        let result = match self.byte().ok_or("empty_recovery_json")? {
+            b'{' => {
+                self.pos += 1;
+                let mut map = HashMap::new();
+                self.ws();
+                if self.byte() == Some(b'}') { self.pos += 1; Value::Object(map) }
+                else {
+                    loop {
+                        let key = self.string()?;
+                        self.take(b':')?;
+                        let value = self.value()?;
+                        if map.insert(key, value).is_some() { return Err("duplicate_recovery_json_key".into()); }
+                        self.ws();
+                        match self.byte() {
+                            Some(b',') => self.pos += 1,
+                            Some(b'}') => { self.pos += 1; break; }
+                            _ => return Err("invalid_recovery_json_object".into()),
+                        }
+                    }
+                    Value::Object(map)
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                let mut values = Vec::new();
+                self.ws();
+                if self.byte() == Some(b']') { self.pos += 1; Value::Array(values) }
+                else {
+                    loop {
+                        if values.len() >= 20_000 { return Err("too_many_recovery_json_items".into()); }
+                        values.push(self.value()?);
+                        self.ws();
+                        match self.byte() {
+                            Some(b',') => self.pos += 1,
+                            Some(b']') => { self.pos += 1; break; }
+                            _ => return Err("invalid_recovery_json_array".into()),
+                        }
+                    }
+                    Value::Array(values)
+                }
+            }
+            b'"' => Value::String(self.string()?),
+            b't' if self.input[self.pos..].starts_with("true") => { self.pos += 4; Value::Bool(true) }
+            b'f' if self.input[self.pos..].starts_with("false") => { self.pos += 5; Value::Bool(false) }
+            b'n' if self.input[self.pos..].starts_with("null") => { self.pos += 4; Value::Null }
+            b'-' | b'0'..=b'9' => {
+                let start = self.pos;
+                while matches!(self.byte(), Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')) { self.pos += 1; }
+                let raw = &self.input[start..self.pos];
+                let number: f64 = raw.parse().map_err(|_| "invalid_recovery_json_number")?;
+                if !number.is_finite() { return Err("non_finite_recovery_json_number".into()); }
+                Value::Number(raw.to_string())
+            }
+            _ => return Err("invalid_recovery_json_value".into()),
+        };
+        self.depth -= 1;
+        Ok(result)
+    }
+    fn finish(mut self) -> Result<Value, String> {
+        if self.input.len() > 1_048_576 { return Err("recovery_json_too_large".into()); }
+        let value = self.value()?;
+        self.ws();
+        if self.pos != self.input.len() { return Err("trailing_recovery_json_data".into()); }
+        Ok(value)
+    }
+}
+
+fn object(value: &Value) -> Result<&HashMap<String, Value>, String> {
+    if let Value::Object(v) = value { Ok(v) } else { Err("recovery_field_not_object".into()) }
+}
+fn array(value: &Value) -> Result<&[Value], String> {
+    if let Value::Array(v) = value { Ok(v) } else { Err("recovery_field_not_array".into()) }
+}
+fn field<'a>(map: &'a HashMap<String, Value>, key: &str) -> Result<&'a Value, String> {
+    map.get(key).ok_or_else(|| format!("recovery_field_missing:{key}"))
+}
+fn string(map: &HashMap<String, Value>, key: &str) -> Result<String, String> {
+    if let Value::String(v) = field(map, key)? { Ok(v.clone()) } else { Err(format!("recovery_field_not_string:{key}")) }
+}
+fn boolean(map: &HashMap<String, Value>, key: &str) -> Result<bool, String> {
+    if let Value::Bool(v) = field(map, key)? { Ok(*v) } else { Err(format!("recovery_field_not_boolean:{key}")) }
+}
+fn number(map: &HashMap<String, Value>, key: &str) -> Result<f64, String> {
+    let raw = match field(map, key)? {
+        Value::String(v) | Value::Number(v) => v,
+        _ => return Err(format!("recovery_field_not_numeric:{key}")),
+    };
+    let value: f64 = raw.parse().map_err(|_| format!("recovery_field_invalid_number:{key}"))?;
+    if !value.is_finite() { return Err(format!("recovery_field_non_finite:{key}")); }
+    Ok(value)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaperEdgeHistoryPage {
+    pub outcomes: Vec<crate::edge_optimizer::ClosedTradeOutcome>,
+    pub indicator_samples: Vec<crate::indicator_intelligence::IndicatorTrainingSample>,
+    pub offset: usize,
+    pub total: usize,
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MarketContextSnapshot {
+    pub feed_healthy: bool,
+    pub market_data_fresh: bool,
+    pub price_change_pct: Option<f64>,
+    pub liquidity_drop_pct: Option<f64>,
+    pub onchain_evidence_fresh: bool,
+    pub onchain_event_count_5m: u32,
+    pub onchain_unique_buyers_30s: u32,
+    pub onchain_unique_sellers_30s: u32,
+    pub onchain_buyer_change_pct: Option<f64>,
+    pub onchain_creator_sold_60s: Option<bool>,
+    pub onchain_provider_agreement_coverage_pct: Option<f64>,
+    pub onchain_net_flow_ratio_pct: Option<f64>,
+    pub onchain_top_wallet_share_pct: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct OhlcvHistory {
+    pub pair_address: Option<String>,
+    pub fresh: bool,
+    pub reason: Option<String>,
+    pub latest_age_seconds: Option<f64>,
+    pub candles: Vec<(u64, Candle)>,
+}
+
+fn optional_string(map: &HashMap<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        _ => Err(format!("invalid_ohlcv_string_type:{key}")),
+    }
+}
+
+pub fn parse_ohlcv_history(input: &str) -> Result<OhlcvHistory, String> {
+    let root = Parser::new(input).finish()?;
+    let root = object(&root)?;
+    if string(root, "source")? != "geckoterminal" {
+        return Err("unexpected_ohlcv_source".into());
+    }
+    if number(root, "timeframe_seconds")? != 60.0 {
+        return Err("unsupported_ohlcv_timeframe".into());
+    }
+    let provider_fresh = boolean(root, "fresh")?;
+    let pair_address = optional_string(root, "pair_address")?;
+    let reason = optional_string(root, "reason")?;
+    let latest_age_seconds = optional_number(root, "latest_age_seconds")?;
+    let mut candles = Vec::new();
+    let mut prior_timestamp = None;
+    let mut contiguous = true;
+    for raw in array(field(root, "candles")?)? {
+        let row = object(raw)?;
+        let timestamp = number(row, "opened_at_ms")?;
+        if timestamp <= 0.0 || timestamp.fract() != 0.0 || timestamp > u64::MAX as f64 {
+            return Err("invalid_ohlcv_timestamp".into());
+        }
+        let timestamp = timestamp as u64;
+        if let Some(previous) = prior_timestamp {
+            if timestamp <= previous {
+                return Err("ohlcv_timestamps_not_strictly_increasing".into());
+            }
+            if timestamp - previous != 60_000 { contiguous = false; }
+        }
+        let candle = Candle {
+            open: number(row, "open")?,
+            high: number(row, "high")?,
+            low: number(row, "low")?,
+            close: number(row, "close")?,
+            volume: number(row, "volume")?,
+        };
+        if !candle.is_valid() {
+            return Err("invalid_ohlcv_candle_values".into());
+        }
+        candles.push((timestamp, candle));
+        prior_timestamp = Some(timestamp);
+        if candles.len() > 300 {
+            return Err("ohlcv_history_exceeds_limit".into());
+        }
+    }
+    let age_valid = latest_age_seconds
+        .map(|age| age.is_finite() && (0.0..=120.0).contains(&age))
+        .unwrap_or(false);
+    let fresh = provider_fresh && candles.len() >= 35 && age_valid && contiguous;
+    let reason = if fresh { None } else {
+        reason.or_else(|| Some(if candles.len() < 35 {
+            "insufficient_closed_candles".into()
+        } else if !contiguous {
+            "candle_gap".into()
+        } else {
+            "stale_or_unverified_ohlcv".into()
+        }))
+    };
+    Ok(OhlcvHistory { pair_address, fresh, reason, latest_age_seconds, candles })
+}
+
+fn optional_number(map: &HashMap<String, Value>, key: &str) -> Result<Option<f64>, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(raw)) | Some(Value::String(raw)) => {
+            let value: f64 = raw.parse().map_err(|_| format!("invalid_market_context_number:{key}"))?;
+            if !value.is_finite() { return Err(format!("non_finite_market_context_number:{key}")); }
+            Ok(Some(value))
+        }
+        _ => Err(format!("invalid_market_context_number_type:{key}")),
+    }
+}
+
+fn optional_boolean(map: &HashMap<String, Value>, key: &str) -> Result<Option<bool>, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        _ => Err(format!("invalid_market_context_boolean_type:{key}")),
+    }
+}
+
+fn required_u32(map: &HashMap<String, Value>, key: &str) -> Result<u32, String> {
+    let value = number(map, key)?;
+    if value < 0.0 || value.fract() != 0.0 || value > u32::MAX as f64 {
+        return Err(format!("invalid_market_context_integer:{key}"));
+    }
+    Ok(value as u32)
+}
+
+pub fn parse_market_context(input: &str) -> Result<MarketContextSnapshot, String> {
+    let root = Parser::new(input).finish()?;
+    let root = object(&root)?;
+    if string(root, "source")? != "dexscreener" { return Err("unexpected_market_context_source".into()); }
+    let feed_healthy = boolean(root, "feed_healthy")?;
+    let market_data_fresh = boolean(root, "market_data_fresh")?;
+    let price_change_pct = optional_number(root, "price_change_pct")?;
+    let liquidity_drop_pct = optional_number(root, "liquidity_drop_pct")?;
+    let onchain_evidence_fresh = boolean(root, "onchain_evidence_fresh")?;
+    let onchain_event_count_5m = required_u32(root, "onchain_event_count_5m")?;
+    let onchain_unique_buyers_30s = required_u32(root, "onchain_unique_buyers_30s")?;
+    let onchain_unique_sellers_30s = required_u32(root, "onchain_unique_sellers_30s")?;
+    let onchain_buyer_change_pct = optional_number(root, "onchain_buyer_change_pct")?;
+    if onchain_buyer_change_pct.map(|v| v < -100.0).unwrap_or(false) {
+        return Err("market_context_buyer_change_out_of_range".into());
+    }
+    let onchain_creator_sold_60s = optional_boolean(root, "onchain_creator_sold_60s")?;
+    let onchain_provider_agreement_coverage_pct =
+        optional_number(root, "onchain_provider_agreement_coverage_pct")?;
+    let onchain_net_flow_ratio_pct = optional_number(root, "onchain_net_flow_ratio_pct")?;
+    let onchain_top_wallet_share_pct = optional_number(root, "onchain_top_wallet_share_pct")?;
+    if onchain_net_flow_ratio_pct.map(|v| !(-100.0..=100.0).contains(&v)).unwrap_or(false) {
+        return Err("market_context_net_flow_ratio_out_of_range".into());
+    }
+    if onchain_top_wallet_share_pct.map(|v| !(0.0..=100.0).contains(&v)).unwrap_or(false) {
+        return Err("market_context_top_wallet_share_out_of_range".into());
+    }
+    if liquidity_drop_pct.map(|v| !(0.0..=100.0).contains(&v)).unwrap_or(false) {
+        return Err("market_context_liquidity_drop_out_of_range".into());
+    }
+    if onchain_provider_agreement_coverage_pct
+        .map(|v| !(0.0..=100.0).contains(&v)).unwrap_or(false) {
+        return Err("market_context_provider_coverage_out_of_range".into());
+    }
+    if onchain_evidence_fresh && onchain_provider_agreement_coverage_pct.is_none() {
+        return Err("fresh_onchain_context_missing_provider_coverage".into());
+    }
+    if !market_data_fresh && (price_change_pct.is_some() || liquidity_drop_pct.is_some()) {
+        return Err("stale_market_context_contains_actionable_metrics".into());
+    }
+    Ok(MarketContextSnapshot {
+        feed_healthy, market_data_fresh, price_change_pct, liquidity_drop_pct,
+        onchain_evidence_fresh, onchain_event_count_5m, onchain_unique_buyers_30s,
+        onchain_unique_sellers_30s, onchain_buyer_change_pct, onchain_creator_sold_60s,
+        onchain_provider_agreement_coverage_pct, onchain_net_flow_ratio_pct,
+        onchain_top_wallet_share_pct,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaperPositionControllerState {
+    pub adverse_observations: u8,
+    pub observed_at_ms: u64,
+    pub restored: bool,
+}
+
+pub fn parse_position_controller_state(input: &str) -> Result<PaperPositionControllerState, String> {
+    let root = Parser::new(input).finish()?;
+    let root = object(&root)?;
+    let count = number(root, "adverse_observations")?;
+    let observed = number(root, "observed_at_ms")?;
+    if count.fract() != 0.0 || !(0.0..=255.0).contains(&count)
+        || observed.fract() != 0.0 || !(0.0..=u64::MAX as f64).contains(&observed) {
+        return Err("invalid_persisted_controller_state".into());
+    }
+    let restored = boolean(root, "restored")?;
+    if restored && observed <= 0.0 { return Err("restored_controller_state_missing_timestamp".into()); }
+    Ok(PaperPositionControllerState {
+        adverse_observations: count as u8,
+        observed_at_ms: observed as u64,
+        restored,
+    })
+}
+
+pub fn parse_edge_history_page(input: &str) -> Result<PaperEdgeHistoryPage, String> {
+    let root = Parser::new(input).finish()?;
+    let root = object(&root)?;
+    if string(root, "reconciliation")? != "passed"
+        || string(root, "source")? != "postgresql_reconciled_paper_edge_outcomes" {
+        return Err("paper_edge_history_not_reconciled".into());
+    }
+    let integer = |key: &str| -> Result<usize, String> {
+        let v = number(root, key)?;
+        if v < 0.0 || v.fract() != 0.0 || v > usize::MAX as f64 {
+            return Err(format!("invalid_edge_history_{key}"));
+        }
+        Ok(v as usize)
+    };
+    let offset = integer("offset")?;
+    let total = integer("total")?;
+    let has_more = boolean(root, "has_more")?;
+    let mut outcomes = Vec::new();
+    let mut indicator_samples = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for value in array(field(root, "outcomes")?)? {
+        let row = object(value)?;
+        let regime = number(row, "regime")?;
+        let setup = number(row, "setup")?;
+        let closed_at_ms = number(row, "closed_at_ms")?;
+        if regime.fract() != 0.0 || !(0.0..=255.0).contains(&regime)
+            || setup.fract() != 0.0 || !(0.0..=65535.0).contains(&setup)
+            || closed_at_ms.fract() != 0.0 || closed_at_ms <= 0.0 {
+            return Err("invalid_edge_history_key_or_timestamp".into());
+        }
+        let net_return_fraction = number(row, "net_return_fraction")?;
+        if !(-1.0..=10.0).contains(&net_return_fraction) {
+            return Err("invalid_edge_history_net_return".into());
+        }
+        if let Some(score) = optional_number(row, "profit_score")? {
+            if score.fract() != 0.0 || !(0.0..=100.0).contains(&score) {
+                return Err("invalid_persisted_profit_score".into());
+            }
+            let expected = crate::edge_optimizer::profit_score_from_net_return(net_return_fraction)
+                .ok_or("invalid_edge_history_profit_score_input")?;
+            if score as u8 != expected {
+                return Err("persisted_profit_score_does_not_match_net_return".into());
+            }
+        }
+        let position_id = string(row, "position_id")?;
+        if position_id.is_empty() || position_id.len() > 128 || !seen.insert(position_id.clone()) {
+            return Err("duplicate_or_invalid_edge_history_position".into());
+        }
+        let key = crate::edge_optimizer::SetupKey { regime: regime as u8, setup: setup as u16 };
+        if let Some(features_value) = row.get("indicator_features") {
+            match features_value {
+                Value::Null => {}
+                Value::Object(features) => {
+                    if number(features, "version")? != 1.0 {
+                        return Err("unsupported_indicator_feature_version".into());
+                    }
+                    let indicator_regime = number(features, "regime")?;
+                    if indicator_regime.fract() != 0.0 || !(0.0..=3.0).contains(&indicator_regime) {
+                        return Err("invalid_indicator_feature_regime".into());
+                    }
+                    let raw_values = array(field(features, "values")?)?;
+                    if raw_values.len() != crate::indicator_intelligence::FEATURE_COUNT {
+                        return Err("invalid_indicator_feature_count".into());
+                    }
+                    let mut values = [0.0; crate::indicator_intelligence::FEATURE_COUNT];
+                    for (index, raw) in raw_values.iter().enumerate() {
+                        let value = match raw {
+                            Value::Number(v) | Value::String(v) => v.parse::<f64>()
+                                .map_err(|_| "invalid_indicator_feature_number")?,
+                            _ => return Err("invalid_indicator_feature_type".into()),
+                        };
+                        if !value.is_finite() || !(-1.0..=1.0).contains(&value) {
+                            return Err("indicator_feature_out_of_range".into());
+                        }
+                        values[index] = value;
+                    }
+                    indicator_samples.push(crate::indicator_intelligence::IndicatorTrainingSample {
+                        key: crate::edge_optimizer::SetupKey { regime: indicator_regime as u8, setup: setup as u16 },
+                        position_id: position_id.clone(), values, net_return_fraction,
+                        closed_at_ms: closed_at_ms as u64,
+                    });
+                }
+                _ => return Err("invalid_indicator_features_object".into()),
+            }
+        }
+        outcomes.push(crate::edge_optimizer::ClosedTradeOutcome {
+            key, position_id, net_return_fraction, closed_at_ms: closed_at_ms as u64,
+        });
+    }
+    let next_offset = offset.checked_add(outcomes.len()).ok_or("edge_history_offset_overflow")?;
+    if next_offset > total || (has_more != (next_offset < total)) {
+        return Err("inconsistent_edge_history_pagination".into());
+    }
+    Ok(PaperEdgeHistoryPage { outcomes, indicator_samples, offset, total, has_more })
+}
+
+pub fn parse_recovery_snapshot(input: &str) -> Result<PaperRecoverySnapshot, String> {
+    let root = Parser::new(input).finish()?;
+    let root = object(&root)?;
+    if string(root, "reconciliation")? != "passed" || string(root, "source")? != "postgresql_fill_ledger" {
+        return Err("paper_ledger_not_reconciled".into());
+    }
+    let account = object(field(root, "account")?)?;
+    let account_mode = string(account, "account_mode")?;
+    let paused = boolean(account, "paused")?;
+    let entries_frozen = boolean(account, "entries_frozen")?;
+    let mut positions = Vec::new();
+    for value in array(field(root, "positions")?)? {
+        let p = object(value)?;
+        let position_mode = string(p, "position_mode")?;
+        if position_mode != "research" && position_mode != "validated" {
+            return Err("invalid_recovered_position_mode".into());
+        }
+        let status = string(p, "status")?;
+        if status != "open" && status != "closed" { return Err("invalid_recovered_position_status".into()); }
+        let reduction = number(p, "requested_reduction_bps")?;
+        if reduction.fract() != 0.0 || !(0.0..=10_000.0).contains(&reduction) {
+            return Err("invalid_recovered_reduction_bps".into());
+        }
+        positions.push(RecoveredPaperPosition {
+            position_id: string(p, "position_id")?,
+            mint: string(p, "mint")?,
+            remaining_token_quantity: number(p, "remaining_token_quantity")?,
+            remaining_cost_basis_sol: number(p, "remaining_cost_basis_sol")?,
+            realized_net_pnl_sol: number(p, "realized_net_pnl_sol")?,
+            closed: status == "closed",
+            research_mode: position_mode == "research",
+            exit_review_required: boolean(p, "exit_review_required")?,
+            requested_reduction_bps: reduction as u16,
+        });
+    }
+    let mut seen_idempotency_keys = Vec::new();
+    for value in array(field(root, "seen_idempotency_keys")?)? {
+        if let Value::String(key) = value { seen_idempotency_keys.push(key.clone()); }
+        else { return Err("invalid_recovered_idempotency_key".into()); }
+    }
+    Ok(PaperRecoverySnapshot { account_mode, paused, entries_frozen, positions, seen_idempotency_keys })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const SNAPSHOT: &str = r#"{"account":{"account_mode":"validated","paused":false,"entries_frozen":true},"positions":[{"position_id":"p-1","mint":"mint-1","position_mode":"validated","status":"open","remaining_token_quantity":"1.25","remaining_cost_basis_sol":"0.2","realized_net_pnl_sol":"-0.01","requested_reduction_bps":2500,"exit_review_required":true}],"seen_idempotency_keys":["entry-1","exit-1"],"reconciliation":"passed","source":"postgresql_fill_ledger"}"#;
+
+    #[test] fn parses_reconciled_snapshot_and_negative_pnl() {
+        let s = parse_recovery_snapshot(SNAPSHOT).unwrap();
+        assert_eq!(s.positions.len(), 1);
+        assert_eq!(s.positions[0].realized_net_pnl_sol, -0.01);
+        assert_eq!(s.positions[0].requested_reduction_bps, 2500);
+        assert!(s.entries_frozen);
+        assert_eq!(s.seen_idempotency_keys.len(), 2);
+    }
+    #[test] fn rejects_unreconciled_or_malformed_snapshot() {
+        assert!(parse_recovery_snapshot(r#"{"reconciliation":"failed"}"#).is_err());
+        assert!(parse_recovery_snapshot(r#"{"reconciliation":"passed","source":"postgresql_fill_ledger","account":{"account_mode":"validated","paused":false,"entries_frozen":false},"positions":[],"seen_idempotency_keys":[],"extra":NaN}"#).is_err());
+        assert!(parse_recovery_snapshot(&SNAPSHOT.replace("\"1.25\"", "\"NaN\"")).is_err());
+    }
+    #[test] fn parses_paginated_reconciled_edge_history() {
+        let body = r#"{ "reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
+            "offset":0,"limit":2,"total":3,"has_more":true,
+            "outcomes":[
+              {"position_id":"closed-1","regime":2,"setup":17,"net_return_fraction":"0.0125","closed_at_ms":1000},
+              {"position_id":"closed-2","regime":2,"setup":17,"net_return_fraction":"-0.004","closed_at_ms":2000}
+            ]}"#;
+        let page = parse_edge_history_page(body).unwrap();
+        assert_eq!(page.outcomes.len(), 2);
+        assert_eq!(page.total, 3);
+        assert!(page.has_more);
+        assert_eq!(page.outcomes[0].key.regime, 2);
+        assert_eq!(page.outcomes[1].net_return_fraction, -0.004);
+    }
+
+    #[test] fn restores_indicator_training_vectors_from_reconciled_history() {
+        let values = (0..16).map(|_| "0.25").collect::<Vec<_>>().join(",");
+        let body = format!(
+            r#"{{"reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
+                "offset":0,"limit":1,"total":1,"has_more":false,
+                "outcomes":[{{"position_id":"indicator-closed-1","regime":2,"setup":17,
+                "net_return_fraction":"0.0125","closed_at_ms":1000,
+                "indicator_features":{{"version":1,"regime":2,"values":[{}]}}}}]}}"#,
+            values
+        );
+        let page = parse_edge_history_page(&body).unwrap();
+        assert_eq!(page.indicator_samples.len(), 1);
+        assert_eq!(page.indicator_samples[0].key.regime, 2);
+        assert_eq!(page.indicator_samples[0].values[0], 0.25);
+        assert_eq!(page.indicator_samples[0].net_return_fraction, 0.0125);
+    }
+
+    #[test] fn rejects_malformed_persisted_indicator_training_vectors() {
+        let body = r#"{"reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
+            "offset":0,"limit":1,"total":1,"has_more":false,
+            "outcomes":[{"position_id":"indicator-bad","regime":2,"setup":17,
+            "net_return_fraction":"0.0125","closed_at_ms":1000,
+            "indicator_features":{"version":1,"regime":2,"values":[0.5]}}]}"#;
+        assert!(parse_edge_history_page(body).is_err());
+    }
+
+    #[test] fn rejects_inconsistent_edge_history_pages() {
+        let body = r#"{ "reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
+            "offset":0,"limit":2,"total":1,"has_more":true,
+            "outcomes":[{"position_id":"x","regime":2,"setup":17,"net_return_fraction":"0.1","closed_at_ms":1}]}"#;
+        assert!(parse_edge_history_page(body).is_err());
+    }
+
+    #[test] fn parses_fresh_chronological_ohlcv_history() {
+        let candles = (0..35).map(|i| format!(
+            r#"{{"opened_at_ms":{},"open":"1.0","high":"1.2","low":"0.9","close":"1.1","volume":"100"}}"#,
+            1_700_000_000_000u64 + i * 60_000
+        )).collect::<Vec<_>>().join(",");
+        let body = format!(
+            r#"{{"source":"geckoterminal","timeframe_seconds":60,"pair_address":"pool-1",
+                "fresh":true,"reason":null,"latest_age_seconds":30,"candles":[{}]}}"#,
+            candles
+        );
+        let history = parse_ohlcv_history(&body).unwrap();
+        assert!(history.fresh);
+        assert_eq!(history.candles.len(), 35);
+        assert_eq!(history.candles[0].1.close, 1.1);
+    }
+
+    #[test] fn rejects_ohlcv_gaps_even_if_provider_marks_fresh() {
+        let candles = (0..35).map(|i| {
+            let offset = if i >= 20 { 60_000 } else { 0 };
+            format!(
+                r#"{{"opened_at_ms":{},"open":1,"high":1.2,"low":0.9,"close":1.1,"volume":100}}"#,
+                1_700_000_000_000u64 + i * 60_000 + offset
+            )
+        }).collect::<Vec<_>>().join(",");
+        let body = format!(
+            r#"{{"source":"geckoterminal","timeframe_seconds":60,"pair_address":"pool-1",
+                "fresh":true,"reason":null,"latest_age_seconds":30,"candles":[{}]}}"#,
+            candles
+        );
+        let history = parse_ohlcv_history(&body).unwrap();
+        assert!(!history.fresh);
+        assert_eq!(history.reason.as_deref(), Some("candle_gap"));
+    }
+
+    #[test] fn rejects_invalid_ohlcv_source_and_malformed_candles() {
+        assert!(parse_ohlcv_history(r#"{"source":"other","timeframe_seconds":60,"fresh":false,"candles":[]}"#).is_err());
+        let bad = r#"{"source":"geckoterminal","timeframe_seconds":60,"fresh":true,
+            "latest_age_seconds":10,"candles":[{"opened_at_ms":1700000000000,
+            "open":1,"high":0.5,"low":0.9,"close":1.1,"volume":10}]}"#;
+        assert!(parse_ohlcv_history(bad).is_err());
+    }
+
+    #[test] fn rejects_duplicate_json_keys_and_trailing_data() {
+        assert!(Parser::new(r#"{"a":1,"a":2}"#).finish().is_err());
+        assert!(Parser::new(r#"{"a":1}garbage"#).finish().is_err());
+    }
+    #[test] fn parses_fresh_market_context_metrics() {
+        let body = r#"{"source":"dexscreener","feed_healthy":true,"market_data_fresh":true,
+            "price_change_pct":-18.5,"liquidity_drop_pct":42.0,"snapshot_age_ms":1200,
+            "onchain_evidence_fresh":true,"onchain_event_count_5m":12,
+            "onchain_unique_buyers_30s":8,"onchain_unique_sellers_30s":3,
+            "onchain_buyer_change_pct":-60.0,"onchain_creator_sold_60s":false,"onchain_provider_agreement_coverage_pct":100.0}"#;
+        let x = parse_market_context(body).unwrap();
+        assert!(x.feed_healthy && x.market_data_fresh);
+        assert_eq!(x.price_change_pct, Some(-18.5));
+        assert_eq!(x.liquidity_drop_pct, Some(42.0));
+        assert_eq!(x.onchain_unique_buyers_30s, 8);
+        assert_eq!(x.onchain_buyer_change_pct, Some(-60.0));
+        assert_eq!(x.onchain_creator_sold_60s, Some(false));
+        assert_eq!(x.onchain_provider_agreement_coverage_pct, Some(100.0));
+    }
+
+    #[test] fn rejects_stale_actionable_market_metrics_and_bad_liquidity() {
+        let suffix = r#","onchain_evidence_fresh":false,"onchain_event_count_5m":0,
+            "onchain_unique_buyers_30s":0,"onchain_unique_sellers_30s":0,
+            "onchain_buyer_change_pct":null,"onchain_creator_sold_60s":null,"onchain_provider_agreement_coverage_pct":null"#;
+        let stale = format!(r#"{{"source":"dexscreener","feed_healthy":true,"market_data_fresh":false,
+            "price_change_pct":-2.0,"liquidity_drop_pct":null{suffix}}}"#);
+        assert!(parse_market_context(&stale).is_err());
+        let bad = format!(r#"{{"source":"dexscreener","feed_healthy":true,"market_data_fresh":true,
+            "price_change_pct":null,"liquidity_drop_pct":101.0{suffix}}}"#);
+        assert!(parse_market_context(&bad).is_err());
+        let wrong_source = format!(r#"{{"source":"unknown","feed_healthy":true,"market_data_fresh":true,
+            "price_change_pct":null,"liquidity_drop_pct":null{suffix}}}"#);
+        assert!(parse_market_context(&wrong_source).is_err());
+        let bad_coverage = r#"{"source":"dexscreener","feed_healthy":true,"market_data_fresh":true,
+            "price_change_pct":null,"liquidity_drop_pct":null,"onchain_evidence_fresh":true,
+            "onchain_event_count_5m":1,"onchain_unique_buyers_30s":0,"onchain_unique_sellers_30s":0,
+            "onchain_creator_sold_60s":false,"onchain_provider_agreement_coverage_pct":120}"#;
+        assert!(parse_market_context(bad_coverage).is_err());
+    }
+
+    #[test] fn validates_persisted_profit_score_against_net_return() {
+        let valid = r#"{"reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
+            "offset":0,"limit":500,"total":1,"has_more":false,"outcomes":[{
+            "position_id":"closed-1","regime":1,"setup":7,"net_return_fraction":"0.05",
+            "profit_score":88,"closed_at_ms":1700000000000,"indicator_features":null}]}"#;
+        assert!(parse_edge_history_page(valid).is_ok());
+        let invalid = valid.replace("\"profit_score\":88", "\"profit_score\":87");
+        assert!(parse_edge_history_page(&invalid).is_err());
+    }
+
+}

@@ -1,0 +1,562 @@
+import asyncio
+import os
+import secrets
+import unittest
+from unittest.mock import patch
+import uuid
+from datetime import datetime, timezone
+
+import asyncpg
+from aiohttp.test_utils import TestClient, TestServer
+
+from collector import migrate
+from collector.api import create_app
+from collector.auth import hash_secret
+from collector.worker import persist_decoded_event
+
+
+DATABASE_URL = os.getenv("DATABASE_URL")
+JWT_SECRET = "integration-test-secret-" + ("z" * 40)
+WALLET = "11111111111111111111111111111111"
+MINT = "22222222222222222222222222222222"
+PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+SIGNATURE = "5" * 64
+
+
+@unittest.skipUnless(DATABASE_URL, "requires PostgreSQL integration service")
+class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        os.environ["DATABASE_URL"] = DATABASE_URL
+        await migrate.main()
+        self.pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
+        await self.seed_graph()
+        self.client = TestClient(TestServer(create_app(self.pool, JWT_SECRET)))
+        await self.client.start_server()
+
+    async def asyncTearDown(self):
+        await self.client.close()
+        await self.pool.close()
+
+    async def seed_graph(self):
+        now = datetime.now(timezone.utc)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_feeds(provider_id,endpoint_label,enabled)
+                   VALUES('integration-provider','integration-test',TRUE)
+                   ON CONFLICT(provider_id) DO NOTHING"""
+            )
+            for entity_id, kind in ((WALLET, "wallet"), (MINT, "token")):
+                await conn.execute(
+                    """INSERT INTO wallet_graph_nodes
+                       (entity_id,entity_kind,label,first_seen_at,last_seen_at,label_source)
+                       VALUES($1,$2,$1,$3,$3,'integration-test')
+                       ON CONFLICT(entity_id) DO NOTHING""",
+                    entity_id, kind, now,
+                )
+            edge = await conn.fetchrow(
+                """INSERT INTO wallet_graph_edges
+                   (from_entity_id,to_entity_id,relation,first_seen_at,last_seen_at,event_count,confidence)
+                   VALUES($1,$2,'bought',$3,$3,1,1.0)
+                   ON CONFLICT(from_entity_id,to_entity_id,relation) DO UPDATE
+                     SET last_seen_at=EXCLUDED.last_seen_at
+                   RETURNING id""",
+                WALLET, MINT, now,
+            )
+            await conn.execute(
+                """INSERT INTO wallet_graph_evidence
+                   (edge_id,provider_id,signature,slot,event_index,observed_at,confidence,note)
+                   VALUES($1,'integration-provider',$2,100,0,$3,1.0,'integration test')
+                   ON CONFLICT(signature,event_index) DO NOTHING""",
+                edge["id"], SIGNATURE, now,
+            )
+            await conn.execute(
+                """INSERT INTO collector_decoded_events
+                   (signature,slot,event_index,program_id,instruction_name,relation,
+                    actor_wallet,mint,provider_id,observed_at,received_at,decoder_version,account_map)
+                   VALUES($1,100,0,$2,'buy','bought',$3,$4,'integration-provider',$5,$5,
+                          'integration-test','{}'::jsonb)
+                   ON CONFLICT(signature,event_index,program_id) DO NOTHING""",
+                SIGNATURE, PROGRAM, WALLET, MINT, now,
+            )
+
+
+
+
+
+    async def test_wallet_balance_ledger_is_scoped_paginated_and_not_pnl(self):
+        _, paired = await self.pair_device()
+        headers = {"Authorization": "Bearer " + paired["access_token"]}
+        now = datetime.now(timezone.utc)
+        async with self.pool.acquire() as conn:
+            ids = []
+            for index in range(2):
+                row = await conn.fetchrow(
+                    """INSERT INTO collector_event_balance_deltas
+                       (signature,slot,event_index,program_id,provider_id,actor_wallet,mint,relation,
+                        token_delta_raw,token_decimals,quote_mint,quote_delta_raw,quote_decimals,
+                        quote_delta_attribution,wallet_lamport_delta_raw,transaction_fee_lamports,
+                        actor_paid_fee_lamports,fee_payer_wallet,direction_consistent,
+                        quote_direction_consistent,balance_status,details,observed_at)
+                       VALUES($1,$2,0,$3,'integration-provider',$4,$5,'bought',
+                              100,6,$6,-200,9,'owner_net_transaction_delta_not_instruction_amount',
+                              -5000,5000,5000,$4,TRUE,TRUE,'complete','{}'::jsonb,$7)
+                       RETURNING id""",
+                    str(index + 1) * 64, 200 + index, PROGRAM, WALLET, MINT,
+                    "So11111111111111111111111111111111111111112", now,
+                )
+                ids.append(int(row["id"]))
+        first = await self.client.get(
+            "/v1/wallet/balance-ledger",
+            params={"wallet": WALLET, "mint": MINT, "limit": "1"},
+            headers=headers,
+        )
+        self.assertEqual(first.status, 200)
+        page = await first.json()
+        self.assertEqual(len(page["entries"]), 1)
+        self.assertTrue(page["has_more"])
+        self.assertEqual(page["entries"][0]["token_delta_raw"], "100")
+        self.assertIsInstance(page["entries"][0]["details"], dict)
+        self.assertFalse(page["interpretation"]["is_realized_pnl"])
+        self.assertNotIn("realized_pnl", page)
+        second = await self.client.get(
+            "/v1/wallet/balance-ledger",
+            params={"wallet": WALLET, "mint": MINT, "limit": "1",
+                    "before_id": str(page["next_before_id"])},
+            headers=headers,
+        )
+        self.assertEqual(second.status, 200)
+        self.assertEqual(len((await second.json())["entries"]), 1)
+        invalid = await self.client.get(
+            "/v1/wallet/balance-ledger", params={"wallet": "not-a-public-key"},
+            headers=headers,
+        )
+        self.assertEqual(invalid.status, 400)
+        unpaired = await self.client.get(
+            "/v1/wallet/balance-ledger", params={"wallet": WALLET}
+        )
+        self.assertEqual(unpaired.status, 401)
+
+
+    async def test_market_flow_endpoint_is_scoped_and_excludes_incomplete_amounts(self):
+        _, paired = await self.pair_device()
+        headers = {"Authorization": "Bearer " + paired["access_token"]}
+        now = datetime.now(timezone.utc)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE collector_feeds SET connected=TRUE,integrity_blocked=FALSE,
+                   last_heartbeat_at=$1 WHERE provider_id='integration-provider'""",
+                now,
+            )
+            await conn.execute(
+                """INSERT INTO collector_feeds(provider_id,endpoint_label,enabled,connected,
+                   integrity_blocked,last_heartbeat_at)
+                   VALUES('integration-provider-b','integration-test-b',TRUE,FALSE,FALSE,$1)
+                   ON CONFLICT(provider_id) DO NOTHING""",
+                now,
+            )
+            for signature, event_index, relation, quote_delta, status in (
+                ("8" * 64, 0, "bought", -250_000_000, "complete"),
+                ("8" * 64, 1, "bought", -250_000_000, "complete"),
+                ("4" * 64, 0, "bought", -50_000_000, "complete"),
+                ("9" * 64, 0, "sold", 100_000_000, "complete"),
+                ("A" * 64, 0, "bought", -999_000_000, "quote_delta_ambiguous"),
+            ):
+                inserted = await conn.execute(
+                    """INSERT INTO collector_event_balance_deltas
+                       (signature,slot,event_index,program_id,provider_id,actor_wallet,mint,relation,
+                        quote_mint,quote_delta_raw,quote_decimals,quote_delta_attribution,
+                        quote_direction_consistent,balance_status,details,observed_at,received_at)
+                       VALUES($1,300,$2,$3,'integration-provider',$4,$5,$6,$7,$8,9,
+                              'owner_net_transaction_delta_not_instruction_amount',
+                              $9,$10,'{}'::jsonb,$11,$11)
+                       ON CONFLICT(signature,event_index,program_id) DO NOTHING""",
+                    signature, event_index, PROGRAM, WALLET, MINT, relation,
+                    "So11111111111111111111111111111111111111112",
+                    quote_delta, status == "complete", status, now,
+                )
+                self.assertEqual(inserted, "INSERT 0 1",
+                                 f"balance fixture insert failed for {signature}:{event_index}")
+                await conn.execute(
+                    """INSERT INTO collector_decoded_event_sources
+                       (signature,slot,event_index,program_id,provider_id,instruction_name,
+                        relation,actor_wallet,mint,decoder_version,observed_at,received_at,account_map)
+                       VALUES($1,300,$2,$3,'integration-provider',$4,$5,$6,$7,'test-decoder',
+                              $8,$8,'{}'::jsonb)
+                       ON CONFLICT(provider_id,signature,event_index,program_id) DO NOTHING""",
+                    signature, event_index, PROGRAM, "buy" if relation == "bought" else "sell",
+                    relation, WALLET, MINT, now,
+                )
+                if signature in {"4" * 64, "9" * 64}:
+                    await conn.execute(
+                        """INSERT INTO collector_decoded_event_sources
+                           (signature,slot,event_index,program_id,provider_id,instruction_name,
+                            relation,actor_wallet,mint,decoder_version,observed_at,received_at,account_map)
+                           VALUES($1,300,$2,$3,'integration-provider-b',$4,$5,$6,$7,'test-decoder',
+                                  $8,$8,'{}'::jsonb)
+                           ON CONFLICT(provider_id,signature,event_index,program_id) DO NOTHING""",
+                        signature, event_index, PROGRAM, "buy" if relation == "bought" else "sell",
+                        relation,
+                        ("33333333333333333333333333333333" if signature == "9" * 64 else WALLET),
+                        MINT, now,
+                    )
+        response = await self.client.get(
+            "/v1/market/flow",
+            params={"mint": MINT, "window_minutes": "5"},
+            headers=headers,
+        )
+        self.assertEqual(response.status, 200)
+        result = await response.json()
+        self.assertEqual(result["mint"], MINT)
+        self.assertEqual(result["flows"][0]["buy_events"], 4, result["flows"])
+        self.assertEqual(result["flows"][0]["sell_events"], 1)
+        self.assertEqual(result["flows"][0]["unique_buyers"], 1)
+        self.assertEqual(result["flows"][0]["unique_sellers"], 1)
+        self.assertEqual(result["flows"][0]["buy_quote_raw"], "50000000")
+        self.assertEqual(result["flows"][0]["sell_quote_raw"], "100000000")
+        self.assertEqual(result["flows"][0]["net_quote_flow_raw"], "50000000")
+        self.assertEqual(result["flows"][0]["complete_events"], 4)
+        self.assertEqual(result["flows"][0]["incomplete_events"], 1)
+        self.assertEqual(result["flows"][0]["excluded_multi_instruction_events"], 2)
+        self.assertEqual(result["flows"][0]["observed_provider_count"], 2)
+        self.assertEqual(result["flows"][0]["matching_provider_count"], 2)
+        self.assertEqual(result["flows"][0]["mismatched_provider_count"], 1)
+        self.assertEqual(result["flows"][0]["total_events"], 5)
+        self.assertEqual(result["flows"][0]["events_matching_two_providers"], 1)
+        self.assertEqual(result["flows"][0]["events_with_provider_mismatch"], 1)
+        self.assertEqual(result["flows"][0]["provider_agreement_coverage_pct"], 20.0)
+        self.assertFalse(result["limitations"]["price_available"])
+        self.assertIn("not fork reconciliation", result["limitations"]["provider_consensus"])
+        self.assertFalse(result["feed_health"]["healthy_for_two_provider_observation"])
+        denied = await self.client.get("/v1/market/flow", params={"mint": MINT})
+        self.assertEqual(denied.status, 401)
+        invalid = await self.client.get(
+            "/v1/market/flow", params={"mint": "bad"}, headers=headers
+        )
+        self.assertEqual(invalid.status, 400)
+        invalid_window = await self.client.get(
+            "/v1/market/flow", params={"mint": MINT, "window_minutes": "61"},
+            headers=headers,
+        )
+        self.assertEqual(invalid_window.status, 400)
+
+
+    async def test_lab_socket_revalidates_revoked_session_while_idle(self):
+        _, paired = await self.pair_device()
+        headers = {"Authorization": "Bearer " + paired["access_token"]}
+        created = await self.client.post(
+            "/v1/lab/sessions",
+            json={"mode": "synthetic", "build_version": "test", "consented_to_share": True},
+            headers=headers,
+        )
+        self.assertEqual(created.status, 201)
+        session_id = (await created.json())["session_id"]
+        with patch("collector.api.LAB_AUTH_RECHECK_SECONDS", 0.05):
+            ws = await self.client.ws_connect(
+                "/v1/lab/sessions/" + session_id + "/ws", headers=headers
+            )
+            revoked = await self.client.post(
+                "/v1/device/revoke", json={"refresh_token": paired["refresh_token"]}
+            )
+            self.assertEqual(revoked.status, 200)
+            message = await ws.receive_json(timeout=2)
+            self.assertEqual(message["type"], "error")
+            self.assertEqual(message["error"], "session_auth_expired")
+            await ws.close()
+        ended_at = None
+        for _ in range(20):
+            async with self.pool.acquire() as conn:
+                ended_at = await conn.fetchval(
+                    "SELECT ended_at FROM lab_sessions WHERE session_id=$1",
+                    uuid.UUID(session_id),
+                )
+            if ended_at is not None:
+                break
+            await asyncio.sleep(0.05)
+        self.assertIsNotNone(ended_at)
+
+
+    async def test_client_disconnect_ends_consented_lab_session(self):
+        _, paired = await self.pair_device()
+        headers = {"Authorization": "Bearer " + paired["access_token"]}
+        created = await self.client.post(
+            "/v1/lab/sessions",
+            json={"mode": "synthetic", "build_version": "test", "consented_to_share": True},
+            headers=headers,
+        )
+        self.assertEqual(created.status, 201)
+        session_id = (await created.json())["session_id"]
+        ws = await self.client.ws_connect(
+            "/v1/lab/sessions/" + session_id + "/ws", headers=headers
+        )
+        await ws.close()
+        ended_at = None
+        for _ in range(60):
+            async with self.pool.acquire() as conn:
+                ended_at = await conn.fetchval(
+                    "SELECT ended_at FROM lab_sessions WHERE session_id=$1",
+                    uuid.UUID(session_id),
+                )
+            if ended_at is not None:
+                break
+            await asyncio.sleep(0.05)
+        self.assertIsNotNone(ended_at)
+
+    async def test_graph_cursor_cannot_skip_an_uncommitted_lower_sequence(self):
+        signature = "7" * 64
+        event = {
+            "actor_wallet": WALLET, "mint": "22222222222222222222222222222222",
+            "relation": "bought", "event_index": 0, "program_id": PROGRAM,
+            "instruction_name": "buy", "decoder_version": "cursor-test",
+            "account_map": {},
+        }
+        transaction = {
+            "transaction": {"message": {"accountKeys": [WALLET, PROGRAM], "instructions": []}},
+            "meta": {"err": None, "preTokenBalances": [], "postTokenBalances": [],
+                     "preBalances": [100, 0], "postBalances": [95, 0], "fee": 5},
+        }
+        async with self.pool.acquire() as lock_conn:
+            async with lock_conn.transaction():
+                await lock_conn.execute("SELECT pg_advisory_xact_lock($1)", 731984206)
+                before = await lock_conn.fetchval(
+                    "SELECT COALESCE(MAX(id),0) FROM collector_decoded_events"
+                )
+                pending = asyncio.create_task(persist_decoded_event(
+                    self.pool, "integration-provider", signature, 101,
+                    datetime.now(timezone.utc), datetime.now(timezone.utc),
+                    event, transaction,
+                ))
+                await asyncio.sleep(0.05)
+                self.assertFalse(pending.done())
+            self.assertTrue(await pending)
+        async with self.pool.acquire() as conn:
+            event_id = await conn.fetchval(
+                "SELECT id FROM collector_decoded_events WHERE signature=$1", signature
+            )
+        self.assertGreater(event_id, before)
+
+    async def test_duplicate_decoded_event_retains_second_provider_source(self):
+        now = datetime.now(timezone.utc)
+        signature = "6" * 64
+        event = {
+            "actor_wallet": WALLET, "mint": MINT, "relation": "bought",
+            "event_index": 7, "program_id": PROGRAM, "instruction_name": "buy",
+            "decoder_version": "integration-test", "account_map": {"user": WALLET},
+        }
+        transaction = {"transaction": {"message": {"accountKeys": [WALLET]}}, "meta": None}
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_feeds(provider_id,endpoint_label,enabled)
+                   VALUES('integration-provider-b','integration-test-b',TRUE)
+                   ON CONFLICT(provider_id) DO NOTHING"""
+            )
+        first = await persist_decoded_event(
+            self.pool, "integration-provider", signature, 500, now, now, event, transaction
+        )
+        second = await persist_decoded_event(
+            self.pool, "integration-provider-b", signature, 500, now, now, event, transaction
+        )
+        self.assertTrue(first)
+        self.assertFalse(second)
+        async with self.pool.acquire() as conn:
+            canonical_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM collector_decoded_events WHERE signature=$1", signature
+            )
+            source_rows = await conn.fetch(
+                """SELECT provider_id FROM collector_decoded_event_sources
+                   WHERE signature=$1 AND event_index=7 AND program_id=$2
+                   ORDER BY provider_id""",
+                signature, PROGRAM,
+            )
+        self.assertEqual(canonical_count, 1)
+        self.assertEqual([row["provider_id"] for row in source_rows],
+                         ["integration-provider", "integration-provider-b"])
+
+
+    async def test_persists_balance_deltas_with_decoded_wallet_event(self):
+        now = datetime.now(timezone.utc)
+        event = {
+            "actor_wallet": WALLET, "mint": MINT, "relation": "bought",
+            "event_index": 1, "program_id": PROGRAM, "instruction_name": "buy",
+            "decoder_version": "integration-test", "account_map": {},
+        }
+        transaction = {
+            "transaction": {"message": {"accountKeys": [WALLET, PROGRAM], "instructions": []}},
+            "meta": {
+                "err": None,
+                "preTokenBalances": [
+                    {"owner": WALLET, "mint": MINT, "uiTokenAmount": {"amount": "0", "decimals": 6}},
+                    {"owner": WALLET, "mint": "So11111111111111111111111111111111111111112",
+                     "uiTokenAmount": {"amount": "1000000000", "decimals": 9}},
+                ],
+                "postTokenBalances": [
+                    {"owner": WALLET, "mint": MINT, "uiTokenAmount": {"amount": "5000000", "decimals": 6}},
+                    {"owner": WALLET, "mint": "So11111111111111111111111111111111111111112",
+                     "uiTokenAmount": {"amount": "800000000", "decimals": 9}},
+                ],
+                "preBalances": [1_000_000_000, 0],
+                "postBalances": [799_995_000, 0],
+                "fee": 5_000,
+            },
+        }
+        stored = await persist_decoded_event(
+            self.pool, "integration-provider", "6" * 64, 101,
+            now, now, event, transaction,
+        )
+        self.assertTrue(stored)
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT token_delta_raw,quote_mint,quote_delta_raw,balance_status,
+                          transaction_fee_lamports,actor_paid_fee_lamports
+                   FROM collector_event_balance_deltas WHERE signature=$1""",
+                "6" * 64,
+            )
+        self.assertIsNotNone(row)
+        self.assertEqual(int(row["token_delta_raw"]), 5_000_000)
+        self.assertEqual(row["quote_mint"], "So11111111111111111111111111111111111111112")
+        self.assertEqual(int(row["quote_delta_raw"]), -200_000_000)
+        self.assertEqual(row["balance_status"], "complete")
+        self.assertEqual(row["transaction_fee_lamports"], 5_000)
+        self.assertEqual(row["actor_paid_fee_lamports"], 5_000)
+
+    async def pair_device(self):
+        code = secrets.token_urlsafe(32)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_pairing_codes(id,code_hash,scopes,expires_at)
+                   VALUES($1,$2,$3,now()+interval '10 minutes')""",
+                uuid.uuid4(), hash_secret(code), ["graph:read", "lab:read", "lab:write", "wallet:read", "market:read"],
+            )
+        response = await self.client.post(
+            "/v1/device/pair", json={"pairing_code": code, "device_id": "integration-device"}
+        )
+        self.assertEqual(response.status, 200)
+        return code, await response.json()
+
+    async def test_pair_graph_stream_lab_sequence_refresh_and_revoke(self):
+        code, paired = await self.pair_device()
+        access = paired["access_token"]
+        refresh = paired["refresh_token"]
+        headers = {"Authorization": "Bearer " + access}
+
+        # Pairing codes are single-use.
+        replay = await self.client.post(
+            "/v1/device/pair", json={"pairing_code": code, "device_id": "second-device"}
+        )
+        self.assertEqual(replay.status, 401)
+
+        cursor_response = await self.client.get("/v1/graph/cursor", headers=headers)
+        self.assertEqual(cursor_response.status, 200)
+        cursor = (await cursor_response.json())["stream_cursor"]
+        self.assertGreaterEqual(cursor, 1)
+
+        graph_response = await self.client.get(
+            "/v1/graph/neighborhood?entity_id=" + WALLET, headers=headers
+        )
+        self.assertEqual(graph_response.status, 200)
+        graph = await graph_response.json()
+        self.assertEqual(graph["entity"], WALLET)
+        self.assertEqual(graph["edges"][0]["relation"], "bought")
+        self.assertTrue(any(
+            evidence["signature"] == SIGNATURE
+            for edge in graph["edges"] for evidence in edge["evidence"]
+        ))
+
+        graph_ws = await self.client.ws_connect(
+            "/v1/graph/stream?after_id=0", headers=headers
+        )
+        graph_event = None
+        for _ in range(10):
+            candidate = await graph_ws.receive_json(timeout=3)
+            if candidate.get("signature") == SIGNATURE:
+                graph_event = candidate
+                break
+        self.assertIsNotNone(graph_event)
+        self.assertEqual(graph_event["type"], "wallet.graph.edge")
+        self.assertEqual(graph_event["from"], WALLET)
+        await graph_ws.close()
+
+        # Consent is mandatory before a lab session exists.
+        denied = await self.client.post(
+            "/v1/lab/sessions",
+            json={"mode": "synthetic", "build_version": "test", "consented_to_share": False},
+            headers=headers,
+        )
+        self.assertEqual(denied.status, 403)
+
+        created = await self.client.post(
+            "/v1/lab/sessions",
+            json={"mode": "synthetic", "build_version": "test", "consented_to_share": True},
+            headers=headers,
+        )
+        self.assertEqual(created.status, 201)
+        session_id = (await created.json())["session_id"]
+        lab_ws = await self.client.ws_connect(
+            "/v1/lab/sessions/" + session_id + "/ws", headers=headers
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        await lab_ws.send_json({
+            "sequence_no": 0, "event_type": "session_started",
+            "occurred_at": now, "payload": {"mode": "synthetic"},
+        })
+        self.assertEqual((await lab_ws.receive_json(timeout=3))["status"], "stored")
+        await lab_ws.send_json({
+            "sequence_no": 0, "event_type": "session_started",
+            "occurred_at": now, "payload": {"mode": "synthetic"},
+        })
+        self.assertEqual((await lab_ws.receive_json(timeout=3))["status"], "duplicate")
+        await lab_ws.send_json({
+            "sequence_no": 2, "event_type": "lab_scenario",
+            "occurred_at": now, "scenario": "creator_dump", "payload": {"expected": "block"},
+        })
+        gap = await lab_ws.receive_json(timeout=3)
+        self.assertEqual(gap["error"], "sequence_gap")
+        self.assertEqual(gap["expected_sequence_no"], 1)
+        await lab_ws.send_json({
+            "sequence_no": 1, "event_type": "lab_scenario",
+            "occurred_at": now, "scenario": "creator_dump", "payload": {"expected": "block"},
+        })
+        self.assertEqual((await lab_ws.receive_json(timeout=3))["status"], "stored")
+        await lab_ws.send_json({
+            "sequence_no": 2, "event_type": "session_ended",
+            "occurred_at": now, "payload": {"reason": "test"},
+        })
+        self.assertEqual((await lab_ws.receive_json(timeout=3))["status"], "stored")
+        await lab_ws.close()
+
+        events_response = await self.client.get(
+            "/v1/lab/sessions/" + session_id + "/events?after_sequence=-1",
+            headers=headers,
+        )
+        self.assertEqual(events_response.status, 200)
+        events = (await events_response.json())["events"]
+        self.assertEqual([event["sequence_no"] for event in events], [0, 1, 2])
+
+        second_session = await self.client.post(
+            "/v1/lab/sessions",
+            json={"mode": "synthetic", "build_version": "test", "consented_to_share": True},
+            headers=headers,
+        )
+        second_id = (await second_session.json())["session_id"]
+        ended = await self.client.post(
+            "/v1/lab/sessions/" + second_id + "/end", headers=headers, json={}
+        )
+        self.assertTrue((await ended.json())["ended"])
+
+        refreshed = await self.client.post("/v1/device/refresh", json={"refresh_token": refresh})
+        self.assertEqual(refreshed.status, 200)
+        rotated = await refreshed.json()
+        replay_refresh = await self.client.post("/v1/device/refresh", json={"refresh_token": refresh})
+        self.assertEqual(replay_refresh.status, 401)
+
+        revoked = await self.client.post(
+            "/v1/device/revoke", json={"refresh_token": rotated["refresh_token"]}
+        )
+        self.assertTrue((await revoked.json())["revoked"])
+        after_revoke = await self.client.get("/v1/graph/cursor", headers={
+            "Authorization": "Bearer " + rotated["access_token"]
+        })
+        self.assertEqual(after_revoke.status, 401)
+
+
+if __name__ == "__main__":
+    unittest.main()

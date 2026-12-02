@@ -1,0 +1,599 @@
+//! Wires closed-trade net-edge learning into paper entry and adaptive position control.
+//! This is an in-process paper runtime adapter; durable learner-history storage is a separate gate.
+use crate::adaptive::{AdaptiveController, AdaptiveDecision, MarketRegime, PositionAction, RegimeObservation};
+use crate::edge_optimizer::{ClosedTradeOutcome, EdgeAction, EdgeAssessment, NetEdgeLearner, SetupKey};
+use crate::paper_execution::PaperBook;
+use crate::paper_ledger_client::PaperLedgerClient;
+use crate::strategy::{evaluate_entry, EntryAction, StrategyDecision, StrategyInput};
+use crate::indicator_intelligence::{analyze as analyze_indicators, AdaptiveIndicatorLearner};
+use std::collections::HashMap;
+
+pub fn apply_edge_gate(mut decision: StrategyDecision, edge: &EdgeAssessment) -> StrategyDecision {
+    if !matches!(decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch) {
+        return decision;
+    }
+    match edge.action {
+        EdgeAction::Block => {
+            decision.action = EntryAction::Reject;
+            decision.estimated_position_sol = 0.0;
+            decision.research_mode = false;
+            decision.reasons.push(edge.reason);
+        }
+        EdgeAction::ReduceResearchOnly => {
+            decision.action = EntryAction::EnterPaperResearch;
+            decision.research_mode = true;
+            decision.estimated_position_sol *= edge.risk_multiplier;
+            decision.reasons.push(edge.reason);
+            if !decision.estimated_position_sol.is_finite() || decision.estimated_position_sol <= 0.0 {
+                decision.action = EntryAction::Reject;
+                decision.estimated_position_sol = 0.0;
+                decision.research_mode = false;
+                decision.reasons.push("edge_risk_adjustment_invalid");
+            }
+        }
+        EdgeAction::AllowValidated => {
+            // Never promote a decision that the underlying strategy only authorized for research.
+            if decision.action == EntryAction::EnterPaperResearch {
+                decision.research_mode = true;
+            }
+        }
+    }
+    decision
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct OnchainFlowEvidence {
+    pub age_ms: u64,
+    pub provider_coverage_pct: Option<f64>,
+    pub event_count_5m: u32,
+    pub unique_buyers_30s: u32,
+    pub unique_sellers_30s: u32,
+    /// Net quote flow divided by gross quote flow, within one quote mint/decimals pair.
+    pub net_flow_ratio_pct: Option<f64>,
+    pub top_wallet_share_pct: Option<f64>,
+    pub buyer_change_pct: Option<f64>,
+    pub creator_sold_60s: Option<bool>,
+    pub price_change_pct: Option<f64>,
+}
+
+pub fn apply_onchain_flow_gate(
+    mut decision: StrategyDecision,
+    evidence: &OnchainFlowEvidence,
+) -> StrategyDecision {
+    if !matches!(decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch) {
+        return decision;
+    }
+    let valid = evidence.age_ms <= 120_000
+        && evidence.event_count_5m > 0
+        && evidence.provider_coverage_pct == Some(100.0)
+        && evidence.net_flow_ratio_pct.map(|v| v.is_finite() && (-100.0..=100.0).contains(&v)).unwrap_or(false)
+        && evidence.top_wallet_share_pct.map(|v| v.is_finite() && (0.0..=100.0).contains(&v)).unwrap_or(false)
+        && evidence.buyer_change_pct.map(|v| v.is_finite() && (-100.0..=1000.0).contains(&v)).unwrap_or(true)
+        && evidence.price_change_pct.map(|v| v.is_finite() && (-100.0..=1000.0).contains(&v)).unwrap_or(true);
+    if !valid {
+        decision.action = EntryAction::Watch;
+        decision.estimated_position_sol = 0.0;
+        decision.research_mode = false;
+        decision.reasons.push("onchain_flow_evidence_stale_or_unconfirmed");
+        return decision;
+    }
+    let negative_distribution = evidence.creator_sold_60s == Some(true)
+        || (evidence.net_flow_ratio_pct.unwrap_or(0.0) <= -30.0
+            && evidence.unique_sellers_30s > evidence.unique_buyers_30s)
+        || (evidence.buyer_change_pct.map(|v| v <= -50.0).unwrap_or(false)
+            && evidence.price_change_pct.map(|v| v < 0.0).unwrap_or(false));
+    if negative_distribution {
+        decision.action = EntryAction::Reject;
+        decision.estimated_position_sol = 0.0;
+        decision.research_mode = false;
+        decision.reasons.push(if evidence.creator_sold_60s == Some(true) { "onchain_creator_sale_blocks_entry" } else { "onchain_quote_flow_distribution_blocks_entry" });
+        return decision;
+    }
+    let concentrated_demand = evidence.net_flow_ratio_pct.unwrap_or(0.0) >= 20.0
+        && evidence.top_wallet_share_pct.unwrap_or(100.0) >= 75.0
+        && evidence.unique_buyers_30s <= evidence.unique_sellers_30s;
+    if concentrated_demand {
+        decision.action = EntryAction::EnterPaperResearch;
+        decision.research_mode = true;
+        decision.estimated_position_sol *= 0.10;
+        decision.reasons.push("onchain_positive_flow_is_highly_concentrated");
+        if !decision.estimated_position_sol.is_finite() || decision.estimated_position_sol <= 0.0 {
+            decision.action = EntryAction::Reject;
+            decision.estimated_position_sol = 0.0;
+            decision.research_mode = false;
+            decision.reasons.push("onchain_flow_risk_adjustment_invalid");
+        }
+        return decision;
+    }
+    decision.reasons.push("onchain_flow_quorum_validated");
+    decision
+}
+
+/// Apply the latest continuous strategy-health report before persisting a candidate.
+pub fn apply_strategy_health_gate(
+    mut decision: StrategyDecision,
+    status: &str,
+) -> Result<StrategyDecision, &'static str> {
+    if !matches!(decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch) {
+        return Ok(decision);
+    }
+    match status {
+        "critical" => {
+            decision.action = EntryAction::Reject;
+            decision.estimated_position_sol = 0.0;
+            decision.research_mode = false;
+            decision.reasons.push("strategy_health_critical_freezes_new_entries");
+        }
+        "degraded" => {
+            decision.estimated_position_sol *= 0.25;
+            decision.reasons.push("strategy_health_degraded_size_reduced_75pct");
+            if !decision.estimated_position_sol.is_finite() || decision.estimated_position_sol <= 0.0 {
+                decision.action = EntryAction::Reject;
+                decision.estimated_position_sol = 0.0;
+                decision.research_mode = false;
+                decision.reasons.push("strategy_health_size_adjustment_invalid");
+            }
+        }
+        "healthy" | "insufficient_data" => {}
+        _ => return Err("unknown_strategy_health_state"),
+    }
+    Ok(decision)
+}
+
+pub fn evaluate_entry_with_edge(
+    input: &StrategyInput,
+    key: SetupKey,
+    learner: &NetEdgeLearner,
+) -> StrategyDecision {
+    let base = evaluate_entry(input);
+    let assessment = learner.assess(key);
+    apply_edge_gate(base, &assessment)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AdaptiveNetEdgeRuntime {
+    pub learner: NetEdgeLearner,
+    pub indicator_learner: AdaptiveIndicatorLearner,
+    pub controller: AdaptiveController,
+    position_controllers: HashMap<String, AdaptiveController>,
+    position_state_timestamps: HashMap<String, u64>,
+}
+
+impl AdaptiveNetEdgeRuntime {
+    pub fn evaluate_entry_with_onchain_flow(
+        &self, input: &StrategyInput, key: SetupKey, evidence: &OnchainFlowEvidence,
+    ) -> StrategyDecision {
+        let decision = self.evaluate_entry(input, key);
+        apply_onchain_flow_gate(decision, evidence)
+    }
+
+    pub fn evaluate_entry(&self, input: &StrategyInput, key: SetupKey) -> StrategyDecision {
+        let mut decision = evaluate_entry_with_edge(input, key, &self.learner);
+        if let Some(score) = self.learner.assess(key).mean_profit_score {
+            if score >= 60.0 {
+                decision.reasons.push("historical_profit_score_positive");
+            } else if score <= 40.0 {
+                decision.reasons.push("historical_profit_score_negative");
+            } else {
+                decision.reasons.push("historical_profit_score_neutral");
+            }
+        }
+        if !matches!(decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch) {
+            return decision;
+        }
+        let Some(indicators) = analyze_indicators(&input.candles) else {
+            decision.action = EntryAction::Watch;
+            decision.estimated_position_sol = 0.0;
+            decision.research_mode = false;
+            decision.reasons.push("indicator_history_missing_or_invalid");
+            return decision;
+        };
+        let indicator_key = SetupKey { regime: indicators.regime as u8, setup: key.setup };
+        let assessment = self.indicator_learner.assess(indicator_key, &indicators.values);
+        if assessment.allow_validated {
+            decision.reasons.push("indicator_model_positive_net_edge");
+        } else if assessment.research_only {
+            if decision.action == EntryAction::EnterPaper {
+                decision.action = EntryAction::EnterPaperResearch;
+                decision.research_mode = true;
+                decision.estimated_position_sol *= 0.10;
+            }
+            decision.reasons.push(assessment.reason);
+        } else {
+            decision.action = EntryAction::Reject;
+            decision.estimated_position_sol = 0.0;
+            decision.research_mode = false;
+            decision.reasons.push(assessment.reason);
+        }
+        decision
+    }
+
+    /// Rebuild learner state from every page of the reconciled PostgreSQL fill ledger.
+    /// The learner is replaced only after the complete history has been fetched and validated.
+    pub fn restore_learner_history(
+        &mut self, client: &PaperLedgerClient, account_id: &str,
+    ) -> Result<usize, String> {
+        let mut rebuilt = NetEdgeLearner::default();
+        let mut rebuilt_indicators = AdaptiveIndicatorLearner::default();
+        let mut offset = 0usize;
+        let mut expected_total = None;
+        loop {
+            let page = client.edge_history_page(account_id, offset, 500)
+                .map_err(|error| error.to_string())?;
+            if page.offset != offset {
+                return Err("edge_history_offset_mismatch".into());
+            }
+            match expected_total {
+                Some(total) if total != page.total => return Err("edge_history_changed_during_bootstrap".into()),
+                None => expected_total = Some(page.total),
+                _ => {}
+            }
+            let count = page.outcomes.len();
+            for outcome in page.outcomes {
+                rebuilt.record_closed(outcome).map_err(|e| e.to_string())?;
+            }
+            for sample in page.indicator_samples {
+                rebuilt_indicators.record_closed(sample).map_err(|e| e.to_string())?;
+            }
+            offset = offset.checked_add(count).ok_or("edge_history_offset_overflow")?;
+            if !page.has_more {
+                if Some(offset) != expected_total {
+                    return Err("edge_history_incomplete".into());
+                }
+                break;
+            }
+            if count == 0 { return Err("edge_history_empty_nonterminal_page".into()); }
+        }
+        let total = offset;
+        self.learner = rebuilt;
+        self.indicator_learner = rebuilt_indicators;
+        Ok(total)
+    }
+
+    /// Append only newly committed outcomes after the last durable cursor. The API uses
+    /// a monotonic outcome_id order; a total-count regression or changing total is fail-closed.
+    pub fn refresh_learner_history(
+        &mut self, client: &PaperLedgerClient, account_id: &str,
+    ) -> Result<usize, String> {
+        let mut next_learner = self.learner.clone();
+        let mut next_indicators = self.indicator_learner.clone();
+        let mut offset = next_learner.recorded_count();
+        let mut added = 0usize;
+        let mut expected_total = None;
+        loop {
+            let page = client.edge_history_page(account_id, offset, 500)
+                .map_err(|error| error.to_string())?;
+            if page.offset != offset {
+                return Err("edge_history_offset_mismatch".into());
+            }
+            if page.total < offset {
+                return Err("edge_history_total_regressed".into());
+            }
+            match expected_total {
+                Some(total) if total != page.total => return Err("edge_history_changed_during_refresh".into()),
+                None => expected_total = Some(page.total),
+                _ => {}
+            }
+            let count = page.outcomes.len();
+            for outcome in page.outcomes {
+                next_learner.record_closed(outcome).map_err(|e| e.to_string())?;
+            }
+            for sample in page.indicator_samples {
+                next_indicators.record_closed(sample).map_err(|e| e.to_string())?;
+            }
+            offset = offset.checked_add(count).ok_or("edge_history_offset_overflow")?;
+            added = added.checked_add(count).ok_or("edge_history_added_overflow")?;
+            if !page.has_more {
+                if Some(offset) != expected_total {
+                    return Err("edge_history_incomplete".into());
+                }
+                break;
+            }
+            if count == 0 { return Err("edge_history_empty_nonterminal_page".into()); }
+        }
+        self.learner = next_learner;
+        self.indicator_learner = next_indicators;
+        Ok(added)
+    }
+
+    /// Restore the persisted hysteresis state before the position is evaluated again.
+    pub fn restore_position_controller_state(
+        &mut self, client: &PaperLedgerClient, account_id: &str, position_id: &str,
+    ) -> Result<u8, String> {
+        let state = client.position_controller_state(account_id, position_id)
+            .map_err(|error| error.to_string())?;
+        let controller = self.position_controllers.entry(position_id.to_string())
+            .or_insert_with(AdaptiveController::default);
+        controller.restore_adverse_observations(state.adverse_observations);
+        self.position_state_timestamps.insert(position_id.to_string(), state.observed_at_ms);
+        Ok(state.adverse_observations)
+    }
+
+    /// Persist the latest counter before any directive derived from this observation is applied.
+    /// The timestamp is monotonic per position, including after wall-clock rollback.
+    pub fn persist_position_controller_state(
+        &mut self, client: &PaperLedgerClient, account_id: &str, position_id: &str,
+        wall_clock_ms: u64,
+    ) -> Result<u8, String> {
+        let count = self.position_controllers.get(position_id)
+            .map(AdaptiveController::adverse_observations).unwrap_or(0);
+        let previous = self.position_state_timestamps.get(position_id).copied().unwrap_or(0);
+        let observed_at_ms = wall_clock_ms.max(previous.saturating_add(1)).max(1);
+        client.record_position_controller_state(account_id, position_id, count, observed_at_ms, previous)
+            .map_err(|error| error.to_string())?;
+        self.position_state_timestamps.insert(position_id.to_string(), observed_at_ms);
+        Ok(count)
+    }
+
+    /// Evaluate market deterioration independently per open position. The caller must
+    /// persist every returned directive before mutating the local PaperBook.
+    pub fn evaluate_position_market(
+        &mut self, position_id: &str, observation: &RegimeObservation,
+    ) -> AdaptiveDecision {
+        self.position_controllers.entry(position_id.to_string())
+            .or_insert_with(AdaptiveController::default).evaluate(observation)
+    }
+    /// Combine the live position controller with chart-indicator deterioration.
+    /// This emits risk directives only; it never submits a sell or relaxes existing risk.
+    pub fn evaluate_position_indicators(
+        &mut self,
+        position_id: &str,
+        observation: &RegimeObservation,
+        candles: &[crate::market::Candle],
+        key: SetupKey,
+    ) -> AdaptiveDecision {
+        let mut decision = self.evaluate_position_market(position_id, observation);
+        let Some(indicators) = analyze_indicators(candles) else {
+            decision.actions.push(PositionAction::FreezeNewEntries);
+            decision.actions.push(PositionAction::ExitReview);
+            decision.reasons.push("position_indicator_history_missing_or_invalid");
+            return decision;
+        };
+        decision.regime = match indicators.regime {
+            crate::indicator_intelligence::IndicatorRegime::Expansion => MarketRegime::Expansion,
+            crate::indicator_intelligence::IndicatorRegime::Range => MarketRegime::Range,
+            crate::indicator_intelligence::IndicatorRegime::Distribution => MarketRegime::Distribution,
+            crate::indicator_intelligence::IndicatorRegime::HighVolatility => MarketRegime::HighVolatility,
+        };
+        let indicator_key = SetupKey { regime: indicators.regime as u8, setup: key.setup };
+        let assessment = self.indicator_learner.assess(indicator_key, &indicators.values);
+        match indicators.alignment {
+            crate::indicator_intelligence::IndicatorAlignment::Bearish => {
+                decision.actions.push(PositionAction::FreezeNewEntries);
+                if assessment.samples >= 100
+                    && assessment.expected_net_return.map(|v| v <= 0.0).unwrap_or(false) {
+                    decision.actions.push(PositionAction::ReduceExposure { basis_points: 2500 });
+                    decision.reasons.push("bearish_indicators_and_non_positive_learned_edge");
+                } else {
+                    decision.actions.push(PositionAction::ExitReview);
+                    decision.reasons.push("bearish_indicator_alignment_requires_exit_review");
+                }
+            }
+            crate::indicator_intelligence::IndicatorAlignment::Mixed if indicators.conflict_ratio >= 0.35 => {
+                decision.actions.push(PositionAction::TightenRisk);
+                decision.reasons.push("indicator_signals_conflict_tighten_risk");
+            }
+            _ if indicators.regime == crate::indicator_intelligence::IndicatorRegime::HighVolatility => {
+                decision.actions.push(PositionAction::TightenRisk);
+                decision.reasons.push("indicator_volatility_expansion_tighten_risk");
+            }
+            _ => {}
+        }
+        let mut unique = Vec::new();
+        for action in decision.actions.drain(..) {
+            if !unique.contains(&action) { unique.push(action); }
+        }
+        decision.actions = unique;
+        decision
+    }
+
+    /// Accept an outcome only when the corresponding PaperBook position is closed and its
+    /// realized SOL PnL has the same sign as the supplied ledger-derived net return.
+    /// The caller must construct the fraction from reconciled fills and total entry notional.
+    pub fn record_reconciled_closed_trade(
+        &mut self,
+        book: &PaperBook,
+        outcome: ClosedTradeOutcome,
+    ) -> Result<(), &'static str> {
+        let position = book.position(&outcome.position_id).ok_or("paper_position_not_found")?;
+        if !position.closed {
+            return Err("paper_position_not_closed");
+        }
+        let pnl = position.realized_net_pnl_sol;
+        if !pnl.is_finite() || !outcome.net_return_fraction.is_finite()
+            || pnl.signum() != outcome.net_return_fraction.signum() {
+            return Err("closed_trade_outcome_does_not_match_paper_ledger");
+        }
+        self.learner.record_closed(outcome)
+    }
+
+    /// Feed the selected setup's closed-trade expectancy into the existing regime controller,
+    /// then persist its risk instructions into the paper book.
+    pub fn evaluate_open_positions(
+        &mut self,
+        book: &mut PaperBook,
+        key: SetupKey,
+        mut observation: RegimeObservation,
+    ) -> AdaptiveDecision {
+        let edge = self.learner.assess(key);
+        observation.strategy_closed_trade_count = edge.sample_count.min(u32::MAX as usize) as u32;
+        observation.strategy_expectancy_bps = match edge.action {
+            EdgeAction::Block => Some(edge.mean_net_return.unwrap_or(-0.10) * 10_000.0),
+            EdgeAction::ReduceResearchOnly => edge.mean_net_return.map(|v| v * 10_000.0),
+            EdgeAction::AllowValidated => edge.mean_net_return.map(|v| v * 10_000.0),
+        };
+        let decision = self.controller.evaluate(&observation);
+        book.apply_adaptive_decision(&decision);
+        decision
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::market::Pattern;
+
+    fn paper_decision() -> StrategyDecision {
+        StrategyDecision {
+            action: EntryAction::EnterPaper, score: 90, estimated_position_sol: 0.2,
+            pattern: Pattern::BullishBreakout, reasons: vec![], stages_passed: 7,
+            stages_total: 7, research_mode: false,
+        }
+    }
+
+    fn healthy_observation() -> RegimeObservation {
+        RegimeObservation {
+            feed_healthy: true, sell_quote_fresh: true,
+            liquidity_drop_pct: Some(0.0), drawdown_from_peak_pct: Some(1.0),
+            price_change_pct: Some(0.5), organic_buyers_change_pct: Some(5.0),
+            volatility_ratio: Some(1.0), indicator_data_fresh: true,
+            indicator_alignment: Some(0), indicator_conflict_ratio: Some(0.05),
+            indicator_trend_strength: Some(0.5), strategy_expectancy_bps: Some(10.0),
+            strategy_closed_trade_count: 100, onchain_evidence_fresh: true,
+            onchain_event_count_5m: 20, unique_buyers_30s: 10,
+            unique_sellers_30s: 3, creator_sold_60s: Some(false),
+            provider_agreement_coverage_pct: Some(100.0),
+            net_quote_flow_ratio_pct: Some(10.0), top_wallet_flow_share_pct: Some(20.0),
+        }
+    }
+
+    #[test]
+    fn candidate_entry_is_blocked_by_reconciled_negative_quote_flow() {
+        let evidence = OnchainFlowEvidence {
+            age_ms: 2_000, provider_coverage_pct: Some(100.0), event_count_5m: 18,
+            unique_buyers_30s: 2, unique_sellers_30s: 9,
+            net_flow_ratio_pct: Some(-42.0), top_wallet_share_pct: Some(40.0),
+            buyer_change_pct: Some(-60.0), creator_sold_60s: Some(false), price_change_pct: Some(-4.0),
+        };
+        let decision = apply_onchain_flow_gate(paper_decision(), &evidence);
+        assert_eq!(decision.action, EntryAction::Reject);
+        assert_eq!(decision.estimated_position_sol, 0.0);
+        assert!(decision.reasons.contains(&"onchain_quote_flow_distribution_blocks_entry"));
+    }
+
+    #[test]
+    fn strategy_health_degraded_reduces_size_and_critical_rejects() {
+        let mut decision = paper_decision();
+        decision.action = EntryAction::EnterPaper;
+        decision.estimated_position_sol = 1.0;
+        let degraded = apply_strategy_health_gate(decision.clone(), "degraded").unwrap();
+        assert_eq!(degraded.estimated_position_sol, 0.25);
+        assert!(degraded.reasons.contains(&"strategy_health_degraded_size_reduced_75pct"));
+        let critical = apply_strategy_health_gate(decision, "critical").unwrap();
+        assert_eq!(critical.action, EntryAction::Reject);
+        assert_eq!(critical.estimated_position_sol, 0.0);
+    }
+
+    #[test]
+    fn strategy_health_does_not_change_watch_and_rejects_unknown_status() {
+        let mut watch_decision = paper_decision();
+        watch_decision.action = EntryAction::Watch;
+        let watch = apply_strategy_health_gate(watch_decision.clone(), "degraded").unwrap();
+        assert_eq!(watch.action, EntryAction::Watch);
+        assert_eq!(watch.estimated_position_sol, watch_decision.estimated_position_sol);
+        let entry = paper_decision();
+        assert_eq!(apply_strategy_health_gate(entry, "unknown"), Err("unknown_strategy_health_state"));
+    }
+
+    #[test]
+    fn creator_sale_blocks_candidate_even_when_aggregate_flow_is_positive() {
+        let evidence = OnchainFlowEvidence {
+            age_ms: 1_000, provider_coverage_pct: Some(100.0), event_count_5m: 12,
+            unique_buyers_30s: 8, unique_sellers_30s: 2,
+            net_flow_ratio_pct: Some(40.0), top_wallet_share_pct: Some(25.0),
+            buyer_change_pct: Some(25.0), creator_sold_60s: Some(true), price_change_pct: Some(4.0),
+        };
+        let decision = apply_onchain_flow_gate(paper_decision(), &evidence);
+        assert_eq!(decision.action, EntryAction::Reject);
+        assert!(decision.reasons.contains(&"onchain_creator_sale_blocks_entry"));
+    }
+
+    #[test]
+    fn concentrated_positive_flow_is_research_sized_not_promoted() {
+        let evidence = OnchainFlowEvidence {
+            age_ms: 1_000, provider_coverage_pct: Some(100.0), event_count_5m: 12,
+            unique_buyers_30s: 2, unique_sellers_30s: 2,
+            net_flow_ratio_pct: Some(35.0), top_wallet_share_pct: Some(82.0),
+            buyer_change_pct: Some(10.0), creator_sold_60s: Some(false), price_change_pct: Some(2.0),
+        };
+        let decision = apply_onchain_flow_gate(paper_decision(), &evidence);
+        assert_eq!(decision.action, EntryAction::EnterPaperResearch);
+        assert!(decision.research_mode);
+        assert!((decision.estimated_position_sol - 0.02).abs() < 1e-9);
+    }
+
+    #[test]
+    fn missing_or_stale_flow_evidence_downgrades_candidate_to_watch() {
+        let evidence = OnchainFlowEvidence {
+            age_ms: 180_000, provider_coverage_pct: Some(75.0), event_count_5m: 4,
+            unique_buyers_30s: 4, unique_sellers_30s: 1,
+            net_flow_ratio_pct: Some(30.0), top_wallet_share_pct: Some(20.0),
+            buyer_change_pct: Some(5.0), creator_sold_60s: Some(false), price_change_pct: Some(1.0),
+        };
+        let decision = apply_onchain_flow_gate(paper_decision(), &evidence);
+        assert_eq!(decision.action, EntryAction::Watch);
+        assert_eq!(decision.estimated_position_sol, 0.0);
+    }
+
+    #[test]
+    fn bearish_chart_indicators_trigger_position_review_not_automatic_sale() {
+        let mut runtime = AdaptiveNetEdgeRuntime::default();
+        let candles = (0..40).map(|i| {
+            let close = 20.0 - i as f64 * 0.2;
+            crate::market::Candle {
+                open: close + 0.1, high: close + 0.2, low: close - 0.2,
+                close, volume: 100.0 + i as f64,
+            }
+        }).collect::<Vec<_>>();
+        let decision = runtime.evaluate_position_indicators(
+            "position-1", &healthy_observation(), &candles,
+            SetupKey { regime: 2, setup: 7 },
+        );
+        assert!(decision.actions.contains(&PositionAction::FreezeNewEntries));
+        assert!(decision.actions.contains(&PositionAction::ExitReview));
+        assert!(!decision.actions.iter().any(|action| matches!(action, PositionAction::ReduceExposure { .. })));
+    }
+
+    #[test]
+    fn unknown_edge_downgrades_validated_entry_to_research_size() {
+        let mut d = paper_decision();
+        let a = EdgeAssessment { action: EdgeAction::ReduceResearchOnly, sample_count: 0,
+            mean_net_return: None, mean_profit_score: None, lower_confidence_bound: None, risk_multiplier: 0.10,
+            reason: "unproven_setup_research_only" };
+        d = apply_edge_gate(d, &a);
+        assert_eq!(d.action, EntryAction::EnterPaperResearch);
+        assert!(d.research_mode);
+        assert!((d.estimated_position_sol - 0.02).abs() < 1e-12);
+    }
+
+    #[test]
+    fn negative_edge_rejects_even_high_score_entry() {
+        let a = EdgeAssessment { action: EdgeAction::Block, sample_count: 40,
+            mean_net_return: Some(-0.01), mean_profit_score: None, lower_confidence_bound: Some(-0.02),
+            risk_multiplier: 0.0, reason: "negative_or_zero_mean_net_edge" };
+        let d = apply_edge_gate(paper_decision(), &a);
+        assert_eq!(d.action, EntryAction::Reject);
+        assert_eq!(d.estimated_position_sol, 0.0);
+    }
+
+    #[test]
+    fn uncertain_edge_reduces_size_and_never_promotes_research() {
+        let a = EdgeAssessment { action: EdgeAction::ReduceResearchOnly, sample_count: 35,
+            mean_net_return: Some(0.001), mean_profit_score: None, lower_confidence_bound: Some(-0.001),
+            risk_multiplier: 0.25, reason: "positive_mean_but_edge_not_statistically_clear" };
+        let d = apply_edge_gate(paper_decision(), &a);
+        assert_eq!(d.action, EntryAction::EnterPaperResearch);
+        assert!((d.estimated_position_sol - 0.05).abs() < 1e-12);
+    }
+
+    #[test]
+    fn validated_edge_does_not_promote_underlying_research_decision() {
+        let mut d = paper_decision();
+        d.action = EntryAction::EnterPaperResearch; d.research_mode = true;
+        let a = EdgeAssessment { action: EdgeAction::AllowValidated, sample_count: 80,
+            mean_net_return: Some(0.02), mean_profit_score: None, lower_confidence_bound: Some(0.01),
+            risk_multiplier: 1.0, reason: "positive_lower_bound_net_edge" };
+        let d = apply_edge_gate(d, &a);
+        assert_eq!(d.action, EntryAction::EnterPaperResearch);
+    }
+}

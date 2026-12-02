@@ -1,0 +1,1010 @@
+//! Deterministic paper-only position lifecycle. No RPC, wallet or transaction signer.
+use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
+use crate::adaptive::{AdaptiveDecision, PositionAction};
+use crate::strategy::{EntryAction, StrategyDecision, StrategyInput};
+use crate::edge_optimizer::SetupKey;
+use crate::strategy_runtime::{apply_strategy_health_gate, AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
+use crate::indicator_intelligence::analyze as analyze_indicators;
+use crate::paper_ledger_client::PaperLedgerClient;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaperOpenRequest {
+    pub idempotency_key: String,
+    pub mint: String,
+    pub decision: StrategyDecision,
+    pub entry_quote_price: f64,
+    pub quote_age_ms: u64,
+    pub quote_fresh: bool,
+    /// Simulated fill ratio, 0..=1. Unfilled remainder is cancelled, not carried forward.
+    pub fill_fraction: f64,
+    pub fee_fraction: f64,
+    pub slippage_fraction: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaperCloseRequest {
+    pub idempotency_key: String,
+    pub position_id: String,
+    pub exit_quote_price: f64,
+    pub quote_age_ms: u64,
+    pub quote_fresh: bool,
+    /// Fraction of the remaining token quantity to close, 0..=1.
+    pub close_fraction: f64,
+    pub fee_fraction: f64,
+    pub slippage_fraction: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaperSide { Buy, Sell }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaperFill {
+    pub idempotency_key: String,
+    pub position_id: String,
+    pub side: PaperSide,
+    pub filled_size_sol: f64,
+    pub token_quantity: f64,
+    pub effective_price: f64,
+    pub fee_sol: f64,
+    pub realized_net_pnl_sol: f64,
+    pub remaining_token_quantity: f64,
+    pub partial: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaperPosition {
+    pub position_id: String,
+    pub mint: String,
+    pub remaining_token_quantity: f64,
+    pub remaining_cost_basis_sol: f64,
+    pub realized_net_pnl_sol: f64,
+    pub closed: bool,
+    pub research_mode: bool,
+    pub exit_review_required: bool,
+    pub requested_reduction_bps: u16,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PaperRiskState {
+    pub new_entries_frozen: bool,
+    pub strategy_paused: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecoveredPaperPosition {
+    pub position_id: String, pub mint: String,
+    pub remaining_token_quantity: f64, pub remaining_cost_basis_sol: f64,
+    pub realized_net_pnl_sol: f64, pub closed: bool, pub research_mode: bool,
+    pub exit_review_required: bool, pub requested_reduction_bps: u16,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaperRecoverySnapshot {
+    pub account_mode: String, pub paused: bool, pub entries_frozen: bool,
+    pub positions: Vec<RecoveredPaperPosition>,
+    pub seen_idempotency_keys: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortfolioRiskConfig {
+    pub starting_capital_sol: f64,
+    pub max_open_positions: usize,
+    pub max_positions_per_mint: usize,
+    pub max_single_position_fraction: f64,
+    pub max_aggregate_exposure_fraction: f64,
+    pub reserve_fraction: f64,
+}
+
+impl Default for PortfolioRiskConfig {
+    fn default() -> Self {
+        Self {
+            starting_capital_sol: 10.0,
+            max_open_positions: 5,
+            max_positions_per_mint: 1,
+            max_single_position_fraction: 0.10,
+            max_aggregate_exposure_fraction: 0.60,
+            reserve_fraction: 0.30,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortfolioRiskSnapshot {
+    pub equity_sol: f64,
+    pub open_exposure_sol: f64,
+    pub available_after_reserve_sol: f64,
+    pub reserved_sol: f64,
+    pub open_positions: usize,
+    pub max_open_positions: usize,
+    pub remaining_position_slots: usize,
+}
+
+#[derive(Clone)]
+pub struct PaperBook {
+    positions: HashMap<String, PaperPosition>,
+    open_requests: HashMap<String, (PaperOpenRequest, PaperFill)>,
+    close_requests: HashMap<String, (PaperCloseRequest, PaperFill)>,
+    adaptive_reductions: HashMap<String, (String, PaperFill)>,
+    risk_state: PaperRiskState,
+    recovered_idempotency_keys: HashSet<String>,
+    portfolio: PortfolioRiskConfig,
+}
+
+impl Default for PaperBook {
+    fn default() -> Self {
+        Self {
+            positions: HashMap::new(),
+            open_requests: HashMap::new(),
+            close_requests: HashMap::new(),
+            adaptive_reductions: HashMap::new(),
+            risk_state: PaperRiskState::default(),
+            recovered_idempotency_keys: HashSet::new(),
+            portfolio: PortfolioRiskConfig::default(),
+        }
+    }
+}
+
+fn optional_number_json(value: Option<f64>) -> String {
+    value.filter(|v| v.is_finite()).map(|v| v.to_string()).unwrap_or_else(|| "null".into())
+}
+fn optional_bool_json(value: Option<bool>) -> String {
+    value.map(|v| v.to_string()).unwrap_or_else(|| "null".into())
+}
+
+impl PaperBook {
+    /// Apply an entry to a candidate book, persist it, and only then publish it
+    /// to the in-memory book. A lost HTTP response can be retried safely because
+    /// PostgreSQL idempotency returns the original committed fill.
+    pub(crate) fn open_persisted(
+        &mut self,
+        client: &PaperLedgerClient,
+        account_id: &str,
+        request: PaperOpenRequest,
+        evidence_json: &str,
+        engine_version: &str,
+    ) -> Result<PaperFill, String> {
+        let mut candidate = self.clone();
+        let fill = candidate.open(request.clone())?;
+        let position = candidate.position(&fill.position_id)
+            .cloned().ok_or("paper_position_missing")?;
+        client.record_entry(
+            account_id, &request, &fill, &position, evidence_json, engine_version,
+        ).map_err(|error| error.to_string())?;
+        *self = candidate;
+        Ok(fill)
+    }
+
+    /// Apply an exit to a candidate book, persist it, and only then publish the
+    /// updated position. If persistence fails, the caller retains the prior state.
+    /// Explicit synthetic-only entry path for deterministic benchmark binaries.
+    /// Production paper orchestration must use open_adaptive/open_adaptive_persisted.
+    #[doc(hidden)]
+    pub fn open_synthetic_for_lab(&mut self, request: PaperOpenRequest) -> Result<PaperFill, &'static str> {
+        if !request.mint.starts_with("synthetic-")
+            || !request.decision.reasons.iter().any(|reason| *reason == "synthetic_soak_fixture") {
+            return Err("synthetic_lab_entry_requires_synthetic_fixture");
+        }
+        self.open(request)
+    }
+
+    pub fn close_persisted(
+        &mut self,
+        client: &PaperLedgerClient,
+        account_id: &str,
+        request: PaperCloseRequest,
+    ) -> Result<PaperFill, String> {
+        let mut candidate = self.clone();
+        let fill = candidate.close(request.clone())?;
+        let position = candidate.position(&request.position_id)
+            .cloned().ok_or("paper_position_missing")?;
+        client.record_exit(account_id, &request, &fill, &position)
+            .map_err(|error| error.to_string())?;
+        *self = candidate;
+        Ok(fill)
+    }
+
+    /// Public entry point: every new paper position must pass through the adaptive learner.
+    /// Raw open methods are crate-private so callers cannot bypass the edge gate.
+    pub(crate) fn open_adaptive(
+        &mut self,
+        runtime: &AdaptiveNetEdgeRuntime,
+        input: &StrategyInput,
+        key: SetupKey,
+        mut request: PaperOpenRequest,
+    ) -> Result<PaperFill, &'static str> {
+        request.decision = runtime.evaluate_entry(input, key);
+        self.open(request)
+    }
+
+    /// Persisted variant. The strategy and edge gates run before any ledger write.
+    pub fn open_adaptive_persisted(
+        &mut self,
+        runtime: &AdaptiveNetEdgeRuntime,
+        input: &StrategyInput,
+        key: SetupKey,
+        client: &PaperLedgerClient,
+        account_id: &str,
+        mut request: PaperOpenRequest,
+        evidence_json: &str,
+        engine_version: &str,
+    ) -> Result<PaperFill, String> {
+        // Fetch current market/on-chain evidence at the point of candidate entry.
+        // Failure is fail-closed: no stale or missing flow snapshot can authorize a paper entry.
+        let context = client.market_context(&request.mint).map_err(|error| error.to_string())?;
+        let flow_evidence = OnchainFlowEvidence {
+            age_ms: if context.onchain_evidence_fresh { 0 } else { u64::MAX },
+            provider_coverage_pct: context.onchain_provider_agreement_coverage_pct,
+            event_count_5m: context.onchain_event_count_5m,
+            unique_buyers_30s: context.onchain_unique_buyers_30s,
+            unique_sellers_30s: context.onchain_unique_sellers_30s,
+            net_flow_ratio_pct: context.onchain_net_flow_ratio_pct,
+            top_wallet_share_pct: context.onchain_top_wallet_share_pct,
+            buyer_change_pct: context.onchain_buyer_change_pct,
+            creator_sold_60s: context.onchain_creator_sold_60s,
+            price_change_pct: context.price_change_pct,
+        };
+        request.decision = runtime.evaluate_entry_with_onchain_flow(input, key, &flow_evidence);
+        // Strategy-quality reports are computed continuously from reconciled closed trades.
+        // Critical degradation blocks entries; degraded cohorts receive a 75% size reduction.
+        let strategy_health = client.strategy_health_status(account_id).map_err(|error| error.to_string())?;
+        request.decision = apply_strategy_health_gate(request.decision, &strategy_health)
+            .map_err(|error| error.to_string())?;
+        let trimmed = evidence_json.trim();
+        if !trimmed.starts_with('{') || !trimmed.ends_with('}')
+            || trimmed.contains("\"adaptive_edge\"")
+            || trimmed.contains("\"indicator_intelligence\"")
+            || trimmed.contains("\"onchain_intelligence\"") {
+            return Err("evidence_must_be_object_without_reserved_adaptive_fields".into());
+        }
+        let separator = if trimmed == "{}" { "" } else { "," };
+        let indicator_json = analyze_indicators(&input.candles)
+            .map(|analysis| analysis.to_json()).unwrap_or_else(|| "null".to_string());
+        let onchain_json = format!(
+            "{{\"fresh\":{},\"event_count_5m\":{},\"unique_buyers_30s\":{},\"unique_sellers_30s\":{},\"buyer_change_pct\":{},\"creator_sold_60s\":{},\"provider_coverage_pct\":{},\"net_flow_ratio_pct\":{},\"top_wallet_share_pct\":{},\"price_change_pct\":{}}}",
+            context.onchain_evidence_fresh, context.onchain_event_count_5m,
+            context.onchain_unique_buyers_30s, context.onchain_unique_sellers_30s,
+            optional_number_json(context.onchain_buyer_change_pct),
+            optional_bool_json(context.onchain_creator_sold_60s),
+            optional_number_json(context.onchain_provider_agreement_coverage_pct),
+            optional_number_json(context.onchain_net_flow_ratio_pct),
+            optional_number_json(context.onchain_top_wallet_share_pct),
+            optional_number_json(context.price_change_pct),
+        );
+        let enriched_evidence = format!(
+            "{}{},\"adaptive_edge\":{{\"regime\":{},\"setup\":{}}},\"indicator_intelligence\":{},\"onchain_intelligence\":{}",
+            &trimmed[..trimmed.len()-1], separator, key.regime, key.setup, indicator_json, onchain_json
+        );
+        let observed_at_ms = SystemTime::now().duration_since(UNIX_EPOCH)
+            .unwrap_or_default().as_millis().min(u64::MAX as u128) as u64;
+        client.record_strategy_observation(
+            account_id, &request, &enriched_evidence, engine_version, observed_at_ms
+        ).map_err(|error| error.to_string())?;
+        if !matches!(request.decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch) {
+            return Err("adaptive_strategy_did_not_authorize_entry_observation_persisted".into());
+        }
+        self.open_persisted(client, account_id, request, &enriched_evidence, engine_version)
+    }
+
+    pub fn risk_state(&self) -> &PaperRiskState { &self.risk_state }
+
+    pub fn configure_portfolio(&mut self, config: PortfolioRiskConfig) -> Result<(), &'static str> {
+        let values = [
+            config.starting_capital_sol,
+            config.max_single_position_fraction,
+            config.max_aggregate_exposure_fraction,
+            config.reserve_fraction,
+        ];
+        if values.iter().any(|value| !value.is_finite())
+            || config.starting_capital_sol <= 0.0
+            || config.max_open_positions == 0
+            || config.max_positions_per_mint == 0
+            || !(0.0..=1.0).contains(&config.max_single_position_fraction)
+            || config.max_single_position_fraction <= 0.0
+            || !(0.0..=1.0).contains(&config.max_aggregate_exposure_fraction)
+            || config.max_aggregate_exposure_fraction <= 0.0
+            || !(0.0..1.0).contains(&config.reserve_fraction)
+            || config.max_aggregate_exposure_fraction + config.reserve_fraction > 1.0 {
+            return Err("invalid_portfolio_risk_config");
+        }
+        self.portfolio = config;
+        Ok(())
+    }
+
+    pub fn portfolio_config(&self) -> &PortfolioRiskConfig { &self.portfolio }
+
+    pub fn portfolio_risk_snapshot(&self) -> Result<PortfolioRiskSnapshot, &'static str> {
+        let realized = self.positions.values().map(|p| p.realized_net_pnl_sol).sum::<f64>();
+        let open_exposure = self.positions.values().filter(|p| !p.closed)
+            .map(|p| p.remaining_cost_basis_sol).sum::<f64>();
+        if !realized.is_finite() || !open_exposure.is_finite() || open_exposure < 0.0 {
+            return Err("portfolio_accounting_invalid");
+        }
+        let equity = self.portfolio.starting_capital_sol + realized;
+        if !equity.is_finite() || equity <= 0.0 {
+            return Err("portfolio_equity_depleted");
+        }
+        let reserved = equity * self.portfolio.reserve_fraction;
+        Ok(PortfolioRiskSnapshot {
+            equity_sol: equity,
+            open_exposure_sol: open_exposure,
+            available_after_reserve_sol: (equity - open_exposure - reserved).max(0.0),
+            reserved_sol: reserved,
+            open_positions: self.positions.values().filter(|p| !p.closed).count(),
+            max_open_positions: self.portfolio.max_open_positions,
+            remaining_position_slots: self.portfolio.max_open_positions.saturating_sub(
+                self.positions.values().filter(|p| !p.closed).count()
+            ),
+        })
+    }
+
+    pub fn position(&self, id: &str) -> Option<&PaperPosition> { self.positions.get(id) }
+    pub fn positions(&self) -> Vec<&PaperPosition> { self.positions.values().collect() }
+
+    /// Mandatory startup path: a failed request or invalid snapshot prevents the paper loop
+    /// from receiving a usable book.
+    pub fn restore_persisted(
+        client: &PaperLedgerClient, account_id: &str,
+    ) -> Result<Self, String> {
+        let snapshot = client.recovery_snapshot(account_id).map_err(|error| error.to_string())?;
+        Self::from_recovery(snapshot).map_err(str::to_string)
+    }
+
+    /// Reconcile local state against a fresh server-reconciled snapshot. Any transport,
+    /// validation or state mismatch freezes entries and pauses the strategy.
+    pub fn reconcile_persisted(
+        &mut self, client: &PaperLedgerClient, account_id: &str,
+    ) -> Result<(), String> {
+        let snapshot = match client.recovery_snapshot(account_id) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.risk_state.new_entries_frozen = true;
+                self.risk_state.strategy_paused = true;
+                let _ = client.freeze_account(account_id, "snapshot_transport_or_validation_failure");
+                return Err(error.to_string());
+            }
+        };
+        if self.reconcile_snapshot(snapshot).is_err() {
+            self.risk_state.new_entries_frozen = true;
+            self.risk_state.strategy_paused = true;
+            let _ = client.freeze_account(account_id, "local_remote_reconciliation_divergence");
+            return Err("paper_ledger_reconciliation_failed".into());
+        }
+        Ok(())
+    }
+
+    /// In-memory comparison primitive used by periodic reconciliation and deterministic tests.
+    pub fn reconcile_snapshot(&mut self, snapshot: PaperRecoverySnapshot) -> Result<(), &'static str> {
+        let remote = match Self::from_recovery(snapshot) {
+            Ok(book) => book,
+            Err(_) => {
+                self.risk_state.new_entries_frozen = true;
+                self.risk_state.strategy_paused = true;
+                return Err("paper_ledger_snapshot_invalid");
+            }
+        };
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-10;
+        let mut local_keys = self.recovered_idempotency_keys.clone();
+        local_keys.extend(self.open_requests.keys().cloned());
+        local_keys.extend(self.close_requests.keys().cloned());
+        let positions_match = self.positions.len() == remote.positions.len()
+            && self.positions.iter().all(|(id, local)| {
+                remote.positions.get(id).is_some_and(|other|
+                    local.mint == other.mint
+                    && local.closed == other.closed
+                    && local.research_mode == other.research_mode
+                    && local.exit_review_required == other.exit_review_required
+                    && local.requested_reduction_bps == other.requested_reduction_bps
+                    && close(local.remaining_token_quantity, other.remaining_token_quantity)
+                    && close(local.remaining_cost_basis_sol, other.remaining_cost_basis_sol)
+                    && close(local.realized_net_pnl_sol, other.realized_net_pnl_sol)
+                )
+            });
+        if !positions_match || self.risk_state.new_entries_frozen != remote.risk_state.new_entries_frozen
+            || self.risk_state.strategy_paused != remote.risk_state.strategy_paused
+            || local_keys != remote.recovered_idempotency_keys {
+            self.risk_state.new_entries_frozen = true;
+            self.risk_state.strategy_paused = true;
+            return Err("paper_ledger_state_diverged");
+        }
+        Ok(())
+    }
+
+    /// Bootstrap only from a collector snapshot already reconciled against immutable fills.
+    pub fn from_recovery(snapshot: PaperRecoverySnapshot) -> Result<Self, &'static str> {
+        if !matches!(snapshot.account_mode.as_str(), "research" | "validated") {
+            return Err("invalid_recovered_account_mode");
+        }
+        let mut book = Self::default();
+        book.risk_state.new_entries_frozen = snapshot.paused || snapshot.entries_frozen;
+        book.risk_state.strategy_paused = snapshot.paused;
+        for item in snapshot.positions {
+            let values = [item.remaining_token_quantity, item.remaining_cost_basis_sol, item.realized_net_pnl_sol];
+            if item.position_id.is_empty() || item.position_id.len() > 128
+                || item.mint.is_empty() || item.mint.len() > 64
+                || values.iter().any(|v| !v.is_finite())
+                || item.remaining_token_quantity < 0.0 || item.remaining_cost_basis_sol < 0.0
+                || item.requested_reduction_bps > 10_000
+                || item.research_mode != (snapshot.account_mode == "research")
+                || (item.closed && (item.remaining_token_quantity > 1e-12 || item.remaining_cost_basis_sol > 1e-12))
+                || (!item.closed && item.remaining_token_quantity <= 0.0) {
+                return Err("invalid_recovered_position");
+            }
+            let id = item.position_id.clone();
+            let position = PaperPosition {
+                position_id: id.clone(), mint: item.mint,
+                remaining_token_quantity: item.remaining_token_quantity,
+                remaining_cost_basis_sol: item.remaining_cost_basis_sol,
+                realized_net_pnl_sol: item.realized_net_pnl_sol, closed: item.closed,
+                research_mode: item.research_mode, exit_review_required: item.exit_review_required,
+                requested_reduction_bps: item.requested_reduction_bps,
+            };
+            if book.positions.insert(id, position).is_some() {
+                return Err("duplicate_recovered_position");
+            }
+        }
+        for key in snapshot.seen_idempotency_keys {
+            if key.is_empty() || key.len() > 128 || !book.recovered_idempotency_keys.insert(key) {
+                return Err("invalid_recovered_idempotency_keys");
+            }
+        }
+        Ok(book)
+    }
+
+    /// Convert adaptive instructions into persistent paper-book controls. Exposure reduction
+    /// and exit review remain instructions until a fresh executable quote is supplied to close().
+    /// Apply persisted directives only to the matching open position; account-level
+    /// freeze/pause actions still affect the whole book.
+    pub fn apply_adaptive_decision_for_position(
+        &mut self, position_id: &str, decision: &AdaptiveDecision,
+    ) -> Result<(), &'static str> {
+        let current = self.positions.get(position_id).ok_or("paper_position_not_found")?;
+        if current.closed { return Err("paper_position_already_closed"); }
+        let mut freeze_entries = false;
+        let mut pause_strategy = false;
+        let mut exit_review = false;
+        let mut reduction = 0u16;
+        for action in &decision.actions {
+            match action {
+                PositionAction::FreezeNewEntries => freeze_entries = true,
+                PositionAction::PauseStrategy => { freeze_entries = true; pause_strategy = true; },
+                PositionAction::ExitReview => exit_review = true,
+                PositionAction::ReduceExposure { basis_points } => reduction = reduction.max(*basis_points),
+                PositionAction::Hold | PositionAction::TightenRisk => {},
+            }
+        }
+        if freeze_entries { self.risk_state.new_entries_frozen = true; }
+        if pause_strategy { self.risk_state.strategy_paused = true; }
+        let position = self.positions.get_mut(position_id).ok_or("paper_position_not_found")?;
+        if exit_review { position.exit_review_required = true; }
+        position.requested_reduction_bps = position.requested_reduction_bps.max(reduction);
+        Ok(())
+    }
+
+    pub fn apply_adaptive_decision(&mut self, decision: &AdaptiveDecision) {
+        for action in &decision.actions {
+            match action {
+                PositionAction::FreezeNewEntries => self.risk_state.new_entries_frozen = true,
+                PositionAction::PauseStrategy => self.risk_state.strategy_paused = true,
+                PositionAction::ExitReview => {
+                    for position in self.positions.values_mut().filter(|p| !p.closed) {
+                        position.exit_review_required = true;
+                    }
+                }
+                PositionAction::ReduceExposure { basis_points } => {
+                    for position in self.positions.values_mut().filter(|p| !p.closed) {
+                        position.requested_reduction_bps =
+                            position.requested_reduction_bps.max(*basis_points);
+                    }
+                }
+                PositionAction::Hold | PositionAction::TightenRisk => {}
+            }
+        }
+    }
+
+    pub(crate) fn open(&mut self, request: PaperOpenRequest) -> Result<PaperFill, &'static str> {
+        if self.recovered_idempotency_keys.contains(&request.idempotency_key) {
+            return Err("recovered_idempotency_key_requires_ledger_replay");
+        }
+        if let Some((prior, fill)) = self.open_requests.get(&request.idempotency_key) {
+            return if prior == &request { Ok(fill.clone()) } else { Err("idempotency_key_conflict") };
+        }
+        if self.risk_state.new_entries_frozen || self.risk_state.strategy_paused {
+            return Err("new_entries_disabled");
+        }
+        if request.idempotency_key.is_empty() || request.idempotency_key.len() > 128
+            || request.mint.is_empty() || request.mint.len() > 64 {
+            return Err("invalid_order_identity");
+        }
+        if !matches!(request.decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch)
+            || !request.decision.estimated_position_sol.is_finite()
+            || request.decision.estimated_position_sol <= 0.0 {
+            return Err("strategy_did_not_authorize_paper_entry");
+        }
+        if (request.decision.action == EntryAction::EnterPaperResearch)
+            != request.decision.research_mode {
+            return Err("paper_mode_mismatch");
+        }
+        if !request.quote_fresh || request.quote_age_ms > 3_000 {
+            return Err("entry_quote_stale");
+        }
+        let v = [request.entry_quote_price, request.fill_fraction,
+            request.fee_fraction, request.slippage_fraction];
+        if v.iter().any(|x| !x.is_finite()) || request.entry_quote_price <= 0.0
+            || !(0.0..=1.0).contains(&request.fill_fraction) || request.fill_fraction <= 0.0
+            || !(0.0..=0.10).contains(&request.fee_fraction)
+            || !(0.0..=0.25).contains(&request.slippage_fraction) {
+            return Err("invalid_execution_measurement");
+        }
+        let intended = request.decision.estimated_position_sol;
+        let filled_size = intended * request.fill_fraction;
+        let fee = filled_size * request.fee_fraction;
+        let committed_cost = filled_size + fee;
+        let portfolio = self.portfolio_risk_snapshot()?;
+        if portfolio.open_positions >= self.portfolio.max_open_positions {
+            return Err("portfolio_max_open_positions_reached");
+        }
+        let same_mint = self.positions.values().filter(|p| !p.closed && p.mint == request.mint).count();
+        if same_mint >= self.portfolio.max_positions_per_mint {
+            return Err("portfolio_max_positions_per_mint_reached");
+        }
+        if committed_cost > portfolio.equity_sol * self.portfolio.max_single_position_fraction {
+            return Err("portfolio_single_position_cap_exceeded");
+        }
+        if portfolio.open_exposure_sol + committed_cost
+            > portfolio.equity_sol * self.portfolio.max_aggregate_exposure_fraction {
+            return Err("portfolio_aggregate_exposure_cap_exceeded");
+        }
+        if committed_cost > portfolio.available_after_reserve_sol {
+            return Err("portfolio_reserve_would_be_breached");
+        }
+        let effective_price = request.entry_quote_price * (1.0 + request.slippage_fraction);
+        let token_quantity = filled_size / effective_price;
+        let position_id = request.idempotency_key.clone();
+        let fill = PaperFill {
+            idempotency_key: request.idempotency_key.clone(), position_id: position_id.clone(),
+            side: PaperSide::Buy, filled_size_sol: filled_size, token_quantity,
+            effective_price, fee_sol: fee, realized_net_pnl_sol: 0.0,
+            remaining_token_quantity: token_quantity,
+            partial: request.fill_fraction < 1.0,
+        };
+        self.positions.insert(position_id.clone(), PaperPosition {
+            position_id, mint: request.mint.clone(), remaining_token_quantity: token_quantity,
+            remaining_cost_basis_sol: filled_size + fee, realized_net_pnl_sol: 0.0,
+            closed: false, research_mode: request.decision.research_mode,
+            exit_review_required: false, requested_reduction_bps: 0,
+        });
+        self.open_requests.insert(request.idempotency_key.clone(), (request, fill.clone()));
+        Ok(fill)
+    }
+
+    /// Execute a previously requested partial risk reduction only against a fresh quote.
+    /// ExitReview is deliberately not auto-executed; it requires a separate explicit decision.
+    pub fn execute_requested_reduction(
+        &mut self, idempotency_key: String, position_id: &str,
+        exit_quote_price: f64, quote_age_ms: u64, quote_fresh: bool,
+        fee_fraction: f64, slippage_fraction: f64,
+    ) -> Result<PaperFill, &'static str> {
+        if let Some((prior_position, fill)) = self.adaptive_reductions.get(&idempotency_key) {
+            return if prior_position == position_id { Ok(fill.clone()) } else { Err("idempotency_key_conflict") };
+        }
+        let basis_points = self.positions.get(position_id)
+            .ok_or("position_not_found")?.requested_reduction_bps;
+        if basis_points == 0 { return Err("no_reduction_requested"); }
+        let request = PaperCloseRequest {
+            idempotency_key: idempotency_key.clone(), position_id: position_id.to_string(),
+            exit_quote_price, quote_age_ms, quote_fresh,
+            close_fraction: basis_points as f64 / 10_000.0,
+            fee_fraction, slippage_fraction,
+        };
+        let fill = self.close(request)?;
+        if let Some(position) = self.positions.get_mut(position_id) {
+            position.requested_reduction_bps = 0;
+        }
+        self.adaptive_reductions.insert(idempotency_key, (position_id.to_string(), fill.clone()));
+        Ok(fill)
+    }
+
+    pub fn close(&mut self, request: PaperCloseRequest) -> Result<PaperFill, &'static str> {
+        if self.recovered_idempotency_keys.contains(&request.idempotency_key) {
+            return Err("recovered_idempotency_key_requires_ledger_replay");
+        }
+        if let Some((prior, fill)) = self.close_requests.get(&request.idempotency_key) {
+            return if prior == &request { Ok(fill.clone()) } else { Err("idempotency_key_conflict") };
+        }
+        if request.idempotency_key.is_empty() || request.idempotency_key.len() > 128 {
+            return Err("invalid_order_identity");
+        }
+        if !request.quote_fresh || request.quote_age_ms > 3_000 {
+            return Err("exit_quote_stale");
+        }
+        let v = [request.exit_quote_price, request.close_fraction,
+            request.fee_fraction, request.slippage_fraction];
+        if v.iter().any(|x| !x.is_finite()) || request.exit_quote_price <= 0.0
+            || !(0.0..=1.0).contains(&request.close_fraction) || request.close_fraction <= 0.0
+            || !(0.0..=0.10).contains(&request.fee_fraction)
+            || !(0.0..=0.25).contains(&request.slippage_fraction) {
+            return Err("invalid_execution_measurement");
+        }
+        let position = self.positions.get_mut(&request.position_id).ok_or("position_not_found")?;
+        if position.closed || position.remaining_token_quantity <= 0.0 {
+            return Err("position_already_closed");
+        }
+        let qty = position.remaining_token_quantity * request.close_fraction;
+        let effective_price = request.exit_quote_price * (1.0 - request.slippage_fraction);
+        let gross_proceeds = qty * effective_price;
+        let fee = gross_proceeds * request.fee_fraction;
+        let cost_basis = position.remaining_cost_basis_sol * request.close_fraction;
+        let realized = gross_proceeds - fee - cost_basis;
+        position.remaining_token_quantity -= qty;
+        position.remaining_cost_basis_sol -= cost_basis;
+        position.realized_net_pnl_sol += realized;
+        if position.remaining_token_quantity <= 1e-12 {
+            position.remaining_token_quantity = 0.0;
+            position.remaining_cost_basis_sol = 0.0;
+            position.closed = true;
+            position.exit_review_required = false;
+            position.requested_reduction_bps = 0;
+        }
+        let fill = PaperFill {
+            idempotency_key: request.idempotency_key.clone(),
+            position_id: request.position_id.clone(), side: PaperSide::Sell,
+            filled_size_sol: gross_proceeds, token_quantity: qty, effective_price,
+            fee_sol: fee, realized_net_pnl_sol: realized,
+            remaining_token_quantity: position.remaining_token_quantity,
+            partial: !position.closed,
+        };
+        self.close_requests.insert(request.idempotency_key.clone(), (request, fill.clone()));
+        Ok(fill)
+    }
+}
+
+/// Exercises portfolio concurrency, capital reserve and capacity recovery in the headless lab.
+pub fn run_portfolio_lab_smoke() -> bool {
+    let decision = StrategyDecision {
+        action: EntryAction::EnterPaper, score: 85, estimated_position_sol: 0.2,
+        pattern: crate::market::Pattern::BullishBreakout, reasons: vec![],
+        stages_passed: 7, stages_total: 7, research_mode: false,
+    };
+    let mut book = PaperBook::default();
+    if book.configure_portfolio(PortfolioRiskConfig {
+        starting_capital_sol: 1.0,
+        max_open_positions: 2,
+        max_positions_per_mint: 1,
+        max_single_position_fraction: 0.25,
+        max_aggregate_exposure_fraction: 0.60,
+        reserve_fraction: 0.30,
+    }).is_err() { return false; }
+    let make_entry = |id: &str, mint: &str| PaperOpenRequest {
+        idempotency_key: format!("{id}-entry"), mint: mint.to_string(),
+        decision: decision.clone(), entry_quote_price: 2.0, quote_age_ms: 100,
+        quote_fresh: true, fill_fraction: 1.0, fee_fraction: 0.001,
+        slippage_fraction: 0.01,
+    };
+    let first = match book.open(make_entry("portfolio-lab-a", "portfolio-mint-a")) {
+        Ok(fill) => fill, Err(_) => return false,
+    };
+    if book.open(make_entry("portfolio-lab-b", "portfolio-mint-b")).is_err() {
+        return false;
+    }
+    if book.open(make_entry("portfolio-lab-c", "portfolio-mint-c"))
+        != Err("portfolio_max_open_positions_reached") { return false; }
+    let full = book.portfolio_risk_snapshot().ok();
+    if !full.as_ref().is_some_and(|s| s.open_positions == 2
+        && s.remaining_position_slots == 0
+        && s.open_exposure_sol <= s.equity_sol * 0.60
+        && s.available_after_reserve_sol >= 0.0) { return false; }
+    let exit = PaperCloseRequest {
+        idempotency_key: "portfolio-lab-a-exit".into(),
+        position_id: first.position_id.clone(), exit_quote_price: 2.2,
+        quote_age_ms: 100, quote_fresh: true, close_fraction: 1.0,
+        fee_fraction: 0.001, slippage_fraction: 0.01,
+    };
+    if book.close(exit).is_err() { return false; }
+    let after_close = match book.portfolio_risk_snapshot() {
+        Ok(snapshot) => snapshot, Err(_) => return false,
+    };
+    if after_close.open_positions != 1 || after_close.remaining_position_slots != 1 {
+        return false;
+    }
+    if book.open(make_entry("portfolio-lab-c", "portfolio-mint-c")).is_err() {
+        return false;
+    }
+    let final_state = match book.portfolio_risk_snapshot() {
+        Ok(snapshot) => snapshot, Err(_) => return false,
+    };
+    final_state.open_positions == 2
+        && final_state.open_exposure_sol <= final_state.equity_sol * 0.60
+        && final_state.available_after_reserve_sol >= 0.0
+}
+
+/// One deterministic open/partial-close smoke scenario used by the persistent lab daemon.
+pub fn run_lab_smoke() -> bool {
+    let decision = StrategyDecision {
+        action: EntryAction::EnterPaper, score: 85, estimated_position_sol: 0.2,
+        pattern: crate::market::Pattern::BullishBreakout, reasons: vec![],
+        stages_passed: 7, stages_total: 7, research_mode: false,
+    };
+    let mut book = PaperBook::default();
+    let open = PaperOpenRequest {
+        idempotency_key: "lab-paper-entry".into(), mint: "lab-mint".into(), decision,
+        entry_quote_price: 2.0, quote_age_ms: 100, quote_fresh: true,
+        fill_fraction: 1.0, fee_fraction: 0.001, slippage_fraction: 0.01,
+    };
+    let entry = match book.open(open) { Ok(v) => v, Err(_) => return false };
+    let exit = PaperCloseRequest {
+        idempotency_key: "lab-paper-exit".into(), position_id: entry.position_id.clone(),
+        exit_quote_price: 2.2, quote_age_ms: 100, quote_fresh: true,
+        close_fraction: 1.0, fee_fraction: 0.001, slippage_fraction: 0.01,
+    };
+    match book.close(exit) {
+        Ok(fill) => book.position(&entry.position_id)
+            .map(|p| p.closed && p.remaining_token_quantity == 0.0
+                && p.realized_net_pnl_sol.is_finite()
+                && (p.realized_net_pnl_sol - fill.realized_net_pnl_sol).abs() < 1e-9)
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adaptive::{AdaptiveDecision, MarketRegime, PositionAction};
+    use crate::strategy::{EntryAction, StrategyDecision};
+    fn decision()->StrategyDecision {
+        StrategyDecision{action:EntryAction::EnterPaper,score:85,estimated_position_sol:0.2,
+            pattern:crate::market::Pattern::BullishBreakout,reasons:vec![],stages_passed:7,stages_total:7,research_mode:false}
+    }
+    fn open_request()->PaperOpenRequest {
+        PaperOpenRequest{idempotency_key:"mint-A-entry-1".into(),mint:"mint-A".into(),decision:decision(),
+            entry_quote_price:2.0,quote_age_ms:200,quote_fresh:true,fill_fraction:1.0,
+            fee_fraction:0.001,slippage_fraction:0.01}
+    }
+    #[test] fn recovery_restores_positions_and_blocks_replayed_keys() {
+        let snapshot = PaperRecoverySnapshot {
+            account_mode: "validated".into(), paused: false, entries_frozen: false,
+            positions: vec![RecoveredPaperPosition {
+                position_id: "restored-1".into(), mint: "mint-A".into(),
+                remaining_token_quantity: 2.0, remaining_cost_basis_sol: 0.2,
+                realized_net_pnl_sol: -0.01, closed: false, research_mode: false,
+                exit_review_required: true, requested_reduction_bps: 2500,
+            }],
+            seen_idempotency_keys: vec!["old-entry".into(), "old-exit".into()],
+        };
+        let mut book = PaperBook::from_recovery(snapshot).unwrap();
+        assert_eq!(book.position("restored-1").unwrap().remaining_token_quantity, 2.0);
+        let mut req = open_request(); req.idempotency_key = "old-entry".into();
+        assert_eq!(book.open(req), Err("recovered_idempotency_key_requires_ledger_replay"));
+        let close = PaperCloseRequest { idempotency_key: "old-exit".into(),
+            position_id: "restored-1".into(), exit_quote_price: 2.0, quote_age_ms: 10,
+            quote_fresh: true, close_fraction: 1.0, fee_fraction: 0.001, slippage_fraction: 0.0 };
+        assert_eq!(book.close(close), Err("recovered_idempotency_key_requires_ledger_replay"));
+    }
+    #[test] fn recovery_freezes_entries_for_paused_account() {
+        let snapshot = PaperRecoverySnapshot { account_mode: "validated".into(), paused: true,
+            entries_frozen: false, positions: vec![], seen_idempotency_keys: vec![] };
+        let mut book = PaperBook::from_recovery(snapshot).unwrap();
+        assert!(book.risk_state().new_entries_frozen);
+        assert!(book.risk_state().strategy_paused);
+        assert_eq!(book.open(open_request()), Err("new_entries_disabled"));
+    }
+    #[test] fn recovery_rejects_non_finite_position_state() {
+        let snapshot = PaperRecoverySnapshot { account_mode: "validated".into(), paused: false,
+            entries_frozen: false, positions: vec![RecoveredPaperPosition {
+                position_id: "x".into(), mint: "mint".into(), remaining_token_quantity: f64::NAN,
+                remaining_cost_basis_sol: 0.1, realized_net_pnl_sol: 0.0, closed: false,
+                research_mode: false, exit_review_required: false, requested_reduction_bps: 0,
+            }], seen_idempotency_keys: vec![] };
+        assert_eq!(PaperBook::from_recovery(snapshot).err(), Some("invalid_recovered_position"));
+    }
+    #[test] fn periodic_reconciliation_accepts_identical_recovered_state() {
+        let snapshot = PaperRecoverySnapshot {
+            account_mode: "validated".into(), paused: false, entries_frozen: false,
+            positions: vec![RecoveredPaperPosition {
+                position_id: "position-1".into(), mint: "mint-1".into(),
+                remaining_token_quantity: 1.0, remaining_cost_basis_sol: 0.1,
+                realized_net_pnl_sol: -0.02, closed: false, research_mode: false,
+                exit_review_required: true, requested_reduction_bps: 1500,
+            }],
+            seen_idempotency_keys: vec!["entry-1".into(), "exit-1".into()],
+        };
+        let mut book = PaperBook::from_recovery(snapshot.clone()).unwrap();
+        assert_eq!(book.reconcile_snapshot(snapshot), Ok(()));
+        assert!(!book.risk_state().new_entries_frozen);
+    }
+
+    #[test] fn periodic_reconciliation_freezes_entries_on_position_drift() {
+        let initial = PaperRecoverySnapshot {
+            account_mode: "validated".into(), paused: false, entries_frozen: false,
+            positions: vec![RecoveredPaperPosition {
+                position_id: "position-1".into(), mint: "mint-1".into(),
+                remaining_token_quantity: 1.0, remaining_cost_basis_sol: 0.1,
+                realized_net_pnl_sol: 0.0, closed: false, research_mode: false,
+                exit_review_required: false, requested_reduction_bps: 0,
+            }],
+            seen_idempotency_keys: vec!["entry-1".into()],
+        };
+        let mut book = PaperBook::from_recovery(initial).unwrap();
+        let divergent = PaperRecoverySnapshot {
+            account_mode: "validated".into(), paused: false, entries_frozen: false,
+            positions: vec![RecoveredPaperPosition {
+                position_id: "position-1".into(), mint: "mint-1".into(),
+                remaining_token_quantity: 0.5, remaining_cost_basis_sol: 0.05,
+                realized_net_pnl_sol: 0.0, closed: false, research_mode: false,
+                exit_review_required: false, requested_reduction_bps: 0,
+            }],
+            seen_idempotency_keys: vec!["entry-1".into()],
+        };
+        assert_eq!(book.reconcile_snapshot(divergent), Err("paper_ledger_state_diverged"));
+        assert!(book.risk_state().new_entries_frozen);
+        assert!(book.risk_state().strategy_paused);
+        assert_eq!(book.open(open_request()), Err("new_entries_disabled"));
+    }
+
+    #[test] fn portfolio_caps_open_positions_and_reports_remaining_capacity() {
+        let mut book = PaperBook::default();
+        book.configure_portfolio(PortfolioRiskConfig {
+            starting_capital_sol: 1.0,
+            max_open_positions: 2,
+            max_positions_per_mint: 1,
+            max_single_position_fraction: 0.25,
+            max_aggregate_exposure_fraction: 0.60,
+            reserve_fraction: 0.30,
+        }).unwrap();
+        let first = book.open(open_request()).unwrap();
+        let mut second_request = open_request();
+        second_request.idempotency_key = "mint-B-entry-1".into();
+        second_request.mint = "mint-B".into();
+        book.open(second_request).unwrap();
+        let snapshot = book.portfolio_risk_snapshot().unwrap();
+        assert_eq!(snapshot.open_positions, 2);
+        assert_eq!(snapshot.remaining_position_slots, 0);
+        assert!((snapshot.open_exposure_sol - 0.4004).abs() < 1e-9);
+        let mut third = open_request();
+        third.idempotency_key = "mint-C-entry-1".into();
+        third.mint = "mint-C".into();
+        assert_eq!(book.open(third), Err("portfolio_max_open_positions_reached"));
+        assert!(book.position(&first.position_id).is_some());
+    }
+
+    #[test] fn portfolio_rejects_duplicate_mint_and_single_position_over_cap() {
+        let mut book = PaperBook::default();
+        let mut same_mint = open_request();
+        book.open(same_mint.clone()).unwrap();
+        same_mint.idempotency_key = "mint-A-entry-2".into();
+        assert_eq!(book.open(same_mint), Err("portfolio_max_positions_per_mint_reached"));
+
+        let mut small = PaperBook::default();
+        small.configure_portfolio(PortfolioRiskConfig {
+            starting_capital_sol: 1.0,
+            max_open_positions: 5,
+            max_positions_per_mint: 1,
+            max_single_position_fraction: 0.10,
+            max_aggregate_exposure_fraction: 0.60,
+            reserve_fraction: 0.30,
+        }).unwrap();
+        assert_eq!(small.open(open_request()), Err("portfolio_single_position_cap_exceeded"));
+    }
+
+    #[test] fn portfolio_configuration_rejects_exposure_that_consumes_reserve() {
+        let mut book = PaperBook::default();
+        let invalid = PortfolioRiskConfig {
+            starting_capital_sol: 1.0,
+            max_open_positions: 5,
+            max_positions_per_mint: 1,
+            max_single_position_fraction: 0.5,
+            max_aggregate_exposure_fraction: 0.8,
+            reserve_fraction: 0.3,
+        };
+        assert_eq!(book.configure_portfolio(invalid), Err("invalid_portfolio_risk_config"));
+    }
+
+    #[test] fn paper_entry_creates_position_and_accounts_entry_costs() {
+        let mut b=PaperBook::default();let f=b.open(open_request()).unwrap();
+        assert_eq!(f.side,PaperSide::Buy);assert!(!f.partial);
+        let p=b.position("mint-A-entry-1").unwrap();
+        assert!((p.remaining_cost_basis_sol-0.2002).abs()<1e-9);
+    }
+    #[test] fn exploratory_research_entry_is_labeled_and_stays_paper_only() {
+        let mut b=PaperBook::default();let mut r=open_request();
+        r.decision.action=EntryAction::EnterPaperResearch;r.decision.research_mode=true;
+        let f=b.open(r).unwrap();
+        assert!(b.position(&f.position_id).unwrap().research_mode);
+    }
+    #[test] fn partial_entry_cancels_unfilled_remainder() {
+        let mut b=PaperBook::default();let mut r=open_request();r.fill_fraction=0.4;
+        let f=b.open(r).unwrap();assert!(f.partial);assert!((f.filled_size_sol-0.08).abs()<1e-9);
+    }
+    #[test] fn duplicate_entry_is_idempotent_and_conflict_is_rejected() {
+        let mut b=PaperBook::default();let r=open_request();let a=b.open(r.clone()).unwrap();
+        assert_eq!(b.open(r).unwrap(),a);
+        let mut conflict=open_request();conflict.entry_quote_price=3.0;
+        assert_eq!(b.open(conflict),Err("idempotency_key_conflict"));
+        assert_eq!(b.positions().len(),1);
+    }
+    #[test] fn research_action_requires_research_mode_flag() {
+        let mut b=PaperBook::default();let mut r=open_request();
+        r.decision.action=EntryAction::EnterPaperResearch;r.decision.research_mode=false;
+        assert_eq!(b.open(r),Err("paper_mode_mismatch"));
+    }
+    #[test] fn stale_entry_quote_blocks_paper_fill() {
+        let mut b=PaperBook::default();let mut r=open_request();r.quote_age_ms=4_000;
+        assert_eq!(b.open(r),Err("entry_quote_stale"));
+    }
+    #[test] fn decision_must_authorize_paper_only() {
+        let mut b=PaperBook::default();let mut r=open_request();r.decision.action=EntryAction::Watch;
+        assert_eq!(b.open(r),Err("strategy_did_not_authorize_paper_entry"));
+    }
+    #[test] fn partial_exit_realizes_net_pnl_and_keeps_remaining_cost_basis() {
+        let mut b=PaperBook::default();b.open(open_request()).unwrap();
+        let r=PaperCloseRequest{idempotency_key:"exit-half".into(),position_id:"mint-A-entry-1".into(),
+            exit_quote_price:2.5,quote_age_ms:300,quote_fresh:true,close_fraction:0.5,
+            fee_fraction:0.001,slippage_fraction:0.01};
+        let f=b.close(r).unwrap();assert!(f.partial);assert!(f.realized_net_pnl_sol>0.0);
+        let p=b.position("mint-A-entry-1").unwrap();assert!(!p.closed);
+        assert!((p.remaining_cost_basis_sol-0.1001).abs()<1e-9);
+    }
+    #[test] fn duplicate_exit_does_not_double_count_realized_pnl() {
+        let mut b=PaperBook::default();b.open(open_request()).unwrap();
+        let r=PaperCloseRequest{idempotency_key:"exit-half".into(),position_id:"mint-A-entry-1".into(),
+            exit_quote_price:2.5,quote_age_ms:300,quote_fresh:true,close_fraction:0.5,
+            fee_fraction:0.001,slippage_fraction:0.01};
+        let a=b.close(r.clone()).unwrap();assert_eq!(b.close(r).unwrap(),a);
+        assert!((b.position("mint-A-entry-1").unwrap().realized_net_pnl_sol-a.realized_net_pnl_sol).abs()<1e-9);
+    }
+    #[test] fn full_exit_closes_position() {
+        let mut b=PaperBook::default();b.open(open_request()).unwrap();
+        let r=PaperCloseRequest{idempotency_key:"exit-all".into(),position_id:"mint-A-entry-1".into(),
+            exit_quote_price:1.5,quote_age_ms:300,quote_fresh:true,close_fraction:1.0,
+            fee_fraction:0.001,slippage_fraction:0.01};
+        let f=b.close(r).unwrap();assert_eq!(f.remaining_token_quantity,0.0);
+        assert!(b.position("mint-A-entry-1").unwrap().closed);
+    }
+    #[test] fn adaptive_reduction_executes_only_with_fresh_quote() {
+        let mut b=PaperBook::default();b.open(open_request()).unwrap();
+        let d=AdaptiveDecision{regime:MarketRegime::Distribution,
+            actions:vec![PositionAction::ReduceExposure{basis_points:2500}],
+            adverse_observations:2,reasons:vec!["market_distribution_detected"]};
+        b.apply_adaptive_decision(&d);
+        let f=b.execute_requested_reduction("adaptive-cut-1".into(),"mint-A-entry-1",
+            1.8,200,true,0.001,0.01).unwrap();
+        assert!(f.partial);
+        assert!((f.token_quantity/f.remaining_token_quantity-1.0/3.0).abs()<1e-8);
+        assert_eq!(b.position("mint-A-entry-1").unwrap().requested_reduction_bps,0);
+        let retry=b.execute_requested_reduction("adaptive-cut-1".into(),"mint-A-entry-1",
+            1.8,200,true,0.001,0.01).unwrap();
+        assert_eq!(retry,f);
+    }
+    #[test] fn stale_quote_cannot_execute_adaptive_reduction() {
+        let mut b=PaperBook::default();b.open(open_request()).unwrap();
+        let d=AdaptiveDecision{regime:MarketRegime::Distribution,
+            actions:vec![PositionAction::ReduceExposure{basis_points:2500}],
+            adverse_observations:2,reasons:vec!["market_distribution_detected"]};
+        b.apply_adaptive_decision(&d);
+        assert_eq!(b.execute_requested_reduction("adaptive-cut-1".into(),"mint-A-entry-1",
+            1.8,5000,false,0.001,0.01),Err("exit_quote_stale"));
+        assert!(!b.position("mint-A-entry-1").unwrap().closed);
+    }
+    #[test] fn exit_review_is_not_an_automatic_full_exit() {
+        let mut b=PaperBook::default();b.open(open_request()).unwrap();
+        let d=AdaptiveDecision{regime:MarketRegime::Capitulation,
+            actions:vec![PositionAction::ExitReview],adverse_observations:1,
+            reasons:vec!["critical_liquidity_or_price_deterioration"]};
+        b.apply_adaptive_decision(&d);
+        let p=b.position("mint-A-entry-1").unwrap();
+        assert!(p.exit_review_required);assert!(!p.closed);
+    }
+    #[test] fn adaptive_actions_freeze_entries_and_mark_open_positions() {
+        let mut b=PaperBook::default();b.open(open_request()).unwrap();
+        let d=AdaptiveDecision{regime:MarketRegime::Distribution,
+            actions:vec![PositionAction::FreezeNewEntries,PositionAction::ReduceExposure{basis_points:2500},PositionAction::ExitReview],
+            adverse_observations:2,reasons:vec!["market_distribution_detected"]};
+        b.apply_adaptive_decision(&d);
+        assert!(b.risk_state().new_entries_frozen);
+        let p=b.position("mint-A-entry-1").unwrap();
+        assert!(p.exit_review_required);assert_eq!(p.requested_reduction_bps,2500);
+        let mut blocked=open_request();blocked.idempotency_key="mint-B-entry-1".into();blocked.mint="mint-B".into();
+        assert_eq!(b.open(blocked),Err("new_entries_disabled"));
+    }
+}

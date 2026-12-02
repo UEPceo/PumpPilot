@@ -1,0 +1,208 @@
+# PumpPilot roadmap and implementation status
+
+Updated: 2 December 2026. Research-first delivery; Android is the control surface, not the always-on runtime.
+
+## Current branch delivery — autonomous lab and CI
+- [x] Headless Rust virtual-lab suite, executable without Android, wallet, network or RPC.
+- [x] 14 deterministic scenarios: healthy baseline plus creator dump, liquidity removal, coordinated selling, feed gap, unavailable exit, missing critical data, mint authority, non-transferable token, holder concentration, stale sell quote, excessive exit impact, insufficient exit depth and invalid numeric data.
+- [x] Reusable suite report with pass/fail counts and a non-zero process exit code on failed expectations.
+- [x] CLI supports repeated deterministic runs for regression/stability checks.
+- [x] CI runs the lab three times in parallel with Rust and Android jobs and uploads the report as an artifact.\n- [x] Add an opt-in, unprivileged Docker lab supervisor that reruns deterministic rug-pull and adaptive suites every 60 seconds and emits one-line JSON health records; CI smoke-tests one cycle.\n- [ ] Feed timestamped real collector/market snapshots into the persistent lab replay loop; until that adapter exists, the daemon deliberately runs synthetic regression scenarios only.
+- [x] CI cancels obsolete runs per PR/ref, sets job timeouts, and publishes the debug APK as an artifact.
+- [x] Add persistent dual-provider Solana logsSubscribe worker (WSS + HTTPS getTransaction), strict provider separation and reconnect backoff.
+- [x] Persist raw provider notifications before transaction fetch/decode; retain unknown/failed/unavailable payloads with explicit status.
+- [x] Pin Pump/PumpSwap instruction/account registries from official IDL snapshots at pump-public-docs commit `e244b35ba70864c029411e81ed1bbd4dee4d2926`.
+- [x] Decode only supported create/buy/sell instructions; map CPI order, use Pump create creator argument, reject failed tx and incomplete/unknown instructions.
+- [x] Persist normalized events and provenance-backed wallet graph edges idempotently.
+- [x] Add PostgreSQL bootstrap + ingestion migrations and migration runner.
+- [x] Add container and compose deployment template; credentials remain environment-only.
+- [x] Add Python collector/API security tests to CI.
+- [x] Add PostgreSQL 16 integration CI for migrations, pairing, graph query/stream, lab WSS sequencing, refresh rotation and revocation.
+- [x] Verify PR #10 CI across Rust, headless lab, Android, Python and PostgreSQL (all five jobs green on its current head).
+- [x] Verify PR #11 CI after strict balance metadata validation and commit-ordered graph cursor changes (all five jobs green on head `1b449e0`).
+- [x] Verify PR #12 lifecycle-hardening CI after guaranteed websocket cleanup in `finally` and client-disconnect coverage (all five jobs green on head `5810e2c`).
+- [ ] Provision two real, independent provider accounts and apply database migrations in a dedicated staging environment.\n- [x] Add a fail-closed staging preflight for both HTTPS RPCs, WSS subscriptions, migration state and provider identity; execution against real credentials remains pending.
+
+## Priority 0 — reliability foundations (block all meaningful paper trading)
+1. **Collector and feed correctness**
+   - Select and provision two independent Solana data sources; record provider terms, rate limits and data guarantees.
+   - [x] Persistent dual-provider worker with WSS reconnect/backoff, confirmed transaction fetch, slot heartbeats and bounded retry for provider indexing lag.
+   - [ ] Provision two independent provider accounts and verify their actual data coverage/terms in staging.
+   - [x] Add bounded, resumable per-provider/program `getSignaturesForAddress` historical backfill using the pinned decoder and raw-first persistence; durable page cursors resume after interruption.\n   - [ ] Implement authoritative block coverage, prove provider retention bounds, and reconcile forks/rollbacks; bounded RPC history scans do not prove complete chain coverage.
+   - [x] Persist raw notifications before transaction fetch and persist the full fetched transaction JSON before decoding; retain provider/slot/signature/program/received time, decoder version and decode status.
+   - [x] Decode supported Pump/PumpSwap create/buy/sell instructions using pinned IDL discriminators and account order; preserve decoder version and account provenance.
+   - [x] Add conservative owner-level token balance delta extraction from raw pre/post token amounts, plus wrapped-SOL/USDC net deltas and total transaction fee attribution.
+   - [x] Persist delta status, decimals, owner, fee payer, provenance and ambiguity flags in a dedicated ledger.
+   - [ ] Cross-check against independently decoded mainnet transactions; add priority-fee decomposition, token-2022 extension handling and additional quote assets only after validation.
+   - [ ] Do not use transaction-level net deltas as instruction-level amounts or realized PnL.
+   - [x] Pin Pump and PumpSwap program IDs, instruction discriminators, account layouts and create argument layout from official IDL snapshots. Unknown/unsupported events remain raw.
+   - Add fixtures from real mainnet transactions, independently cross-check decoded values and track decode coverage.
+2. **Wallet graph**
+   - [x] Feed supported create/buy/sell instruction relations into PostgreSQL graph nodes, edges and provenance evidence, with idempotent signature/instruction keys.
+   - [ ] Add SPL token transfer, funding-flow, migration and pool-state decoders.
+   - [x] Persist graph nodes, edges and provenance in PostgreSQL with replay-safe migrations and idempotent evidence keys.
+   - [ ] Define retention/compaction policy and archival.
+   - [x] Add authenticated one-hop graph query API with evidence provenance and bounded result size.
+   - [x] Add authenticated WSS graph event stream with cursor handoff and bounded concurrent clients.
+   - [ ] Add historical neighborhood expansion, filters, wallet detail and multi-hop traversal.
+   - Add conservative cluster inference from multiple independent signals and measure false positives. Candidate cluster is not proven ownership.
+3. **Rug-pull and exitability**
+   - Populate every production risk field from verified chain/account/market data; never use synthetic values in production decisions.
+   - Reconstruct bonding-curve reserves and migrated pool liquidity; distinguish actual exit depth from displayed liquidity/market cap.
+   - Integrate sell-side quote and transaction simulation for intended size; track freshness, impact, minimum output and route failures.
+   - Keep fail-closed on missing controls, stale/disagreeing feeds, slot gaps, unknown token extensions and unavailable exits.
+4. **Virtual lab shared runtime**
+   - [x] Add server-side one-time device pairing, short-lived scoped HMAC access tokens, rotating refresh tokens, revocation and authenticated WSS relay.
+   - [x] Add explicit server-side session consent, sequence acknowledgements, idempotent event storage and telemetry credential-field rejection.
+   - [x] Wire Android one-time pairing UI, Keystore-backed refresh-token storage, graph snapshot query, authenticated WSS graph stream and explicit-consent lab telemetry.
+   - Bind paper replay and feed observations to the same Rust engine; export reproducible fixtures and reports.
+   - Never send private keys, seed phrases, signing payloads or provider credentials to lab telemetry.
+
+## Adaptive closed-trade net-edge learner
+- [x] Add bounded per-setup/per-regime learning from fully closed net-of-cost paper outcomes.
+- [x] Apply learner decisions after the seven-stage entry evaluator: block negative edge, downgrade uncertain/unproven setups to research-only, and reduce their size.
+- [x] Feed the selected setup's closed-trade expectancy into the adaptive position controller and apply risk instructions to the paper book.
+- [x] Guard outcome ingestion with closed-position checks, realized-PnL sign agreement and stable position-ID deduplication.
+- [ ] Add authenticated, paginated API access to reconciled historical closed fills and rebuild learner state before enabling the paper loop after restart.
+- [ ] Persist model/segment metadata and audit every learning update; fail closed if history is incomplete or ledger reconciliation fails.
+- [ ] Calibrate segment definitions and confidence thresholds on time-split historical replay; compare against no-trade and fixed-strategy baselines.
+- [ ] Add end-to-end integration tests covering entry -> persisted paper close -> learner update -> restart/rebuild -> next entry gate.
+
+## Adaptive regime control
+- [x] Add deterministic Rust regime classifier for expansion, range, distribution, capitulation, high volatility and unknown conditions.
+- [x] Add stateful hysteresis, fail-closed feed handling, strategy pause based only on closed-trade expectancy, and risk-reducing actions for open paper positions.
+- [x] Add tests for persistence, critical deterioration, broken feeds, stale exit quotes, malformed data and sample-size safeguards.
+- [x] Extend the headless virtual lab with nine adaptive position-management sequences and deterministic report output.\n- [x] Extend the headless virtual lab with nine adaptive position-management sequences and deterministic report output.
+- [x] Connect timestamped DEX market context (price/liquidity/rolling volume/transaction counters) plus dual-RPC feed health to a per-position adaptive controller; persist freeze/reduction/exit-review directives before local state mutation.\n- [ ] Connect validated on-chain pool reserves and fresh size-specific sell quotes; DEX Screener context alone must never authorize entries or exits.
+- [ ] Integrate controller output with paper-position lifecycle, partial fills, stop updates, and idempotent simulated exit execution.
+- [ ] Calibrate thresholds using walk-forward replay and report false exits, missed deteriorations and net results after costs.
+
+## Priority 1 — research and strategy validation
+- Backfill time-diverse launches including failed/dead tokens, decoder misses and censored outcomes.
+- Deterministic replay with duplicate, reordered, missing-slot and rollback events.
+- Closed-wallet PnL accounting including fees, priority fees, slippage, failed transactions and estimated MEV costs (balance-delta ledger is evidence only; lot accounting remains pending).
+- Outcome labels at 30s, 1m, 5m, 15m, 1h, 24h and after graduation.
+- Walk-forward calibration of rugpull thresholds; report precision, recall and false-negative cost.
+- Backtest against no-trade/simple baselines with realistic latency, fill probability, costs and failed exits.
+- Paper execution with partial fills, route outage, stale quotes, fee spikes, stop and kill-switch tests.
+- Require positive out-of-sample net expectancy, confidence intervals, controlled drawdown and regime stability before even considering tiny live tests.
+
+## Priority 2 — operational hardening and Android UX
+- Property/fuzz, integration, load, soak and chaos tests; malformed payloads, unknown discriminators, slot rollback and reconnect storms.
+- p50/p95/p99 for provider lag, decode, graph update, risk decision, quote and end-to-end notification; queue depth and memory.
+- Operator controls: global kill switch, no-new-entry, pause by provider/token, immutable audit log and alerting.
+- Backend auth, least privilege, secret rotation, SBOM/dependency scan, backup/restore and retention.
+- Android: graph filters, time window, wallet drill-down, risk evidence, data coverage/freshness, collector health, replay controls and notification preferences.
+
+## Release gates
+1. No live trading while provider data, decoder correctness, sell route, persistent storage or security are unverified.
+2. Unknown critical data, stale feed, provider disagreement, slot gap or unknown token controls block new entries.
+3. Exit review is not an order; an order is not a fill. Only confirmed chain execution and reconciled balance changes count as fills.
+4. No profitability claim without locked out-of-sample tests and paper results net of all costs.
+5. The mobile app is not required for CI, deterministic lab, replay or backtesting.
+
+- [x] Add an authenticated `market:read` endpoint exposing recent decoded buy/sell flow and feed health without inventing price, liquidity, executable sell quotes, PnL, or provider quorum.
+- [ ] Add independent per-provider event evidence and transaction-level reconciliation before claiming provider consensus.
+- [x] Add timestamped DEX Screener pair price/liquidity/rolling-volume snapshots for tokens discovered by the Solana collector, plus a bounded authenticated context endpoint.\n   - [ ] Add on-chain token price reconstruction and pool reserve/liquidity snapshots, then fresh size-specific sell quotes; validate against independent sources before using these fields for execution.
+
+- [x] Preserve each provider's decoded observation independently of canonical event deduplication; expose matching and mismatched source counts for token flow.
+- [ ] Add slot/fork reconciliation and provider gap backfill before using source agreement as a hard market-data confidence gate.
+
+
+## Research-driven paper execution
+
+- [x] Add an auditable seven-stage decision pipeline: data integrity/provider agreement, token and launch behaviour, organic buyer quality, OHLCV structure/volume, size-specific exitability/costs, account sizing, and closed-trade strategy cohort.
+- [x] Wire creator fast-sell/bundle concentration, prior creator launches, external first-block buyers, sniper concentration, organic buyer counts, unique buyers, holder concentration and wash-trade flags into the entry gate through the existing launch-behaviour assessment.
+- [x] Require two matching independent provider observations, no provider mismatch or slot gap, fresh sell quote, depth >=2x intended size, bounded estimated impact and known round-trip costs before a paper entry.
+- [x] Require confirmed bullish price structure with volume, organic buyer breadth, and a strategy cohort supported by fully closed net-of-cost trades. Unproven strategy remains watch-only; losing strategy is rejected.
+- [x] Enforce <=1% risk budget per paper entry and position/exposure caps. The engine returns an auditable paper-entry decision and estimated size; it does not submit a live transaction.
+- [x] Add 12 deterministic research-strategy lab scenarios and include them in the headless virtual lab and persistent lab daemon.
+- [x] Connect open-position regime monitoring to fresh timestamped market context; missing/stale context freezes new entries and is never filled with synthetic values.\n   - [ ] Connect the seven-stage entry evaluator to fully reconstructed real OHLCV, creator/holder/organic-demand evidence and quote/depth fields with field-level provenance.
+- [ ] Add historical replay dataset and wallet-cohort features with explicit sample size, realized net PnL, fees, priority fees and survivorship-bias controls.
+- [ ] Implement paper position lifecycle (partial fills, quote refresh, stop/exit simulation, idempotency, realized lot PnL) and feed adaptive controller decisions into it.
+- [ ] Calibrate the heuristic thresholds by time-based walk-forward testing and report net expectancy, profit factor, drawdown, confidence intervals, false positives and no-trade baseline.
+
+- [x] Add an in-memory deterministic paper position book with partial entry fills, partial exits, fee/slippage accounting, realized net PnL and idempotent entry/exit requests.
+- [x] Apply adaptive freeze/pause/reduction/exit-review directives to open paper positions; requested reductions execute only against a fresh quote, while ExitReview is not an automatic sell.
+- [x] Add paper open/close smoke scenario to both headless virtual lab and persistent lab daemon.
+- [ ] Persist paper orders, fills, positions, idempotency keys and realized lot accounting in PostgreSQL before connecting to collector runtime.
+- [ ] Add crash/restart recovery, concurrent request serialization and replay reconciliation for the persistent paper book.
+
+- [x] Quantify the percentage of decoded balance events matched by both independent providers; strategy entry requires 100% observed-event agreement and zero mismatches.
+
+- [x] Feed the full rug-pull screen into entry decisions: token-2022 controls, creator/related-wallet selling, holder concentration, liquidity withdrawal, drawdown, wash-trade and size-specific exit flags.
+
+- [x] Separate validated paper entries from exploratory research samples: unproven strategies may generate clearly labeled paper-only samples at <=0.1% risk, while losing cohorts are rejected; validated entries retain the <=1% cap.
+
+- [x] Define PostgreSQL schema for paper accounts, immutable decision evidence, positions, idempotent order requests and fills; schema is not yet wired to runtime transactions.
+
+
+## Scaled traceable paper soak (10k / 50k / 100k)
+
+- [x] Add a deterministic Rust soak runner for 10,000 synthetic paper round trips using the same in-memory PaperBook entry/exit lifecycle.
+- [x] Emit two JSONL audit events per round trip (entry fill and exit fill), with stable trade/event/idempotency IDs, quote/fill measurements, fees, slippage, realized net PnL and explicit synthetic-data labeling.
+- [x] Chain each trace record with a previous-hash reference and FNV-1a integrity checksum; publish the final chain head in the summary.
+- [x] Retry every entry and exit idempotently and assert retries return the original fill; assert every position closes with zero residual quantity and finite realized PnL.
+- [x] Add the 10,000-operation soak to CI and publish the JSONL trace and summary as a 30-day artifact.
+- [x] Verify CI artifact for all three tiers: exact event counts, contiguous sequence numbers, unique event IDs, FNV-1a hash-chain continuity and final chain-head match.
+- [x] Reconcile the sum of exit-fill net PnL against each summary within floating-point accumulation tolerance; all positions closed and idempotent retries completed.
+- [x] Record elapsed times from CI summaries: 10k 56 ms, 50k 286 ms, 100k 584 ms. Peak memory/RSS was not emitted, so resource profiling remains open.
+- [x] Record synthetic fixture outcomes: 10k -0.556165115260 SOL; 50k -2.920475959766 SOL; 100k -5.886174965091 SOL. These are deterministic generated fixtures, not market results or strategy-performance evidence.
+- [ ] This is a deterministic lifecycle/ledger stress test, not a market replay, profitability test, persistent PostgreSQL test or mainnet validation. It does not create actual Solana transactions.
+
+
+## PostgreSQL paper-ledger persistence — adapter foundation
+
+- [x] Add an internal asyncpg persistence adapter for paper accounts, immutable strategy decisions/evidence, positions, idempotent order requests and fills using migration 010.
+- [x] Persist entry decision + position + buy request + fill atomically in one transaction.
+- [x] Persist partial/full exit position snapshots + sell request + fill atomically, with row locking and version increments.
+- [x] Serialize same-key requests with PostgreSQL transaction advisory locks; exact retries replay existing fills, conflicting payloads fail closed.
+- [x] Refuse entry when the account is paused/frozen or research/validated mode does not match the strategy decision.
+- [x] Add PostgreSQL integration tests for concurrent duplicate entry, conflicting idempotency reuse, duplicate exit and frozen-account rejection.
+- [x] Verify PostgreSQL integration tests and pool-restart recovery against persisted positions.
+- [ ] Add process-kill/restart chaos tests against a running collector process.
+- [x] Wire trusted Rust paper-engine decisions/fills into this adapter through an authenticated internal runtime boundary; do not accept client-authored fills or decisions.
+- [x] Add periodic reconciliation between in-memory Rust state and PostgreSQL; integrity failures durably pause/freeze the account and append an audit event.
+
+
+## Paper-ledger recovery and reconciliation
+
+- Recovery reads account, position snapshots and fill history in one PostgreSQL repeatable-read, read-only transaction.
+- Position state is independently reconstructed in fill order: buys add filled SOL plus fees to cost basis; sells remove proportional average cost basis; realized net PnL is accumulated from sell fills.
+- Any mismatch in remaining token quantity, cost basis, realized net PnL or closed/open state raises PaperLedgerCorruption; recovery does not silently repair or overwrite the database.
+- The current restart integration test closes and recreates the asyncpg pool to model a new collector process reading committed state. A real subprocess kill/restart and concurrent crash-injection test remains pending.
+- The recovery adapter is not yet called by the running collector or Rust engine. Do not enable continuous paper execution until the authenticated runtime boundary, startup recovery gate and periodic reconciliation are wired and tested.
+
+
+## Rust paper runtime client boundary
+
+- [x] Add Rust HMAC-SHA256 request signing that matches the Python API verifier's canonical method/path/timestamp/nonce/body-digest format.
+- [x] Add a bounded private-network HTTP client for authenticated entry, exit and account snapshot routes; no mobile token or wallet credential path.
+- [x] Add copy-on-write PaperBook open_persisted/close_persisted methods: in-memory state changes only after the PostgreSQL API acknowledges persistence.
+- [x] Add a bounded strict Rust JSON decoder for authenticated recovery snapshots; reject malformed, unreconciled, missing, duplicate-key and non-finite data.
+- [x] Add mandatory-callable `PaperBook::restore_persisted` bootstrap from the authenticated ledger API, restoring positions, adaptive directives, pause/freeze flags and idempotency keys.
+- [x] Add periodic snapshot comparison for positions, account controls and idempotency keys; any transport error or divergence freezes entries and pauses the strategy.
+- [x] Wire a supervised Rust paper-runtime process into Compose with internal secret injection and restart policy; service performs mandatory restore and periodic reconciliation.\n- [x] Persist closed-trade net-edge outcomes from reconciled PostgreSQL fills, expose authenticated paginated history and rebuild the learner before the runtime reports ready.
+- [x] Persist each open position's adaptive hysteresis counter in PostgreSQL; restore before readiness and write the updated counter before applying derived directives.
+- [x] Reject stale counter writes, accept exact retries, and freeze the paper account if controller-state recovery or persistence fails.
+- [x] Persist account-level pause/freeze latch and audit reason through the authenticated boundary.\n- [ ] Persist every adaptive position directive and its quote/fill execution lifecycle.
+- [ ] Extend the API recovery tests into a real subprocess kill/restart plus lost-response/concurrent-supervisor chaos test; validate DB migration and full runtime bootstrap in CI.
+- [ ] Keep all execution paper-only; DEX Screener snapshots are context only. The collector still lacks validated on-chain reserve reconstruction, historical OHLCV and fresh size-specific sell quotes. The supervisor can persist review/reduction directives but intentionally never executes sells or creates positions.
+
+
+## Adaptive learner comparative simulation
+
+- [x] Add prequential synthetic comparison at 10k/50k/100k opportunities; first 30 closed outcomes per setup are calibration-only and all comparison metrics are measured out-of-sample after both segments have reached the minimum sample.
+- [x] Compare fixed baseline with adaptive filter using identical deterministic synthetic returns and explicit entry/exit fee + slippage assumptions.
+- [x] Report PnL, expectancy, win rate, profit factor, drawdown, return on notional, candidate blocks, reduced-risk samples and validated samples.
+- [ ] Run the new CI tier and inspect published summaries before claiming measured improvement.
+- [ ] Repeat on timestamped mainnet replay with dead launches, provider gaps, realistic quote depth and size-dependent fees/slippage before drawing any profitability conclusion.
+
+## Mainnet observation integration (code complete; staging credentials required)
+- [x] Add bounded resumable dual-provider historical signature backfill with durable per-program cursors and raw-first transaction persistence.
+- [x] Add live DEX Screener snapshot observer for tokens discovered by the Solana collector, with batch polling, source payload retention and explicit source attribution.
+- [x] Add HMAC-authenticated Rust-to-collector market-context route; expose pair identity, snapshot freshness, price change, liquidity decline and independent RPC feed health.
+- [x] Connect per-position adaptive controllers to live market context; persist freeze, tighten-risk, reduce-exposure and exit-review directives idempotently before local state changes.
+- [ ] Provision two independent provider accounts, apply migrations in staging, run preflight and confirm actual RPC coverage/rate limits.
+- [ ] Collect timestamped on-chain pool reserves and historical OHLCV; validate against independent sources.
+- [ ] Implement fresh size-specific sell quotes and paper fill replay; do not infer executable depth from DEX Screener displayed liquidity.

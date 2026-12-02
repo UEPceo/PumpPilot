@@ -1,0 +1,316 @@
+//! Persistent paper supervisor. Startup is fail-closed: restore and learner history
+//! must reconcile with PostgreSQL before the service reports ready. Market observations
+//! can request durable review/reduction directives, but no quote-backed exit is executed.
+use pumppilot_engine::paper_execution::PaperBook;
+use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
+use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
+use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory};
+use pumppilot_engine::indicator_intelligence::{analyze as analyze_indicators, IndicatorAlignment};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+use pumppilot_engine::strategy_runtime::AdaptiveNetEdgeRuntime;
+use std::env;
+use std::process::ExitCode;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn required(name: &str) -> Result<String, String> {
+    env::var(name).map_err(|_| format!("missing_required_env:{name}"))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+fn unhealthy_context() -> MarketContextSnapshot {
+    MarketContextSnapshot {
+        feed_healthy: false, market_data_fresh: false, price_change_pct: None, liquidity_drop_pct: None,
+        onchain_evidence_fresh: false, onchain_event_count_5m: 0,
+        onchain_unique_buyers_30s: 0, onchain_unique_sellers_30s: 0,
+        onchain_buyer_change_pct: None, onchain_creator_sold_60s: None, onchain_provider_agreement_coverage_pct: None,
+        onchain_net_flow_ratio_pct: None, onchain_top_wallet_share_pct: None,
+    }
+}
+
+fn load_market_contexts<F>(mints: &[String], concurrency: usize, fetch: F) -> HashMap<String, MarketContextSnapshot>
+where F: Fn(&str) -> MarketContextSnapshot + Sync {
+    let concurrency = concurrency.clamp(1, 32);
+    let mut seen = HashSet::new();
+    let unique = mints.iter().filter(|mint| seen.insert((*mint).clone())).cloned().collect::<Vec<_>>();
+    let mut contexts = HashMap::with_capacity(unique.len());
+    for batch in unique.chunks(concurrency) {
+        let results = thread::scope(|scope| {
+            let handles = batch.iter().map(|mint| {
+                let mint = mint.clone();
+                let fetch = &fetch;
+                scope.spawn(move || (mint.clone(), fetch(&mint)))
+            }).collect::<Vec<_>>();
+            handles.into_iter().map(|handle| handle.join()).collect::<Vec<_>>()
+        });
+        for (index, result) in results.into_iter().enumerate() {
+            match result {
+                Ok((mint, context)) => { contexts.insert(mint, context); }
+                Err(_) => { contexts.insert(batch[index].clone(), unhealthy_context()); }
+            }
+        }
+    }
+    contexts
+}
+
+fn unavailable_ohlcv() -> OhlcvHistory {
+    OhlcvHistory {
+        pair_address: None, fresh: false, reason: Some("ohlcv_fetch_failed".into()),
+        latest_age_seconds: None, candles: Vec::new(),
+    }
+}
+
+fn load_ohlcv_histories<F>(
+    mints: &[String], concurrency: usize, fetch: F,
+) -> HashMap<String, OhlcvHistory>
+where F: Fn(&str) -> OhlcvHistory + Sync {
+    let concurrency = concurrency.clamp(1, 32);
+    let mut seen = HashSet::new();
+    let unique = mints.iter().filter(|mint| seen.insert((*mint).clone())).cloned().collect::<Vec<_>>();
+    let mut histories = HashMap::with_capacity(unique.len());
+    for batch in unique.chunks(concurrency) {
+        let results = thread::scope(|scope| {
+            let handles = batch.iter().map(|mint| {
+                let mint = mint.clone();
+                let fetch = &fetch;
+                scope.spawn(move || (mint.clone(), fetch(&mint)))
+            }).collect::<Vec<_>>();
+            handles.into_iter().map(|handle| handle.join()).collect::<Vec<_>>()
+        });
+        for (index, result) in results.into_iter().enumerate() {
+            match result {
+                Ok((mint, history)) => { histories.insert(mint, history); }
+                Err(_) => { histories.insert(batch[index].clone(), unavailable_ohlcv()); }
+            }
+        }
+    }
+    histories
+}
+
+fn persist_and_apply_market_directives(
+    client: &PaperLedgerClient, account_id: &str, book: &mut PaperBook,
+    runtime: &mut AdaptiveNetEdgeRuntime, market_concurrency: usize,
+) -> Result<(usize, u128, u128), String> {
+    let positions = book.positions().into_iter().filter(|position| !position.closed)
+        .map(|position| (position.position_id.clone(), position.mint.clone())).collect::<Vec<_>>();
+    let mints = positions.iter().map(|(_, mint)| mint.clone()).collect::<Vec<_>>();
+    let market_fetch_started = Instant::now();
+    let contexts = load_market_contexts(&mints, market_concurrency, |mint| {
+        let client = client.clone();
+        client.market_context(mint).unwrap_or_else(|_| unhealthy_context())
+    });
+    let ohlcv_histories = load_ohlcv_histories(&mints, market_concurrency, |mint| {
+        let client = client.clone();
+        client.ohlcv_history(mint, 120).unwrap_or_else(|_| unavailable_ohlcv())
+    });
+    let market_fetch_ms = market_fetch_started.elapsed().as_millis();
+    let position_processing_started = Instant::now();
+    let mut directives_written = 0usize;
+
+    for (position_id, mint) in positions {
+        let context = contexts.get(&mint).cloned().unwrap_or_else(unhealthy_context);
+        let history = ohlcv_histories.get(&mint).cloned().unwrap_or_else(unavailable_ohlcv);
+        let candles = history.candles.iter().map(|(_, candle)| *candle).collect::<Vec<_>>();
+        let indicator_analysis = if history.fresh { analyze_indicators(&candles) } else { None };
+        let indicator_data_fresh = indicator_analysis.is_some();
+        let indicator_alignment = indicator_analysis.as_ref().map(|analysis| match analysis.alignment {
+            IndicatorAlignment::Bullish => 0,
+            IndicatorAlignment::Mixed => 1,
+            IndicatorAlignment::Bearish => 2,
+        });
+        let indicator_conflict_ratio = indicator_analysis.as_ref().map(|analysis| analysis.conflict_ratio);
+        let indicator_trend_strength = indicator_analysis.as_ref().map(|analysis| analysis.trend_strength);
+        let volatility_ratio = indicator_analysis.as_ref().map(|analysis| analysis.volatility_ratio);
+        let observation = RegimeObservation {
+            feed_healthy: context.feed_healthy && context.market_data_fresh,
+            sell_quote_fresh: false, liquidity_drop_pct: context.liquidity_drop_pct,
+            drawdown_from_peak_pct: None, price_change_pct: context.price_change_pct,
+            organic_buyers_change_pct: context.onchain_buyer_change_pct, volatility_ratio,
+            indicator_data_fresh, indicator_alignment, indicator_conflict_ratio,
+            indicator_trend_strength,
+            strategy_expectancy_bps: None, strategy_closed_trade_count: 0,
+            onchain_evidence_fresh: context.onchain_evidence_fresh,
+            onchain_event_count_5m: context.onchain_event_count_5m,
+            unique_buyers_30s: context.onchain_unique_buyers_30s,
+            unique_sellers_30s: context.onchain_unique_sellers_30s,
+            creator_sold_60s: context.onchain_creator_sold_60s,
+            provider_agreement_coverage_pct: context.onchain_provider_agreement_coverage_pct,
+            net_quote_flow_ratio_pct: context.onchain_net_flow_ratio_pct,
+            top_wallet_flow_share_pct: context.onchain_top_wallet_share_pct,
+        };
+        let decision = runtime.evaluate_position_market(&position_id, &observation);
+        // Persist the updated hysteresis counter before persisting/applying any resulting directive.
+        runtime.persist_position_controller_state(client, account_id, &position_id, now_ms())
+            .map_err(|error| format!("persist_adaptive_controller_state:{error}"))?;
+        let reason = if decision.reasons.is_empty() { "market_observation".to_string() } else { decision.reasons.join("|") };
+        for action in &decision.actions {
+            let already_applied = match action {
+                PositionAction::FreezeNewEntries => book.risk_state().new_entries_frozen,
+                PositionAction::PauseStrategy => book.risk_state().strategy_paused,
+                PositionAction::TightenRisk => true,
+                PositionAction::ReduceExposure { basis_points } => book.position(&position_id).map(|p| p.requested_reduction_bps >= *basis_points).unwrap_or(false),
+                PositionAction::ExitReview => book.position(&position_id).map(|p| p.exit_review_required).unwrap_or(false),
+                PositionAction::Hold => true,
+            };
+            if already_applied { continue; }
+            let (name, basis_points) = match action {
+                PositionAction::FreezeNewEntries => ("freeze_new_entries", None),
+                PositionAction::PauseStrategy => ("pause_strategy", None),
+                PositionAction::TightenRisk => ("tighten_risk", None),
+                PositionAction::ReduceExposure { basis_points } => ("reduce_exposure", Some(*basis_points)),
+                PositionAction::ExitReview => ("exit_review", None),
+                PositionAction::Hold => continue,
+            };
+            client.record_position_directive(account_id, &position_id, name, basis_points, &reason, now_ms())
+                .map_err(|error| format!("persist_market_directive:{error}"))?;
+            directives_written += 1;
+        }
+        book.apply_adaptive_decision_for_position(&position_id, &decision).map_err(str::to_string)?;
+        println!(
+            "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"market_position_observed\",\"position_id\":\"{}\",\"mint\":\"{}\",\"regime\":\"{:?}\",\"actions\":\"{:?}\",\"market_data_fresh\":{},\"feed_healthy\":{},\"onchain_evidence_fresh\":{},\"onchain_events_5m\":{},\"unique_buyers_30s\":{},\"unique_sellers_30s\":{},\"creator_sold_60s\":{:?},\"provider_agreement_pct\":{:?},\"net_quote_flow_ratio_pct\":{:?},\"top_wallet_flow_share_pct\":{:?},\"sell_quote_fresh\":false}}",
+            position_id, mint, decision.regime, decision.actions, context.market_data_fresh,
+            context.feed_healthy, context.onchain_evidence_fresh, context.onchain_event_count_5m,
+            context.onchain_unique_buyers_30s, context.onchain_unique_sellers_30s,
+            context.onchain_creator_sold_60s, context.onchain_provider_agreement_coverage_pct,
+            context.onchain_net_flow_ratio_pct, context.onchain_top_wallet_share_pct
+        );
+        println!(
+            "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"indicator_analysis\",\"position_id\":\"{}\",\"ohlcv_fresh\":{},\"candle_count\":{},\"ohlcv_reason\":\"{}\",\"alignment\":{:?},\"conflict_ratio\":{:?},\"trend_strength\":{:?},\"volatility_ratio\":{:?}}}",
+            position_id, indicator_data_fresh, candles.len(),
+            history.reason.as_deref().unwrap_or("none"),
+            indicator_alignment, indicator_conflict_ratio, indicator_trend_strength, volatility_ratio
+        );
+    }
+    let position_processing_ms = position_processing_started.elapsed().as_millis();
+    Ok((directives_written, market_fetch_ms, position_processing_ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn market_context_fetch_is_deduplicated_and_bounded_parallel() {
+        let mints = (0..12).map(|i| format!("mint-{i}")).chain(["mint-1".to_string(), "mint-4".to_string()]).collect::<Vec<_>>();
+        let active = AtomicUsize::new(0);
+        let maximum = AtomicUsize::new(0);
+        let contexts = load_market_contexts(&mints, 3, |mint| {
+            let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+            maximum.fetch_max(current, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(10));
+            active.fetch_sub(1, Ordering::SeqCst);
+            MarketContextSnapshot {
+                feed_healthy: true, market_data_fresh: true,
+                price_change_pct: Some(if mint == "mint-1" { 1.0 } else { 0.0 }),
+                liquidity_drop_pct: None, onchain_evidence_fresh: true,
+                onchain_event_count_5m: 4, onchain_unique_buyers_30s: 3,
+                onchain_unique_sellers_30s: 1, onchain_buyer_change_pct: Some(0.0),
+                onchain_creator_sold_60s: Some(false),
+                onchain_provider_agreement_coverage_pct: Some(100.0),
+                onchain_net_flow_ratio_pct: Some(15.0), onchain_top_wallet_share_pct: Some(20.0),
+            }
+        });
+        assert_eq!(contexts.len(), 12);
+        assert!(maximum.load(Ordering::SeqCst) > 1);
+        assert!(maximum.load(Ordering::SeqCst) <= 3);
+        assert_eq!(contexts["mint-1"].price_change_pct, Some(1.0));
+    }
+
+    #[test]
+    fn empty_market_mint_list_is_safe() {
+        let contexts = load_market_contexts(&[], 0, |_| unreachable!());
+        assert!(contexts.is_empty());
+    }
+}
+
+fn run() -> Result<(), String> {
+    let base_url = required("PUMPPILOT_INTERNAL_API_URL")?;
+    let secret = required("PUMPPILOT_INTERNAL_PAPER_SECRET")?;
+    let account_id = required("PAPER_ACCOUNT_ID")?;
+    let interval: u64 = env::var("PAPER_RECONCILE_INTERVAL_SECONDS")
+        .unwrap_or_else(|_| "15".into()).parse().map_err(|_| "invalid_reconcile_interval")?;
+    if !(5..=300).contains(&interval) { return Err("reconcile_interval_must_be_5_to_300_seconds".into()); }
+    let market_concurrency: usize = env::var("PAPER_MARKET_CONTEXT_CONCURRENCY")
+        .unwrap_or_else(|_| "8".into()).parse().map_err(|_| "invalid_market_context_concurrency")?;
+    if !(1..=32).contains(&market_concurrency) { return Err("market_context_concurrency_must_be_1_to_32".into()); }
+    let client = PaperLedgerClient::new(&base_url, &secret, Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
+
+    // Both restores must succeed before the daemon announces readiness.
+    let mut book = match PaperBook::restore_persisted(&client, &account_id) {
+        Ok(book) => book,
+        Err(error) => {
+            let _ = client.freeze_account(&account_id, "startup_position_recovery_failed");
+            return Err(format!("startup_position_recovery_failed:{error}"));
+        }
+    };
+    let mut runtime = AdaptiveNetEdgeRuntime::default();
+    for position in book.positions().into_iter().filter(|position| !position.closed) {
+        if let Err(error) = runtime.restore_position_controller_state(&client, &account_id, &position.position_id) {
+            let _ = client.freeze_account(&account_id, "startup_adaptive_controller_state_recovery_failed");
+            return Err(format!("startup_adaptive_controller_state_recovery_failed:{}:{error}", position.position_id));
+        }
+    }
+    let restored = match runtime.restore_learner_history(&client, &account_id) {
+        Ok(count) => count,
+        Err(error) => {
+            let _ = client.freeze_account(&account_id, "startup_edge_history_recovery_failed");
+            return Err(format!("startup_edge_history_recovery_failed:{error}"));
+        }
+    };
+    println!(
+        "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"ready\",\"mode\":\"paper_only\",\"restored_positions\":{},\"restored_closed_outcomes\":{},\"new_entries_frozen\":{},\"strategy_paused\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
+        book.positions().len(), restored, book.risk_state().new_entries_frozen,
+        book.risk_state().strategy_paused
+    );
+
+    let mut cycles = 0u64;
+    loop {
+        thread::sleep(Duration::from_secs(interval));
+        cycles += 1;
+        let cycle_started = Instant::now();
+        let reconcile_started = Instant::now();
+        if let Err(error) = book.reconcile_persisted(&client, &account_id) {
+            let reconcile_ms = reconcile_started.elapsed().as_millis();
+            eprintln!("paper_runtime_integrity_failure={error};reconcile_ms={reconcile_ms}");
+            continue;
+        }
+        let reconcile_ms = reconcile_started.elapsed().as_millis();
+        let (directives, market_fetch_ms, position_processing_ms) =
+            match persist_and_apply_market_directives(&client, &account_id, &mut book, &mut runtime, market_concurrency) {
+                Ok(result) => result,
+                Err(error) => {
+                    let _ = client.freeze_account(&account_id, "market_observation_or_directive_persistence_failed");
+                    eprintln!("paper_runtime_market_observation_failure={error}");
+                    return Err(error);
+                }
+            };
+        // Append only newly committed outcomes after the full position snapshot reconciles.
+        match runtime.refresh_learner_history(&client, &account_id) {
+            Ok(outcomes) => println!(
+                "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"healthy\",\"cycle\":{},\"positions\":{},\"new_closed_outcomes\":{},\"directives_persisted\":{},\"entries_frozen\":{},\"strategy_paused\":{},\"reconcile_ms\":{},\"market_context_fetch_ms\":{},\"position_processing_ms\":{},\"cycle_ms\":{},\"market_context_concurrency\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
+                cycles, book.positions().len(), outcomes, directives, book.risk_state().new_entries_frozen,
+                book.risk_state().strategy_paused, reconcile_ms, market_fetch_ms, position_processing_ms,
+                cycle_started.elapsed().as_millis(), market_concurrency
+            ),
+            Err(error) => {
+                let _ = client.freeze_account(&account_id, "periodic_edge_history_recovery_failed");
+                eprintln!("paper_runtime_edge_history_failure={error}");
+                return Err(error);
+            }
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => { eprintln!("paper_runtime_fatal={error}"); ExitCode::FAILURE }
+    }
+}

@@ -1,0 +1,379 @@
+import json
+import os
+import time
+import unittest
+import uuid
+from datetime import datetime, timezone
+
+import asyncpg
+from aiohttp.test_utils import TestClient, TestServer
+
+from collector import migrate
+from collector.api import create_app
+from collector.paper_ledger import create_paper_account
+from collector.auth import internal_request_signature
+from collector.decoder import b58encode
+from collector.gecko_ohlcv import MIN_REQUEST_INTERVAL_SECONDS, claim_next_pair, reserve_global_request_slot
+
+DATABASE_URL = os.getenv("DATABASE_URL")
+JWT_SECRET = "runtime-integration-jwt-secret-" + ("j" * 40)
+INTERNAL_SECRET = "runtime-integration-hmac-secret-" + ("h" * 40)
+
+
+@unittest.skipUnless(DATABASE_URL, "requires PostgreSQL integration service")
+class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        os.environ["DATABASE_URL"] = DATABASE_URL
+        await migrate.main()
+        self.pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
+        self.account_id = await create_paper_account(
+            self.pool, "validated", "internal runtime integration account"
+        )
+        self.client = TestClient(TestServer(
+            create_app(self.pool, JWT_SECRET, INTERNAL_SECRET)
+        ))
+        await self.client.start_server()
+        self.key = f"runtime-paper-{self.account_id}"
+
+    async def asyncTearDown(self):
+        await self.client.close()
+        await self.pool.close()
+
+    def signed_headers(self, method, path, body=b"", nonce=None):
+        timestamp = str(int(time.time()))
+        nonce = nonce or f"runtime-nonce-{uuid.uuid4().hex}"
+        signature = internal_request_signature(
+            INTERNAL_SECRET, timestamp, nonce, method, path, body
+        )
+        return {
+            "X-PumpPilot-Timestamp": timestamp,
+            "X-PumpPilot-Nonce": nonce,
+            "X-PumpPilot-Signature": signature,
+        }
+
+    def entry_body(self):
+        return {
+            "account_id": str(self.account_id),
+            "decision": {
+                "action": "EnterPaper", "score": 86, "research_mode": False,
+                "stages_passed": 7, "stages_total": 7, "reasons": [],
+            },
+            "evidence": {
+                "provider_agreement_coverage_pct": 100.0,
+                "provider_count": 2, "slot_gap_detected": False, "synthetic": True,
+            },
+            "request": {
+                "idempotency_key": self.key, "mint": "synthetic-runtime-mint",
+                "entry_quote_price": "1.25", "quote_age_ms": 100,
+            },
+            "fill": {
+                "filled_size_sol": "0.05", "token_quantity": "0.0398",
+                "effective_price": "1.255", "fee_sol": "0.00005",
+                "slippage_fraction": "0.004", "partial": False,
+            },
+            "position": {
+                "position_id": self.key, "remaining_token_quantity": "0.0398",
+                "remaining_cost_basis_sol": "0.05005", "realized_net_pnl_sol": "0",
+            },
+            "engine_version": "runtime-integration-test",
+        }
+
+    async def post_signed_json(self, path, payload, nonce=None):
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        headers = self.signed_headers("POST", path, raw, nonce)
+        headers["Content-Type"] = "application/json"
+        return await self.client.post(path, data=raw, headers=headers), headers, raw
+
+    async def test_gecko_global_request_slots_are_durable_and_spaced(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE collector_provider_rate_limits
+                   SET next_request_at=now() WHERE provider='geckoterminal'"""
+            )
+        first = await reserve_global_request_slot(self.pool)
+        second = await reserve_global_request_slot(self.pool)
+        spacing = (second-first).total_seconds()
+        self.assertGreaterEqual(spacing, MIN_REQUEST_INTERVAL_SECONDS - 0.001)
+        async with self.pool.acquire() as conn:
+            stored = await conn.fetchval(
+                """SELECT next_request_at FROM collector_provider_rate_limits
+                   WHERE provider='geckoterminal'"""
+            )
+        self.assertGreaterEqual((stored-second).total_seconds(), MIN_REQUEST_INTERVAL_SECONDS - 0.001)
+
+    async def test_gecko_claims_recent_launch_pool_before_any_paper_decision(self):
+        mint = b58encode(bytes([3] * 32))
+        pair = "FreshLaunchPool111"
+        provider = "launch-queue-test-provider"
+        now = datetime.now(timezone.utc)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_feeds(provider_id,endpoint_label,enabled)
+                   VALUES($1,'integration-test',TRUE) ON CONFLICT(provider_id) DO NOTHING""",
+                provider,
+            )
+            await conn.execute(
+                """INSERT INTO collector_decoded_events
+                   (signature,slot,event_index,program_id,instruction_name,relation,
+                    actor_wallet,mint,provider_id,observed_at,decoder_version,account_map)
+                   VALUES($1,100,0,'PumpProgram','create','created',$2,$3,$4,$5,'test', '{}'::jsonb)""",
+                "launch-signature-" + mint, b58encode(bytes([4] * 32)), mint, provider, now,
+            )
+            await conn.execute(
+                """INSERT INTO collector_market_snapshots
+                   (token_mint,pair_address,target_is_base,price_usd,liquidity_usd,
+                    observed_at,raw_payload)
+                   VALUES($1,$2,TRUE,0.00001,25000,$3,'{}'::jsonb)""",
+                mint, pair, now,
+            )
+        claimed = await claim_next_pair(self.pool)
+        self.assertEqual(claimed, (mint, pair))
+
+    async def test_internal_ohlcv_endpoint_requires_hmac_and_returns_only_closed_contiguous_candles(self):
+        mint = b58encode(bytes([2] * 32))
+        pair = "GeckoTerminalPair111"
+        now = datetime.now(timezone.utc)
+        minute = now.replace(second=0, microsecond=0)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_market_snapshots
+                   (token_mint,pair_address,target_is_base,price_usd,liquidity_usd,
+                    observed_at,raw_payload)
+                   VALUES($1,$2,TRUE,1,10000,$3,'{}'::jsonb)""",
+                mint, pair, now,
+            )
+            candles = []
+            for index in range(40):
+                opened = minute - __import__("datetime").timedelta(minutes=40-index)
+                candles.append((
+                    pair, mint, 60, opened, "1.0", "1.2", "0.9",
+                    "1.1", "100", "geckoterminal", now, "[]",
+                ))
+            await conn.executemany(
+                """INSERT INTO collector_ohlcv_candles
+                   (pair_address,token_mint,timeframe_seconds,candle_opened_at,
+                    open_usd,high_usd,low_usd,close_usd,volume_usd,provider,
+                    fetched_at,raw_payload)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb)""",
+                candles,
+            )
+        path = f"/internal/v1/market/{mint}/ohlcv?limit=120"
+        denied = await self.client.get(path)
+        self.assertEqual(denied.status, 401)
+        response = await self.client.get(path, headers=self.signed_headers("GET", path.split("?")[0]))
+        self.assertEqual(response.status, 200)
+        payload = await response.json()
+        self.assertEqual(payload["source"], "geckoterminal")
+        self.assertTrue(payload["fresh"])
+        self.assertEqual(len(payload["candles"]), 40)
+        self.assertEqual(payload["candles"][0]["open"], "1.000000000000000000")
+        self.assertEqual(payload["max_gap_seconds"], 60)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """DELETE FROM collector_ohlcv_candles
+                   WHERE pair_address=$1 AND candle_opened_at=$2""",
+                pair, minute - __import__("datetime").timedelta(minutes=20),
+            )
+        gapped = await self.client.get(path, headers=self.signed_headers("GET", path.split("?")[0]))
+        self.assertEqual(gapped.status, 200)
+        gap_payload = await gapped.json()
+        self.assertFalse(gap_payload["fresh"])
+        self.assertEqual(gap_payload["reason"], "candle_gap")
+
+    async def test_authenticated_entry_snapshot_exit_and_idempotent_retry(self):
+        entry_path = "/internal/v1/paper/entry"
+        payload = self.entry_body()
+        response, _, raw = await self.post_signed_json(entry_path, payload)
+        self.assertEqual(response.status, 200)
+        result = await response.json()
+        self.assertFalse(result["replayed"])
+        self.assertEqual(result["position_id"], self.key)
+        self.assertEqual(result["fills"][0]["fee_sol"], "0.000050000000000000")
+
+        # A fresh signed request with the same idempotency key must replay the
+        # persisted fill rather than creating a second decision or position.
+        replay, _, _ = await self.post_signed_json(entry_path, payload)
+        self.assertEqual(replay.status, 200)
+        self.assertTrue((await replay.json())["replayed"])
+
+        snapshot_path = f"/internal/v1/paper/accounts/{self.account_id}/snapshot"
+        snapshot = await self.client.get(
+            snapshot_path, headers=self.signed_headers("GET", snapshot_path)
+        )
+        self.assertEqual(snapshot.status, 200)
+        recovered = await snapshot.json()
+        self.assertEqual(recovered["reconciliation"], "passed")
+        self.assertEqual(recovered["open_position_count"], 1)
+        self.assertEqual(recovered["fill_count"], 1)
+
+        exit_path = "/internal/v1/paper/exit"
+        exit_payload = {
+            "account_id": str(self.account_id),
+            "position_id": self.key,
+            "request": {"idempotency_key": f"{self.key}:exit", "exit_quote_price": "1.40"},
+            "fill": {
+                "filled_size_sol": "0.055", "token_quantity": "0.0398",
+                "effective_price": "1.397", "fee_sol": "0.000055",
+                "slippage_fraction": "0.002", "realized_net_pnl_sol": "0.004",
+            },
+            "position": {
+                "remaining_token_quantity": "0", "remaining_cost_basis_sol": "0",
+                "realized_net_pnl_sol": "0.004", "closed": True,
+                "requested_reduction_bps": 0, "exit_review_required": False,
+            },
+        }
+        closed, _, _ = await self.post_signed_json(exit_path, exit_payload)
+        self.assertEqual(closed.status, 200)
+        closed_body = await closed.json()
+        self.assertEqual(closed_body["status"], "closed")
+        self.assertIsNotNone(closed_body["trade_score"])
+        self.assertGreater(closed_body["trade_score"]["profit_score"], 50)
+        async with self.pool.acquire() as conn:
+            score = await conn.fetchrow(
+                """SELECT profit_score,grade,net_return_fraction,scoring_version
+                   FROM paper_trade_scores WHERE position_id=$1""",
+                self.key,
+            )
+        self.assertIsNotNone(score)
+        self.assertGreater(score["profit_score"], 50)
+        self.assertEqual(score["scoring_version"], "profit-score-v1")
+        score_path = f"/internal/v1/paper/accounts/{self.account_id}/trade-scores"
+        score_response = await self.client.get(
+            score_path, headers=self.signed_headers("GET", score_path)
+        )
+        self.assertEqual(score_response.status, 200)
+        score_history = await score_response.json()
+        self.assertEqual(score_history["total"], 1)
+        self.assertEqual(score_history["scores"][0]["position_id"], self.key)
+        self.assertGreater(score_history["scores"][0]["profit_score"], 50)
+
+        final_snapshot = await self.client.get(
+            snapshot_path, headers=self.signed_headers("GET", snapshot_path)
+        )
+        self.assertEqual(final_snapshot.status, 200)
+        final_state = await final_snapshot.json()
+        self.assertEqual(final_state["open_position_count"], 0)
+        self.assertEqual(final_state["closed_position_count"], 1)
+
+    async def test_invalid_signature_and_replayed_nonce_are_rejected(self):
+        path = "/internal/v1/paper/entry"
+        payload = self.entry_body()
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        headers = self.signed_headers("POST", path, raw)
+        headers["X-PumpPilot-Signature"] = "0" * 64
+        headers["Content-Type"] = "application/json"
+        invalid = await self.client.post(path, data=raw, headers=headers)
+        self.assertEqual(invalid.status, 401)
+
+        valid_headers = self.signed_headers("POST", path, raw)
+        valid_headers["Content-Type"] = "application/json"
+        first = await self.client.post(path, data=raw, headers=valid_headers)
+        self.assertEqual(first.status, 200)
+        replayed_nonce = await self.client.post(path, data=raw, headers=valid_headers)
+        self.assertEqual(replayed_nonce.status, 401)
+
+
+    async def test_internal_market_context_exposes_provider_verified_onchain_signals(self):
+        mint = b58encode(uuid.uuid4().bytes * 2)
+        creator = b58encode(uuid.uuid4().bytes * 2)
+        buyer = b58encode(uuid.uuid4().bytes * 2)
+        provider_a = f"onchain-a-{uuid.uuid4().hex}"
+        provider_b = f"onchain-b-{uuid.uuid4().hex}"
+        signature_buy = f"sig-buy-{uuid.uuid4().hex}"
+        signature_sell = f"sig-sell-{uuid.uuid4().hex}"
+        previous_signature = f"sig-previous-buy-{uuid.uuid4().hex}"
+        program = "Pump111111111111111111111111111111111111"
+        now = await self.pool.fetchval("SELECT now()")
+        try:
+            async with self.pool.acquire() as conn:
+                for provider in (provider_a, provider_b):
+                    await conn.execute(
+                        """INSERT INTO collector_feeds(
+                             provider_id,endpoint_label,enabled,connected,integrity_blocked,last_heartbeat_at
+                           ) VALUES($1,$2,TRUE,TRUE,FALSE,now())""",
+                        provider, provider,
+                    )
+                await conn.execute(
+                    """INSERT INTO token_launches(
+                         mint,creator,created_slot,created_at,program_id,decoder_version,first_seen_provider
+                       ) VALUES($1,$2,1,$3,$4,'test-decoder',$5)""",
+                    mint, creator, now, program, provider_a,
+                )
+                for event_index, signature, relation, actor, instruction in (
+                    (1, signature_buy, "bought", buyer, "buy"),
+                    (2, signature_sell, "sold", creator, "sell"),
+                ):
+                    await conn.execute(
+                        """INSERT INTO collector_decoded_events(
+                             signature,slot,event_index,program_id,instruction_name,relation,
+                             actor_wallet,mint,provider_id,observed_at,decoder_version,account_map
+                           ) VALUES($1,1,$2,$3,$4,$5,$6,$7,$8,now(),'test-decoder','{}'::jsonb)""",
+                        signature, event_index, program, instruction, relation, actor, mint, provider_a,
+                    )
+                    for provider in (provider_a, provider_b):
+                        await conn.execute(
+                            """INSERT INTO collector_decoded_event_sources(
+                                 signature,slot,event_index,program_id,provider_id,instruction_name,
+                                 relation,actor_wallet,mint,decoder_version,observed_at,account_map
+                               ) VALUES($1,1,$2,$3,$4,$5,$6,$7,$8,'test-decoder',now(),'{}'::jsonb)""",
+                            signature, event_index, program, provider, instruction, relation, actor, mint,
+                        )
+                previous_buyer = b58encode(uuid.uuid4().bytes * 2)
+                await conn.execute(
+                    """INSERT INTO collector_decoded_events(
+                         signature,slot,event_index,program_id,instruction_name,relation,
+                         actor_wallet,mint,provider_id,observed_at,decoder_version,account_map
+                       ) VALUES($1,1,3,$2,'buy','bought',$3,$4,$5,now()-interval '45 seconds','test-decoder','{}'::jsonb)""",
+                    previous_signature, program, previous_buyer, mint, provider_a,
+                )
+                for provider in (provider_a, provider_b):
+                    await conn.execute(
+                        """INSERT INTO collector_decoded_event_sources(
+                             signature,slot,event_index,program_id,provider_id,instruction_name,
+                             relation,actor_wallet,mint,decoder_version,observed_at,account_map
+                           ) VALUES($1,1,3,$2,$3,'buy','bought',$4,$5,'test-decoder',now()-interval '45 seconds','{}'::jsonb)""",
+                        previous_signature, program, provider, previous_buyer, mint,
+                    )
+            path = f"/internal/v1/market/{mint}/context"
+            response = await self.client.get(path, headers=self.signed_headers("GET", path))
+            self.assertEqual(response.status, 200)
+            result = await response.json()
+            self.assertTrue(result["onchain_evidence_fresh"])
+            self.assertEqual(result["onchain_event_count_5m"], 3)
+            self.assertEqual(result["onchain_unique_buyers_30s"], 1)
+            self.assertEqual(result["onchain_unique_sellers_30s"], 1)
+            self.assertEqual(result["onchain_unique_buyers_previous_30s"], 1)
+            self.assertEqual(result["onchain_buyer_change_pct"], 0.0)
+            self.assertTrue(result["onchain_creator_sold_60s"])
+            self.assertEqual(result["onchain_provider_agreement_coverage_pct"], 100.0)
+        finally:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    "DELETE FROM collector_decoded_event_sources WHERE signature=ANY($1::text[])",
+                    [signature_buy, signature_sell, previous_signature],
+                )
+                await conn.execute(
+                    "DELETE FROM collector_decoded_events WHERE signature=ANY($1::text[])",
+                    [signature_buy, signature_sell, previous_signature],
+                )
+                await conn.execute("DELETE FROM token_launches WHERE mint=$1", mint)
+                await conn.execute(
+                    "DELETE FROM collector_feeds WHERE provider_id=ANY($1::text[])",
+                    [provider_a, provider_b],
+                )
+
+    async def test_internal_endpoint_is_disabled_without_server_secret(self):
+        disabled = TestClient(TestServer(create_app(self.pool, JWT_SECRET)))
+        await disabled.start_server()
+        try:
+            path = f"/internal/v1/paper/accounts/{self.account_id}/snapshot"
+            response = await disabled.get(
+                path, headers=self.signed_headers("GET", path)
+            )
+            self.assertEqual(response.status, 503)
+        finally:
+            await disabled.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

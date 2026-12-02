@@ -1,0 +1,186 @@
+"""Conservative instruction decoder pinned to checked-in official Pump IDL snapshots."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+DECODER_VERSION = "pump-public-docs@e244b35ba70864c029411e81ed1bbd4dee4d2926"
+SUPPORTED_RELATIONS = {
+    "create": "created",
+    "buy": "bought",
+    "buy_v2": "bought",
+    "buy_exact_quote_in_v2": "bought",
+    "sell": "sold",
+    "sell_v2": "sold",
+}
+
+
+def b58decode(value: str) -> bytes:
+    alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    indexes = {char: index for index, char in enumerate(alphabet)}
+    number = 0
+    for char in value:
+        if char not in indexes:
+            raise ValueError("invalid base58 character")
+        number = number * 58 + indexes[char]
+    raw = number.to_bytes((number.bit_length() + 7) // 8, "big") if number else b""
+    return b"\x00" * (len(value) - len(value.lstrip("1"))) + raw
+
+
+def b58encode(raw: bytes) -> str:
+    alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    zeros = len(raw) - len(raw.lstrip(b"\x00"))
+    number = int.from_bytes(raw, "big")
+    encoded = ""
+    while number:
+        number, remainder = divmod(number, 58)
+        encoded = alphabet[remainder] + encoded
+    return "1" * zeros + encoded
+
+
+def _read_borsh_string(data: bytes, offset: int) -> int:
+    if offset + 4 > len(data):
+        raise ValueError("truncated Borsh string length")
+    length = int.from_bytes(data[offset:offset + 4], "little")
+    end = offset + 4 + length
+    if end > len(data):
+        raise ValueError("truncated Borsh string")
+    data[offset + 4:end].decode("utf-8")
+    return end
+
+
+def _create_creator_argument(instruction_data: bytes, definition: dict[str, Any]) -> str:
+    """Read create(name,symbol,uri,creator) according to the pinned Pump IDL."""
+    args = definition.get("args") or []
+    if [arg.get("name") for arg in args] != ["name", "symbol", "uri", "creator"]:
+        raise ValueError("unexpected create argument layout")
+    offset = 8
+    for _ in ("name", "symbol", "uri"):
+        offset = _read_borsh_string(instruction_data, offset)
+    creator = instruction_data[offset:offset + 32]
+    if len(creator) != 32:
+        raise ValueError("truncated creator public key")
+    return b58encode(creator)
+
+
+def load_registry(directory: Path | None = None) -> dict[str, dict[str, Any]]:
+    root = directory or Path(__file__).with_name("idl")
+    registry: dict[str, dict[str, Any]] = {}
+    for filename in ("pump.instructions.json", "pump_amm.instructions.json"):
+        document = json.loads((root / filename).read_text(encoding="utf-8"))
+        program_id = document["address"]
+        for instruction in document["instructions"]:
+            key = bytes(instruction["discriminator"])
+            registry[f"{program_id}:{key.hex()}"] = {
+                "program_id": program_id,
+                "discriminator": list(key),
+                "name": instruction["name"],
+                "accounts": instruction["accounts"],
+                "args": instruction.get("args", []),
+            }
+    return registry
+
+
+def _account_keys(transaction: dict[str, Any]) -> list[str]:
+    result = transaction.get("result") or transaction
+    tx = result.get("transaction") or {}
+    message = tx.get("message") or {}
+    keys = []
+    for item in message.get("accountKeys") or []:
+        keys.append(item if isinstance(item, str) else item.get("pubkey", ""))
+    meta = result.get("meta") or {}
+    loaded = meta.get("loadedAddresses") or {}
+    keys.extend(loaded.get("writable") or [])
+    keys.extend(loaded.get("readonly") or [])
+    return keys
+
+
+def _instructions(transaction: dict[str, Any]):
+    """Flatten outer and CPI instructions in execution order."""
+    result = transaction.get("result") or transaction
+    tx = result.get("transaction") or {}
+    message = tx.get("message") or {}
+    meta = result.get("meta") or {}
+    inner_by_outer = {
+        group.get("index"): group.get("instructions") or []
+        for group in (meta.get("innerInstructions") or [])
+        if isinstance(group.get("index"), int)
+    }
+    ordinal = 0
+    for outer_index, instruction in enumerate(message.get("instructions") or []):
+        yield ordinal, instruction
+        ordinal += 1
+        for inner in inner_by_outer.get(outer_index, []):
+            yield ordinal, inner
+            ordinal += 1
+
+
+def decode_transaction(transaction: dict[str, Any], registry: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return only supported Pump create/buy/sell instructions with IDL-named accounts.
+
+    Unknown discriminators, parsed instructions without raw data, and incomplete account
+    lists are intentionally ignored. Their original transaction remains in raw storage.
+    """
+    result = transaction.get("result") or transaction
+    meta = result.get("meta") or {}
+    if meta.get("err") is not None:
+        return []
+    keys = _account_keys(transaction)
+    events = []
+    for event_index, instruction in _instructions(transaction):
+        program_id = instruction.get("programId")
+        if not program_id:
+            program_index = instruction.get("programIdIndex")
+            if not isinstance(program_index, int) or program_index >= len(keys):
+                continue
+            program_id = keys[program_index]
+        data = instruction.get("data")
+        if not isinstance(data, str):
+            continue
+        try:
+            raw = b58decode(data)
+        except ValueError:
+            continue
+        if len(raw) < 8:
+            continue
+        definition = registry.get(f"{program_id}:{raw[:8].hex()}")
+        if not definition:
+            continue
+        name = definition["name"]
+        relation = SUPPORTED_RELATIONS.get(name)
+        if relation is None:
+            continue
+        account_indexes = instruction.get("accounts") or []
+        account_names = definition["accounts"]
+        if len(account_indexes) < len(account_names):
+            continue
+        account_map = {}
+        for account_name, account_index in zip(account_names, account_indexes):
+            if isinstance(account_index, int) and 0 <= account_index < len(keys):
+                account_map[account_name] = keys[account_index]
+            elif isinstance(account_index, str):
+                account_map[account_name] = account_index
+        mint_key = "mint" if name == "create" else ("mint" if "mint" in account_map else "base_mint")
+        mint = account_map.get(mint_key)
+        if name == "create":
+            try:
+                actor = _create_creator_argument(raw, definition)
+            except (ValueError, UnicodeDecodeError):
+                continue
+            account_map["creator_argument"] = actor
+        else:
+            actor = account_map.get("user")
+        if not actor or not mint:
+            continue
+        events.append({
+            "event_index": event_index,
+            "program_id": program_id,
+            "instruction_name": name,
+            "relation": relation,
+            "actor_wallet": actor,
+            "mint": mint,
+            "account_map": account_map,
+            "decoder_version": DECODER_VERSION,
+        })
+    return events

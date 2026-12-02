@@ -1,8 +1,11 @@
-node_modules/
-.next/
-.env*
-!.env.example
-coverage/
-dist/
-*.log
+**/.gradle/
+**/build/
+**/local.properties
+**/target/
+*.iml
+.idea/
 .DS_Store
+
+# Local secrets/configuration
+.env
+.env.*.local
