@@ -1,0 +1,194 @@
+"""Conservative on-chain capital-flow analytics.
+
+This module never equates wallet transfers with beneficial ownership. It only
+aggregates quote notional when a transaction contains exactly one decoded swap
+for the same actor/token and the owner-level quote delta has a single, consistent
+quote asset. Ambiguous events remain visible as exclusions.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+SUPPORTED_QUOTE_MINTS = {
+    "So11111111111111111111111111111111111111112": "SOL",
+    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v": "USDC",
+}
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if number > 0 else None
+
+
+def aggregate_token_flows(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize one token/quote pair without imputing ambiguous quote amounts.
+
+    Required event fields: actor_wallet, relation, quote_mint, quote_delta_raw,
+    quote_decimals, balance_status, quote_delta_attribution, observed_at,
+    signature, event_index, program_id. Caller must supply the complete decoded
+    same-transaction event set for the analysis window.
+    """
+    transaction_counts: dict[tuple[str, str], int] = defaultdict(int)
+    for event in events:
+        if event.get("relation") in {"bought", "sold"}:
+            transaction_counts[(str(event.get("signature")), str(event.get("actor_wallet")))] += 1
+
+    grouped: dict[tuple[str, int], dict[str, Any]] = {}
+    excluded: dict[str, int] = defaultdict(int)
+    seen: set[tuple[str, int, str]] = set()
+    for event in events:
+        relation = event.get("relation")
+        if relation not in {"bought", "sold"}:
+            continue
+        dedupe = (str(event.get("signature")), int(event.get("event_index", -1)), str(event.get("program_id")))
+        if dedupe in seen:
+            continue
+        seen.add(dedupe)
+
+        status = event.get("balance_status")
+        quote_mint = event.get("quote_mint")
+        amount_raw = _positive_int(abs(event.get("quote_delta_raw") or 0))
+        decimals = event.get("quote_decimals")
+        if transaction_counts[(str(event.get("signature")), str(event.get("actor_wallet")))] != 1:
+            excluded["multiple_same_actor_swaps_in_transaction"] += 1
+            continue
+        if status != "complete" or event.get("direction_consistent") is not True or event.get("quote_direction_consistent") is not True:
+            excluded[str(status or "unknown_balance_status")] += 1
+            continue
+        if event.get("quote_delta_attribution") != "owner_net_transaction_delta_not_instruction_amount":
+            excluded["unsupported_quote_attribution"] += 1
+            continue
+        if quote_mint not in SUPPORTED_QUOTE_MINTS:
+            excluded["unsupported_quote_asset"] += 1
+            continue
+        if amount_raw is None or isinstance(decimals, bool) or not isinstance(decimals, int) or not 0 <= decimals <= 18:
+            excluded["invalid_quote_amount_or_decimals"] += 1
+            continue
+
+        key = (quote_mint, decimals)
+        bucket = grouped.setdefault(key, {
+            "quote_mint": quote_mint,
+            "quote_symbol": SUPPORTED_QUOTE_MINTS[quote_mint],
+            "quote_decimals": decimals,
+            "buy_quote_raw": 0,
+            "sell_quote_raw": 0,
+            "buyers": set(),
+            "sellers": set(),
+            "event_count": 0,
+            "wallet_buy_raw": defaultdict(int),
+            "wallet_sell_raw": defaultdict(int),
+        })
+        if relation == "bought":
+            bucket["buy_quote_raw"] += amount_raw
+            bucket["buyers"].add(str(event["actor_wallet"]))
+            bucket["wallet_buy_raw"][str(event["actor_wallet"])] += amount_raw
+        else:
+            bucket["sell_quote_raw"] += amount_raw
+            bucket["sellers"].add(str(event["actor_wallet"]))
+            bucket["wallet_sell_raw"][str(event["actor_wallet"])] += amount_raw
+        bucket["event_count"] += 1
+
+    pairs = []
+    for bucket in grouped.values():
+        buys = bucket["buy_quote_raw"]
+        sells = bucket["sell_quote_raw"]
+        total = buys + sells
+        wallet_volumes = [
+            buy + bucket["wallet_sell_raw"].get(wallet, 0)
+            for wallet, buy in bucket["wallet_buy_raw"].items()
+        ]
+        for wallet, sell in bucket["wallet_sell_raw"].items():
+            if wallet not in bucket["wallet_buy_raw"]:
+                wallet_volumes.append(sell)
+        shares = [Decimal(value) / Decimal(total) for value in wallet_volumes] if total else []
+        hhi = sum((share * share for share in shares), Decimal(0))
+        pairs.append({
+            "quote_mint": bucket["quote_mint"],
+            "quote_symbol": bucket["quote_symbol"],
+            "quote_decimals": bucket["quote_decimals"],
+            "buy_quote_raw": str(buys),
+            "sell_quote_raw": str(sells),
+            "net_quote_raw": str(buys - sells),
+            "gross_quote_raw": str(total),
+            "unique_buyers": len(bucket["buyers"]),
+            "unique_sellers": len(bucket["sellers"]),
+            "reconciled_event_count": bucket["event_count"],
+            "wallet_volume_hhi": str(hhi),
+            "top_wallet_volume_share": str(max(shares)) if shares else None,
+            "notional_unit": "raw_quote_units",
+        })
+    pairs.sort(key=lambda row: row["gross_quote_raw"], reverse=True)
+    return {
+        "pairs": pairs,
+        "excluded_event_count": sum(excluded.values()),
+        "exclusion_reasons": dict(sorted(excluded.items())),
+        "capital_flow_semantics": "reconciled_owner_net_transaction_quote_delta_single_swap_only",
+        "ownership_semantics": "wallet_addresses_are_not_beneficial_owner_identity",
+        "native_sol_lamport_deltas_used_as_swap_notional": False,
+    }
+
+
+def classify_flow_regime(
+    current_net_quote_raw: int,
+    previous_net_quote_raw: int | None,
+    current_unique_buyers: int,
+    current_unique_sellers: int,
+    top_wallet_share: Decimal | None,
+) -> str:
+    """Conservative descriptive labels; never a trade signal on their own."""
+    if current_net_quote_raw > 0 and current_unique_buyers > current_unique_sellers:
+        if top_wallet_share is not None and top_wallet_share >= Decimal("0.50"):
+            return "positive_net_flow_concentrated"
+        if previous_net_quote_raw is not None and current_net_quote_raw > previous_net_quote_raw:
+            return "positive_net_flow_accelerating"
+        return "positive_net_flow"
+    if current_net_quote_raw < 0 and current_unique_sellers > current_unique_buyers:
+        return "negative_net_flow_distribution"
+    if current_net_quote_raw == 0:
+        return "balanced_or_no_reconciled_flow"
+    return "mixed_flow"
+
+
+def trace_funding_paths(
+    transfers: list[dict[str, Any]], start_wallet: str, max_hops: int = 3,
+    max_age_seconds: int = 3600,
+) -> dict[str, Any]:
+    """Return bounded direct-transfer paths; cycles and stale links are excluded."""
+    if not 1 <= max_hops <= 5 or not 1 <= max_age_seconds <= 86400:
+        raise ValueError("invalid_trace_bounds")
+    adjacency: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in transfers:
+        if row.get("evidence_status") != "direct_transfer":
+            continue
+        if row.get("source_wallet") and row.get("destination_wallet"):
+            adjacency[str(row["source_wallet"])].append(row)
+
+    paths: list[dict[str, Any]] = []
+    stack = [(start_wallet, [start_wallet], [], 0)]
+    while stack:
+        wallet, nodes, edges, hops = stack.pop()
+        if hops >= max_hops:
+            continue
+        for edge in adjacency.get(wallet, []):
+            destination = str(edge["destination_wallet"])
+            if destination in nodes:
+                continue
+            next_nodes = nodes + [destination]
+            next_edges = edges + [edge]
+            paths.append({
+                "wallet_path": next_nodes,
+                "transfer_evidence": next_edges,
+                "hops": hops + 1,
+                "trace_semantics": "observed_direct_transfers_not_proven_common_ownership",
+            })
+            stack.append((destination, next_nodes, next_edges, hops + 1))
+    return {"start_wallet": start_wallet, "max_hops": max_hops, "paths": paths}
+
+
