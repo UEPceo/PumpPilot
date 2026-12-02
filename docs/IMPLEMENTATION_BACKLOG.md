@@ -119,3 +119,5 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [ ] Add crash/restart recovery, concurrent request serialization and replay reconciliation for the persistent paper book.
 
 - [x] Quantify the percentage of decoded balance events matched by both independent providers; strategy entry requires 100% observed-event agreement and zero mismatches.
+
+- [x] Feed the full rug-pull screen into entry decisions: token-2022 controls, creator/related-wallet selling, holder concentration, liquidity withdrawal, drawdown, wash-trade and size-specific exit flags.
