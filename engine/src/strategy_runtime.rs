@@ -5,6 +5,7 @@ use crate::edge_optimizer::{ClosedTradeOutcome, EdgeAction, EdgeAssessment, NetE
 use crate::paper_execution::PaperBook;
 use crate::paper_ledger_client::PaperLedgerClient;
 use crate::strategy::{evaluate_entry, EntryAction, StrategyDecision, StrategyInput};
+use std::collections::HashMap;
 
 pub fn apply_edge_gate(mut decision: StrategyDecision, edge: &EdgeAssessment) -> StrategyDecision {
     if !matches!(decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch) {
@@ -53,6 +54,7 @@ pub fn evaluate_entry_with_edge(
 pub struct AdaptiveNetEdgeRuntime {
     pub learner: NetEdgeLearner,
     pub controller: AdaptiveController,
+    position_controllers: HashMap<String, AdaptiveController>,
 }
 
 impl AdaptiveNetEdgeRuntime {
@@ -136,6 +138,14 @@ impl AdaptiveNetEdgeRuntime {
         Ok(added)
     }
 
+    /// Evaluate market deterioration independently per open position. The caller must
+    /// persist every returned directive before mutating the local PaperBook.
+    pub fn evaluate_position_market(
+        &mut self, position_id: &str, observation: &RegimeObservation,
+    ) -> AdaptiveDecision {
+        self.position_controllers.entry(position_id.to_string())
+            .or_insert_with(AdaptiveController::default).evaluate(observation)
+    }
     /// Accept an outcome only when the corresponding PaperBook position is closed and its
     /// realized SOL PnL has the same sign as the supplied ledger-derived net return.
     /// The caller must construct the fraction from reconciled fills and total entry notional.
