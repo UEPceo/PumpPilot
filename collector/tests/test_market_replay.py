@@ -5,7 +5,7 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D
 
-from collector.market_replay import build_candidates, load_series, simulate_tier, write_trace
+from collector.market_replay import Candidate, build_candidates, filter_candidates_by_onchain_evidence, load_series, simulate_tier, write_trace
 
 
 class MarketReplayTests(unittest.TestCase):
@@ -53,6 +53,71 @@ class MarketReplayTests(unittest.TestCase):
         self.assertEqual(candidates, [])
         low = load_series(self.rows(["1", "1", "1", "1.1", "1.2", "1.3", "1.4", "1.5"], liquidity="100"))
         self.assertEqual(build_candidates(low, min_liquidity_usd=D("10000")), [])
+
+    def test_portfolio_simulator_allows_bounded_concurrency_and_blocks_overflow(self):
+        candidates = [
+            Candidate(i, i + 10, f"mint-{i}", f"pair-{i}", self.start,
+                      self.start + timedelta(minutes=5), D("1"), D("1.1"),
+                      D("50000"), D("50000"), D("100"))
+            for i in range(6)
+        ]
+        report = simulate_tier(candidates, 6, starting_balance_usd=D("10000"),
+                               position_fraction=D("0.01"), max_open_positions=2)
+        self.assertEqual(report["completed_round_trips"], 2)
+        self.assertEqual(report["max_open_positions_observed"], 2)
+        self.assertEqual(report["skipped_open_position_limit"], 4)
+        self.assertEqual(report["assumptions"]["max_open_positions"], 2)
+
+    def test_portfolio_simulator_rejects_duplicate_mint_and_preserves_reserve(self):
+        candidates = [
+            Candidate(1, 2, "same-mint", "pair-a", self.start,
+                      self.start + timedelta(minutes=5), D("1"), D("1.1"),
+                      D("50000"), D("50000"), D("100")),
+            Candidate(3, 4, "same-mint", "pair-b", self.start + timedelta(seconds=1),
+                      self.start + timedelta(minutes=5), D("1"), D("1.1"),
+                      D("50000"), D("50000"), D("100")),
+        ]
+        report = simulate_tier(candidates, 2, starting_balance_usd=D("10000"),
+                               position_fraction=D("0.01"), max_open_positions=5)
+        self.assertEqual(report["completed_round_trips"], 1)
+        self.assertEqual(report["skipped_same_mint_already_open"], 1)
+        self.assertEqual(report["max_open_positions_observed"], 1)
+
+    def test_onchain_gate_requires_provider_quorum_buyers_and_known_creator_state(self):
+        entry_at = self.start + timedelta(minutes=3)
+        candidate = Candidate(1, 2, "mint-a", "pair-a", entry_at,
+                              entry_at + timedelta(minutes=3), D("1"), D("1.1"),
+                              D("50000"), D("50000"), D("200"))
+        events = []
+        for event_index, relation, actor in [
+            (1, "bought", "wallet-a"),
+            (2, "bought", "wallet-b"),
+            (3, "created", "creator-a"),
+        ]:
+            for provider in ("rpc-a", "rpc-b"):
+                events.append({
+                    "mint": "mint-a", "signature": f"sig-{event_index}",
+                    "event_index": event_index, "program_id": "pump",
+                    "actor_wallet": actor, "relation": relation,
+                    "provider_id": provider, "_provider_count": 2,
+                    "creator": "creator-a",
+                    "observed_at": entry_at - timedelta(seconds=10),
+                })
+        accepted, stats = filter_candidates_by_onchain_evidence([candidate], events)
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(accepted[0].unique_buyers_30s, 2)
+        self.assertEqual(accepted[0].provider_agreement_coverage_pct, D("100"))
+        self.assertEqual(stats["accepted_candidates"], 1)
+
+        uncorroborated = [dict(event, _provider_count=1) for event in events]
+        accepted, stats = filter_candidates_by_onchain_evidence([candidate], uncorroborated)
+        self.assertEqual(accepted, [])
+        self.assertEqual(stats["rejected_by_onchain_signal"], 1)
+
+        unknown_creator = [dict(event, creator=None) for event in events]
+        accepted, stats = filter_candidates_by_onchain_evidence([candidate], unknown_creator)
+        self.assertEqual(accepted, [])
+        self.assertEqual(stats["insufficient_onchain_evidence"], 1)
 
     def test_paper_balance_charges_both_sides_and_records_net_pnl(self):
         candidate = build_candidates(
