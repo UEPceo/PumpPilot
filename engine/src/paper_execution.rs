@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::adaptive::{AdaptiveDecision, PositionAction};
 use crate::strategy::{EntryAction, StrategyDecision, StrategyInput};
 use crate::edge_optimizer::SetupKey;
-use crate::strategy_runtime::{AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
+use crate::strategy_runtime::{apply_strategy_health_gate, AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
 use crate::indicator_intelligence::analyze as analyze_indicators;
 use crate::paper_ledger_client::PaperLedgerClient;
 
@@ -248,30 +248,8 @@ impl PaperBook {
         // Strategy-quality reports are computed continuously from reconciled closed trades.
         // Critical degradation blocks entries; degraded cohorts receive a 75% size reduction.
         let strategy_health = client.strategy_health_status(account_id).map_err(|error| error.to_string())?;
-        if matches!(request.decision.action,
-            crate::strategy::EntryAction::EnterPaper | crate::strategy::EntryAction::EnterPaperResearch) {
-            match strategy_health.as_str() {
-                "critical" => {
-                    request.decision.action = crate::strategy::EntryAction::Reject;
-                    request.decision.estimated_position_sol = 0.0;
-                    request.decision.research_mode = false;
-                    request.decision.reasons.push("strategy_health_critical_freezes_new_entries");
-                }
-                "degraded" => {
-                    request.decision.estimated_position_sol *= 0.25;
-                    request.decision.reasons.push("strategy_health_degraded_size_reduced_75pct");
-                    if !request.decision.estimated_position_sol.is_finite()
-                        || request.decision.estimated_position_sol <= 0.0 {
-                        request.decision.action = crate::strategy::EntryAction::Reject;
-                        request.decision.estimated_position_sol = 0.0;
-                        request.decision.research_mode = false;
-                        request.decision.reasons.push("strategy_health_size_adjustment_invalid");
-                    }
-                }
-                "healthy" | "insufficient_data" => {}
-                _ => return Err("unknown_strategy_health_state".into()),
-            }
-        }
+        request.decision = apply_strategy_health_gate(request.decision, &strategy_health)
+            .map_err(str::to_string)?;
         let trimmed = evidence_json.trim();
         if !trimmed.starts_with('{') || !trimmed.ends_with('}')
             || trimmed.contains("\"adaptive_edge\"")
