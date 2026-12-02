@@ -59,6 +59,31 @@ async def rpc_call(
     raise RuntimeError(last_error)
 
 
+def parse_signature_page(page: object) -> list[dict]:
+    if not isinstance(page, list):
+        raise RuntimeError("getSignaturesForAddress returned a non-array")
+    records = []
+    seen = set()
+    for item in page:
+        if not isinstance(item, dict):
+            raise RuntimeError("malformed_signature_record")
+        signature = item.get("signature")
+        slot = item.get("slot")
+        if not isinstance(signature, str) or not signature or not isinstance(slot, int) or slot < 0:
+            raise RuntimeError("malformed_signature_record")
+        if signature in seen:
+            raise RuntimeError("duplicate_signature_in_page")
+        seen.add(signature)
+        records.append(item)
+    return records
+
+
+def reached_provider_history_end(page_count: int, requested_limit: int) -> bool:
+    if requested_limit < 1 or page_count < 0 or page_count > requested_limit:
+        raise ValueError("invalid_signature_page_bounds")
+    return page_count < requested_limit
+
+
 async def load_cursor(pool: asyncpg.Pool, provider_id: str, program_id: str) -> dict:
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
@@ -111,18 +136,15 @@ async def scan_provider_program(
         if before:
             params[0]["before"] = before
         page = await rpc_call(session, provider, "getSignaturesForAddress", [program_id, params[0]])
-        if not isinstance(page, list):
-            raise RuntimeError("getSignaturesForAddress returned a non-array")
+        page = parse_signature_page(page)
         if not page:
             await save_cursor(pool, provider.provider_id, program_id, before, 0, True)
             complete = True
             break
         received_at = datetime.now(timezone.utc)
         for item in page:
-            if not isinstance(item, dict):
-                raise RuntimeError("malformed_signature_record")
-            signature = item.get("signature")
-            slot = item.get("slot")
+            signature = item["signature"]
+            slot = item["slot"]
             if not isinstance(signature, str) or not signature or not isinstance(slot, int):
                 raise RuntimeError("malformed_signature_record")
             # Failed transactions are retained as raw evidence and explicitly
@@ -143,7 +165,7 @@ async def scan_provider_program(
         if not isinstance(before, str) or not before:
             raise RuntimeError("missing_page_cursor_signature")
         pages += 1
-        reached_end = len(page) < requested_limit
+        reached_end = reached_provider_history_end(len(page), requested_limit)
         await save_cursor(pool, provider.provider_id, program_id, before, len(page), reached_end)
         if reached_end:
             complete = True
