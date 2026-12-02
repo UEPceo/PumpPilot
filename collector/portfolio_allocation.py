@@ -222,7 +222,6 @@ def evaluate_wallet(
     closed_trades: int,
     gross_returns: Iterable[float],
     all_in_cost_fractions: Iterable[float],
-    profit_factor: float,
     cohort: str,
     consistency_30d: float | None,
     consistency_90d: float | None,
@@ -241,9 +240,8 @@ def evaluate_wallet(
     lcb = _lcb95(net)
     if lcb is None or lcb <= 0:
         reasons.append("wallet_expectancy_lcb95_not_positive_after_cost_stress")
-    valid_pf = (isinstance(profit_factor, (int, float)) and not isinstance(profit_factor, bool)
-                and (isfinite(profit_factor) or profit_factor == float("inf")))
-    if not valid_pf or profit_factor < 1.40:
+    wallet_pf = _profit_factor(net)
+    if wallet_pf < 1.40:
         reasons.append("wallet_profit_factor_below_1_40")
     if cohort != "ConsistentlyProfitable":
         reasons.append("wallet_cohort_not_consistently_profitable")
@@ -255,7 +253,7 @@ def evaluate_wallet(
         "eligible": not reasons,
         "closed_trades": closed_trades,
         "expectancy_lcb95_net_stressed": lcb,
-        "profit_factor": "infinite" if profit_factor == float("inf") else profit_factor,
+        "profit_factor_net_stressed": "infinite" if wallet_pf == float("inf") else wallet_pf,
         "cohort": cohort,
         "consistency_30d": consistency_30d,
         "consistency_90d": consistency_90d,
