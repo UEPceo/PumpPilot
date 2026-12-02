@@ -225,21 +225,6 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
         writableDatabase.insertWithOnConflict("paper_accounts", null, values, SQLiteDatabase.CONFLICT_IGNORE)
     }
 
-    @Synchronized
-    fun upsertPaperPosition(position: PaperPosition) {
-        val values = ContentValues().apply {
-            put("position_id", position.positionId)
-            put("account_id", position.accountId)
-            put("token_mint", position.tokenMint)
-            put("quantity", position.quantity)
-            put("average_entry_price", position.averageEntryPrice)
-            put("status", position.status)
-            put("opened_at_ms", position.openedAtMs)
-            put("updated_at_ms", position.updatedAtMs)
-        }
-        writableDatabase.insertWithOnConflict("paper_positions", null, values, SQLiteDatabase.CONFLICT_REPLACE)
-    }
-
     /**
      * Applies a simulated fill and its balance/position effects in one SQLite transaction.
      * Returns false when fillId was already applied. This method never signs or broadcasts.
