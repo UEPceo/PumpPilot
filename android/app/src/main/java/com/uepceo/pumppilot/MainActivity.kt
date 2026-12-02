@@ -203,6 +203,8 @@ fun PumpPilotScreen() {
                     turnkeyWalletStatus = when (turnkey?.optString("status")) {
                         "connected" -> "Turnkey conectado · firma deshabilitada"
                         "not_configured" -> "Turnkey pendiente de configuración"
+                        "account_context_missing" -> "Turnkey: falta vincular la cuenta PumpPilot"
+                        "account_binding_mismatch" -> "Turnkey: wallet asociada a otra cuenta"
                         "signer_dependency_missing" -> "Falta dependencia del firmante"
                         "preflight_timeout" -> "Turnkey: tiempo de espera agotado"
                         "unavailable_or_key_mismatch" -> "Turnkey: wallet o credenciales no verificadas"
