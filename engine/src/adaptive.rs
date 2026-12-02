@@ -165,6 +165,7 @@ impl AdaptiveController {
                 .map(|v| v <= self.config.poor_expectancy_bps).unwrap_or(false);
 
         let regime = if critical {
+            if creator_selling { reasons.push("creator_wallet_selling_detected"); }
             reasons.push("critical_liquidity_or_price_deterioration");
             MarketRegime::Capitulation
         } else if distribution {
