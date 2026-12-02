@@ -381,6 +381,8 @@ async def run(args) -> int:
             raise ValueError("--since must include a timezone offset, for example 2026-12-01T00:00:00+00:00")
         since = since.astimezone(timezone.utc)
     rows = await fetch_snapshots(database_url, since, args.max_snapshots)
+    if len(rows) >= args.max_snapshots:
+        raise RuntimeError("market_snapshot_limit_reached; narrow --since or increase --max-snapshots to avoid a truncated replay")
     series = load_series(rows)
     dataset_digest = hashlib.sha256("\\n".join(
         f"{r['snapshot_id']}|{r['token_mint']}|{r['pair_address']}|{r['observed_at']}|{r['price_usd']}|{r['liquidity_usd']}" for r in rows
