@@ -393,6 +393,83 @@ async def wallet_balance_ledger(request: web.Request) -> web.Response:
 
 
 
+async def internal_ohlcv_candles(request: web.Request) -> web.Response:
+    """HMAC-authenticated OHLCV history for the private paper supervisor."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    mint = request.match_info.get("mint", "")
+    if not 32 <= len(mint) <= 64 or any(
+        char not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        for char in mint
+    ):
+        raise web.HTTPBadRequest(text="mint must be a base58 public key")
+    try:
+        limit = int(request.query.get("limit", "120"))
+    except ValueError:
+        raise web.HTTPBadRequest(text="invalid candle limit")
+    if not 35 <= limit <= 300:
+        raise web.HTTPBadRequest(text="candle limit must be between 35 and 300")
+    async with request.app[POOL_KEY].acquire() as conn:
+        pair = await conn.fetchrow(
+            """SELECT s.pair_address
+               FROM collector_market_snapshots s
+               WHERE s.token_mint=$1 AND s.target_is_base=TRUE
+                 AND s.price_usd>0 AND s.liquidity_usd>0
+                 AND s.observed_at >= now()-interval '30 minutes'
+               ORDER BY s.observed_at DESC,s.liquidity_usd DESC
+               LIMIT 1""",
+            mint,
+        )
+        if pair is None:
+            return web.json_response({
+                "source": "geckoterminal", "timeframe_seconds": 60,
+                "pair_address": None, "fresh": False, "reason": "no_recent_pair",
+                "candles": [],
+            })
+        rows = await conn.fetch(
+            """SELECT candle_opened_at,open_usd::text,high_usd::text,
+                      low_usd::text,close_usd::text,volume_usd::text,fetched_at
+               FROM collector_ohlcv_candles
+               WHERE token_mint=$1 AND pair_address=$2 AND timeframe_seconds=60
+                 AND candle_opened_at + interval '60 seconds' <= now()
+               ORDER BY candle_opened_at DESC LIMIT $3""",
+            mint, pair["pair_address"], limit,
+        )
+    ordered = list(reversed(rows))
+    gaps = [
+        (b["candle_opened_at"]-a["candle_opened_at"]).total_seconds()
+        for a,b in zip(ordered, ordered[1:])
+    ]
+    latest_age = (
+        (datetime.now(timezone.utc) - (ordered[-1]["candle_opened_at"] + timedelta(seconds=60))).total_seconds()
+        if ordered else None
+    )
+    gap_free = all(gap == 60 for gap in gaps)
+    fresh = bool(
+        len(ordered) >= 35 and latest_age is not None
+        and 0 <= latest_age <= 120 and gap_free
+    )
+    reason = None
+    if len(ordered) < 35:
+        reason = "insufficient_closed_candles"
+    elif latest_age is None or latest_age < 0 or latest_age > 120:
+        reason = "stale_candles"
+    elif not gap_free:
+        reason = "candle_gap"
+    return web.json_response({
+        "source": "geckoterminal", "timeframe_seconds": 60,
+        "pair_address": pair["pair_address"], "fresh": fresh,
+        "reason": reason, "latest_age_seconds": latest_age,
+        "max_gap_seconds": max(gaps, default=0),
+        "candles": [{
+            "opened_at": row["candle_opened_at"].isoformat(),
+            "open": row["open_usd"], "high": row["high_usd"],
+            "low": row["low_usd"], "close": row["close_usd"],
+            "volume": row["volume_usd"],
+        } for row in ordered],
+    })
+
+
 async def internal_market_context(request: web.Request) -> web.Response:
     """HMAC-authenticated, read-only market context for the paper supervisor."""
     raw = await request.read()
@@ -1350,6 +1427,7 @@ def create_app(
     app.router.add_get("/v1/wallet/balance-ledger", wallet_balance_ledger)
     app.router.add_get("/v1/market/flow", market_flow_observation)
     app.router.add_get("/internal/v1/market/{mint}/context", internal_market_context)
+    app.router.add_get("/internal/v1/market/{mint}/ohlcv", internal_ohlcv_candles)
     app.router.add_get("/v1/graph/stream", graph_stream)
     app.router.add_post("/internal/v1/paper/observation", internal_strategy_observation)
     app.router.add_post("/internal/v1/paper/entry", internal_paper_entry)
