@@ -1532,6 +1532,54 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
     })
 
 
+async def internal_paper_trade_scores(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+        offset = int(request.query.get("offset", "0"))
+        limit = int(request.query.get("limit", "500"))
+        if offset < 0 or not 1 <= limit <= 1000:
+            raise ValueError()
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_trade_score_pagination")
+    async with request.app[POOL_KEY].acquire() as conn:
+        account = await conn.fetchval(
+            "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        rows = await conn.fetch(
+            """SELECT position_id,net_pnl_sol::text,entry_notional_sol::text,
+                      net_return_fraction::text,profit_score,grade,scoring_version,
+                      onchain_evidence,(EXTRACT(EPOCH FROM closed_at)*1000)::BIGINT AS closed_at_ms
+               FROM paper_trade_scores WHERE account_id=$1
+               ORDER BY closed_at,position_id OFFSET $2 LIMIT $3""",
+            account_id, offset, limit,
+        )
+        total = await conn.fetchval(
+            "SELECT count(*) FROM paper_trade_scores WHERE account_id=$1", account_id
+        )
+    return web.json_response({
+        "reconciliation": "passed",
+        "source": "postgresql_reconciled_paper_trade_scores",
+        "scoring_version": "profit-score-v1",
+        "offset": offset, "limit": limit, "total": total,
+        "has_more": offset + len(rows) < total,
+        "scores": [{
+            "position_id": row["position_id"],
+            "net_pnl_sol": row["net_pnl_sol"],
+            "entry_notional_sol": row["entry_notional_sol"],
+            "net_return_fraction": row["net_return_fraction"],
+            "profit_score": row["profit_score"],
+            "grade": row["grade"],
+            "scoring_version": row["scoring_version"],
+            "onchain_evidence": row["onchain_evidence"],
+            "closed_at_ms": row["closed_at_ms"],
+        } for row in rows],
+    })
+
+
 async def create_lab_session(request: web.Request) -> web.Response:
     claims = await authenticate(request, "lab:write")
     body = await _body(request)
@@ -1756,6 +1804,7 @@ def create_app(
     app.router.add_post("/internal/v1/paper/exit", internal_paper_exit)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/snapshot", internal_paper_account_snapshot)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/edge-history", internal_paper_edge_history)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/trade-scores", internal_paper_trade_scores)
     app.router.add_post("/internal/v1/paper/position-directive", internal_paper_position_directive)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/controller-state", internal_paper_controller_state)
     app.router.add_post("/internal/v1/paper/controller-state", internal_paper_controller_state_update)
