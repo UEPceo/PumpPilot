@@ -113,7 +113,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         path = f"/internal/v1/market/{mint}/ohlcv?limit=120"
         denied = await self.client.get(path)
         self.assertEqual(denied.status, 401)
-        response = await self.client.get(path, headers=self.signed_headers("GET", path))
+        response = await self.client.get(path, headers=self.signed_headers("GET", path.split("?")[0]))
         self.assertEqual(response.status, 200)
         payload = await response.json()
         self.assertEqual(payload["source"], "geckoterminal")
