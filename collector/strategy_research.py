@@ -293,7 +293,7 @@ def run_walk_forward(series: dict, events: list[dict], *,
         "dataset_start": dataset_start.isoformat(),
         "dataset_end": dataset_end.isoformat(),
         "strategy_grid_size": len(specs),
-        "training_minimum_trades": min_train_trades,
+        "training_minimum_trades": min_train_trades,\n        "maximum_snapshot_gap_seconds": max_gap_seconds,
         "selection_rules": {
             "minimum_training_profit_factor": "1.2",
             "minimum_training_expectancy_lower_bound": ">0",
