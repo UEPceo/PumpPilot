@@ -45,6 +45,9 @@ fun LocalRuntimePanel() {
         initial = RuntimeSnapshot(LocalRuntimeStore.STOPPED, 0L, "Estado local listo"),
     )
     val recentEvents by repository.observeRecentEvents(limit = 20).collectAsState(initial = emptyList())
+    val memorySummary by repository.observeMemorySummary().collectAsState(
+        initial = RuntimeMemorySummary(0, 0, 0, 0, 0),
+    )
     DisposableEffect(repository) { onDispose { repository.close() } }
 
     Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = RuntimePanel)) {
@@ -112,6 +115,23 @@ fun LocalRuntimePanel() {
                 color = RuntimeMuted,
             )
             Text(NativeEngine.status(), color = if (NativeEngine.status().startsWith("Motor Rust JNI cargado")) RuntimeCyan else RuntimeMuted)
+        }
+    }
+    Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = RuntimePanel)) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("MEMORIA LOCAL · DATOS PERSISTENTES", color = RuntimeCyan)
+            Text(
+                "Aprendizajes: ${memorySummary.learnedRecords} · Decisiones: ${memorySummary.decisions}",
+                color = Color.White,
+            )
+            Text(
+                "Eventos: ${memorySummary.observedEvents} · Paper fills: ${memorySummary.paperFills} · Posiciones abiertas: ${memorySummary.openPositions}",
+                color = RuntimeMuted,
+            )
+            Text(
+                "Estos registros permanecen en el dispositivo. Para sobrevivir a una desinstalación, exporta la copia cifrada en el panel inferior.",
+                color = RuntimeMuted,
+            )
         }
     }
     if (recentEvents.isNotEmpty()) {
