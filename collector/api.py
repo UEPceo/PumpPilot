@@ -707,20 +707,19 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
     except (ValueError, TypeError):
         raise web.HTTPBadRequest(text="invalid_edge_history_pagination")
     pool = request.app[POOL_KEY]
-    # Do not expose a partially reconciled history. Verify the complete fill ledger first.
-    try:
-        await recover_account_snapshot(pool, account_id)
-    except PaperAccountUnavailable:
-        raise web.HTTPNotFound(text="paper_account_not_found")
-    except PaperLedgerCorruption:
-        raise web.HTTPConflict(text="paper_ledger_reconciliation_failed")
+    pool = request.app[POOL_KEY]
     async with pool.acquire() as conn:
+        account = await conn.fetchval(
+            "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
         rows = await conn.fetch(
-            """SELECT position_id,regime,setup,net_return_fraction,
+            """SELECT outcome_id,position_id,regime,setup,net_return_fraction,
                       (EXTRACT(EPOCH FROM closed_at)*1000)::BIGINT AS closed_at_ms
                FROM paper_edge_outcomes
                WHERE account_id=$1
-               ORDER BY closed_at,position_id
+               ORDER BY outcome_id
                OFFSET $2 LIMIT $3""",
             account_id, offset, limit,
         )
@@ -735,6 +734,7 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
         "total": total,
         "has_more": offset + len(rows) < total,
         "outcomes": [{
+            "outcome_id": row["outcome_id"],
             "position_id": row["position_id"],
             "regime": row["regime"],
             "setup": row["setup"],
