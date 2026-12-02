@@ -486,12 +486,12 @@ mod tests {
 
     #[test]
     fn strategy_health_does_not_change_watch_and_rejects_unknown_status() {
-        let decision = paper_decision();
-        let watch = apply_strategy_health_gate(decision.clone(), "degraded").unwrap();
-        assert_eq!(watch.action, decision.action);
-        assert!(apply_strategy_health_gate(decision, "unknown").is_ok());
-        let mut entry = paper_decision();
-        entry.action = EntryAction::EnterPaper;
+        let mut watch_decision = paper_decision();
+        watch_decision.action = EntryAction::Watch;
+        let watch = apply_strategy_health_gate(watch_decision.clone(), "degraded").unwrap();
+        assert_eq!(watch.action, EntryAction::Watch);
+        assert_eq!(watch.estimated_position_sol, watch_decision.estimated_position_sol);
+        let entry = paper_decision();
         assert_eq!(apply_strategy_health_gate(entry, "unknown"), Err("unknown_strategy_health_state"));
     }
 
