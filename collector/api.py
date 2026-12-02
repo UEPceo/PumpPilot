@@ -1532,6 +1532,43 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
     })
 
 
+async def internal_strategy_health(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_strategy_health_account")
+    async with request.app[POOL_KEY].acquire() as conn:
+        account = await conn.fetchrow(
+            """SELECT strategy_health_status,strategy_health_updated_at,
+                      strategy_health_reason,entries_frozen
+               FROM paper_accounts WHERE account_id=$1""",
+            account_id,
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        report = await conn.fetchrow(
+            """SELECT status,recent_trade_count,baseline_trade_count,
+                      recent_mean_return::text,baseline_mean_return::text,
+                      recent_profit_factor::text,baseline_profit_factor::text,
+                      recent_win_rate::text,recent_mean_profit_score::text,
+                      recent_max_drawdown::text,recommended_action,reasons,
+                      (EXTRACT(EPOCH FROM evaluated_at)*1000)::BIGINT AS evaluated_at_ms
+               FROM paper_strategy_health_reports
+               WHERE account_id=$1 ORDER BY evaluated_at DESC,report_id DESC LIMIT 1""",
+            account_id,
+        )
+    return web.json_response({
+        "account_id": str(account_id),
+        "status": account["strategy_health_status"],
+        "entries_frozen": account["entries_frozen"],
+        "updated_at": _json_time(account["strategy_health_updated_at"]),
+        "reason": account["strategy_health_reason"],
+        "report": dict(report) if report else None,
+    })
+
+
 async def internal_paper_trade_scores(request: web.Request) -> web.Response:
     raw = await request.read()
     await authenticate_internal_paper(request, raw)
@@ -1805,6 +1842,7 @@ def create_app(
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/snapshot", internal_paper_account_snapshot)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/edge-history", internal_paper_edge_history)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/trade-scores", internal_paper_trade_scores)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/strategy-health", internal_strategy_health)
     app.router.add_post("/internal/v1/paper/position-directive", internal_paper_position_directive)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/controller-state", internal_paper_controller_state)
     app.router.add_post("/internal/v1/paper/controller-state", internal_paper_controller_state_update)
