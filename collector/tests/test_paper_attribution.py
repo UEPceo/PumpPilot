@@ -37,7 +37,7 @@ class PaperAttributionTests(unittest.TestCase):
         self.assertEqual(report["summary"]["realized_net_pnl_sol"], "-0.02")
         self.assertEqual(report["summary"]["fees_sol"], "0.002")
         self.assertEqual(report["summary"]["closed_position_pnl_reconciliation_failures"], 0)
-        self.assertEqual(report["trades"][0]["loss_cause"], "unclassified_exit_reason_not_persisted")
+        self.assertEqual(report["trades"][0]["loss_attribution_status"], "unclassified_exit_reason_not_persisted")
 
     def test_mismatch_is_reported_not_silently_reconciled(self):
         positions = [{
