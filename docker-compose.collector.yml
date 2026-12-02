@@ -50,3 +50,18 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+
+  lab:
+    profiles: ["lab"]
+    build:
+      context: .
+      dockerfile: engine/Dockerfile.lab
+    restart: unless-stopped
+    command: ["--interval-seconds", "${LAB_INTERVAL_SECONDS:-60}"]
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
