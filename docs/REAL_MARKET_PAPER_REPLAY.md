@@ -4,7 +4,7 @@
 
 `collector.market_replay` replays only timestamped rows already persisted in `collector_market_snapshots`. It never generates synthetic market returns. It uses a fictitious USD account and creates paper round trips from observed DEX Screener base-token prices.
 
-This is an indicative market-snapshot experiment, not an OHLCV backtest or a replay of executable Solana swaps. DEX Screener pair liquidity is not executable depth. The slippage estimate is a conservative configurable model, not a quote. The replay has no signer, no wallet, no transaction submission and no live orders.
+This is an indicative market-snapshot experiment, not an OHLCV backtest or a replay of executable Solana swaps. DEX Screener pair liquidity is not executable depth. The slippage estimate is a conservative configurable model, not a quote. Reported drawdown is measured at realized close events and does not include intra-trade mark-to-market drawdown because the current replay does not have a continuous executable price path. The replay has no signer, no wallet, no transaction submission and no live orders.
 
 ## Sampling and baseline strategy
 
@@ -72,4 +72,4 @@ This on-chain gate is an explicit research filter in the Python replay. It is no
 
 ## Interpretation
 
-A positive result is only a hypothesis. The next validation must use untouched out-of-sample periods, include delisted/dead tokens and stale-data gaps, compare against a no-trade baseline, stress fees/slippage and liquidity, and verify robustness across providers and market regimes. The current snapshot source does not provide complete historical candles or size-specific executable exit quotes.
+A positive result is only a hypothesis. The replay assumes fills at observed snapshot prices adjusted by modeled slippage; it does not simulate failed swaps, confirmation delays, MEV, sandwich attacks, or the path of prices between snapshots. Its close-to-close drawdown can understate intratrade risk. The next validation must use untouched out-of-sample periods, include delisted/dead tokens and stale-data gaps, compare against a no-trade baseline, stress fees/slippage and liquidity, and verify robustness across providers and market regimes. The current snapshot source does not provide complete historical candles or size-specific executable exit quotes.
