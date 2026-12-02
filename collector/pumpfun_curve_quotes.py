@@ -96,17 +96,19 @@ def quote_curve_round_trip(state: CurveState, quote_lamports: int) -> dict[str, 
     # Conservative integer rounding; gross constant-product math only.
     new_vq = vq + quote_lamports
     new_vt = (k + new_vq - 1) // new_vq
-    tokens_out = min(vt - new_vt, state.real_token_reserves)
-    if tokens_out <= 0:
+    tokens_out = vt - new_vt
+    if tokens_out <= 0 or tokens_out > state.real_token_reserves:
         raise ValueError("pump_curve_insufficient_real_token_reserves")
-    sell_new_vt = vt - tokens_out
-    sell_new_vq = (k + sell_new_vt - 1) // sell_new_vt
-    gross_sell_lamports = max(0, vq - sell_new_vq)
+    # Quote the sell against the post-buy reserves, not the pre-buy snapshot.
+    post_buy_spot = Decimal(new_vq) / Decimal(new_vt)
+    post_sell_vt = new_vt + tokens_out
+    post_sell_vq = (k + post_sell_vt - 1) // post_sell_vt
+    gross_sell_lamports = max(0, new_vq - post_sell_vq)
     spot_lamports_per_token_raw = Decimal(vq) / Decimal(vt)
     buy_effective = Decimal(quote_lamports) / Decimal(tokens_out)
     sell_effective = Decimal(gross_sell_lamports) / Decimal(tokens_out)
     buy_impact_pct = max(Decimal(0), (buy_effective / spot_lamports_per_token_raw - 1) * 100)
-    sell_impact_pct = max(Decimal(0), (1 - sell_effective / spot_lamports_per_token_raw) * 100)
+    sell_impact_pct = max(Decimal(0), (1 - sell_effective / post_buy_spot) * 100)
     return {
         "quote_size_lamports": quote_lamports,
         "buy_tokens_raw_gross": tokens_out,

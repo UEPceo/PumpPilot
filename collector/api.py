@@ -1818,14 +1818,26 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text="invalid_candidate_queue_limit")
     async with request.app[POOL_KEY].acquire() as conn:
         rows = await conn.fetch(
-            """SELECT mint,candidate_state,preselection_score,dual_provider_flow_events,
-                      unique_buyers_5m,unique_sellers_5m,candles_1m_count,
-                      market_data_age_ms,missing_evidence,readiness_evidence,
-                      strategy_input_ready,entry_authorized,
-                      (EXTRACT(EPOCH FROM last_seen_at)*1000)::BIGINT AS last_seen_at_ms
-               FROM paper_candidate_queue
-               WHERE candidate_state<>'expired'
-               ORDER BY preselection_score DESC,last_seen_at DESC LIMIT $1""",
+            """SELECT c.mint,c.candidate_state,c.preselection_score,c.dual_provider_flow_events,
+                      c.unique_buyers_5m,c.unique_sellers_5m,c.candles_1m_count,
+                      c.market_data_age_ms,c.missing_evidence,c.readiness_evidence,
+                      c.strategy_input_ready,c.entry_authorized,
+                      (EXTRACT(EPOCH FROM c.last_seen_at)*1000)::BIGINT AS last_seen_at_ms,
+                      q.curve_address,q.slot AS curve_slot,q.quote_size_lamports,
+                      q.buy_tokens_raw_gross::text AS buy_tokens_raw_gross,
+                      q.sell_quote_lamports_gross::text AS sell_quote_lamports_gross,
+                      q.buy_impact_pct_gross::text AS buy_impact_pct_gross,
+                      q.sell_impact_pct_gross::text AS sell_impact_pct_gross,
+                      q.provider_quorum AS curve_provider_quorum,
+                      q.fee_schedule_complete,q.execution_ready AS curve_execution_ready,
+                      (EXTRACT(EPOCH FROM q.observed_at)*1000)::BIGINT AS curve_observed_at_ms
+               FROM paper_candidate_queue c
+               LEFT JOIN LATERAL (
+                 SELECT * FROM pumpfun_curve_quotes WHERE mint=c.mint
+                 ORDER BY observed_at DESC,quote_id DESC LIMIT 1
+               ) q ON TRUE
+               WHERE c.candidate_state<>'expired'
+               ORDER BY c.preselection_score DESC,c.last_seen_at DESC LIMIT $1""",
             limit,
         )
         counts = await conn.fetchrow(
@@ -1851,6 +1863,20 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
             "strategy_input_ready": row["strategy_input_ready"],
             "entry_authorized": row["entry_authorized"],
             "last_seen_at_ms": row["last_seen_at_ms"],
+            "pumpfun_curve_quote": ({
+                "source": "pumpfun_bonding_curve_onchain_rpc",
+                "curve_address": row["curve_address"],
+                "slot": row["curve_slot"],
+                "quote_size_lamports": row["quote_size_lamports"],
+                "buy_tokens_raw_gross": row["buy_tokens_raw_gross"],
+                "sell_quote_lamports_gross": row["sell_quote_lamports_gross"],
+                "buy_impact_pct_gross": row["buy_impact_pct_gross"],
+                "sell_impact_pct_gross": row["sell_impact_pct_gross"],
+                "provider_quorum": row["curve_provider_quorum"],
+                "fee_schedule_complete": row["fee_schedule_complete"],
+                "execution_ready": row["curve_execution_ready"],
+                "observed_at_ms": row["curve_observed_at_ms"],
+            } if row["curve_address"] else None),
         } for row in rows],
     })
 

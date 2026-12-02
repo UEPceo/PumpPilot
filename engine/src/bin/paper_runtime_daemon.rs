@@ -166,18 +166,21 @@ fn process_candidate_preselection(
         let missing_evidence = json_raw_value(object, "missing_evidence")
             .filter(|value| value.starts_with('[') && value.ends_with(']'))
             .ok_or("candidate_missing_evidence_gaps")?;
+        let pumpfun_curve_quote = json_raw_value(object, "pumpfun_curve_quote")
+            .filter(|value| value.starts_with('{') && value.ends_with('}'))
+            .unwrap_or("null");
         if json_field(object, "strategy_input_ready") != Some("false")
             || json_field(object, "entry_authorized") != Some("false") {
             return Err("candidate_authorization_invariant_violation".into());
         }
-        let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence);
+        let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote);
         let fingerprint_hash = fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
             (hash ^ byte as u64).wrapping_mul(0x100000001b3)
         });
         let observation_id = format!("preselect-{:016x}", fingerprint_hash);
         client.record_candidate_preselection_watch(
             account_id, mint, &observation_id, state, score, flow, buyers, sellers,
-            candles, age, readiness_evidence, missing_evidence, now_ms(),
+            candles, age, readiness_evidence, missing_evidence, pumpfun_curve_quote, now_ms(),
         ).map_err(|e| format!("candidate_watch_persist:{e}"))?;
         persisted += 1;
     }

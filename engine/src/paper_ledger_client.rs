@@ -357,7 +357,7 @@ impl PaperLedgerClient {
         candidate_state: &str, preselection_score: u8, dual_provider_flow_events: u32,
         unique_buyers_5m: u32, unique_sellers_5m: u32, candles_1m_count: u32,
         market_data_age_ms: Option<u64>, readiness_evidence_json: &str,
-        missing_evidence_json: &str, observed_at_ms: u64,
+        missing_evidence_json: &str, pumpfun_curve_quote_json: &str, observed_at_ms: u64,
     ) -> Result<(), PaperLedgerClientError> {
         let valid_mint = (32..=64).contains(&mint.len()) && mint.bytes().all(
             |b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'I' | b'O' | b'l')
@@ -367,7 +367,8 @@ impl PaperLedgerClient {
             || !["awaiting_evidence", "awaiting_engine_input", "blocked"].contains(&candidate_state)
             || preselection_score > 100 || observed_at_ms == 0
             || !is_json_object(readiness_evidence_json)
-            || !is_json_array(missing_evidence_json) {
+            || !is_json_array(missing_evidence_json)
+            || !(pumpfun_curve_quote_json == "null" || is_json_object(pumpfun_curve_quote_json)) {
             return Err(PaperLedgerClientError("invalid candidate preselection observation".into()));
         }
         let age = market_data_age_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into());

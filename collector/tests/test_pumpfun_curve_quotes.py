@@ -47,6 +47,7 @@ class PumpFunCurveQuoteTests(unittest.TestCase):
         self.assertGreater(quote["sell_quote_lamports_gross"], 0)
         self.assertGreater(float(quote["buy_impact_pct_gross"]), 0)
         self.assertIn("round_trip_gross_return_pct", quote)
+        self.assertLessEqual(abs(float(quote["round_trip_gross_return_pct"])), 0.00001)
 
     def test_rejects_graduated_and_non_sol_curve(self):
         state = CurveState(MINT, "Curve111", 123, 1_000_000, 30_000, 800_000,
