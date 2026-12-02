@@ -60,13 +60,6 @@ class LocalRuntimeService : Service() {
         return START_NOT_STICKY
     }
 
-    override fun onTaskRemoved(rootIntent: Intent?) {
-        store.setState(LocalRuntimeStore.PAUSED, "App task removed; manual restart required")
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
-        super.onTaskRemoved(rootIntent)
-    }
-
     override fun onDestroy() {
         runCatching {
             if (store.readState().status == LocalRuntimeStore.ACTIVE) {
@@ -106,11 +99,21 @@ class LocalRuntimeService : Service() {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
+        val pauseIntent = PendingIntent.getService(
+            this, 1, Intent(this, LocalRuntimeService::class.java).setAction(ACTION_PAUSE),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stopIntent = PendingIntent.getService(
+            this, 2, Intent(this, LocalRuntimeService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         return builder
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentTitle("PumpPilot · runtime local")
             .setContentText("Contenedor activo · feed y motor aún no conectados")
             .setContentIntent(openApp)
+            .addAction(android.R.drawable.ic_media_pause, "Pausar", pauseIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Detener", stopIntent)
             .setOngoing(true)
             .setCategory(Notification.CATEGORY_SERVICE)
             .build()
