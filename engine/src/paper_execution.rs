@@ -167,7 +167,7 @@ impl PaperBook {
             .ok_or("position_not_found")?.requested_reduction_bps;
         if basis_points == 0 { return Err("no_reduction_requested"); }
         let request = PaperCloseRequest {
-            idempotency_key, position_id: position_id.to_string(),
+            idempotency_key: idempotency_key.clone(), position_id: position_id.to_string(),
             exit_quote_price, quote_age_ms, quote_fresh,
             close_fraction: basis_points as f64 / 10_000.0,
             fee_fraction, slippage_fraction,
