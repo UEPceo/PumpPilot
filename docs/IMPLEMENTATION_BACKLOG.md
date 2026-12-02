@@ -117,3 +117,5 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [x] Add paper open/close smoke scenario to both headless virtual lab and persistent lab daemon.
 - [ ] Persist paper orders, fills, positions, idempotency keys and realized lot accounting in PostgreSQL before connecting to collector runtime.
 - [ ] Add crash/restart recovery, concurrent request serialization and replay reconciliation for the persistent paper book.
+
+- [x] Quantify the percentage of decoded balance events matched by both independent providers; strategy entry requires 100% observed-event agreement and zero mismatches.
