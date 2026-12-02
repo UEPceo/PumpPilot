@@ -234,7 +234,7 @@ pub fn evaluate_entry(x: &StrategyInput) -> StrategyDecision {
     StrategyDecision {
         action,
         score: score.clamp(0, 100) as u8,
-        estimated_position_sol: if action == EntryAction::EnterPaper { size } else { 0.0 },
+        estimated_position_sol: if matches!(action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch) { size } else { 0.0 },
         pattern,
         reasons,
         stages_passed: stages,
