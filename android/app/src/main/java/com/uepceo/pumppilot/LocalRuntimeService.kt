@@ -122,7 +122,7 @@ class LocalRuntimeService : Service() {
         )
         return builder.setSmallIcon(android.R.drawable.ic_media_play)
             .setContentTitle("PumpPilot · feed local")
-            .setContentText("Pump.fun · Solana · solo lectura")
+            .setContentText("Pump.fun / PumpSwap · Solana · solo lectura")
             .setContentIntent(openApp)
             .addAction(android.R.drawable.ic_media_pause, "Pausar", pauseIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Detener", stopIntent)
