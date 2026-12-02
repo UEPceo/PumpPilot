@@ -324,6 +324,11 @@ async def record_exit(
                     position_id,
                 )
                 metadata = learning["adaptive_edge"] if learning else None
+                if isinstance(metadata, str):
+                    try:
+                        metadata = json.loads(metadata)
+                    except (ValueError, TypeError):
+                        raise ValueError("adaptive_edge_metadata_invalid") from None
                 if isinstance(metadata, dict):
                     regime = metadata.get("regime")
                     setup = metadata.get("setup")
