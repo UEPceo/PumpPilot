@@ -75,7 +75,13 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
     await authenticate(request, "strategy:read")
     async with request.app[POOL_KEY].acquire() as conn:
         account = await conn.fetchrow(
-            """SELECT account_id,strategy_health_status,strategy_health_reason,
+            """SELECT account_id,
+                      CASE WHEN strategy_health_updated_at IS NULL
+                                  OR strategy_health_updated_at < now()-interval '120 seconds'
+                             THEN 'degraded' ELSE strategy_health_status END AS strategy_health_status,
+                      CASE WHEN strategy_health_updated_at IS NULL
+                                  OR strategy_health_updated_at < now()-interval '120 seconds'
+                             THEN 'strategy_health_monitor_stale' ELSE strategy_health_reason END AS strategy_health_reason,
                       strategy_health_updated_at,entries_frozen
                FROM paper_accounts ORDER BY created_at DESC LIMIT 1"""
         )
@@ -1733,8 +1739,14 @@ async def internal_strategy_health(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text="invalid_strategy_health_account")
     async with request.app[POOL_KEY].acquire() as conn:
         account = await conn.fetchrow(
-            """SELECT strategy_health_status,strategy_health_updated_at,
-                      strategy_health_reason,entries_frozen
+            """SELECT CASE WHEN strategy_health_updated_at IS NULL
+                                  OR strategy_health_updated_at < now()-interval '120 seconds'
+                             THEN 'degraded' ELSE strategy_health_status END AS strategy_health_status,
+                      strategy_health_updated_at,
+                      CASE WHEN strategy_health_updated_at IS NULL
+                                  OR strategy_health_updated_at < now()-interval '120 seconds'
+                             THEN 'strategy_health_monitor_stale' ELSE strategy_health_reason END AS strategy_health_reason,
+                      entries_frozen
                FROM paper_accounts WHERE account_id=$1""",
             account_id,
         )
