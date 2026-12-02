@@ -130,6 +130,15 @@ impl AdaptiveNetEdgeRuntime {
 
     pub fn evaluate_entry(&self, input: &StrategyInput, key: SetupKey) -> StrategyDecision {
         let mut decision = evaluate_entry_with_edge(input, key, &self.learner);
+        if let Some(score) = self.learner.assess(key).mean_profit_score {
+            if score >= 60.0 {
+                decision.reasons.push("historical_profit_score_positive");
+            } else if score <= 40.0 {
+                decision.reasons.push("historical_profit_score_negative");
+            } else {
+                decision.reasons.push("historical_profit_score_neutral");
+            }
+        }
         if !matches!(decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch) {
             return decision;
         }
