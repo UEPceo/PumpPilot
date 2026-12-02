@@ -117,14 +117,14 @@ fn persist_and_apply_market_directives(
         let candles = history.candles.iter().map(|(_, candle)| *candle).collect::<Vec<_>>();
         let indicator_analysis = if history.fresh { analyze_indicators(&candles) } else { None };
         let indicator_data_fresh = indicator_analysis.is_some();
-        let indicator_alignment = indicator_analysis.map(|analysis| match analysis.alignment {
+        let indicator_alignment = indicator_analysis.as_ref().map(|analysis| match analysis.alignment {
             IndicatorAlignment::Bullish => 0,
             IndicatorAlignment::Mixed => 1,
             IndicatorAlignment::Bearish => 2,
         });
-        let indicator_conflict_ratio = indicator_analysis.map(|analysis| analysis.conflict_ratio);
-        let indicator_trend_strength = indicator_analysis.map(|analysis| analysis.trend_strength);
-        let volatility_ratio = indicator_analysis.map(|analysis| analysis.volatility_ratio);
+        let indicator_conflict_ratio = indicator_analysis.as_ref().map(|analysis| analysis.conflict_ratio);
+        let indicator_trend_strength = indicator_analysis.as_ref().map(|analysis| analysis.trend_strength);
+        let volatility_ratio = indicator_analysis.as_ref().map(|analysis| analysis.volatility_ratio);
         let observation = RegimeObservation {
             feed_healthy: context.feed_healthy && context.market_data_fresh,
             sell_quote_fresh: false, liquidity_drop_pct: context.liquidity_drop_pct,
