@@ -61,6 +61,8 @@ def _create_creator_argument(instruction_data: bytes, definition: dict[str, Any]
     creator = instruction_data[offset:offset + 32]
     if len(creator) != 32:
         raise ValueError("truncated creator public key")
+    if offset + 32 != len(instruction_data):
+        raise ValueError("unexpected trailing create instruction bytes")
     return b58encode(creator)
 
 
@@ -96,8 +98,8 @@ def _account_keys(transaction: dict[str, Any]) -> list[str]:
     return keys
 
 
-def _instructions(transaction: dict[str, Any]):
-    """Flatten outer and CPI instructions in execution order."""
+def _instructions_with_context(transaction: dict[str, Any]):
+    """Yield instructions with their outer/inner location and execution stack depth."""
     result = transaction.get("result") or transaction
     tx = result.get("transaction") or {}
     message = tx.get("message") or {}
@@ -109,18 +111,27 @@ def _instructions(transaction: dict[str, Any]):
     }
     ordinal = 0
     for outer_index, instruction in enumerate(message.get("instructions") or []):
-        yield ordinal, instruction
+        stack_height = instruction.get("stackHeight")
+        yield ordinal, instruction, outer_index, None, stack_height if isinstance(stack_height, int) and stack_height >= 0 else None
         ordinal += 1
-        for inner in inner_by_outer.get(outer_index, []):
-            yield ordinal, inner
+        for inner_index, inner in enumerate(inner_by_outer.get(outer_index, [])):
+            stack_height = inner.get("stackHeight")
+            yield ordinal, inner, outer_index, inner_index, stack_height if isinstance(stack_height, int) and stack_height >= 0 else None
             ordinal += 1
 
 
-def decode_transaction(transaction: dict[str, Any], registry: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-    """Return only supported Pump create/buy/sell instructions with IDL-named accounts.
+def _instructions(transaction: dict[str, Any]):
+    """Backward-compatible flattened instruction iterator in execution order."""
+    for ordinal, instruction, _, _, _ in _instructions_with_context(transaction):
+        yield ordinal, instruction
 
-    Unknown discriminators, parsed instructions without raw data, and incomplete account
-    lists are intentionally ignored. Their original transaction remains in raw storage.
+
+def decode_transaction(transaction: dict[str, Any], registry: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return supported Pump instructions with exact instruction and invocation provenance.
+
+    This decodes instruction identity and account roles only. Instruction arguments are not
+    treated as executed swap amounts. Unknown layouts, failed transactions, parsed
+    instructions without raw data, and incomplete account lists are intentionally ignored.
     """
     result = transaction.get("result") or transaction
     meta = result.get("meta") or {}
@@ -128,11 +139,11 @@ def decode_transaction(transaction: dict[str, Any], registry: dict[str, dict[str
         return []
     keys = _account_keys(transaction)
     events = []
-    for event_index, instruction in _instructions(transaction):
+    for event_index, instruction, outer_index, inner_index, stack_height in _instructions_with_context(transaction):
         program_id = instruction.get("programId")
         if not program_id:
             program_index = instruction.get("programIdIndex")
-            if not isinstance(program_index, int) or program_index >= len(keys):
+            if not isinstance(program_index, int) or program_index < 0 or program_index >= len(keys):
                 continue
             program_id = keys[program_index]
         data = instruction.get("data")
@@ -175,6 +186,10 @@ def decode_transaction(transaction: dict[str, Any], registry: dict[str, dict[str
             continue
         events.append({
             "event_index": event_index,
+            "outer_instruction_index": outer_index,
+            "inner_instruction_index": inner_index,
+            "stack_height": stack_height,
+            "instruction_data_hex": raw.hex(),
             "program_id": program_id,
             "instruction_name": name,
             "relation": relation,
