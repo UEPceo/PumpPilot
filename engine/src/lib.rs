@@ -63,6 +63,7 @@ pub mod strategy;
 pub mod strategy_lab;
 pub mod paper_execution;
 pub mod paper_ledger_client;
+pub mod paper_snapshot;
 pub mod adaptive_lab;
 pub mod market;
 pub mod launch_features;
