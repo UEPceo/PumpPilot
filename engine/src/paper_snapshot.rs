@@ -150,6 +150,7 @@ fn number(map: &HashMap<String, Value>, key: &str) -> Result<f64, String> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaperEdgeHistoryPage {
     pub outcomes: Vec<crate::edge_optimizer::ClosedTradeOutcome>,
+    pub indicator_samples: Vec<crate::indicator_intelligence::IndicatorTrainingSample>,
     pub offset: usize,
     pub total: usize,
     pub has_more: bool,
@@ -281,6 +282,7 @@ pub fn parse_edge_history_page(input: &str) -> Result<PaperEdgeHistoryPage, Stri
     let total = integer("total")?;
     let has_more = boolean(root, "has_more")?;
     let mut outcomes = Vec::new();
+    let mut indicator_samples = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for value in array(field(root, "outcomes")?)? {
         let row = object(value)?;
@@ -300,18 +302,47 @@ pub fn parse_edge_history_page(input: &str) -> Result<PaperEdgeHistoryPage, Stri
         if position_id.is_empty() || position_id.len() > 128 || !seen.insert(position_id.clone()) {
             return Err("duplicate_or_invalid_edge_history_position".into());
         }
+        let key = crate::edge_optimizer::SetupKey { regime: regime as u8, setup: setup as u16 };
+        if let Some(features_value) = row.get("indicator_features") {
+            match features_value {
+                Value::Null => {}
+                Value::Object(features) => {
+                    if number(features, "version")? != 1.0 {
+                        return Err("unsupported_indicator_feature_version".into());
+                    }
+                    let raw_values = array(field(features, "values")?)?;
+                    if raw_values.len() != crate::indicator_intelligence::FEATURE_COUNT {
+                        return Err("invalid_indicator_feature_count".into());
+                    }
+                    let mut values = [0.0; crate::indicator_intelligence::FEATURE_COUNT];
+                    for (index, raw) in raw_values.iter().enumerate() {
+                        let value = match raw {
+                            Value::Number(v) | Value::String(v) => v.parse::<f64>()
+                                .map_err(|_| "invalid_indicator_feature_number")?,
+                            _ => return Err("invalid_indicator_feature_type".into()),
+                        };
+                        if !value.is_finite() || !(-1.0..=1.0).contains(&value) {
+                            return Err("indicator_feature_out_of_range".into());
+                        }
+                        values[index] = value;
+                    }
+                    indicator_samples.push(crate::indicator_intelligence::IndicatorTrainingSample {
+                        key, position_id: position_id.clone(), values,
+                        net_return_fraction, closed_at_ms: closed_at_ms as u64,
+                    });
+                }
+                _ => return Err("invalid_indicator_features_object".into()),
+            }
+        }
         outcomes.push(crate::edge_optimizer::ClosedTradeOutcome {
-            key: crate::edge_optimizer::SetupKey { regime: regime as u8, setup: setup as u16 },
-            position_id,
-            net_return_fraction,
-            closed_at_ms: closed_at_ms as u64,
+            key, position_id, net_return_fraction, closed_at_ms: closed_at_ms as u64,
         });
     }
     let next_offset = offset.checked_add(outcomes.len()).ok_or("edge_history_offset_overflow")?;
     if next_offset > total || (has_more != (next_offset < total)) {
         return Err("inconsistent_edge_history_pagination".into());
     }
-    Ok(PaperEdgeHistoryPage { outcomes, offset, total, has_more })
+    Ok(PaperEdgeHistoryPage { outcomes, indicator_samples, offset, total, has_more })
 }
 
 pub fn parse_recovery_snapshot(input: &str) -> Result<PaperRecoverySnapshot, String> {
