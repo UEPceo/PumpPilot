@@ -4,7 +4,8 @@
 use pumppilot_engine::paper_execution::PaperBook;
 use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
 use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
-use pumppilot_engine::paper_snapshot::MarketContextSnapshot;
+use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory};
+use pumppilot_engine::indicator_intelligence::{analyze as analyze_indicators, IndicatorAlignment};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -56,6 +57,40 @@ where F: Fn(&str) -> MarketContextSnapshot + Sync {
     contexts
 }
 
+fn unavailable_ohlcv() -> OhlcvHistory {
+    OhlcvHistory {
+        pair_address: None, fresh: false, reason: Some("ohlcv_fetch_failed".into()),
+        latest_age_seconds: None, candles: Vec::new(),
+    }
+}
+
+fn load_ohlcv_histories<F>(
+    mints: &[String], concurrency: usize, fetch: F,
+) -> HashMap<String, OhlcvHistory>
+where F: Fn(&str) -> OhlcvHistory + Sync {
+    let concurrency = concurrency.clamp(1, 32);
+    let mut seen = HashSet::new();
+    let unique = mints.iter().filter(|mint| seen.insert((*mint).clone())).cloned().collect::<Vec<_>>();
+    let mut histories = HashMap::with_capacity(unique.len());
+    for batch in unique.chunks(concurrency) {
+        let results = thread::scope(|scope| {
+            let handles = batch.iter().map(|mint| {
+                let mint = mint.clone();
+                let fetch = &fetch;
+                scope.spawn(move || (mint.clone(), fetch(&mint)))
+            }).collect::<Vec<_>>();
+            handles.into_iter().map(|handle| handle.join()).collect::<Vec<_>>()
+        });
+        for (index, result) in results.into_iter().enumerate() {
+            match result {
+                Ok((mint, history)) => { histories.insert(mint, history); }
+                Err(_) => { histories.insert(batch[index].clone(), unavailable_ohlcv()); }
+            }
+        }
+    }
+    histories
+}
+
 fn persist_and_apply_market_directives(
     client: &PaperLedgerClient, account_id: &str, book: &mut PaperBook,
     runtime: &mut AdaptiveNetEdgeRuntime, market_concurrency: usize,
@@ -68,17 +103,35 @@ fn persist_and_apply_market_directives(
         let client = client.clone();
         client.market_context(mint).unwrap_or_else(|_| unhealthy_context())
     });
+    let ohlcv_histories = load_ohlcv_histories(&mints, market_concurrency, |mint| {
+        let client = client.clone();
+        client.ohlcv_history(mint, 120).unwrap_or_else(|_| unavailable_ohlcv())
+    });
     let market_fetch_ms = market_fetch_started.elapsed().as_millis();
     let position_processing_started = Instant::now();
     let mut directives_written = 0usize;
 
     for (position_id, mint) in positions {
         let context = contexts.get(&mint).cloned().unwrap_or_else(unhealthy_context);
+        let history = ohlcv_histories.get(&mint).cloned().unwrap_or_else(unavailable_ohlcv);
+        let candles = history.candles.iter().map(|(_, candle)| *candle).collect::<Vec<_>>();
+        let indicator_analysis = if history.fresh { analyze_indicators(&candles) } else { None };
+        let indicator_data_fresh = indicator_analysis.is_some();
+        let indicator_alignment = indicator_analysis.map(|analysis| match analysis.alignment {
+            IndicatorAlignment::Bullish => 0,
+            IndicatorAlignment::Mixed => 1,
+            IndicatorAlignment::Bearish => 2,
+        });
+        let indicator_conflict_ratio = indicator_analysis.map(|analysis| analysis.conflict_ratio);
+        let indicator_trend_strength = indicator_analysis.map(|analysis| analysis.trend_strength);
+        let volatility_ratio = indicator_analysis.map(|analysis| analysis.volatility_ratio);
         let observation = RegimeObservation {
             feed_healthy: context.feed_healthy && context.market_data_fresh,
             sell_quote_fresh: false, liquidity_drop_pct: context.liquidity_drop_pct,
             drawdown_from_peak_pct: None, price_change_pct: context.price_change_pct,
-            organic_buyers_change_pct: context.onchain_buyer_change_pct, volatility_ratio: None,
+            organic_buyers_change_pct: context.onchain_buyer_change_pct, volatility_ratio,
+            indicator_data_fresh, indicator_alignment, indicator_conflict_ratio,
+            indicator_trend_strength,
             strategy_expectancy_bps: None, strategy_closed_trade_count: 0,
             onchain_evidence_fresh: context.onchain_evidence_fresh,
             onchain_event_count_5m: context.onchain_event_count_5m,
@@ -121,6 +174,12 @@ fn persist_and_apply_market_directives(
             context.feed_healthy, context.onchain_evidence_fresh, context.onchain_event_count_5m,
             context.onchain_unique_buyers_30s, context.onchain_unique_sellers_30s,
             context.onchain_creator_sold_60s, context.onchain_provider_agreement_coverage_pct
+        );
+        println!(
+            "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"indicator_analysis\",\"position_id\":\"{}\",\"ohlcv_fresh\":{},\"candle_count\":{},\"ohlcv_reason\":\"{}\",\"alignment\":{:?},\"conflict_ratio\":{:?},\"trend_strength\":{:?},\"volatility_ratio\":{:?}}}",
+            position_id, indicator_data_fresh, candles.len(),
+            history.reason.as_deref().unwrap_or("none"),
+            indicator_alignment, indicator_conflict_ratio, indicator_trend_strength, volatility_ratio
         );
     }
     let position_processing_ms = position_processing_started.elapsed().as_millis();
