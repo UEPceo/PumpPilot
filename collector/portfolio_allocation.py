@@ -26,7 +26,7 @@ class StrategyPolicy:
 
 STRATEGY_POLICIES = {
     "selective_launch": StrategyPolicy(
-        "selective_launch", 300, 1.40, 0.15, 5, 0.30,
+        "selective_launch", 300, 1.40, 0.15, 5, 0.15,
         frozenset({"Expansion"}),
     ),
     "smart_money_wallet_alpha": StrategyPolicy(
@@ -42,7 +42,7 @@ STRATEGY_POLICIES = {
         frozenset({"Expansion"}),
     ),
     "mean_reversion_range": StrategyPolicy(
-        "mean_reversion_range", 300, 1.30, 0.15, 5, 0.20,
+        "mean_reversion_range", 300, 1.30, 0.15, 5, 0.15,
         frozenset({"Range"}),
     ),
 }
