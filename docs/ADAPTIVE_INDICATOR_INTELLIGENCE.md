@@ -78,3 +78,19 @@ A label is emitted only when:
 - at least three same-pair samples exist and no sampled gap exceeds 120 seconds.
 
 This is sampled counterfactual price-path evidence only. It excludes execution fees, slippage, MEV, sellability and order-book depth, and therefore is not net PnL. It is not fed into the realized closed-trade learner. It is intended to expose false rejects, false watches and missed opportunities separately from executed trade outcomes. Sparse or absent samples remain unlabeled rather than being imputed.
+
+
+## Phase 2 — real OHLCV collection
+
+The collector now runs a dedicated GeckoTerminal OHLCV poller alongside the existing DEX Screener observer. It resolves a token to the latest observed base-token pool, prioritizes mints with open paper positions, then recent paper entries and other evaluated decisions. It stores one-minute USD candles with provider identity, raw source row, fetch timestamp and unique (pool,timeframe,open-time) key. The public GeckoTerminal API is documented as beta, cached for approximately one minute and limited to roughly 10 requests/minute; the worker enforces a global minimum 8-second spacing (at most 7.5 requests/minute in steady state) and polls a pool no more than once per 60 seconds by default.
+
+The private HMAC-protected route `GET /internal/v1/market/{mint}/ohlcv` returns up to 300 closed candles in chronological order. It marks the set fresh only when at least 35 closed candles exist, the latest close is no more than 120 seconds old, and all one-minute intervals are contiguous. Missing intervals, stale data and insufficient history are explicit non-fresh states; the Rust indicator analyzer must not consume them. OHLCV data remains chart history, not an executable quote, depth estimate or sellability guarantee.
+
+Configuration:
+- `GECKO_MIN_REQUEST_INTERVAL_SECONDS` defaults to 8 and cannot be set below 7.5.
+- `OHLCV_PAIR_REFRESH_SECONDS` defaults to 60 and cannot be set below 60.
+- `MARKET_OBSERVER` already runs this task when the existing market-observer / paper-runtime service is deployed; no extra worker container is required.
+
+Provider documentation: GeckoTerminal API V2 `/networks/{network}/pools/{pool_address}/ohlcv/{timeframe}`, with minute aggregation, USD currency and base-token orientation. The API remains beta and public-tier limits may change. The collector does not infer a pair from a token price alone and does not fabricate OHLCV from DEX Screener snapshots.
+
+This phase establishes collection, persistence and a bounded private read path. It does not yet feed candle arrays into the Rust runtime's indicator analyzer; that runtime integration is the next gated task. Until then, indicator-based decisions are not active in the persistent supervisor.
