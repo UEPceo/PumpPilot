@@ -446,6 +446,9 @@ async def internal_market_context(request: web.Request) -> web.Response:
         except (InvalidOperation, ValueError, TypeError, OverflowError):
             price_change_pct = None
             liquidity_drop_pct = None
+    if age_ms is None or age_ms > 120000:
+        price_change_pct = None
+        liquidity_drop_pct = None
     fresh_feeds = sum(
         bool(row["connected"]) and not bool(row["integrity_blocked"])
         and row["last_heartbeat_at"] is not None
