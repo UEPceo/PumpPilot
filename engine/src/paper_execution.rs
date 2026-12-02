@@ -303,6 +303,29 @@ impl PaperBook {
 
     /// Convert adaptive instructions into persistent paper-book controls. Exposure reduction
     /// and exit review remain instructions until a fresh executable quote is supplied to close().
+    /// Apply persisted directives only to the matching open position; account-level
+    /// freeze/pause actions still affect the whole book.
+    pub fn apply_adaptive_decision_for_position(
+        &mut self, position_id: &str, decision: &AdaptiveDecision,
+    ) -> Result<(), &'static str> {
+        let position = self.positions.get_mut(position_id).ok_or("paper_position_not_found")?;
+        if position.closed { return Err("paper_position_already_closed"); }
+        for action in &decision.actions {
+            match action {
+                PositionAction::FreezeNewEntries => self.risk_state.new_entries_frozen = true,
+                PositionAction::PauseStrategy => {
+                    self.risk_state.new_entries_frozen = true;
+                    self.risk_state.strategy_paused = true;
+                }
+                PositionAction::ExitReview => position.exit_review_required = true,
+                PositionAction::ReduceExposure { basis_points } => {
+                    position.requested_reduction_bps = position.requested_reduction_bps.max(*basis_points);
+                }
+                PositionAction::Hold | PositionAction::TightenRisk => {}
+            }
+        }
+        Ok(())
+    }
     pub fn apply_adaptive_decision(&mut self, decision: &AdaptiveDecision) {
         for action in &decision.actions {
             match action {
