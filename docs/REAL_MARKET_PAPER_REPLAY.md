@@ -46,7 +46,7 @@ Allow the observer to accumulate enough observations. It refreshes a given token
 docker compose -f docker-compose.collector.yml --profile market-replay run --rm market-replay
 ```
 
-The service starts the required API and market observer dependencies. The summary and JSONL traces are retained in the named volume.
+The replay service reads PostgreSQL only; it does not start the observer or API. Start and verify the observer separately, allow it to accumulate a sufficiently large history, then run the one-shot replay. The summary and JSONL traces are retained in the named volume.
 
 To export results to the host (replace the volume name if Compose uses a custom project name):
 
