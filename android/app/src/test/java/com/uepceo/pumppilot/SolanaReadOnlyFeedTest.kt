@@ -33,6 +33,13 @@ class SolanaReadOnlyFeedTest {
         assertEquals(88, parsed.signature.length)
     }
 
+    @Test fun acceptsPumpSwapProgramLogNotification() {
+        val parsed = SolanaReadOnlyFeed.parseLogNotification(
+            notification(log = "Program ${PumpTransactionDecoder.PUMP_AMM_PROGRAM} invoke [1]"),
+        )
+        assertNotNull(parsed)
+    }
+
     @Test fun ignoresSubscriptionAcknowledgements() {
         assertNull(SolanaReadOnlyFeed.parseLogNotification(
             JSONObject().put("jsonrpc", "2.0").put("id", 4102).put("result", 55).toString(),
