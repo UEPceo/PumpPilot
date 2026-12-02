@@ -70,6 +70,7 @@ pub struct PaperBook {
     positions: HashMap<String, PaperPosition>,
     open_requests: HashMap<String, (PaperOpenRequest, PaperFill)>,
     close_requests: HashMap<String, (PaperCloseRequest, PaperFill)>,
+    adaptive_reductions: HashMap<String, (String, PaperFill)>,
     risk_state: PaperRiskState,
 }
 
@@ -157,6 +158,9 @@ impl PaperBook {
         exit_quote_price: f64, quote_age_ms: u64, quote_fresh: bool,
         fee_fraction: f64, slippage_fraction: f64,
     ) -> Result<PaperFill, &'static str> {
+        if let Some((prior_position, fill)) = self.adaptive_reductions.get(&idempotency_key) {
+            return if prior_position == position_id { Ok(fill.clone()) } else { Err("idempotency_key_conflict") };
+        }
         let basis_points = self.positions.get(position_id)
             .ok_or("position_not_found")?.requested_reduction_bps;
         if basis_points == 0 { return Err("no_reduction_requested"); }
@@ -170,6 +174,7 @@ impl PaperBook {
         if let Some(position) = self.positions.get_mut(position_id) {
             position.requested_reduction_bps = 0;
         }
+        self.adaptive_reductions.insert(idempotency_key, (position_id.to_string(), fill.clone()));
         Ok(fill)
     }
 
