@@ -241,7 +241,12 @@ async def run(args) -> int:
     database_url = os.getenv("DATABASE_URL", "").strip()
     if not database_url:
         raise RuntimeError("DATABASE_URL is required; do not put credentials in command-line arguments")
-    since = datetime.fromisoformat(args.since).astimezone(timezone.utc) if args.since else None
+    since = None
+    if args.since:
+        since = datetime.fromisoformat(args.since)
+        if since.tzinfo is None or since.utcoffset() is None:
+            raise ValueError("--since must include a timezone offset, for example 2026-12-01T00:00:00+00:00")
+        since = since.astimezone(timezone.utc)
     rows = await fetch_snapshots(database_url, since, args.max_snapshots)
     series = load_series(rows)
     candidates = build_candidates(
@@ -274,7 +279,7 @@ async def run(args) -> int:
         trace_path = out_dir / f"real-market-paper-{tier}.jsonl"
         with trace_path.open("w", encoding="utf-8") as handle:
             for record in report.pop("trace"):
-                handle.write(json.dumps(record, separators=(",", ":"), sort_keys=True) + "\\n")
+                handle.write(json.dumps(record, separators=(",", ":"), sort_keys=True) + "\n")
         report["trace_file"] = str(trace_path)
         tiers[str(tier)] = report
     summary = {
