@@ -103,7 +103,7 @@ impl AdaptiveNetEdgeRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::strategy::{Pattern};
+    use crate::market::Pattern;
 
     fn paper_decision() -> StrategyDecision {
         StrategyDecision {
