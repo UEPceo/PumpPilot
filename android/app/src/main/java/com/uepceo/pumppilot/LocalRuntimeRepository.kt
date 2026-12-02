@@ -86,8 +86,27 @@ class LocalRuntimeRepository(context: Context) : AutoCloseable {
         store.setState(status, reason)
     }
 
+    suspend fun initializePaperAccount(account: PaperAccount) = withContext(Dispatchers.IO) {
+        store.upsertPaperAccount(account)
+    }
+
     suspend fun applyPaperFill(fill: PaperFill): Boolean = withContext(Dispatchers.IO) {
         store.applyPaperFill(fill)
+    }
+
+    suspend fun insertStrategyDecision(decision: StrategyDecision): Boolean = withContext(Dispatchers.IO) {
+        store.insertStrategyDecision(decision)
+    }
+
+    suspend fun recordLearningMemory(
+        memoryId: String,
+        category: String,
+        memoryKey: String,
+        valueJson: String,
+        confidence: Double,
+        sampleCount: Int,
+    ): Boolean = withContext(Dispatchers.IO) {
+        store.recordLearningMemory(memoryId, category, memoryKey, valueJson, confidence, sampleCount)
     }
 
     suspend fun insertObservedEvent(event: ObservedEvent): Boolean = withContext(Dispatchers.IO) {
