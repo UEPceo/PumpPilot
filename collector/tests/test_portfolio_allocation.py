@@ -51,7 +51,7 @@ class MultiStrategyPortfolioTests(unittest.TestCase):
         self.assertIn("oos_expectancy_lcb95_not_positive_after_cost_stress", report["reasons"])
 
     def test_profit_factor_threshold_is_strategy_specific(self):
-        mixed = [0.02] * 200 + [-0.01] * 100
+        mixed = [0.02 if i % 4 else -0.01 for i in range(300)]
         report = evaluate_strategy(
             "liquidity_range",
             observation(gross=mixed, costs=[0.001] * 300),
