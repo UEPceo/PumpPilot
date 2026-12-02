@@ -14,6 +14,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import asyncpg
 
@@ -23,6 +24,8 @@ def _json_value(value: Any) -> Any:
         return str(value)
     if isinstance(value, (datetime, date)):
         return value.isoformat()
+    if isinstance(value, UUID):
+        return str(value)
     if isinstance(value, dict):
         return {str(k): _json_value(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
@@ -59,6 +62,7 @@ def build_report(account: dict, positions: list[dict], fills: list[dict],
     gross_profit = Decimal(0)
     gross_loss = Decimal(0)
     total_fees = Decimal(0)
+    unclassified_loss = Decimal(0)
     sell_slippage = []
     reconciliation_failures = 0
 
@@ -83,6 +87,7 @@ def build_report(account: dict, positions: list[dict], fills: list[dict],
                 gross_profit += position_pnl
             elif position_pnl < 0:
                 gross_loss += -position_pnl
+                unclassified_loss += -position_pnl
             total_fees += buy_fees + sell_fees
             sell_slippage.extend(_decimal(f["slippage_fraction"]) for f in sells)
         trade_rows.append({
@@ -92,8 +97,8 @@ def build_report(account: dict, positions: list[dict], fills: list[dict],
             "mode": position["position_mode"],
             "opened_at": _json_value(position.get("opened_at")),
             "closed_at": _json_value(position.get("closed_at")),
-            "decision": decision,
-            "evidence": evidence,
+            "decision": _json_value(decision),
+            "evidence": _json_value(evidence),
             "fills": _json_value(rows),
             "buy_fill_count": len(buys),
             "sell_fill_count": len(sells),
@@ -103,7 +108,7 @@ def build_report(account: dict, positions: list[dict], fills: list[dict],
             "sell_fill_pnl_sum_sol": str(sell_pnl),
             "pnl_reconciliation_delta_sol": str(delta),
             # Exit intent/reason is not persisted in the current fill schema.
-            "loss_cause": "unclassified_exit_reason_not_persisted",
+            "loss_attribution_status": "unclassified_exit_reason_not_persisted",
         })
 
     wins = sum(1 for value in pnl_values if value > 0)
@@ -146,6 +151,7 @@ def build_report(account: dict, positions: list[dict], fills: list[dict],
             "realized_net_pnl_sol": str(total_pnl),
             "profit_factor": str(profit_factor) if profit_factor is not None else None,
             "fees_sol": str(total_fees),
+            "unclassified_loss_sol": str(unclassified_loss),
             "sell_fill_slippage_fraction_mean": (
                 str(sum(sell_slippage, Decimal(0)) / len(sell_slippage)) if sell_slippage else None
             ),
@@ -164,7 +170,7 @@ def build_report(account: dict, positions: list[dict], fills: list[dict],
 
 
 async def export_account(database_url: str, account_id: str) -> dict:
-    account_uuid = __import__("uuid").UUID(account_id)
+    account_uuid = UUID(account_id)
     pool = await asyncpg.create_pool(database_url, min_size=1, max_size=3, command_timeout=30)
     try:
         async with pool.acquire() as conn:
