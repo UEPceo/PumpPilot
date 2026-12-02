@@ -39,7 +39,6 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) createMarketTables(db)
-        if (oldVersion < 3) createFeedRecoveryTables(db)
         if (oldVersion < 3) createProviderReliabilityTables(db)
     }
 
@@ -261,122 +260,6 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
         writableDatabase.insertWithOnConflict(
             "provider_backfill_cursor", null, values, SQLiteDatabase.CONFLICT_REPLACE,
         )
-    }
-
-    private fun createFeedRecoveryTables(db: SQLiteDatabase) {
-        db.execSQL(
-            """CREATE TABLE IF NOT EXISTS provider_event_quorum (
-                signature TEXT PRIMARY KEY,
-                primary_slot INTEGER,
-                secondary_slot INTEGER,
-                conflict INTEGER NOT NULL DEFAULT 0,
-                updated_at_ms INTEGER NOT NULL
-            )""".trimIndent(),
-        )
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_quorum_updated ON provider_event_quorum(updated_at_ms)")
-        db.execSQL(
-            """CREATE TABLE IF NOT EXISTS feed_backfill_cursors (
-                provider_id TEXT NOT NULL,
-                program_id TEXT NOT NULL,
-                signature TEXT NOT NULL,
-                slot INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL,
-                PRIMARY KEY(provider_id, program_id)
-            )""".trimIndent(),
-        )
-    }
-
-    /** Persist one provider's observation and return the durable two-provider quorum state. */
-    @Synchronized
-    fun observeProviderEvent(providerId: String, signature: String, slot: Long): ProviderEventQuorumSnapshot {
-        require(providerId == "primary" || providerId == "secondary")
-        require(signature.isNotBlank() && slot > 0L)
-        val db = writableDatabase
-        db.beginTransaction()
-        try {
-            db.execSQL(
-                "INSERT OR IGNORE INTO provider_event_quorum(signature, updated_at_ms) VALUES(?, ?)",
-                arrayOf(signature, System.currentTimeMillis()),
-            )
-            val column = if (providerId == "primary") "primary_slot" else "secondary_slot"
-            val current = db.rawQuery(
-                "SELECT $column FROM provider_event_quorum WHERE signature = ?",
-                arrayOf(signature),
-            ).use { cursor -> if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else null }
-            val conflict = current != null && current != slot
-            if (current == null && !conflict) {
-                db.execSQL(
-                    "UPDATE provider_event_quorum SET $column = ?, updated_at_ms = ? WHERE signature = ?",
-                    arrayOf(slot, System.currentTimeMillis(), signature),
-                )
-            }
-            if (conflict) {
-                db.execSQL(
-                    "UPDATE provider_event_quorum SET conflict = 1, updated_at_ms = ? WHERE signature = ?",
-                    arrayOf(System.currentTimeMillis(), signature),
-                )
-            }
-            val snapshot = db.rawQuery(
-                "SELECT primary_slot, secondary_slot, conflict FROM provider_event_quorum WHERE signature = ?",
-                arrayOf(signature),
-            ).use { cursor ->
-                check(cursor.moveToFirst())
-                ProviderEventQuorumSnapshot(
-                    signature,
-                    if (cursor.isNull(0)) null else cursor.getLong(0),
-                    if (cursor.isNull(1)) null else cursor.getLong(1),
-                    cursor.getInt(2) != 0,
-                )
-            }
-            db.setTransactionSuccessful()
-            return snapshot
-        } finally {
-            db.endTransaction()
-        }
-    }
-
-    @Synchronized
-    fun readProviderEventQuorumSummary(): String {
-        return readableDatabase.rawQuery(
-            """SELECT
-                SUM(CASE WHEN conflict = 1 OR (primary_slot IS NOT NULL AND secondary_slot IS NOT NULL AND primary_slot != secondary_slot) THEN 1 ELSE 0 END),
-                SUM(CASE WHEN conflict = 0 AND primary_slot IS NOT NULL AND secondary_slot IS NOT NULL AND primary_slot = secondary_slot THEN 1 ELSE 0 END),
-                SUM(CASE WHEN conflict = 0 AND (primary_slot IS NULL OR secondary_slot IS NULL) THEN 1 ELSE 0 END)
-                FROM provider_event_quorum""".trimIndent(),
-            null,
-        ).use { cursor ->
-            if (!cursor.moveToFirst()) "quorum matched=0 pending=0 conflicts=0"
-            else "quorum matched=${cursor.getLong(1)} pending=${cursor.getLong(2)} conflicts=${cursor.getLong(0)}"
-        }
-    }
-
-    @Synchronized
-    fun readBackfillCursor(providerId: String, programId: String): FeedBackfillCursor? {
-        return readableDatabase.rawQuery(
-            "SELECT signature, slot FROM feed_backfill_cursors WHERE provider_id = ? AND program_id = ?",
-            arrayOf(providerId, programId),
-        ).use { cursor ->
-            if (!cursor.moveToFirst()) null else FeedBackfillCursor(providerId, programId, cursor.getString(0), cursor.getLong(1))
-        }
-    }
-
-    @Synchronized
-    fun saveBackfillCursor(cursor: FeedBackfillCursor) {
-        require(cursor.providerId == "primary" || cursor.providerId == "secondary")
-        require(cursor.programId.isNotBlank() && cursor.signature.isNotBlank() && cursor.slot > 0L)
-        val values = ContentValues().apply {
-            put("provider_id", cursor.providerId)
-            put("program_id", cursor.programId)
-            put("signature", cursor.signature)
-            put("slot", cursor.slot)
-            put("updated_at_ms", System.currentTimeMillis())
-        }
-        val current = readBackfillCursor(cursor.providerId, cursor.programId)
-        if (current == null || cursor.slot >= current.slot) {
-            writableDatabase.insertWithOnConflict(
-                "feed_backfill_cursors", null, values, SQLiteDatabase.CONFLICT_REPLACE,
-            )
-        }
     }
 
     @Synchronized
