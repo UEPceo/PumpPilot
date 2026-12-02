@@ -20,6 +20,7 @@ import websockets
 from .decoder import DECODER_VERSION, decode_transaction, load_registry
 from .balance_deltas import extract_event_balance_deltas
 from .onchain_flows import classify_capital_flow_event
+from .onchain_transfers import decode_direct_transfers
 
 LOG = logging.getLogger("pumppilot.collector")
 COMMITMENT = os.getenv("COLLECTOR_COMMITMENT", "confirmed")
@@ -329,6 +330,58 @@ async def persist_decoded_event(
             return True
 
 
+async def persist_transfer_observations(
+    pool: asyncpg.Pool, provider_id: str, signature: str, slot: int,
+    observed_at: datetime | None, received_at: datetime, transaction: dict,
+) -> int:
+    """Persist provider observations; materialize source links only on exact 2-provider agreement."""
+    transfers = decode_direct_transfers(transaction)
+    evidence_time = observed_at or received_at
+    persisted = 0
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            for transfer in transfers:
+                await conn.execute(
+                    """INSERT INTO collector_transfer_observations
+                       (signature,event_index,program_id,provider_id,slot,source_wallet,
+                        destination_wallet,asset_mint,amount_raw,decimals,transfer_kind,observed_at)
+                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::numeric,$10,$11,$12)
+                       ON CONFLICT(signature,event_index,program_id,provider_id) DO NOTHING""",
+                    signature, transfer["event_index"], transfer["program_id"], provider_id,
+                    slot, transfer["source_wallet"], transfer["destination_wallet"],
+                    transfer["asset_mint"], transfer["amount_raw"], transfer["decimals"],
+                    transfer["transfer_kind"], evidence_time,
+                )
+                agreement = await conn.fetchval(
+                    """SELECT COUNT(DISTINCT provider_id)
+                       FROM collector_transfer_observations
+                       WHERE signature=$1 AND event_index=$2 AND program_id=$3
+                         AND source_wallet=$4 AND destination_wallet=$5 AND asset_mint=$6
+                         AND amount_raw=$7::numeric AND decimals=$8 AND transfer_kind=$9""",
+                    signature, transfer["event_index"], transfer["program_id"],
+                    transfer["source_wallet"], transfer["destination_wallet"],
+                    transfer["asset_mint"], transfer["amount_raw"], transfer["decimals"],
+                    transfer["transfer_kind"],
+                )
+                if int(agreement or 0) < 2:
+                    continue
+                await conn.execute(
+                    """INSERT INTO collector_wallet_funding_links
+                       (source_wallet,destination_wallet,signature,slot,asset_mint,amount_raw,
+                        decimals,transfer_kind,observed_at,provider_id,evidence_status,
+                        provider_agreement_count)
+                       VALUES($1,$2,$3,$4,$5,$6::numeric,$7,$8,$9,$10,'direct_transfer',2)
+                       ON CONFLICT(signature,source_wallet,destination_wallet,asset_mint,transfer_kind)
+                       DO UPDATE SET provider_agreement_count=2,
+                         observed_at=GREATEST(collector_wallet_funding_links.observed_at,EXCLUDED.observed_at)""",
+                    transfer["source_wallet"], transfer["destination_wallet"], signature, slot,
+                    transfer["asset_mint"], transfer["amount_raw"], transfer["decimals"],
+                    transfer["transfer_kind"], evidence_time, provider_id,
+                )
+                persisted += 1
+    return persisted
+
+
 async def decode_and_persist(
     pool: asyncpg.Pool, session: aiohttp.ClientSession, provider: Provider,
     raw_id: int, signature: str, slot: int, received_at: datetime,
@@ -355,6 +408,9 @@ async def decode_and_persist(
     else:
         observed_at = transaction_observed_at(transaction)
         try:
+            await persist_transfer_observations(
+                pool, provider.provider_id, signature, slot, observed_at, received_at, transaction,
+            )
             events = decode_transaction(transaction, registry)
             status = "decoded" if events else "no_matching_instruction"
             swap_counts = {}
