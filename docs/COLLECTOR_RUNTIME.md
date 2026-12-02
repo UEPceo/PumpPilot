@@ -103,3 +103,16 @@ After provisioning two independent provider accounts, applying migrations, and s
 The command checks both HTTPS RPC endpoints (`getVersion`, confirmed `getSlot`), opens each WSS endpoint and requires acknowledgements for the pinned Pump/PumpSwap log subscriptions and slot subscription, then verifies that PostgreSQL has every migration and exactly the configured provider identities with no integrity latch. It fails closed if either provider is unavailable or the database does not match configuration. It prints provider IDs, hostnames, Solana versions and slots; it never prints credentials.
 
 This is a connectivity/schema preflight, not a proof of complete market data. It does not validate historical backfill, fork reconciliation, price/liquidity reconstruction, a fresh size-specific sell quote, paper fills or controller-to-position execution. CI uses mocked provider/database boundaries and does not connect to mainnet. Real staging readiness requires operator-supplied secrets and an actual successful preflight run.
+
+
+## Market flow observation API
+
+Authenticated devices with the `market:read` scope can request:
+
+`GET /v1/market/flow?mint=<base58-mint>&window_minutes=5`
+
+The endpoint aggregates decoded buy/sell events from the exact owner-level balance-delta ledger over a 1–60 minute window. It reports buy/sell event counts, distinct actor counts, quote-mint raw-unit flow (only complete, direction-consistent USDC/wSOL token balance deltas), incomplete event counts, latest observation/receipt timestamps, and independent provider heartbeat state.
+
+It deliberately does **not** manufacture a price, market cap, liquidity, executable sell quote, realized PnL, or provider quorum. Native SOL wallet changes are excluded from quote flow because rent and unrelated transfers can contaminate them. The current balance ledger deduplicates by transaction signature/instruction/program and retains one provider attribution; therefore two configured healthy feeds do not establish two-provider event consensus. The endpoint exposes that limitation explicitly. A market snapshot is not safe for position sizing or automated exits until price/liquidity reconstruction and a fresh size-specific sell quote are implemented and independently validated.
+
+Issue device pairing codes with `market:read` explicitly selected, or use the updated default scope set. Never include provider credentials in mobile requests.
