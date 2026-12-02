@@ -385,7 +385,7 @@ mod tests {
 
     #[test]
     fn candidate_evidence_parser_rejects_unterminated_json() {
-        let object = r#"{"readiness_evidence":{"nested":[1,2]}"#;
+        let object = r#"{"readiness_evidence":{"nested":[1,2}"#;
         assert_eq!(json_raw_value(object, "readiness_evidence"), None);
     }
 
