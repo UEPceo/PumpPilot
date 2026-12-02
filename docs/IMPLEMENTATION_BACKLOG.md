@@ -1,6 +1,6 @@
 # PumpPilot roadmap and implementation status
 
-Updated: 1 December 2026. Research-first delivery; Android is the control surface, not the always-on runtime.
+Updated: 2 December 2026. Research-first delivery; Android is the control surface, not the always-on runtime.
 
 ## Current branch delivery — autonomous lab and CI
 - [x] Headless Rust virtual-lab suite, executable without Android, wallet, network or RPC.
@@ -20,7 +20,7 @@ Updated: 1 December 2026. Research-first delivery; Android is the control surfac
 - [x] Add PostgreSQL 16 integration CI for migrations, pairing, graph query/stream, lab WSS sequencing, refresh rotation and revocation.
 - [x] Verify PR #10 CI across Rust, headless lab, Android, Python and PostgreSQL (all five jobs green on its current head).
 - [x] Verify PR #11 CI after strict balance metadata validation and commit-ordered graph cursor changes (all five jobs green on head `1b449e0`).
-- [ ] Verify PR #12 lifecycle-hardening CI after guaranteed websocket cleanup in `finally` and client-disconnect coverage.
+- [x] Verify PR #12 lifecycle-hardening CI after guaranteed websocket cleanup in `finally` and client-disconnect coverage (all five jobs green on head `5810e2c`).
 - [ ] Provision two real, independent provider accounts and apply database migrations in a dedicated staging environment.
 
 ## Priority 0 — reliability foundations (block all meaningful paper trading)
@@ -57,6 +57,14 @@ Updated: 1 December 2026. Research-first delivery; Android is the control surfac
    - [x] Wire Android one-time pairing UI, Keystore-backed refresh-token storage, graph snapshot query, authenticated WSS graph stream and explicit-consent lab telemetry.
    - Bind paper replay and feed observations to the same Rust engine; export reproducible fixtures and reports.
    - Never send private keys, seed phrases, signing payloads or provider credentials to lab telemetry.
+
+## Adaptive regime control
+- [x] Add deterministic Rust regime classifier for expansion, range, distribution, capitulation, high volatility and unknown conditions.
+- [x] Add stateful hysteresis, fail-closed feed handling, strategy pause based only on closed-trade expectancy, and risk-reducing actions for open paper positions.
+- [x] Add tests for persistence, critical deterioration, broken feeds, stale exit quotes, malformed data and sample-size safeguards.
+- [ ] Connect real collector observations and fresh size-specific sell quotes to the controller; persist every decision with evidence and timestamps.
+- [ ] Integrate controller output with paper-position lifecycle, partial fills, stop updates, and idempotent simulated exit execution.
+- [ ] Calibrate thresholds using walk-forward replay and report false exits, missed deteriorations and net results after costs.
 
 ## Priority 1 — research and strategy validation
 - Backfill time-diverse launches including failed/dead tokens, decoder misses and censored outcomes.
