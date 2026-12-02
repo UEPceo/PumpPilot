@@ -139,3 +139,10 @@ No se ha ejecutado Gradle, no se ha compilado APK y no se han ejecutado pruebas 
 La base local incorpora una tabla `learning_memory` para perfiles, patrones y resultados estructurados que se conecten al aprendizaje adaptativo. La exportación portátil incluye además decisiones, evidencias, eventos, snapshots, quorum de proveedores y el ledger paper. La copia se cifra con una contraseña elegida por el usuario (PBKDF2-HMAC-SHA256 + AES-256-GCM), se guarda mediante el selector de archivos de Android y puede importarse después de reinstalar. La importación fusiona registros nuevos sin sobrescribir los que ya existan. No incluye credenciales RPC ni secretos de wallet, y nunca restaura una sesión activa.
 
 La copia debe exportarse antes de desinstalar y almacenarse fuera del teléfono. Tras reinstalar, se vuelven a introducir los dos endpoints RPC y se restaura el archivo `.ppmem`. El usuario debe conservar la contraseña; no existe recuperación de la copia sin ella. La prueba física de ciclo exportar/desinstalar/reinstalar/importar queda como gate obligatorio de laboratorio.
+
+
+## JNI Android: primer enlace M3
+
+Se ha añadido un puente JNI estrecho y versionado entre Kotlin y el evaluador Rust existente. La CI compila `libpumppilot_engine.so` para `arm64-v8a` y `armeabi-v7a` con NDK/cargo-ndk y lo empaqueta en la APK. Kotlin consulta la versión ABI y dispone de una fachada tipada para enviar un `NativeTokenSnapshot`; los campos desconocidos se representan como NaN/-1 y el motor los trata como datos ausentes, nunca como ceros o falsos inventados.
+
+Este es un enlace inicial del evaluador base, no el pipeline completo. El feed Android actual todavía no aporta autoridades, distribución de holders, liquidez ejecutable, identidad/risco del creador ni una cotización de salida verificable. Por ello, no se invoca el evaluador automáticamente ni se generan candidatos de entrada. Antes de conectarlo al runtime hacen falta fixtures de paridad Kotlin/Rust, trazabilidad de cada campo hasta su fuente, y gates fail-closed para lag, quorum y datos ausentes.
