@@ -22,11 +22,21 @@ class CandidateDiscoveryTests(unittest.TestCase):
             "sell_quote_available": True,
             "sell_quote_age_ms": 1000, "sell_depth_to_position_ratio": 3,
             "sell_price_impact_pct": 2,
+            "graph_edge_count": 4, "graph_evidence_count": 8, "graph_latest_event_age_ms": 500,
         }
         result = assess_candidate(row)
         self.assertEqual(result["candidate_state"], "awaiting_engine_input")
         self.assertGreaterEqual(result["preselection_score"], 70)
         self.assertEqual(result["missing_evidence"], ["rust_strategy_input_adapter"])
+        self.assertFalse(result["entry_authorized"])
+
+    def test_missing_or_stale_graph_is_required_evidence(self):
+        result = assess_candidate({
+            "graph_edge_count": 2, "graph_evidence_count": 4,
+            "graph_latest_event_age_ms": 120001,
+        })
+        self.assertIn("fresh_onchain_wallet_graph", result["missing_evidence"])
+        self.assertFalse(result["strategy_input_ready"])
         self.assertFalse(result["entry_authorized"])
 
     def test_creator_or_holder_distribution_blocks_candidate(self):
