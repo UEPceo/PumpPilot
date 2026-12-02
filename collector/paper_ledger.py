@@ -367,6 +367,7 @@ async def record_exit(
                 )
                 learning = await conn.fetchrow(
                     """SELECT d.evidence->'adaptive_edge' AS adaptive_edge,
+                              d.evidence->'indicator_intelligence' AS indicator_features,
                               p.realized_net_pnl_sol,
                               COALESCE(SUM(f.filled_size_sol + f.fee_sol)
                                 FILTER (WHERE f.side='buy'),0) AS entry_notional,
