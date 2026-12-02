@@ -355,6 +355,13 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
         return current
     }
 
+
+    private fun existingTimeForQuorum(db: SQLiteDatabase, signature: String): Long =
+        db.rawQuery(
+            "SELECT updated_at_ms FROM provider_event_quorum WHERE signature = ?",
+            arrayOf(signature),
+        ).use { cursor -> if (cursor.moveToFirst()) cursor.getLong(0) else 0L }
+
     /** Returns false for a duplicate provider/signature/event-index tuple. */
     @Synchronized
     fun insertObservedEvent(event: ObservedEvent): Boolean {
@@ -800,6 +807,9 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
                     while (keys.hasNext()) {
                         val key = keys.next()
                         require(key in columns) { "Unexpected column in $table" }
+                        // AUTOINCREMENT row IDs are local implementation details. Let SQLite
+                        // allocate fresh IDs when merging into a non-empty installation.
+                        if ((table == "observed_events" || table == "market_snapshots") && key == "id") continue
                         val value = row.get(key)
                         when (value) {
                             org.json.JSONObject.NULL -> values.putNull(key)
@@ -811,8 +821,52 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
                             else -> throw IllegalArgumentException("Unsupported value in backup")
                         }
                     }
-                    val result = db.insertWithOnConflict(table, null, values, SQLiteDatabase.CONFLICT_IGNORE)
-                    if (result == -1L) skipped++ else inserted++
+                    if (table == "provider_event_quorum") {
+                        val signature = requireNotNull(values.getAsString("signature"))
+                        val existing = db.rawQuery(
+                            "SELECT primary_slot, secondary_slot, conflict FROM provider_event_quorum WHERE signature = ?",
+                            arrayOf(signature),
+                        ).use { cursor ->
+                            if (!cursor.moveToFirst()) null else Triple(
+                                if (cursor.isNull(0)) null else cursor.getLong(0),
+                                if (cursor.isNull(1)) null else cursor.getLong(1),
+                                cursor.getInt(2) != 0,
+                            )
+                        }
+                        if (existing == null) {
+                            if (db.insertWithOnConflict(table, null, values, SQLiteDatabase.CONFLICT_IGNORE) == -1L) skipped++ else inserted++
+                        } else {
+                            val incomingPrimary = values.getAsLong("primary_slot")
+                            val incomingSecondary = values.getAsLong("secondary_slot")
+                            val conflict = existing.third ||
+                                (existing.first != null && incomingPrimary != null && existing.first != incomingPrimary) ||
+                                (existing.second != null && incomingSecondary != null && existing.second != incomingSecondary) ||
+                                (existing.first != null && incomingSecondary != null && existing.first != incomingSecondary) ||
+                                (existing.second != null && incomingPrimary != null && existing.second != incomingPrimary)
+                            val merged = ContentValues().apply {
+                                if (existing.first != null || incomingPrimary != null) put("primary_slot", existing.first ?: incomingPrimary)
+                                if (existing.second != null || incomingSecondary != null) put("secondary_slot", existing.second ?: incomingSecondary)
+                                put("conflict", if (conflict || values.getAsInteger("conflict") == 1) 1 else 0)
+                                put("updated_at_ms", maxOf(existingTimeForQuorum(db, signature), values.getAsLong("updated_at_ms") ?: 0L))
+                            }
+                            db.update(table, merged, "signature = ?", arrayOf(signature))
+                            skipped++
+                        }
+                    } else if (table == "provider_backfill_cursor") {
+                        val provider = requireNotNull(values.getAsString("provider_id"))
+                        val program = requireNotNull(values.getAsString("program_id"))
+                        val importedSlot = values.getAsLong("slot") ?: 0L
+                        val currentSlot = db.rawQuery(
+                            "SELECT slot FROM provider_backfill_cursor WHERE provider_id = ? AND program_id = ?",
+                            arrayOf(provider, program),
+                        ).use { cursor -> if (cursor.moveToFirst()) cursor.getLong(0) else null }
+                        if (currentSlot == null || importedSlot > currentSlot) {
+                            if (db.insertWithOnConflict(table, null, values, SQLiteDatabase.CONFLICT_REPLACE) == -1L) skipped++ else inserted++
+                        } else skipped++
+                    } else {
+                        val result = db.insertWithOnConflict(table, null, values, SQLiteDatabase.CONFLICT_IGNORE)
+                        if (result == -1L) skipped++ else inserted++
+                    }
                 }
             }
             db.setTransactionSuccessful()
