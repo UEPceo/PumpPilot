@@ -64,7 +64,8 @@ class MarketReplayTests(unittest.TestCase):
         series = load_series(rows)
         candidates = build_candidates(series, lookback=3, holding_snapshots=3,
                                       momentum_threshold_bps=D("100"), max_gap_seconds=180)
-        self.assertEqual(candidates, [])
+        self.assertEqual(len(candidates), 1)
+        self.assertFalse(candidates[0].exit_path_complete)
         low = load_series(self.rows(["1", "1", "1", "1.1", "1.2", "1.3", "1.4", "1.5"], liquidity="100"))
         self.assertEqual(build_candidates(low, min_liquidity_usd=D("10000")), [])
 
