@@ -73,7 +73,7 @@ A separate long-running aiohttp API service exposes read-only graph queries and 
 - `GET /v1/lab/sessions/{id}/ws`: authenticated WSS event intake with sequence acknowledgements and idempotent retry.
 - `GET /v1/lab/sessions/{id}/events`: paginated session history.
 
-Lab event payloads are size-limited, have an allowlist of event types, require timezone-aware timestamps and contiguous sequence numbers, and reject credential-like field names. The server closes the session when the WSS connection disconnects; a new run receives a new session ID. The API never accepts private keys, seed phrases, access tokens or refresh tokens as telemetry.
+Lab event payloads are size-limited, have an allowlist of event types, require timezone-aware timestamps and contiguous sequence numbers, and reject credential-like field names. The server closes the session when the WSS connection disconnects and revalidates the device token at least every 30 seconds, including while the socket is idle; a new run receives a new session ID. Revoking a device stops local lab sharing and invalidates the server session. The API never accepts private keys, seed phrases, access tokens or refresh tokens as telemetry.
 
 ### Network deployment
 The compose API port is bound to `127.0.0.1:8080`; place a TLS-terminating reverse proxy in front of it for remote Android clients and WSS. Do not expose the plain HTTP port publicly. Apply migrations with the PostgreSQL advisory lock so worker and API startup cannot race.
@@ -84,3 +84,7 @@ PR #10 wires the Android app to one-time pairing, Android Keystore-backed refres
 
 ### Graph stream cursor correctness
 PostgreSQL sequence values are allocated before transaction commit, so a plain `MAX(id)` cursor can skip a lower uncommitted row if a higher ID commits first. The collector therefore takes transaction-scoped advisory lock `731984206` before inserting decoded events. This makes event ID allocation and commit order consistent for this single-writer path, allowing the API to replay safely from a cursor. The trade-off is serialized decoded-event persistence; before increasing ingestion throughput, replace this with a commit-ordered outbox/logical-decoding design and preserve the cursor guarantee.
+
+
+### Idle-session revocation
+The lab WSS receiver must not rely on client messages to revalidate credentials: an idle socket is also reauthenticated on a 30-second timeout. A revoked/expired session receives an error and is closed. Disconnect cleanup marks the consented lab session ended, including process-loss and network-loss cases. The Android revoke action explicitly ends any active lab session and closes its socket before revoking the device refresh token.
