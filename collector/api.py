@@ -146,7 +146,11 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
             "error_code": pumpfun_observation["error_code"],
             "degraded": pumpfun_observation["degraded"],
             "fetched_at_ms": pumpfun_observation["fetched_at_ms"],
-            "portfolio": pumpfun_observation["payload"],
+            "portfolio": (
+                json.loads(pumpfun_observation["payload"])
+                if isinstance(pumpfun_observation["payload"], str)
+                else pumpfun_observation["payload"]
+            ),
         } if pumpfun_observation else None),
     })
 
