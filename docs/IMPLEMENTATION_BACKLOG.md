@@ -21,7 +21,7 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [x] Verify PR #10 CI across Rust, headless lab, Android, Python and PostgreSQL (all five jobs green on its current head).
 - [x] Verify PR #11 CI after strict balance metadata validation and commit-ordered graph cursor changes (all five jobs green on head `1b449e0`).
 - [x] Verify PR #12 lifecycle-hardening CI after guaranteed websocket cleanup in `finally` and client-disconnect coverage (all five jobs green on head `5810e2c`).
-- [ ] Provision two real, independent provider accounts and apply database migrations in a dedicated staging environment.
+- [ ] Provision two real, independent provider accounts and apply database migrations in a dedicated staging environment.\n- [x] Add a fail-closed staging preflight for both HTTPS RPCs, WSS subscriptions, migration state and provider identity; execution against real credentials remains pending.
 
 ## Priority 0 — reliability foundations (block all meaningful paper trading)
 1. **Collector and feed correctness**
