@@ -58,3 +58,12 @@ The Rust `edge_optimizer` module segments outcomes by strategy setup and market 
 Unknown or undersampled segments are research-only (10% risk multiplier); after 30 closed outcomes, a non-positive mean net return blocks the segment, a positive mean with a non-positive conservative lower confidence bound is reduced to research-only (25%), and only a positive lower bound permits the validated profile. Five consecutive net-losing closes trigger a segment cooldown. Invalid, non-finite, out-of-order or capacity-exceeding observations fail closed.
 
 This first module is deterministic and in-memory. It is not yet wired to the strategy entry evaluator, PostgreSQL ledger, adaptive open-position controller or replay pipeline. Its normal lower-bound statistic is a conservative screening heuristic, not a calibrated probability or proof of future profitability. Thresholds require walk-forward calibration and must not self-update live.
+
+
+## Runtime wiring for adaptive net edge
+
+`strategy_runtime::AdaptiveNetEdgeRuntime` now applies the segment assessment after the seven-stage entry evaluator and before the paper book can accept an entry. A blocked segment converts an otherwise eligible candidate to Reject; an uncertain or unproven segment is downgraded to research-only and its position size is reduced; a validated learner result never promotes a base research-only decision. The heuristic score is not changed or treated as a probability.
+
+The same runtime accepts a closed-trade outcome only when its PaperBook position is closed and the supplied net-return sign agrees with the realized net SOL PnL. Stable position IDs make repeated learning attempts idempotency-safe. The selected segment's realized expectancy and sample count are then passed to the existing adaptive regime controller, whose risk actions are applied to the open paper positions through `PaperBook::apply_adaptive_decision`.
+
+**Important remaining integration gate:** the learner currently lives in process memory. The PostgreSQL paper ledger remains the source of truth, but the authenticated API does not yet expose a complete, paginated history of reconciled closed fills for rebuilding learner state on startup. Therefore the service supervisor must not treat a fresh in-memory learner as a validated profile after restart. Until historical-fill bootstrap and persistence are implemented, the runtime must start in research-only mode and must not authorize validated entries based on stale or missing learner state. This remains paper-only.
