@@ -233,6 +233,19 @@ async def persist_decoded_event(
                 relation, actor, mint, provider_id, observed_at, received_at,
                 event["decoder_version"], json.dumps(event["account_map"]),
             )
+            # Preserve each provider's independent view even when the canonical
+            # decoded event already exists from the other feed.
+            await conn.execute(
+                """INSERT INTO collector_decoded_event_sources
+                   (signature,slot,event_index,program_id,provider_id,instruction_name,
+                    relation,actor_wallet,mint,decoder_version,observed_at,received_at,account_map)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb)
+                   ON CONFLICT(provider_id,signature,event_index,program_id) DO NOTHING""",
+                signature, slot, event_index, event["program_id"], provider_id,
+                event["instruction_name"], relation, actor, mint,
+                event["decoder_version"], observed_at, received_at,
+                json.dumps(event["account_map"]),
+            )
             if not decoded:
                 return False
 
