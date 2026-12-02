@@ -123,3 +123,16 @@ Issue device pairing codes with `market:read` explicitly selected, or use the up
 Migration `009_independent_event_sources.sql` stores a provider-specific decoded observation for each transaction signature, instruction index and program. Canonical decoded events remain deduplicated for graph and wallet-ledger consumers, while a second provider's matching or conflicting observation is retained separately.
 
 The market-flow API reports the maximum observed, matching and mismatched provider counts for the events in each quote-mint group. A matching observation requires the same signature/instruction/program key plus slot, relation, actor wallet and mint. A mismatch remains visible; it is not silently reconciled away. This is evidence of agreement on decoded event identity, not proof of complete feed coverage, fork finality, instruction-level amounts, price, reserves or executable exit liquidity.
+
+
+## Internal paper runtime boundary
+
+The API exposes server-to-server paper-ledger routes, disabled unless the API process receives a separate 32-byte-minimum PUMPPILOT_INTERNAL_PAPER_SECRET:
+
+- POST /internal/v1/paper/entry — persists a Rust-authorized paper decision, evidence, position snapshot and entry fill atomically.
+- POST /internal/v1/paper/exit — persists a partial/full exit and updated position snapshot atomically.
+- GET /internal/v1/paper/accounts/{account_id}/snapshot — reads the committed position/fill ledger and runs fail-closed restart reconciliation.
+
+Each request signs the exact HTTP method, path, timestamp, nonce and SHA-256 body digest using HMAC-SHA256. Timestamps outside a 30-second window, malformed signatures and replayed nonces are rejected. Migration 011 stores one-time nonces with a short expiry. This secret is separate from the mobile JWT secret and must be generated independently, stored only in server/runtime secret stores, and never sent to Android or included in telemetry.
+
+The routes do not accept mobile bearer tokens. The API currently provides the authenticated persistence boundary; a Rust HTTP client and collector startup integration are separate follow-up work. Do not treat this as an active paper runtime until the Rust engine calls these routes, startup recovery is mandatory, and periodic reconciliation is running. Keep the API's internal routes blocked at any public reverse proxy even though HMAC is required.
