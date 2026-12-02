@@ -1,0 +1,35 @@
+# Pump.fun curve quote ingestion
+
+## Source and trust model
+
+PumpPilot does not call undocumented pump.fun website endpoints. The official Pump.fun developer API documents profile, graph, content, leaderboard and public-wallet-position data, not a supported market quote route. The collector reads the official Pump bonding-curve program account through two separately configured Solana HTTPS RPC providers.
+
+- Program: `6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P`.
+- PDA seeds: `bonding-curve`, then the mint public key.
+- Commitment: `confirmed`.
+- Both providers must return the same account state and be within two context slots.
+- Account owner and Anchor discriminator are validated before decoding.
+- Legacy 81-byte accounts are interpreted as SOL-quoted; the documented appended quote-mint extension is read when present. Non-SOL quotes fail closed.
+- Completed curves fail closed because they have migrated to PumpSwap, whose pool layout and quote path are not implemented here.
+
+## What is stored
+
+The collector polls recent Pump launches, derives the bonding-curve PDA, and stores reserve snapshots plus a configured SOL-size gross buy/sell estimate. The current default size is 0.1 SOL and can be changed with `PUMPFUN_CURVE_QUOTE_SIZE_SOL`. Poll interval and batch size are configurable with `PUMPFUN_CURVE_QUOTE_POLL_SECONDS` and `PUMPFUN_CURVE_QUOTE_BATCH`.
+
+The quote is a constant-product reserve estimate with integer rounding. It is not a signed transaction, transaction simulation or executable fill. Fee-tier decoding is intentionally not approximated: dynamic protocol/creator fees, Token-2022 transfer fees, account initialization/rent, priority fees and tips are not included. Thus the schema hard-codes `fee_schedule_complete=false` and `execution_ready=false`.
+
+## Connection to the brain and executor
+
+The authenticated internal market-context endpoint exposes the latest curve quote. The candidate queue includes the same quote evidence. The Rust paper supervisor consumes the queue and persists the nested quote with its WATCH observation, preserving it for later StrategyInput construction and audit.
+
+The current connection is deliberately evidence-only. It does not authorize entries, create paper fills, or sign/broadcast transactions. The existing candidate adapter still marks `strategy_input_ready=false` and `entry_authorized=false`. The next required work is:
+
+1. Decode the current Pump fee configuration and fee tiers from verified on-chain layouts.
+2. Add exact PumpSwap pool state and size-specific buy/sell quotes after graduation.
+3. Include Token-2022 transfer fee extensions, rent/ATA and network/priority costs.
+4. Simulate transactions and validate exact token/quote deltas.
+5. Build the canonical Rust StrategyInput from complete, fresh, provenance-bearing evidence.
+6. Connect only fully costed quotes to the paper executor; require a fresh exit quote and reconciled paper ledger before any entry.
+7. Validate chronologically on real data before considering a separately approved LIVE signer.
+
+No quote in this stage is considered an executable price or proof of profitability.

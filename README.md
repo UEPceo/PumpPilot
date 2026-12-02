@@ -40,3 +40,11 @@ cargo run --locked --bin virtual_lab -- --repeat 3
 ```
 
 El laboratorio sintético valida reglas deterministas, no demuestra edge. Ver [VPS_RUNTIME_MIGRATION.md](docs/VPS_RUNTIME_MIGRATION.md) y [ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Pump.fun live curve observations
+
+The collector reads Pump bonding-curve account state directly from two independent Solana HTTPS RPC providers at `confirmed` commitment, derives the documented `bonding-curve` PDA, checks provider agreement, and stores size-specific **gross** buy/sell curve estimates. The internal market-context and candidate-queue APIs pass this evidence to the Rust paper supervisor, which stores it with its WATCH observations.
+
+This is not a call to an undocumented Pump.fun website endpoint. Pump.fun's official developer API is a read API for profiles, graph, content, leaderboards and public wallet positions; it does not document a market-quote route. The quote observer therefore uses Pump's published on-chain account layout and Solana RPC. It currently supports SOL-quoted, non-graduated bonding curves only. Graduated PumpSwap pools and non-SOL quote mints remain unavailable.
+
+**Important:** these are gross constant-product estimates, not executable quotes. Protocol/creator dynamic fees, Token-2022 transfer fees, ATA/rent, priority fees, tips and actual transaction simulation are not included. The records explicitly set `fee_schedule_complete=false` and `execution_ready=false`. The paper supervisor stores them as evidence but cannot turn them into entries or fills. Full fee-tier decoding, PumpSwap pool quote support, exact size-specific net quotes, StrategyInput construction and the complete paper entry/exit loop remain mandatory before the executor can open paper positions.
