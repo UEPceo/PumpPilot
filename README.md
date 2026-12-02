@@ -5,7 +5,7 @@ PumpPilot se desarrolla como aplicación **Android nativa (Kotlin + Jetpack Comp
 ## Arquitectura actual y objetivo
 
 - `android/`: interfaz y cliente móvil. Actualmente conserva componentes heredados que dependen de API HTTPS/WSS externa; la migración a runtime local está pendiente.
-- `engine/`: biblioteca Rust de análisis, replay y riesgo. Aún requiere integración Android mediante JNI/NDK.
+- `engine/`: biblioteca Rust de análisis, replay y riesgo. Incluye un puente JNI inicial para Android; el pipeline de evidencias → evaluación → paper todavía no está conectado de extremo a extremo.
 - `collector/`: implementación Python de referencia para ingestión, decodificación, API y persistencia PostgreSQL. No se ejecuta dentro de la APK y debe portarse por etapas a Kotlin/Room.
 - Persistencia objetivo: Room/SQLite local, no PostgreSQL dentro del teléfono.
 - Runtime objetivo: foreground service visible, con Start/Pause/Stop, recuperación segura y límites de batería/temperatura.
@@ -15,7 +15,7 @@ La migración y sus restricciones están documentadas en [ANDROID_LOCAL_RUNTIME_
 
 ## Estado funcional
 
-El repositorio contiene motor Rust y módulos Python de investigación/ingestión, pero la aplicación Android todavía no ejecuta el pipeline completo localmente. La UI actual depende de endpoints remotos para pairing, feed, telemetría y chat. No afirmar que el bot local está operativo hasta completar M1–M6 y probarlo en el dispositivo.
+El repositorio contiene motor Rust y módulos Python de investigación/ingestión, pero la aplicación Android todavía no ejecuta el pipeline completo localmente. La UI actual depende de endpoints remotos para pairing, feed, telemetría y chat. La app ya dispone de runtime local de solo lectura, decodificación conservadora, recuperación acotada y copia portátil cifrada de memoria; faltan la conexión del motor a evidencias suficientes, el ledger paper end-to-end, Turnkey Kotlin y pruebas físicas. No afirmar que el bot local está operativo hasta completar M1–M6 y probarlo en el dispositivo.
 
 Paper/research únicamente. No hay autorización para live trading, firma ni broadcast. La integración Turnkey Python existente es un preflight server-side y no es válida como integración Android.
 
