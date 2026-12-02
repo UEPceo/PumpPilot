@@ -208,6 +208,10 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Decimal(position["remaining_cost_basis_sol"]), Decimal("0.025025"))
         self.assertEqual(Decimal(position["realized_net_pnl_sol"]), Decimal("0.002"))
         self.assertEqual(position["fill_count"], 2)
+        self.assertEqual(
+            set(recovered["seen_idempotency_keys"]),
+            {"paper-restart-partial-005", "paper-restart-partial-005:exit-1"},
+        )
 
         second_exit = {"idempotency_key": "paper-restart-partial-005:exit-2"}
         await record_exit(
