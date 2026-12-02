@@ -101,22 +101,31 @@ def aggregate_token_flows(events: list[dict[str, Any]]) -> dict[str, Any]:
     signature, event_index, program_id. Caller must supply the complete decoded
     same-transaction event set for the analysis window.
     """
-    transaction_counts: dict[tuple[str, str], int] = defaultdict(int)
+    # Deduplicate the raw event set before counting swaps per actor/transaction.
+    # Retransmitted provider copies of one instruction must not create false ambiguity.
+    deduplicated: list[dict[str, Any]] = []
+    seen: set[tuple[str, int, str]] = set()
     for event in events:
-        if event.get("relation") in {"bought", "sold"}:
-            transaction_counts[(str(event.get("signature")), str(event.get("actor_wallet")))] += 1
+        if event.get("relation") not in {"bought", "sold"}:
+            continue
+        try:
+            event_index = int(event.get("event_index", -1))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        identity = (str(event.get("signature")), event_index, str(event.get("program_id")))
+        if identity in seen:
+            continue
+        seen.add(identity)
+        deduplicated.append(event)
+
+    transaction_counts: dict[tuple[str, str], int] = defaultdict(int)
+    for event in deduplicated:
+        transaction_counts[(str(event.get("signature")), str(event.get("actor_wallet")))] += 1
 
     grouped: dict[tuple[str, int], dict[str, Any]] = {}
     excluded: dict[str, int] = defaultdict(int)
-    seen: set[tuple[str, int, str]] = set()
-    for event in events:
+    for event in deduplicated:
         relation = event.get("relation")
-        if relation not in {"bought", "sold"}:
-            continue
-        dedupe = (str(event.get("signature")), int(event.get("event_index", -1)), str(event.get("program_id")))
-        if dedupe in seen:
-            continue
-        seen.add(dedupe)
 
         status = event.get("balance_status")
         quote_mint = event.get("quote_mint")
