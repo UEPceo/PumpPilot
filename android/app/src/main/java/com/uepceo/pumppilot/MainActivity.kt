@@ -148,6 +148,9 @@ fun PumpPilotScreen() {
     var brainEntriesFrozen by remember { mutableStateOf(false) }
     var candidateSummary by remember { mutableStateOf("Candidatos: sin datos") }
     var brainActions by remember { mutableStateOf(emptyList<String>()) }
+    var pumpfunReadStatus by remember { mutableStateOf("Wallet no vinculada") }
+    var pumpfunWalletLabel by remember { mutableStateOf("") }
+    var pumpfunReadAt by remember { mutableStateOf("") }
 
     LaunchedEffect(brainExpanded, accessToken) {
         val token = accessToken
@@ -181,6 +184,19 @@ fun PumpPilotScreen() {
                         }
                     }
                     brainActions = items
+                    val pumpfun = telemetry.optJSONObject("pumpfun_readonly")
+                    pumpfunReadStatus = when (pumpfun?.optString("status")) {
+                        "ok" -> if (pumpfun.optString("degraded").isNotBlank()) "Lectura parcial/degradada" else "Datos oficiales recibidos"
+                        "error" -> "Error: " + pumpfun.optString("error_code", "desconocido")
+                        "pending" -> "Esperando primera lectura"
+                        else -> "Wallet no vinculada"
+                    }
+                    pumpfunWalletLabel = pumpfun?.optString("wallet", "")?.let {
+                        if (it.length > 12) it.take(6) + "…" + it.takeLast(4) else it
+                    } ?: ""
+                    pumpfunReadAt = pumpfun?.optLong("fetched_at_ms", 0L)?.takeIf { it > 0L }?.let {
+                        java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date(it))
+                    } ?: ""
                 } catch (_: Exception) {
                     brainHealth = "Telemetría no disponible"
                 }
@@ -558,6 +574,9 @@ fun PumpPilotScreen() {
                     entriesFrozen = brainEntriesFrozen,
                     candidateSummary = candidateSummary,
                     actions = brainActions,
+                    pumpfunReadStatus = pumpfunReadStatus,
+                    pumpfunWalletLabel = pumpfunWalletLabel,
+                    pumpfunReadAt = pumpfunReadAt,
                 )
             }
         }
@@ -583,6 +602,9 @@ private fun BrainConsole(
     entriesFrozen: Boolean,
     candidateSummary: String,
     actions: List<String>,
+    pumpfunReadStatus: String,
+    pumpfunWalletLabel: String,
+    pumpfunReadAt: String,
 ) {
     PanelCard {
         Row(
@@ -607,6 +629,9 @@ private fun BrainConsole(
             if(entriesFrozen) Text("CIRCUITO DE SEGURIDAD: nuevas entradas congeladas", color=Danger, fontSize=12.sp)
             if(healthReason.isNotBlank()) Text(healthReason, color=Muted, fontSize=11.sp)
             Text(candidateSummary, color=Muted, fontSize=12.sp)
+            Text("PUMP.FUN · SOLO LECTURA", color=Cyan, style=MaterialTheme.typography.labelSmall)
+            Text(pumpfunReadStatus + if(pumpfunReadAt.isNotBlank()) " · " + pumpfunReadAt else "", color=Muted, fontSize=12.sp)
+            if(pumpfunWalletLabel.isNotBlank()) Text("Wallet verificada: "+pumpfunWalletLabel, color=Muted, fontSize=11.sp)
             if(actions.isNotEmpty()) {
                 Text("ÚLTIMAS DECISIONES DEL MOTOR", color=Cyan, style=MaterialTheme.typography.labelSmall)
                 actions.forEach { Text(it, color=Muted, fontSize=11.sp) }
