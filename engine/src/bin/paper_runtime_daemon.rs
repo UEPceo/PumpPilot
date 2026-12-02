@@ -1,6 +1,6 @@
 //! Persistent paper supervisor. Startup is fail-closed: restore and learner history
-//! must reconcile with PostgreSQL before the service reports ready. No market adapter
-//! is connected here, so this daemon deliberately does not create or close positions.
+//! must reconcile with PostgreSQL before the service reports ready. Market observations
+//! can request durable review/reduction directives, but no quote-backed exit is executed.
 use pumppilot_engine::paper_execution::PaperBook;
 use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
 use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
