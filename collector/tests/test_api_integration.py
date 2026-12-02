@@ -479,6 +479,34 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(graph_event["provider_quorum"])
         self.assertEqual(graph_event["evidence_status"], "single_provider_observation")
         self.assertNotIn("confidence", graph_event)
+
+        # A second provider observation must arrive as a new cursor item and
+        # upgrade the same logical event to a two-provider quorum.
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_feeds(provider_id,endpoint_label,enabled)
+                   VALUES('integration-provider-b','integration-test-b',TRUE)
+                   ON CONFLICT(provider_id) DO NOTHING"""
+            )
+            await conn.execute(
+                """INSERT INTO collector_decoded_event_sources
+                   (signature,slot,event_index,program_id,provider_id,instruction_name,
+                    relation,actor_wallet,mint,decoder_version,observed_at,account_map)
+                   VALUES($1,100,0,$2,'integration-provider-b','buy','bought',$3,$4,
+                          'integration-test-b',now(),'{}'::jsonb)
+                   ON CONFLICT(provider_id,signature,event_index,program_id) DO NOTHING""",
+                SIGNATURE, PROGRAM, WALLET, MINT,
+            )
+        quorum_event = None
+        for _ in range(10):
+            candidate = await graph_ws.receive_json(timeout=3)
+            if candidate.get("signature") == SIGNATURE and candidate.get("provider_quorum"):
+                quorum_event = candidate
+                break
+        self.assertIsNotNone(quorum_event)
+        self.assertEqual(quorum_event["provider_agreement_count"], 2)
+        self.assertEqual(quorum_event["evidence_status"], "dual_provider_confirmed")
+        self.assertGreater(quorum_event["event_id"], graph_event["event_id"])
         await graph_ws.close()
 
         # Consent is mandatory before a lab session exists.
