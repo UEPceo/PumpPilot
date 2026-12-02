@@ -40,6 +40,8 @@ pub struct RegimeObservation {
     pub unique_sellers_30s: u32,
     pub creator_sold_60s: Option<bool>,
     pub provider_agreement_coverage_pct: Option<f64>,
+    pub net_quote_flow_ratio_pct: Option<f64>,
+    pub top_wallet_flow_share_pct: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +132,8 @@ impl AdaptiveController {
             x.indicator_trend_strength,
             x.strategy_expectancy_bps,
             x.provider_agreement_coverage_pct,
+            x.net_quote_flow_ratio_pct,
+            x.top_wallet_flow_share_pct,
         ];
         let malformed = numeric.iter().flatten().any(|v| !v.is_finite())
             || x.liquidity_drop_pct.map(|v| !(0.0..=100.0).contains(&v)).unwrap_or(false)
@@ -138,7 +142,9 @@ impl AdaptiveController {
             || x.indicator_conflict_ratio.map(|v| !(0.0..=0.5).contains(&v)).unwrap_or(false)
             || x.indicator_trend_strength.map(|v| !(0.0..=1.0).contains(&v)).unwrap_or(false)
             || x.indicator_alignment.map(|v| v > 2).unwrap_or(false)
-            || x.provider_agreement_coverage_pct.map(|v| !(0.0..=100.0).contains(&v)).unwrap_or(false);
+            || x.provider_agreement_coverage_pct.map(|v| !(0.0..=100.0).contains(&v)).unwrap_or(false)
+            || x.net_quote_flow_ratio_pct.map(|v| !(-100.0..=100.0).contains(&v)).unwrap_or(false)
+            || x.top_wallet_flow_share_pct.map(|v| !(0.0..=100.0).contains(&v)).unwrap_or(false);
 
         let onchain_quorum_valid = x.onchain_evidence_fresh
             && x.onchain_event_count_5m > 0
@@ -186,12 +192,15 @@ impl AdaptiveController {
         let buyer_drop = x.organic_buyers_change_pct.map(|v| v <= -self.config.organic_buyer_drop_pct).unwrap_or(false);
         let creator_selling = x.creator_sold_60s == Some(true);
         let seller_dominance = x.unique_sellers_30s > x.unique_buyers_30s;
+        let quote_flow_distribution = x.net_quote_flow_ratio_pct.map(|v| v <= -30.0).unwrap_or(false)
+            && x.price_change_pct.map(|v| v < 0.0).unwrap_or(false);
         let critical = creator_selling
             || liquidity_drop.map(|v| v >= self.config.critical_liquidity_drop_pct).unwrap_or(false)
             || drawdown.map(|v| v >= self.config.critical_drawdown_pct).unwrap_or(false);
         let distribution = liquidity_drop.map(|v| v >= self.config.distribution_liquidity_drop_pct).unwrap_or(false)
             || drawdown.map(|v| v >= self.config.distribution_drawdown_pct).unwrap_or(false)
             || seller_dominance
+            || quote_flow_distribution
             || (buyer_drop && x.price_change_pct.map(|v| v < 0.0).unwrap_or(false))
             || bearish_indicator;
         let high_volatility = x.volatility_ratio
@@ -208,6 +217,7 @@ impl AdaptiveController {
             MarketRegime::Capitulation
         } else if distribution {
             reasons.push("market_distribution_detected");
+            if quote_flow_distribution { reasons.push("dual_provider_quote_flow_negative_with_price_weakness"); }
             if bearish_indicator { reasons.push("multi_indicator_bearish_alignment"); }
             MarketRegime::Distribution
         } else if high_volatility {
@@ -273,6 +283,7 @@ mod tests {
             onchain_evidence_fresh: true, onchain_event_count_5m: 12,
             unique_buyers_30s: 8, unique_sellers_30s: 3,
             creator_sold_60s: Some(false), provider_agreement_coverage_pct: Some(100.0),
+            net_quote_flow_ratio_pct: Some(20.0), top_wallet_flow_share_pct: Some(25.0),
         }
     }
 
