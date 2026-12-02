@@ -97,3 +97,5 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 
 - [x] Preserve each provider's decoded observation independently of canonical event deduplication; expose matching and mismatched source counts for token flow.
 - [ ] Add slot/fork reconciliation and provider gap backfill before using source agreement as a hard market-data confidence gate.
+
+- [x] Quantify the percentage of decoded balance events matched by both independent providers; strategy entry requires 100% observed-event agreement and zero mismatches.
