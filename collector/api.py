@@ -964,8 +964,42 @@ async def internal_market_context(request: web.Request) -> web.Response:
         and flow_provider_coverage == 100.0
         and all_flow_events == valid_flow_events
     )
+    async with request.app[POOL_KEY].acquire() as conn:
+        curve_quote = await conn.fetchrow(
+            """SELECT curve_address,slot,virtual_token_reserves::text,
+                      virtual_quote_reserves::text,real_token_reserves::text,
+                      real_quote_reserves::text,quote_size_lamports,
+                      buy_tokens_raw_gross::text,sell_quote_lamports_gross::text,
+                      buy_impact_pct_gross::text,sell_impact_pct_gross::text,
+                      round_trip_gross_return_pct::text,provider_quorum,
+                      fee_schedule_complete,execution_ready,observed_at
+               FROM pumpfun_curve_quotes WHERE mint=$1
+               ORDER BY observed_at DESC,quote_id DESC LIMIT 1""", mint
+        )
+    curve_quote_json = None
+    if curve_quote:
+        quote_age_ms = max(0, int((now-curve_quote["observed_at"]).total_seconds()*1000))
+        curve_quote_json = {
+            "source": "pumpfun_bonding_curve_onchain_rpc",
+            "curve_address": curve_quote["curve_address"],
+            "slot": curve_quote["slot"],
+            "observed_at": _json_time(curve_quote["observed_at"]),
+            "age_ms": quote_age_ms,
+            "quote_size_lamports": curve_quote["quote_size_lamports"],
+            "buy_tokens_raw_gross": curve_quote["buy_tokens_raw_gross"],
+            "sell_quote_lamports_gross": curve_quote["sell_quote_lamports_gross"],
+            "buy_impact_pct_gross": curve_quote["buy_impact_pct_gross"],
+            "sell_impact_pct_gross": curve_quote["sell_impact_pct_gross"],
+            "round_trip_gross_return_pct": curve_quote["round_trip_gross_return_pct"],
+            "provider_quorum": curve_quote["provider_quorum"],
+            "fee_schedule_complete": curve_quote["fee_schedule_complete"],
+            "execution_ready": curve_quote["execution_ready"],
+            "limitations": ["gross_curve_math_only", "protocol_creator_fees_not_included",
+                            "token2022_transfer_fees_not_included", "priority_fees_not_included",
+                            "not_an_executable_quote"],
+        }
     return web.json_response({
-        "mint": mint, "source": "dexscreener",
+        "mint": mint, "source": "dexscreener", "pumpfun_curve_quote": curve_quote_json,
         "pair_address": current["pair_address"] if current else None,
         "observed_at": _json_time(current["observed_at"]) if current else None,
         "snapshot_age_ms": age_ms,

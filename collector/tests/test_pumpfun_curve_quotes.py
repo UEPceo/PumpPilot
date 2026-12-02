@@ -1,0 +1,72 @@
+import base64
+import unittest
+
+from solders.pubkey import Pubkey
+
+from collector.pumpfun_curve_quotes import (
+    BONDING_CURVE_DISCRIMINATOR, PUMP_PROGRAM_ID,
+    CurveState, decode_curve_account, derive_bonding_curve, quote_curve_round_trip,
+)
+
+MINT = "So11111111111111111111111111111111111111112"
+
+
+def account_bytes(*, complete=0, quote_mint=None):
+    raw = bytearray(BONDING_CURVE_DISCRIMINATOR)
+    for value in (1_000_000_000_000, 30_000_000_000, 800_000_000_000,
+                  1_000_000_000, 1_000_000_000_000_000):
+        raw.extend(value.to_bytes(8, "little"))
+    raw.append(complete)
+    raw.extend(bytes(Pubkey.default()))
+    if quote_mint is not None:
+        raw.extend(bytes([0, 0]))
+        raw.extend(bytes(Pubkey.from_string(quote_mint)))
+    return bytes(raw)
+
+
+class PumpFunCurveQuoteTests(unittest.TestCase):
+    def test_derives_curve_pda(self):
+        address = derive_bonding_curve(MINT)
+        self.assertEqual(len(address), 44)
+
+    def test_decodes_legacy_sol_curve_layout(self):
+        raw = account_bytes()
+        state = decode_curve_account(MINT, "Curve111", 123, PUMP_PROGRAM_ID,
+                                     base64.b64encode(raw).decode())
+        self.assertEqual(state.slot, 123)
+        self.assertIsNone(state.quote_mint)
+        self.assertFalse(state.complete)
+        self.assertEqual(state.virtual_quote_reserves, 30_000_000_000)
+
+    def test_computes_gross_buy_and_sell_quote(self):
+        state = CurveState(MINT, "Curve111", 123, 1_000_000_000_000,
+                           30_000_000_000, 800_000_000_000, 1_000_000_000,
+                           1_000_000_000_000_000, False, str(Pubkey.default()), None)
+        quote = quote_curve_round_trip(state, 100_000_000)
+        self.assertGreater(quote["buy_tokens_raw_gross"], 0)
+        self.assertGreater(quote["sell_quote_lamports_gross"], 0)
+        self.assertGreater(float(quote["buy_impact_pct_gross"]), 0)
+        self.assertIn("round_trip_gross_return_pct", quote)
+
+    def test_rejects_graduated_and_non_sol_curve(self):
+        state = CurveState(MINT, "Curve111", 123, 1_000_000, 30_000, 800_000,
+                           1_000, 1_000_000, True, str(Pubkey.default()), None)
+        with self.assertRaisesRegex(ValueError, "graduated"):
+            quote_curve_round_trip(state, 1_000)
+        non_sol = CurveState(MINT, "Curve111", 123, 1_000_000, 30_000, 800_000,
+                             1_000, 1_000_000, False, str(Pubkey.default()), "SomeMint")
+        with self.assertRaisesRegex(ValueError, "non_sol"):
+            quote_curve_round_trip(non_sol, 1_000)
+
+    def test_rejects_wrong_owner_or_discriminator(self):
+        raw = account_bytes()
+        encoded = base64.b64encode(raw).decode()
+        with self.assertRaisesRegex(ValueError, "owner"):
+            decode_curve_account(MINT, "Curve111", 1, "WrongOwner", encoded)
+        with self.assertRaisesRegex(ValueError, "layout"):
+            decode_curve_account(MINT, "Curve111", 1, PUMP_PROGRAM_ID,
+                                 base64.b64encode(b"bad").decode())
+
+
+if __name__ == "__main__":
+    unittest.main()

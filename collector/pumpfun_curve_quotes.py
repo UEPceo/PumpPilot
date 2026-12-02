@@ -1,0 +1,228 @@
+"""Read-only, dual-RPC Pump bonding-curve quote observer.
+
+Quotes are gross curve math from confirmed on-chain state. Protocol/creator fees,
+Token-2022 transfer fees, ATA/rent, priority fees and execution are NOT included;
+therefore these observations are never executable orders or paper fills.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import os
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal, ROUND_CEILING
+from typing import Any
+
+import aiohttp
+import asyncpg
+from solders.pubkey import Pubkey
+
+LOG = logging.getLogger("pumppilot.pumpfun_curve_quotes")
+PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+BONDING_CURVE_DISCRIMINATOR = bytes.fromhex("17b7f83760d8ac60")
+SOL_MINT = "So11111111111111111111111111111111111111112"
+LAMPORTS_PER_SOL = 1_000_000_000
+POLL_SECONDS = max(3, int(os.getenv("PUMPFUN_CURVE_QUOTE_POLL_SECONDS", "5")))
+BATCH_LIMIT = max(1, min(100, int(os.getenv("PUMPFUN_CURVE_QUOTE_BATCH", "50"))))
+QUOTE_SIZE_SOL = Decimal(os.getenv("PUMPFUN_CURVE_QUOTE_SIZE_SOL", "0.1"))
+MAX_RESPONSE_BYTES = 2_000_000
+
+
+@dataclass(frozen=True)
+class CurveState:
+    mint: str
+    address: str
+    slot: int
+    virtual_token_reserves: int
+    virtual_quote_reserves: int
+    real_token_reserves: int
+    real_quote_reserves: int
+    token_total_supply: int
+    complete: bool
+    creator: str
+    quote_mint: str | None
+
+
+def derive_bonding_curve(mint: str) -> str:
+    mint_key = Pubkey.from_string(mint)
+    program = Pubkey.from_string(PUMP_PROGRAM_ID)
+    address, _bump = Pubkey.find_program_address([b"bonding-curve", bytes(mint_key)], program)
+    return str(address)
+
+
+def decode_curve_account(mint: str, address: str, slot: int, owner: str, encoded: str) -> CurveState:
+    if owner != PUMP_PROGRAM_ID:
+        raise ValueError("pump_curve_owner_mismatch")
+    raw = base64.b64decode(encoded, validate=True)
+    if len(raw) < 81 or raw[:8] != BONDING_CURVE_DISCRIMINATOR:
+        raise ValueError("pump_curve_account_layout_unrecognized")
+    u64 = lambda offset: int.from_bytes(raw[offset:offset + 8], "little", signed=False)
+    complete_byte = raw[48]
+    if complete_byte not in (0, 1):
+        raise ValueError("pump_curve_invalid_complete_flag")
+    creator = str(Pubkey.from_bytes(raw[49:81]))
+    # Current documented layout appends mayhem/cashback flags and quote mint.
+    # Older 81-byte accounts predate quote_mint and are legacy SOL curves.
+    quote_mint = None
+    if len(raw) >= 115:
+        mayhem, cashback = raw[81], raw[82]
+        if mayhem not in (0, 1) or cashback not in (0, 1):
+            raise ValueError("pump_curve_invalid_extension_flags")
+        quote_bytes = raw[83:115]
+        quote_mint = str(Pubkey.from_bytes(quote_bytes))
+        if quote_mint == "11111111111111111111111111111111":
+            quote_mint = None
+    return CurveState(
+        mint=mint, address=address, slot=slot,
+        virtual_token_reserves=u64(8), virtual_quote_reserves=u64(16),
+        real_token_reserves=u64(24), real_quote_reserves=u64(32),
+        token_total_supply=u64(40), complete=bool(complete_byte),
+        creator=creator, quote_mint=quote_mint,
+    )
+
+
+def quote_curve_round_trip(state: CurveState, quote_lamports: int) -> dict[str, Any]:
+    if quote_lamports <= 0 or state.virtual_token_reserves <= 0 or state.virtual_quote_reserves <= 0:
+        raise ValueError("pump_curve_reserves_invalid")
+    if state.complete:
+        raise ValueError("pump_curve_graduated_to_pumpswap")
+    if state.quote_mint is not None:
+        raise ValueError("pump_curve_non_sol_quote_not_supported")
+    vt, vq = state.virtual_token_reserves, state.virtual_quote_reserves
+    k = vt * vq
+    # Conservative integer rounding; gross constant-product math only.
+    new_vq = vq + quote_lamports
+    new_vt = (k + new_vq - 1) // new_vq
+    tokens_out = min(vt - new_vt, state.real_token_reserves)
+    if tokens_out <= 0:
+        raise ValueError("pump_curve_insufficient_real_token_reserves")
+    sell_new_vt = vt - tokens_out
+    sell_new_vq = (k + sell_new_vt - 1) // sell_new_vt
+    gross_sell_lamports = max(0, vq - sell_new_vq)
+    spot_lamports_per_token_raw = Decimal(vq) / Decimal(vt)
+    buy_effective = Decimal(quote_lamports) / Decimal(tokens_out)
+    sell_effective = Decimal(gross_sell_lamports) / Decimal(tokens_out)
+    buy_impact_pct = max(Decimal(0), (buy_effective / spot_lamports_per_token_raw - 1) * 100)
+    sell_impact_pct = max(Decimal(0), (1 - sell_effective / spot_lamports_per_token_raw) * 100)
+    return {
+        "quote_size_lamports": quote_lamports,
+        "buy_tokens_raw_gross": tokens_out,
+        "sell_quote_lamports_gross": gross_sell_lamports,
+        "spot_lamports_per_token_raw": str(spot_lamports_per_token_raw),
+        "buy_impact_pct_gross": str(buy_impact_pct),
+        "sell_impact_pct_gross": str(sell_impact_pct),
+        "round_trip_gross_return_pct": str(
+            (Decimal(gross_sell_lamports) / Decimal(quote_lamports) - 1) * 100
+        ),
+    }
+
+
+async def _rpc_curve(session: aiohttp.ClientSession, url: str, bearer: str, mint: str) -> CurveState:
+    address = derive_bonding_curve(mint)
+    request = {
+        "jsonrpc": "2.0", "id": 1, "method": "getAccountInfo",
+        "params": [address, {"encoding": "base64", "commitment": "confirmed"}],
+    }
+    headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
+    async with session.post(url, json=request, headers=headers) as response:
+        if response.status == 429 or response.status >= 500:
+            raise RuntimeError(f"pump_curve_rpc_transient_http_{response.status}")
+        response.raise_for_status()
+        raw = await response.content.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise RuntimeError("pump_curve_rpc_response_too_large")
+        body = json.loads(raw)
+    if body.get("error"):
+        raise RuntimeError("pump_curve_rpc_error")
+    result = body.get("result") or {}
+    context = result.get("context") or {}
+    value = result.get("value")
+    if not isinstance(context.get("slot"), int) or not isinstance(value, dict):
+        raise ValueError("pump_curve_rpc_account_missing")
+    data = value.get("data")
+    if not isinstance(data, list) or len(data) != 2 or data[1] != "base64":
+        raise ValueError("pump_curve_rpc_encoding_invalid")
+    return decode_curve_account(mint, address, context["slot"], value.get("owner", ""), data[0])
+
+
+async def fetch_quorum_curve(session: aiohttp.ClientSession, mint: str) -> CurveState:
+    configs = []
+    for suffix in ("A", "B"):
+        url = os.getenv(f"SOLANA_PROVIDER_{suffix}_HTTP", "").strip()
+        bearer = os.getenv(f"SOLANA_PROVIDER_{suffix}_BEARER_TOKEN", "").strip()
+        if not url.startswith("https://"):
+            raise RuntimeError("two_https_solana_rpc_providers_required")
+        configs.append((url, bearer))
+    if configs[0][0] == configs[1][0]:
+        raise RuntimeError("independent_solana_rpc_providers_required")
+    a, b = await asyncio.gather(
+        _rpc_curve(session, *configs[0], mint),
+        _rpc_curve(session, *configs[1], mint),
+    )
+    if a.slot != b.slot or a != b:
+        raise RuntimeError("pump_curve_provider_quorum_conflict")
+    return a
+
+
+async def persist_quote(pool: asyncpg.Pool, state: CurveState, quote_size_sol: Decimal) -> None:
+    quote_lamports = int((quote_size_sol * LAMPORTS_PER_SOL).to_integral_value(rounding=ROUND_CEILING))
+    quote = quote_curve_round_trip(state, quote_lamports)
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """INSERT INTO pumpfun_curve_quotes
+               (mint,curve_address,slot,virtual_token_reserves,virtual_quote_reserves,
+                real_token_reserves,real_quote_reserves,token_total_supply,curve_complete,
+                creator,quote_mint,quote_size_lamports,buy_tokens_raw_gross,
+                sell_quote_lamports_gross,buy_impact_pct_gross,sell_impact_pct_gross,
+                round_trip_gross_return_pct,provider_quorum,fee_schedule_complete,
+                execution_ready,observed_at)
+               VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,
+                      TRUE,FALSE,FALSE,now())""",
+            state.mint, state.address, state.slot, state.virtual_token_reserves,
+            state.virtual_quote_reserves, state.real_token_reserves, state.real_quote_reserves,
+            state.token_total_supply, state.complete, state.creator, state.quote_mint,
+            quote["quote_size_lamports"], quote["buy_tokens_raw_gross"],
+            quote["sell_quote_lamports_gross"], quote["buy_impact_pct_gross"],
+            quote["sell_impact_pct_gross"], quote["round_trip_gross_return_pct"],
+        )
+
+
+async def quote_loop(pool: asyncpg.Pool) -> None:
+    if not QUOTE_SIZE_SOL.is_finite() or not Decimal("0.001") <= QUOTE_SIZE_SOL <= Decimal("5"):
+        raise RuntimeError("PUMPFUN_CURVE_QUOTE_SIZE_SOL_must_be_between_0.001_and_5")
+    timeout = aiohttp.ClientTimeout(total=8)
+    connector = aiohttp.TCPConnector(limit=16, ttl_dns_cache=300)
+    semaphore = asyncio.Semaphore(8)
+    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+        while True:
+            try:
+                async with pool.acquire() as conn:
+                    rows = await conn.fetch(
+                        """SELECT mint FROM token_launches
+                           WHERE program_id=$1 AND completeness<>'invalid'
+                           ORDER BY created_record_at DESC LIMIT $2""",
+                        PUMP_PROGRAM_ID, BATCH_LIMIT,
+                    )
+                async def observe(mint: str) -> None:
+                    async with semaphore:
+                        try:
+                            state = await fetch_quorum_curve(session, mint)
+                            await persist_quote(pool, state, QUOTE_SIZE_SOL)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            LOG.debug("pump_curve_quote_unavailable mint=%s error=%s",
+                                      mint[:10], type(exc).__name__)
+                await asyncio.gather(*(observe(row["mint"]) for row in rows))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOG.warning("pump_curve_quote_cycle_failed error=%s", type(exc).__name__)
+            await asyncio.sleep(POLL_SECONDS)
+
+
+async def start_quote_task(pool: asyncpg.Pool) -> asyncio.Task:
+    return asyncio.create_task(quote_loop(pool), name="pumpfun-curve-quotes")
