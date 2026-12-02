@@ -121,7 +121,7 @@ def write_trace(path: Path, records: list[dict]) -> str:
             canonical = json.dumps(record, separators=(",", ":"), sort_keys=True)
             digest = hashlib.sha256((previous_hash + canonical).encode("utf-8")).hexdigest()
             chained = {**record, "previous_hash": previous_hash, "hash": digest}
-            handle.write(json.dumps(chained, separators=(",", ":"), sort_keys=True) + "\\n")
+            handle.write(json.dumps(chained, separators=(",", ":"), sort_keys=True) + "\n")
             previous_hash = digest
     return previous_hash
 
