@@ -12,13 +12,14 @@ import json
 import os
 import hashlib
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Iterable
 
 import asyncpg
+from collector.replay_features import build_replay_features, fetch_replay_event_history
 
 D = Decimal
 TIERS = (10_000, 50_000, 100_000)
@@ -47,6 +48,10 @@ class Candidate:
     entry_liquidity: Decimal
     exit_liquidity: Decimal
     momentum_bps: Decimal
+    unique_buyers_30s: int | None = None
+    unique_sellers_30s: int | None = None
+    provider_agreement_coverage_pct: Decimal | None = None
+    creator_sold_60s: bool | None = None
 
 
 def dec(value, default=None):
@@ -112,6 +117,54 @@ def build_candidates(
             else:
                 index += 1
     return sorted(candidates, key=lambda x: (x.entry_at, x.mint, x.pair))
+
+
+def filter_candidates_by_onchain_evidence(candidates: list[Candidate], events: list[dict],
+                                       min_unique_buyers_30s: int = 2,
+                                       min_provider_coverage_pct: Decimal = D("100")) -> tuple[list[Candidate], dict]:
+    """Fail-closed replay gate: require corroborated organic demand and known creator status."""
+    events_by_mint: dict[str, list[dict]] = defaultdict(list)
+    for event in events:
+        mint = event.get("mint")
+        if isinstance(mint, str) and mint:
+            events_by_mint[mint].append(event)
+    accepted = []
+    rejected = 0
+    insufficient = 0
+    for candidate in candidates:
+        feature = build_replay_features(
+            events_by_mint.get(candidate.mint, []), candidate.entry_at
+        ).get(candidate.mint)
+        if feature is None or feature["provider_agreement_coverage_pct"] is None:
+            insufficient += 1
+            continue
+        coverage = D(str(feature["provider_agreement_coverage_pct"]))
+        creator_sold = feature["creator_sold_60s"]
+        if creator_sold is None:
+            insufficient += 1
+            continue
+        if (coverage < min_provider_coverage_pct
+                or feature["unique_buyers_30s"] < min_unique_buyers_30s
+                or feature["unique_buyers_30s"] <= feature["unique_sellers_30s"]
+                or creator_sold):
+            rejected += 1
+            continue
+        accepted.append(replace(
+            candidate,
+            unique_buyers_30s=feature["unique_buyers_30s"],
+            unique_sellers_30s=feature["unique_sellers_30s"],
+            provider_agreement_coverage_pct=coverage,
+            creator_sold_60s=creator_sold,
+        ))
+    return accepted, {
+        "input_candidates": len(candidates),
+        "accepted_candidates": len(accepted),
+        "rejected_by_onchain_signal": rejected,
+        "insufficient_onchain_evidence": insufficient,
+        "minimum_unique_buyers_30s": min_unique_buyers_30s,
+        "minimum_provider_agreement_coverage_pct": str(min_provider_coverage_pct),
+        "creator_sale_must_be_known_absent": True,
+    }
 
 
 def write_trace(path: Path, records: list[dict]) -> str:
@@ -188,6 +241,10 @@ def simulate_tier(
             "entry_price_usd": str(candidate.entry_price),
             "exit_price_usd": str(candidate.exit_price),
             "momentum_bps": str(candidate.momentum_bps),
+            "onchain_unique_buyers_30s": candidate.unique_buyers_30s,
+            "onchain_unique_sellers_30s": candidate.unique_sellers_30s,
+            "onchain_provider_agreement_coverage_pct": str(candidate.provider_agreement_coverage_pct) if candidate.provider_agreement_coverage_pct is not None else None,
+            "onchain_creator_sold_60s": candidate.creator_sold_60s,
             "notional_usd": str(notional),
             "entry_fee_usd": str(entry_fee),
             "exit_fee_usd": str(exit_fee),
@@ -277,6 +334,29 @@ async def run(args) -> int:
         min_liquidity_usd=D(str(args.min_liquidity_usd)),
         max_gap_seconds=args.max_gap_seconds,
     )
+    onchain_stats = {
+        "input_candidates": len(candidates), "accepted_candidates": 0,
+        "rejected_by_onchain_signal": 0, "insufficient_onchain_evidence": len(candidates),
+        "status": "no_market_candidates" if not candidates else "not_loaded",
+    }
+    if candidates:
+        mint_list = sorted({candidate.mint for candidate in candidates})
+        conn = await asyncpg.connect(database_url)
+        try:
+            event_history = await fetch_replay_event_history(
+                conn, mint_list,
+                min(candidate.entry_at for candidate in candidates),
+                max(candidate.entry_at for candidate in candidates),
+            )
+        finally:
+            await conn.close()
+        candidates, onchain_stats = filter_candidates_by_onchain_evidence(
+            candidates, event_history,
+            min_unique_buyers_30s=args.min_unique_buyers_30s,
+            min_provider_coverage_pct=D(str(args.min_provider_coverage_pct)),
+        )
+        onchain_stats["event_rows_loaded"] = len(event_history)
+        onchain_stats["status"] = "applied"
     tiers = {}
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -295,6 +375,7 @@ async def run(args) -> int:
         report["distinct_mints"] = len({key[0] for key in series})
         report["distinct_pairs"] = len(series)
         report["eligible_candidate_round_trips"] = len(candidates)
+        report["onchain_signal_filter"] = onchain_stats
         report["dataset_start"] = min((s.observed_at for v in series.values() for s in v), default=None)
         report["dataset_end"] = max((s.observed_at for v in series.values() for s in v), default=None)
         report["dataset_start"] = report["dataset_start"].isoformat() if report["dataset_start"] else None
@@ -308,6 +389,8 @@ async def run(args) -> int:
             "momentum_threshold_bps": str(args.momentum_threshold_bps),
             "minimum_displayed_liquidity_usd": str(args.min_liquidity_usd),
             "maximum_gap_seconds": args.max_gap_seconds,
+            "minimum_unique_buyers_30s": args.min_unique_buyers_30s,
+            "minimum_provider_agreement_coverage_pct": str(args.min_provider_coverage_pct),
         }
         report["trace_file"] = str(trace_path)
         tiers[str(tier)] = report
@@ -336,13 +419,17 @@ def parse_args():
     parser.add_argument("--momentum-threshold-bps", type=Decimal, default=D("150"))
     parser.add_argument("--min-liquidity-usd", type=Decimal, default=D("10000"))
     parser.add_argument("--max-gap-seconds", type=int, default=180)
+    parser.add_argument("--min-unique-buyers-30s", type=int, default=2)
+    parser.add_argument("--min-provider-coverage-pct", type=Decimal, default=D("100"))
     parser.add_argument("--fee-bps", type=Decimal, default=D("25"))
     parser.add_argument("--base-slippage-bps", type=Decimal, default=D("20"))
     parser.add_argument("--impact-multiplier", type=Decimal, default=D("0.25"))
     parser.add_argument("--max-slippage-bps", type=Decimal, default=D("500"))
     args = parser.parse_args()
-    if args.max_snapshots < 1 or args.lookback < 1 or args.holding_snapshots < 1 or args.max_gap_seconds < 1:
-        parser.error("snapshot limits, lookback, holding snapshots and max gap must be positive")
+    if args.max_snapshots < 1 or args.lookback < 1 or args.holding_snapshots < 1 or args.max_gap_seconds < 1 or args.min_unique_buyers_30s < 1:
+        parser.error("snapshot limits, lookback, holding snapshots, max gap and buyer threshold must be positive")
+    if not D(0) < args.min_provider_coverage_pct <= D(100):
+        parser.error("minimum provider agreement coverage must be in (0, 100]")
     if args.starting_balance_usd <= 0 or not D(0) < args.position_fraction <= D("0.01"):
         parser.error("starting balance must be positive and position fraction in (0, 0.01]")
     if any(x < 0 for x in (args.fee_bps, args.base_slippage_bps, args.impact_multiplier, args.max_slippage_bps)):
