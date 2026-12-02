@@ -1013,7 +1013,7 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
         if account is None:
             raise web.HTTPNotFound(text="paper_account_not_found")
         rows = await conn.fetch(
-            """SELECT outcome_id,position_id,regime,setup,net_return_fraction,
+            """SELECT outcome_id,position_id,regime,setup,net_return_fraction,indicator_features,
                       (EXTRACT(EPOCH FROM closed_at)*1000)::BIGINT AS closed_at_ms
                FROM paper_edge_outcomes
                WHERE account_id=$1
@@ -1038,6 +1038,7 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
             "setup": row["setup"],
             "net_return_fraction": str(row["net_return_fraction"]),
             "closed_at_ms": row["closed_at_ms"],
+            "indicator_features": row["indicator_features"],
         } for row in rows],
     })
 
