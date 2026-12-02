@@ -439,11 +439,29 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
             "SELECT COALESCE(MAX(id),0) FROM collector_decoded_events"
         )
         edges = await conn.fetch(
-            """SELECT id,from_entity_id,to_entity_id,relation,first_seen_at,last_seen_at,
-                      event_count,confidence,amount_quote_total
-               FROM wallet_graph_edges
-               WHERE from_entity_id=$1 OR to_entity_id=$1
-               ORDER BY last_seen_at DESC LIMIT $2""",
+            """SELECT g.id,g.from_entity_id,g.to_entity_id,g.relation,g.first_seen_at,g.last_seen_at,
+                      g.event_count,g.confidence,g.amount_quote_total,
+                      q.curve_address,q.slot AS liquidity_slot,
+                      q.virtual_token_reserves::text AS virtual_token_reserves,
+                      q.virtual_quote_reserves::text AS virtual_quote_reserves,
+                      q.real_token_reserves::text AS real_token_reserves,
+                      q.real_quote_reserves::text AS real_quote_reserves,
+                      q.quote_size_lamports,q.buy_tokens_raw_gross::text AS buy_tokens_raw_gross,
+                      q.sell_quote_lamports_gross::text AS sell_quote_lamports_gross,
+                      q.buy_impact_pct_gross::text AS buy_impact_pct_gross,
+                      q.sell_impact_pct_gross::text AS sell_impact_pct_gross,
+                      q.provider_quorum AS liquidity_provider_quorum,
+                      q.fee_schedule_complete AS liquidity_fee_schedule_complete,
+                      q.execution_ready AS liquidity_execution_ready,q.observed_at AS liquidity_observed_at
+               FROM wallet_graph_edges g
+               LEFT JOIN LATERAL (
+                 SELECT * FROM pumpfun_curve_quotes
+                 WHERE curve_address=$1 OR curve_address=CASE
+                   WHEN g.from_entity_id=$1 THEN g.to_entity_id ELSE g.from_entity_id END
+                 ORDER BY observed_at DESC,quote_id DESC LIMIT 1
+               ) q ON TRUE
+               WHERE g.from_entity_id=$1 OR g.to_entity_id=$1
+               ORDER BY g.last_seen_at DESC LIMIT $2""",
             entity_id, limit,
         )
         edge_ids = [int(edge["id"]) for edge in edges]
@@ -488,6 +506,25 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
             "confidence": e["confidence"],
             "first_seen_at": _json_time(e["first_seen_at"]),
             "last_seen_at": _json_time(e["last_seen_at"]),
+            "derived_market_structure": e["relation"] == "trades_in" and int(e["event_count"]) == 0,
+            "liquidity": ({
+                "source": "pumpfun_bonding_curve_onchain_rpc",
+                "curve_address": e["curve_address"],
+                "slot": e["liquidity_slot"],
+                "virtual_token_reserves": e["virtual_token_reserves"],
+                "virtual_quote_reserves": e["virtual_quote_reserves"],
+                "real_token_reserves": e["real_token_reserves"],
+                "real_quote_reserves": e["real_quote_reserves"],
+                "quote_size_lamports": e["quote_size_lamports"],
+                "buy_tokens_raw_gross": e["buy_tokens_raw_gross"],
+                "sell_quote_lamports_gross": e["sell_quote_lamports_gross"],
+                "buy_impact_pct_gross": e["buy_impact_pct_gross"],
+                "sell_impact_pct_gross": e["sell_impact_pct_gross"],
+                "provider_quorum": e["liquidity_provider_quorum"],
+                "fee_schedule_complete": e["liquidity_fee_schedule_complete"],
+                "execution_ready": e["liquidity_execution_ready"],
+                "observed_at": _json_time(e["liquidity_observed_at"]),
+            } if e["curve_address"] else None),
             "evidence": evidence_by_edge.get(int(e["id"]), []),
         } for e in edges],
         "stream_cursor": int(stream_cursor or 0),

@@ -184,23 +184,50 @@ async def persist_quote(pool: asyncpg.Pool, state: CurveState, quote_size_sol: D
     quote_lamports = int((quote_size_sol * LAMPORTS_PER_SOL).to_integral_value(rounding=ROUND_CEILING))
     quote = quote_curve_round_trip(state, quote_lamports)
     async with pool.acquire() as conn:
-        await conn.execute(
-            """INSERT INTO pumpfun_curve_quotes
-               (mint,curve_address,slot,virtual_token_reserves,virtual_quote_reserves,
-                real_token_reserves,real_quote_reserves,token_total_supply,curve_complete,
-                creator,quote_mint,quote_size_lamports,buy_tokens_raw_gross,
-                sell_quote_lamports_gross,buy_impact_pct_gross,sell_impact_pct_gross,
-                round_trip_gross_return_pct,provider_quorum,fee_schedule_complete,
-                execution_ready,observed_at)
-               VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,
-                      TRUE,FALSE,FALSE,now())""",
-            state.mint, state.address, state.slot, state.virtual_token_reserves,
-            state.virtual_quote_reserves, state.real_token_reserves, state.real_quote_reserves,
-            state.token_total_supply, state.complete, state.creator, state.quote_mint,
-            quote["quote_size_lamports"], quote["buy_tokens_raw_gross"],
-            quote["sell_quote_lamports_gross"], quote["buy_impact_pct_gross"],
-            quote["sell_impact_pct_gross"], quote["round_trip_gross_return_pct"],
-        )
+        async with conn.transaction():
+            await conn.execute(
+                """INSERT INTO pumpfun_curve_quotes
+                   (mint,curve_address,slot,virtual_token_reserves,virtual_quote_reserves,
+                    real_token_reserves,real_quote_reserves,token_total_supply,curve_complete,
+                    creator,quote_mint,quote_size_lamports,buy_tokens_raw_gross,
+                    sell_quote_lamports_gross,buy_impact_pct_gross,sell_impact_pct_gross,
+                    round_trip_gross_return_pct,provider_quorum,fee_schedule_complete,
+                    execution_ready,observed_at)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,
+                          TRUE,FALSE,FALSE,now())""",
+                state.mint, state.address, state.slot, state.virtual_token_reserves,
+                state.virtual_quote_reserves, state.real_token_reserves, state.real_quote_reserves,
+                state.token_total_supply, state.complete, state.creator, state.quote_mint,
+                quote["quote_size_lamports"], quote["buy_tokens_raw_gross"],
+                quote["sell_quote_lamports_gross"], quote["buy_impact_pct_gross"],
+                quote["sell_impact_pct_gross"], quote["round_trip_gross_return_pct"],
+            )
+            now = datetime.now(timezone.utc)
+            await conn.execute(
+                """INSERT INTO wallet_graph_nodes
+                   (entity_id,entity_kind,label,first_seen_at,last_seen_at,label_source)
+                   VALUES($1,'token',$1,$2,$2,'pumpfun-curve-rpc')
+                   ON CONFLICT(entity_id) DO UPDATE SET last_seen_at=GREATEST(
+                     wallet_graph_nodes.last_seen_at,EXCLUDED.last_seen_at),updated_at=now()""",
+                state.mint, now,
+            )
+            await conn.execute(
+                """INSERT INTO wallet_graph_nodes
+                   (entity_id,entity_kind,label,first_seen_at,last_seen_at,label_source)
+                   VALUES($1,'pool',$1,$2,$2,'pumpfun-curve-rpc')
+                   ON CONFLICT(entity_id) DO UPDATE SET last_seen_at=GREATEST(
+                     wallet_graph_nodes.last_seen_at,EXCLUDED.last_seen_at),updated_at=now()""",
+                state.address, now,
+            )
+            await conn.execute(
+                """INSERT INTO wallet_graph_edges
+                   (from_entity_id,to_entity_id,relation,first_seen_at,last_seen_at,event_count,confidence)
+                   VALUES($1,$2,'trades_in',$3,$3,0,0.95)
+                   ON CONFLICT(from_entity_id,to_entity_id,relation) DO UPDATE SET
+                     last_seen_at=GREATEST(wallet_graph_edges.last_seen_at,EXCLUDED.last_seen_at),
+                     confidence=GREATEST(wallet_graph_edges.confidence,EXCLUDED.confidence)""",
+                state.mint, state.address, now,
+            )
 
 
 async def quote_loop(pool: asyncpg.Pool) -> None:
