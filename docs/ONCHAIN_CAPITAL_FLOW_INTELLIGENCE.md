@@ -2,7 +2,7 @@
 
 Date: 2026-12-02
 Branch: `strategy-edge-research-plan`
-Status: swap-flow ingestion and read APIs implemented; direct SOL/SPL transfer provenance is decoded and persisted with a two-provider quorum; net quote-flow features are wired into the Rust paper position supervisor. Candidate-entry ranking still needs a dedicated candidate feed integration. Paper/research only.
+Status: swap-flow ingestion and read APIs implemented; direct SOL/SPL transfer provenance is decoded and persisted with a two-provider quorum; net quote-flow features are wired into the Rust paper position supervisor. The persisted Rust paper-entry path now fetches fresh market/on-chain context and applies a quorum-gated candidate flow filter. A separate autonomous candidate-discovery scheduler and full StrategyInput builder remain outstanding. Paper/research only.
 
 ## Objective
 
@@ -46,6 +46,20 @@ Track where quote-denominated capital is entering and leaving tokens, which wall
 - Wallet volume concentration is an activity statistic, not proof of coordinated ownership.
 - Net quote flow into a token is not automatically net new capital into the Solana ecosystem: wallet internal transfers and cross-token rotations are different concepts.
 
+## Candidate-entry connection
+
+The persisted PaperBook::open_adaptive_persisted path now fetches /internal/v1/market/{mint}/context at the candidate-entry boundary. It passes dual-provider freshness, event count, buyer/seller breadth, buyer momentum, creator sale status, same-quote-pair net-flow ratio, top-wallet share and price change to AdaptiveNetEdgeRuntime::evaluate_entry_with_onchain_flow. Missing/stale evidence is downgraded to Watch; a creator sale vetoes entry; negative flow plus seller dominance, or severe buyer deterioration with a falling price, rejects entry; highly concentrated positive flow is limited to 10% research sizing. The complete evidence snapshot is stored with the paper strategy observation and decision.
+
+This closes the previously disconnected on-chain-to-paper-entry adapter. It does not yet create a fully autonomous candidate source: mint discovery still originates in the existing collector/market observation path, and the complete seven-stage StrategyInput builder requires verified authority, holder, creator-risk, execution-cost and size-specific exit-quote inputs. No missing field is fabricated.
+
+## Autonomous closed-trade profit score
+
+Migration 025_paper_trade_profit_scores.sql stores one immutable score for every fully closed paper position. The score uses reconciled realized net PnL divided by original entry notional (including entry fees), after realized execution costs:
+
+score = round(50 + 50 × tanh(net_return / 0.05))
+
+The range is 0–100; 50 is break-even. It is monotonic, size-normalized and versioned as profit-score-v1. The score is computed only after the final close, in the same PostgreSQL transaction as the reconciled fill ledger and edge outcome. The entry-time on-chain evidence is stored alongside it for later cohort analysis. The Rust learner independently recomputes the same score from restored net returns, exposes mean historical profit score in its assessment and adds diagnostic feedback to candidate decisions. Net-return/HAC statistics remain the primary promotion gate; the score is a transformed view of the same profit outcome, not a second independent reward and is never double-counted.
+
 ## Transfer provenance and wallet graph
 
 Migration `024_onchain_transfer_evidence.sql` adds provider-scoped transfer observations and records the provider agreement count on materialized funding links. `GET /v1/wallet/funding-paths?wallet=...&direction=incoming|outgoing&max_hops=3&max_age_seconds=3600` returns bounded, cycle-safe paths over only two-provider-confirmed direct transfers. `incoming` (default) walks backward toward observed funders; `outgoing` follows transfers sent by the wallet. Native SOL uses lamports with 9 decimals and is labelled `native:SOL`; SPL and Token-2022 transfers require exact token-account owner metadata. No ATA owner is guessed, and no inferred beneficial ownership or common control is produced.
@@ -68,8 +82,8 @@ The supervisor now also receives a quote-asset-specific net-flow ratio `(buy_raw
 
 ## Next integration work
 
-1. Add a versioned candidate feed and a dedicated paper candidate-evaluation worker that fetches flow snapshots and records Reject/Watch/Enter decisions with exact feature vectors and evidence IDs.
-2. Add prequential prediction logs and outcome reconciliation; only closed, reconciled paper trades may update learners.
+1. Add an autonomous candidate-discovery scheduler and verified StrategyInput builder; only feed complete authority, holder, creator-risk, execution-cost and executable exit-quote evidence into the now-connected on-chain paper-entry gate.
+2. Add prequential prediction logs and outcome reconciliation; only closed, reconciled paper trades may update learners. Persist the profit-score version and compare score calibration against chronological out-of-sample net returns.
 3. Extend wallet activity with launch participation, creator-linked transfer histories and repeated timing statistics, while keeping relationship confidence separate from identity claims.
 4. Add pool-vault reconciliation and executable-size quotes before using transfer/swap notional for position sizing.
 5. Replay historical opportunities chronologically with identical fee/slippage/MEV assumptions and compare against a no-flow baseline before any promotion.
