@@ -14,7 +14,7 @@ Turn the launch, wallet-behaviour, rug-pull, market-structure and execution rese
 6. **Account risk** — calculate size from equity, stop distance and round-trip costs, then apply per-position and total exposure limits. Validated paper risk is capped at 1%; exploratory research samples at 0.1%. Daily loss limits block new risk.
 7. **Exitability and cost** — require a fresh, size-specific sell quote, at least 2x estimated exit depth versus intended position, bounded entry/exit impact and known round-trip costs. If any quote or cost input is absent or stale, do not enter.
 
-The collector integration should short-circuit in this order: run inexpensive integrity/token/behaviour/demand/price/risk checks first, then request the size-specific sell quote only for candidates that survive. The current Rust evaluator consumes a complete immutable observation; the quote-fetch orchestration and real market-data adapter are still pending.
+The collector integration should short-circuit in this order: run inexpensive integrity/token/behaviour/demand/price/risk checks first, then request the size-specific sell quote only for candidates that survive. Timestamped DEX Screener price/liquidity context is now connected to open-position monitoring, but it is not an executable quote or on-chain reserve feed. The seven-stage entry evaluator still consumes a complete immutable observation; real OHLCV reconstruction, quote-fetch orchestration and on-chain depth remain pending.
 
 ## Open-position feedback loop
 
@@ -66,7 +66,7 @@ This first module is deterministic and in-memory. It is not yet wired to the str
 
 The same runtime accepts a closed-trade outcome only when its PaperBook position is closed and the supplied net-return sign agrees with the realized net SOL PnL. Stable position IDs make repeated learning attempts idempotency-safe. The selected segment's realized expectancy and sample count are then passed to the existing adaptive regime controller, whose risk actions are applied to the open paper positions through `PaperBook::apply_adaptive_decision`.
 
-**Runtime status:** the learner is rebuilt from the durable closed-trade outcome table at startup and periodically thereafter. Any incomplete history or reconciliation failure freezes the account durably and records an integrity event. The Compose paper-runtime supervisor is recovery/learning/integrity-only: no market adapter or fresh size-specific quote source is connected, so it deliberately opens no positions. This remains paper-only.
+**Runtime status:** the learner is rebuilt from the durable closed-trade outcome table at startup and periodically thereafter. Any incomplete history or reconciliation failure freezes the account durably and records an integrity event. The Compose paper-runtime supervisor reads fresh DEX Screener context for each open position, runs per-position hysteresis, and durably records freeze/reduction/exit-review directives. It still has no size-specific sell quote, validated on-chain pool reserve or OHLCV stream; it deliberately creates no positions and executes no exits. This remains paper-only.
 
 
 ## Adaptive versus baseline synthetic experiment
