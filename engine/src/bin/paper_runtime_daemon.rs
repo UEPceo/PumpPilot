@@ -144,7 +144,8 @@ mod tests {
                 price_change_pct: Some(if mint == "mint-1" { 1.0 } else { 0.0 }),
                 liquidity_drop_pct: None, onchain_evidence_fresh: true,
                 onchain_event_count_5m: 4, onchain_unique_buyers_30s: 3,
-                onchain_unique_sellers_30s: 1, onchain_creator_sold_60s: Some(false),
+                onchain_unique_sellers_30s: 1, onchain_buyer_change_pct: Some(0.0),
+                onchain_creator_sold_60s: Some(false),
                 onchain_provider_agreement_coverage_pct: Some(100.0),
             }
         });
