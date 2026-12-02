@@ -274,6 +274,13 @@ def allocate_capital(
     eligible = [key for key, report in reports.items() if report["eligible"]]
     raw: dict[str, float] = {}
     stressed_returns = {key: reports[key]["net_returns_stressed"] for key in eligible}
+    correlation_matrix = {
+        key: {
+            other: (1.0 if key == other else _correlation(stressed_returns[key], stressed_returns[other]))
+            for other in eligible
+        }
+        for key in eligible
+    }
     for key in eligible:
         values = stressed_returns[key]
         variance = stdev(values) ** 2 if len(values) > 1 else 0.0
@@ -286,7 +293,7 @@ def allocate_capital(
         for other in eligible:
             if other == key:
                 continue
-            penalty += abs(_correlation(stressed_returns[key], stressed_returns[other])) * raw[other]
+            penalty += abs(correlation_matrix[key][other]) * raw[other]
         adjusted[key] = raw[key] / penalty
     weights = _capped_weights(adjusted)
     # Explicit zero weights make degraded, paused and regime-blocked strategies
