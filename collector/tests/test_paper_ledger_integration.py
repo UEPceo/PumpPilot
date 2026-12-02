@@ -381,7 +381,7 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             post_path = "/internal/v1/paper/controller-state"
             body = {
                 "account_id": str(self.account_id), "position_id": position_id,
-                "adverse_observations": 2, "observed_at_ms": 1000,
+                "adverse_observations": 2, "observed_at_ms": 1000, "expected_previous_observed_at_ms": 0,
             }
             raw = json.dumps(body, separators=(",", ":")).encode()
             for replay in (False, True):
@@ -395,7 +395,7 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status, 200)
                 self.assertEqual((await response.json())["idempotent_replay"], replay)
 
-            stale = dict(body, adverse_observations=1, observed_at_ms=999)
+            stale = dict(body, adverse_observations=1, observed_at_ms=1001, expected_previous_observed_at_ms=0)
             raw_stale = json.dumps(stale, separators=(",", ":")).encode()
             timestamp = str(int(time.time()))
             nonce = "nonce-" + uuid.uuid4().hex
