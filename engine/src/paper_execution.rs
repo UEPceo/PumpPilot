@@ -301,6 +301,11 @@ mod tests {
         assert_eq!(b.open(conflict),Err("idempotency_key_conflict"));
         assert_eq!(b.positions().len(),1);
     }
+    #[test] fn research_action_requires_research_mode_flag() {
+        let mut b=PaperBook::default();let mut r=open_request();
+        r.decision.action=EntryAction::EnterPaperResearch;r.decision.research_mode=false;
+        assert_eq!(b.open(r),Err("paper_mode_mismatch"));
+    }
     #[test] fn stale_entry_quote_blocks_paper_fill() {
         let mut b=PaperBook::default();let mut r=open_request();r.quote_age_ms=4_000;
         assert_eq!(b.open(r),Err("entry_quote_stale"));
