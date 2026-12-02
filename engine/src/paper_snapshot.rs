@@ -307,14 +307,17 @@ pub fn parse_market_context(input: &str) -> Result<MarketContextSnapshot, String
         optional_number(root, "onchain_provider_agreement_coverage_pct")?;
     let onchain_net_flow_ratio_pct = optional_number(root, "onchain_net_flow_ratio_pct")?;
     let onchain_top_wallet_share_pct = optional_number(root, "onchain_top_wallet_share_pct")?;
+    let empty_graph = HashMap::new();
     let graph = match root.get("onchain_graph") {
         Some(Value::Object(value)) => value,
-        _ => return Err("market_context_missing_onchain_graph".into()),
+        None | Some(Value::Null) => &empty_graph,
+        _ => return Err("invalid_market_context_onchain_graph".into()),
     };
     let graph_u64 = |key: &str| -> Result<u64, String> {
         match graph.get(key) {
+            None => Ok(0),
             Some(Value::Number(raw)) => raw.parse::<u64>().map_err(|_| format!("invalid_graph_{key}")),
-            _ => Err(format!("missing_graph_{key}")),
+            _ => Err(format!("invalid_graph_{key}")),
         }
     };
     let graph_edge_count = graph_u64("edge_count")?;
@@ -323,10 +326,10 @@ pub fn parse_market_context(input: &str) -> Result<MarketContextSnapshot, String
     let graph_evidence_count = graph_u64("evidence_count")?;
     let graph_relation_types = graph_u64("relation_types")?;
     let graph_latest_event_age_ms = match graph.get("latest_event_age_ms") {
-        Some(Value::Null) => None,
+        None | Some(Value::Null) => None,
         Some(Value::Number(raw)) => Some(raw.parse::<u64>().map_err(|_| "invalid_graph_age")?),
-        _ => return Err("missing_graph_latest_event_age_ms".into()),
-    };
+        _ => Err("invalid_graph_latest_event_age_ms".into()),
+    }?;
 
     if onchain_net_flow_ratio_pct.map(|v| !(-100.0..=100.0).contains(&v)).unwrap_or(false) {
         return Err("market_context_net_flow_ratio_out_of_range".into());

@@ -165,6 +165,7 @@ fun PumpPilotScreen() {
     var brainHealthReason by remember { mutableStateOf("") }
     var brainEntriesFrozen by remember { mutableStateOf(false) }
     var candidateSummary by remember { mutableStateOf("Candidatos: sin datos") }
+    var calibrationSummary by remember { mutableStateOf("Calibración: esperando primer arranque") }
     var brainActions by remember { mutableStateOf(emptyList<String>()) }
     var pumpfunReadStatus by remember { mutableStateOf("Wallet no vinculada") }
     var pumpfunWalletLabel by remember { mutableStateOf("") }
@@ -181,6 +182,18 @@ fun PumpPilotScreen() {
                     brainHealth = telemetry.optString("strategy_health_status", "Sin informe")
                     brainHealthReason = telemetry.optString("strategy_health_reason", "")
                     brainEntriesFrozen = telemetry.optBoolean("entries_frozen", true)
+                    val calibration = telemetry.optJSONObject("learning_calibration")
+                    calibrationSummary = if (calibration == null || !calibration.optBoolean("started", false)) {
+                        "Calibración: pendiente de primer arranque"
+                    } else if (calibration.optBoolean("ready", false)) {
+                        "Calibración completada · evidencias mínimas verificadas"
+                    } else {
+                        "Aprendizaje de mercado · " + (calibration.optLong("remaining_seconds") / 3600) +
+                            " h restantes · bloqueos: " +
+                            (calibration.optJSONArray("blocking_reasons")?.let { arr ->
+                                (0 until arr.length()).joinToString(", ") { arr.optString(it) }
+                            } ?: "evidencia insuficiente")
+                    }
                     val candidates = telemetry.optJSONObject("candidate_counts")
                     candidateSummary = if (candidates == null) "Candidatos: sin datos" else
                         "En espera de evidencias: " + candidates.optInt("awaiting_evidence") +

@@ -126,6 +126,7 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
                       count(*) FILTER (WHERE candidate_state='blocked') AS blocked
                FROM paper_candidate_queue WHERE candidate_state<>'expired'"""
         )
+        learning_calibration = await _runtime_calibration_status(conn)
         pumpfun_observation = None
         if account is not None:
             pumpfun_observation = await conn.fetchrow(
@@ -149,7 +150,7 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
         "strategy_health_reason": account["strategy_health_reason"] if account else None,
         "strategy_health_updated_at": _json_time(account["strategy_health_updated_at"]) if account else None,
         "entries_frozen": bool(account["entries_frozen"]) if account else True,
-        "learning_calibration": await _runtime_calibration_status(request.app[POOL_KEY]),
+        "learning_calibration": learning_calibration,
         "health_report": dict(health) if health else None,
         "recent_decisions": [{
             "mint": row["mint"], "action": row["action"], "score": row["score"],
