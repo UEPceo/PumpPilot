@@ -17,6 +17,23 @@ A successful build, synthetic soak, indicator score, win rate, or in-sample retu
 5. The swap decoder/reconciler work is not yet validated end-to-end. Token-side balance deltas alone do not establish quote amount, execution price, fees or per-instruction attribution when several swaps share a mint.
 6. Existing synthetic 10k/50k/100k runs must remain labelled synthetic. No real-market profitability claim is permitted until timestamped market data and execution assumptions are independently validated.
 
+## Baseline paper-account export (implemented; execution not yet run)
+
+A read-only exporter is available as `collector.paper_attribution`. It joins closed/open positions to their original decisions and fill ledger, preserves the opportunity denominator from `paper_strategy_observations`, and summarizes counterfactual shadow labels separately by horizon and decision action.
+
+Run it from the repository root with a database account restricted to SELECT:
+
+```bash
+DATABASE_URL="$PUMPPILOT_READONLY_DATABASE_URL" \
+  python -m collector.paper_attribution \
+  --account-id "$PAPER_ACCOUNT_ID" \
+  --output paper-attribution.json
+```
+
+The report checks that each closed position's realized PnL matches the sum of its sell-fill realized PnL, reports fee and slippage fields, and flags mismatches instead of repairing them. Shadow returns are never included in realized PnL, win rate or profit factor.
+
+Known schema limitation found during implementation: `paper_fills` does not persist an explicit exit trigger/reason or structured per-exit decision context. Therefore the report deliberately labels loss attribution as unclassified instead of inferring that a loss came from selection, timing, stop logic or liquidity. Adding reliable exit-reason provenance is a prerequisite for causal loss attribution. The exporter is read-only and has not been run against a configured paper database in this work session.
+
 ## Phase 0 — Freeze and reproduce the baseline
 
 Deliverables:
@@ -169,8 +186,8 @@ Provisional research gates (not profitability guarantees):
 
 ## Immediate implementation sequence
 
-1. Create a reproducible baseline manifest and per-decision/per-trade export.
-2. Add a loss-attribution report with reconciliation to total PnL.
+1. Run the read-only per-decision/per-trade export and capture a reproducible baseline manifest.
+2. Persist explicit exit-reason provenance, then add causal loss attribution reconciled to total PnL.
 3. Audit the existing paper fill/cost model against the market replay contract.
 4. Complete transaction-level quote-side reconciliation and short-bar integrity before enabling 5s/15s research.
 5. Build the chronological replay dataset and no-trade controls.
