@@ -35,7 +35,7 @@ Hace falta todo a la vez. Si falta un dato, la respuesta es no.
 3. Evidencia OOS persistida, no escrita a mano:
    - ≥ 300 cierres.
    - LCB 95% HAC > 0 sobre retornos ya netos, con coste estresado a ≥ 1.5× (`stressed = neto - coste * (multiplicador - 1)`), calculado con `mean_hac_lower_bound_95`.
-   - Profit factor ≥ 1.35. Si la evidencia trae un suelo por familia más alto, se usa ese. Un suelo por debajo de 1.35 se rechaza. `main` no define suelos por familia.
+   - Profit factor ≥ 1.35. Si la evidencia trae un suelo más alto, se usa ese. Si el id coincide con una familia de `strategy_policy`, el suelo es el máximo entre 1.35, el declarado y el de la familia (1.40 en launch y wallet alpha). Un suelo por debajo de 1.35 se rechaza. El 1.2 del walk-forward de investigación no se consulta.
    - Drawdown máximo ≤ 15% de la equity.
    - Arrastre de fees ≤ 40% del PnL bruto positivo.
    - LCB > 0 en al menos 2 regímenes. `Unknown` invalida la serie.
@@ -46,7 +46,7 @@ Hace falta todo a la vez. Si falta un dato, la respuesta es no.
 6. `AdaptiveController` no pide `FreezeNewEntries` ni `PauseStrategy`, y el régimen no es `Unknown`.
 7. Firmante disponible: externo (`backend` + clave pública) o fichero fuera del repositorio. No hay clave por defecto. El binario entregado no lee el fichero.
 
-La orden, además, usa `position_size_with_costs`, un techo de asignación ≤ 8% de la equity, un tope de slippage ≤ 300 bps (el tope de impacto de entrada) y una simulación en seco antes del router. El id de cliente es idempotente. Un fill que no cuadra engancha el kill switch.
+La orden, además, usa `position_size_with_costs` y el peso de `paper_allocation_fraction` tras `allocate_portfolio`. Si el libro está congelado o el peso es 0, no hay tamaño. El edge que ve el asignador es el `assess` del learner con el que se armó el proceso, no un valor declarado en la orden. El tope de slippage es 300 bps (el tope de impacto de entrada) y hay una simulación en seco antes del router. El id de cliente es idempotente. Un fill que no cuadra engancha el kill switch.
 
 ## Kill switch y desarme
 

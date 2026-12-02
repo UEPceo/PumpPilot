@@ -23,6 +23,10 @@ use crate::adaptive::{AdaptiveController, MarketRegime, PositionAction, RegimeOb
 use crate::collector::{evaluate_feed_health, CollectorConfig, FeedHeartbeat};
 use crate::edge_optimizer::{EdgeAction, NetEdgeLearner, SetupKey};
 use crate::market::position_size_with_costs;
+use crate::portfolio_allocator::{
+    allocate_portfolio, paper_allocation_fraction, strategy_policy, AllocationContext,
+    StrategyInput,
+};
 use crate::statistics::mean_hac_lower_bound_95;
 
 /// No checked-in strategy has passed the out-of-sample gates. Do not flip this
@@ -43,8 +47,6 @@ pub const DAILY_LOSS_FREEZE: f64 = 0.02;
 /// Same 1% cap as `evaluate_entry`. Stricter than the 2% paper sizing cap.
 pub const MAX_PER_TRADE_RISK: f64 = 0.01;
 pub const MIN_HEALTH_SCORE: u8 = 70;
-/// Spec cap on one strategy's fraction of equity. Above this, the order is refused.
-pub const MAX_ALLOCATOR_FRACTION: f64 = 0.08;
 /// 300 bps matches the strategy entry-impact cap of 3%. A wider cap is refused.
 pub const MAX_SLIPPAGE_BPS: u32 = 300;
 /// Same streak that `edge_optimizer` blocks on (`MAX_CONSECUTIVE_LOSSES`).
@@ -286,8 +288,9 @@ pub struct OosEvidence {
     pub cost_stress_multiplier: f64,
     /// When the persisted research record carries a family floor above 1.35, that
     /// floor is enforced. A floor below 1.35 is a refusal, not a softer gate.
-    /// `main` has no per-family live floor; the research walk-forward still uses 1.2
-    /// and that looser number is not consulted here.
+    /// A known family in `portfolio_allocator::strategy_policy` raises the floor
+    /// further (1.40 for launch and wallet alpha). The research walk-forward's
+    /// 1.2 is not consulted.
     pub family_profit_factor_floor: Option<f64>,
     pub regime_labels: Vec<MarketRegime>,
 }
@@ -312,14 +315,7 @@ impl OosGateReport {
 
 pub fn evaluate_oos_gates(evidence: &OosEvidence) -> OosGateReport {
     let mut reasons = Vec::new();
-    let floor = match evidence.family_profit_factor_floor {
-        None => MIN_PROFIT_FACTOR,
-        Some(value) if value.is_finite() && value >= MIN_PROFIT_FACTOR => value,
-        Some(_) => {
-            reasons.push("oos_family_floor_loosens_minimum");
-            MIN_PROFIT_FACTOR
-        }
-    };
+    let floor = profit_factor_floor(evidence, &mut reasons);
     if !valid_id(&evidence.strategy_id, 64) {
         reasons.push("oos_strategy_id_invalid");
     }
@@ -401,6 +397,23 @@ pub fn evaluate_oos_gates(evidence: &OosEvidence) -> OosGateReport {
         positive_lcb_regimes,
         reasons,
     }
+}
+
+fn profit_factor_floor(evidence: &OosEvidence, reasons: &mut Vec<&'static str>) -> f64 {
+    let mut floor = MIN_PROFIT_FACTOR;
+    if let Some(value) = evidence.family_profit_factor_floor {
+        if value.is_finite() && value >= MIN_PROFIT_FACTOR {
+            floor = floor.max(value);
+        } else {
+            reasons.push("oos_family_floor_loosens_minimum");
+        }
+    }
+    if let Some(policy) = strategy_policy(&evidence.strategy_id) {
+        if policy.min_profit_factor.is_finite() && policy.min_profit_factor >= MIN_PROFIT_FACTOR {
+            floor = floor.max(policy.min_profit_factor);
+        }
+    }
+    floor
 }
 
 fn empty_oos(closed_trades: usize, floor: f64, reasons: Vec<&'static str>) -> OosGateReport {
@@ -666,7 +679,7 @@ pub enum OrderSide {
     Sell,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct OrderIntent {
     pub client_order_id: String,
     pub mint: String,
@@ -680,7 +693,10 @@ pub struct OrderIntent {
     pub current_exposure_sol: f64,
     pub max_exposure_sol: f64,
     pub daily_loss_fraction: f64,
-    pub allocator_fraction: Option<f64>,
+    /// Family key understood by `portfolio_allocator`. Unknown keys size to zero.
+    pub strategy_key: String,
+    pub allocation_inputs: Option<Vec<StrategyInput>>,
+    pub allocation_context: Option<AllocationContext>,
     pub quoted_slippage_bps: Option<u32>,
     pub max_slippage_bps: Option<u32>,
 }
@@ -818,6 +834,7 @@ enum TradingMode {
 
 struct StoredOrder {
     intent: OrderIntent,
+    fraction: f64,
     record: OrderRecord,
 }
 
@@ -826,6 +843,8 @@ pub struct LiveRuntime {
     kill_latched: bool,
     config: LiveConfig,
     signer: SignerKind,
+    armed_learner: Option<NetEdgeLearner>,
+    armed_setup: SetupKey,
     last_good_ms: Option<u64>,
     orders: HashMap<String, StoredOrder>,
     audit: Vec<String>,
@@ -856,6 +875,11 @@ impl LiveRuntime {
             kill_latched: false,
             config,
             signer: SignerKind::Unavailable,
+            armed_learner: None,
+            armed_setup: SetupKey {
+                regime: 0,
+                setup: 0,
+            },
             last_good_ms: None,
             orders: HashMap::new(),
             audit: Vec::new(),
@@ -939,16 +963,20 @@ impl LiveRuntime {
         if !reasons.is_empty() {
             self.mode = TradingMode::Paper;
             self.signer = SignerKind::Unavailable;
+            self.armed_learner = None;
             self.last_good_ms = None;
             let _ = self.record("arm_refused", &reasons);
             return Err(ArmingRefusal { reasons });
         }
         self.mode = TradingMode::Live;
         self.signer = request.signer;
+        self.armed_learner = request.snapshot.learner.clone();
+        self.armed_setup = request.snapshot.setup_key;
         self.last_good_ms = Some(request.snapshot.now_ms);
         if self.record("armed", &[]).is_err() {
             self.mode = TradingMode::Paper;
             self.signer = SignerKind::Unavailable;
+            self.armed_learner = None;
             self.last_good_ms = None;
             return Err(ArmingRefusal {
                 reasons: vec!["audit_log_unavailable"],
@@ -1000,8 +1028,19 @@ impl LiveRuntime {
         if !valid_order_id(&order.client_order_id) {
             return Err(OrderRefusal::one("invalid_client_order_id"));
         }
+        let fraction = match live_allocation_fraction(self, &order) {
+            Ok(fraction) => fraction,
+            Err(reason) => {
+                if self.orders.contains_key(&order.client_order_id) {
+                    return Err(OrderRefusal::one("idempotency_key_conflict"));
+                }
+                return Err(OrderRefusal::one(reason));
+            }
+        };
         if let Some(existing) = self.orders.get(&order.client_order_id) {
-            return if existing.intent == order {
+            return if same_ticket(&existing.intent, &order)
+                && existing.fraction.to_bits() == fraction.to_bits()
+            {
                 Ok(existing.record.clone())
             } else {
                 Err(OrderRefusal::one("idempotency_key_conflict"))
@@ -1015,7 +1054,7 @@ impl LiveRuntime {
                 return Err(OrderRefusal::one("data_gap"));
             }
         }
-        let (size, quoted, max_slippage, reasons) = order_plan(&order);
+        let (size, quoted, max_slippage, reasons) = order_plan(&order, fraction);
         if !reasons.is_empty() {
             return Err(OrderRefusal { reasons });
         }
@@ -1069,6 +1108,7 @@ impl LiveRuntime {
             order_id.clone(),
             StoredOrder {
                 intent: order,
+                fraction,
                 record: record.clone(),
             },
         );
@@ -1232,7 +1272,69 @@ impl Debug for LiveRuntime {
     }
 }
 
-fn order_plan(order: &OrderIntent) -> (f64, u32, u32, Vec<&'static str>) {
+fn live_allocation_fraction(
+    runtime: &LiveRuntime,
+    order: &OrderIntent,
+) -> Result<f64, &'static str> {
+    let mut inputs = order
+        .allocation_inputs
+        .clone()
+        .ok_or("allocator_size_missing")?;
+    let context = order
+        .allocation_context
+        .clone()
+        .ok_or("allocator_size_missing")?;
+    if order.strategy_key.is_empty() {
+        return Err("allocator_size_missing");
+    }
+    let learner = runtime
+        .armed_learner
+        .as_ref()
+        .ok_or("edge_optimizer_not_allow_validated")?;
+    let assessment = learner.assess(runtime.armed_setup);
+    if assessment.action != EdgeAction::AllowValidated {
+        return Err("edge_optimizer_not_allow_validated");
+    }
+    let mut found = false;
+    for input in &mut inputs {
+        if input.key == order.strategy_key {
+            input.edge = Some(assessment.clone());
+            found = true;
+        }
+    }
+    if !found {
+        return Err("allocator_size_zero");
+    }
+    let state = allocate_portfolio(&inputs, &context);
+    if state.frozen {
+        return Err("allocator_book_frozen");
+    }
+    let fraction = paper_allocation_fraction(&state, &order.strategy_key);
+    if !fraction.is_finite() || fraction <= 0.0 {
+        return Err("allocator_size_zero");
+    }
+    Ok(fraction)
+}
+
+fn same_ticket(left: &OrderIntent, right: &OrderIntent) -> bool {
+    left.client_order_id == right.client_order_id
+        && left.mint == right.mint
+        && left.side == right.side
+        && left.strategy_key == right.strategy_key
+        && left.equity_sol == right.equity_sol
+        && left.risk_fraction == right.risk_fraction
+        && left.entry_price == right.entry_price
+        && left.stop_price == right.stop_price
+        && left.round_trip_cost_fraction == right.round_trip_cost_fraction
+        && left.max_position_sol == right.max_position_sol
+        && left.current_exposure_sol == right.current_exposure_sol
+        && left.max_exposure_sol == right.max_exposure_sol
+        && left.daily_loss_fraction == right.daily_loss_fraction
+        && left.quoted_slippage_bps == right.quoted_slippage_bps
+        && left.max_slippage_bps == right.max_slippage_bps
+}
+
+fn order_plan(order: &OrderIntent, allocator_fraction: f64) -> (f64, u32, u32, Vec<&'static str>) {
     let mut reasons = Vec::new();
     if !valid_id(&order.mint, 64) {
         reasons.push("order_parameters_invalid");
@@ -1243,11 +1345,8 @@ fn order_plan(order: &OrderIntent) -> (f64, u32, u32, Vec<&'static str>) {
     if daily_loss_blocks(Some(order.daily_loss_fraction)) {
         reasons.push("daily_loss_missing_or_freezes");
     }
-    match order.allocator_fraction {
-        None => reasons.push("allocator_size_missing"),
-        Some(fraction)
-            if fraction.is_finite() && fraction > 0.0 && fraction <= MAX_ALLOCATOR_FRACTION => {}
-        Some(_) => reasons.push("allocator_fraction_invalid"),
+    if !allocator_fraction.is_finite() || allocator_fraction <= 0.0 {
+        reasons.push("allocator_size_zero");
     }
     let slippage = match (order.quoted_slippage_bps, order.max_slippage_bps) {
         (Some(_quoted), Some(max)) if max > MAX_SLIPPAGE_BPS => {
@@ -1268,7 +1367,6 @@ fn order_plan(order: &OrderIntent) -> (f64, u32, u32, Vec<&'static str>) {
         return (0.0, 0, 0, reasons);
     }
     let (quoted, max_slippage) = slippage.unwrap_or((0, 0));
-    let allocator = order.allocator_fraction.unwrap_or(0.0);
     let risk_size = position_size_with_costs(
         order.equity_sol,
         order.risk_fraction,
@@ -1280,7 +1378,7 @@ fn order_plan(order: &OrderIntent) -> (f64, u32, u32, Vec<&'static str>) {
         order.max_exposure_sol,
         order.daily_loss_fraction,
     );
-    let size = risk_size.min(order.equity_sol * allocator);
+    let size = risk_size.min(order.equity_sol * allocator_fraction);
     if !size.is_finite() || size <= 0.0 {
         reasons.push("position_size_rejected_by_risk_engine");
         return (0.0, quoted, max_slippage, reasons);
@@ -1598,10 +1696,41 @@ mod tests {
             current_exposure_sol: 0.0,
             max_exposure_sol: 1.0,
             daily_loss_fraction: 0.0,
-            allocator_fraction: Some(0.08),
+            strategy_key: "selective_launch".into(),
+            allocation_inputs: Some(passing_allocation().0),
+            allocation_context: Some(passing_allocation().1),
             quoted_slippage_bps: Some(50),
             max_slippage_bps: Some(100),
         }
+    }
+
+    fn passing_allocation() -> (Vec<StrategyInput>, AllocationContext) {
+        let gross: Vec<f64> = (0..300)
+            .map(|index| 0.02 + (index % 3) as f64 * 0.001)
+            .collect();
+        let input = StrategyInput {
+            key: "selective_launch".into(),
+            gross_returns: gross,
+            all_in_cost_fractions: vec![0.001; 300],
+            max_drawdown_fraction: 0.05,
+            max_consecutive_losses: 0,
+            health: "healthy".into(),
+            edge: None,
+            regimes_with_positive_lcb: Some(2),
+            wallet: None,
+        };
+        let context = AllocationContext {
+            regime: MarketRegime::Expansion,
+            daily_loss_fraction: 0.0,
+            health_score: 90.0,
+            trade_risk_fraction: 0.005,
+            fractional_kelly: crate::portfolio_allocator::KELLY_FRACTION,
+            provider_agreement_pct: Some(100.0),
+            feed_gap_ms: Some(100),
+            volatility_ratio: Some(1.0),
+            indicator_conflict_ratio: Some(0.10),
+        };
+        (vec![input], context)
     }
 
     #[test]
@@ -1838,6 +1967,16 @@ mod tests {
         evidence.family_profit_factor_floor = Some(1.40);
         let stricter = evaluate_oos_gates(&evidence);
         assert_eq!(stricter.profit_factor_floor, 1.40);
+        let mut launch = synthetic_evidence(300);
+        launch.strategy_id = "selective_launch".into();
+        let launch_report = evaluate_oos_gates(&launch);
+        assert_eq!(
+            launch_report.profit_factor_floor,
+            strategy_policy("selective_launch")
+                .unwrap()
+                .min_profit_factor
+        );
+        assert!(launch_report.passed(), "{:?}", launch_report.reasons);
         evidence.observed_net_returns[295..].fill(-0.01);
         assert!(evaluate_oos_gates(&evidence)
             .reasons
@@ -2030,14 +2169,29 @@ mod tests {
             .submit_order(loss, 10_000)
             .unwrap_err()
             .contains("daily_loss_missing_or_freezes"));
-        let mut alloc = sample_order("order-alloc");
-        alloc.allocator_fraction = Some(f64::from_bits(MAX_ALLOCATOR_FRACTION.to_bits() + 1));
+        let mut short_book = sample_order("order-alloc");
+        short_book.allocation_inputs.as_mut().unwrap()[0]
+            .gross_returns
+            .pop();
+        short_book.allocation_inputs.as_mut().unwrap()[0]
+            .all_in_cost_fractions
+            .pop();
         assert!(runtime
-            .submit_order(alloc, 10_000)
+            .submit_order(short_book, 10_000)
             .unwrap_err()
-            .contains("allocator_fraction_invalid"));
+            .contains("allocator_size_zero"));
+        let mut frozen_book = sample_order("order-frozen");
+        frozen_book
+            .allocation_context
+            .as_mut()
+            .unwrap()
+            .daily_loss_fraction = 0.02;
+        assert!(runtime
+            .submit_order(frozen_book, 10_000)
+            .unwrap_err()
+            .contains("allocator_book_frozen"));
         let mut missing_alloc = sample_order("order-no-alloc");
-        missing_alloc.allocator_fraction = None;
+        missing_alloc.allocation_inputs = None;
         assert!(runtime
             .submit_order(missing_alloc, 10_000)
             .unwrap_err()
