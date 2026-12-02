@@ -6,8 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
-from datetime import datetime, timezone
+import json
 from decimal import Decimal
 from typing import Any
 
@@ -46,7 +45,7 @@ def _max_drawdown(values: list[Decimal]) -> Decimal:
     return worst
 
 
-def evaluate_strategy_health(rows: list[dict]) -> dict:
+def evaluate_strategy_health(rows: list[dict], shadow: dict | None = None) -> dict:
     """Rows are newest-first, each one a reconciled closed-trade outcome."""
     normalized = []
     for row in rows:
@@ -68,11 +67,27 @@ def evaluate_strategy_health(rows: list[dict]) -> dict:
         "recent_win_rate": None,
         "recent_mean_profit_score": None,
         "recent_max_drawdown": None,
+        "shadow_5m_count": int((shadow or {}).get(300, {}).get("count", 0)),
+        "shadow_5m_mean_return": (shadow or {}).get(300, {}).get("mean_return"),
+        "shadow_15m_count": int((shadow or {}).get(900, {}).get("count", 0)),
+        "shadow_15m_mean_return": (shadow or {}).get(900, {}).get("mean_return"),
         "recommended_action": "observe",
         "reasons": [],
     }
+    shadow_5m = _decimal(result["shadow_5m_mean_return"])
+    shadow_15m = _decimal(result["shadow_15m_mean_return"])
+    shadow_warning = (
+        result["shadow_5m_count"] >= 8 and result["shadow_15m_count"] >= 8
+        and shadow_5m is not None and shadow_15m is not None
+        and shadow_5m <= Decimal("-0.03") and shadow_15m <= Decimal("-0.02")
+    )
     if len(recent) < MIN_RECENT_TRADES:
-        result["reasons"] = ["insufficient_reconciled_closed_trades"]
+        if shadow_warning:
+            result["status"] = "degraded"
+            result["recommended_action"] = "reduce_new_risk"
+            result["reasons"] = ["shadow_forward_returns_deteriorating", "realized_sample_still_insufficient"]
+        else:
+            result["reasons"] = ["insufficient_reconciled_closed_trades"]
         return result
 
     # Re-order chronologically for drawdown. Statistics remain based only on realized net returns.
@@ -112,10 +127,13 @@ def evaluate_strategy_health(rows: list[dict]) -> dict:
         reasons.append("sustained_negative_net_edge")
         if severe_score:
             reasons.append("profit_score_cohort_below_35")
-    elif baseline_deterioration:
+    elif baseline_deterioration or shadow_warning:
         status, action = "degraded", "reduce_new_risk"
-        reasons.append("recent_net_edge_deteriorated_vs_baseline")
-    elif recent_mean > 0 and recent_pf is not None and recent_pf >= 1:
+        if baseline_deterioration:
+            reasons.append("recent_net_edge_deteriorated_vs_baseline")
+        if shadow_warning:
+            reasons.append("shadow_forward_returns_deteriorating")
+    elif recent_mean > 0 and recent_pf is not None and recent_pf >= 1 and not shadow_warning:
         status, action = "healthy", "maintain"
         reasons.append("recent_reconciled_net_edge_positive")
     else:
@@ -150,20 +168,38 @@ async def evaluate_accounts(pool, *, limit: int = 100) -> int:
         report = evaluate_strategy_health([dict(row) for row in rows])
         async with pool.acquire() as conn:
             async with conn.transaction():
+                previous = await conn.fetchrow(
+                    """SELECT status,recommended_action,reasons,evaluated_at
+                       FROM paper_strategy_health_reports
+                       WHERE account_id=$1 ORDER BY evaluated_at DESC,report_id DESC LIMIT 1""",
+                    account_id,
+                )
+                changed = (
+                    previous is None
+                    or previous["status"] != report["status"]
+                    or previous["recommended_action"] != report["recommended_action"]
+                    or list(previous["reasons"] or []) != report["reasons"]
+                    or previous["evaluated_at"] < datetime.now(timezone.utc).replace(microsecond=0)
+                       - __import__("datetime").timedelta(minutes=5)
+                )
+                if changed:
                 await conn.execute(
                     """INSERT INTO paper_strategy_health_reports
                        (account_id,status,recent_trade_count,baseline_trade_count,
                         recent_mean_return,baseline_mean_return,recent_profit_factor,
                         baseline_profit_factor,recent_win_rate,recent_mean_profit_score,
-                        recent_max_drawdown,recommended_action,reasons)
-                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb)""",
+                        recent_max_drawdown,recommended_action,reasons,
+                        shadow_5m_count,shadow_5m_mean_return,
+                        shadow_15m_count,shadow_15m_mean_return)
+                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17)""",
                     account_id, report["status"], report["recent_trade_count"],
                     report["baseline_trade_count"], report["recent_mean_return"],
                     report["baseline_mean_return"], report["recent_profit_factor"],
                     report["baseline_profit_factor"], report["recent_win_rate"],
                     report["recent_mean_profit_score"], report["recent_max_drawdown"],
-                    report["recommended_action"],
-                    __import__("json").dumps(report["reasons"]),
+                    report["recommended_action"], json.dumps(report["reasons"]),
+                    report["shadow_5m_count"], report["shadow_5m_mean_return"],
+                    report["shadow_15m_count"], report["shadow_15m_mean_return"],
                 )
                 # Automatic circuit breaker is deliberately one-way. Recovery never
                 # silently re-enables entries; an operator must explicitly review/unfreeze.
