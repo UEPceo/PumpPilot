@@ -238,6 +238,31 @@ pub fn parse_market_context(input: &str) -> Result<MarketContextSnapshot, String
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaperPositionControllerState {
+    pub adverse_observations: u8,
+    pub observed_at_ms: u64,
+    pub restored: bool,
+}
+
+pub fn parse_position_controller_state(input: &str) -> Result<PaperPositionControllerState, String> {
+    let root = Parser::new(input).finish()?;
+    let root = object(&root)?;
+    let count = number(root, "adverse_observations")?;
+    let observed = number(root, "observed_at_ms")?;
+    if count.fract() != 0.0 || !(0.0..=255.0).contains(&count)
+        || observed.fract() != 0.0 || !(0.0..=u64::MAX as f64).contains(&observed) {
+        return Err("invalid_persisted_controller_state".into());
+    }
+    let restored = boolean(root, "restored")?;
+    if restored && observed <= 0.0 { return Err("restored_controller_state_missing_timestamp".into()); }
+    Ok(PaperPositionControllerState {
+        adverse_observations: count as u8,
+        observed_at_ms: observed as u64,
+        restored,
+    })
+}
+
 pub fn parse_edge_history_page(input: &str) -> Result<PaperEdgeHistoryPage, String> {
     let root = Parser::new(input).finish()?;
     let root = object(&root)?;
