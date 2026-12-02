@@ -308,24 +308,29 @@ impl PaperBook {
     pub fn apply_adaptive_decision_for_position(
         &mut self, position_id: &str, decision: &AdaptiveDecision,
     ) -> Result<(), &'static str> {
-        let position = self.positions.get_mut(position_id).ok_or("paper_position_not_found")?;
-        if position.closed { return Err("paper_position_already_closed"); }
+        let current = self.positions.get(position_id).ok_or("paper_position_not_found")?;
+        if current.closed { return Err("paper_position_already_closed"); }
+        let mut freeze_entries = false;
+        let mut pause_strategy = false;
+        let mut exit_review = false;
+        let mut reduction = 0u16;
         for action in &decision.actions {
             match action {
-                PositionAction::FreezeNewEntries => self.risk_state.new_entries_frozen = true,
-                PositionAction::PauseStrategy => {
-                    self.risk_state.new_entries_frozen = true;
-                    self.risk_state.strategy_paused = true;
-                }
-                PositionAction::ExitReview => position.exit_review_required = true,
-                PositionAction::ReduceExposure { basis_points } => {
-                    position.requested_reduction_bps = position.requested_reduction_bps.max(*basis_points);
-                }
-                PositionAction::Hold | PositionAction::TightenRisk => {}
+                PositionAction::FreezeNewEntries => freeze_entries = true,
+                PositionAction::PauseStrategy => { freeze_entries = true; pause_strategy = true; },
+                PositionAction::ExitReview => exit_review = true,
+                PositionAction::ReduceExposure { basis_points } => reduction = reduction.max(*basis_points),
+                PositionAction::Hold | PositionAction::TightenRisk => {},
             }
         }
+        if freeze_entries { self.risk_state.new_entries_frozen = true; }
+        if pause_strategy { self.risk_state.strategy_paused = true; }
+        let position = self.positions.get_mut(position_id).ok_or("paper_position_not_found")?;
+        if exit_review { position.exit_review_required = true; }
+        position.requested_reduction_bps = position.requested_reduction_bps.max(reduction);
         Ok(())
     }
+
     pub fn apply_adaptive_decision(&mut self, decision: &AdaptiveDecision) {
         for action in &decision.actions {
             match action {
