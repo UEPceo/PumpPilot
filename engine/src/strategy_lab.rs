@@ -57,6 +57,23 @@ pub struct StrategyLabResult {
 pub struct StrategyLabReport { pub runs:Vec<StrategyLabResult>,pub passed:usize,pub failed:usize }
 impl StrategyLabReport { pub fn is_success(&self)->bool { self.failed==0 } }
 
+fn safe_rugpull()->crate::rugpull::RugpullSnapshot {
+    use crate::rugpull::{MarketExitRisk,OwnershipRisk,RugpullSnapshot,TokenControlRisk};
+    RugpullSnapshot {
+        observed_at_ms:10_000,
+        controls:TokenControlRisk{mint_authority_active:Some(false),freeze_authority_active:Some(false),
+            permanent_delegate:Some(false),transfer_hook_present:Some(false),default_frozen:Some(false),
+            non_transferable:Some(false),transfer_fee_pct:Some(0.0),metadata_mutable:Some(false)},
+        ownership:OwnershipRisk{creator_sold_supply_pct_60s:Some(0.0),creator_sold_supply_pct_5m:Some(0.0),
+            related_wallet_supply_pct:Some(5.0),related_wallet_sold_supply_pct_5m:Some(0.0),
+            top1_holder_pct:Some(5.0),top5_holder_pct:Some(20.0),top10_holder_pct:Some(35.0),
+            creator_funding_cluster_detected:Some(false)},
+        market:MarketExitRisk{liquidity_now_quote:Some(100.0),liquidity_60s_ago_quote:Some(100.0),
+            price_drawdown_60s_pct:Some(2.0),organic_buyers_30s:Some(20),wash_trading_suspected:Some(false),
+            sell_quote_available:Some(true),sell_quote_age_ms:Some(200),sell_price_impact_pct:Some(2.0),
+            sell_depth_to_position_ratio:Some(5.0),feed_gap_detected:false},
+    }
+}
 fn fixture()->StrategyInput {
     StrategyInput {
         snapshot:TokenSnapshot{age_seconds:90,liquidity_sol:Some(50.0),market_cap_sol:Some(500.0),
@@ -68,6 +85,7 @@ fn fixture()->StrategyInput {
             first_block_external_buyers:Some(3),sniper_wallets_first_3_blocks:Some(1),
             organic_buyers_30s:Some(15),unique_buyers_5m:Some(40),top10_holder_pct:Some(20.0),
             sell_depth_to_position_ratio:Some(3.0),wash_trade_suspected:Some(false),metadata_host:None},
+        rugpull:safe_rugpull(),
         candles:vec![
             Candle{open:10.0,high:10.2,low:9.9,close:10.1,volume:10.0},
             Candle{open:10.1,high:10.3,low:10.0,close:10.2,volume:10.0},
