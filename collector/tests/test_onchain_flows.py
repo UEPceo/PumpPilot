@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from collector.onchain_flows import aggregate_token_flows, classify_flow_regime, trace_funding_paths
+from collector.onchain_flows import (aggregate_token_flows, classify_capital_flow_event, classify_flow_regime, trace_funding_paths)
 
 WSOL = "So11111111111111111111111111111111111111112"
 
@@ -20,6 +20,43 @@ def event(signature: str, index: int, wallet: str, relation: str, delta: int, *,
 
 
 class OnchainFlowsTests(unittest.TestCase):
+    def test_classifies_only_single_swap_with_supported_reconciled_quote(self):
+        balance = {
+            "balance_status": "complete", "quote_mint": WSOL,
+            "quote_delta_raw": -2_000_000_000, "quote_decimals": 9,
+            "quote_delta_attribution": "owner_net_transaction_delta_not_instruction_amount",
+            "direction_consistent": True, "quote_direction_consistent": True,
+        }
+        flow = classify_capital_flow_event("bought", balance, 1)
+        self.assertEqual(flow["attribution_status"], "single_swap_quote_reconciled")
+        self.assertEqual(flow["quote_amount_raw"], 2_000_000_000)
+        self.assertEqual(flow["direction"], "inflow_to_token")
+
+    def test_multiple_swaps_and_missing_quote_never_create_notional(self):
+        balance = {
+            "balance_status": "complete", "quote_mint": WSOL,
+            "quote_delta_raw": -100, "quote_decimals": 9,
+            "quote_delta_attribution": "owner_net_transaction_delta_not_instruction_amount",
+            "direction_consistent": True, "quote_direction_consistent": True,
+        }
+        multiple = classify_capital_flow_event("bought", balance, 2)
+        missing = classify_capital_flow_event("bought", None, 1)
+        self.assertEqual(multiple["attribution_status"], "ambiguous_transaction_quote")
+        self.assertIsNone(multiple["quote_amount_raw"])
+        self.assertEqual(missing["attribution_status"], "missing_quote")
+        self.assertIsNone(missing["quote_amount_raw"])
+
+    def test_wrong_direction_never_becomes_capital_flow(self):
+        balance = {
+            "balance_status": "complete", "quote_mint": WSOL,
+            "quote_delta_raw": 100, "quote_decimals": 9,
+            "quote_delta_attribution": "owner_net_transaction_delta_not_instruction_amount",
+            "direction_consistent": False, "quote_direction_consistent": False,
+        }
+        flow = classify_capital_flow_event("bought", balance, 1)
+        self.assertEqual(flow["attribution_status"], "unreconciled_token_delta")
+        self.assertIsNone(flow["quote_amount_raw"])
+
     def test_aggregates_reconciled_buy_and_sell_quote_flows(self):
         report = aggregate_token_flows([
             event("buy-1", 0, "wallet-a", "bought", 2_000_000_000),
