@@ -157,7 +157,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             for signature, event_index, relation, quote_delta, status in (
                 ("8" * 64, 0, "bought", -250_000_000, "complete"),
                 ("8" * 64, 1, "bought", -250_000_000, "complete"),
-                ("7" * 64, 0, "bought", -50_000_000, "complete"),
+                ("4" * 64, 0, "bought", -50_000_000, "complete"),
                 ("9" * 64, 0, "sold", 100_000_000, "complete"),
                 ("A" * 64, 0, "bought", -999_000_000, "quote_delta_ambiguous"),
             ):
@@ -185,7 +185,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 signature, event_index, PROGRAM, "buy" if relation == "bought" else "sell",
                 relation, WALLET, MINT, now,
             )
-            if signature in {"7" * 64, "9" * 64}:
+            if signature in {"4" * 64, "9" * 64}:
                 await conn.execute(
                     """INSERT INTO collector_decoded_event_sources
                        (signature,slot,event_index,program_id,provider_id,instruction_name,
