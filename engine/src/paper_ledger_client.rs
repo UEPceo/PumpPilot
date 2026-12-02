@@ -246,7 +246,7 @@ impl PaperLedgerClient {
     /// and accepts exact retries, so a lost HTTP response cannot double-increment the counter.
     pub fn record_position_controller_state(
         &self, account_id: &str, position_id: &str, adverse_observations: u8,
-        observed_at_ms: u64,
+        observed_at_ms: u64, expected_previous_observed_at_ms: u64,
     ) -> Result<(), PaperLedgerClientError> {
         if account_id.is_empty() || account_id.len() > 64 || position_id.is_empty()
             || position_id.len() > 128 || !position_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
