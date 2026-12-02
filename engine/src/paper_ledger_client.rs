@@ -208,6 +208,27 @@ impl PaperLedgerClient {
         parse_edge_history_page(&body).map_err(PaperLedgerClientError)
     }
 
+    /// Persist one idempotent adaptive directive before updating local PaperBook state.
+    pub fn record_position_directive(
+        &self, account_id: &str, position_id: &str, action: &str,
+        basis_points: Option<u16>, reason: &str, observed_at_ms: u64,
+    ) -> Result<(), PaperLedgerClientError> {
+        let allowed = ["freeze_new_entries", "pause_strategy", "tighten_risk", "reduce_exposure", "exit_review"];
+        if account_id.is_empty() || account_id.len() > 64 || position_id.is_empty()
+            || position_id.len() > 128 || reason.is_empty() || reason.len() > 512
+            || !allowed.contains(&action) || (action == "reduce_exposure") != basis_points.is_some()
+            || basis_points.map(|v| v == 0 || v > 10000).unwrap_or(false) {
+            return Err(PaperLedgerClientError("invalid position directive".into()));
+        }
+        let seed = format!("{}|{}|{}|{}", account_id, position_id, action, observed_at_ms);
+        let directive_id = sha256_hex(seed.as_bytes());
+        let bp = basis_points.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
+        let body = format!(
+            "{{\"directive_id\":\"{}\",\"account_id\":\"{}\",\"position_id\":\"{}\",\"action\":\"{}\",\"basis_points\":{},\"reason\":\"{}\"}}",
+            directive_id, escape_json(account_id), escape_json(position_id), action, bp, escape_json(reason)
+        );
+        self.send("POST", "/internal/v1/paper/position-directive", body.as_bytes()).map(|_| ())
+    }
     /// Fetch current DEX context for an open paper position. Observation-only; no executable sell quote.
     pub fn market_context(&self, mint: &str) -> Result<MarketContextSnapshot, PaperLedgerClientError> {
         if mint.len() < 32 || mint.len() > 64 || !mint.bytes().all(
