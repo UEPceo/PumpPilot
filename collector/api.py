@@ -568,10 +568,14 @@ async def graph_stream(request: web.Request) -> web.StreamResponse:
                 last_auth_check = now
             async with pool.acquire() as conn:
                 rows = await conn.fetch(
-                    """SELECT id,signature,event_index,program_id,relation,actor_wallet,mint,
-                              provider_id,slot,observed_at,received_at
-                       FROM collector_decoded_events WHERE id>$1
-                       ORDER BY id LIMIT 100""",
+                    """SELECT e.id,e.signature,e.event_index,e.program_id,e.relation,
+                              e.actor_wallet,e.mint,e.provider_id,e.slot,e.observed_at,e.received_at,
+                              (SELECT COUNT(DISTINCT s.provider_id)
+                               FROM collector_decoded_event_sources s
+                               WHERE s.signature=e.signature AND s.event_index=e.event_index
+                                 AND s.program_id=e.program_id) AS provider_agreement_count
+                       FROM collector_decoded_events e WHERE e.id>$1
+                       ORDER BY e.id LIMIT 100""",
                     cursor,
                 )
             if rows:
@@ -579,12 +583,20 @@ async def graph_stream(request: web.Request) -> web.StreamResponse:
                     observed = row["observed_at"] or row["received_at"]
                     await ws.send_json({
                         "type": "wallet.graph.edge",
+                        "event_id": int(row["id"]), "stream_cursor": int(row["id"]),
                         "from": row["actor_wallet"], "to": row["mint"],
                         "relation": row["relation"], "signature": row["signature"],
                         "event_index": row["event_index"], "provider_id": row["provider_id"],
                         "slot": row["slot"],
                         "observed_at_ms": int(observed.timestamp() * 1000),
-                        "confidence": 1.0,
+                        "provider_agreement_count": int(row["provider_agreement_count"] or 0),
+                        "provider_quorum": int(row["provider_agreement_count"] or 0) >= 2,
+                        "evidence_status": (
+                            "dual_provider_confirmed"
+                            if int(row["provider_agreement_count"] or 0) >= 2
+                            else "single_provider_observation"
+                        ),
+                        "confidence_semantics": "provider quorum status, not a probability",
                         "program_id": row["program_id"],
                     })
                     cursor = int(row["id"])
