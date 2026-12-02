@@ -1,5 +1,6 @@
 //! Deterministic paper-only position lifecycle. No RPC, wallet or transaction signer.
 use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 use crate::adaptive::{AdaptiveDecision, PositionAction};
 use crate::strategy::{EntryAction, StrategyDecision, StrategyInput};
 use crate::edge_optimizer::SetupKey;
@@ -222,23 +223,27 @@ impl PaperBook {
         engine_version: &str,
     ) -> Result<PaperFill, String> {
         request.decision = runtime.evaluate_entry(input, key);
-        if !matches!(request.decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch) {
-            return Err("adaptive_edge_gate_rejected_entry".into());
-        }
         let trimmed = evidence_json.trim();
         if !trimmed.starts_with('{') || !trimmed.ends_with('}')
             || trimmed.contains("\"adaptive_edge\"")
             || trimmed.contains("\"indicator_intelligence\"") {
             return Err("evidence_must_be_object_without_reserved_adaptive_fields".into());
         }
-        let indicators = analyze_indicators(&input.candles)
-            .ok_or("indicator_history_missing_or_invalid")?;
         let separator = if trimmed == "{}" { "" } else { "," };
-        let indicator_json = indicators.to_json();
+        let indicator_json = analyze_indicators(&input.candles)
+            .map(|analysis| analysis.to_json()).unwrap_or_else(|| "null".to_string());
         let enriched_evidence = format!(
             "{}{},\"adaptive_edge\":{{\"regime\":{},\"setup\":{}}},\"indicator_intelligence\":{}",
             &trimmed[..trimmed.len()-1], separator, key.regime, key.setup, indicator_json
         );
+        let observed_at_ms = SystemTime::now().duration_since(UNIX_EPOCH)
+            .unwrap_or_default().as_millis().min(u64::MAX as u128) as u64;
+        client.record_strategy_observation(
+            account_id, &request, &enriched_evidence, engine_version, observed_at_ms
+        ).map_err(|error| error.to_string())?;
+        if !matches!(request.decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch) {
+            return Err("adaptive_strategy_did_not_authorize_entry_observation_persisted".into());
+        }
         self.open_persisted(client, account_id, request, &enriched_evidence, engine_version)
     }
 
