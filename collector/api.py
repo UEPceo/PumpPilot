@@ -454,6 +454,10 @@ async def internal_market_context(request: web.Request) -> web.Response:
                       COUNT(DISTINCT actor_wallet) FILTER (
                         WHERE relation='sold' AND observed_at >= now()-interval '30 seconds'
                       ) AS unique_sellers_30s,
+                      COUNT(DISTINCT actor_wallet) FILTER (
+                        WHERE relation='bought' AND observed_at < now()-interval '30 seconds'
+                          AND observed_at >= now()-interval '60 seconds'
+                      ) AS unique_buyers_previous_30s,
                       COUNT(DISTINCT actor_wallet) FILTER (WHERE relation='bought') AS unique_buyers_5m,
                       COUNT(DISTINCT actor_wallet) FILTER (WHERE relation='sold') AS unique_sellers_5m,
                       CASE WHEN (SELECT creator FROM creator) IS NULL THEN NULL
@@ -499,6 +503,12 @@ async def internal_market_context(request: web.Request) -> web.Response:
         for row in feeds
     )
     latest_onchain_event = onchain["latest_event_at"]
+    previous_buyers = int(onchain["unique_buyers_previous_30s"] or 0)
+    current_buyers = int(onchain["unique_buyers_30s"] or 0)
+    buyer_change_pct = (
+        ((current_buyers-previous_buyers)/previous_buyers)*100.0
+        if previous_buyers > 0 else None
+    )
     onchain_evidence_fresh = (
         latest_onchain_event is not None
         and (now-latest_onchain_event).total_seconds() <= 120
@@ -521,6 +531,8 @@ async def internal_market_context(request: web.Request) -> web.Response:
         "onchain_event_count_5m": int(onchain["event_count_5m"] or 0),
         "onchain_unique_buyers_30s": int(onchain["unique_buyers_30s"] or 0),
         "onchain_unique_sellers_30s": int(onchain["unique_sellers_30s"] or 0),
+        "onchain_unique_buyers_previous_30s": previous_buyers,
+        "onchain_buyer_change_pct": buyer_change_pct,
         "onchain_unique_buyers_5m": int(onchain["unique_buyers_5m"] or 0),
         "onchain_unique_sellers_5m": int(onchain["unique_sellers_5m"] or 0),
         "onchain_creator_sold_60s": onchain["creator_sold_60s"],
