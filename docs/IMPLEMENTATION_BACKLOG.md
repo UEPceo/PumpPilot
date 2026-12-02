@@ -97,3 +97,17 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 
 - [x] Preserve each provider's decoded observation independently of canonical event deduplication; expose matching and mismatched source counts for token flow.
 - [ ] Add slot/fork reconciliation and provider gap backfill before using source agreement as a hard market-data confidence gate.
+
+
+## Research-driven paper execution
+
+- [x] Add an auditable seven-stage decision pipeline: data integrity/provider agreement, token and launch behaviour, organic buyer quality, OHLCV structure/volume, size-specific exitability/costs, account sizing, and closed-trade strategy cohort.
+- [x] Wire creator fast-sell/bundle concentration, prior creator launches, external first-block buyers, sniper concentration, organic buyer counts, unique buyers, holder concentration and wash-trade flags into the entry gate through the existing launch-behaviour assessment.
+- [x] Require two matching independent provider observations, no provider mismatch or slot gap, fresh sell quote, depth >=2x intended size, bounded estimated impact and known round-trip costs before a paper entry.
+- [x] Require confirmed bullish price structure with volume, organic buyer breadth, and a strategy cohort supported by fully closed net-of-cost trades. Unproven strategy remains watch-only; losing strategy is rejected.
+- [x] Enforce <=1% risk budget per paper entry and position/exposure caps. The engine returns an auditable paper-entry decision and estimated size; it does not submit a live transaction.
+- [x] Add 12 deterministic research-strategy lab scenarios and include them in the headless virtual lab and persistent lab daemon.
+- [ ] Connect the decision pipeline to the collector's real event/market snapshots with field-level provenance and timestamp freshness. Do not populate missing fields with synthetic values.
+- [ ] Add historical replay dataset and wallet-cohort features with explicit sample size, realized net PnL, fees, priority fees and survivorship-bias controls.
+- [ ] Implement paper position lifecycle (partial fills, quote refresh, stop/exit simulation, idempotency, realized lot PnL) and feed adaptive controller decisions into it.
+- [ ] Calibrate the heuristic thresholds by time-based walk-forward testing and report net expectancy, profit factor, drawdown, confidence intervals, false positives and no-trade baseline.
