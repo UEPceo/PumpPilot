@@ -1,9 +1,10 @@
 import asyncio
+import json
 import os
 import time
 import uuid
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import asyncpg
@@ -227,7 +228,7 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             for minutes_ago, price, liquidity in ((2, "1.0", "10000"), (1, "0.8", "5000")):
                 await conn.execute(
                     "INSERT INTO collector_market_snapshots(token_mint,pair_address,target_is_base,price_usd,liquidity_usd,observed_at,raw_payload) VALUES($1,'pair-context-1',TRUE,$2,$3,$4,'{}'::jsonb)",
-                    mint, price, liquidity, now - __import__("datetime").timedelta(minutes=minutes_ago),
+                    mint, price, liquidity, now - timedelta(minutes=minutes_ago),
                 )
         secret = "internal-paper-integration-secret-000000"
         app = create_app(self.pool, "jwt-integration-secret-000000000000000000", secret)
@@ -269,7 +270,7 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 "action": "reduce_exposure", "basis_points": 2500,
                 "reason": "persistent_liquidity_decline",
             }
-            raw = __import__("json").dumps(body, separators=(",", ":")).encode()
+            raw = json.dumps(body, separators=(",", ":")).encode()
             for replay in (False, True):
                 timestamp = str(int(time.time()))
                 nonce = "nonce-" + uuid.uuid4().hex
