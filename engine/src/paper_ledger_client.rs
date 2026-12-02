@@ -735,7 +735,7 @@ mod tests {
     fn runtime_rebuilds_learner_from_authenticated_persisted_history() {
         let outcomes = (0..40).map(|i| format!(
             "{{\"position_id\":\"restored-{i}\",\"regime\":1,\"setup\":7,\"net_return_fraction\":\"0.02\",\"closed_at_ms\":{}}}",
-            i + 1
+            if i % 2 == 0 { "0.019" } else { "0.021" }, i + 1
         )).collect::<Vec<_>>().join(",");
         let body = format!(
             "{{\"reconciliation\":\"passed\",\"source\":\"postgresql_reconciled_paper_edge_outcomes\",\"offset\":0,\"limit\":500,\"total\":40,\"has_more\":false,\"outcomes\":[{}]}}",
