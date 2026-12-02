@@ -18,7 +18,7 @@ pub enum AdaptiveScenario {
 }
 
 impl AdaptiveScenario {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 12] = [
         Self::HealthyHold, Self::PersistentDistribution, Self::CriticalLiquidityShock,
         Self::FeedLoss, Self::VolatilitySpike, Self::PoorStrategyExpectancy,
         Self::StaleSellQuote, Self::RecoveryAfterTransientShock, Self::MalformedObservation,
