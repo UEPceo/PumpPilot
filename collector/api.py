@@ -1972,7 +1972,19 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
         rows = await conn.fetch(
             """SELECT c.mint,c.candidate_state,c.preselection_score,c.dual_provider_flow_events,
                       c.unique_buyers_5m,c.unique_sellers_5m,c.candles_1m_count,
-                      c.market_data_age_ms,c.missing_evidence,c.readiness_evidence,
+                      c.market_data_age_ms,c.missing_evidence,
+                      jsonb_set(c.readiness_evidence,'{onchain_graph}',
+                        jsonb_build_object(
+                          'edge_count',g.edge_count,
+                          'connected_wallets',g.connected_wallets,
+                          'event_count',g.event_count,
+                          'evidence_count',g.evidence_count,
+                          'relation_types',g.relation_types,
+                          'latest_event_age_ms',CASE WHEN g.latest_event_at IS NULL THEN NULL
+                            ELSE GREATEST(0,(EXTRACT(EPOCH FROM (now()-g.latest_event_at))*1000)::BIGINT) END,
+                          'scope','direct_wallet_token_edges_only',
+                          'confidence_semantics','observed instruction evidence, not beneficial ownership'
+                        ),TRUE) AS readiness_evidence,
                       c.strategy_input_ready,c.entry_authorized,
                       (EXTRACT(EPOCH FROM c.last_seen_at)*1000)::BIGINT AS last_seen_at_ms,
                       q.curve_address,q.slot AS curve_slot,q.quote_size_lamports,
@@ -1988,6 +2000,19 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
                  SELECT * FROM pumpfun_curve_quotes WHERE mint=c.mint
                  ORDER BY observed_at DESC,quote_id DESC LIMIT 1
                ) q ON TRUE
+               LEFT JOIN LATERAL (
+                 SELECT COUNT(*) AS edge_count,
+                        COUNT(DISTINCT CASE WHEN from_entity_id=c.mint THEN to_entity_id
+                                            ELSE from_entity_id END) AS connected_wallets,
+                        COALESCE(SUM(event_count),0) AS event_count,
+                        COUNT(DISTINCT relation) AS relation_types,
+                        MAX(last_seen_at) AS latest_event_at,
+                        (SELECT COUNT(*) FROM wallet_graph_evidence e
+                         JOIN wallet_graph_edges ge ON ge.id=e.edge_id
+                         WHERE ge.from_entity_id=c.mint OR ge.to_entity_id=c.mint) AS evidence_count
+                 FROM wallet_graph_edges
+                 WHERE from_entity_id=c.mint OR to_entity_id=c.mint
+               ) g ON TRUE
                WHERE c.candidate_state<>'expired'
                ORDER BY c.preselection_score DESC,c.last_seen_at DESC LIMIT $1""",
             limit,
