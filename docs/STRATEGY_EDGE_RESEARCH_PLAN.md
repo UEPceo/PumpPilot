@@ -34,6 +34,14 @@ The report checks that each closed position's realized PnL matches the sum of it
 
 Known schema limitation found during implementation: `paper_fills` does not persist an explicit exit trigger/reason or structured per-exit decision context. Therefore the report deliberately labels loss attribution as unclassified instead of inferring that a loss came from selection, timing, stop logic or liquidity. Adding reliable exit-reason provenance is a prerequisite for causal loss attribution. The exporter is read-only and has not been run against a configured paper database in this work session. The new unit tests have been added but have not been executed; no CI workflow was triggered.
 
+## Quantitative engine and integration audit (implemented as research groundwork)
+
+- Added `engine/src/statistics.rs`: chronological Newey-West/Bartlett HAC standard error and finite-sample Student-t lower confidence endpoint, with unit tests for invalid samples, constant returns, serial correlation and uncertainty.
+- `engine/src/edge_optimizer.rs` now uses the HAC estimator instead of an iid normal standard error when screening closed-trade net edge.
+- Added `docs/INTELLIGENCE_INTEGRATION_AUDIT.md` with the static connectivity matrix and the complete candidate-to-learning contract.
+
+Static audit finding: the paper supervisor restores and refreshes learner history and monitors open positions, but it does not currently call the Rust candidate-entry evaluation path or persist candidate decisions from a live candidate feed. It computes indicator summaries for open positions but calls the market-only controller, not the indicator-learner position method. Wallet graph and launch-feature helpers have no production caller verified. Therefore the components are not yet fully integrated into one autonomous intelligent loop.
+
 ## Replay integrity correction
 
 The replay candidate builder previously used the future exit snapshot's liquidity as an entry filter and rejected candidates when any future mark-path gap exceeded the configured threshold. Both conditions leak information that is unavailable at entry and can create survivorship bias. Entry eligibility now checks only the historical lookback and entry-time liquidity. Future exit liquidity remains an exit-time impact input; future path gaps mark the candidate as unresolved and the simulator excludes it from completed-trade profitability metrics. Walk-forward training eligibility fails closed if unresolved exit-data candidates are present. A dedicated regression test covers future liquidity collapse, and the gap test now verifies that the entry is retained but its outcome is marked incomplete.
@@ -203,3 +211,12 @@ Provisional research gates (not profitability guarantees):
 ## Definition of done
 
 The strategy improvement project is complete only when an independently reproducible, versioned market replay shows a robust positive net edge over the frozen baseline and no-trade controls after realistic execution costs, with bounded drawdown, validated data provenance, and a persisted audit trail. Until then PumpPilot remains paper-only and research-only.
+
+## Next implementation phase — close the orchestration gaps
+
+1. Trace the collector's candidate source and construct a canonical, immutable candidate-evaluation payload with explicit `unknown` states.
+2. Add a dedicated paper candidate-evaluation worker that assembles complete `StrategyInput` only from validated sources, calls the edge/indicator-gated Rust runtime, and persists every Reject/Watch/Enter decision.
+3. Keep the existing position supervisor separate; wire indicator deterioration only after setup/regime provenance can be restored for each position.
+4. Add durable wallet/creator cluster features only after event-level quote amounts and ownership provenance are reconciled.
+5. Add prequential prediction logs and model/version metadata before training updates; keep shadow labels outside realized-outcome learning.
+6. Add integration tests for the entire candidate-to-ledger-to-learning loop. Do not trigger CI until the user authorizes it or local validation is available.
