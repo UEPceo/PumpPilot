@@ -80,12 +80,20 @@ pub fn build_strategy_input(parts: StrategyInputParts, now_ms: u64)
         || execution.slot_gap_detected {
         missing_evidence.push("independent_provider_quorum_and_slot_continuity");
     }
+    let all_in_cost_valid = execution.round_trip_cost_fraction
+        .map(|v| v.is_finite() && (0.0..=0.20).contains(&v)).unwrap_or(false)
+        && execution.expected_gross_edge_fraction
+            .map(|v| v.is_finite() && (0.0..=1.0).contains(&v)).unwrap_or(false)
+        && execution.minimum_net_edge_fraction
+            .map(|v| v.is_finite() && (0.0..=0.10).contains(&v)).unwrap_or(false);
+    let impact_valid = execution.estimated_entry_impact_pct
+        .map(|v| v.is_finite() && (0.0..=3.0).contains(&v)).unwrap_or(false)
+        && execution.estimated_exit_impact_pct
+            .map(|v| v.is_finite() && (0.0..=5.0).contains(&v)).unwrap_or(false);
     if !execution.sell_quote_fresh
         || execution.sell_quote_age_ms.map(|age| age > 3_000).unwrap_or(true)
         || execution.sell_depth_to_position_ratio.map(|v| !v.is_finite() || v < 2.0).unwrap_or(true)
-        || execution.round_trip_cost_fraction.is_none()
-        || execution.expected_gross_edge_fraction.is_none()
-        || execution.minimum_net_edge_fraction.is_none() {
+        || !all_in_cost_valid || !impact_valid {
         missing_evidence.push("fresh_size_specific_exit_quote_depth_and_all_in_costs");
     }
     let account_values = [
@@ -167,11 +175,29 @@ mod tests {
             }),
             strategy_cohort: None,
         };
-        let built = build_strategy_input(parts, 10_000).unwrap();
+        let built = build_strategy_input(parts.clone(), 10_000).unwrap();
         assert!(built.missing_evidence.contains(&"fresh_evidence_backed_onchain_graph"));
         assert!(built.missing_evidence.contains(&"complete_launch_behaviour_evidence"));
         assert!(built.missing_evidence.contains(&"complete_token_control_ownership_and_exit_risk"));
         assert!(built.missing_evidence.contains(&"at_least_35_valid_ohlcv_candles"));
         assert!(built.missing_evidence.contains(&"fresh_token_risk_snapshot_timestamp"));
+
+        let mut invalid_cost = parts.clone();
+        let execution = invalid_cost.execution.as_mut().unwrap();
+        execution.round_trip_cost_fraction = Some(0.25);
+        execution.expected_gross_edge_fraction = Some(0.05);
+        execution.minimum_net_edge_fraction = Some(0.01);
+        execution.estimated_entry_impact_pct = Some(1.0);
+        execution.estimated_exit_impact_pct = Some(2.0);
+        execution.sell_quote_fresh = true;
+        execution.sell_quote_age_ms = Some(100);
+        execution.sell_depth_to_position_ratio = Some(3.0);
+        execution.provider_count = 2;
+        execution.matching_provider_count = 2;
+        execution.provider_agreement_coverage_pct = Some(100.0);
+        let invalid = build_strategy_input(invalid_cost, 10_000).unwrap();
+        assert!(invalid.missing_evidence.contains(
+            &"fresh_size_specific_exit_quote_depth_and_all_in_costs"
+        ));
     }
 }
