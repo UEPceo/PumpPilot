@@ -49,7 +49,9 @@ class Candidate:
     exit_liquidity: Decimal
     momentum_bps: Decimal
     unique_buyers_30s: int | None = None
+    unique_buyers_5m: int | None = None
     unique_sellers_30s: int | None = None
+    unique_sellers_5m: int | None = None
     provider_agreement_coverage_pct: Decimal | None = None
     creator_sold_60s: bool | None = None
 
@@ -152,7 +154,9 @@ def filter_candidates_by_onchain_evidence(candidates: list[Candidate], events: l
         accepted.append(replace(
             candidate,
             unique_buyers_30s=feature["unique_buyers_30s"],
+            unique_buyers_5m=feature["unique_buyers_5m"],
             unique_sellers_30s=feature["unique_sellers_30s"],
+            unique_sellers_5m=feature["unique_sellers_5m"],
             provider_agreement_coverage_pct=coverage,
             creator_sold_60s=creator_sold,
         ))
@@ -234,7 +238,9 @@ def simulate_tier(
             "exit_price_usd": str(candidate.exit_price),
             "momentum_bps": str(candidate.momentum_bps),
             "onchain_unique_buyers_30s": candidate.unique_buyers_30s,
+            "onchain_unique_buyers_5m": candidate.unique_buyers_5m,
             "onchain_unique_sellers_30s": candidate.unique_sellers_30s,
+            "onchain_unique_sellers_5m": candidate.unique_sellers_5m,
             "onchain_provider_agreement_coverage_pct": str(candidate.provider_agreement_coverage_pct) if candidate.provider_agreement_coverage_pct is not None else None,
             "onchain_creator_sold_60s": candidate.creator_sold_60s,
             "notional_usd": str(position["notional"]),
