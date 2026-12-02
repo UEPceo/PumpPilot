@@ -61,7 +61,7 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 ## Adaptive regime control
 - [x] Add deterministic Rust regime classifier for expansion, range, distribution, capitulation, high volatility and unknown conditions.
 - [x] Add stateful hysteresis, fail-closed feed handling, strategy pause based only on closed-trade expectancy, and risk-reducing actions for open paper positions.
-- [x] Add tests for persistence, critical deterioration, broken feeds, stale exit quotes, malformed data and sample-size safeguards.
+- [x] Add tests for persistence, critical deterioration, broken feeds, stale exit quotes, malformed data and sample-size safeguards.\n- [x] Extend the headless virtual lab with nine adaptive position-management sequences and deterministic report output.
 - [ ] Connect real collector observations and fresh size-specific sell quotes to the controller; persist every decision with evidence and timestamps.
 - [ ] Integrate controller output with paper-position lifecycle, partial fills, stop updates, and idempotent simulated exit execution.
 - [ ] Calibrate thresholds using walk-forward replay and report false exits, missed deteriorations and net results after costs.
