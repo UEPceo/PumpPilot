@@ -17,6 +17,7 @@ import aiohttp
 import asyncpg
 
 from .shadow_outcomes import label_matured_observations
+from .gecko_ohlcv import start_ohlcv_task
 
 LOG = logging.getLogger("pumppilot.market_observer")
 BASE_URL = "https://api.dexscreener.com"
@@ -193,9 +194,11 @@ async def run() -> None:
     pool = await asyncpg.create_pool(database_url, min_size=1, max_size=4, command_timeout=15)
     timeout = aiohttp.ClientTimeout(total=8)
     connector = aiohttp.TCPConnector(limit=4, ttl_dns_cache=300)
+    ohlcv_task = None
     try:
         next_shadow_label_at = 0.0
         async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+            ohlcv_task = await start_ohlcv_task(pool, session)
             while True:
                 mints = await claim_tokens(pool)
                 if mints:
@@ -222,6 +225,12 @@ async def run() -> None:
                     next_shadow_label_at = loop_now + SHADOW_LABEL_INTERVAL_SECONDS
                 await asyncio.sleep(POLL_INTERVAL_SECONDS)
     finally:
+        if ohlcv_task is not None:
+            ohlcv_task.cancel()
+            try:
+                await ohlcv_task
+            except asyncio.CancelledError:
+                pass
         await pool.close()
 
 
