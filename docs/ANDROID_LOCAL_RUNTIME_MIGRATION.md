@@ -76,7 +76,7 @@ No pedir ni guardar la frase semilla ni private key exportada. El JSON API-key d
 - [x] Operaciones locales básicas de escritura/lectura; deduplicación por proveedor/firma/índice, snapshot por proveedor/token/slot y fill por ID.
 - [x] Retención acotada para eventos, snapshots y decisiones; claves foráneas habilitadas.
 - [ ] Repositorios Flow/StateFlow para conectar las pantallas y el runtime a estos datos.
-- [ ] Transacciones de ledger que actualicen balance, posición y fill de forma atómica.
+- [x] Transacción SQLite atómica para balance, posición y fill; BUY/SELL con validación de saldo/cantidad, comisiones, precio medio ponderado e idempotencia por fill ID.
 - [ ] Watchdog, recuperación tras reinicio y migraciones de esquema probadas.
 - [ ] Pruebas automatizadas de proceso, reinicio, límites y persistencia.
 
@@ -129,6 +129,6 @@ Nota: el servicio usa el tipo Android specialUse porque el runtime local continu
 
 ## Estado real
 
-M1 ya incluye SQLite versionado con tablas locales para eventos, snapshots, cuentas y posiciones de paper trading, fills idempotentes y decisiones; también ofrece operaciones básicas de lectura/escritura y límites de retención. El foreground service mantiene controles visibles y la recuperación conservadora a PAUSED. Aún faltan transacciones atómicas de ledger, repositorios reactivos, watchdog y pruebas de migración. El servicio no consume todavía RPC y la interfaz heredada de Radar/Cerebro/On-chain conserva dependencias del backend remoto; por tanto, la app todavía no funciona íntegramente en modo local.
+M1 ya incluye SQLite versionado con tablas locales para eventos, snapshots, cuentas y posiciones de paper trading, fills idempotentes y decisiones; también ofrece operaciones básicas de lectura/escritura y límites de retención. `applyPaperFill` aplica BUY/SELL, actualiza balance, posición y fill dentro de una única transacción; rechaza saldo insuficiente, ventas superiores a la posición, fees inválidas y posiciones incompatibles. Los IDs de fill duplicados no vuelven a afectar el ledger. El alta de cuenta no reemplaza destructivamente una cuenta existente. El foreground service mantiene controles visibles y la recuperación conservadora a PAUSED. Aún faltan repositorios reactivos, watchdog y pruebas de migración. El servicio no consume todavía RPC y la interfaz heredada de Radar/Cerebro/On-chain conserva dependencias del backend remoto; por tanto, la app todavía no funciona íntegramente en modo local.
 
-No se ha ejecutado Gradle, no se ha compilado APK y no se han ejecutado pruebas Android. No se ha lanzado CI ni GitHub Actions. No hay firma, broadcast ni trading real habilitados. El siguiente paso es completar persistencia de datos de mercado y validar el ciclo de vida en el dispositivo antes de iniciar M2.
+No se ha ejecutado Gradle, no se ha compilado APK y no se han ejecutado pruebas Android. No se ha lanzado CI ni GitHub Actions. No hay firma, broadcast ni trading real habilitados. La operación de ledger está implementada pero todavía no se ha compilado ni probado en Android; no debe considerarse validada hasta ejecutar pruebas de integración en el dispositivo. El siguiente paso es añadir repositorios reactivos y pruebas del ledger/ciclo de vida antes de iniciar M2.
