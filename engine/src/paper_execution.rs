@@ -267,7 +267,7 @@ mod tests {
     use crate::strategy::{EntryAction, StrategyDecision};
     fn decision()->StrategyDecision {
         StrategyDecision{action:EntryAction::EnterPaper,score:85,estimated_position_sol:0.2,
-            pattern:crate::market::Pattern::BullishBreakout,reasons:vec![],stages_passed:7,stages_total:7}
+            pattern:crate::market::Pattern::BullishBreakout,reasons:vec![],stages_passed:7,stages_total:7,research_mode:false}
     }
     fn open_request()->PaperOpenRequest {
         PaperOpenRequest{idempotency_key:"mint-A-entry-1".into(),mint:"mint-A".into(),decision:decision(),
