@@ -11,6 +11,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -31,13 +32,17 @@ private val RuntimePanel = Color(0xFF111827)
 @Composable
 fun LocalRuntimePanel() {
     val context = LocalContext.current
+    val store = remember(context) { LocalRuntimeStore(context) }
     var snapshot by remember { mutableStateOf(RuntimeSnapshot(LocalRuntimeStore.STOPPED, 0L, "Local state ready")) }
 
-    LaunchedEffect(context) {
+    LaunchedEffect(store) {
         while (true) {
-            snapshot = LocalRuntimeStore(context).use { it.readState() }
+            snapshot = store.readState()
             delay(1000)
         }
+    }
+    DisposableEffect(store) {
+        onDispose { store.close() }
     }
 
     Card(
