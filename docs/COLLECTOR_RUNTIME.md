@@ -136,3 +136,12 @@ The API exposes server-to-server paper-ledger routes, disabled unless the API pr
 Each request signs the exact HTTP method, path, timestamp, nonce and SHA-256 body digest using HMAC-SHA256. Timestamps outside a 30-second window, malformed signatures and replayed nonces are rejected. Migration 011 stores one-time nonces with a short expiry. This secret is separate from the mobile JWT secret and must be generated independently, stored only in server/runtime secret stores, and never sent to Android or included in telemetry.
 
 The routes do not accept mobile bearer tokens. The API currently provides the authenticated persistence boundary; a Rust HTTP client and collector startup integration are separate follow-up work. Do not treat this as an active paper runtime until the Rust engine calls these routes, startup recovery is mandatory, and periodic reconciliation is running. Keep the API's internal routes blocked at any public reverse proxy even though HMAC is required.
+
+
+### Rust paper engine client
+
+The Rust engine now includes a dependency-free HMAC-SHA256 HTTP client for the three internal paper endpoints. It supports only plain HTTP to a private service-network hostname such as http://api:8080; it must never be pointed at a public address. The HMAC secret is supplied at runtime and is not embedded in source or Android.
+
+PaperBook exposes copy-on-write open_persisted/close_persisted methods. They build a candidate in-memory state, persist the corresponding fill and position snapshot, and publish the candidate only after the API acknowledges the database commit. A lost response can be retried with the same idempotency key. The Rust HMAC implementation is checked against a fixed cross-language vector matching the Python API verifier.
+
+The client is not yet started by the collector Compose stack, and startup snapshot deserialization/restoration is not yet wired into a long-running Rust paper process. The HTTP calls are synchronous and intended for paper orchestration, not a latency-sensitive live execution path. Do not enable continuous paper operation until startup recovery, account-state restoration, adaptive-control persistence and a process supervisor are integrated.
