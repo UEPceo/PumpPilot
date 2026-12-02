@@ -32,5 +32,8 @@ The controller requires repeated adverse observations before ordinary exposure r
 ## Calibration requirements
 Thresholds are initial engineering defaults, not proven profitable values. Calibrate them using time-ordered replay and walk-forward tests across launch, bonding-curve, migrated-pool, low-liquidity, high-volatility and feed-degraded regimes. Measure false exits, missed deterioration, net expectancy after costs, drawdown, turnover and execution feasibility. Keep a no-trade baseline. Do not tune against a single token or period.
 
+## Headless virtual lab
+The shared CI runner also executes nine deterministic adaptive sequences: healthy hold, persistent distribution, critical liquidity shock, feed loss, volatility spike, poor closed-trade expectancy, stale sell quote, recovery after a transient shock and malformed observation. The report records each scenario's final regime and risk actions.
+
 ## Test coverage
 Rust unit tests cover healthy hold, one-sample hysteresis, persistent deterioration, immediate critical exit review, feed failure, poor closed-trade expectancy, insufficient sample size, stale sell quote and malformed numeric input.
