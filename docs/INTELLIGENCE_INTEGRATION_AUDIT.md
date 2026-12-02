@@ -20,9 +20,9 @@ These are explicit integration gaps. Do not describe the current daemon as a sel
 | DEX market context | Price, liquidity, rolling volume/transaction snapshots | Collector observer -> PostgreSQL snapshots -> internal API -> paper supervisor | Connected for open-position context; not an executable quote |
 | OHLCV | GeckoTerminal 1m candles with freshness/gap checks | Collector -> authenticated API -> paper supervisor | Connected for open positions; not fast enough to characterize earliest launch microstructure |
 | On-chain swap decoding | Instruction provenance and partial token-side balance reconciliation | Decoder and reconciliation modules/tests | Partial; quote-side amounts and full event attribution remain unresolved |
-| Organic-demand features | Buyer/seller counts, creator-sale and provider-agreement fields | Internal market-context API -> supervisor observation | Connected for open-position risk; candidate entry construction is not shown |
+| Organic-demand features | Buyer/seller counts, creator-sale and provider-agreement fields | Internal market-context API -> supervisor observation | Connected for open-position risk; candidate entry construction is not shown |\n| Capital-flow analytics | Quote-denominated buy/sell/net flow, unique wallets, concentration and wallet rotation | Dual-provider decoded swaps -> flow ledger -> HMAC internal APIs | Collector/API implemented; not yet consumed by Rust entry strategy |
 | Token/launch risk | Rugpull, holder concentration and launch behaviour evaluators | Rust strategy evaluation types accept these inputs | Library capability; no live candidate-to-StrategyInput orchestration verified |
-| Wallet graph | In-memory graph with event dedupe and evidence provenance | Module exported from Rust library | No persistent graph store or production caller verified |
+| Wallet graph | Time-aware wallet/token edges and evidence provenance | Collector persists wallet-to-token swap edges; Rust graph module is available | Direct funding-transfer graph and durable cluster inference still incomplete |
 | Launch features | Creator prior launches and metadata-host normalization | Rust helper module | No production caller verified |
 | Entry strategy | Ordered integrity/risk/demand/price/exitability/account checks | `evaluate_entry(StrategyInput)` in Rust | Implemented as library; no current daemon entry call found |
 | Net-edge learner | Closed-trade net-return buckets and statistical screening | Restored/refreshed by supervisor | Data is loaded; not connected to an active candidate-entry call in the supervisor |
@@ -80,3 +80,7 @@ Quantum computing is not a shortcut to predictive edge. For this problem, classi
 - Do not promote a strategy based on win rate alone.
 - No strategy promotion unless the full opportunity denominator, unresolved-data rate, cost model, chronological folds, untouched holdout and uncertainty estimates are available.
 - If a provider, quote, depth or event-reconciliation input is missing, mark the candidate `unknown/not_executable` and do not fabricate a fill.
+
+## On-chain capital-flow follow-up
+
+See `docs/ONCHAIN_CAPITAL_FLOW_INTELLIGENCE.md`. This phase adds persistent classified swap-flow events, dual-provider-gated quote-flow APIs and per-wallet cross-token rotation. The current source amount is still an owner-level transaction quote delta, eligible only for a single same-actor same-token swap in the transaction; it is not a pool-vault fill reconciliation. System/SPL funding-transfer decoding is not yet implemented, and the flow API is not yet wired into Rust candidate decisions. Do not treat this block as a live trade signal.
