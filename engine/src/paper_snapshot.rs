@@ -330,4 +330,25 @@ mod tests {
         assert!(Parser::new(r#"{"a":1,"a":2}"#).finish().is_err());
         assert!(Parser::new(r#"{"a":1}garbage"#).finish().is_err());
     }
+    #[test] fn parses_fresh_market_context_metrics() {
+        let body = r#"{"source":"dexscreener","feed_healthy":true,"market_data_fresh":true,
+            "price_change_pct":-18.5,"liquidity_drop_pct":42.0,"snapshot_age_ms":1200}"#;
+        let x = parse_market_context(body).unwrap();
+        assert!(x.feed_healthy && x.market_data_fresh);
+        assert_eq!(x.price_change_pct, Some(-18.5));
+        assert_eq!(x.liquidity_drop_pct, Some(42.0));
+    }
+
+    #[test] fn rejects_stale_actionable_market_metrics_and_bad_liquidity() {
+        let stale = r#"{"source":"dexscreener","feed_healthy":true,"market_data_fresh":false,
+            "price_change_pct":-2.0,"liquidity_drop_pct":null}"#;
+        assert!(parse_market_context(stale).is_err());
+        let bad = r#"{"source":"dexscreener","feed_healthy":true,"market_data_fresh":true,
+            "price_change_pct":null,"liquidity_drop_pct":101.0}"#;
+        assert!(parse_market_context(bad).is_err());
+        let wrong_source = r#"{"source":"unknown","feed_healthy":true,"market_data_fresh":true,
+            "price_change_pct":null,"liquidity_drop_pct":null}"#;
+        assert!(parse_market_context(wrong_source).is_err());
+    }
+
 }
