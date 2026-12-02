@@ -176,8 +176,22 @@ async def assistant_chat(request: web.Request) -> web.Response:
                       count(*) FILTER (WHERE candidate_state='awaiting_engine_input') AS awaiting_engine_input
                FROM paper_candidate_queue WHERE candidate_state<>'expired'"""
         )
+        candidate_rows = await conn.fetch(
+            """SELECT mint,candidate_state,preselection_score,dual_provider_flow_events,
+                      unique_buyers_5m,market_data_age_ms,missing_evidence
+               FROM paper_candidate_queue WHERE candidate_state<>'expired'
+               ORDER BY preselection_score DESC,last_seen_at DESC LIMIT 8"""
+        )
     context = {
         "candidate_queue": dict(candidate_counts),
+        "candidate_shortlist": [{
+            "mint": row["mint"], "state": row["candidate_state"],
+            "preselection_score": row["preselection_score"],
+            "dual_provider_flow_events": row["dual_provider_flow_events"],
+            "unique_buyers_5m": row["unique_buyers_5m"],
+            "market_data_age_ms": row["market_data_age_ms"],
+            "missing_evidence": row["missing_evidence"],
+        } for row in candidate_rows],
         "account_id": str(account["account_id"]) if account else None,
         "strategy_health": dict(health) if health else {
             "status": account["strategy_health_status"] if account else "unavailable"
