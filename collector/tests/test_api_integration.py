@@ -174,29 +174,31 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     "So11111111111111111111111111111111111111112",
                     quote_delta, status == "complete", status, now,
                 )
-                self.assertEqual(inserted, "INSERT 0 1", f"balance fixture insert failed for {signature}:{event_index}")
-            await conn.execute(
-                """INSERT INTO collector_decoded_event_sources
-                   (signature,slot,event_index,program_id,provider_id,instruction_name,
-                    relation,actor_wallet,mint,decoder_version,observed_at,received_at,account_map)
-                   VALUES($1,300,$2,$3,'integration-provider',$4,$5,$6,$7,'test-decoder',
-                          $8,$8,'{}'::jsonb)
-                   ON CONFLICT(provider_id,signature,event_index,program_id) DO NOTHING""",
-                signature, event_index, PROGRAM, "buy" if relation == "bought" else "sell",
-                relation, WALLET, MINT, now,
-            )
-            if signature in {"4" * 64, "9" * 64}:
+                self.assertEqual(inserted, "INSERT 0 1",
+                                 f"balance fixture insert failed for {signature}:{event_index}")
                 await conn.execute(
                     """INSERT INTO collector_decoded_event_sources
                        (signature,slot,event_index,program_id,provider_id,instruction_name,
                         relation,actor_wallet,mint,decoder_version,observed_at,received_at,account_map)
-                       VALUES($1,300,$2,$3,'integration-provider-b',$4,$5,$6,$7,'test-decoder',
+                       VALUES($1,300,$2,$3,'integration-provider',$4,$5,$6,$7,'test-decoder',
                               $8,$8,'{}'::jsonb)
                        ON CONFLICT(provider_id,signature,event_index,program_id) DO NOTHING""",
                     signature, event_index, PROGRAM, "buy" if relation == "bought" else "sell",
-                    relation, ("33333333333333333333333333333333" if signature == "9" * 64 else WALLET),
-                    MINT, now,
+                    relation, WALLET, MINT, now,
                 )
+                if signature in {"4" * 64, "9" * 64}:
+                    await conn.execute(
+                        """INSERT INTO collector_decoded_event_sources
+                           (signature,slot,event_index,program_id,provider_id,instruction_name,
+                            relation,actor_wallet,mint,decoder_version,observed_at,received_at,account_map)
+                           VALUES($1,300,$2,$3,'integration-provider-b',$4,$5,$6,$7,'test-decoder',
+                                  $8,$8,'{}'::jsonb)
+                           ON CONFLICT(provider_id,signature,event_index,program_id) DO NOTHING""",
+                        signature, event_index, PROGRAM, "buy" if relation == "bought" else "sell",
+                        relation,
+                        ("33333333333333333333333333333333" if signature == "9" * 64 else WALLET),
+                        MINT, now,
+                    )
         response = await self.client.get(
             "/v1/market/flow",
             params={"mint": MINT, "window_minutes": "5"},
@@ -219,7 +221,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["flows"][0]["matching_provider_count"], 2)
         self.assertEqual(result["flows"][0]["mismatched_provider_count"], 1)
         self.assertFalse(result["limitations"]["price_available"])
-        self.assertIn("not established", result["limitations"]["provider_consensus"])
+        self.assertIn("not a fork reconciliation", result["limitations"]["provider_consensus"])
         self.assertFalse(result["feed_health"]["healthy_for_two_provider_observation"])
         denied = await self.client.get("/v1/market/flow", params={"mint": MINT})
         self.assertEqual(denied.status, 401)
