@@ -21,7 +21,7 @@ class ProviderEventQuorum(
         val slots: Set<Long>,
     )
 
-    private data class Evidence(val providerSlots: MutableMap<String, Long> = linkedMapOf())
+    private data class Evidence(val providerSlots: MutableMap<String, Long> = linkedMapOf(), var conflict: Boolean = false)
 
     private val evidence = LinkedHashMap<String, Evidence>()
     private var conflictCount = 0L
@@ -36,12 +36,12 @@ class ProviderEventQuorum(
         val item = evidence.getOrPut(signature) { Evidence() }
         val previous = item.providerSlots.putIfAbsent(providerId, slot)
         // A provider changing the slot for the same signature is itself a conflict.
-        if (previous != null && previous != slot) item.providerSlots[providerId] = slot
+        if (previous != null && previous != slot) item.conflict = true
 
         val slots = item.providerSlots.values.toSet()
         val state = when {
+            item.conflict || (item.providerSlots.size == providerIds.size && slots.size != 1) -> State.CONFLICT
             item.providerSlots.size < providerIds.size -> State.PENDING
-            slots.size != 1 -> State.CONFLICT
             else -> State.MATCHED
         }
         if (state == State.CONFLICT) conflictCount++
@@ -60,7 +60,7 @@ class ProviderEventQuorum(
     fun summary(): String {
         val pending = evidence.values.count { it.providerSlots.size < providerIds.size }
         val conflicts = evidence.values.count { item ->
-            item.providerSlots.size == providerIds.size && item.providerSlots.values.toSet().size != 1
+            item.conflict || (item.providerSlots.size == providerIds.size && item.providerSlots.values.toSet().size != 1)
         }
         val matched = evidence.values.count { item ->
             item.providerSlots.size == providerIds.size && item.providerSlots.values.toSet().size == 1
