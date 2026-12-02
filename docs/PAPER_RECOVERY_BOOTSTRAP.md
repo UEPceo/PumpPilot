@@ -17,6 +17,10 @@ The collector response maps to `PaperRecoverySnapshot`:
 - Negative realized PnL is retained.
 - No RPC, wallet, signer, transaction submission, or live execution is added.
 
-## Remaining integration work
+## Startup and periodic reconciliation
 
-This is a tested bootstrap primitive and recovery payload contract, not yet a running Rust↔Python transport or production runtime wiring. The collector still needs an authenticated internal request boundary, Rust startup must call recovery before enabling paper processing, and periodic reconciliation must freeze new entries on any divergence. A process-kill/restart integration test across the actual runtime remains required. Until those steps are complete, do not claim continuous autonomous paper execution.
+The authenticated Rust ledger client now decodes the collector's reconciled JSON snapshot through a bounded strict parser. Startup uses `PaperBook::restore_persisted`; it returns no usable book if the API is unreachable, the source/reconciliation marker is wrong, a required field is absent, a number is non-finite, or the snapshot is malformed.
+
+The periodic `PaperBook::reconcile_persisted` path fetches a fresh snapshot and compares every position, account pause/freeze state and idempotency key. Transport errors, invalid snapshots or any divergence freeze new entries and pause the strategy. It does not silently overwrite the local or durable state, and it does not fabricate exits.
+
+The caller/supervisor must invoke startup restoration before starting its paper loop and schedule periodic reconciliation. A production Compose supervisor and a process-kill/restart test across the full Rust + collector + PostgreSQL runtime remain required. Until those are delivered and validated, do not claim continuous autonomous paper execution.
