@@ -40,6 +40,44 @@ The official API is not the live token-market feed: its documented scope familie
 
 Apply migration 029_pumpfun_readonly_observations.sql after 028_autonomous_candidate_queue.sql.
 
+## Turnkey bot wallet: prepared integration (signing still disabled)
+
+The selected architecture is now **a separate Turnkey-managed Solana wallet for the bot**, while the user's personal wallet remains an independent control/ownership wallet. The two addresses must never be treated as interchangeable:
+- Personal wallet: stored only as a public identity in the existing personal-wallet link flow; it does not hold the bot's signing key.
+- Bot wallet: a dedicated Turnkey wallet in a dedicated sub-organization, funded only with the bounded operating float. The collector/API server receives only Turnkey API credentials and non-secret wallet identifiers; it never receives the wallet seed phrase or raw Solana private key.
+- The API keypair used to stamp Turnkey requests is itself sensitive and is server-only. Never put it in Android BuildConfig, app assets, logs, Git, screenshots, chat, or database rows.
+
+### Implemented preparation
+
+- Added `collector/turnkey_signer.py`, using Solana Foundation's `solana-keychain[turnkey]` implementation.
+- The adapter currently performs **availability preflight only**: it checks Turnkey authentication and that the configured Turnkey private-key resource corresponds to the configured Solana public key. It never calls `sign_transaction`.
+- Added authenticated `GET /v1/wallet/turnkey/status` (scope `wallet:read`) and included the redacted status in strategy telemetry and the brain's context.
+- Added server-only configuration variables to the API container and an Android status indicator. No signing endpoint, transaction broadcast endpoint, live order builder, or live ledger was added.
+- The status response always reports `signing_enabled=false` and `live_execution_enabled=false`. Missing credentials, dependency errors, timeouts, mismatched key metadata, or provider errors remain fail-closed.
+- The configured Turnkey key material is cached only in process memory as SDK configuration and is not persisted to PostgreSQL. Status results are cached for 30 seconds.
+
+### Turnkey account setup required
+
+1. Create a Turnkey organization and a **dedicated bot sub-organization**. Do not reuse the personal wallet or a wallet used for savings.
+2. In that sub-organization, create a Solana wallet on Mainnet and record its Solana public address and the wallet account's private-key resource ID.
+3. Create a dedicated Turnkey API key for the backend integration. Use the minimum API permissions necessary; do not use a root user/API key that can bypass the policy engine for routine signing.
+4. Configure the API keypair, organization ID, private-key ID and expected Solana public key in the server secret manager using the `TURNKEY_*` variables in `.env.collector.example`. `TURNKEY_API_PRIVATE_KEY` is the hex-encoded P-256 API signing key, not the Solana wallet private key.
+5. Apply Turnkey policies before any signing is considered. Start with deny-by-default. Allow only the reviewed Pump/PumpSwap program IDs and exact approved instruction families. Restrict quote asset, maximum SOL spend per transaction, maximum aggregate daily spend, wallet identity and any fee recipient constraints. Keep policy changes under operator approval; never give the bot permission to modify its own policy or API credentials.
+6. Fund the bot wallet only after the public key has been independently verified. Start with a small test amount and maintain a separate SOL fee reserve.
+7. Check the authenticated wallet status endpoint. The status must be `connected`, the returned public key must match the independently verified bot wallet, and the personal wallet address must be different.
+
+### Mandatory release gates before enabling any signature
+
+- Pin and audit the current Pump and PumpSwap IDLs/program IDs and migration routing; reject unknown programs and unknown instructions.
+- Build a transaction from a verified quote, decode every instruction and account meta, simulate the exact bytes, and compare the signed transaction byte-for-byte except for expected signature fields.
+- Enforce limits in both PumpPilot and Turnkey policies. PumpPilot limits alone are not a security boundary.
+- Add a dedicated live-order state machine and live fill/fee ledger with idempotent submission, blockhash expiry, retry/reconciliation and duplicate prevention.
+- Verify signatures and transaction status independently through both Solana providers; reconcile actual token and SOL balance changes before considering an order filled.
+- Add circuit breakers for stale data, RPC disagreement, strategy degradation, slippage, liquidity loss, daily loss, repeated failures and emergency revocation.
+- Complete devnet/sandbox tests, adversarial transaction tests, static checks and a documented operator runbook.
+
+**Current state: PREPARED / NOT ARMED.** No wallet has been created or funded by this code change. No transaction has been signed or broadcast. There is deliberately no method or endpoint exposed to execute a live trade. The user must complete Turnkey account setup and provide server-side credentials before connectivity can be verified; even then the integration remains read-only until the separate release gates and explicit activation are completed.
+
 ## Pump.fun transaction construction
 
 Trading transactions must be constructed from pinned, reviewed Pump program IDLs/SDK versions and the correct current Pump/PumpSwap program routes. The transaction builder must:
