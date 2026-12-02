@@ -37,6 +37,8 @@ class PaperAttributionTests(unittest.TestCase):
         self.assertEqual(report["summary"]["realized_net_pnl_sol"], "-0.02")
         self.assertEqual(report["summary"]["fees_sol"], "0.002")
         self.assertEqual(report["summary"]["closed_position_pnl_reconciliation_failures"], 0)
+        self.assertTrue(report["summary"]["realized_metrics_reconciliation_valid"])
+        self.assertEqual(report["summary"]["realized_close_sequence_max_drawdown_sol"], "0.02")
         self.assertEqual(report["trades"][0]["loss_attribution_status"], "unclassified_exit_reason_not_persisted")
 
     def test_mismatch_is_reported_not_silently_reconciled(self):
@@ -52,6 +54,7 @@ class PaperAttributionTests(unittest.TestCase):
         }]
         report = build_report(self.account, positions, fills, [], [])
         self.assertEqual(report["summary"]["closed_position_pnl_reconciliation_failures"], 1)
+        self.assertFalse(report["summary"]["realized_metrics_reconciliation_valid"])
         self.assertEqual(report["trades"][0]["pnl_reconciliation_delta_sol"], "-0.001")
 
     def test_counterfactual_labels_never_enter_realized_metrics(self):
