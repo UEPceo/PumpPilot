@@ -436,7 +436,7 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
         # Capture the cursor before the neighborhood snapshot. Any event committed
         # after this point is replayed by the stream, even if the edge summary also sees it.
         stream_cursor = await conn.fetchval(
-            "SELECT COALESCE(MAX(id),0) FROM collector_decoded_events"
+            "SELECT COALESCE(MAX(id),0) FROM collector_decoded_event_sources"
         )
         edges = await conn.fetch(
             """SELECT g.id,g.from_entity_id,g.to_entity_id,g.relation,g.first_seen_at,g.last_seen_at,
