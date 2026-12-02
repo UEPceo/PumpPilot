@@ -15,7 +15,11 @@ CREATE TABLE IF NOT EXISTS paper_strategy_observations (
   observed_at_ms BIGINT NOT NULL CHECK (observed_at_ms > 0),
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY(account_id, observation_id),
-  CHECK ((action = 'EnterPaperResearch') = research_mode)
+  CHECK (
+    (action = 'EnterPaperResearch' AND research_mode = TRUE)
+    OR (action = 'EnterPaper' AND research_mode = FALSE)
+    OR action IN ('Reject','Watch')
+  )
 );
 CREATE INDEX IF NOT EXISTS paper_strategy_observations_mint_time_idx
   ON paper_strategy_observations(mint, observed_at_ms DESC);
