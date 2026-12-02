@@ -66,3 +66,15 @@ evaluate_position_indicators combines the existing adaptive controller with char
 ## Validation requirements
 
 Test malformed and stale candles, indicator disagreement, volatility shocks, missing features, duplicate/out-of-order learning labels, model cold start, positive/negative regimes, persistence restart and observation idempotency. Validate walk-forward with chronologically separated market data, realistic fees/slippage, dead launches, missing feeds, no-trade baseline and at least 500 out-of-sample observations before considering any setup validated.
+
+
+## Counterfactual shadow outcomes
+
+Migration 020 adds a separate `paper_strategy_shadow_outcomes` table. The market observer periodically labels audited candidate observations at 5-minute, 15-minute and 60-minute horizons using the same DEX Screener pair selected from the first price/liquidity snapshot after the decision. It records entry/exit sampled prices, max/min sampled prices, sample count, largest observation gap, return and favorable/adverse excursions, plus the original indicator vector and decision action.
+
+A label is emitted only when:
+- a same-mint base-token pair has a positive price and liquidity snapshot within 120 seconds after the decision;
+- the horizon endpoint appears no later than 120 seconds after its target;
+- at least three same-pair samples exist and no sampled gap exceeds 120 seconds.
+
+This is sampled counterfactual price-path evidence only. It excludes execution fees, slippage, MEV, sellability and order-book depth, and therefore is not net PnL. It is not fed into the realized closed-trade learner. It is intended to expose false rejects, false watches and missed opportunities separately from executed trade outcomes. Sparse or absent samples remain unlabeled rather than being imputed.
