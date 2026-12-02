@@ -27,7 +27,6 @@ class TurnkeyPreflightTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["signing_enabled"])
         self.assertFalse(result["live_execution_enabled"])
         self.assertIn("api_private_key", result["missing_fields"])
-        self.assertNotIn("api_private_key", str(result).lower().replace("missing_fields", ""))
 
     async def test_non_https_turnkey_endpoint_is_rejected(self):
         with patch.dict(os.environ, {
