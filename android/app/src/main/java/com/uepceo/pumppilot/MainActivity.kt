@@ -173,6 +173,17 @@ fun PumpPilotScreen() {
     var turnkeyWalletStatus by remember { mutableStateOf("Turnkey sin configurar") }
     var turnkeyWalletLabel by remember { mutableStateOf("") }
 
+    LaunchedEffect(accessToken) {
+        val token = accessToken
+        if (!token.isNullOrBlank()) {
+            try {
+                withContext(Dispatchers.IO) { assistantClient.startFirstOpenCalibration(token) }
+            } catch (_: Exception) {
+                authStatus = "Sesión vinculada; calibración pendiente de sincronización."
+            }
+        }
+    }
+
     LaunchedEffect(brainExpanded, accessToken) {
         val token = accessToken
         if (brainExpanded && !token.isNullOrBlank()) {
@@ -287,11 +298,6 @@ fun PumpPilotScreen() {
         accessToken = token
         if (token != null) {
             authStatus = "Dispositivo vinculado. Sesión segura disponible."
-            try {
-                withContext(Dispatchers.IO) { assistantClient.startFirstOpenCalibration(token) }
-            } catch (_: Exception) {
-                authStatus = "Sesión vinculada; calibración pendiente de sincronización."
-            }
             try {
                 graphCursor = withContext(Dispatchers.IO) { sessionManager.currentGraphCursor(token) }
             } catch (_: Exception) {
