@@ -1,7 +1,7 @@
 //! Conservative, closed-trade-only adaptation of strategy eligibility.
 //! Outcomes must be realized net returns after all fees, slippage and failed-fill costs.
 //! This module does not predict returns and never changes production thresholds automatically.
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 const WINDOW: usize = 200;
 const MIN_SAMPLES: usize = 30;
@@ -17,6 +17,8 @@ pub struct SetupKey {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClosedTradeOutcome {
     pub key: SetupKey,
+    /// Stable paper position ID; prevents duplicate learning on retry/replay.
+    pub position_id: String,
     /// Realized net return / entry notional, after every cost. Only closed trades are accepted.
     pub net_return_fraction: f64,
     pub closed_at_ms: u64,
@@ -49,6 +51,7 @@ struct Bucket {
 #[derive(Clone, Debug, Default)]
 pub struct NetEdgeLearner {
     buckets: Vec<Bucket>,
+    seen_position_ids: HashSet<String>,
 }
 
 impl NetEdgeLearner {
@@ -58,6 +61,12 @@ impl NetEdgeLearner {
         let r = outcome.net_return_fraction;
         if !r.is_finite() || !(-1.0..=10.0).contains(&r) {
             return Err("invalid_net_return");
+        }
+        if outcome.position_id.is_empty() || outcome.position_id.len() > 128 {
+            return Err("invalid_position_id");
+        }
+        if self.seen_position_ids.contains(&outcome.position_id) {
+            return Err("duplicate_closed_position");
         }
         if outcome.closed_at_ms == 0 {
             return Err("missing_close_timestamp");
@@ -86,6 +95,7 @@ impl NetEdgeLearner {
             bucket.consecutive_losses = 0;
         }
         bucket.outcomes.push_back((outcome.closed_at_ms, r));
+        self.seen_position_ids.insert(outcome.position_id);
         while bucket.outcomes.len() > WINDOW {
             bucket.outcomes.pop_front();
         }
@@ -157,7 +167,7 @@ mod tests {
     fn feed(learner: &mut NetEdgeLearner, n: usize, r: f64) {
         for i in 0..n {
             learner.record_closed(ClosedTradeOutcome {
-                key: key(), net_return_fraction: r, closed_at_ms: i as u64 + 1,
+                key: key(), position_id: format!("p-{i}"), net_return_fraction: r, closed_at_ms: i as u64 + 1,
             }).unwrap();
         }
     }
@@ -181,7 +191,7 @@ mod tests {
     fn mixed_results_reduce_risk_when_uncertain() {
         let mut l = NetEdgeLearner::default();
         for i in 0..40 {
-            l.record_closed(ClosedTradeOutcome { key: key(),
+            l.record_closed(ClosedTradeOutcome { key: key(), position_id: format!("p-{i}"),
                 net_return_fraction: if i % 2 == 0 { 0.02 } else { -0.015 },
                 closed_at_ms: i as u64 + 1 }).unwrap();
         }
@@ -199,11 +209,11 @@ mod tests {
     #[test]
     fn rejects_invalid_and_out_of_order_observations() {
         let mut l = NetEdgeLearner::default();
-        assert_eq!(l.record_closed(ClosedTradeOutcome { key: key(),
+        assert_eq!(l.record_closed(ClosedTradeOutcome { key: key(), position_id: "bad-nan".into(),
             net_return_fraction: f64::NAN, closed_at_ms: 1 }), Err("invalid_net_return"));
-        l.record_closed(ClosedTradeOutcome { key: key(),
+        l.record_closed(ClosedTradeOutcome { key: key(), position_id: "p-5".into(),
             net_return_fraction: 0.01, closed_at_ms: 5 }).unwrap();
-        assert_eq!(l.record_closed(ClosedTradeOutcome { key: key(),
+        assert_eq!(l.record_closed(ClosedTradeOutcome { key: key(), position_id: "p-4".into(),
             net_return_fraction: 0.01, closed_at_ms: 4 }), Err("out_of_order_close_timestamp"));
     }
     #[test]
