@@ -77,7 +77,7 @@ def _wallet_lamport_delta(transaction: dict[str, Any], owner: str) -> tuple[int 
     fee = meta.get("fee")
     fee_value = _exact_nonnegative_int(fee, "transaction fee") if fee is not None else None
     fee_payer = keys[0] if keys else None
-    actor_fee = fee_value if fee_value is not None and fee_payer == owner else 0
+    actor_fee = None if fee_value is None else (fee_value if fee_payer == owner else 0)
     return delta, fee_value, actor_fee, fee_payer
 
 
