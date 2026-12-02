@@ -110,6 +110,7 @@ fun LocalRuntimePanel() {
                 "Feed de solo lectura: recibe eventos Pump/PumpSwap, recupera firmas perdidas y decodifica instrucciones compatibles. No firma ni envía operaciones.",
                 color = RuntimeMuted,
             )
+            Text(NativeEngine.status(), color = if (NativeEngine.status().startsWith("Motor Rust JNI cargado")) RuntimeCyan else RuntimeMuted)
         }
     }
     PortableLearningMemoryPanel()
