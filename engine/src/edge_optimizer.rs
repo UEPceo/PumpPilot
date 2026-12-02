@@ -52,6 +52,7 @@ struct Bucket {
 pub struct NetEdgeLearner {
     buckets: Vec<Bucket>,
     seen_position_ids: HashSet<String>,
+    total_recorded: usize,
 }
 
 impl NetEdgeLearner {
@@ -96,11 +97,14 @@ impl NetEdgeLearner {
         }
         bucket.outcomes.push_back((outcome.closed_at_ms, r));
         self.seen_position_ids.insert(outcome.position_id);
+        self.total_recorded = self.total_recorded.checked_add(1).ok_or("learner_observation_count_overflow")?;
         while bucket.outcomes.len() > WINDOW {
             bucket.outcomes.pop_front();
         }
         Ok(())
     }
+
+    pub fn recorded_count(&self) -> usize { self.total_recorded }
 
     pub fn assess(&self, key: SetupKey) -> EdgeAssessment {
         let Some(b) = self.buckets.iter().find(|b| b.key == key) else {
