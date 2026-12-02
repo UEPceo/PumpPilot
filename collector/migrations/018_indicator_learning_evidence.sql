@@ -16,7 +16,7 @@ BEGIN
           jsonb_typeof(indicator_features) = 'object'
           AND jsonb_typeof(indicator_features->'values') = 'array'
           AND jsonb_array_length(indicator_features->'values') = 16
-          AND (indicator_features->>'version')::INTEGER = 1
+          AND indicator_features->>'version' = '1'
         )
       );
   END IF;
