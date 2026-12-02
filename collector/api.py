@@ -15,7 +15,7 @@ from aiohttp import WSMsgType, web
 
 from .auth import (
     ACCESS_TTL_SECONDS, hash_secret, has_scope, issue_access_token,
-    validate_lab_event, verify_access_token, verify_internal_request,
+    validate_lab_event, verify_access_token, verify_internal_request, contains_sensitive_key,
 )
 from .paper_ledger import (
     IdempotencyConflict, PaperAccountUnavailable, freeze_paper_account, record_entry, record_exit,
@@ -757,6 +757,92 @@ def _required_object(body: dict, key: str) -> dict:
     return value
 
 
+async def internal_strategy_observation(request: web.Request) -> web.Response:
+    body = await _internal_json_body(request)
+    required = {"account_id", "observation_id", "mint", "decision", "evidence",
+                "engine_version", "observed_at_ms"}
+    if set(body) != required:
+        raise web.HTTPBadRequest(text="invalid_strategy_observation_fields")
+    try:
+        account_id = uuid.UUID(body["account_id"])
+        observation_id = body["observation_id"]
+        mint = body["mint"]
+        engine_version = body["engine_version"]
+        observed_at_ms = body["observed_at_ms"]
+        decision = body["decision"]
+        evidence = body["evidence"]
+        if (not isinstance(observation_id, str) or not 1 <= len(observation_id) <= 128
+                or not isinstance(mint, str) or not 1 <= len(mint) <= 128
+                or not isinstance(engine_version, str) or not 1 <= len(engine_version) <= 64
+                or isinstance(observed_at_ms, bool) or not isinstance(observed_at_ms, int)
+                or observed_at_ms <= 0 or not isinstance(decision, dict)
+                or not isinstance(evidence, dict)):
+            raise ValueError("invalid_strategy_observation_types")
+        if contains_sensitive_key(evidence):
+            raise ValueError("sensitive_evidence_field_rejected")
+        if len(json.dumps(evidence, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) > 48 * 1024:
+            raise ValueError("strategy_observation_evidence_too_large")
+        expected = {"action", "score", "research_mode", "stages_passed", "stages_total", "reasons"}
+        if set(decision) != expected:
+            raise ValueError("invalid_strategy_decision_shape")
+        action = decision["action"]
+        score = decision["score"]
+        research_mode = decision["research_mode"]
+        stages_passed = decision["stages_passed"]
+        stages_total = decision["stages_total"]
+        reasons = decision["reasons"]
+        if (action not in {"Reject", "Watch", "EnterPaper", "EnterPaperResearch"}
+                or isinstance(score, bool) or not isinstance(score, int) or not 0 <= score <= 100
+                or not isinstance(research_mode, bool)
+                or (action == "EnterPaperResearch") != research_mode
+                or isinstance(stages_passed, bool) or not isinstance(stages_passed, int)
+                or not 0 <= stages_passed <= 7 or stages_total != 7
+                or isinstance(stages_total, bool)
+                or not isinstance(reasons, list) or len(reasons) > 32
+                or any(not isinstance(reason, str) or len(reason) > 128 for reason in reasons)):
+            raise ValueError("invalid_strategy_decision")
+    except (ValueError, TypeError, KeyError):
+        raise web.HTTPBadRequest(text="invalid_internal_strategy_observation")
+
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            account = await conn.fetchval(
+                "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
+            )
+            if account is None:
+                raise web.HTTPNotFound(text="paper_account_not_found")
+            existing = await conn.fetchrow(
+                """SELECT mint,action,score,research_mode,stages_passed,stages_total,
+                          reasons,evidence,engine_version,observed_at_ms
+                   FROM paper_strategy_observations
+                   WHERE account_id=$1 AND observation_id=$2""",
+                account_id, observation_id,
+            )
+            if existing is not None:
+                same = (
+                    existing["mint"] == mint and existing["action"] == action
+                    and existing["score"] == score and existing["research_mode"] == research_mode
+                    and existing["stages_passed"] == stages_passed and existing["stages_total"] == stages_total
+                    and existing["reasons"] == reasons and existing["evidence"] == evidence
+                    and existing["engine_version"] == engine_version
+                    and existing["observed_at_ms"] == observed_at_ms
+                )
+                if not same:
+                    raise web.HTTPConflict(text="strategy_observation_idempotency_conflict")
+                return web.json_response({"persisted": True, "idempotent_replay": True})
+            await conn.execute(
+                """INSERT INTO paper_strategy_observations
+                   (observation_id,account_id,mint,action,score,research_mode,
+                    stages_passed,stages_total,reasons,evidence,engine_version,observed_at_ms)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11,$12)""",
+                observation_id, account_id, mint, action, score, research_mode,
+                stages_passed, stages_total, json.dumps(reasons), json.dumps(evidence),
+                engine_version, observed_at_ms,
+            )
+    return web.json_response({"persisted": True, "idempotent_replay": False}, status=201)
+
+
 async def internal_paper_entry(request: web.Request) -> web.Response:
     body = await _internal_json_body(request)
     required = {"account_id", "decision", "evidence", "request", "fill",
@@ -1258,6 +1344,7 @@ def create_app(
     app.router.add_get("/v1/market/flow", market_flow_observation)
     app.router.add_get("/internal/v1/market/{mint}/context", internal_market_context)
     app.router.add_get("/v1/graph/stream", graph_stream)
+    app.router.add_post("/internal/v1/paper/observation", internal_strategy_observation)
     app.router.add_post("/internal/v1/paper/entry", internal_paper_entry)
     app.router.add_post("/internal/v1/paper/exit", internal_paper_exit)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/snapshot", internal_paper_account_snapshot)
