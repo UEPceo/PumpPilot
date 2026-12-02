@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import datetime, timezone
+from decimal import Decimal
 
 LOG = logging.getLogger("pumppilot.candidate_discovery")
 DISCOVERY_INTERVAL_SECONDS = 10
@@ -20,8 +20,10 @@ def assess_candidate(row: dict) -> dict:
     score = 0
     age = row.get("market_data_age_ms")
     try:
-        price_ok = row.get("price_usd") is not None and float(row["price_usd"]) > 0
-        liquidity_ok = row.get("liquidity_usd") is not None and float(row["liquidity_usd"]) > 0
+        price = Decimal(str(row["price_usd"]))
+        liquidity = Decimal(str(row["liquidity_usd"]))
+        price_ok = price.is_finite() and price > 0
+        liquidity_ok = liquidity.is_finite() and liquidity > 0
     except (TypeError, ValueError):
         price_ok = liquidity_ok = False
     if age is None or age < 0 or age > 30_000 or not price_ok or not liquidity_ok:
