@@ -32,3 +32,20 @@ The headless suite includes:
 - Paper position open/close smoke scenario plus unit tests for partial fills, partial exits, idempotency, stale quotes and adaptive reductions.
 
 Synthetic lab success verifies deterministic logic only. It does not establish a profitable strategy or validate mainnet feed accuracy. Next validation requires timestamped mainnet replay with failures and dead launches included, realistic fills/costs, walk-forward splits, at least 500 paper samples as an initial evidence threshold, positive out-of-sample net expectancy, controlled drawdown and comparison with a no-trade baseline.
+
+
+## Fee-adjusted expected net edge gate
+
+A candidate is not economically eligible merely because its chart or buy flow looks attractive. The execution observation must provide all three values for the intended order size:
+
+- `round_trip_cost_fraction`: all-in expected round-trip cost, including AMM swap fees, provider/network/priority fees, token transfer fees, spread, price impact and slippage on both entry and exit.
+- `expected_gross_edge_fraction`: conservative expected gross move before costs, estimated from a calibrated strategy cohort and current market regime. A heuristic score or raw buy/sell ratio is not an edge estimate.
+- `minimum_net_edge_fraction`: an additional buffer for model uncertainty and execution variance.
+
+The engine only passes this gate when gross expected edge is strictly greater than all-in round-trip costs plus the net-edge buffer. Missing, stale, non-finite or out-of-range values fail closed to Watch. Entry/exit impact limits remain independent guardrails. The same all-in cost estimate is supplied to position sizing; it must not be double-counted or silently omitted. Actual paper PnL is reconciled from fills and actual simulated fees/slippage, not from the pre-trade estimate.
+
+The cost model must be validated against observed provider fee schedules, priority fees, token-specific transfer fees, quote sizes and realized execution slippage. Until calibrated, the edge estimate is research-only and cannot authorize live trading.
+
+## Scaled traceable soak tiers
+
+CI runs independent 10,000, 50,000 and 100,000 synthetic paper round-trip tiers. Each tier emits one entry and one exit audit event per transaction, with ordered sequence IDs, deterministic synthetic labeling, idempotent retry assertions, zero-open-position assertion and a chained integrity checksum. Each tier publishes its own JSONL trace and summary. These are execution-ledger and resource-stability tests only; they are not historical market replay, profitability evidence, PostgreSQL runtime integration or mainnet transaction counts.
