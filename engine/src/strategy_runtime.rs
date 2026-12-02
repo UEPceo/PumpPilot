@@ -1,6 +1,6 @@
 //! Wires closed-trade net-edge learning into paper entry and adaptive position control.
 //! This is an in-process paper runtime adapter; durable learner-history storage is a separate gate.
-use crate::adaptive::{AdaptiveController, AdaptiveDecision, RegimeObservation};
+use crate::adaptive::{AdaptiveController, AdaptiveDecision, MarketRegime, PositionAction, RegimeObservation};
 use crate::edge_optimizer::{ClosedTradeOutcome, EdgeAction, EdgeAssessment, NetEdgeLearner, SetupKey};
 use crate::paper_execution::PaperBook;
 use crate::paper_ledger_client::PaperLedgerClient;
@@ -217,6 +217,59 @@ impl AdaptiveNetEdgeRuntime {
         self.position_controllers.entry(position_id.to_string())
             .or_insert_with(AdaptiveController::default).evaluate(observation)
     }
+    /// Combine the live position controller with chart-indicator deterioration.
+    /// This emits risk directives only; it never submits a sell or relaxes existing risk.
+    pub fn evaluate_position_indicators(
+        &mut self,
+        position_id: &str,
+        observation: &RegimeObservation,
+        candles: &[crate::market::Candle],
+        key: SetupKey,
+    ) -> AdaptiveDecision {
+        let mut decision = self.evaluate_position_market(position_id, observation);
+        let Some(indicators) = analyze_indicators(candles) else {
+            decision.actions.push(PositionAction::FreezeNewEntries);
+            decision.actions.push(PositionAction::ExitReview);
+            decision.reasons.push("position_indicator_history_missing_or_invalid");
+            return decision;
+        };
+        decision.regime = match indicators.regime {
+            crate::indicator_intelligence::IndicatorRegime::Expansion => MarketRegime::Expansion,
+            crate::indicator_intelligence::IndicatorRegime::Range => MarketRegime::Range,
+            crate::indicator_intelligence::IndicatorRegime::Distribution => MarketRegime::Distribution,
+            crate::indicator_intelligence::IndicatorRegime::HighVolatility => MarketRegime::HighVolatility,
+        };
+        let assessment = self.indicator_learner.assess(key, &indicators.values);
+        match indicators.alignment {
+            crate::indicator_intelligence::IndicatorAlignment::Bearish => {
+                decision.actions.push(PositionAction::FreezeNewEntries);
+                if assessment.samples >= 100
+                    && assessment.expected_net_return.map(|v| v <= 0.0).unwrap_or(false) {
+                    decision.actions.push(PositionAction::ReduceExposure { basis_points: 2500 });
+                    decision.reasons.push("bearish_indicators_and_non_positive_learned_edge");
+                } else {
+                    decision.actions.push(PositionAction::ExitReview);
+                    decision.reasons.push("bearish_indicator_alignment_requires_exit_review");
+                }
+            }
+            crate::indicator_intelligence::IndicatorAlignment::Mixed if indicators.conflict_ratio >= 0.35 => {
+                decision.actions.push(PositionAction::TightenRisk);
+                decision.reasons.push("indicator_signals_conflict_tighten_risk");
+            }
+            _ if indicators.regime == crate::indicator_intelligence::IndicatorRegime::HighVolatility => {
+                decision.actions.push(PositionAction::TightenRisk);
+                decision.reasons.push("indicator_volatility_expansion_tighten_risk");
+            }
+            _ => {}
+        }
+        let mut unique = Vec::new();
+        for action in decision.actions.drain(..) {
+            if !unique.contains(&action) { unique.push(action); }
+        }
+        decision.actions = unique;
+        decision
+    }
+
     /// Accept an outcome only when the corresponding PaperBook position is closed and its
     /// realized SOL PnL has the same sign as the supplied ledger-derived net return.
     /// The caller must construct the fraction from reconciled fills and total entry notional.
