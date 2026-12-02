@@ -1,0 +1,324 @@
+"""Historical market-snapshot replay with a fictitious USD paper account.
+
+Only persisted DEX Screener observations are consumed. This is a conservative
+indicative-price replay, not an executable quote, historical OHLCV backtest,
+Solana transaction, or live trading path.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Iterable
+
+import asyncpg
+
+D = Decimal
+TIERS = (10_000, 50_000, 100_000)
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    mint: str
+    pair: str
+    observed_at: datetime
+    price_usd: Decimal
+    liquidity_usd: Decimal
+
+
+@dataclass(frozen=True)
+class Candidate:
+    mint: str
+    pair: str
+    entry_at: datetime
+    exit_at: datetime
+    entry_price: Decimal
+    exit_price: Decimal
+    entry_liquidity: Decimal
+    exit_liquidity: Decimal
+    momentum_bps: Decimal
+
+
+def dec(value, default=None):
+    if value is None:
+        return default
+    try:
+        result = D(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return default
+    return result if result.is_finite() else default
+
+
+def load_series(rows: Iterable[dict]) -> dict[tuple[str, str], list[Snapshot]]:
+    grouped: dict[tuple[str, str], list[Snapshot]] = defaultdict(list)
+    for row in rows:
+        price = dec(row["price_usd"])
+        liquidity = dec(row["liquidity_usd"])
+        observed = row["observed_at"]
+        if (not row["target_is_base"] or price is None or price <= 0
+                or liquidity is None or liquidity <= 0 or not isinstance(observed, datetime)):
+            continue
+        key = (row["token_mint"], row["pair_address"])
+        grouped[key].append(Snapshot(key[0], key[1], observed, price, liquidity))
+    for snapshots in grouped.values():
+        snapshots.sort(key=lambda x: x.observed_at)
+    return grouped
+
+
+def build_candidates(
+    series: dict[tuple[str, str], list[Snapshot]], *,
+    lookback: int = 3, holding_snapshots: int = 3,
+    momentum_threshold_bps: Decimal = D("150"),
+    min_liquidity_usd: Decimal = D("10000"),
+    max_gap_seconds: int = 180,
+) -> list[Candidate]:
+    candidates: list[Candidate] = []
+    for snapshots in series.values():
+        if len(snapshots) < lookback + holding_snapshots + 1:
+            continue
+        index = lookback
+        while index + holding_snapshots < len(snapshots):
+            entry = snapshots[index]
+            baseline = snapshots[index - lookback]
+            exit_snapshot = snapshots[index + holding_snapshots]
+            window = snapshots[index - lookback:index + holding_snapshots + 1]
+            if any((b.observed_at - a.observed_at).total_seconds() <= 0
+                   or (b.observed_at - a.observed_at).total_seconds() > max_gap_seconds
+                   for a, b in zip(window, window[1:])):
+                index += 1
+                continue
+            momentum = (entry.price_usd / baseline.price_usd - D(1)) * D(10000)
+            if (momentum >= momentum_threshold_bps
+                    and entry.liquidity_usd >= min_liquidity_usd
+                    and exit_snapshot.liquidity_usd >= min_liquidity_usd):
+                candidates.append(Candidate(
+                    entry.mint, entry.pair, entry.observed_at, exit_snapshot.observed_at,
+                    entry.price_usd, exit_snapshot.price_usd,
+                    entry.liquidity_usd, exit_snapshot.liquidity_usd, momentum,
+                ))
+                # Non-overlapping samples for this pool. A candidate cannot reuse
+                # its exit snapshot as the entry of another simulated position.
+                index += holding_snapshots + 1
+            else:
+                index += 1
+    return sorted(candidates, key=lambda x: (x.entry_at, x.mint, x.pair))
+
+
+def simulate_tier(
+    candidates: list[Candidate], transactions: int, *,
+    starting_balance_usd: Decimal = D("10000"),
+    position_fraction: Decimal = D("0.01"),
+    fee_bps: Decimal = D("25"),
+    base_slippage_bps: Decimal = D("20"),
+    impact_multiplier: Decimal = D("0.25"),
+    max_slippage_bps: Decimal = D("500"),
+) -> dict:
+    balance = starting_balance_usd
+    peak = balance
+    max_drawdown = D(0)
+    gross_profit = D(0)
+    gross_loss = D(0)
+    wins = losses = 0
+    total_notional = D(0)
+    records = []
+    previous_exit: datetime | None = None
+    skipped_overlap = 0
+    fee_fraction = fee_bps / D(10000)
+
+    for candidate in candidates:
+        if len(records) >= transactions:
+            break
+        if previous_exit is not None and candidate.entry_at < previous_exit:
+            skipped_overlap += 1
+            continue
+        notional = balance * position_fraction
+        if notional <= 0 or notional * (D(1) + fee_fraction) > balance:
+            break
+        entry_impact = min(max_slippage_bps, base_slippage_bps
+                           + notional / candidate.entry_liquidity * D(10000) * impact_multiplier)
+        exit_impact = min(max_slippage_bps, base_slippage_bps
+                          + notional / candidate.exit_liquidity * D(10000) * impact_multiplier)
+        entry_slip = entry_impact / D(10000)
+        exit_slip = exit_impact / D(10000)
+        entry_fee = notional * fee_fraction
+        token_quantity = notional / (candidate.entry_price * (D(1) + entry_slip))
+        gross_exit = token_quantity * candidate.exit_price * (D(1) - exit_slip)
+        exit_fee = gross_exit * fee_fraction
+        net_pnl = gross_exit - exit_fee - notional - entry_fee
+        balance += net_pnl
+        total_notional += notional
+        if net_pnl >= 0:
+            wins += 1
+            gross_profit += net_pnl
+        else:
+            losses += 1
+            gross_loss += -net_pnl
+        peak = max(peak, balance)
+        max_drawdown = max(max_drawdown, peak - balance)
+        records.append({
+            "sequence": len(records) + 1,
+            "mint": candidate.mint,
+            "pair": candidate.pair,
+            "entry_at": candidate.entry_at.isoformat(),
+            "exit_at": candidate.exit_at.isoformat(),
+            "entry_price_usd": str(candidate.entry_price),
+            "exit_price_usd": str(candidate.exit_price),
+            "momentum_bps": str(candidate.momentum_bps),
+            "notional_usd": str(notional),
+            "entry_fee_usd": str(entry_fee),
+            "exit_fee_usd": str(exit_fee),
+            "entry_slippage_bps_estimated": str(entry_impact),
+            "exit_slippage_bps_estimated": str(exit_impact),
+            "net_pnl_usd": str(net_pnl),
+            "balance_after_usd": str(balance),
+            "market_data_source": "persisted_dexscreener_snapshots",
+            "execution_quote": False,
+        })
+        previous_exit = candidate.exit_at
+
+    count = len(records)
+    gross_profit_loss_ratio = (gross_profit / gross_loss) if gross_loss > 0 else None
+    net_pnl = balance - starting_balance_usd
+    return {
+        "requested_round_trips": transactions,
+        "completed_round_trips": count,
+        "data_sufficient": count == transactions,
+        "starting_balance_usd": str(starting_balance_usd),
+        "ending_balance_usd": str(balance),
+        "net_pnl_usd": str(net_pnl),
+        "return_pct": str(net_pnl / starting_balance_usd * D(100)),
+        "wins": wins,
+        "losses": losses,
+        "win_rate_pct": str(D(wins) / D(count) * D(100)) if count else None,
+        "gross_profit_usd": str(gross_profit),
+        "gross_loss_usd": str(gross_loss),
+        "profit_factor": str(gross_profit_loss_ratio) if gross_profit_loss_ratio is not None else None,
+        "expectancy_usd_per_trade": str(net_pnl / D(count)) if count else None,
+        "total_entry_notional_usd": str(total_notional),
+        "max_drawdown_usd": str(max_drawdown),
+        "skipped_overlapping_candidates": skipped_overlap,
+        "assumptions": {
+            "position_fraction_of_current_balance": str(position_fraction),
+            "fee_bps_per_side": str(fee_bps),
+            "base_slippage_bps_per_side": str(base_slippage_bps),
+            "liquidity_impact_multiplier": str(impact_multiplier),
+            "max_slippage_bps_per_side": str(max_slippage_bps),
+            "max_one_open_position": True,
+        },
+        "market_data_source": "persisted_dexscreener_snapshots",
+        "execution_quote": False,
+        "live_orders": False,
+        "synthetic_market_returns": False,
+        "trace": records,
+    }
+
+
+async def fetch_snapshots(database_url: str, since: datetime | None, limit: int) -> list[dict]:
+    pool = await asyncpg.create_pool(database_url, min_size=1, max_size=4, command_timeout=60)
+    try:
+        async with pool.acquire() as conn:
+            return await conn.fetch(
+                """SELECT token_mint,pair_address,target_is_base,price_usd,liquidity_usd,observed_at
+                   FROM collector_market_snapshots
+                   WHERE source='dexscreener' AND target_is_base=true
+                     AND price_usd IS NOT NULL AND liquidity_usd IS NOT NULL
+                     AND ($1::timestamptz IS NULL OR observed_at >= $1)
+                   ORDER BY observed_at ASC, token_mint ASC, pair_address ASC
+                   LIMIT $2""",
+                since, limit,
+            )
+    finally:
+        await pool.close()
+
+
+async def run(args) -> int:
+    database_url = os.getenv("DATABASE_URL", "").strip()
+    if not database_url:
+        raise RuntimeError("DATABASE_URL is required; do not put credentials in command-line arguments")
+    since = datetime.fromisoformat(args.since).astimezone(timezone.utc) if args.since else None
+    rows = await fetch_snapshots(database_url, since, args.max_snapshots)
+    series = load_series(rows)
+    candidates = build_candidates(
+        series, lookback=args.lookback, holding_snapshots=args.holding_snapshots,
+        momentum_threshold_bps=D(str(args.momentum_threshold_bps)),
+        min_liquidity_usd=D(str(args.min_liquidity_usd)),
+        max_gap_seconds=args.max_gap_seconds,
+    )
+    tiers = {}
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for tier in TIERS:
+        report = simulate_tier(
+            candidates, tier, starting_balance_usd=D(str(args.starting_balance_usd)),
+            position_fraction=D(str(args.position_fraction)),
+            fee_bps=D(str(args.fee_bps)),
+            base_slippage_bps=D(str(args.base_slippage_bps)),
+            impact_multiplier=D(str(args.impact_multiplier)),
+            max_slippage_bps=D(str(args.max_slippage_bps)),
+        )
+        report["tier"] = tier
+        report["snapshot_rows_loaded"] = len(rows)
+        report["distinct_mints"] = len({key[0] for key in series})
+        report["distinct_pairs"] = len(series)
+        report["eligible_candidate_round_trips"] = len(candidates)
+        report["dataset_start"] = min((s.observed_at for v in series.values() for s in v), default=None)
+        report["dataset_end"] = max((s.observed_at for v in series.values() for s in v), default=None)
+        report["dataset_start"] = report["dataset_start"].isoformat() if report["dataset_start"] else None
+        report["dataset_end"] = report["dataset_end"].isoformat() if report["dataset_end"] else None
+        trace_path = out_dir / f"real-market-paper-{tier}.jsonl"
+        with trace_path.open("w", encoding="utf-8") as handle:
+            for record in report.pop("trace"):
+                handle.write(json.dumps(record, separators=(",", ":"), sort_keys=True) + "\\n")
+        report["trace_file"] = str(trace_path)
+        tiers[str(tier)] = report
+    summary = {
+        "service": "pumppilot-real-market-paper-replay",
+        "mode": "real_observed_market_snapshots_fictitious_balance",
+        "status": "complete" if all(x["data_sufficient"] for x in tiers.values()) else "insufficient_market_history",
+        "tiers": tiers,
+        "warning": "Indicative snapshot replay only. DEX Screener liquidity is not executable depth; estimated slippage is a model, not a quote. No OHLCV, on-chain reserve reconstruction, signing or live orders.",
+    }
+    summary_path = out_dir / "real-market-paper-summary.json"
+    summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
+    print(json.dumps({**summary, "tiers": {k: {a: b for a, b in v.items() if a not in ("assumptions",)} for k, v in tiers.items()}}, indent=2))
+    return 0 if summary["status"] == "complete" else 3
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--since", help="ISO-8601 UTC lower bound for observed snapshots")
+    parser.add_argument("--max-snapshots", type=int, default=5_000_000)
+    parser.add_argument("--output-dir", default="real-market-paper-results")
+    parser.add_argument("--starting-balance-usd", type=Decimal, default=D("10000"))
+    parser.add_argument("--position-fraction", type=Decimal, default=D("0.01"))
+    parser.add_argument("--lookback", type=int, default=3)
+    parser.add_argument("--holding-snapshots", type=int, default=3)
+    parser.add_argument("--momentum-threshold-bps", type=Decimal, default=D("150"))
+    parser.add_argument("--min-liquidity-usd", type=Decimal, default=D("10000"))
+    parser.add_argument("--max-gap-seconds", type=int, default=180)
+    parser.add_argument("--fee-bps", type=Decimal, default=D("25"))
+    parser.add_argument("--base-slippage-bps", type=Decimal, default=D("20"))
+    parser.add_argument("--impact-multiplier", type=Decimal, default=D("0.25"))
+    parser.add_argument("--max-slippage-bps", type=Decimal, default=D("500"))
+    args = parser.parse_args()
+    if args.max_snapshots < 1 or args.lookback < 1 or args.holding_snapshots < 1 or args.max_gap_seconds < 1:
+        parser.error("snapshot limits, lookback, holding snapshots and max gap must be positive")
+    if args.starting_balance_usd <= 0 or not D(0) < args.position_fraction <= D("0.01"):
+        parser.error("starting balance must be positive and position fraction in (0, 0.01]")
+    if any(x < 0 for x in (args.fee_bps, args.base_slippage_bps, args.impact_multiplier, args.max_slippage_bps)):
+        parser.error("fee and slippage parameters must be non-negative")
+    return args
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(asyncio.run(run(parse_args())))
+    except Exception as exc:
+        print(json.dumps({"service": "pumppilot-real-market-paper-replay", "status": "error", "error": type(exc).__name__}))
+        raise
