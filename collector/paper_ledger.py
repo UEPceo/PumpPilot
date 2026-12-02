@@ -334,24 +334,29 @@ async def record_exit(
                         metadata = json.loads(metadata)
                     except (ValueError, TypeError):
                         raise ValueError("adaptive_edge_metadata_invalid") from None
-                if isinstance(metadata, dict):
+                if metadata is not None:
+                    if not isinstance(metadata, dict):
+                        raise ValueError("adaptive_edge_metadata_invalid")
                     regime = metadata.get("regime")
                     setup = metadata.get("setup")
+                    if (not isinstance(regime, int) or isinstance(regime, bool)
+                            or not 0 <= regime <= 255
+                            or not isinstance(setup, int) or isinstance(setup, bool)
+                            or not 0 <= setup <= 65535):
+                        raise ValueError("adaptive_edge_key_invalid")
                     notional = _decimal(learning["entry_notional"], "entry_notional")
-                    if (isinstance(regime, int) and not isinstance(regime, bool)
-                            and 0 <= regime <= 255
-                            and isinstance(setup, int) and not isinstance(setup, bool)
-                            and 0 <= setup <= 65535 and notional > 0):
-                        net_return = _decimal(learning["realized_net_pnl_sol"], "realized_net_pnl") / notional
-                        if not net_return.is_finite() or not Decimal("-1") <= net_return <= Decimal("10"):
-                            raise ValueError("closed_trade_net_return_out_of_range")
-                        await conn.execute(
-                            """INSERT INTO paper_edge_outcomes
-                               (position_id,account_id,regime,setup,net_return_fraction,closed_at)
-                               VALUES($1,$2,$3,$4,$5,$6)
-                               ON CONFLICT(position_id) DO NOTHING""",
-                            position_id, account_id, regime, setup, str(net_return), learning["closed_at"],
-                        )
+                    if notional <= 0:
+                        raise ValueError("adaptive_edge_entry_notional_invalid")
+                    net_return = _decimal(learning["realized_net_pnl_sol"], "realized_net_pnl") / notional
+                    if not net_return.is_finite() or not Decimal("-1") <= net_return <= Decimal("10"):
+                        raise ValueError("closed_trade_net_return_out_of_range")
+                    await conn.execute(
+                        """INSERT INTO paper_edge_outcomes
+                           (position_id,account_id,regime,setup,net_return_fraction,closed_at)
+                           VALUES($1,$2,$3,$4,$5,$6)
+                           ON CONFLICT(position_id) DO NOTHING""",
+                        position_id, account_id, regime, setup, str(net_return), learning["closed_at"],
+                    )
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """SELECT fill_index,position_id,side,filled_size_sol,token_quantity,
