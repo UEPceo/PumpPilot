@@ -446,6 +446,11 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         access = paired["access_token"]
         refresh = paired["refresh_token"]
         headers = {"Authorization": "Bearer " + access}
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM collector_decoded_event_sources WHERE signature=$1 AND provider_id=$2",
+                SIGNATURE, "integration-provider-b",
+            )
 
         # Pairing codes are single-use.
         replay = await self.client.post(
@@ -518,6 +523,11 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(quorum_event["evidence_status"], "dual_provider_confirmed")
         self.assertGreater(quorum_event["event_id"], graph_event["event_id"])
         await graph_ws.close()
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM collector_decoded_event_sources WHERE signature=$1 AND provider_id=$2",
+                SIGNATURE, "integration-provider-b",
+            )
 
         # Consent is mandatory before a lab session exists.
         denied = await self.client.post(
