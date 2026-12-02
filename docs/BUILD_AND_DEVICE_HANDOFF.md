@@ -14,7 +14,14 @@ M2 read-only ingestion is now implemented in Android:
 - Raw, timestamped Pump.fun log notifications are persisted to the existing SQLite event store with provider/signature deduplication.
 - Reconnect uses bounded exponential backoff.
 
-M2 is not a full market feed yet. The app does not decode Pump/PumpSwap transactions into token lifecycle, trades, balances or price/liquidity observations. The two providers are not yet fork-reconciled or used as a complete event quorum. The Rust engine is not called through JNI, and there is no complete strategy-to-paper-ledger loop on Android. Radar/graph/assistant screens still contain legacy HTTPS/WSS backend dependencies. Turnkey is not integrated into Android; server signer/preflight code must not be copied into the APK.
+M2b transaction interpretation is now implemented conservatively in Android:
+- The app separately subscribes to Pump and PumpSwap program logs and fetches each newly observed transaction from the same provider using confirmed `getTransaction`.
+- A Kotlin decoder is pinned to the checked-in Pump public IDL snapshot and recognizes supported create/buy/sell instruction discriminators and account layouts, including Pump v2 and PumpSwap buy/sell layouts.
+- Decoded instruction/account relationships are stored as separate local observations. Raw log notifications remain the primary evidence and are retained even when the RPC request fails or the decoder does not recognize a layout.
+- Failed transactions, unknown discriminators, incomplete account lists and malformed data are not interpreted. Decoder output identifies an instruction relation and wallet/mint accounts only; it does not claim an executed fill, token price, balance delta or liquidity change.
+- Duplicate raw notifications from the same provider/signature are prevented from triggering repeated transaction RPC requests.
+
+M2b is not a complete market feed. The two providers are not yet fork-reconciled or used as a complete event quorum; slot-gap/backfill recovery is pending. The Rust engine is not called through JNI, and there is no complete strategy-to-paper-ledger loop on Android. Radar/graph/assistant screens still contain legacy HTTPS/WSS backend dependencies. Turnkey is not integrated into Android; server signer/preflight code must not be copied into the APK.
 
 Live signing, transaction broadcast, order creation and real trading must remain disabled.
 
