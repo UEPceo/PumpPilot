@@ -405,7 +405,7 @@ async def internal_market_context(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text="mint must be a base58 public key")
     async with request.app[POOL_KEY].acquire() as conn:
         rows = await conn.fetch(
-            "WITH ranked AS (
+            """WITH ranked AS (
                  SELECT pair_address,price_usd,liquidity_usd,observed_at,
                         row_number() OVER (PARTITION BY pair_address ORDER BY observed_at DESC) AS rn
                  FROM collector_market_snapshots
@@ -418,12 +418,12 @@ async def internal_market_context(request: web.Request) -> web.Response:
                SELECT r.pair_address,r.price_usd::text AS price_usd,
                       r.liquidity_usd::text AS liquidity_usd,r.observed_at,r.rn
                FROM ranked r JOIN best b USING(pair_address)
-               WHERE r.rn<=2 ORDER BY r.rn",
+               WHERE r.rn<=2 ORDER BY r.rn""",
             mint,
         )
         feeds = await conn.fetch(
-            "SELECT connected,integrity_blocked,last_heartbeat_at
-               FROM collector_feeds WHERE enabled=TRUE"
+            """SELECT connected,integrity_blocked,last_heartbeat_at
+               FROM collector_feeds WHERE enabled=TRUE"""
         )
     now = datetime.now(timezone.utc)
     current = rows[0] if rows else None
