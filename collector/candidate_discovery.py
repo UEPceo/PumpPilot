@@ -19,7 +19,12 @@ def assess_candidate(row: dict) -> dict:
     missing = []
     score = 0
     age = row.get("market_data_age_ms")
-    if age is None or age > 30_000 or row.get("price_usd") is None or row.get("liquidity_usd") is None:
+    try:
+        price_ok = row.get("price_usd") is not None and float(row["price_usd"]) > 0
+        liquidity_ok = row.get("liquidity_usd") is not None and float(row["liquidity_usd"]) > 0
+    except (TypeError, ValueError):
+        price_ok = liquidity_ok = False
+    if age is None or age < 0 or age > 30_000 or not price_ok or not liquidity_ok:
         missing.append("fresh_market_snapshot")
     else:
         score += 20
@@ -57,7 +62,7 @@ def assess_candidate(row: dict) -> dict:
     # builder is not yet connected to this collector-side candidate queue.
     missing.append("rust_strategy_input_adapter")
     return {
-        "candidate_state": "awaiting_engine_input" if score >= 70 and len(missing) == 1 else "awaiting_evidence",
+        "candidate_state": "awaiting_engine_input" if score >= 70 and missing == ["rust_strategy_input_adapter"] else "awaiting_evidence",
         "preselection_score": min(100, score),
         "missing_evidence": missing,
         "strategy_input_ready": False,
