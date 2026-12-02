@@ -79,7 +79,6 @@ def build_report(account: dict, positions: list[dict], fills: list[dict],
         if position["status"] == "closed" and (not sells or abs(delta) > Decimal("0.000000000001")):
             reconciliation_failures += 1
         decision = _object(position.get("decision") or {})
-        reasons = decision.get("reasons", {})
         evidence = _object(decision.get("evidence") or {})
         if position["status"] == "closed":
             pnl_values.append(position_pnl)
@@ -159,6 +158,7 @@ def build_report(account: dict, positions: list[dict], fills: list[dict],
             "loss_cause_attribution": "not_available_exit_reason_not_persisted",
         },
         "opportunity_counts": dict(sorted(action_counts.items())),
+        "opportunities": _json_value(decisions),
         "shadow_outcomes": shadow_summary,
         "trades": trade_rows,
         "integrity": {
