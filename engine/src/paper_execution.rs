@@ -229,6 +229,35 @@ impl PaperBook {
     }
 }
 
+/// One deterministic open/partial-close smoke scenario used by the persistent lab daemon.
+pub fn run_lab_smoke() -> bool {
+    let decision = StrategyDecision {
+        action: EntryAction::EnterPaper, score: 85, estimated_position_sol: 0.2,
+        pattern: crate::market::Pattern::BullishBreakout, reasons: vec![],
+        stages_passed: 7, stages_total: 7,
+    };
+    let mut book = PaperBook::default();
+    let open = PaperOpenRequest {
+        idempotency_key: "lab-paper-entry".into(), mint: "lab-mint".into(), decision,
+        entry_quote_price: 2.0, quote_age_ms: 100, quote_fresh: true,
+        fill_fraction: 1.0, fee_fraction: 0.001, slippage_fraction: 0.01,
+    };
+    let entry = match book.open(open) { Ok(v) => v, Err(_) => return false };
+    let exit = PaperCloseRequest {
+        idempotency_key: "lab-paper-exit".into(), position_id: entry.position_id.clone(),
+        exit_quote_price: 2.2, quote_age_ms: 100, quote_fresh: true,
+        close_fraction: 1.0, fee_fraction: 0.001, slippage_fraction: 0.01,
+    };
+    match book.close(exit) {
+        Ok(fill) => book.position(&entry.position_id)
+            .map(|p| p.closed && p.remaining_token_quantity == 0.0
+                && p.realized_net_pnl_sol.is_finite()
+                && (p.realized_net_pnl_sol - fill.realized_net_pnl_sol).abs() < 1e-9)
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
