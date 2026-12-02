@@ -71,16 +71,19 @@ async def authenticate(request: web.Request, required_scope: str) -> dict:
     return claims
 
 
-async def _turnkey_status_for_response() -> dict:
+async def _turnkey_status_for_response(account_id: str | None = None) -> dict:
     from .turnkey_signer import turnkey_connection_status
-    return await turnkey_connection_status()
+    return await turnkey_connection_status(expected_account_id=account_id)
 
 
 async def turnkey_wallet_status(request: web.Request) -> web.Response:
     """Expose redacted Turnkey connectivity only; this endpoint cannot sign or send."""
     await authenticate(request, "wallet:read")
-    from .turnkey_signer import turnkey_connection_status
-    return web.json_response(await turnkey_connection_status())
+    async with request.app[POOL_KEY].acquire() as conn:
+        account_id = await conn.fetchval(
+            "SELECT account_id FROM paper_accounts ORDER BY created_at DESC LIMIT 1"
+        )
+    return web.json_response(await _turnkey_status_for_response(str(account_id) if account_id else None))
 
 
 async def strategy_telemetry(request: web.Request) -> web.Response:
@@ -152,7 +155,7 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
             "reasons": row["reasons"], "observed_at_ms": row["observed_at_ms"],
         } for row in decisions],
         "candidate_counts": dict(candidate_counts),
-        "turnkey_wallet": await _turnkey_status_for_response(),
+        "turnkey_wallet": await _turnkey_status_for_response(str(account["account_id"]) if account else None),
         "pumpfun_readonly": ({
             "wallet": pumpfun_observation["public_key"],
             "status": pumpfun_observation["status"] or "pending",
