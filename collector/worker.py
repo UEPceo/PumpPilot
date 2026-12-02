@@ -367,16 +367,17 @@ async def persist_transfer_observations(
                     continue
                 await conn.execute(
                     """INSERT INTO collector_wallet_funding_links
-                       (source_wallet,destination_wallet,signature,slot,asset_mint,amount_raw,
-                        decimals,transfer_kind,observed_at,provider_id,evidence_status,
-                        provider_agreement_count)
-                       VALUES($1,$2,$3,$4,$5,$6::numeric,$7,$8,$9,$10,'direct_transfer',2)
-                       ON CONFLICT(signature,source_wallet,destination_wallet,asset_mint,transfer_kind)
+                       (source_wallet,destination_wallet,signature,event_index,program_id,slot,
+                        asset_mint,amount_raw,decimals,transfer_kind,observed_at,provider_id,
+                        evidence_status,provider_agreement_count)
+                       VALUES($1,$2,$3,$4,$5,$6,$7,$8::numeric,$9,$10,$11,$12,'direct_transfer',2)
+                       ON CONFLICT(signature,event_index,program_id,source_wallet,destination_wallet,asset_mint,transfer_kind)
                        DO UPDATE SET provider_agreement_count=2,
                          observed_at=GREATEST(collector_wallet_funding_links.observed_at,EXCLUDED.observed_at)""",
-                    transfer["source_wallet"], transfer["destination_wallet"], signature, slot,
-                    transfer["asset_mint"], transfer["amount_raw"], transfer["decimals"],
-                    transfer["transfer_kind"], evidence_time, provider_id,
+                    transfer["source_wallet"], transfer["destination_wallet"], signature,
+                    transfer["event_index"], transfer["program_id"], slot, transfer["asset_mint"],
+                    transfer["amount_raw"], transfer["decimals"], transfer["transfer_kind"],
+                    evidence_time, provider_id,
                 )
                 persisted += 1
     return persisted
