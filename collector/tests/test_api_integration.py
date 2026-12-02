@@ -2,6 +2,7 @@ import asyncio
 import os
 import secrets
 import unittest
+from unittest.mock import patch
 import uuid
 from datetime import datetime, timezone
 
@@ -79,6 +80,36 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
 
 
+
+
+    async def test_lab_socket_revalidates_revoked_session_while_idle(self):
+        _, paired = await self.pair_device()
+        headers = {"Authorization": "Bearer " + paired["access_token"]}
+        created = await self.client.post(
+            "/v1/lab/sessions",
+            json={"mode": "synthetic", "build_version": "test", "consented_to_share": True},
+            headers=headers,
+        )
+        self.assertEqual(created.status, 201)
+        session_id = (await created.json())["session_id"]
+        with patch("collector.api.LAB_AUTH_RECHECK_SECONDS", 0.05):
+            ws = await self.client.ws_connect(
+                "/v1/lab/sessions/" + session_id + "/ws", headers=headers
+            )
+            revoked = await self.client.post(
+                "/v1/device/revoke", json={"refresh_token": paired["refresh_token"]}
+            )
+            self.assertEqual(revoked.status, 200)
+            message = await ws.receive_json(timeout=2)
+            self.assertEqual(message["type"], "error")
+            self.assertEqual(message["error"], "session_auth_expired")
+            await ws.close()
+        async with self.pool.acquire() as conn:
+            ended_at = await conn.fetchval(
+                "SELECT ended_at FROM lab_sessions WHERE session_id=$1",
+                uuid.UUID(session_id),
+            )
+        self.assertIsNotNone(ended_at)
 
     async def test_graph_cursor_cannot_skip_an_uncommitted_lower_sequence(self):
         signature = "7" * 64
