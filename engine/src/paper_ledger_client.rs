@@ -5,6 +5,8 @@
 //! at an internet-facing endpoint. The API's HMAC secret must remain server-side.
 use crate::paper_execution::{PaperCloseRequest, PaperFill, PaperOpenRequest, PaperPosition, PaperSide};
 use crate::strategy::EntryAction;
+use crate::paper_execution::PaperRecoverySnapshot;
+use crate::paper_snapshot::parse_recovery_snapshot;
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -167,6 +169,12 @@ impl PaperLedgerClient {
         }
         let path = format!("/internal/v1/paper/accounts/{}/snapshot", safe_id);
         self.send("GET", &path, b"")
+    }
+
+    /// Fetch and strictly decode the server-reconciled snapshot before enabling paper processing.
+    pub fn recovery_snapshot(&self, account_id: &str) -> Result<PaperRecoverySnapshot, PaperLedgerClientError> {
+        let body = self.account_snapshot(account_id)?;
+        parse_recovery_snapshot(&body).map_err(PaperLedgerClientError)
     }
 
     fn send(&self, method: &str, path: &str, body: &[u8]) -> Result<String, PaperLedgerClientError> {
