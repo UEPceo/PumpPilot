@@ -15,9 +15,9 @@ Three expanding chronological folds are used:
 
 A candidate is assigned to a window only when its entry is inside that window and its complete holding/exit path ends before the window boundary. The test start is exclusive. No outcome from a test window is used to select that fold's strategy.
 
-A strategy is eligible for selection only if the training window contains at least the configured minimum number of completed trades (default 30), positive net PnL after modeled fees/slippage, profit factor >=1.2, a positive approximate 95% lower bound for net return on entry notional, and maximum drawdown <=10% of starting equity. The highest lower-bound strategy is selected. If none qualifies, the fold stays in cash (no-trade baseline).
+A strategy is eligible for selection only if the training window contains at least the configured minimum number of completed trades (default 100), positive net PnL after modeled fees/slippage, profit factor >=1.2, a positive approximate 95% lower bound for net return on entry notional, and maximum drawdown <=10% of starting equity. The highest lower-bound strategy is selected. If none qualifies, the fold stays in cash (no-trade baseline).
 
-The test windows are evaluated with the same portfolio constraints and cost model. The aggregate research gate requires all three test folds to have at least 10 trades, at least 30 OOS trades overall, positive net PnL, profit factor >=1.2 and a positive approximate lower bound. Failure or insufficient history is reported explicitly.
+The test windows are evaluated with the same portfolio constraints and cost model. The aggregate research gate requires all three test folds to have at least 100 trades, at least 500 OOS trades overall, positive net PnL, profit factor >=1.2 and a positive approximate lower bound. Failure or insufficient history is reported explicitly.
 
 ## Important limits
 
