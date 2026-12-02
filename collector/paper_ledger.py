@@ -113,13 +113,13 @@ async def record_entry(
     if not isinstance(engine_version, str) or not 1 <= len(engine_version) <= 64:
         raise ValueError("invalid_engine_version")
     _number(fill.get("filled_size_sol"), "filled_size_sol")
-    _positive_number(fill.get("token_quantity"), "token_quantity")
-    _positive_number(fill.get("effective_price"), "effective_price")
-    _positive_number(fill.get("fee_sol"), "fee_sol", allow_zero=True)
-    _positive_number(fill.get("slippage_fraction"), "slippage_fraction", allow_zero=True)
-    _positive_number(position.get("remaining_token_quantity"), "remaining_token_quantity")
-    _positive_number(position.get("remaining_cost_basis_sol"), "remaining_cost_basis_sol", allow_zero=True)
-    _positive_number(position.get("realized_net_pnl_sol", 0), "realized_net_pnl_sol", allow_zero=True, allow_negative=True)
+    _number(fill.get("token_quantity"), "token_quantity")
+    _number(fill.get("effective_price"), "effective_price")
+    _number(fill.get("fee_sol"), "fee_sol", allow_zero=True)
+    _number(fill.get("slippage_fraction"), "slippage_fraction", allow_zero=True)
+    _number(position.get("remaining_token_quantity"), "remaining_token_quantity")
+    _number(position.get("remaining_cost_basis_sol"), "remaining_cost_basis_sol", allow_zero=True)
+    _number(position.get("realized_net_pnl_sol", 0), "realized_net_pnl_sol", allow_zero=True, allow_negative=True)
     fingerprint = _fingerprint(account_id, request)
     observed_at = observed_at or datetime.now(timezone.utc)
     position_id = position.get("position_id")
@@ -208,9 +208,9 @@ async def record_exit(
         raise ValueError("invalid_idempotency_key")
     for field in ("filled_size_sol", "token_quantity", "effective_price", "fee_sol",
                   "slippage_fraction", "realized_net_pnl_sol"):
-        _positive_number(fill.get(field), field, allow_zero=(field in {"fee_sol", "slippage_fraction", "realized_net_pnl_sol"}), allow_negative=(field == "realized_net_pnl_sol"))
+        _number(fill.get(field), field, allow_zero=(field in {"fee_sol", "slippage_fraction", "realized_net_pnl_sol"}), allow_negative=(field == "realized_net_pnl_sol"))
     for field in ("remaining_token_quantity", "remaining_cost_basis_sol", "realized_net_pnl_sol"):
-        _positive_number(position.get(field), field, allow_zero=True, allow_negative=(field == "realized_net_pnl_sol"))
+        _number(position.get(field), field, allow_zero=True, allow_negative=(field == "realized_net_pnl_sol"))
     closed = position.get("closed")
     if not isinstance(closed, bool):
         raise ValueError("invalid_closed_state")
