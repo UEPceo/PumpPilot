@@ -87,6 +87,21 @@ class SolanaReadOnlyFeedTest {
         assertEquals(ProviderEventQuorum.State.CONFLICT, quorum.observe("primary", signature, 101L).state)
     }
 
+    @Test fun parsesBoundedBackfillSignaturesAndSkipsFailedEntries() {
+        val good = JSONObject().put("signature", "6".repeat(88)).put("slot", 500L).put("err", JSONObject.NULL)
+        val failed = JSONObject().put("signature", "7".repeat(88)).put("slot", 499L).put("err", JSONObject().put("InstructionError", 1))
+        val parsed = SolanaReadOnlyFeed.parseSignatureBackfillResponse(
+            JSONObject().put("jsonrpc", "2.0").put("result", org.json.JSONArray().put(good).put(failed)).toString(),
+        )
+        assertEquals(1, parsed.size)
+        assertEquals(500L, parsed.single().slot)
+    }
+
+    @Test fun rejectsMalformedBackfillResponse() {
+        assertEquals(emptyList<SolanaReadOnlyFeed.BackfillSignature>(), SolanaReadOnlyFeed.parseSignatureBackfillResponse("{"))
+        assertEquals(emptyList<SolanaReadOnlyFeed.BackfillSignature>(), SolanaReadOnlyFeed.parseSignatureBackfillResponse(JSONObject().put("error", JSONObject().put("code", -1)).toString()))
+    }
+
     @Test fun providerConfigRequiresTwoSecureIndependentEndpoints() {
         SolanaProviderConfig(
             "https://rpc-a.example/key", "wss://rpc-a.example/key",
