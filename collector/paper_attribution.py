@@ -212,7 +212,22 @@ async def export_account(database_url: str, account_id: str) -> dict:
                    FROM paper_strategy_shadow_outcomes WHERE account_id=$1
                    ORDER BY observed_at_ms,observation_id,horizon_seconds""", account_uuid
             )
-        return build_report(dict(account), [dict(r) for r in positions],
+        position_rows = []
+        for row in positions:
+            item = dict(row)
+            item["decision"] = {
+                "action": item.pop("action"),
+                "score": item.pop("score"),
+                "research_mode": item.pop("research_mode"),
+                "stages_passed": item.pop("stages_passed"),
+                "stages_total": item.pop("stages_total"),
+                "reasons": item.pop("reasons"),
+                "evidence": item.pop("evidence"),
+                "engine_version": item.pop("engine_version"),
+                "observed_at": item.pop("observed_at"),
+            }
+            position_rows.append(item)
+        return build_report(dict(account), position_rows,
                             [dict(r) for r in fills], [dict(r) for r in decisions],
                             [dict(r) for r in shadow])
     finally:
