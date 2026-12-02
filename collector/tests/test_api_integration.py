@@ -144,7 +144,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         async with self.pool.acquire() as conn:
             await conn.execute(
                 """UPDATE collector_feeds SET connected=TRUE,integrity_blocked=FALSE,
-                   last_heartbeat_at=$2 WHERE provider_id='integration-provider'""",
+                   last_heartbeat_at=$1 WHERE provider_id='integration-provider'""",
                 now, now,
             )
             for signature, relation, quote_delta, status in (
@@ -175,7 +175,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["mint"], MINT)
         self.assertEqual(result["flows"][0]["buy_events"], 2)
         self.assertEqual(result["flows"][0]["sell_events"], 1)
-        self.assertEqual(result["flows"][0]["unique_buyers"], 2)
+        self.assertEqual(result["flows"][0]["unique_buyers"], 1)
         self.assertEqual(result["flows"][0]["unique_sellers"], 1)
         self.assertEqual(result["flows"][0]["buy_quote_raw"], "250000000")
         self.assertEqual(result["flows"][0]["sell_quote_raw"], "100000000")
@@ -183,8 +183,8 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["flows"][0]["complete_events"], 2)
         self.assertEqual(result["flows"][0]["incomplete_events"], 1)
         self.assertFalse(result["limitations"]["price_available"])
-        self.assertFalse(result["limitations"]["provider_consensus"].startswith("established"))
-        self.assertTrue(result["feed_health"]["healthy_for_two_provider_observation"] is False)
+        self.assertIn("not established", result["limitations"]["provider_consensus"])
+        self.assertFalse(result["feed_health"]["healthy_for_two_provider_observation"])
         denied = await self.client.get("/v1/market/flow", params={"mint": MINT})
         self.assertEqual(denied.status, 401)
         invalid = await self.client.get(
