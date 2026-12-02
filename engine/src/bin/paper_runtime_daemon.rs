@@ -32,7 +32,7 @@ fn run() -> Result<(), String> {
         }
     };
     let mut runtime = AdaptiveNetEdgeRuntime::default();
-    let restored = match runtime.refresh_learner_history(&client, &account_id) {
+    let restored = match runtime.restore_learner_history(&client, &account_id) {
         Ok(count) => count,
         Err(error) => {
             let _ = client.freeze_account(&account_id, "startup_edge_history_recovery_failed");
@@ -56,9 +56,9 @@ fn run() -> Result<(), String> {
         }
         // Reload from a complete, stable, server-reconciled history. Never retain a
         // partially fetched model if pagination, integrity or transport fails.
-        match runtime.restore_learner_history(&client, &account_id) {
+        match runtime.refresh_learner_history(&client, &account_id) {
             Ok(outcomes) => println!(
-                "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"healthy\",\"cycle\":{},\"positions\":{},\"closed_outcomes\":{},\"entries_frozen\":{},\"strategy_paused\":{},\"market_adapter\":\"not_configured_no_entries\"}}",
+                "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"healthy\",\"cycle\":{},\"positions\":{},\"new_closed_outcomes\":{},\"entries_frozen\":{},\"strategy_paused\":{},\"market_adapter\":\"not_configured_no_entries\"}}",
                 cycles, book.positions().len(), outcomes, book.risk_state().new_entries_frozen,
                 book.risk_state().strategy_paused
             ),
