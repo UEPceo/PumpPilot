@@ -5,7 +5,9 @@ use pumppilot_engine::paper_execution::PaperBook;
 use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
 use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
 use pumppilot_engine::paper_snapshot::MarketContextSnapshot;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 use pumppilot_engine::strategy_runtime::AdaptiveNetEdgeRuntime;
 use std::env;
 use std::process::ExitCode;
@@ -20,26 +22,55 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
+const MAX_PARALLEL_MARKET_CONTEXT_REQUESTS: usize = 8;
+
+fn unhealthy_context() -> MarketContextSnapshot {
+    MarketContextSnapshot { feed_healthy: false, market_data_fresh: false, price_change_pct: None, liquidity_drop_pct: None }
+}
+
+fn load_market_contexts<F>(mints: &[String], concurrency: usize, fetch: F) -> HashMap<String, MarketContextSnapshot>
+where F: Fn(&str) -> MarketContextSnapshot + Sync {
+    let concurrency = concurrency.clamp(1, 32);
+    let mut seen = HashSet::new();
+    let unique = mints.iter().filter(|mint| seen.insert((*mint).clone())).cloned().collect::<Vec<_>>();
+    let mut contexts = HashMap::with_capacity(unique.len());
+    for batch in unique.chunks(concurrency) {
+        let results = thread::scope(|scope| {
+            let handles = batch.iter().map(|mint| {
+                let mint = mint.clone();
+                let fetch = &fetch;
+                scope.spawn(move || (mint.clone(), fetch(&mint)))
+            }).collect::<Vec<_>>();
+            handles.into_iter().map(|handle| handle.join()).collect::<Vec<_>>()
+        });
+        for (index, result) in results.into_iter().enumerate() {
+            match result {
+                Ok((mint, context)) => { contexts.insert(mint, context); }
+                Err(_) => { contexts.insert(batch[index].clone(), unhealthy_context()); }
+            }
+        }
+    }
+    contexts
+}
+
 fn persist_and_apply_market_directives(
     client: &PaperLedgerClient, account_id: &str, book: &mut PaperBook,
     runtime: &mut AdaptiveNetEdgeRuntime,
-) -> Result<usize, String> {
-    let positions = book.positions().into_iter()
-        .filter(|position| !position.closed)
-        .map(|position| (position.position_id.clone(), position.mint.clone()))
-        .collect::<Vec<_>>();
-    let mut contexts: HashMap<String, MarketContextSnapshot> = HashMap::new();
+) -> Result<(usize, u128, u128), String> {
+    let positions = book.positions().into_iter().filter(|position| !position.closed)
+        .map(|position| (position.position_id.clone(), position.mint.clone())).collect::<Vec<_>>();
+    let mints = positions.iter().map(|(_, mint)| mint.clone()).collect::<Vec<_>>();
+    let market_fetch_started = Instant::now();
+    let contexts = load_market_contexts(&mints, MAX_PARALLEL_MARKET_CONTEXT_REQUESTS, |mint| {
+        let client = client.clone();
+        client.market_context(mint).unwrap_or_else(|_| unhealthy_context())
+    });
+    let market_fetch_ms = market_fetch_started.elapsed().as_millis();
+    let directive_persist_started = Instant::now();
     let mut directives_written = 0usize;
+
     for (position_id, mint) in positions {
-        let context = if let Some(existing) = contexts.get(&mint) {
-            existing.clone()
-        } else {
-            let loaded = client.market_context(&mint).unwrap_or(MarketContextSnapshot {
-                feed_healthy: false, market_data_fresh: false, price_change_pct: None, liquidity_drop_pct: None,
-            });
-            contexts.insert(mint.clone(), loaded.clone());
-            loaded
-        };
+        let context = contexts.get(&mint).cloned().unwrap_or_else(unhealthy_context);
         let observation = RegimeObservation {
             feed_healthy: context.feed_healthy && context.market_data_fresh,
             sell_quote_fresh: false, liquidity_drop_pct: context.liquidity_drop_pct,
@@ -48,17 +79,14 @@ fn persist_and_apply_market_directives(
             strategy_expectancy_bps: None, strategy_closed_trade_count: 0,
         };
         let decision = runtime.evaluate_position_market(&position_id, &observation);
-        let reason = if decision.reasons.is_empty() { "market_observation".to_string() }
-            else { decision.reasons.join("|") };
+        let reason = if decision.reasons.is_empty() { "market_observation".to_string() } else { decision.reasons.join("|") };
         for action in &decision.actions {
             let already_applied = match action {
                 PositionAction::FreezeNewEntries => book.risk_state().new_entries_frozen,
                 PositionAction::PauseStrategy => book.risk_state().strategy_paused,
                 PositionAction::TightenRisk => true,
-                PositionAction::ReduceExposure { basis_points } => book.position(&position_id)
-                    .map(|p| p.requested_reduction_bps >= *basis_points).unwrap_or(false),
-                PositionAction::ExitReview => book.position(&position_id)
-                    .map(|p| p.exit_review_required).unwrap_or(false),
+                PositionAction::ReduceExposure { basis_points } => book.position(&position_id).map(|p| p.requested_reduction_bps >= *basis_points).unwrap_or(false),
+                PositionAction::ExitReview => book.position(&position_id).map(|p| p.exit_review_required).unwrap_or(false),
                 PositionAction::Hold => true,
             };
             if already_applied { continue; }
@@ -80,8 +108,41 @@ fn persist_and_apply_market_directives(
             position_id, mint, decision.regime, decision.actions, context.market_data_fresh, context.feed_healthy
         );
     }
-    Ok(directives_written)
+    let directive_persist_ms = directive_persist_started.elapsed().as_millis();
+    Ok((directives_written, market_fetch_ms, directive_persist_ms))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn market_context_fetch_is_deduplicated_and_bounded_parallel() {
+        let mints = (0..12).map(|i| format!("mint-{i}")).chain(["mint-1".to_string(), "mint-4".to_string()]).collect::<Vec<_>>();
+        let active = AtomicUsize::new(0);
+        let maximum = AtomicUsize::new(0);
+        let contexts = load_market_contexts(&mints, 3, |mint| {
+            let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+            maximum.fetch_max(current, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(10));
+            active.fetch_sub(1, Ordering::SeqCst);
+            MarketContextSnapshot { feed_healthy: true, market_data_fresh: true,
+                price_change_pct: Some(if mint == "mint-1" { 1.0 } else { 0.0 }), liquidity_drop_pct: None }
+        });
+        assert_eq!(contexts.len(), 12);
+        assert!(maximum.load(Ordering::SeqCst) > 1);
+        assert!(maximum.load(Ordering::SeqCst) <= 3);
+        assert_eq!(contexts["mint-1"].price_change_pct, Some(1.0));
+    }
+
+    #[test]
+    fn empty_market_mint_list_is_safe() {
+        let contexts = load_market_contexts(&[], 0, |_| unreachable!());
+        assert!(contexts.is_empty());
+    }
+}
+
 fn run() -> Result<(), String> {
     let base_url = required("PUMPPILOT_INTERNAL_API_URL")?;
     let secret = required("PUMPPILOT_INTERNAL_PAPER_SECRET")?;
@@ -89,6 +150,9 @@ fn run() -> Result<(), String> {
     let interval: u64 = env::var("PAPER_RECONCILE_INTERVAL_SECONDS")
         .unwrap_or_else(|_| "15".into()).parse().map_err(|_| "invalid_reconcile_interval")?;
     if !(5..=300).contains(&interval) { return Err("reconcile_interval_must_be_5_to_300_seconds".into()); }
+    let market_concurrency: usize = env::var("PAPER_MARKET_CONTEXT_CONCURRENCY")
+        .unwrap_or_else(|_| "8".into()).parse().map_err(|_| "invalid_market_context_concurrency")?;
+    if !(1..=32).contains(&market_concurrency) { return Err("market_context_concurrency_must_be_1_to_32".into()); }
     let client = PaperLedgerClient::new(&base_url, &secret, Duration::from_secs(5))
         .map_err(|e| e.to_string())?;
 
@@ -118,26 +182,30 @@ fn run() -> Result<(), String> {
     loop {
         thread::sleep(Duration::from_secs(interval));
         cycles += 1;
+        let cycle_started = Instant::now();
+        let reconcile_started = Instant::now();
         if let Err(error) = book.reconcile_persisted(&client, &account_id) {
-            eprintln!("paper_runtime_integrity_failure={error}");
-            // The book remains paused/frozen and the same latch is written to PostgreSQL.
+            let reconcile_ms = reconcile_started.elapsed().as_millis();
+            eprintln!("paper_runtime_integrity_failure={error};reconcile_ms={reconcile_ms}");
             continue;
         }
-        // Observe open positions independently; persist each directive before local mutation.
-        let directives = match persist_and_apply_market_directives(&client, &account_id, &mut book, &mut runtime) {
-            Ok(count) => count,
-            Err(error) => {
-                let _ = client.freeze_account(&account_id, "market_observation_or_directive_persistence_failed");
-                eprintln!("paper_runtime_market_observation_failure={error}");
-                return Err(error);
-            }
-        };
+        let reconcile_ms = reconcile_started.elapsed().as_millis();
+        let (directives, market_fetch_ms, directive_persist_ms) =
+            match persist_and_apply_market_directives(&client, &account_id, &mut book, &mut runtime) {
+                Ok(result) => result,
+                Err(error) => {
+                    let _ = client.freeze_account(&account_id, "market_observation_or_directive_persistence_failed");
+                    eprintln!("paper_runtime_market_observation_failure={error}");
+                    return Err(error);
+                }
+            };
         // Append only newly committed outcomes after the full position snapshot reconciles.
         match runtime.refresh_learner_history(&client, &account_id) {
             Ok(outcomes) => println!(
-                "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"healthy\",\"cycle\":{},\"positions\":{},\"new_closed_outcomes\":{},\"directives_persisted\":{},\"entries_frozen\":{},\"strategy_paused\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
+                "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"healthy\",\"cycle\":{},\"positions\":{},\"new_closed_outcomes\":{},\"directives_persisted\":{},\"entries_frozen\":{},\"strategy_paused\":{},\"reconcile_ms\":{},\"market_context_fetch_ms\":{},\"directive_persist_ms\":{},\"cycle_ms\":{},\"market_context_concurrency\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
                 cycles, book.positions().len(), outcomes, directives, book.risk_state().new_entries_frozen,
-                book.risk_state().strategy_paused
+                book.risk_state().strategy_paused, reconcile_ms, market_fetch_ms, directive_persist_ms,
+                cycle_started.elapsed().as_millis(), market_concurrency
             ),
             Err(error) => {
                 let _ = client.freeze_account(&account_id, "periodic_edge_history_recovery_failed");
