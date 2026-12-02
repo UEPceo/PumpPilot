@@ -9,25 +9,24 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Read-only ingestion of raw Pump.fun program logs from two independently configured
- * Solana WebSocket providers. It does not decode trades, evaluate strategies, sign,
- * create orders, or broadcast transactions. Raw observations are stored before interpretation.
+ * Read-only ingestion of Pump.fun/PumpSwap program observations from two independent
+ * Solana providers. It never signs, builds, or broadcasts transactions.
  */
 class SolanaReadOnlyFeed(
     context: Context,
     private val config: SolanaProviderConfig,
     private val onStatus: (String) -> Unit = {},
 ) : AutoCloseable {
-    private val appContext = context.applicationContext
-    private val eventStore = LocalRuntimeStore(appContext)
+    private val eventStore = LocalRuntimeStore(context.applicationContext)
     private val eventStoreLock = Any()
+    private val eventQuorum = ProviderEventQuorum()
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -59,7 +58,7 @@ class SolanaReadOnlyFeed(
             connect(provider)
             probeRpc(provider)
         }
-        scheduler.scheduleAtFixedRate({ providers.forEach { probeRpc(it) } }, 15, 15, TimeUnit.SECONDS)
+        scheduler.scheduleAtFixedRate({ providers.forEach(::probeRpc) }, 15, 15, TimeUnit.SECONDS)
         onStatus("Conectando a dos proveedores Solana · solo lectura")
     }
 
@@ -92,19 +91,21 @@ class SolanaReadOnlyFeed(
                 val observation = parseLogNotification(text) ?: return
                 val inserted = synchronized(eventStoreLock) {
                     if (closed.get()) false else {
-                        val quorum = eventStore.recordProviderObservation(provider.id, observation.signature, observation.slot, System.currentTimeMillis())
-                        eventQuorum.restore(quorum)
+                        val record = eventStore.recordProviderObservation(
+                            provider.id, observation.signature, observation.slot, System.currentTimeMillis(),
+                        )
+                        eventQuorum.restore(record)
                         eventStore.insertObservedEvent(
-                        ObservedEvent(
-                            providerId = provider.id,
-                            signature = observation.signature,
-                            eventIndex = 0,
-                            slot = observation.slot,
-                            observedAtMs = System.currentTimeMillis(),
-                            eventType = "pumpfun_program_log",
-                            payload = observation.rawJson,
-                        ),
-                    )
+                            ObservedEvent(
+                                providerId = provider.id,
+                                signature = observation.signature,
+                                eventIndex = RAW_EVENT_INDEX,
+                                slot = observation.slot,
+                                observedAtMs = System.currentTimeMillis(),
+                                eventType = "pumpfun_program_log",
+                                payload = observation.rawJson,
+                            ),
+                        )
                     }
                 }
                 if (inserted) fetchAndStoreDecodedTransaction(provider, observation)
@@ -151,35 +152,120 @@ class SolanaReadOnlyFeed(
             .put("params", org.json.JSONArray().put(JSONObject().put("commitment", "confirmed")))
             .toString()
             .toRequestBody(JSON_MEDIA_TYPE)
-        val request = Request.Builder().url(provider.rpcUrl).post(body).build()
-        rpcClient.newCall(request).enqueue(object : okhttp3.Callback {
-            override fun onFailure(call: okhttp3.Call, error: java.io.IOException) {
-                provider.rpcSlot = null
-                reportHealth()
-            }
-
-            override fun onResponse(call: okhttp3.Call, response: Response) {
-                response.use {
-                    val slot = runCatching {
-                        if (!it.isSuccessful) null
-                        else JSONObject(it.body?.string().orEmpty()).optLong("result", -1L).takeIf { value -> value > 0L }
-                    }.getOrNull()
-                    if (slot != null) {
-                        val previous = provider.lastRpcSlot
-                        if (previous != null && slot < previous) provider.slotRegression = true
-                        if (previous == null || slot >= previous) provider.lastRpcSlot = slot
-                    }
-                    provider.rpcSlot = slot
+        rpcClient.newCall(Request.Builder().url(provider.rpcUrl).post(body).build())
+            .enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, error: java.io.IOException) {
+                    provider.rpcSlot = null
                     reportHealth()
                 }
-            }
-        })
+
+                override fun onResponse(call: okhttp3.Call, response: Response) {
+                    response.use {
+                        val slot = runCatching {
+                            if (!it.isSuccessful) null
+                            else JSONObject(it.body?.string().orEmpty()).optLong("result", -1L)
+                                .takeIf { value -> value > 0L }
+                        }.getOrNull()
+                        if (slot != null) {
+                            val previous = provider.lastRpcSlot
+                            if (previous != null && slot < previous) provider.slotRegression = true
+                            if (previous == null || slot >= previous) provider.lastRpcSlot = slot
+                        }
+                        provider.rpcSlot = slot
+                        reportHealth()
+                    }
+                }
+            })
     }
 
     /**
-     * Fetches the confirmed transaction from the same provider that observed the log.
-     * Raw logs are retained regardless of RPC/decoder outcome; unknown layouts stay raw.
+     * Bounded recent-signature recovery. The RPC response is metadata, not a fabricated
+     * logsNotification. If the page is full while recovering an existing cursor, the
+     * cursor is deliberately not advanced: the gap is marked incomplete rather than lost.
      */
+    private fun backfillRecentSignatures(provider: Provider, programId: String) {
+        if (closed.get() || !provider.backfillInFlight.add(programId)) return
+        val cursor = synchronized(eventStoreLock) {
+            eventStore.readBackfillCursor(provider.id, programId)
+        }
+        val options = JSONObject()
+            .put("commitment", "confirmed")
+            .put("limit", MAX_BACKFILL_SIGNATURES)
+        if (cursor != null) options.put("until", cursor.signature)
+        val body = JSONObject()
+            .put("jsonrpc", "2.0")
+            .put("id", 3)
+            .put("method", "getSignaturesForAddress")
+            .put("params", org.json.JSONArray().put(programId).put(options))
+            .toString()
+            .toRequestBody(JSON_MEDIA_TYPE)
+        rpcClient.newCall(Request.Builder().url(provider.rpcUrl).post(body).build())
+            .enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, error: java.io.IOException) {
+                    provider.backfillInFlight.remove(programId)
+                    provider.backfillStatus = "backfill RPC error"
+                    reportHealth()
+                }
+
+                override fun onResponse(call: okhttp3.Call, response: Response) {
+                    try {
+                        response.use {
+                            if (closed.get() || !it.isSuccessful) return
+                            val raw = it.body?.string().orEmpty()
+                            if (raw.isBlank() || raw.length > MAX_BACKFILL_RESPONSE_CHARS) return
+                            val entries = parseSignatureBackfillResponse(raw)
+                            if (entries.isEmpty()) {
+                                provider.backfillStatus = "backfill al día"
+                                return
+                            }
+                            val newest = entries.first()
+                            val pageFull = entries.size >= MAX_BACKFILL_SIGNATURES
+                            synchronized(eventStoreLock) {
+                                if (closed.get()) return
+                                entries.forEach { entry ->
+                                    eventStore.insertObservedEvent(
+                                        ObservedEvent(
+                                            providerId = provider.id,
+                                            signature = entry.signature,
+                                            eventIndex = BACKFILL_EVENT_INDEX,
+                                            slot = entry.slot,
+                                            observedAtMs = System.currentTimeMillis(),
+                                            eventType = "pumpfun_backfill_signature",
+                                            payload = JSONObject()
+                                                .put("signature", entry.signature)
+                                                .put("slot", entry.slot)
+                                                .put("source", "getSignaturesForAddress")
+                                                .put("program_id", programId)
+                                                .toString(),
+                                        ),
+                                    )
+                                    fetchAndStoreDecodedTransaction(
+                                        provider,
+                                        LogObservation(entry.signature, entry.slot, programId, ""),
+                                    )
+                                }
+                                if (cursor == null || !pageFull) {
+                                    eventStore.saveBackfillCursor(
+                                        BackfillCursor(provider.id, programId, newest.signature, newest.slot),
+                                        System.currentTimeMillis(),
+                                    )
+                                }
+                            }
+                            provider.backfillStatus = if (cursor != null && pageFull) {
+                                "backfill incompleto: límite alcanzado"
+                            } else {
+                                "backfill reciente recuperado"
+                            }
+                        }
+                    } finally {
+                        provider.backfillInFlight.remove(programId)
+                        reportHealth()
+                    }
+                }
+            })
+    }
+
+    /** Fetches the transaction from the same provider; raw evidence remains primary. */
     private fun fetchAndStoreDecodedTransaction(provider: Provider, observation: LogObservation) {
         if (closed.get() || !provider.decodingInFlight.add(observation.signature)) return
         val body = JSONObject()
@@ -194,59 +280,59 @@ class SolanaReadOnlyFeed(
                     .put("maxSupportedTransactionVersion", 0)))
             .toString()
             .toRequestBody(JSON_MEDIA_TYPE)
-        val request = Request.Builder().url(provider.rpcUrl).post(body).build()
-        rpcClient.newCall(request).enqueue(object : okhttp3.Callback {
-            override fun onFailure(call: okhttp3.Call, error: java.io.IOException) {
-                provider.decodingInFlight.remove(observation.signature)
-            }
-
-            override fun onResponse(call: okhttp3.Call, response: Response) {
-                try {
-                    response.use {
-                        if (closed.get() || !it.isSuccessful) return
-                        val raw = it.body?.string().orEmpty()
-                        if (raw.isBlank() || raw.length > MAX_TRANSACTION_RESPONSE_CHARS) return
-                        val decoded = PumpTransactionDecoder.decodeRpcResponse(raw)
-                        if (decoded.isEmpty()) return
-                        synchronized(eventStoreLock) {
-                            if (closed.get()) return
-                            decoded.forEach { event ->
-                                val payload = JSONObject(event.toJson())
-                                    .put("signature", observation.signature)
-                                    .put("slot", observation.slot)
-                                    .put("observed_at_ms", System.currentTimeMillis())
-                                    .toString()
-                                eventStore.insertObservedEvent(
-                                    ObservedEvent(
-                                        providerId = provider.id,
-                                        signature = observation.signature,
-                                        eventIndex = DECODED_EVENT_INDEX_BASE + event.eventIndex,
-                                        slot = observation.slot,
-                                        observedAtMs = System.currentTimeMillis(),
-                                        eventType = "pumpfun_instruction_decoded",
-                                        payload = payload,
-                                    ),
-                                )
-                            }
-                        }
-                    }
-                } finally {
+        rpcClient.newCall(Request.Builder().url(provider.rpcUrl).post(body).build())
+            .enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, error: java.io.IOException) {
                     provider.decodingInFlight.remove(observation.signature)
                 }
-            }
-        })
+
+                override fun onResponse(call: okhttp3.Call, response: Response) {
+                    try {
+                        response.use {
+                            if (closed.get() || !it.isSuccessful) return
+                            val raw = it.body?.string().orEmpty()
+                            if (raw.isBlank() || raw.length > MAX_TRANSACTION_RESPONSE_CHARS) return
+                            val decoded = PumpTransactionDecoder.decodeRpcResponse(raw)
+                            if (decoded.isEmpty()) return
+                            synchronized(eventStoreLock) {
+                                if (closed.get()) return
+                                decoded.forEach { event ->
+                                    val payload = JSONObject(event.toJson())
+                                        .put("signature", observation.signature)
+                                        .put("slot", observation.slot)
+                                        .put("observed_at_ms", System.currentTimeMillis())
+                                        .toString()
+                                    eventStore.insertObservedEvent(
+                                        ObservedEvent(
+                                            providerId = provider.id,
+                                            signature = observation.signature,
+                                            eventIndex = DECODED_EVENT_INDEX_BASE + event.eventIndex,
+                                            slot = observation.slot,
+                                            observedAtMs = System.currentTimeMillis(),
+                                            eventType = "pumpfun_instruction_decoded",
+                                            payload = payload,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    } finally {
+                        provider.decodingInFlight.remove(observation.signature)
+                    }
+                }
+            })
     }
 
     private fun reportHealth() {
         if (closed.get()) return
         val online = providers.count { it.connected }
         val slots = providers.mapNotNull { it.rpcSlot }
-        val slotSpread = if (slots.size == 2) kotlin.math.abs(slots[0] - slots[1]) else null
+        val spread = if (slots.size == 2) kotlin.math.abs(slots[0] - slots[1]) else null
         val rpcStatus = when {
-            providers.any { it.slotRegression } -> "Regresión de slot detectada; proveedor no fiable"
-            slots.size != 2 -> "RPC pendiente/no disponible"
-            slotSpread!! > MAX_SLOT_SPREAD -> "RPC divergente ($slotSpread slots); datos no fiables"
-            else -> "RPC alineados · diferencia $slotSpread slots"
+            providers.any { it.slotRegression } -> "regresión de slot"
+            slots.size != 2 -> "RPC pendiente"
+            spread!! > MAX_SLOT_SPREAD -> "RPC divergentes ($spread)"
+            else -> "RPC alineados"
         }
         val backfill = providers.map { it.backfillStatus }.distinct().joinToString("/")
         onStatus("WebSocket $online/2 · $rpcStatus · ${eventQuorum.summary()} · $backfill · solo observación")
@@ -274,31 +360,33 @@ class SolanaReadOnlyFeed(
         @Volatile var lastRpcSlot: Long? = null
         @Volatile var slotRegression: Boolean = false
         @Volatile var failures: Int = 0
+        @Volatile var backfillStatus: String = "backfill pendiente"
         val connecting = AtomicBoolean(false)
         val reconnectScheduled = AtomicBoolean(false)
         val decodingInFlight: MutableSet<String> = ConcurrentHashMap.newKeySet()
         val backfillInFlight: MutableSet<String> = ConcurrentHashMap.newKeySet()
-        @Volatile var backfillStatus: String = "backfill pendiente"
     }
 
-    data class LogObservation(val signature: String, val slot: Long, val programId: String, val rawJson: String)
+    data class LogObservation(
+        val signature: String,
+        val slot: Long,
+        val programId: String,
+        val rawJson: String,
+    )
+
+    data class BackfillSignature(val signature: String, val slot: Long)
 
     companion object {
         const val PUMP_FUN_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
         private const val SUBSCRIPTION_ID = 4102
         private const val MAX_SLOT_SPREAD = 32L
+        private const val RAW_EVENT_INDEX = 0
         private const val DECODED_EVENT_INDEX_BASE = 1000
-        private const val BACKFILL_EVENT_INDEX = 1
         private const val BACKFILL_EVENT_INDEX = 2000
         private const val MAX_BACKFILL_SIGNATURES = 100
         private const val MAX_BACKFILL_RESPONSE_CHARS = 1_000_000
         private const val MAX_TRANSACTION_RESPONSE_CHARS = 2_000_000
-        private const val MAX_BACKFILL_RESPONSE_CHARS = 2_000_000
-        private const val BACKFILL_PAGE_SIZE = 1000
-        private const val MAX_BACKFILL_PAGES = 3
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-
-        data class BackfillSignature(val signature: String, val slot: Long)
 
         fun parseSignatureBackfillResponse(raw: String): List<BackfillSignature> {
             return try {
@@ -312,15 +400,18 @@ class SolanaReadOnlyFeed(
                         if (!item.isNull("err")) continue
                         val signature = item.optString("signature")
                         val slot = item.optLong("slot", -1L)
-                        if (signature.length in 80..100 && signature.all { it in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" } && slot > 0L) {
-                            add(BackfillSignature(signature, slot))
-                        }
+                        if (signature.length in 80..100 &&
+                            signature.all { it in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" } &&
+                            slot > 0L
+                        ) add(BackfillSignature(signature, slot))
                     }
                 }
-            } catch (_: Exception) { emptyList() }
+            } catch (_: Exception) {
+                emptyList()
+            }
         }
 
-        /** Strictly accepts logsNotification payloads; subscription acknowledgements and errors are ignored. */
+        /** Ignores subscription acknowledgements, failed transactions and malformed notifications. */
         fun parseLogNotification(raw: String): LogObservation? {
             return try {
                 val root = JSONObject(raw)
