@@ -169,7 +169,9 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [x] Add Rust HMAC-SHA256 request signing that matches the Python API verifier's canonical method/path/timestamp/nonce/body-digest format.
 - [x] Add a bounded private-network HTTP client for authenticated entry, exit and account snapshot routes; no mobile token or wallet credential path.
 - [x] Add copy-on-write PaperBook open_persisted/close_persisted methods: in-memory state changes only after the PostgreSQL API acknowledges persistence.
-- [ ] Add robust startup snapshot decoding and restore all open/closed positions plus account pause/freeze state before the paper loop starts.
+- [x] Add a bounded strict Rust JSON decoder for authenticated recovery snapshots; reject malformed, unreconciled, missing, duplicate-key and non-finite data.
+- [x] Add mandatory-callable `PaperBook::restore_persisted` bootstrap from the authenticated ledger API, restoring positions, adaptive directives, pause/freeze flags and idempotency keys.
+- [x] Add periodic snapshot comparison for positions, account controls and idempotency keys; any transport error or divergence freezes entries and pauses the strategy.
 - [ ] Wire a supervised Rust paper-runtime process into Compose with internal secret injection, health checks, bounded retry/backoff and shutdown recovery.
 - [ ] Persist adaptive position directives and account-level pause/kill-switch state through the same authenticated boundary.
 - [ ] Add cross-process restart, lost-response, duplicate/reordered request and concurrent paper-runtime chaos tests.
