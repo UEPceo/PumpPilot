@@ -467,7 +467,7 @@ async def internal_ohlcv_candles(request: web.Request) -> web.Response:
         "reason": reason, "latest_age_seconds": latest_age,
         "max_gap_seconds": max(gaps, default=0),
         "candles": [{
-            "opened_at": row["candle_opened_at"].isoformat(),
+            "opened_at_ms": int(row["candle_opened_at"].timestamp() * 1000),
             "open": row["open_usd"], "high": row["high_usd"],
             "low": row["low_usd"], "close": row["close_usd"],
             "volume": row["volume_usd"],
