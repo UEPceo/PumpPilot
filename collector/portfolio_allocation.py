@@ -8,7 +8,7 @@ in this module.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import isfinite, sqrt
+from math import floor, isfinite, sqrt
 from statistics import mean, stdev
 from typing import Iterable
 
@@ -67,11 +67,60 @@ def _valid_series(values: Iterable[float]) -> bool:
                for v in values)
 
 
+def _t_critical_95(n: int) -> float:
+    if n <= 2:
+        return 12.706
+    if n == 3:
+        return 4.303
+    if n == 4:
+        return 3.182
+    if n == 5:
+        return 2.776
+    if n == 6:
+        return 2.571
+    if n == 7:
+        return 2.447
+    if n == 8:
+        return 2.365
+    if n == 9:
+        return 2.306
+    if n == 10:
+        return 2.262
+    if n <= 20:
+        return 2.093 if n == 20 else 2.228 - (n - 11) * (2.228 - 2.093) / 9
+    if n <= 40:
+        return 2.086 - (n - 21) * (2.086 - 2.021) / 19
+    if n <= 60:
+        return 2.000
+    if n <= 120:
+        return 1.980
+    return 1.960
+
+
 def _lcb95(values: list[float]) -> float | None:
-    if len(values) < 2:
+    """Newey-West/Bartlett HAC lower bound aligned with the Rust Edge Optimizer."""
+    n = len(values)
+    if n < 2 or not _valid_series(values):
         return None
-    deviation = stdev(values)
-    return mean(values) - 1.96 * deviation / sqrt(len(values))
+    average = mean(values)
+    centered = [value - average for value in values]
+    gamma_zero = sum(value * value for value in centered) / n
+    if gamma_zero <= 1e-24 * max(abs(average), 1.0) ** 2:
+        return None
+    bandwidth = max(1, min(n - 1, floor(4.0 * ((n / 100.0) ** (2.0 / 9.0)))))
+    long_run_variance = gamma_zero
+    for offset in range(1, bandwidth + 1):
+        covariance = sum(
+            left * right
+            for left, right in zip(centered[offset:], centered[:n - offset])
+        ) / n
+        weight = 1.0 - offset / (bandwidth + 1.0)
+        long_run_variance += 2.0 * weight * covariance
+    if not isfinite(long_run_variance) or long_run_variance < 0:
+        return None
+    standard_error = sqrt(long_run_variance / n)
+    lower_bound = average - _t_critical_95(n) * standard_error
+    return lower_bound if isfinite(standard_error) and isfinite(lower_bound) else None
 
 
 def _profit_factor(values: list[float]) -> float:
@@ -119,7 +168,7 @@ def evaluate_strategy(
     rolling_50_lcb = _lcb95(rolling_50) if len(rolling_50) >= ROLLING_PAUSE_MIN_TRADES else None
     rolling_100_lcb = _lcb95(rolling_100) if len(rolling_100) >= ROLLING_PAUSE_MIN_TRADES else None
     paused = (len(rolling_50) >= ROLLING_PAUSE_MIN_TRADES
-              and rolling_50_lcb is not None and rolling_50_lcb <= 0)
+              and (rolling_50_lcb is None or rolling_50_lcb <= 0))
     gross_total = sum(gross)
     fee_drag_pct = (sum(costs) / gross_total * 100.0) if gross_total > 0 else None
 
