@@ -12,12 +12,13 @@ BEGIN
     ALTER TABLE paper_edge_outcomes
       ADD CONSTRAINT paper_edge_outcomes_indicator_features_check
       CHECK (
-        indicator_features IS NULL OR (
-          jsonb_typeof(indicator_features) = 'object'
-          AND jsonb_typeof(indicator_features->'values') = 'array'
-          AND jsonb_array_length(indicator_features->'values') = 16
-          AND indicator_features->>'version' = '1'
-        )
+        indicator_features IS NULL OR CASE
+          WHEN jsonb_typeof(indicator_features) = 'object'
+            AND jsonb_typeof(indicator_features->'values') = 'array'
+          THEN jsonb_array_length(indicator_features->'values') = 16
+            AND indicator_features->>'version' = '1'
+          ELSE FALSE
+        END
       );
   END IF;
 END $$;
