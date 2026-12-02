@@ -404,21 +404,38 @@ async def market_flow_observation(request: web.Request) -> web.Response:
 
     async with request.app[POOL_KEY].acquire() as conn:
         aggregates = await conn.fetch(
-            """SELECT quote_mint,quote_decimals,
+            """WITH base AS (
+                 SELECT *, COUNT(*) OVER (
+                   PARTITION BY signature,mint,quote_mint,quote_decimals
+                 ) AS same_tx_mint_instruction_count
+                 FROM collector_event_balance_deltas
+                 WHERE mint=$1 AND received_at >= now()-($2 * interval '1 minute')
+               )
+               SELECT quote_mint,quote_decimals,
                       COUNT(*) FILTER (WHERE relation='bought') AS buy_events,
                       COUNT(*) FILTER (WHERE relation='sold') AS sell_events,
                       COUNT(DISTINCT actor_wallet) FILTER (WHERE relation='bought') AS unique_buyers,
                       COUNT(DISTINCT actor_wallet) FILTER (WHERE relation='sold') AS unique_sellers,
-                      (SUM(ABS(quote_delta_raw)) FILTER (WHERE relation='bought' AND balance_status='complete' AND quote_direction_consistent=TRUE))::text AS buy_quote_raw,
-                      (SUM(ABS(quote_delta_raw)) FILTER (WHERE relation='sold' AND balance_status='complete' AND quote_direction_consistent=TRUE))::text AS sell_quote_raw,
-                      (SUM(quote_delta_raw) FILTER (WHERE balance_status='complete' AND quote_direction_consistent=TRUE))::text AS net_quote_flow_raw,
+                      (SUM(ABS(quote_delta_raw)) FILTER
+                        (WHERE relation='bought' AND balance_status='complete'
+                         AND quote_direction_consistent=TRUE
+                         AND same_tx_mint_instruction_count=1))::text AS buy_quote_raw,
+                      (SUM(ABS(quote_delta_raw)) FILTER
+                        (WHERE relation='sold' AND balance_status='complete'
+                         AND quote_direction_consistent=TRUE
+                         AND same_tx_mint_instruction_count=1))::text AS sell_quote_raw,
+                      (SUM(quote_delta_raw) FILTER
+                        (WHERE balance_status='complete'
+                         AND quote_direction_consistent=TRUE
+                         AND same_tx_mint_instruction_count=1))::text AS net_quote_flow_raw,
                       COUNT(*) FILTER (WHERE balance_status='complete') AS complete_events,
                       COUNT(*) FILTER (WHERE balance_status<>'complete') AS incomplete_events,
+                      COUNT(*) FILTER (WHERE same_tx_mint_instruction_count>1)
+                        AS excluded_multi_instruction_events,
                       COUNT(DISTINCT provider_id) AS observed_provider_count,
                       MAX(received_at) AS latest_received_at,
                       MAX(observed_at) AS latest_observed_at
-               FROM collector_event_balance_deltas
-               WHERE mint=$1 AND received_at >= now()-($2 * interval '1 minute')
+               FROM base
                GROUP BY quote_mint,quote_decimals
                ORDER BY quote_mint NULLS LAST,quote_decimals NULLS LAST""",
             mint, window_minutes,
@@ -465,6 +482,7 @@ async def market_flow_observation(request: web.Request) -> web.Response:
             "net_quote_flow_raw": row["net_quote_flow_raw"],
             "complete_events": int(row["complete_events"] or 0),
             "incomplete_events": int(row["incomplete_events"] or 0),
+            "excluded_multi_instruction_events": int(row["excluded_multi_instruction_events"] or 0),
             "observed_provider_count": int(row["observed_provider_count"] or 0),
             "latest_received_at": _json_time(row["latest_received_at"]),
             "latest_observed_at": _json_time(row["latest_observed_at"]),
@@ -475,6 +493,7 @@ async def market_flow_observation(request: web.Request) -> web.Response:
             "sell_quote_available": False,
             "realized_pnl_available": False,
             "amount_semantics": "owner-level net transaction deltas; not instruction-level swap amounts",
+            "multi_instruction_transactions": "quote flow is excluded when multiple decoded instructions for the same mint occur in one transaction, preventing duplicated owner-level deltas",
             "native_sol": "native SOL balance changes are excluded from quote flow because rent and unrelated transfers may be included",
             "provider_consensus": "not established; deduplicated event rows retain one provider attribution",
             "incomplete_balance_rows": "counted but excluded from quote-flow sums",
