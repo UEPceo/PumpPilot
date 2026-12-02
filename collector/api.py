@@ -794,7 +794,8 @@ async def internal_strategy_observation(request: web.Request) -> web.Response:
         if (action not in {"Reject", "Watch", "EnterPaper", "EnterPaperResearch"}
                 or isinstance(score, bool) or not isinstance(score, int) or not 0 <= score <= 100
                 or not isinstance(research_mode, bool)
-                or (action == "EnterPaperResearch") != research_mode
+                or (action == "EnterPaperResearch" and not research_mode)
+                or (action == "EnterPaper" and research_mode)
                 or isinstance(stages_passed, bool) or not isinstance(stages_passed, int)
                 or not 0 <= stages_passed <= 7 or stages_total != 7
                 or isinstance(stages_total, bool)
