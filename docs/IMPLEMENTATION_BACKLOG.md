@@ -183,8 +183,10 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [x] Add mandatory-callable `PaperBook::restore_persisted` bootstrap from the authenticated ledger API, restoring positions, adaptive directives, pause/freeze flags and idempotency keys.
 - [x] Add periodic snapshot comparison for positions, account controls and idempotency keys; any transport error or divergence freezes entries and pauses the strategy.
 - [x] Wire a supervised Rust paper-runtime process into Compose with internal secret injection and restart policy; service performs mandatory restore and periodic reconciliation.\n- [x] Persist closed-trade net-edge outcomes from reconciled PostgreSQL fills, expose authenticated paginated history and rebuild the learner before the runtime reports ready.
+- [x] Persist each open position's adaptive hysteresis counter in PostgreSQL; restore before readiness and write the updated counter before applying derived directives.
+- [x] Reject stale counter writes, accept exact retries, and freeze the paper account if controller-state recovery or persistence fails.
 - [x] Persist account-level pause/freeze latch and audit reason through the authenticated boundary.\n- [ ] Persist every adaptive position directive and its quote/fill execution lifecycle.
-- [ ] Extend the current pool-restart and runtime-bootstrap tests into a real subprocess kill/restart plus lost-response/concurrent-supervisor chaos test.
+- [ ] Extend the API recovery tests into a real subprocess kill/restart plus lost-response/concurrent-supervisor chaos test; validate DB migration and full runtime bootstrap in CI.
 - [ ] Keep all execution paper-only; DEX Screener snapshots are context only. The collector still lacks validated on-chain reserve reconstruction, historical OHLCV and fresh size-specific sell quotes. The supervisor can persist review/reduction directives but intentionally never executes sells or creates positions.
 
 
