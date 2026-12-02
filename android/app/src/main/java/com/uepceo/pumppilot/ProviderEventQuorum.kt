@@ -26,15 +26,29 @@ class ProviderEventQuorum(
     private val evidence = LinkedHashMap<String, Evidence>()
 
     @Synchronized
+    fun restore(record: ProviderQuorumRecord) {
+        val slots = linkedMapOf<String, Long>()
+        record.primarySlot?.let { slots["primary"] = it }
+        record.secondarySlot?.let { slots["secondary"] = it }
+        evidence[record.signature] = Evidence(slots, record.conflict)
+        while (evidence.size > maxTrackedSignatures) {
+            val iterator = evidence.entries.iterator()
+            if (!iterator.hasNext()) break
+            iterator.next()
+            iterator.remove()
+        }
+    }
+
+    @Synchronized
     fun observe(providerId: String, signature: String, slot: Long): Result {
         require(providerId in providerIds) { "Unknown provider" }
         require(signature.isNotBlank())
         require(slot > 0L)
 
         val item = evidence.getOrPut(signature) { Evidence() }
-        val previous = item.providerSlots.putIfAbsent(providerId, slot)
+        val previous = item.providerSlots[providerId]
         // A provider changing the slot for the same signature is itself a conflict.
-        if (previous != null && previous != slot) item.conflict = true
+        if (previous != null && previous != slot) item.conflict = true\n        if (previous == null) item.providerSlots[providerId] = slot
 
         val slots = item.providerSlots.values.toSet()
         val state = when {
