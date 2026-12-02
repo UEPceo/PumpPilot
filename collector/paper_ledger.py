@@ -12,6 +12,8 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 from uuid import UUID
 
+from .trade_scoring import score_closed_trade
+
 
 class PaperLedgerError(Exception):
     """Base class for fail-closed paper ledger errors."""
@@ -368,6 +370,7 @@ async def record_exit(
                 learning = await conn.fetchrow(
                     """SELECT d.evidence->'adaptive_edge' AS adaptive_edge,
                               d.evidence->'indicator_intelligence' AS indicator_features,
+                              d.evidence->'onchain_intelligence' AS onchain_evidence,
                               p.realized_net_pnl_sol,
                               COALESCE(SUM(f.filled_size_sol + f.fee_sol)
                                 FILTER (WHERE f.side='buy'),0) AS entry_notional,
@@ -378,6 +381,32 @@ async def record_exit(
                        WHERE p.position_id=$1
                        GROUP BY d.evidence,p.realized_net_pnl_sol,p.closed_at""",
                     position_id,
+                )
+                if learning is None:
+                    raise ValueError("closed_trade_score_source_missing")
+                entry_notional = _decimal(learning["entry_notional"], "entry_notional")
+                score_result = score_closed_trade(learning["realized_net_pnl_sol"], entry_notional)
+                onchain_evidence = learning["onchain_evidence"]
+                if isinstance(onchain_evidence, str):
+                    try:
+                        onchain_evidence = json.loads(onchain_evidence)
+                    except (ValueError, TypeError):
+                        raise ValueError("onchain_score_evidence_invalid") from None
+                if onchain_evidence is None:
+                    onchain_evidence = {}
+                if not isinstance(onchain_evidence, dict):
+                    raise ValueError("onchain_score_evidence_invalid")
+                await conn.execute(
+                    """INSERT INTO paper_trade_scores
+                       (position_id,account_id,net_pnl_sol,entry_notional_sol,
+                        net_return_fraction,profit_score,grade,scoring_version,
+                        onchain_evidence,closed_at)
+                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10)
+                       ON CONFLICT(position_id) DO NOTHING""",
+                    position_id, account_id, score_result["net_pnl_sol"],
+                    score_result["entry_notional_sol"], score_result["net_return_fraction"],
+                    score_result["profit_score"], score_result["grade"],
+                    score_result["scoring_version"], _json(onchain_evidence), learning["closed_at"],
                 )
                 metadata = learning["adaptive_edge"] if learning else None
                 if isinstance(metadata, str):
@@ -419,11 +448,12 @@ async def record_exit(
                                 raise ValueError("indicator_feature_out_of_range")
                     await conn.execute(
                         """INSERT INTO paper_edge_outcomes
-                           (position_id,account_id,regime,setup,net_return_fraction,closed_at,indicator_features)
-                           VALUES($1,$2,$3,$4,$5,$6,$7::jsonb)
+                           (position_id,account_id,regime,setup,net_return_fraction,closed_at,indicator_features,profit_score)
+                           VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8)
                            ON CONFLICT(position_id) DO NOTHING""",
                         position_id, account_id, regime, setup, str(net_return), learning["closed_at"],
                         _json(indicator_features) if indicator_features is not None else None,
+                        score_result["profit_score"],
                     )
     async with pool.acquire() as conn:
         rows = await conn.fetch(
