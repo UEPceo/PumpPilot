@@ -80,7 +80,13 @@ async def turnkey_connection_status(
             try:
                 from solana_keychain.turnkey import TurnkeySigner, TurnkeySignerConfig
 
-                signer = TurnkeySigner(TurnkeySignerConfig(**config))
+                signer_config = {
+                    key: config[key] for key in (
+                        "api_public_key", "api_private_key", "organization_id",
+                        "private_key_id", "public_key", "api_base_url",
+                    )
+                }
+                signer = TurnkeySigner(TurnkeySignerConfig(**signer_config))
                 available = await asyncio.wait_for(signer.is_available(), timeout=10.0)
                 result = {
                     "provider": "turnkey",
