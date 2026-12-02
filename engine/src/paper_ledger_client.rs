@@ -6,7 +6,7 @@
 use crate::paper_execution::{PaperCloseRequest, PaperFill, PaperOpenRequest, PaperPosition, PaperSide};
 use crate::strategy::EntryAction;
 use crate::paper_execution::PaperRecoverySnapshot;
-use crate::paper_snapshot::parse_recovery_snapshot;
+use crate::paper_snapshot::{parse_recovery_snapshot, parse_edge_history_page, PaperEdgeHistoryPage};
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -175,6 +175,25 @@ impl PaperLedgerClient {
     pub fn recovery_snapshot(&self, account_id: &str) -> Result<PaperRecoverySnapshot, PaperLedgerClientError> {
         let body = self.account_snapshot(account_id)?;
         parse_recovery_snapshot(&body).map_err(PaperLedgerClientError)
+    }
+
+    /// Fetch one bounded page of reconciled closed-trade learner outcomes.
+    pub fn edge_history_page(
+        &self, account_id: &str, offset: usize, limit: usize,
+    ) -> Result<PaperEdgeHistoryPage, PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64 || limit == 0 || limit > 1000 {
+            return Err(PaperLedgerClientError("invalid edge history request".into()));
+        }
+        let safe_id = escape_path_segment(account_id);
+        if safe_id != account_id {
+            return Err(PaperLedgerClientError("invalid paper account id".into()));
+        }
+        let path = format!(
+            "/internal/v1/paper/accounts/{}/edge-history?offset={}&limit={}",
+            safe_id, offset, limit
+        );
+        let body = self.send("GET", &path, b"")?;
+        parse_edge_history_page(&body).map_err(PaperLedgerClientError)
     }
 
     fn send(&self, method: &str, path: &str, body: &[u8]) -> Result<String, PaperLedgerClientError> {
