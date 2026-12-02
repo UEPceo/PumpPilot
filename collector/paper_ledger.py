@@ -182,7 +182,15 @@ async def record_entry(
                 str(fill["effective_price"]), str(fill["fee_sol"]),
                 str(fill["slippage_fraction"]),
             )
-    return {"replayed": False, "status": "filled", "position_id": position_id, "fills": []}
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT fill_index,position_id,side,filled_size_sol,token_quantity,
+                      effective_price,fee_sol,slippage_fraction,realized_net_pnl_sol,occurred_at
+               FROM paper_fills WHERE idempotency_key=$1 ORDER BY fill_index""",
+            key,
+        )
+    return {"replayed": False, "status": "filled", "position_id": position_id,
+            "fills": [dict(row) for row in rows]}
 
 
 async def record_exit(
@@ -250,5 +258,12 @@ async def record_exit(
                 str(fill["effective_price"]), str(fill["fee_sol"]),
                 str(fill["slippage_fraction"]), str(fill["realized_net_pnl_sol"]),
             )
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT fill_index,position_id,side,filled_size_sol,token_quantity,
+                      effective_price,fee_sol,slippage_fraction,realized_net_pnl_sol,occurred_at
+               FROM paper_fills WHERE idempotency_key=$1 ORDER BY fill_index""",
+            key,
+        )
     return {"replayed": False, "status": "closed" if closed else "partially_filled",
-            "position_id": position_id, "fills": []}
+            "position_id": position_id, "fills": [dict(row) for row in rows]}
