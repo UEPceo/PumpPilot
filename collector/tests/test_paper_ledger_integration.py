@@ -75,6 +75,56 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             observed_at=datetime.now(timezone.utc),
         )
 
+    async def test_account_rejects_entries_after_open_position_limit(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE paper_accounts SET max_open_positions=2,max_positions_per_mint=3 WHERE account_id=$1",
+                self.account_id,
+            )
+        for index in range(2):
+            payload = self.entry_payload(f"position-cap-{index}")
+            payload["request"]["mint"] = f"synthetic-mint-cap-{index}"
+            await self.persist_entry(payload)
+        payload = self.entry_payload("position-cap-overflow")
+        payload["request"]["mint"] = "synthetic-mint-cap-overflow"
+        with self.assertRaisesRegex(PaperAccountUnavailable, "portfolio_max_open_positions_reached"):
+            await self.persist_entry(payload)
+
+    async def test_account_aggregate_exposure_cap_preserves_capital_reserve(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE paper_accounts
+                   SET starting_capital_sol=0.1,max_open_positions=10,max_positions_per_mint=10,
+                       max_single_position_fraction=0.10,max_aggregate_exposure_fraction=0.60,
+                       reserve_fraction=0.30
+                   WHERE account_id=$1""",
+                self.account_id,
+            )
+        for index in range(7):
+            payload = self.entry_payload(f"capital-cap-{index}")
+            payload["request"]["mint"] = f"synthetic-mint-capital-{index}"
+            payload["fill"].update({
+                "filled_size_sol": "0.008", "fee_sol": "0.000008",
+                "token_quantity": "0.00637",
+            })
+            payload["position"].update({
+                "remaining_token_quantity": "0.00637",
+                "remaining_cost_basis_sol": "0.008008",
+            })
+            await self.persist_entry(payload)
+        payload = self.entry_payload("capital-cap-overflow")
+        payload["request"]["mint"] = "synthetic-mint-capital-overflow"
+        payload["fill"].update({
+            "filled_size_sol": "0.008", "fee_sol": "0.000008",
+            "token_quantity": "0.00637",
+        })
+        payload["position"].update({
+            "remaining_token_quantity": "0.00637",
+            "remaining_cost_basis_sol": "0.008008",
+        })
+        with self.assertRaisesRegex(PaperAccountUnavailable, "portfolio_aggregate_exposure_cap_exceeded"):
+            await self.persist_entry(payload)
+
     async def test_concurrent_duplicate_entry_is_written_once(self):
         payload = self.entry_payload()
         first, second = await asyncio.gather(
