@@ -242,6 +242,26 @@ mod tests {
     }
 
     #[test]
+    fn restored_adverse_counter_preserves_hysteresis_across_restart() {
+        let mut controller = AdaptiveController::default();
+        controller.restore_adverse_observations(1);
+        let mut adverse = healthy();
+        adverse.liquidity_drop_pct = Some(25.0);
+        let decision = controller.evaluate(&adverse);
+        assert_eq!(decision.adverse_observations, 2);
+        assert!(decision.actions.contains(&PositionAction::ReduceExposure { basis_points: 2_500 }));
+    }
+
+    #[test]
+    fn restored_counter_is_bounded_by_its_storage_type() {
+        let mut controller = AdaptiveController::default();
+        controller.restore_adverse_observations(u8::MAX);
+        assert_eq!(controller.adverse_observations(), u8::MAX);
+        let decision = controller.evaluate(&healthy());
+        assert_eq!(decision.adverse_observations, u8::MAX - 1);
+    }
+
+    #[test]
     fn healthy_market_holds_position() {
         let mut c = AdaptiveController::default();
         let d = c.evaluate(&healthy());
