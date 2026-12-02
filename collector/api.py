@@ -1497,10 +1497,12 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
         if account is None:
             raise web.HTTPNotFound(text="paper_account_not_found")
         rows = await conn.fetch(
-            """SELECT outcome_id,position_id,regime,setup,net_return_fraction,indicator_features,
-                      (EXTRACT(EPOCH FROM closed_at)*1000)::BIGINT AS closed_at_ms
-               FROM paper_edge_outcomes
-               WHERE account_id=$1
+            """SELECT o.outcome_id,o.position_id,o.regime,o.setup,o.net_return_fraction,o.indicator_features,
+                      s.profit_score,s.grade AS profit_grade,
+                      (EXTRACT(EPOCH FROM o.closed_at)*1000)::BIGINT AS closed_at_ms
+               FROM paper_edge_outcomes o
+               LEFT JOIN paper_trade_scores s ON s.position_id=o.position_id
+               WHERE o.account_id=$1
                ORDER BY outcome_id
                OFFSET $2 LIMIT $3""",
             account_id, offset, limit,
@@ -1521,6 +1523,8 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
             "regime": row["regime"],
             "setup": row["setup"],
             "net_return_fraction": str(row["net_return_fraction"]),
+            "profit_score": row["profit_score"],
+            "profit_grade": row["profit_grade"],
             "closed_at_ms": row["closed_at_ms"],
             "indicator_features": (json.loads(row["indicator_features"])
                 if isinstance(row["indicator_features"], str) else row["indicator_features"]),
