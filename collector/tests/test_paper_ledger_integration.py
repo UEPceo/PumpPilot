@@ -352,12 +352,14 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 "observed_at_ms": 1796198400000,
             }
             raw = json.dumps(body, separators=(",", ":")).encode()
+            replay_body = dict(body, observed_at_ms=body["observed_at_ms"] + 5000)
+            replay_raw = json.dumps(replay_body, separators=(",", ":")).encode()
             statuses = []
-            for _ in range(2):
+            for payload_raw in (raw, replay_raw):
                 timestamp = str(int(time.time()))
                 nonce = "nonce-" + uuid.uuid4().hex
-                signature = internal_request_signature(secret, timestamp, nonce, "POST", path, raw)
-                response = await client.post(path, data=raw, headers={
+                signature = internal_request_signature(secret, timestamp, nonce, "POST", path, payload_raw)
+                response = await client.post(path, data=payload_raw, headers={
                     "Content-Type": "application/json", "X-PumpPilot-Timestamp": timestamp,
                     "X-PumpPilot-Nonce": nonce, "X-PumpPilot-Signature": signature,
                 })
