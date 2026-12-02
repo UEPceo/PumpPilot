@@ -37,6 +37,8 @@ pub struct EdgeAssessment {
     pub action: EdgeAction,
     pub sample_count: usize,
     pub mean_net_return: Option<f64>,
+    /// Mean deterministic 0..100 score derived from each reconciled net return; diagnostic, not a second independent reward.
+    pub mean_profit_score: Option<f64>,
     pub lower_confidence_bound: Option<f64>,
     pub risk_multiplier: f64,
     pub reason: &'static str,
@@ -47,6 +49,15 @@ struct Bucket {
     key: SetupKey,
     outcomes: VecDeque<(u64, f64)>,
     consecutive_losses: u8,
+}
+
+/// Monotonic tanh transform of realized net return. 50 is break-even.
+pub fn profit_score_from_net_return(net_return_fraction: f64) -> Option<u8> {
+    if !net_return_fraction.is_finite() || !(-1.0..=10.0).contains(&net_return_fraction) {
+        return None;
+    }
+    let raw = 50.0 + 50.0 * (net_return_fraction / 0.05).tanh();
+    Some(raw.round().clamp(0.0, 100.0) as u8)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -112,11 +123,14 @@ impl NetEdgeLearner {
         let Some(b) = self.buckets.iter().find(|b| b.key == key) else {
             return EdgeAssessment {
                 action: EdgeAction::ReduceResearchOnly, sample_count: 0,
-                mean_net_return: None, lower_confidence_bound: None,
+                mean_net_return: None, mean_profit_score: None, lower_confidence_bound: None,
                 risk_multiplier: 0.10, reason: "unproven_setup_research_only",
             };
         };
         let n = b.outcomes.len();
+        let mean_profit_score = b.outcomes.iter()
+            .map(|(_, r)| profit_score_from_net_return(*r).unwrap_or(0) as f64)
+            .sum::<f64>() / n.max(1) as f64;
         if b.consecutive_losses >= MAX_CONSECUTIVE_LOSSES {
             return EdgeAssessment {
                 action: EdgeAction::Block, sample_count: n, mean_net_return: None,
@@ -152,7 +166,7 @@ impl NetEdgeLearner {
         }
         if mean <= 0.0 {
             EdgeAssessment {
-                action: EdgeAction::Block, sample_count: n, mean_net_return: Some(mean),
+                action: EdgeAction::Block, sample_count: n, mean_net_return: Some(mean), mean_profit_score: Some(mean_profit_score),
                 lower_confidence_bound: Some(lcb), risk_multiplier: 0.0,
                 reason: "negative_or_zero_mean_net_edge",
             }
@@ -183,6 +197,15 @@ mod tests {
             }).unwrap();
         }
     }
+    #[test]
+    fn profit_score_is_monotonic_and_break_even_is_fifty() {
+        assert_eq!(profit_score_from_net_return(0.0), Some(50));
+        assert!(profit_score_from_net_return(0.02).unwrap() > 50);
+        assert!(profit_score_from_net_return(-0.02).unwrap() < 50);
+        assert!(profit_score_from_net_return(0.04).unwrap() > profit_score_from_net_return(0.01).unwrap());
+        assert_eq!(profit_score_from_net_return(f64::NAN), None);
+    }
+
     #[test]
     fn unknown_setup_is_research_only() {
         let a = NetEdgeLearner::default().assess(key());
