@@ -149,26 +149,28 @@ class SolanaReadOnlyFeed(
         private const val SUBSCRIPTION_ID = 4102
 
         /** Strictly accepts logsNotification payloads; subscription acknowledgements and errors are ignored. */
-        fun parseLogNotification(raw: String): LogObservation? = try {
-            val root = JSONObject(raw)
-            if (root.optString("method") != "logsNotification") return null
-            val result = root.getJSONObject("params").getJSONObject("result")
-            val context = result.getJSONObject("context")
-            val value = result.getJSONObject("value")
-            if (!value.isNull("err")) return null
-            val signature = value.optString("signature")
-            val slot = context.optLong("slot", -1L)
-            if (signature.length !in 80..100 || slot <= 0L) return null
-            if (!signature.all { it in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" }) return null
-            val logs = value.optJSONArray("logs") ?: return null
-            if (logs.length() !in 1..200) return null
-            val mentionsProgram = (0 until logs.length()).any { index ->
-                logs.optString(index).contains(PUMP_FUN_PROGRAM_ID)
+        fun parseLogNotification(raw: String): LogObservation? {
+            return try {
+                val root = JSONObject(raw)
+                if (root.optString("method") != "logsNotification") return null
+                val result = root.getJSONObject("params").getJSONObject("result")
+                val context = result.getJSONObject("context")
+                val value = result.getJSONObject("value")
+                if (!value.isNull("err")) return null
+                val signature = value.optString("signature")
+                val slot = context.optLong("slot", -1L)
+                if (signature.length !in 80..100 || slot <= 0L) return null
+                if (!signature.all { it in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" }) return null
+                val logs = value.optJSONArray("logs") ?: return null
+                if (logs.length() !in 1..200) return null
+                val mentionsProgram = (0 until logs.length()).any { index ->
+                    logs.optString(index).contains(PUMP_FUN_PROGRAM_ID)
+                }
+                if (!mentionsProgram) return null
+                LogObservation(signature, slot, raw.take(64_000))
+            } catch (_: Exception) {
+                null
             }
-            if (!mentionsProgram) return null
-            LogObservation(signature, slot, raw.take(64_000))
-        } catch (_: Exception) {
-            null
         }
     }
 }
