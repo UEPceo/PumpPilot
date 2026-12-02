@@ -1,0 +1,105 @@
+name: pumppilot
+
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-pumppilot}
+      POSTGRES_USER: ${POSTGRES_USER:-pumppilot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in deployment/.env}
+    volumes:
+      - pumppilot-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-pumppilot} -d ${POSTGRES_DB:-pumppilot}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    security_opt:
+      - no-new-privileges:true
+
+  migrate:
+    build:
+      context: .
+      dockerfile: collector/Dockerfile
+    command: ["python", "-m", "collector.migrate"]
+    restart: "no"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-pumppilot}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pumppilot}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+
+  api:
+    build:
+      context: .
+      dockerfile: collector/Dockerfile
+    command: ["python", "-m", "collector.api"]
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-pumppilot}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pumppilot}
+      PUMPPILOT_JWT_SECRET: ${PUMPPILOT_JWT_SECRET:?Set PUMPPILOT_JWT_SECRET}
+      PUMPPILOT_INTERNAL_PAPER_SECRET: ${PUMPPILOT_INTERNAL_PAPER_SECRET:?Set PUMPPILOT_INTERNAL_PAPER_SECRET}
+      COLLECTOR_API_HOST: 0.0.0.0
+      COLLECTOR_API_PORT: "8080"
+    ports:
+      - "127.0.0.1:${PUMPPILOT_API_PORT:-8080}:8080"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3).read()"]
+      interval: 10s
+      timeout: 4s
+      retries: 12
+      start_period: 15s
+    security_opt:
+      - no-new-privileges:true
+
+  collector:
+    build:
+      context: .
+      dockerfile: collector/Dockerfile
+    command: ["python", "-m", "collector.worker"]
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-pumppilot}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pumppilot}
+      SOLANA_PROVIDER_A_ID: ${SOLANA_PROVIDER_A_ID:-provider-a}
+      SOLANA_PROVIDER_A_WS: ${SOLANA_PROVIDER_A_WS:?Set independent provider A WSS}
+      SOLANA_PROVIDER_A_HTTP: ${SOLANA_PROVIDER_A_HTTP:?Set independent provider A HTTPS}
+      SOLANA_PROVIDER_A_BEARER_TOKEN: ${SOLANA_PROVIDER_A_BEARER_TOKEN:-}
+      SOLANA_PROVIDER_B_ID: ${SOLANA_PROVIDER_B_ID:-provider-b}
+      SOLANA_PROVIDER_B_WS: ${SOLANA_PROVIDER_B_WS:?Set independent provider B WSS}
+      SOLANA_PROVIDER_B_HTTP: ${SOLANA_PROVIDER_B_HTTP:?Set independent provider B HTTPS}
+      SOLANA_PROVIDER_B_BEARER_TOKEN: ${SOLANA_PROVIDER_B_BEARER_TOKEN:-}
+      COLLECTOR_COMMITMENT: confirmed
+      COLLECTOR_MAX_HTTP_CONCURRENCY: ${COLLECTOR_MAX_HTTP_CONCURRENCY:-8}
+      COLLECTOR_MAX_PENDING_DECODE: ${COLLECTOR_MAX_PENDING_DECODE:-1000}
+      HTTP_TIMEOUT_SECONDS: "8"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    security_opt:
+      - no-new-privileges:true
+
+  paper-runtime:
+    build:
+      context: .
+      dockerfile: engine/Dockerfile.paper-runtime
+    restart: unless-stopped
+    environment:
+      PUMPPILOT_INTERNAL_API_URL: http://api:8080
+      PUMPPILOT_INTERNAL_PAPER_SECRET: ${PUMPPILOT_INTERNAL_PAPER_SECRET:?Set PUMPPILOT_INTERNAL_PAPER_SECRET}
+      PAPER_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:?Set an existing PAPER_ACCOUNT_ID}
+      PAPER_RECONCILE_INTERVAL_SECONDS: ${PAPER_RECONCILE_INTERVAL_SECONDS:-15}
+      PAPER_MARKET_CONTEXT_CONCURRENCY: ${PAPER_MARKET_CONTEXT_CONCURRENCY:-8}
+    depends_on:
+      api:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  pumppilot-postgres:
