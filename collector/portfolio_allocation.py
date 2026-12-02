@@ -274,6 +274,10 @@ def allocate_capital(
             penalty += abs(_correlation(stressed_returns[key], stressed_returns[other])) * raw[other]
         adjusted[key] = raw[key] / penalty
     weights = _capped_weights(adjusted)
+    # Explicit zero weights make degraded, paused and regime-blocked strategies
+    # observable to downstream dashboards and prevent stale allocations.
+    for key in observations:
+        weights.setdefault(key, 0.0)
     allocated = sum(weights.values())
     weights["cash"] = max(0.0, 1.0 - allocated)
     return {
