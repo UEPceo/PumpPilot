@@ -306,6 +306,85 @@ async def graph_stream(request: web.Request) -> web.StreamResponse:
         slots.release()
 
 
+
+async def wallet_balance_ledger(request: web.Request) -> web.Response:
+    """Expose raw observed balance deltas; never aggregate them into realized PnL."""
+    claims = await authenticate(request, "wallet:read")
+    wallet = request.query.get("wallet", "")
+    if not 32 <= len(wallet) <= 64 or any(
+        char not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        for char in wallet
+    ):
+        raise web.HTTPBadRequest(text="wallet must be a base58 public key")
+    mint = request.query.get("mint")
+    if mint is not None and (
+        not 32 <= len(mint) <= 64 or any(
+            char not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+            for char in mint
+        )
+    ):
+        raise web.HTTPBadRequest(text="mint must be a base58 public key")
+    try:
+        limit = int(request.query.get("limit", "100"))
+        before_id = int(request.query.get("before_id", "0"))
+    except ValueError:
+        raise web.HTTPBadRequest(text="invalid ledger pagination")
+    if not 1 <= limit <= 200 or before_id < 0:
+        raise web.HTTPBadRequest(text="limit must be 1..200 and before_id non-negative")
+    async with request.app[POOL_KEY].acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT id,signature,slot,event_index,program_id,provider_id,
+                      actor_wallet,mint,relation,
+                      token_delta_raw::text AS token_delta_raw,token_decimals,
+                      quote_mint,quote_delta_raw::text AS quote_delta_raw,quote_decimals,
+                      quote_delta_attribution,wallet_lamport_delta_raw::text AS wallet_lamport_delta_raw,
+                      transaction_fee_lamports::text AS transaction_fee_lamports,
+                      actor_paid_fee_lamports::text AS actor_paid_fee_lamports,
+                      fee_payer_wallet,direction_consistent,quote_direction_consistent,
+                      balance_status,details,observed_at,received_at
+               FROM collector_event_balance_deltas
+               WHERE actor_wallet=$1 AND ($2::text IS NULL OR mint=$2)
+                 AND ($3::bigint=0 OR id<$3)
+               ORDER BY id DESC LIMIT $4""",
+            wallet, mint, before_id, limit + 1,
+        )
+    has_more = len(rows) > limit
+    page = rows[:limit]
+    return web.json_response({
+        "wallet": wallet,
+        "mint_filter": mint,
+        "entries": [{
+            "id": int(row["id"]), "signature": row["signature"],
+            "slot": row["slot"], "event_index": row["event_index"],
+            "program_id": row["program_id"], "provider_id": row["provider_id"],
+            "actor_wallet": row["actor_wallet"], "mint": row["mint"],
+            "relation": row["relation"], "token_delta_raw": row["token_delta_raw"],
+            "token_decimals": row["token_decimals"], "quote_mint": row["quote_mint"],
+            "quote_delta_raw": row["quote_delta_raw"], "quote_decimals": row["quote_decimals"],
+            "quote_delta_attribution": row["quote_delta_attribution"],
+            "wallet_lamport_delta_raw": row["wallet_lamport_delta_raw"],
+            "transaction_fee_lamports": row["transaction_fee_lamports"],
+            "actor_paid_fee_lamports": row["actor_paid_fee_lamports"],
+            "fee_payer_wallet": row["fee_payer_wallet"],
+            "direction_consistent": row["direction_consistent"],
+            "quote_direction_consistent": row["quote_direction_consistent"],
+            "balance_status": row["balance_status"], "details": row["details"],
+            "observed_at": _json_time(row["observed_at"]),
+            "received_at": _json_time(row["received_at"]),
+        } for row in page],
+        "next_before_id": int(page[-1]["id"]) if has_more and page else None,
+        "has_more": has_more,
+        "interpretation": {
+            "is_realized_pnl": False,
+            "amount_semantics": "owner-level net transaction deltas, not instruction-level swap amounts",
+            "native_sol_semantics": "wallet lamport change can include rent and unrelated transfers",
+            "fee_semantics": "transaction fee only; priority fee decomposition is not available",
+            "missing_or_ambiguous_values": "remain null and are not imputed",
+        },
+        "requested_by": claims["sub"],
+    })
+
+
 async def create_lab_session(request: web.Request) -> web.Response:
     claims = await authenticate(request, "lab:write")
     body = await _body(request)
@@ -499,6 +578,7 @@ def create_app(pool: asyncpg.Pool, jwt_secret: str) -> web.Application:
     app.router.add_post("/v1/device/revoke", revoke_device)
     app.router.add_get("/v1/graph/cursor", graph_cursor)
     app.router.add_get("/v1/graph/neighborhood", graph_neighborhood)
+    app.router.add_get("/v1/wallet/balance-ledger", wallet_balance_ledger)
     app.router.add_get("/v1/graph/stream", graph_stream)
     app.router.add_post("/v1/lab/sessions", create_lab_session)
     app.router.add_get("/v1/lab/sessions/{session_id}/events", list_lab_events)
