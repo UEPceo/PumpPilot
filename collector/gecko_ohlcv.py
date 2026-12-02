@@ -156,6 +156,30 @@ async def claim_next_pair(pool: asyncpg.Pool) -> tuple[str, str] | None:
                      ) s ON TRUE
                      WHERE d.observed_at >= now()-interval '24 hours'
                      GROUP BY d.mint,s.pair_address,d.action
+                     UNION ALL
+                     -- Newly decoded launches/swaps are queued for market history
+                     -- even before the strategy has emitted a paper decision.
+                     SELECT e.mint,s.pair_address,
+                            CASE WHEN e.relation='created' THEN 2 ELSE 3 END,
+                            max(COALESCE(e.observed_at,e.received_at)) AS relevance
+                     FROM collector_decoded_events e
+                     JOIN LATERAL (
+                       SELECT pair_address FROM (
+                         SELECT s.pair_address,s.liquidity_usd,s.observed_at,
+                                row_number() OVER (PARTITION BY s.pair_address
+                                  ORDER BY s.observed_at DESC) AS rn
+                         FROM collector_market_snapshots s
+                         WHERE s.token_mint=e.mint AND s.target_is_base=TRUE
+                           AND s.price_usd>0 AND s.liquidity_usd>0
+                           AND s.observed_at>=now()-interval '30 minutes'
+                       ) latest
+                       WHERE rn=1
+                       ORDER BY liquidity_usd DESC NULLS LAST,observed_at DESC
+                       LIMIT 1
+                     ) s ON TRUE
+                     WHERE e.relation IN ('created','bought','sold')
+                       AND COALESCE(e.observed_at,e.received_at)>=now()-interval '15 minutes'
+                     GROUP BY e.mint,s.pair_address,e.relation
                    )
                    SELECT c.token_mint,c.pair_address
                    FROM prioritized c
