@@ -423,6 +423,19 @@ mod tests {
     }
 
     #[test]
+    fn concentrated_positive_flow_is_research_sized_not_promoted() {
+        let evidence = OnchainFlowEvidence {
+            age_ms: 1_000, provider_coverage_pct: Some(100.0), event_count_5m: 12,
+            unique_buyers_30s: 2, unique_sellers_30s: 2,
+            net_flow_ratio_pct: Some(35.0), top_wallet_share_pct: Some(82.0),
+        };
+        let decision = apply_onchain_flow_gate(paper_decision(), &evidence);
+        assert_eq!(decision.action, EntryAction::EnterPaperResearch);
+        assert!(decision.research_mode);
+        assert!((decision.estimated_position_sol - 0.02).abs() < 1e-9);
+    }
+
+    #[test]
     fn missing_or_stale_flow_evidence_downgrades_candidate_to_watch() {
         let evidence = OnchainFlowEvidence {
             age_ms: 180_000, provider_coverage_pct: Some(75.0), event_count_5m: 4,
