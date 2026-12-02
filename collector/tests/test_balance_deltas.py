@@ -146,6 +146,17 @@ class BalanceDeltaTests(unittest.TestCase):
             self.assertEqual(result["balance_status"], "invalid_balances")
             self.assertIsNone(result["transaction_fee_lamports"])
 
+
+    def test_missing_fee_metadata_remains_unknown_not_zero(self):
+        base = tx(
+            [balance(WALLET, TOKEN, 0, 6), balance(WALLET, WSOL, 10, 9)],
+            [balance(WALLET, TOKEN, 1, 6), balance(WALLET, WSOL, 9, 9)],
+        )
+        base["meta"].pop("fee")
+        result = extract_event_balance_deltas(base, event())
+        self.assertIsNone(result["transaction_fee_lamports"])
+        self.assertIsNone(result["actor_paid_fee_lamports"])
+
     def test_create_instruction_has_no_trade_balance_record(self):
         self.assertIsNone(extract_event_balance_deltas({}, event("created")))
 
