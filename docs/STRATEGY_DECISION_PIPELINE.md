@@ -74,3 +74,18 @@ The same runtime accepts a closed-trade outcome only when its PaperBook position
 CI now runs a prequential experiment at 10,000, 50,000 and 100,000 candidate opportunities. Two deterministic synthetic setup cohorts have intentionally different underlying edge; each receives 30 calibration closes before out-of-sample scoring begins. The adaptive learner blocks the negative cohort, keeps the positive cohort only when its conservative lower bound is positive, and uses 10% research sizing while evidence is insufficient. Baseline and adaptive variants receive identical generated prices and round-trip costs.
 
 The report includes OOS PnL, expectancy, win rate, profit factor, drawdown, return on entry notional, and counts of blocked/reduced/validated candidates. Because the cohort labels and return distributions are deliberately synthetic, this validates adaptation mechanics and accounting only. It is not evidence that the bot can identify profitable tokens in live Pump.fun conditions. Mainnet replay with timestamped observations, dead launches, provider outages, realistic liquidity and size-specific sell quotes remains mandatory.
+
+
+## On-chain signals in open-position supervision
+
+The authenticated market-context response now includes decoded Pump/PumpSwap activity for each open mint:
+- Unique buyer and seller wallets over the latest 30 seconds and five minutes.
+- Change in unique buyers versus the immediately preceding 30-second window. If the preceding window has no buyers, the change is unknown rather than fabricated.
+- Creator sell detection over the latest 60 seconds, using the canonical creator record in `token_launches`.
+- Number of decoded events and exact event-level two-provider agreement coverage.
+
+Provider agreement counts only when the independent provider observations match the canonical event on signature, slot, instruction index, program, mint, actor wallet, relation and instruction name. A provider count without matching decoded fields is not corroboration.
+
+The adaptive controller consumes these signals for open positions. A creator sale is a critical event: freeze new entries and persist an exit-review directive. Seller dominance or falling buyer momentum combined with negative price movement moves the position into distribution handling; repeated adverse observations can request a 25% exposure reduction. Missing creator identity, stale on-chain evidence, or agreement below 100% freezes new entries and holds the position pending review. None of these directives is an executable sell.
+
+The current data boundary remains important: these are decoded program events, not a complete reconstruction of every Solana token transfer or wallet balance. They do not yet provide holder concentration, related-wallet cluster confidence, token authority state, pool reserve depth or size-specific executable sell quotes. The supervisor must continue to fail closed when those are required.
