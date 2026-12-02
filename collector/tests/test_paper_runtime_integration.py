@@ -162,6 +162,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         provider_b = f"onchain-b-{uuid.uuid4().hex}"
         signature_buy = f"sig-buy-{uuid.uuid4().hex}"
         signature_sell = f"sig-sell-{uuid.uuid4().hex}"
+        previous_signature = f"sig-previous-buy-{uuid.uuid4().hex}"
         program = "Pump111111111111111111111111111111111111"
         now = await self.pool.fetchval("SELECT now()")
         try:
@@ -199,7 +200,6 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                             signature, event_index, program, provider, instruction, relation, actor, mint,
                         )
                 previous_buyer = b58encode(uuid.uuid4().bytes * 2)
-                previous_signature = f"sig-previous-buy-{uuid.uuid4().hex}"
                 await conn.execute(
                     """INSERT INTO collector_decoded_events(
                          signature,slot,event_index,program_id,instruction_name,relation,
@@ -235,7 +235,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 )
                 await conn.execute(
                     "DELETE FROM collector_decoded_events WHERE signature=ANY($1::text[])",
-                    [signature_buy, signature_sell],
+                    [signature_buy, signature_sell, previous_signature],
                 )
                 await conn.execute("DELETE FROM token_launches WHERE mint=$1", mint)
                 await conn.execute(
