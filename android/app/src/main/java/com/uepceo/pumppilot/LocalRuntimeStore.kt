@@ -15,7 +15,7 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
     context.applicationContext,
     "pumppilot_local.db",
     null,
-    2,
+    3,
 ) {
     companion object {
         const val STOPPED = "STOPPED"
@@ -29,6 +29,7 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
     override fun onCreate(db: SQLiteDatabase) {
         createRuntimeState(db)
         createMarketTables(db)
+        createProviderReliabilityTables(db)
     }
 
     override fun onConfigure(db: SQLiteDatabase) {
@@ -38,6 +39,7 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) createMarketTables(db)
+        if (oldVersion < 3) createProviderReliabilityTables(db)
     }
 
     private fun createRuntimeState(db: SQLiteDatabase) {
@@ -135,6 +137,129 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
             )""".trimIndent(),
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_decisions_mint_time ON strategy_decisions(token_mint, created_at_ms)")
+    }
+
+
+    private fun createProviderReliabilityTables(db: SQLiteDatabase) {
+        db.execSQL(
+            """CREATE TABLE IF NOT EXISTS provider_event_quorum (
+                signature TEXT PRIMARY KEY,
+                primary_slot INTEGER,
+                secondary_slot INTEGER,
+                conflict INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL
+            )""".trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_provider_quorum_updated ON provider_event_quorum(updated_at_ms)")
+        db.execSQL(
+            """CREATE TABLE IF NOT EXISTS provider_backfill_cursor (
+                provider_id TEXT NOT NULL,
+                program_id TEXT NOT NULL,
+                signature TEXT NOT NULL,
+                slot INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                PRIMARY KEY(provider_id, program_id)
+            )""".trimIndent(),
+        )
+    }
+
+    @Synchronized
+    fun recordProviderObservation(providerId: String, signature: String, slot: Long, observedAtMs: Long): ProviderQuorumRecord {
+        require(providerId == "primary" || providerId == "secondary")
+        require(signature.isNotBlank() && slot > 0L)
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.rawQuery(
+                "SELECT primary_slot, secondary_slot, conflict FROM provider_event_quorum WHERE signature = ?",
+                arrayOf(signature),
+            ).use { cursor ->
+                if (!cursor.moveToFirst()) {
+                    val values = ContentValues().apply {
+                        put("signature", signature)
+                        put(if (providerId == "primary") "primary_slot" else "secondary_slot", slot)
+                        put("updated_at_ms", observedAtMs)
+                    }
+                    check(db.insert("provider_event_quorum", null, values) != -1L)
+                } else {
+                    val column = if (providerId == "primary") 0 else 1
+                    val existing = if (cursor.isNull(column)) null else cursor.getLong(column)
+                    val conflict = cursor.getInt(2) != 0 || (existing != null && existing != slot)
+                    if (existing == null || conflict) {
+                        val values = ContentValues().apply {
+                            if (existing == null) put(if (providerId == "primary") "primary_slot" else "secondary_slot", slot)
+                            put("conflict", if (conflict) 1 else 0)
+                            put("updated_at_ms", observedAtMs)
+                        }
+                        db.update("provider_event_quorum", values, "signature = ?", arrayOf(signature))
+                    }
+                }
+            }
+            val result = db.rawQuery(
+                "SELECT primary_slot, secondary_slot, conflict FROM provider_event_quorum WHERE signature = ?",
+                arrayOf(signature),
+            ).use { cursor ->
+                check(cursor.moveToFirst())
+                ProviderQuorumRecord(
+                    signature,
+                    if (cursor.isNull(0)) null else cursor.getLong(0),
+                    if (cursor.isNull(1)) null else cursor.getLong(1),
+                    cursor.getInt(2) != 0,
+                )
+            }
+            db.execSQL(
+                "DELETE FROM provider_event_quorum WHERE signature NOT IN (SELECT signature FROM provider_event_quorum ORDER BY updated_at_ms DESC LIMIT 4096)",
+            )
+            db.setTransactionSuccessful()
+            return result
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized
+    fun readRecentProviderQuorum(limit: Int = 4096): List<ProviderQuorumRecord> {
+        require(limit in 1..4096)
+        val rows = mutableListOf<ProviderQuorumRecord>()
+        readableDatabase.rawQuery(
+            "SELECT signature, primary_slot, secondary_slot, conflict FROM provider_event_quorum ORDER BY updated_at_ms DESC LIMIT ?",
+            arrayOf(limit.toString()),
+        ).use { cursor ->
+            while (cursor.moveToNext()) rows += ProviderQuorumRecord(
+                cursor.getString(0),
+                if (cursor.isNull(1)) null else cursor.getLong(1),
+                if (cursor.isNull(2)) null else cursor.getLong(2),
+                cursor.getInt(3) != 0,
+            )
+        }
+        return rows
+    }
+
+    @Synchronized
+    fun readBackfillCursor(providerId: String, programId: String): BackfillCursor? {
+        readableDatabase.rawQuery(
+            "SELECT signature, slot FROM provider_backfill_cursor WHERE provider_id = ? AND program_id = ?",
+            arrayOf(providerId, programId),
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) return null
+            return BackfillCursor(providerId, programId, cursor.getString(0), cursor.getLong(1))
+        }
+    }
+
+    @Synchronized
+    fun saveBackfillCursor(cursor: BackfillCursor, updatedAtMs: Long) {
+        require(cursor.providerId == "primary" || cursor.providerId == "secondary")
+        require(cursor.programId.isNotBlank() && cursor.signature.isNotBlank() && cursor.slot > 0L)
+        val values = ContentValues().apply {
+            put("provider_id", cursor.providerId)
+            put("program_id", cursor.programId)
+            put("signature", cursor.signature)
+            put("slot", cursor.slot)
+            put("updated_at_ms", updatedAtMs)
+        }
+        writableDatabase.insertWithOnConflict(
+            "provider_backfill_cursor", null, values, SQLiteDatabase.CONFLICT_REPLACE,
+        )
     }
 
     @Synchronized
@@ -540,3 +665,7 @@ data class StrategyDecision(
     val reason: String,
     val evidencePayload: String,
 )
+
+
+data class ProviderQuorumRecord(val signature: String, val primarySlot: Long?, val secondarySlot: Long?, val conflict: Boolean)
+data class BackfillCursor(val providerId: String, val programId: String, val signature: String, val slot: Long)
