@@ -1,10 +1,16 @@
 import asyncio
 import os
+import time
+import uuid
 import unittest
 from datetime import datetime, timezone
 from decimal import Decimal
 
 import asyncpg
+from aiohttp.test_utils import TestClient, TestServer
+
+from collector.api import create_app
+from collector.auth import internal_request_signature
 
 from collector import migrate
 from collector.paper_ledger import (
@@ -165,6 +171,47 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(float(row["net_return_fraction"]), 0.004 / 0.05005, places=10)
         self.assertEqual(row["source"], "reconciled_paper_fill_ledger")
         self.assertEqual(count, 1)
+
+    async def test_authenticated_edge_history_api_returns_reconciled_persisted_outcomes(self):
+        payload = self.entry_payload("paper-edge-api-001")
+        payload["evidence"]["adaptive_edge"] = {"regime": 2, "setup": 17}
+        await self.persist_entry(payload)
+        await record_exit(
+            self.pool, account_id=self.account_id,
+            position_id=payload["position"]["position_id"],
+            request={"idempotency_key": "paper-edge-api-001:exit"},
+            fill={"filled_size_sol": "0.055", "token_quantity": "0.0398",
+                  "effective_price": "1.397", "fee_sol": "0.000055",
+                  "slippage_fraction": "0.002", "realized_net_pnl_sol": "0.004"},
+            position={"remaining_token_quantity": "0", "remaining_cost_basis_sol": "0",
+                      "realized_net_pnl_sol": "0.004", "closed": True},
+        )
+        secret = "internal-paper-integration-secret-000000"
+        app = create_app(self.pool, "jwt-integration-secret-000000000000000000", secret)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            path = f"/internal/v1/paper/accounts/{self.account_id}/edge-history"
+            timestamp = str(int(time.time()))
+            nonce = "nonce-" + uuid.uuid4().hex
+            signature = internal_request_signature(secret, timestamp, nonce, "GET", path, b"")
+            response = await client.get(
+                path + "?offset=0&limit=10",
+                headers={
+                    "X-PumpPilot-Timestamp": timestamp,
+                    "X-PumpPilot-Nonce": nonce,
+                    "X-PumpPilot-Signature": signature,
+                },
+            )
+            self.assertEqual(response.status, 200)
+            body = await response.json()
+            self.assertEqual(body["reconciliation"], "passed")
+            self.assertEqual(body["total"], 1)
+            self.assertEqual(body["outcomes"][0]["position_id"], "paper-edge-api-001")
+            self.assertEqual(body["outcomes"][0]["regime"], 2)
+            self.assertEqual(body["outcomes"][0]["setup"], 17)
+        finally:
+            await client.close()
 
     async def test_integrity_freeze_is_durable_and_audited(self):
         await freeze_paper_account(self.pool, self.account_id, "test_integrity_failure")
