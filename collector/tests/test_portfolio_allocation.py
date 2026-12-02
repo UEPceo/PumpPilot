@@ -31,6 +31,9 @@ class MultiStrategyPortfolioTests(unittest.TestCase):
         self.assertEqual(report["trades"], 300)
         self.assertGreater(report["expectancy_lcb95_net_stressed"], 0)
         self.assertEqual(report["cost_stress_multiplier"], 1.5)
+        self.assertEqual(report["rolling_50_trades"], 50)
+        self.assertEqual(report["rolling_100_trades"], 100)
+        self.assertIsNotNone(report["fee_drag_pct_gross_pnl"])
 
     def test_two_hundred_ninety_nine_oos_trades_are_rejected(self):
         report = evaluate_strategy(
@@ -146,6 +149,19 @@ class MultiStrategyPortfolioTests(unittest.TestCase):
         self.assertEqual(result["weights"]["momentum_breakout_htf"], 0)
         self.assertGreater(result["cash_reserve_fraction"], 0)
         self.assertLessEqual(result["weights"]["selective_launch"], 0.15)
+
+    def test_allocator_exposes_strategy_correlation_matrix(self):
+        result = allocate_capital(
+            {
+                "smart_money_wallet_alpha": observation(),
+                "liquidity_range": observation(),
+            },
+            "Range",
+        )
+        self.assertEqual(
+            result["correlation_matrix"]["smart_money_wallet_alpha"]["liquidity_range"],
+            1.0,
+        )
 
     def test_allocator_rejects_kelly_outside_quarter_to_half(self):
         with self.assertRaises(ValueError):
