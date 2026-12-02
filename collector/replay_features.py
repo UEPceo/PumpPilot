@@ -50,12 +50,19 @@ def build_replay_features(events: Iterable[dict], as_of: datetime) -> dict[str, 
         # A canonical event is considered independently corroborated only when
         # at least two distinct providers supplied its exact event identity.
         by_event: dict[tuple, set[str]] = defaultdict(set)
+        provider_counts: dict[tuple, int] = {}
         for row in recent_5m:
             key = (row.get("signature"), row.get("event_index"), row.get("program_id"))
             provider = row.get("provider_id")
             if provider:
                 by_event[key].add(provider)
-        matched = sum(1 for providers in by_event.values() if len(providers) >= 2)
+            count = row.get("_provider_count")
+            if isinstance(count, int) and not isinstance(count, bool):
+                provider_counts[key] = max(provider_counts.get(key, 0), count)
+        matched = sum(
+            1 for event_key in event_keys
+            if len(by_event[event_key]) >= 2 or provider_counts.get(event_key, 0) >= 2
+        )
         total_events = len(event_keys)
         coverage = (matched * 100.0 / total_events) if total_events else None
         creators = {row.get("creator") for row in recent_5m if row.get("creator")}
@@ -138,3 +145,40 @@ async def fetch_replay_features(conn, mints: list[str], as_of: datetime) -> dict
         else:
             feature["creator_sold_60s"] = None
     return features
+
+
+async def fetch_replay_event_history(conn, mints: list[str], start_at: datetime, end_at: datetime,
+                                     max_events: int = 500_000) -> list[dict]:
+    """Load bounded decoded on-chain evidence once for an entire chronological replay."""
+    if not mints:
+        return []
+    if (start_at.tzinfo is None or start_at.utcoffset() is None
+            or end_at.tzinfo is None or end_at.utcoffset() is None
+            or end_at < start_at or max_events < 1):
+        raise ValueError("invalid_replay_event_history_bounds")
+    rows = await conn.fetch(
+        """SELECT e.mint,e.signature,e.event_index,e.program_id,e.actor_wallet,e.relation,
+                  e.provider_id,e.observed_at,tl.creator,
+                  COALESCE(src.provider_count,0) AS provider_count
+           FROM collector_decoded_events e
+           LEFT JOIN token_launches tl ON tl.mint=e.mint
+           LEFT JOIN (
+             SELECT signature,event_index,program_id,COUNT(DISTINCT provider_id) AS provider_count
+             FROM collector_decoded_event_sources
+             GROUP BY signature,event_index,program_id
+           ) src ON src.signature=e.signature AND src.event_index=e.event_index
+                AND src.program_id=e.program_id
+           WHERE e.mint=ANY($1::text[]) AND e.observed_at >= $2 - interval '5 minutes'
+             AND e.observed_at <= $3
+           ORDER BY e.observed_at ASC,e.slot ASC,e.event_index ASC
+           LIMIT $4""",
+        mints, start_at.astimezone(timezone.utc), end_at.astimezone(timezone.utc), max_events + 1,
+    )
+    if len(rows) > max_events:
+        raise ValueError("replay_onchain_event_history_limit_exceeded")
+    events = []
+    for row in rows:
+        event = dict(row)
+        event["_provider_count"] = int(event.pop("provider_count", 0))
+        events.append(event)
+    return events
