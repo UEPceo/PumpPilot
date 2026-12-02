@@ -9,6 +9,8 @@ pub struct ExecutionReadiness {
     pub provider_count: u8,
     pub matching_provider_count: u8,
     pub mismatched_provider_count: u8,
+    /// Percentage of observed events independently matched by both providers.
+    pub provider_agreement_coverage_pct: Option<f64>,
     pub slot_gap_detected: bool,
     pub sell_quote_fresh: bool,
     pub sell_quote_age_ms: Option<u64>,
@@ -82,7 +84,10 @@ pub fn evaluate_entry(x: &StrategyInput) -> StrategyDecision {
         reject = true;
     } else if x.execution.provider_count < 2
         || x.execution.matching_provider_count < 2
-        || x.execution.mismatched_provider_count > 0 {
+        || x.execution.mismatched_provider_count > 0
+        || x.execution.provider_agreement_coverage_pct
+            .map(|v| !v.is_finite() || v < 100.0 || v > 100.0)
+            .unwrap_or(true) {
         reasons.push("independent_provider_agreement_missing");
         watch = true;
     } else {
@@ -245,7 +250,7 @@ mod tests {
                 sell_depth_to_position_ratio:Some(3.0),wash_trade_suspected:Some(false),metadata_host:None},
             candles,
             execution:ExecutionReadiness{provider_count:2,matching_provider_count:2,mismatched_provider_count:0,
-                slot_gap_detected:false,sell_quote_fresh:true,sell_quote_age_ms:Some(500),
+                provider_agreement_coverage_pct:Some(100.0),slot_gap_detected:false,sell_quote_fresh:true,sell_quote_age_ms:Some(500),
                 sell_depth_to_position_ratio:Some(3.0),round_trip_cost_fraction:Some(0.02),
                 estimated_entry_impact_pct:Some(1.0),estimated_exit_impact_pct:Some(2.0)},
             account:AccountRisk{equity_sol:10.0,risk_fraction:0.005,stop_distance_fraction:0.15,
