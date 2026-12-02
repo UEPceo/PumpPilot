@@ -113,6 +113,7 @@ async def fetch_pairs(session: aiohttp.ClientSession, mints: list[str]) -> list[
 async def claim_tokens(pool: asyncpg.Pool) -> list[str]:
     async with pool.acquire() as conn:
         async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984209)
             rows = await conn.fetch(
                 """WITH candidates AS (
                      SELECT e.mint, max(e.observed_at) AS last_seen
@@ -125,15 +126,15 @@ async def claim_tokens(pool: asyncpg.Pool) -> list[str]:
                    WHERE p.last_polled_at IS NULL
                       OR p.last_polled_at < now() - ($1::int * interval '1 second')
                    ORDER BY c.last_seen DESC
-                   LIMIT $2
-                   FOR UPDATE OF p SKIP LOCKED""",
+                   LIMIT $2""",
                 TOKEN_REFRESH_SECONDS, BATCH_SIZE,
             )
             mints = [row["mint"] for row in rows]
             for mint in mints:
                 await conn.execute(
-                    """INSERT INTO collector_market_poll_state(token_mint,last_status)
-                       VALUES($1,'pending') ON CONFLICT(token_mint) DO NOTHING""", mint,
+                    """INSERT INTO collector_market_poll_state(token_mint,last_polled_at,last_status)
+                       VALUES($1,now(),'pending') ON CONFLICT(token_mint) DO UPDATE SET
+                         last_polled_at=now(),last_status='pending',last_error=NULL,updated_at=now()""", mint,
                 )
             return mints
 
@@ -177,10 +178,10 @@ async def mark_batch_error(pool: asyncpg.Pool, mints: list[str], error: str) -> 
         for mint in mints:
             await conn.execute(
                 """INSERT INTO collector_market_poll_state
-                   (token_mint,last_status,last_error,updated_at)
-                   VALUES($1,'error',$2,now())
+                   (token_mint,last_polled_at,last_status,last_error,updated_at)
+                   VALUES($1,now(),'error',$2,now())
                    ON CONFLICT(token_mint) DO UPDATE SET
-                     last_status='error',last_error=EXCLUDED.last_error,updated_at=now()""",
+                     last_polled_at=now(),last_status='error',last_error=EXCLUDED.last_error,updated_at=now()""",
                 mint, error[:160],
             )
 
