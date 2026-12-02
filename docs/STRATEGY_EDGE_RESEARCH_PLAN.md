@@ -233,3 +233,12 @@ The market-context API sources buyer/seller breadth and momentum from the dual-p
 - Migration 025 adds immutable, per-position profit scores after final close. Score = round(50 + 50 × tanh(net_return_fraction / 0.05)); 50 is break-even. It is derived from reconciled net PnL and original entry notional after costs.
 - The Rust learner recomputes and validates the score from restored net returns, exposes mean score diagnostics, and continues to use chronological HAC net-return evidence as the primary promotion gate.
 - Remaining gap: autonomous candidate discovery and complete, verified StrategyInput construction; the entry gate is connected but does not fabricate unavailable authority/holder/creator/executable-quote fields.
+
+
+### Real-time strategy health and candidate discovery
+
+- Collector runs autonomous candidate discovery every 10 seconds and retains per-candidate evidence completeness, missing fields and a conservative preselection score. The queue is explicitly non-authorizing.
+- Collector runs strategy health checks every 30 seconds from reconciled closed-trade net returns, score cohorts and separate 5m/15m shadow warnings.
+- Degraded strategy health reduces new paper candidate size by 75%; critical health latches an account entry freeze. The Rust persisted entry path fetches the latest report before processing a candidate.
+- Android hides the virtual laboratory from normal navigation and exposes a compact expandable brain panel with telemetry, recent decisions, candidate counts and server-side chat.
+- The autonomous queue is not yet a full candidate-to-entry loop: its Rust StrategyInput adapter is intentionally not marked ready. Missing authority/holder/rugpull/executable quote fields are never fabricated.
