@@ -46,7 +46,12 @@ class SolanaReadOnlyFeed(
         Provider("secondary", config.secondaryRpcUrl, config.secondaryWsUrl),
     )
 
-    init { config.validate() }
+    init {
+        config.validate()
+        synchronized(eventStoreLock) {
+            eventStore.readRecentProviderQuorum().forEach(eventQuorum::restore)
+        }
+    }
 
     @Synchronized
     fun start() {
@@ -79,15 +84,18 @@ class SolanaReadOnlyFeed(
                             ).put(JSONObject().put("commitment", "confirmed")))
                             .toString(),
                     )
+                    backfillRecentSignatures(provider, programId)
                 }
                 reportHealth()
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val observation = parseLogNotification(text) ?: return
-                eventQuorum.observe(provider.id, observation.signature, observation.slot)
                 val inserted = synchronized(eventStoreLock) {
-                    if (closed.get()) false else eventStore.insertObservedEvent(
+                    if (closed.get()) false else {
+                        val quorum = eventStore.recordProviderObservation(provider.id, observation.signature, observation.slot, System.currentTimeMillis())
+                        eventQuorum.restore(quorum)
+                        eventStore.insertObservedEvent(
                         ObservedEvent(
                             providerId = provider.id,
                             signature = observation.signature,
@@ -98,6 +106,7 @@ class SolanaReadOnlyFeed(
                             payload = observation.rawJson,
                         ),
                     )
+                    }
                 }
                 if (inserted) fetchAndStoreDecodedTransaction(provider, observation)
                 reportHealth()
@@ -240,7 +249,7 @@ class SolanaReadOnlyFeed(
             slotSpread!! > MAX_SLOT_SPREAD -> "RPC divergente ($slotSpread slots); datos no fiables"
             else -> "RPC alineados · diferencia $slotSpread slots"
         }
-        onStatus("WebSocket $online/2 · $rpcStatus · ${eventQuorum.summary()} · solo observación")
+        val backfill = providers.map { it.backfillStatus }.distinct().joinToString("/")\n        onStatus("WebSocket $online/2 · $rpcStatus · ${eventQuorum.summary()} · $backfill · solo observación")
     }
 
     override fun close() {
@@ -267,7 +276,7 @@ class SolanaReadOnlyFeed(
         @Volatile var failures: Int = 0
         val connecting = AtomicBoolean(false)
         val reconnectScheduled = AtomicBoolean(false)
-        val decodingInFlight: MutableSet<String> = ConcurrentHashMap.newKeySet()
+        val decodingInFlight: MutableSet<String> = ConcurrentHashMap.newKeySet()\n        val backfillInFlight: MutableSet<String> = ConcurrentHashMap.newKeySet()\n        @Volatile var backfillStatus: String = "backfill pendiente"
     }
 
     data class LogObservation(val signature: String, val slot: Long, val rawJson: String)
@@ -276,11 +285,11 @@ class SolanaReadOnlyFeed(
         const val PUMP_FUN_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
         private const val SUBSCRIPTION_ID = 4102
         private const val MAX_SLOT_SPREAD = 32L
-        private const val DECODED_EVENT_INDEX_BASE = 1000
+        private const val DECODED_EVENT_INDEX_BASE = 1000\n        private const val BACKFILL_EVENT_INDEX = 2000\n        private const val MAX_BACKFILL_SIGNATURES = 100\n        private const val MAX_BACKFILL_RESPONSE_CHARS = 1_000_000
         private const val MAX_TRANSACTION_RESPONSE_CHARS = 2_000_000
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
-        /** Strictly accepts logsNotification payloads; subscription acknowledgements and errors are ignored. */
+        data class BackfillSignature(val signature: String, val slot: Long)\n\n        fun parseSignatureBackfillResponse(raw: String): List<BackfillSignature> {\n            return try {\n                val root = JSONObject(raw)\n                if (!root.isNull("error")) return emptyList()\n                val result = root.optJSONArray("result") ?: return emptyList()\n                if (result.length() > MAX_BACKFILL_SIGNATURES) return emptyList()\n                buildList {\n                    for (index in 0 until result.length()) {\n                        val item = result.optJSONObject(index) ?: continue\n                        if (!item.isNull("err")) continue\n                        val signature = item.optString("signature")\n                        val slot = item.optLong("slot", -1L)\n                        if (signature.length in 80..100 && signature.all { it in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" } && slot > 0L) {\n                            add(BackfillSignature(signature, slot))\n                        }\n                    }\n                }\n            } catch (_: Exception) { emptyList() }\n        }\n\n        /** Strictly accepts logsNotification payloads; subscription acknowledgements and errors are ignored. */
         fun parseLogNotification(raw: String): LogObservation? {
             return try {
                 val root = JSONObject(raw)
