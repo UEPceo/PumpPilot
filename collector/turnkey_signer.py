@@ -13,6 +13,7 @@ from typing import Any
 _CACHE_TTL_SECONDS = 30.0
 _cache: dict[str, Any] | None = None
 _cache_at = 0.0
+_cache_account_id: str | None = None
 _cache_lock = asyncio.Lock()
 
 
@@ -24,23 +25,35 @@ def _configuration() -> dict[str, str]:
         "private_key_id": os.getenv("TURNKEY_PRIVATE_KEY_ID", "").strip(),
         "public_key": os.getenv("TURNKEY_SOLANA_PUBLIC_KEY", "").strip(),
         "api_base_url": os.getenv("TURNKEY_API_BASE_URL", "https://api.turnkey.com").strip(),
+        "paper_account_id": os.getenv("TURNKEY_PAPER_ACCOUNT_ID", "").strip(),
     }
 
 
-async def turnkey_connection_status(force_refresh: bool = False) -> dict[str, Any]:
+async def turnkey_connection_status(
+    expected_account_id: str | None = None, force_refresh: bool = False
+) -> dict[str, Any]:
     """Return redacted Turnkey connectivity and key-match status; never signs."""
-    global _cache, _cache_at
+    global _cache, _cache_at, _cache_account_id
     async with _cache_lock:
         now = time.monotonic()
-        if not force_refresh and _cache is not None and now - _cache_at < _CACHE_TTL_SECONDS:
+        if (not force_refresh and _cache is not None
+                and _cache_account_id == expected_account_id
+                and now - _cache_at < _CACHE_TTL_SECONDS):
             return dict(_cache)
 
         config = _configuration()
         required = ("api_public_key", "api_private_key", "organization_id",
-                    "private_key_id", "public_key")
+                    "private_key_id", "public_key", "paper_account_id")
         missing = [key for key in required if not config[key]]
         base_url = config["api_base_url"]
-        if missing:
+        if expected_account_id and config["paper_account_id"] and config["paper_account_id"] != expected_account_id:
+            result = {
+                "provider": "turnkey", "status": "account_binding_mismatch",
+                "configured": False, "available": False, "missing_fields": [],
+                "wallet_public_key": None, "cluster": "mainnet-beta",
+                "signing_enabled": False, "live_execution_enabled": False,
+            }
+        elif missing:
             result = {
                 "provider": "turnkey", "status": "not_configured",
                 "configured": False, "available": False,
@@ -97,11 +110,13 @@ async def turnkey_connection_status(force_refresh: bool = False) -> dict[str, An
                 }
 
         _cache = result
+        _cache_account_id = expected_account_id
         _cache_at = time.monotonic()
         return dict(result)
 
 
 def reset_turnkey_status_cache_for_tests() -> None:
-    global _cache, _cache_at
+    global _cache, _cache_at, _cache_account_id
     _cache = None
     _cache_at = 0.0
+    _cache_account_id = None
