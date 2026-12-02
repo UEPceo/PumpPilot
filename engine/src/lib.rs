@@ -59,6 +59,7 @@ pub fn market_structure(h:&[f64],l:&[f64])->Pattern{if h.len()<2||l.len()<2{retu
  #[test]fn insufficient_pattern_data(){assert_eq!(market_structure(&[1.0],&[1.0]),Pattern::InsufficientData);}
 }
 pub mod adaptive;
+pub mod edge_optimizer;
 pub mod strategy;
 pub mod strategy_lab;
 pub mod paper_execution;
