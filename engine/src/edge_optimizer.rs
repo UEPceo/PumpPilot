@@ -2,6 +2,7 @@
 //! Outcomes must be realized net returns after all fees, slippage and failed-fill costs.
 //! This module does not predict returns and never changes production thresholds automatically.
 use std::collections::{HashSet, VecDeque};
+use crate::statistics::mean_hac_lower_bound_95;
 
 const WINDOW: usize = 200;
 const MIN_SAMPLES: usize = 30;
@@ -130,12 +131,18 @@ impl NetEdgeLearner {
                 risk_multiplier: 0.10, reason: "insufficient_closed_trade_sample",
             };
         }
+        // Returns are chronological. Newey-West/HAC widens uncertainty when
+        // neighbouring trades co-move, avoiding an iid assumption in clustered launches.
         let values: Vec<f64> = b.outcomes.iter().map(|(_, r)| *r).collect();
-        let mean = values.iter().sum::<f64>() / n as f64;
-        let variance = values.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (n - 1) as f64;
-        let se = (variance / n as f64).sqrt();
-        // Conservative normal lower bound; a screening statistic, not a calibrated probability.
-        let lcb = mean - 1.96 * se;
+        let Some(estimate) = mean_hac_lower_bound_95(&values) else {
+            return EdgeAssessment {
+                action: EdgeAction::Block, sample_count: n, mean_net_return: None,
+                lower_confidence_bound: None, risk_multiplier: 0.0,
+                reason: "invalid_hac_edge_statistics",
+            };
+        };
+        let mean = estimate.mean;
+        let lcb = estimate.lower_bound_95;
         if !mean.is_finite() || !lcb.is_finite() {
             return EdgeAssessment {
                 action: EdgeAction::Block, sample_count: n, mean_net_return: None,
