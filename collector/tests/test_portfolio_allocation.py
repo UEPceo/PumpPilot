@@ -1,3 +1,4 @@
+import json
 import unittest
 
 from collector.portfolio_allocation import (
@@ -34,6 +35,7 @@ class MultiStrategyPortfolioTests(unittest.TestCase):
         self.assertEqual(report["rolling_50_trades"], 50)
         self.assertEqual(report["rolling_100_trades"], 100)
         self.assertIsNotNone(report["fee_drag_pct_gross_pnl"])
+        json.dumps(report, allow_nan=False)
 
     def test_two_hundred_ninety_nine_oos_trades_are_rejected(self):
         report = evaluate_strategy(
