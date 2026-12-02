@@ -6,7 +6,7 @@
 use crate::paper_execution::{PaperCloseRequest, PaperFill, PaperOpenRequest, PaperPosition, PaperSide};
 use crate::strategy::EntryAction;
 use crate::paper_execution::PaperRecoverySnapshot;
-use crate::paper_snapshot::{parse_recovery_snapshot, parse_edge_history_page, parse_market_context, parse_position_controller_state, PaperEdgeHistoryPage, MarketContextSnapshot, PaperPositionControllerState};
+use crate::paper_snapshot::{parse_recovery_snapshot, parse_edge_history_page, parse_market_context, parse_position_controller_state, parse_ohlcv_history, PaperEdgeHistoryPage, MarketContextSnapshot, PaperPositionControllerState, OhlcvHistory};
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -296,6 +296,18 @@ impl PaperLedgerClient {
             escape_json(account_id), escape_json(position_id), adverse_observations, observed_at_ms, expected_previous_observed_at_ms
         );
         self.send("POST", "/internal/v1/paper/controller-state", body.as_bytes()).map(|_| ())
+    }
+
+    /// Fetch strictly validated closed one-minute candles from the private collector.
+    pub fn ohlcv_history(&self, mint: &str, limit: usize) -> Result<OhlcvHistory, PaperLedgerClientError> {
+        if mint.len() < 32 || mint.len() > 64 || !mint.bytes().all(
+            |b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'I' | b'O' | b'l')
+        ) || !(35..=300).contains(&limit) {
+            return Err(PaperLedgerClientError("invalid OHLCV history request".into()));
+        }
+        let path = format!("/internal/v1/market/{}/ohlcv?limit={}", mint, limit);
+        let body = self.send("GET", &path, b"")?;
+        parse_ohlcv_history(&body).map_err(PaperLedgerClientError)
     }
 
     /// Fetch current DEX context for an open paper position. Observation-only; no executable sell quote.
