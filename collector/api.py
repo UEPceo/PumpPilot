@@ -411,12 +411,17 @@ async def internal_ohlcv_candles(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text="candle limit must be between 35 and 300")
     async with request.app[POOL_KEY].acquire() as conn:
         pair = await conn.fetchrow(
-            """SELECT s.pair_address
-               FROM collector_market_snapshots s
-               WHERE s.token_mint=$1 AND s.target_is_base=TRUE
-                 AND s.price_usd>0 AND s.liquidity_usd>0
-                 AND s.observed_at >= now()-interval '30 minutes'
-               ORDER BY s.observed_at DESC,s.liquidity_usd DESC
+            """SELECT pair_address FROM (
+                 SELECT s.pair_address,s.liquidity_usd,s.observed_at,
+                        row_number() OVER (PARTITION BY s.pair_address
+                          ORDER BY s.observed_at DESC) AS rn
+                 FROM collector_market_snapshots s
+                 WHERE s.token_mint=$1 AND s.target_is_base=TRUE
+                   AND s.price_usd>0 AND s.liquidity_usd>0
+                   AND s.observed_at >= now()-interval '30 minutes'
+               ) latest
+               WHERE rn=1
+               ORDER BY liquidity_usd DESC NULLS LAST,observed_at DESC
                LIMIT 1""",
             mint,
         )
