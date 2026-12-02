@@ -1131,7 +1131,8 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
             "setup": row["setup"],
             "net_return_fraction": str(row["net_return_fraction"]),
             "closed_at_ms": row["closed_at_ms"],
-            "indicator_features": (json.loads(row["indicator_features"])\n                if isinstance(row["indicator_features"], str) else row["indicator_features"]),
+            "indicator_features": (json.loads(row["indicator_features"])
+                if isinstance(row["indicator_features"], str) else row["indicator_features"]),
         } for row in rows],
     })
 
