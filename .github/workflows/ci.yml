@@ -39,7 +39,7 @@ jobs:
         run: |
           set -o pipefail
           cargo run --locked --bin virtual_lab -- --repeat 3 | tee virtual-lab-report.txt
-      - name: Publish virtual lab report
+      - name: Smoke-test persistent lab supervisor\n        working-directory: engine\n        run: cargo run --locked --bin lab_daemon -- --interval-seconds 1 --max-cycles 1\n      - name: Publish virtual lab report
         uses: actions/upload-artifact@v4
         with:
           name: pumppilot-virtual-lab-report
