@@ -58,7 +58,7 @@ Migration 025_paper_trade_profit_scores.sql stores one immutable score for every
 
 score = round(50 + 50 × tanh(net_return / 0.05))
 
-The range is 0–100; 50 is break-even. It is monotonic, size-normalized and versioned as profit-score-v1. The score is computed only after the final close, in the same PostgreSQL transaction as the reconciled fill ledger and edge outcome. The entry-time on-chain evidence is stored alongside it for later cohort analysis. The Rust learner independently recomputes the same score from restored net returns, exposes mean historical profit score in its assessment and adds diagnostic feedback to candidate decisions. Net-return/HAC statistics remain the primary promotion gate; the score is a transformed view of the same profit outcome, not a second independent reward and is never double-counted.
+The range is 0–100; 50 is break-even. The authenticated internal history endpoint is /internal/v1/paper/accounts/{account_id}/trade-scores and returns every scored closed position with its stored on-chain entry evidence. It is monotonic, size-normalized and versioned as profit-score-v1. The score is computed only after the final close, in the same PostgreSQL transaction as the reconciled fill ledger and edge outcome. The entry-time on-chain evidence is stored alongside it for later cohort analysis. The Rust learner independently recomputes the same score from restored net returns, exposes mean historical profit score in its assessment and adds diagnostic feedback to candidate decisions. Net-return/HAC statistics remain the primary promotion gate; the score is a transformed view of the same profit outcome, not a second independent reward and is never double-counted.
 
 ## Transfer provenance and wallet graph
 
