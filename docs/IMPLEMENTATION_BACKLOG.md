@@ -152,7 +152,7 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [x] Verify PostgreSQL integration tests and pool-restart recovery against persisted positions.
 - [ ] Add process-kill/restart chaos tests against a running collector process.
 - [ ] Wire trusted Rust paper-engine decisions/fills into this adapter through an authenticated internal runtime boundary; do not accept client-authored fills or decisions.
-- [ ] Add periodic reconciliation between in-memory Rust state and PostgreSQL before enabling continuous paper execution.
+- [ ] Wire recovered PostgreSQL snapshots into Rust PaperBook bootstrap and add periodic bidirectional reconciliation; halt new entries on any divergence.
 
 
 ## Paper-ledger recovery and reconciliation
