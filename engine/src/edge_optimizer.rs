@@ -59,6 +59,7 @@ impl NetEdgeLearner {
     /// Record one fully closed trade. Open/unrealized positions must never be fed here.
     /// Invalid or implausible observations are rejected rather than silently clipped.
     pub fn record_closed(&mut self, outcome: ClosedTradeOutcome) -> Result<(), &'static str> {
+        let next_total = self.total_recorded.checked_add(1).ok_or("learner_observation_count_overflow")?;
         let r = outcome.net_return_fraction;
         if !r.is_finite() || !(-1.0..=10.0).contains(&r) {
             return Err("invalid_net_return");
@@ -97,7 +98,7 @@ impl NetEdgeLearner {
         }
         bucket.outcomes.push_back((outcome.closed_at_ms, r));
         self.seen_position_ids.insert(outcome.position_id);
-        self.total_recorded = self.total_recorded.checked_add(1).ok_or("learner_observation_count_overflow")?;
+        self.total_recorded = next_total;
         while bucket.outcomes.len() > WINDOW {
             bucket.outcomes.pop_front();
         }
