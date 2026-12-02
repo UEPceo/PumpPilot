@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::adaptive::{AdaptiveDecision, PositionAction};
 use crate::strategy::{EntryAction, StrategyDecision, StrategyInput};
 use crate::edge_optimizer::SetupKey;
-use crate::strategy_runtime::AdaptiveNetEdgeRuntime;
+use crate::strategy_runtime::{AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
 use crate::indicator_intelligence::analyze as analyze_indicators;
 use crate::paper_ledger_client::PaperLedgerClient;
 
@@ -145,6 +145,13 @@ impl Default for PaperBook {
     }
 }
 
+fn optional_number_json(value: Option<f64>) -> String {
+    value.filter(|v| v.is_finite()).map(|v| v.to_string()).unwrap_or_else(|| "null".into())
+}
+fn optional_bool_json(value: Option<bool>) -> String {
+    value.map(|v| v.to_string()).unwrap_or_else(|| "null".into())
+}
+
 impl PaperBook {
     /// Apply an entry to a candidate book, persist it, and only then publish it
     /// to the in-memory book. A lost HTTP response can be retried safely because
@@ -222,19 +229,42 @@ impl PaperBook {
         evidence_json: &str,
         engine_version: &str,
     ) -> Result<PaperFill, String> {
-        request.decision = runtime.evaluate_entry(input, key);
+        // Fetch current market/on-chain evidence at the point of candidate entry.
+        // Failure is fail-closed: no stale or missing flow snapshot can authorize a paper entry.
+        let context = client.market_context(&request.mint).map_err(|error| error.to_string())?;
+        let flow_evidence = OnchainFlowEvidence {
+            age_ms: if context.onchain_evidence_fresh { 0 } else { u64::MAX },
+            provider_coverage_pct: context.onchain_provider_agreement_coverage_pct,
+            event_count_5m: context.onchain_event_count_5m,
+            unique_buyers_30s: context.onchain_unique_buyers_30s,
+            unique_sellers_30s: context.onchain_unique_sellers_30s,
+            net_flow_ratio_pct: context.onchain_net_flow_ratio_pct,
+            top_wallet_share_pct: context.onchain_top_wallet_share_pct,
+        };
+        request.decision = runtime.evaluate_entry_with_onchain_flow(input, key, &flow_evidence);
         let trimmed = evidence_json.trim();
         if !trimmed.starts_with('{') || !trimmed.ends_with('}')
             || trimmed.contains("\"adaptive_edge\"")
-            || trimmed.contains("\"indicator_intelligence\"") {
+            || trimmed.contains("\"indicator_intelligence\"")
+            || trimmed.contains("\"onchain_intelligence\"") {
             return Err("evidence_must_be_object_without_reserved_adaptive_fields".into());
         }
         let separator = if trimmed == "{}" { "" } else { "," };
         let indicator_json = analyze_indicators(&input.candles)
             .map(|analysis| analysis.to_json()).unwrap_or_else(|| "null".to_string());
+        let onchain_json = format!(
+            "{{\"fresh\":{},\"event_count_5m\":{},\"unique_buyers_30s\":{},\"unique_sellers_30s\":{},\"buyer_change_pct\":{},\"creator_sold_60s\":{},\"provider_coverage_pct\":{},\"net_flow_ratio_pct\":{},\"top_wallet_share_pct\":{}}}",
+            context.onchain_evidence_fresh, context.onchain_event_count_5m,
+            context.onchain_unique_buyers_30s, context.onchain_unique_sellers_30s,
+            optional_number_json(context.onchain_buyer_change_pct),
+            optional_bool_json(context.onchain_creator_sold_60s),
+            optional_number_json(context.onchain_provider_agreement_coverage_pct),
+            optional_number_json(context.onchain_net_flow_ratio_pct),
+            optional_number_json(context.onchain_top_wallet_share_pct),
+        );
         let enriched_evidence = format!(
-            "{}{},\"adaptive_edge\":{{\"regime\":{},\"setup\":{}}},\"indicator_intelligence\":{}",
-            &trimmed[..trimmed.len()-1], separator, key.regime, key.setup, indicator_json
+            "{}{},\"adaptive_edge\":{{\"regime\":{},\"setup\":{}}},\"indicator_intelligence\":{},\"onchain_intelligence\":{}",
+            &trimmed[..trimmed.len()-1], separator, key.regime, key.setup, indicator_json, onchain_json
         );
         let observed_at_ms = SystemTime::now().duration_since(UNIX_EPOCH)
             .unwrap_or_default().as_millis().min(u64::MAX as u128) as u64;
