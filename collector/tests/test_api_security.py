@@ -4,6 +4,7 @@ from collector.api import create_app
 from collector.auth import (
     ACCESS_TTL_SECONDS, contains_sensitive_key, has_scope,
     issue_access_token, validate_lab_event, verify_access_token,
+    internal_request_signature, verify_internal_request,
 )
 
 
@@ -19,6 +20,8 @@ class AuthTests(unittest.TestCase):
         self.assertIn("/v1/graph/cursor", paths)
         self.assertIn("/v1/graph/neighborhood", paths)
         self.assertIn("/v1/graph/stream", paths)
+        self.assertIn("/internal/v1/paper/entry", paths)
+        self.assertIn("/internal/v1/paper/exit", paths)
         self.assertIn("/v1/lab/sessions/{session_id}/end", paths)
         self.assertIn("/v1/lab/sessions/{session_id}/ws", paths)
         with self.assertRaises(ValueError):
@@ -80,6 +83,35 @@ class AuthTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_lab_event({**base, "event_type": "collector_status",
                                 "payload": {"data": "x" * (49 * 1024)}})
+
+
+    def test_internal_hmac_binds_method_path_body_and_timestamp(self):
+        timestamp = "1796198400"
+        nonce = "nonce-0123456789abcdef"
+        body = b'{"action":"EnterPaper"}'
+        signature = internal_request_signature(
+            self.secret, timestamp, nonce, "POST", "/internal/v1/paper/entry", body
+        )
+        verify_internal_request(
+            self.secret, timestamp, nonce, "POST",
+            "/internal/v1/paper/entry", body, signature, now=1796198400,
+        )
+        for args in (
+            (self.secret, timestamp, nonce, "GET", "/internal/v1/paper/entry", body, signature, 1796198400),
+            (self.secret, timestamp, nonce, "POST", "/internal/v1/paper/exit", body, signature, 1796198400),
+            (self.secret, timestamp, nonce, "POST", "/internal/v1/paper/entry", body + b" ", signature, 1796198400),
+            (self.secret, timestamp, nonce, "POST", "/internal/v1/paper/entry", body, signature, 1796198500),
+        ):
+            with self.assertRaises(ValueError):
+                verify_internal_request(*args)
+
+    def test_internal_hmac_rejects_short_secrets_and_bad_nonces(self):
+        with self.assertRaises(ValueError):
+            internal_request_signature("short", "100", "nonce-0123456789", "GET", "/x", b"")
+        with self.assertRaises(ValueError):
+            verify_internal_request(
+                self.secret, "1000", "short", "GET", "/x", b"", "0" * 64, now=1000
+            )
 
 
 if __name__ == "__main__":
