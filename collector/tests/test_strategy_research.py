@@ -34,7 +34,7 @@ class StrategyResearchTests(unittest.TestCase):
         candidates = [
             self.candidate(10, 15),
             self.candidate(18, 22),
-            self.candidate(20, 25),
+            self.candidate(20, 25),\n            self.candidate(21, 26),
         ]
         selected = _in_window(
             candidates, self.start, self.start + timedelta(minutes=20)
@@ -44,7 +44,7 @@ class StrategyResearchTests(unittest.TestCase):
             candidates, self.start + timedelta(minutes=20),
             self.start + timedelta(minutes=30), strict_start=True,
         )
-        self.assertEqual([item.entry_snapshot_id for item in oos], [20])
+        self.assertEqual([item.entry_snapshot_id for item in oos], [21])
 
     def test_training_gate_requires_sample_profit_factor_and_positive_lower_bound(self):
         base = {
