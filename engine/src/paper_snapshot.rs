@@ -326,8 +326,9 @@ pub fn parse_market_context(input: &str) -> Result<MarketContextSnapshot, String
     let graph_evidence_count = graph_u64("evidence_count")?;
     let graph_relation_types = graph_u64("relation_types")?;
     let graph_latest_event_age_ms = match graph.get("latest_event_age_ms") {
-        None | Some(Value::Null) => None,
-        Some(Value::Number(raw)) => Some(raw.parse::<u64>().map_err(|_| "invalid_graph_age")?),
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(raw)) => raw.parse::<u64>()
+            .map(Some).map_err(|_| "invalid_graph_age".to_string()),
         _ => Err("invalid_graph_latest_event_age_ms".into()),
     }?;
 
