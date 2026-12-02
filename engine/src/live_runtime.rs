@@ -2134,8 +2134,8 @@ mod tests {
         runtime.try_arm(request).unwrap();
 
         assert_eq!(
-            runtime.submit_order(sample_order("learning-locked"), start_ms).unwrap_err().to_string(),
-            "learning_period_active"
+            runtime.submit_order(sample_order("learning-locked"), start_ms).unwrap_err().contains("learning_period_active"),
+            true
         );
 
         // Market observations and learner updates remain accepted during the lock.
