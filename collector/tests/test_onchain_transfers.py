@@ -6,7 +6,7 @@ from collector.onchain_transfers import decode_direct_transfers, NATIVE_SOL, SYS
 
 def b58encode(raw: bytes) -> str:
     alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-    zeroes = len(raw) - len(raw.lstrip(b"\\x00"))
+    zeroes = len(raw) - len(raw.lstrip(b"\x00"))
     number = int.from_bytes(raw, "big")
     out = ""
     while number:
