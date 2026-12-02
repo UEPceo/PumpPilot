@@ -371,9 +371,12 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
             put("slot", cursor.slot)
             put("updated_at_ms", System.currentTimeMillis())
         }
-        writableDatabase.insertWithOnConflict(
-            "feed_backfill_cursors", null, values, SQLiteDatabase.CONFLICT_REPLACE,
-        )
+        val current = readBackfillCursor(cursor.providerId, cursor.programId)
+        if (current == null || cursor.slot >= current.slot) {
+            writableDatabase.insertWithOnConflict(
+                "feed_backfill_cursors", null, values, SQLiteDatabase.CONFLICT_REPLACE,
+            )
+        }
     }
 
     @Synchronized
