@@ -79,7 +79,7 @@ pub fn mean_hac_lower_bound_95(values: &[f64]) -> Option<MeanEstimate> {
     let gamma_zero = centered.iter().map(|value| value * value).sum::<f64>() / n as f64;
     // A perfectly constant finite sample cannot estimate uncertainty. Returning a zero
     // standard error would manufacture certainty, so fail closed instead.
-    if gamma_zero == 0.0 { return None; }
+    if gamma_zero <= 1e-24 * mean.abs().max(1.0).powi(2) { return None; }
     let raw_bandwidth = (4.0 * ((n as f64 / 100.0).powf(2.0 / 9.0))).floor() as usize;
     let lag = raw_bandwidth.max(1).min(n - 1);
 
@@ -93,9 +93,8 @@ pub fn mean_hac_lower_bound_95(values: &[f64]) -> Option<MeanEstimate> {
         long_run_variance += 2.0 * bartlett_weight * covariance;
     }
 
-    // Negative estimates can occur in finite samples. Do not turn them into
-    // artificial certainty: use the non-negative HAC estimate, and fail closed
-    // if the arithmetic is not finite.
+    // Negative estimates can occur in finite samples. Reject invalid arithmetic;
+    // retain the Bartlett HAC estimate so both positive and negative dependence are represented.
     if !long_run_variance.is_finite() || long_run_variance < 0.0 {
         return None;
     }

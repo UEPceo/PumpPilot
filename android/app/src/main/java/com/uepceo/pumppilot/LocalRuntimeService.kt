@@ -9,21 +9,18 @@ import android.content.Intent
 import android.os.Build
 import android.os.IBinder
 
-/**
- * User-started foreground container for the future on-device market/paper runtime.
- * M1 deliberately does not connect to RPC, create orders, sign, or broadcast transactions.
- */
+/** User-started on-device service. M2 currently ingests raw Pump.fun logs only. */
 class LocalRuntimeService : Service() {
     companion object {
         const val ACTION_START = "com.uepceo.pumppilot.runtime.START"
         const val ACTION_PAUSE = "com.uepceo.pumppilot.runtime.PAUSE"
         const val ACTION_STOP = "com.uepceo.pumppilot.runtime.STOP"
-
         private const val CHANNEL_ID = "pumppilot_local_runtime"
         private const val NOTIFICATION_ID = 4101
     }
 
     private lateinit var store: LocalRuntimeStore
+    private var feed: SolanaReadOnlyFeed? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -34,25 +31,47 @@ class LocalRuntimeService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
-                // Android requires the foreground promotion immediately after a user-started request.
                 startForeground(NOTIFICATION_ID, buildNotification())
-                store.setState(
-                    LocalRuntimeStore.ACTIVE,
-                    "Local runtime container active; market feed and paper engine are not connected yet",
-                )
+                val config = SolanaProviderConfigStore(applicationContext).load()
+                if (config == null) {
+                    store.setState(LocalRuntimeStore.PAUSED, "Configura dos proveedores Solana en la aplicación antes de iniciar el feed")
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                } else {
+                    runCatching {
+                        feed?.close()
+                        feed = SolanaReadOnlyFeed(applicationContext, config) { health ->
+                            if (store.readState().status == LocalRuntimeStore.ACTIVE) {
+                                store.setState(LocalRuntimeStore.ACTIVE, health)
+                            }
+                        }.also { it.start() }
+                        store.setState(LocalRuntimeStore.ACTIVE, "Feed Solana iniciado · Pump.fun · solo lectura")
+                    }.onFailure { error ->
+                        feed?.close()
+                        feed = null
+                        store.setState(LocalRuntimeStore.PAUSED, "No se pudo iniciar el feed: ${error.message.orEmpty().take(120)}")
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    }
+                }
             }
             ACTION_PAUSE -> {
-                store.setState(LocalRuntimeStore.PAUSED, "Paused by user")
+                feed?.close()
+                feed = null
+                store.setState(LocalRuntimeStore.PAUSED, "Pausado por el usuario")
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
             ACTION_STOP -> {
-                store.setState(LocalRuntimeStore.STOPPED, "Stopped by user")
+                feed?.close()
+                feed = null
+                store.setState(LocalRuntimeStore.STOPPED, "Detenido por el usuario")
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
             else -> {
-                // Never restore a previous run implicitly.
+                feed?.close()
+                feed = null
                 store.pauseIfInterrupted()
                 stopSelf()
             }
@@ -62,8 +81,10 @@ class LocalRuntimeService : Service() {
 
     override fun onDestroy() {
         runCatching {
+            feed?.close()
+            feed = null
             if (store.readState().status == LocalRuntimeStore.ACTIVE) {
-                store.setState(LocalRuntimeStore.PAUSED, "Runtime service ended; manual restart required")
+                store.setState(LocalRuntimeStore.PAUSED, "Servicio interrumpido; reinicio manual requerido")
             }
             store.close()
         }
@@ -74,23 +95,15 @@ class LocalRuntimeService : Service() {
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "PumpPilot local runtime",
-                NotificationManager.IMPORTANCE_LOW,
-            ).apply {
-                description = "Visible status of the user-started local runtime"
-                setShowBadge(false)
-            }
+            val channel = NotificationChannel(CHANNEL_ID, "PumpPilot local runtime", NotificationManager.IMPORTANCE_LOW)
+                .apply { description = "Feed Solana iniciado por el usuario; modo de solo lectura"; setShowBadge(false) }
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
     }
 
     private fun buildNotification(): Notification {
         val openApp = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
+            this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -107,15 +120,12 @@ class LocalRuntimeService : Service() {
             this, 2, Intent(this, LocalRuntimeService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        return builder
-            .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle("PumpPilot · runtime local")
-            .setContentText("Contenedor activo · feed y motor aún no conectados")
+        return builder.setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle("PumpPilot · feed local")
+            .setContentText("Pump.fun · Solana · solo lectura")
             .setContentIntent(openApp)
             .addAction(android.R.drawable.ic_media_pause, "Pausar", pauseIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Detener", stopIntent)
-            .setOngoing(true)
-            .setCategory(Notification.CATEGORY_SERVICE)
-            .build()
+            .setOngoing(true).setCategory(Notification.CATEGORY_SERVICE).build()
     }
 }

@@ -334,6 +334,23 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                            ) VALUES($1,1,3,$2,$3,'buy','bought',$4,$5,'test-decoder',now()-interval '45 seconds','{}'::jsonb)""",
                         previous_signature, program, provider, previous_buyer, mint,
                     )
+                for event_index, signature, actor, direction, age_seconds in (
+                    (1, signature_buy, buyer, "inflow_to_token", 0),
+                    (2, signature_sell, creator, "outflow_from_token", 0),
+                    (3, previous_signature, previous_buyer, "inflow_to_token", 45),
+                ):
+                    await conn.execute(
+                        """INSERT INTO collector_capital_flow_events(
+                             signature,slot,event_index,program_id,provider_id,actor_wallet,
+                             token_mint,quote_mint,direction,quote_amount_raw,quote_decimals,
+                             attribution_status,source_attribution,observed_at,decoder_version,details
+                           ) VALUES($1,1,$2,$3,$4,$5,$6,
+                             'So11111111111111111111111111111111111111112',$7,1000000000,9,
+                             'single_swap_quote_reconciled',
+                             'owner_net_transaction_delta_not_instruction_amount',
+                             now()-($8::int*interval '1 second'),'test-decoder','{}'::jsonb)""",
+                        signature, event_index, program, provider_a, actor, mint, direction, age_seconds,
+                    )
             path = f"/internal/v1/market/{mint}/context"
             response = await self.client.get(path, headers=self.signed_headers("GET", path))
             self.assertEqual(response.status, 200)
@@ -348,6 +365,10 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["onchain_provider_agreement_coverage_pct"], 100.0)
         finally:
             async with self.pool.acquire() as conn:
+                await conn.execute(
+                    "DELETE FROM collector_capital_flow_events WHERE signature=ANY($1::text[])",
+                    [signature_buy, signature_sell, previous_signature],
+                )
                 await conn.execute(
                     "DELETE FROM collector_decoded_event_sources WHERE signature=ANY($1::text[])",
                     [signature_buy, signature_sell, previous_signature],

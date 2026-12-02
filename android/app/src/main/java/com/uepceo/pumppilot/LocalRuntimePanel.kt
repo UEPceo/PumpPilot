@@ -3,24 +3,27 @@ package com.uepceo.pumppilot
 import android.content.Context
 import android.content.Intent
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.padding
 
 private val RuntimeCyan = Color(0xFF53D8E8)
 private val RuntimeMuted = Color(0xFF94A3B8)
@@ -30,17 +33,20 @@ private val RuntimePanel = Color(0xFF111827)
 fun LocalRuntimePanel() {
     val context = LocalContext.current
     val repository = remember(context) { LocalRuntimeRepository(context) }
+    val configStore = remember(context) { SolanaProviderConfigStore(context) }
+    val savedConfig = remember(context) { configStore.load() }
+    var primaryRpc by remember { mutableStateOf(savedConfig?.primaryRpcUrl.orEmpty()) }
+    var primaryWs by remember { mutableStateOf(savedConfig?.primaryWsUrl.orEmpty()) }
+    var secondaryRpc by remember { mutableStateOf(savedConfig?.secondaryRpcUrl.orEmpty()) }
+    var secondaryWs by remember { mutableStateOf(savedConfig?.secondaryWsUrl.orEmpty()) }
+    var expanded by remember { mutableStateOf(savedConfig == null) }
+    var configStatus by remember { mutableStateOf(if (savedConfig == null) "Dos proveedores aún no configurados" else "Dos proveedores guardados cifrados") }
     val snapshot by repository.observeRuntimeState().collectAsState(
-        initial = RuntimeSnapshot(LocalRuntimeStore.STOPPED, 0L, "Local state ready"),
+        initial = RuntimeSnapshot(LocalRuntimeStore.STOPPED, 0L, "Estado local listo"),
     )
-    DisposableEffect(repository) {
-        onDispose { repository.close() }
-    }
+    DisposableEffect(repository) { onDispose { repository.close() } }
 
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = RuntimePanel),
-    ) {
+    Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = RuntimePanel)) {
         Column(
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -48,25 +54,19 @@ fun LocalRuntimePanel() {
             Text("RUNTIME LOCAL · ANDROID", color = RuntimeCyan)
             Text(
                 when (snapshot.status) {
-                    LocalRuntimeStore.ACTIVE -> "CONTENEDOR ACTIVO · SIN FEED NI MOTOR"
+                    LocalRuntimeStore.ACTIVE -> "FEED SOLANA ACTIVO · SOLO LECTURA"
                     LocalRuntimeStore.PAUSED -> "PAUSADO"
                     else -> "DETENIDO"
                 },
                 color = Color.White,
             )
             Text(snapshot.reason, color = RuntimeMuted)
-            Text(
-                "M1: persistencia SQLite y ciclo de vida. No hay trading, firma ni envío de transacciones.",
-                color = RuntimeMuted,
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            Text(configStatus, color = RuntimeMuted)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = { sendRuntimeCommand(context, LocalRuntimeService.ACTION_START) },
                     enabled = snapshot.status != LocalRuntimeStore.ACTIVE,
-                ) { Text("INICIAR") }
+                ) { Text("INICIAR FEED") }
                 OutlinedButton(
                     onClick = { sendRuntimeCommand(context, LocalRuntimeService.ACTION_PAUSE) },
                     enabled = snapshot.status == LocalRuntimeStore.ACTIVE,
@@ -76,6 +76,40 @@ fun LocalRuntimePanel() {
                     enabled = snapshot.status != LocalRuntimeStore.STOPPED,
                 ) { Text("DETENER") }
             }
+            OutlinedButton(onClick = { expanded = !expanded }, modifier = Modifier.fillMaxWidth()) {
+                Text(if (expanded) "OCULTAR PROVEEDORES" else "CONFIGURAR PROVEEDORES SOLANA")
+            }
+            if (expanded) {
+                Text("Proveedor principal", color = RuntimeCyan)
+                OutlinedTextField(primaryRpc, { primaryRpc = it }, label = { Text("RPC HTTPS") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                OutlinedTextField(primaryWs, { primaryWs = it }, label = { Text("WebSocket WSS") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                Text("Proveedor secundario (debe ser independiente)", color = RuntimeCyan)
+                OutlinedTextField(secondaryRpc, { secondaryRpc = it }, label = { Text("RPC HTTPS") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                OutlinedTextField(secondaryWs, { secondaryWs = it }, label = { Text("WebSocket WSS") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                Text("Las URL, incluidas las claves de proveedor, se cifran con Android Keystore. No introduzcas aquí claves privadas ni frases semilla.", color = RuntimeMuted)
+                Button(
+                    onClick = {
+                        runCatching {
+                            configStore.save(SolanaProviderConfig(primaryRpc.trim(), primaryWs.trim(), secondaryRpc.trim(), secondaryWs.trim()))
+                            configStatus = "Configuración válida y cifrada en este dispositivo"
+                            expanded = false
+                        }.onFailure { configStatus = it.message ?: "Configuración no válida" }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("GUARDAR CONFIGURACIÓN") }
+                OutlinedButton(
+                    onClick = {
+                        configStore.clear()
+                        primaryRpc = ""; primaryWs = ""; secondaryRpc = ""; secondaryWs = ""
+                        configStatus = "Configuración eliminada"
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("ELIMINAR CREDENCIALES") }
+            }
+            Text(
+                "M2: ingesta de logs crudos del programa Pump.fun desde dos WebSocket. Aún no decodifica transacciones ni ejecuta estrategias, firma o envía operaciones.",
+                color = RuntimeMuted,
+            )
         }
     }
 }
@@ -84,11 +118,8 @@ private fun sendRuntimeCommand(context: Context, action: String) {
     val intent = Intent(context, LocalRuntimeService::class.java).setAction(action)
     when (action) {
         LocalRuntimeService.ACTION_START -> {
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) context.startForegroundService(intent)
+            else context.startService(intent)
         }
         else -> context.startService(intent)
     }
