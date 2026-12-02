@@ -26,7 +26,9 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(events[0]["relation"], "bought")
         self.assertEqual(events[0]["actor_wallet"], keys[6])
         self.assertEqual(events[0]["mint"], keys[2])
-
+        self.assertEqual(events[0]["outer_instruction_index"], 0)
+        self.assertIsNone(events[0]["inner_instruction_index"])
+        self.assertEqual(events[0]["instruction_data_hex"], bytes(definition["discriminator"]).hex())
 
     def test_decodes_compiled_account_indexes(self):
         program = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
@@ -61,7 +63,6 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(events[0]["actor_wallet"], b58encode(creator_bytes))
         self.assertNotEqual(events[0]["actor_wallet"], keys[7])
 
-
     def test_decodes_pump_v2_account_roles(self):
         program = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
         definition = next(v for v in self.registry.values()
@@ -88,6 +89,28 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(event["relation"], "sold")
         self.assertEqual(event["actor_wallet"], keys[1])
         self.assertEqual(event["mint"], keys[3])
+
+    def test_instruction_provenance_preserves_outer_inner_and_stack_context(self):
+        program = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+        definition = next(v for v in self.registry.values()
+                          if v["program_id"] == program and v["name"] == "buy")
+        keys = [f"key-{i}" for i in range(len(definition["accounts"]))]
+        ix = {"programId": program, "accounts": keys,
+              "data": b58encode(bytes(definition["discriminator"])), "stackHeight": 1}
+        inner = {"programId": program, "accounts": keys,
+                 "data": b58encode(bytes(definition["discriminator"])), "stackHeight": 2}
+        tx = {"result": {"transaction": {"message": {"accountKeys": keys, "instructions": [ix, ix]}},
+                         "meta": {"err": None, "innerInstructions": [
+                             {"index": 0, "instructions": [inner]}
+                         ]}}}
+        events = decode_transaction(tx, self.registry)
+        self.assertEqual([e["event_index"] for e in events], [0, 1, 2])
+        self.assertEqual(
+            [(e["outer_instruction_index"], e["inner_instruction_index"], e["stack_height"])
+             for e in events],
+            [(0, None, 1), (0, 0, 2), (1, None, 1)],
+        )
+        self.assertTrue(all(e["instruction_data_hex"] for e in events))
 
     def test_inner_instruction_order_is_interleaved_with_outer(self):
         program = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
