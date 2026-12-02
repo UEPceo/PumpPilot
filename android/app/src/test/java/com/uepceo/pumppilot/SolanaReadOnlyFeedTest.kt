@@ -59,6 +59,27 @@ class SolanaReadOnlyFeedTest {
         assertNull(SolanaReadOnlyFeed.parseLogNotification(notification(slot = 0)))
     }
 
+    @Test fun eventQuorumRequiresBothProvidersAtSameSlot() {
+        val quorum = ProviderEventQuorum()
+        val signature = "2".repeat(88)
+        assertEquals(ProviderEventQuorum.State.PENDING, quorum.observe("primary", signature, 100L).state)
+        assertEquals(ProviderEventQuorum.State.MATCHED, quorum.observe("secondary", signature, 100L).state)
+    }
+
+    @Test fun eventQuorumRejectsProviderSlotDisagreement() {
+        val quorum = ProviderEventQuorum()
+        val signature = "3".repeat(88)
+        quorum.observe("primary", signature, 100L)
+        assertEquals(ProviderEventQuorum.State.CONFLICT, quorum.observe("secondary", signature, 101L).state)
+    }
+
+    @Test fun eventQuorumDoesNotCountRepeatedProviderAsSecondVote() {
+        val quorum = ProviderEventQuorum()
+        val signature = "4".repeat(88)
+        assertEquals(ProviderEventQuorum.State.PENDING, quorum.observe("primary", signature, 100L).state)
+        assertEquals(ProviderEventQuorum.State.PENDING, quorum.observe("primary", signature, 100L).state)
+    }
+
     @Test fun providerConfigRequiresTwoSecureIndependentEndpoints() {
         SolanaProviderConfig(
             "https://rpc-a.example/key", "wss://rpc-a.example/key",
