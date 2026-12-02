@@ -726,6 +726,23 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    @Synchronized
+    fun readMemorySummary(): RuntimeMemorySummary {
+        fun count(table: String): Int = readableDatabase.rawQuery("SELECT COUNT(*) FROM $table", null).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getInt(0) else 0
+        }
+        val openPositions = readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM paper_positions WHERE status = 'OPEN'", null,
+        ).use { cursor -> if (cursor.moveToFirst()) cursor.getInt(0) else 0 }
+        return RuntimeMemorySummary(
+            learnedRecords = count("learning_memory"),
+            decisions = count("strategy_decisions"),
+            observedEvents = count("observed_events"),
+            paperFills = count("paper_fills"),
+            openPositions = openPositions,
+        )
+    }
+
     /** Portable, secret-free snapshot. Runtime ACTIVE state and device-bound credentials are excluded. */
     @Synchronized
     fun exportPortableMemoryJson(): String {
@@ -962,3 +979,10 @@ data class BackfillProgress(
 )
 
 data class MemoryImportSummary(val inserted: Int, val skipped: Int, val totalRows: Int)
+data class RuntimeMemorySummary(
+    val learnedRecords: Int,
+    val decisions: Int,
+    val observedEvents: Int,
+    val paperFills: Int,
+    val openPositions: Int,
+)
