@@ -146,13 +146,13 @@ class MultiStrategyPortfolioTests(unittest.TestCase):
         costs = [0.001] * 50
         good = evaluate_wallet(
             closed_trades=50, gross_returns=gross, all_in_cost_fractions=costs,
-            profit_factor=1.6, cohort="ConsistentlyProfitable",
+            cohort="ConsistentlyProfitable",
             consistency_30d=0.70, consistency_90d=0.65,
         )
         self.assertTrue(good["eligible"])
         weak = evaluate_wallet(
             closed_trades=49, gross_returns=gross[:49], all_in_cost_fractions=costs[:49],
-            profit_factor=1.6, cohort="Unproven",
+            cohort="Unproven",
             consistency_30d=0.70, consistency_90d=0.65,
         )
         self.assertFalse(weak["eligible"])
@@ -160,7 +160,7 @@ class MultiStrategyPortfolioTests(unittest.TestCase):
     def test_wallet_rejects_missing_or_weak_30_90_day_consistency(self):
         report = evaluate_wallet(
             closed_trades=50, gross_returns=[0.02] * 50,
-            all_in_cost_fractions=[0.001] * 50, profit_factor=1.6,
+            all_in_cost_fractions=[0.001] * 50,
             cohort="ConsistentlyProfitable", consistency_30d=0.55,
             consistency_90d=None,
         )
