@@ -894,6 +894,85 @@ async def internal_paper_position_directive(request: web.Request) -> web.Respons
                 await conn.execute("UPDATE paper_positions SET exit_review_required=TRUE,version=version+1,updated_at=now() WHERE position_id=$1", position_id)
     return web.json_response({"persisted": True, "idempotent_replay": False})
 
+
+async def internal_paper_controller_state(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+        position_id = request.match_info["position_id"]
+        if not 1 <= len(position_id) <= 128:
+            raise ValueError()
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_controller_state_identity")
+    async with request.app[POOL_KEY].acquire() as conn:
+        row = await conn.fetchrow(
+            """SELECT s.adverse_observations,s.observed_at_ms
+               FROM paper_position_controller_state s
+               JOIN paper_positions p ON p.position_id=s.position_id
+               WHERE s.account_id=$1 AND s.position_id=$2 AND p.account_id=$1""",
+            account_id, position_id,
+        )
+    if row is None:
+        return web.json_response({"adverse_observations": 0, "observed_at_ms": 0, "restored": False})
+    return web.json_response({
+        "adverse_observations": row["adverse_observations"],
+        "observed_at_ms": row["observed_at_ms"],
+        "restored": True,
+    })
+
+
+async def internal_paper_controller_state_update(request: web.Request) -> web.Response:
+    body = await _internal_json_body(request)
+    required = {"account_id", "position_id", "adverse_observations", "observed_at_ms"}
+    if set(body) != required:
+        raise web.HTTPBadRequest(text="invalid_controller_state_fields")
+    try:
+        if not isinstance(body["account_id"], str) or not isinstance(body["position_id"], str):
+            raise ValueError()
+        account_id = uuid.UUID(body["account_id"])
+        position_id = body["position_id"]
+        count = body["adverse_observations"]
+        observed_at_ms = body["observed_at_ms"]
+        if (not 1 <= len(position_id) <= 128
+                or isinstance(count, bool) or not isinstance(count, int) or not 0 <= count <= 255
+                or isinstance(observed_at_ms, bool) or not isinstance(observed_at_ms, int) or observed_at_ms <= 0):
+            raise ValueError()
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_controller_state")
+    async with request.app[POOL_KEY].acquire() as conn:
+        async with conn.transaction():
+            position = await conn.fetchrow(
+                "SELECT account_id,status FROM paper_positions WHERE position_id=$1 FOR UPDATE",
+                position_id,
+            )
+            if position is None or position["account_id"] != account_id or position["status"] != "open":
+                raise web.HTTPConflict(text="controller_position_not_open_or_not_owned")
+            current = await conn.fetchrow(
+                """SELECT adverse_observations,observed_at_ms
+                   FROM paper_position_controller_state
+                   WHERE account_id=$1 AND position_id=$2 FOR UPDATE""",
+                account_id, position_id,
+            )
+            if current is not None and observed_at_ms < current["observed_at_ms"]:
+                raise web.HTTPConflict(text="stale_controller_state_update")
+            if current is not None and observed_at_ms == current["observed_at_ms"]:
+                if count != current["adverse_observations"]:
+                    raise web.HTTPConflict(text="controller_state_timestamp_conflict")
+                return web.json_response({"persisted": True, "idempotent_replay": True})
+            await conn.execute(
+                """INSERT INTO paper_position_controller_state
+                   (account_id,position_id,adverse_observations,observed_at_ms)
+                   VALUES($1,$2,$3,$4)
+                   ON CONFLICT(account_id,position_id) DO UPDATE SET
+                     adverse_observations=EXCLUDED.adverse_observations,
+                     observed_at_ms=EXCLUDED.observed_at_ms,updated_at=now()""",
+                account_id, position_id, count, observed_at_ms,
+            )
+    return web.json_response({"persisted": True, "idempotent_replay": False})
+
+
+
 async def internal_paper_freeze(request: web.Request) -> web.Response:
     body = await _internal_json_body(request)
     if set(body) != {"account_id", "reason"} or not isinstance(body["reason"], str):
@@ -1178,6 +1257,8 @@ def create_app(
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/snapshot", internal_paper_account_snapshot)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/edge-history", internal_paper_edge_history)
     app.router.add_post("/internal/v1/paper/position-directive", internal_paper_position_directive)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/controller-state", internal_paper_controller_state)
+    app.router.add_post("/internal/v1/paper/controller-state", internal_paper_controller_state_update)
     app.router.add_post("/internal/v1/paper/freeze", internal_paper_freeze)
     app.router.add_post("/v1/lab/sessions", create_lab_session)
     app.router.add_get("/v1/lab/sessions/{session_id}/events", list_lab_events)
