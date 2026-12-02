@@ -242,5 +242,45 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await recover_account_snapshot(self.pool, self.account_id)
 
 
+    async def test_reusing_entry_key_with_different_fill_is_rejected(self):
+        payload = self.entry_payload("paper-entry-fill-conflict-007")
+        await self.persist_entry(payload)
+        conflicting = self.entry_payload("paper-entry-fill-conflict-007")
+        conflicting["fill"]["fee_sol"] = "0.00006"
+        conflicting["position"]["remaining_cost_basis_sol"] = "0.05006"
+        with self.assertRaises(IdempotencyConflict):
+            await self.persist_entry(conflicting)
+
+    async def test_exit_snapshot_mismatch_is_rejected_without_mutating_position(self):
+        payload = self.entry_payload("paper-exit-snapshot-conflict-008")
+        await self.persist_entry(payload)
+        with self.assertRaises(ValueError):
+            await record_exit(
+                self.pool, account_id=self.account_id,
+                position_id=payload["position"]["position_id"],
+                request={"idempotency_key": "paper-exit-snapshot-conflict-008:exit"},
+                fill={
+                    "filled_size_sol": "0.02", "token_quantity": "0.0199",
+                    "effective_price": "1.0", "fee_sol": "0.00002",
+                    "slippage_fraction": "0.01", "realized_net_pnl_sol": "0.001",
+                },
+                position={
+                    "remaining_token_quantity": "0.01",
+                    "remaining_cost_basis_sol": "0.025025",
+                    "realized_net_pnl_sol": "0.001", "closed": False,
+                },
+            )
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT remaining_token_quantity,remaining_cost_basis_sol,realized_net_pnl_sol,version "
+                "FROM paper_positions WHERE position_id=$1",
+                payload["position"]["position_id"],
+            )
+        self.assertEqual(Decimal(row["remaining_token_quantity"]), Decimal("0.0398"))
+        self.assertEqual(Decimal(row["remaining_cost_basis_sol"]), Decimal("0.05005"))
+        self.assertEqual(Decimal(row["realized_net_pnl_sol"]), Decimal("0"))
+        self.assertEqual(row["version"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
