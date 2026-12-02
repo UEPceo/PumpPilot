@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 import asyncpg
 from aiohttp import WSMsgType, web
