@@ -78,6 +78,15 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                    ON CONFLICT(signature,event_index,program_id) DO NOTHING""",
                 SIGNATURE, PROGRAM, WALLET, MINT, now,
             )
+            await conn.execute(
+                """INSERT INTO collector_decoded_event_sources
+                   (signature,slot,event_index,program_id,provider_id,instruction_name,
+                    relation,actor_wallet,mint,decoder_version,observed_at,account_map)
+                   VALUES($1,100,0,$2,'integration-provider','buy','bought',$3,$4,
+                          'integration-test',$5,'{}'::jsonb)
+                   ON CONFLICT(provider_id,signature,event_index,program_id) DO NOTHING""",
+                SIGNATURE, PROGRAM, WALLET, MINT, now,
+            )
 
 
 
@@ -455,6 +464,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(graph_response.status, 200)
         graph = await graph_response.json()
         self.assertEqual(graph["entity"], WALLET)
+        self.assertEqual(graph["stream_cursor"], cursor)
         self.assertEqual(graph["edges"][0]["relation"], "bought")
         self.assertTrue(any(
             evidence["signature"] == SIGNATURE
