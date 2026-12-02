@@ -416,11 +416,8 @@ async def market_flow_observation(request: web.Request) -> web.Response:
                  LEFT JOIN LATERAL (
                    SELECT COUNT(DISTINCT provider_id) AS observed_provider_count,
                           COUNT(DISTINCT provider_id) FILTER (
-                            WHERE slot=d.slot AND instruction_name=(
-                              SELECT instruction_name FROM collector_decoded_events e
-                              WHERE e.signature=d.signature AND e.event_index=d.event_index
-                                AND e.program_id=d.program_id
-                            ) AND relation=d.relation AND actor_wallet=d.actor_wallet AND mint=d.mint
+                            WHERE slot=d.slot AND relation=d.relation
+                              AND actor_wallet=d.actor_wallet AND mint=d.mint
                           ) AS matching_provider_count,
                           COUNT(DISTINCT provider_id) FILTER (
                             WHERE NOT (slot=d.slot AND relation=d.relation
