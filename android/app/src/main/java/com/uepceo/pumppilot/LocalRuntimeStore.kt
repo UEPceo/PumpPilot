@@ -15,7 +15,7 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
     context.applicationContext,
     "pumppilot_local.db",
     null,
-    3,
+    4,
 ) {
     companion object {
         const val STOPPED = "STOPPED"
@@ -30,6 +30,7 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
         createRuntimeState(db)
         createMarketTables(db)
         createProviderReliabilityTables(db)
+        createLearningMemoryTable(db)
     }
 
     override fun onConfigure(db: SQLiteDatabase) {
@@ -40,6 +41,7 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) createMarketTables(db)
         if (oldVersion < 3) createProviderReliabilityTables(db)
+        if (oldVersion < 4) createLearningMemoryTable(db)
     }
 
     private fun createRuntimeState(db: SQLiteDatabase) {
@@ -666,6 +668,160 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
         )
         return true
     }
+    private fun createLearningMemoryTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """CREATE TABLE IF NOT EXISTS learning_memory (
+                memory_id TEXT PRIMARY KEY,
+                category TEXT NOT NULL,
+                memory_key TEXT NOT NULL,
+                value_json TEXT NOT NULL,
+                confidence REAL NOT NULL,
+                sample_count INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )""".trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_learning_memory_category ON learning_memory(category, updated_at_ms)")
+    }
+
+    @Synchronized
+    fun recordLearningMemory(
+        memoryId: String,
+        category: String,
+        memoryKey: String,
+        valueJson: String,
+        confidence: Double,
+        sampleCount: Int,
+        updatedAtMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        require(memoryId.length in 1..160 && category.length in 1..64 && memoryKey.length in 1..200)
+        require(valueJson.length <= 64 * 1024 && confidence in 0.0..1.0 && sampleCount >= 0)
+        org.json.JSONObject(valueJson)
+        val values = ContentValues().apply {
+            put("memory_id", memoryId)
+            put("category", category)
+            put("memory_key", memoryKey)
+            put("value_json", valueJson)
+            put("confidence", confidence)
+            put("sample_count", sampleCount)
+            put("updated_at_ms", updatedAtMs)
+        }
+        writableDatabase.insertWithOnConflict("learning_memory", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        writableDatabase.execSQL(
+            "DELETE FROM learning_memory WHERE memory_id NOT IN (SELECT memory_id FROM learning_memory ORDER BY updated_at_ms DESC LIMIT 10000)",
+        )
+        return true
+    }
+
+    @Synchronized
+    fun readLearningMemoryCount(): Int {
+        readableDatabase.rawQuery("SELECT COUNT(*) FROM learning_memory", null).use { cursor ->
+            return if (cursor.moveToFirst()) cursor.getInt(0) else 0
+        }
+    }
+
+    /** Portable, secret-free snapshot. Runtime ACTIVE state and device-bound credentials are excluded. */
+    @Synchronized
+    fun exportPortableMemoryJson(): String {
+        val tables = listOf(
+            "learning_memory", "paper_accounts", "paper_positions", "paper_fills",
+            "strategy_decisions", "observed_events", "market_snapshots",
+            "provider_event_quorum", "provider_backfill_cursor", "provider_backfill_progress",
+        )
+        val root = org.json.JSONObject()
+            .put("format", "pumppilot-learning-memory")
+            .put("version", 1)
+            .put("exported_at_ms", System.currentTimeMillis())
+        val payload = org.json.JSONObject()
+        var totalRows = 0
+        for (table in tables) {
+            val rows = org.json.JSONArray()
+            readableDatabase.rawQuery("SELECT * FROM $table", null).use { cursor ->
+                while (cursor.moveToNext()) {
+                    totalRows++
+                    check(totalRows <= 50000) { "Memory snapshot exceeds row limit" }
+                    val row = org.json.JSONObject()
+                    for (i in 0 until cursor.columnCount) {
+                        val value: Any? = when (cursor.getType(i)) {
+                            android.database.Cursor.FIELD_TYPE_NULL -> org.json.JSONObject.NULL
+                            android.database.Cursor.FIELD_TYPE_INTEGER -> cursor.getLong(i)
+                            android.database.Cursor.FIELD_TYPE_FLOAT -> cursor.getDouble(i)
+                            android.database.Cursor.FIELD_TYPE_BLOB -> android.util.Base64.encodeToString(cursor.getBlob(i), android.util.Base64.NO_WRAP)
+                            else -> cursor.getString(i)
+                        }
+                        row.put(cursor.getColumnName(i), value)
+                    }
+                    rows.put(row)
+                }
+            }
+            payload.put(table, rows)
+        }
+        root.put("row_count", totalRows).put("tables", payload)
+        return root.toString().also { check(it.toByteArray(Charsets.UTF_8).size <= 25 * 1024 * 1024) { "Memory snapshot exceeds size limit" } }
+    }
+
+    /** Merges only missing rows. Existing local history is never overwritten by an imported backup. */
+    @Synchronized
+    fun importPortableMemoryJson(json: String): MemoryImportSummary {
+        require(json.toByteArray(Charsets.UTF_8).size <= 25 * 1024 * 1024) { "Backup too large" }
+        val root = org.json.JSONObject(json)
+        require(root.optString("format") == "pumppilot-learning-memory" && root.optInt("version") == 1) { "Unsupported memory backup" }
+        val allowed = linkedSetOf(
+            "learning_memory", "paper_accounts", "paper_positions", "paper_fills",
+            "strategy_decisions", "observed_events", "market_snapshots",
+            "provider_event_quorum", "provider_backfill_cursor", "provider_backfill_progress",
+        )
+        val tables = root.getJSONObject("tables")
+        val prepared = linkedMapOf<String, List<org.json.JSONObject>>()
+        var totalRows = 0
+        for (table in allowed) {
+            val array = tables.optJSONArray(table) ?: org.json.JSONArray()
+            val rows = ArrayList<org.json.JSONObject>(array.length())
+            for (i in 0 until array.length()) {
+                val row = array.getJSONObject(i)
+                rows += row
+                totalRows++
+                require(totalRows <= 50000) { "Backup row limit exceeded" }
+            }
+            prepared[table] = rows
+        }
+        require(root.optInt("row_count", -1) == totalRows) { "Backup row count mismatch" }
+        val db = writableDatabase
+        var inserted = 0
+        var skipped = 0
+        db.beginTransaction()
+        try {
+            for ((table, rows) in prepared) {
+                val columns = db.rawQuery("PRAGMA table_info($table)", null).use { cursor ->
+                    buildSet { while (cursor.moveToNext()) add(cursor.getString(1)) }
+                }
+                for (row in rows) {
+                    val values = ContentValues()
+                    val keys = row.keys()
+                    while (keys.hasNext()) {
+                        val key = keys.next()
+                        require(key in columns) { "Unexpected column in $table" }
+                        val value = row.get(key)
+                        when (value) {
+                            org.json.JSONObject.NULL -> values.putNull(key)
+                            is String -> values.put(key, value)
+                            is Int -> values.put(key, value)
+                            is Long -> values.put(key, value)
+                            is Double -> values.put(key, value)
+                            is Boolean -> values.put(key, if (value) 1 else 0)
+                            else -> throw IllegalArgumentException("Unsupported value in backup")
+                        }
+                    }
+                    val result = db.insertWithOnConflict(table, null, values, SQLiteDatabase.CONFLICT_IGNORE)
+                    if (result == -1L) skipped++ else inserted++
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return MemoryImportSummary(inserted, skipped, totalRows)
+    }
+
 }
 
 data class RuntimeSnapshot(val status: String, val updatedAtMs: Long, val reason: String)
@@ -739,3 +895,5 @@ data class BackfillProgress(
     val newestSignature: String?,
     val newestSlot: Long?,
 )
+
+data class MemoryImportSummary(val inserted: Int, val skipped: Int, val totalRows: Int)
