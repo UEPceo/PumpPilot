@@ -108,11 +108,14 @@ async def fetch_replay_features(conn, mints: list[str], as_of: datetime) -> dict
            FROM collector_decoded_events e
            LEFT JOIN token_launches tl ON tl.mint=e.mint
            LEFT JOIN (
-             SELECT signature,event_index,program_id,COUNT(DISTINCT provider_id) AS provider_count
+             SELECT signature,event_index,program_id,mint,actor_wallet,relation,instruction_name,
+                    COUNT(DISTINCT provider_id) AS provider_count
              FROM collector_decoded_event_sources
-             GROUP BY signature,event_index,program_id
+             GROUP BY signature,event_index,program_id,mint,actor_wallet,relation,instruction_name
            ) src ON src.signature=e.signature AND src.event_index=e.event_index
-                AND src.program_id=e.program_id
+                AND src.program_id=e.program_id AND src.mint=e.mint
+                AND src.actor_wallet=e.actor_wallet AND src.relation=e.relation
+                AND src.instruction_name=e.instruction_name
            WHERE e.mint=ANY($1::text[]) AND e.observed_at <= $2
              AND e.observed_at >= $2 - interval '5 minutes'
            ORDER BY e.observed_at ASC,e.slot ASC,e.event_index ASC""",
