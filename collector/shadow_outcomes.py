@@ -6,6 +6,7 @@ quotes, net PnL, or inputs to the realized-trade learner.
 from __future__ import annotations
 
 import json
+import math
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
@@ -69,10 +70,10 @@ def build_shadow_label(observation: dict, snapshots: list[dict], horizon_seconds
     if len(path) < MIN_SAMPLES:
         return None
     gaps = [
-        int((b["observed_at"] - a["observed_at"]).total_seconds())
+        (b["observed_at"] - a["observed_at"]).total_seconds()
         for a, b in zip(path, path[1:])
     ]
-    max_gap = max(gaps, default=0)
+    max_gap = math.ceil(max(gaps, default=0.0))
     if max_gap > MAX_GAP_SECONDS:
         return None
     prices = [_decimal(row["price_usd"]) for row in path]
