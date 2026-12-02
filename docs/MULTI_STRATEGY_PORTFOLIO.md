@@ -11,7 +11,7 @@ The collector currently supports a narrow Pump.fun momentum research path over p
 | Strategy | Universe / horizon | Initial research weight ceiling | Minimum OOS gate | Permitted regime |
 |---|---|---:|---|---|
 | Selective Pump / Launch | Pump.fun and graduations; seconds–minutes | 15% | 300 closed OOS trades, stressed LCB95 > 0, PF ≥ 1.40, max DD ≤ 15% | Expansion |
-| Smart Money / Wallet Alpha | Wallet cohorts across Solana; minutes–hours | 25% | Strategy gate plus wallet cohort gate: ≥50 closed wallet trades, ConsistentlyProfitable, PF ≥ 1.40, positive stressed LCB95 and ≥60% 30/90d consistency | Expansion |
+| Smart Money / Wallet Alpha | Wallet cohorts across Solana; minutes–hours | 25% | Strategy gate plus wallet cohort gate: ≥50 closed wallet trades, ConsistentlyProfitable, PF ≥ 1.40, positive stressed LCB95 and ≥60% 30/90d consistency | Expansion / Range |
 | Liquidity Range / Concentrated | Liquid Orca/Raydium/Meteora pools; hours–days | 30% | 300 closed OOS trades, stressed LCB95 > 0, PF ≥ 1.30, max DD ≤ 15%; net fees must exceed estimated impermanent loss before an LP adapter can be eligible | Range |
 | Momentum / HTF Breakout | Liquid SOL/major pairs; 15m–4h | 25% | 300 closed OOS trades, stressed LCB95 > 0, PF ≥ 1.30, max DD ≤ 15% | Expansion |
 | Mean Reversion / Range | Liquid pairs only; minutes–hours | 15% | 300 closed OOS trades, stressed LCB95 > 0, PF ≥ 1.30, max DD ≤ 15% | Range |
@@ -48,7 +48,7 @@ Not yet implemented or proven:
 - Full LP fee-versus-impermanent-loss simulator.
 - Production wallet clustering / coordinated-rug detection and event-backed 30/90-day cohort scorer.
 - Shared Rust portfolio allocator and durable server-side risk latch. The Python allocation boundary now requires the Rust learner's AllowValidated result, but the daemon has not yet wired that result into a persistent multi-strategy portfolio cycle.
-- VPS execution engine, unified Jupiter routing and direct venue adapters for Raydium, Orca Whirlpools, Meteora, PumpSwap, HumidiFi and BisonFi.
+- VPS LIVE execution engine, unified Jupiter routing and direct venue adapters for Raydium, Orca Whirlpools, Meteora, PumpSwap, HumidiFi and BisonFi.
 - Dynamic priority-fee / compute-budget policy and selective Jito submission based on measured incremental edge.
 - Live signing, transaction broadcast and fill reconciliation.
 
