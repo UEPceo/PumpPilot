@@ -64,7 +64,7 @@ fn persist_and_apply_market_directives(
         client.market_context(mint).unwrap_or_else(|_| unhealthy_context())
     });
     let market_fetch_ms = market_fetch_started.elapsed().as_millis();
-    let directive_persist_started = Instant::now();
+    let position_processing_started = Instant::now();
     let mut directives_written = 0usize;
 
     for (position_id, mint) in positions {
@@ -106,8 +106,8 @@ fn persist_and_apply_market_directives(
             position_id, mint, decision.regime, decision.actions, context.market_data_fresh, context.feed_healthy
         );
     }
-    let directive_persist_ms = directive_persist_started.elapsed().as_millis();
-    Ok((directives_written, market_fetch_ms, directive_persist_ms))
+    let position_processing_ms = position_processing_started.elapsed().as_millis();
+    Ok((directives_written, market_fetch_ms, position_processing_ms))
 }
 
 #[cfg(test)]
@@ -188,7 +188,7 @@ fn run() -> Result<(), String> {
             continue;
         }
         let reconcile_ms = reconcile_started.elapsed().as_millis();
-        let (directives, market_fetch_ms, directive_persist_ms) =
+        let (directives, market_fetch_ms, position_processing_ms) =
             match persist_and_apply_market_directives(&client, &account_id, &mut book, &mut runtime, market_concurrency) {
                 Ok(result) => result,
                 Err(error) => {
@@ -200,9 +200,9 @@ fn run() -> Result<(), String> {
         // Append only newly committed outcomes after the full position snapshot reconciles.
         match runtime.refresh_learner_history(&client, &account_id) {
             Ok(outcomes) => println!(
-                "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"healthy\",\"cycle\":{},\"positions\":{},\"new_closed_outcomes\":{},\"directives_persisted\":{},\"entries_frozen\":{},\"strategy_paused\":{},\"reconcile_ms\":{},\"market_context_fetch_ms\":{},\"directive_persist_ms\":{},\"cycle_ms\":{},\"market_context_concurrency\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
+                "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"healthy\",\"cycle\":{},\"positions\":{},\"new_closed_outcomes\":{},\"directives_persisted\":{},\"entries_frozen\":{},\"strategy_paused\":{},\"reconcile_ms\":{},\"market_context_fetch_ms\":{},\"position_processing_ms\":{},\"cycle_ms\":{},\"market_context_concurrency\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
                 cycles, book.positions().len(), outcomes, directives, book.risk_state().new_entries_frozen,
-                book.risk_state().strategy_paused, reconcile_ms, market_fetch_ms, directive_persist_ms,
+                book.risk_state().strategy_paused, reconcile_ms, market_fetch_ms, position_processing_ms,
                 cycle_started.elapsed().as_millis(), market_concurrency
             ),
             Err(error) => {
