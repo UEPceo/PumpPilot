@@ -396,6 +396,20 @@ mod tests {
     }
 
     #[test]
+    fn negative_dual_provider_quote_flow_with_price_weakness_triggers_distribution() {
+        let mut controller = AdaptiveController::default();
+        let mut x = healthy();
+        x.net_quote_flow_ratio_pct = Some(-45.0);
+        x.top_wallet_flow_share_pct = Some(72.0);
+        x.price_change_pct = Some(-3.0);
+        let decision = controller.evaluate(&x);
+        assert_eq!(decision.regime, MarketRegime::Distribution);
+        assert!(decision.reasons.contains(&"dual_provider_quote_flow_negative_with_price_weakness"));
+        assert!(decision.actions.contains(&PositionAction::FreezeNewEntries));
+        assert!(decision.actions.contains(&PositionAction::TightenRisk));
+    }
+
+    #[test]
     fn falling_onchain_buyer_momentum_with_price_weakness_triggers_distribution() {
         let mut c = AdaptiveController::default();
         let mut x = healthy();
