@@ -134,6 +134,7 @@ private enum class Tab { RADAR, MAP, LAB }
 private data class LabScenario(val name:String,val expected:String,val dangerous:Boolean)
 
 private data class GraphUiEvent(val from:String,val to:String,val relation:String,val signature:String,val eventIndex:Int,val providerId:String,val slot:Long,val observedAtMs:Long,val confidence:Float,val amount:Double?)
+private data class GraphMarketLink(val from:String,val to:String,val slot:Long,val reserveSol:Double?,val quoteQuorum:Boolean,val ageMs:Long?)
 
 @Composable
 fun PumpPilotScreen() {
@@ -818,9 +819,13 @@ private fun WalletMapScreen(
     var walletId by remember { mutableStateOf("") }
     var queryStatus by remember { mutableStateOf("Consulta una cartera para cargar su vecindario.") }
     var querying by remember { mutableStateOf(false) }
+    var liquidityLinks by remember { mutableStateOf(emptyList<GraphMarketLink>()) }
     val scope = rememberCoroutineScope()
-    val live = events.isNotEmpty()
-    val entityIds = remember(events) { events.flatMap { listOf(it.from,it.to) }.distinct().take(12) }
+    val live = events.isNotEmpty() || liquidityLinks.isNotEmpty()
+    val entityIds = remember(events,liquidityLinks) {
+        (events.flatMap { listOf(it.from,it.to) } + liquidityLinks.flatMap { listOf(it.from,it.to) })
+            .distinct().take(16)
+    }
 
     fun queryWallet() {
         val target = walletId.trim()
@@ -843,8 +848,24 @@ private fun WalletMapScreen(
                 }
                 val edgeArray = response.optJSONArray("edges") ?: org.json.JSONArray()
                 val snapshot = mutableListOf<GraphUiEvent>()
+                val marketLinks = mutableListOf<GraphMarketLink>()
                 for (index in 0 until edgeArray.length()) {
                     val edge = edgeArray.optJSONObject(index) ?: continue
+                    val from = edge.optString("from")
+                    val to = edge.optString("to")
+                    val liquidity = edge.optJSONObject("liquidity")
+                    if (liquidity != null) {
+                        val reserveRaw = liquidity.optString("real_quote_reserves")
+                        val reserveSol = reserveRaw.toDoubleOrNull()?.div(1_000_000_000.0)
+                        marketLinks += GraphMarketLink(
+                            from, to, liquidity.optLong("slot", 0L), reserveSol,
+                            liquidity.optBoolean("provider_quorum", false),
+                            if (liquidity.isNull("observed_at")) null else try {
+                                java.time.Instant.parse(liquidity.optString("observed_at")).toEpochMilli()
+                                    .let { (System.currentTimeMillis() - it).coerceAtLeast(0L) }
+                            } catch (_: Exception) { null },
+                        )
+                    }
                     val evidence = edge.optJSONArray("evidence")?.optJSONObject(0) ?: continue
                     val observedAt = evidence.optString("observed_at")
                     val observedMs = try {
@@ -853,13 +874,13 @@ private fun WalletMapScreen(
                         0L
                     }
                     snapshot += GraphUiEvent(
-                        edge.getString("from"), edge.getString("to"),
-                        edge.getString("relation"), evidence.getString("signature"),
+                        from, to, edge.getString("relation"), evidence.getString("signature"),
                         evidence.optInt("event_index", 0), evidence.getString("provider_id"),
                         evidence.optLong("slot", 0L), observedMs,
                         evidence.optDouble("confidence", 0.0).toFloat(), null,
                     )
                 }
+                liquidityLinks = marketLinks
                 val cursor = response.optLong("stream_cursor", 0L).coerceAtLeast(0L)
                 onSnapshot(snapshot, cursor)
                 queryStatus = "Vecindario cargado · " + snapshot.size + " evidencias · cursor " + cursor
@@ -885,7 +906,15 @@ private fun WalletMapScreen(
             Text(if(querying) "CONSULTANDO…" else "CONSULTAR GRAFO")
         }
         Text(queryStatus, color=Muted, fontSize=12.sp)
-        Text(if(live) entityIds.size.toString()+" entidades · "+events.size+" relaciones en memoria" else "Sin relaciones cargadas.", color=Muted, fontSize=12.sp)
+        Text(if(live) entityIds.size.toString()+" entidades · "+events.size+" relaciones · "+liquidityLinks.size+" pools con liquidez" else "Sin relaciones cargadas.", color=Muted, fontSize=12.sp)
+        liquidityLinks.forEach { link ->
+            Text(
+                (link.from.take(7)+" → pool "+link.to.take(7))+
+                    (link.reserveSol?.let { " · reserva real "+String.format("%.4f",it)+" SOL" } ?: " · reservas no disponibles")+
+                    if(link.quoteQuorum) " · quorum RPC" else " · sin quorum",
+                color=Muted,fontSize=11.sp,
+            )
+        }
     }
     if(live) {
         Canvas(Modifier.fillMaxWidth().height(300.dp).background(Panel, RoundedCornerShape(14.dp))) {
@@ -894,6 +923,10 @@ private fun WalletMapScreen(
             val positions=entityIds.mapIndexed { i,_ ->
                 val angle=(2.0*Math.PI*i/entityIds.size)-Math.PI/2.0
                 androidx.compose.ui.geometry.Offset(center.x+radius*kotlin.math.cos(angle).toFloat(),center.y+radius*kotlin.math.sin(angle).toFloat())
+            }
+            liquidityLinks.forEach { edge ->
+                val a=entityIds.indexOf(edge.from); val b=entityIds.indexOf(edge.to)
+                if(a>=0 && b>=0) drawLine(Good.copy(alpha=.9f),positions[a],positions[b],strokeWidth=4.dp.toPx())
             }
             events.takeLast(120).forEach { edge ->
                 val a=entityIds.indexOf(edge.from); val b=entityIds.indexOf(edge.to)
