@@ -12,6 +12,9 @@ pub enum AdaptiveScenario {
     StaleSellQuote,
     RecoveryAfterTransientShock,
     MalformedObservation,
+    OnchainCreatorSale,
+    OnchainSellerDominance,
+    OnchainQuorumLoss,
 }
 
 impl AdaptiveScenario {
@@ -19,6 +22,7 @@ impl AdaptiveScenario {
         Self::HealthyHold, Self::PersistentDistribution, Self::CriticalLiquidityShock,
         Self::FeedLoss, Self::VolatilitySpike, Self::PoorStrategyExpectancy,
         Self::StaleSellQuote, Self::RecoveryAfterTransientShock, Self::MalformedObservation,
+        Self::OnchainCreatorSale, Self::OnchainSellerDominance, Self::OnchainQuorumLoss,
     ];
 
     pub fn name(self) -> &'static str {
@@ -32,6 +36,9 @@ impl AdaptiveScenario {
             Self::StaleSellQuote => "adaptive_stale_sell_quote",
             Self::RecoveryAfterTransientShock => "adaptive_recovery_after_transient_shock",
             Self::MalformedObservation => "adaptive_malformed_observation",
+            Self::OnchainCreatorSale => "adaptive_onchain_creator_sale",
+            Self::OnchainSellerDominance => "adaptive_onchain_seller_dominance",
+            Self::OnchainQuorumLoss => "adaptive_onchain_quorum_loss",
         }
     }
 }
@@ -144,6 +151,32 @@ pub fn run_scenario(scenario: AdaptiveScenario) -> AdaptiveLabResult {
             let d = controller.evaluate(&x);
             let ok = d.regime == MarketRegime::Unknown
                 && d.actions.contains(&PositionAction::FreezeNewEntries);
+            decisions.push(d); ok
+        }
+        AdaptiveScenario::OnchainCreatorSale => {
+            x.creator_sold_60s = Some(true);
+            let d = controller.evaluate(&x);
+            let ok = d.actions.contains(&PositionAction::ExitReview)
+                && d.actions.contains(&PositionAction::FreezeNewEntries)
+                && d.reasons.contains(&"creator_wallet_selling_detected");
+            decisions.push(d); ok
+        }
+        AdaptiveScenario::OnchainSellerDominance => {
+            x.unique_buyers_30s = 2;
+            x.unique_sellers_30s = 7;
+            decisions.push(controller.evaluate(&x));
+            let d = controller.evaluate(&x);
+            let ok = d.regime == MarketRegime::Distribution
+                && d.actions.contains(&PositionAction::ReduceExposure { basis_points: 2_500 });
+            decisions.push(d); ok
+        }
+        AdaptiveScenario::OnchainQuorumLoss => {
+            x.provider_agreement_coverage_pct = Some(75.0);
+            let d = controller.evaluate(&x);
+            let ok = d.regime == MarketRegime::Unknown
+                && d.actions.contains(&PositionAction::FreezeNewEntries)
+                && d.actions.contains(&PositionAction::Hold)
+                && !d.actions.contains(&PositionAction::ExitReview);
             decisions.push(d); ok
         }
     };
