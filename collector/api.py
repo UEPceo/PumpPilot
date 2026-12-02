@@ -425,6 +425,47 @@ async def internal_market_context(request: web.Request) -> web.Response:
             """SELECT connected,integrity_blocked,last_heartbeat_at
                FROM collector_feeds WHERE enabled=TRUE"""
         )
+        onchain = await conn.fetchrow(
+            """WITH event_rows AS (
+                 SELECT e.relation,e.actor_wallet,e.observed_at,
+                        COALESCE(src.matching_provider_count,0) AS matching_provider_count
+                 FROM collector_decoded_events e
+                 LEFT JOIN LATERAL (
+                   SELECT COUNT(DISTINCT s.provider_id) FILTER (
+                     WHERE s.slot=e.slot AND s.mint=e.mint
+                       AND s.actor_wallet=e.actor_wallet AND s.relation=e.relation
+                       AND s.instruction_name=e.instruction_name
+                   ) AS matching_provider_count
+                   FROM collector_decoded_event_sources s
+                   WHERE s.signature=e.signature AND s.event_index=e.event_index
+                     AND s.program_id=e.program_id
+                 ) src ON TRUE
+                 WHERE e.mint=$1 AND e.observed_at >= now()-interval '5 minutes'
+                   AND e.observed_at <= now()
+               ), creator AS (
+                 SELECT creator FROM token_launches WHERE mint=$1
+               )
+               SELECT COUNT(*) AS event_count_5m,
+                      COUNT(DISTINCT actor_wallet) FILTER (
+                        WHERE relation='bought' AND observed_at >= now()-interval '30 seconds'
+                      ) AS unique_buyers_30s,
+                      COUNT(DISTINCT actor_wallet) FILTER (
+                        WHERE relation='sold' AND observed_at >= now()-interval '30 seconds'
+                      ) AS unique_sellers_30s,
+                      COUNT(DISTINCT actor_wallet) FILTER (WHERE relation='bought') AS unique_buyers_5m,
+                      COUNT(DISTINCT actor_wallet) FILTER (WHERE relation='sold') AS unique_sellers_5m,
+                      CASE WHEN (SELECT creator FROM creator) IS NULL THEN NULL
+                           ELSE COALESCE(BOOL_OR(
+                             relation='sold' AND actor_wallet=(SELECT creator FROM creator)
+                             AND observed_at >= now()-interval '60 seconds'
+                           ),FALSE) END AS creator_sold_60s,
+                      CASE WHEN COUNT(*)=0 THEN NULL
+                           ELSE COUNT(*) FILTER (WHERE matching_provider_count>=2)*100.0/COUNT(*)
+                      END AS provider_agreement_coverage_pct,
+                      MAX(observed_at) AS latest_event_at
+               FROM event_rows""",
+            mint,
+        )
     now = datetime.now(timezone.utc)
     current = rows[0] if rows else None
     previous = rows[1] if len(rows) > 1 else None
@@ -455,6 +496,12 @@ async def internal_market_context(request: web.Request) -> web.Response:
         and (now-row["last_heartbeat_at"]).total_seconds() <= 30
         for row in feeds
     )
+    latest_onchain_event = onchain["latest_event_at"]
+    onchain_evidence_fresh = (
+        latest_onchain_event is not None
+        and (now-latest_onchain_event).total_seconds() <= 120
+        and onchain["provider_agreement_coverage_pct"] is not None
+    )
     return web.json_response({
         "mint": mint, "source": "dexscreener",
         "pair_address": current["pair_address"] if current else None,
@@ -468,6 +515,17 @@ async def internal_market_context(request: web.Request) -> web.Response:
         "previous_liquidity_usd": previous["liquidity_usd"] if previous else None,
         "price_change_pct": price_change_pct,
         "liquidity_drop_pct": liquidity_drop_pct,
+        "onchain_evidence_fresh": onchain_evidence_fresh,
+        "onchain_event_count_5m": int(onchain["event_count_5m"] or 0),
+        "onchain_unique_buyers_30s": int(onchain["unique_buyers_30s"] or 0),
+        "onchain_unique_sellers_30s": int(onchain["unique_sellers_30s"] or 0),
+        "onchain_unique_buyers_5m": int(onchain["unique_buyers_5m"] or 0),
+        "onchain_unique_sellers_5m": int(onchain["unique_sellers_5m"] or 0),
+        "onchain_creator_sold_60s": onchain["creator_sold_60s"],
+        "onchain_provider_agreement_coverage_pct": (
+            float(onchain["provider_agreement_coverage_pct"])
+            if onchain["provider_agreement_coverage_pct"] is not None else None
+        ),
         "sell_quote_fresh": False,
         "limitations": {"single_market_context_source": True, "ohlcv_available": False,
             "on_chain_reserves_available": False, "size_specific_sell_quote_available": False,
