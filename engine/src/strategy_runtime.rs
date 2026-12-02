@@ -68,8 +68,8 @@ pub fn apply_onchain_flow_gate(
         && evidence.provider_coverage_pct == Some(100.0)
         && evidence.net_flow_ratio_pct.map(|v| v.is_finite() && (-100.0..=100.0).contains(&v)).unwrap_or(false)
         && evidence.top_wallet_share_pct.map(|v| v.is_finite() && (0.0..=100.0).contains(&v)).unwrap_or(false)
-        && evidence.buyer_change_pct.map(|v| v.is_finite() && (-100.0..=1000.0).contains(&v)).unwrap_or(false)
-        && evidence.price_change_pct.map(|v| v.is_finite() && (-100.0..=1000.0).contains(&v)).unwrap_or(false);
+        && evidence.buyer_change_pct.map(|v| v.is_finite() && (-100.0..=1000.0).contains(&v)).unwrap_or(true)
+        && evidence.price_change_pct.map(|v| v.is_finite() && (-100.0..=1000.0).contains(&v)).unwrap_or(true);
     if !valid {
         decision.action = EntryAction::Watch;
         decision.estimated_position_sol = 0.0;
@@ -438,6 +438,19 @@ mod tests {
         assert_eq!(decision.action, EntryAction::Reject);
         assert_eq!(decision.estimated_position_sol, 0.0);
         assert!(decision.reasons.contains(&"onchain_quote_flow_distribution_blocks_entry"));
+    }
+
+    #[test]
+    fn creator_sale_blocks_candidate_even_when_aggregate_flow_is_positive() {
+        let evidence = OnchainFlowEvidence {
+            age_ms: 1_000, provider_coverage_pct: Some(100.0), event_count_5m: 12,
+            unique_buyers_30s: 8, unique_sellers_30s: 2,
+            net_flow_ratio_pct: Some(40.0), top_wallet_share_pct: Some(25.0),
+            buyer_change_pct: Some(25.0), creator_sold_60s: Some(true), price_change_pct: Some(4.0),
+        };
+        let decision = apply_onchain_flow_gate(paper_decision(), &evidence);
+        assert_eq!(decision.action, EntryAction::Reject);
+        assert!(decision.reasons.contains(&"onchain_creator_sale_blocks_entry"));
     }
 
     #[test]
