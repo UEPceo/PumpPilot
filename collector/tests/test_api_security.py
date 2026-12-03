@@ -49,6 +49,10 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(reconcile_wallet_balance_observations(stale)["status"], "provider_disagreement")
         single = [same[0], {"provider_id": "independent", "ok": False, "reason": "timeout"}]
         self.assertIsNone(reconcile_wallet_balance_observations(single)["sol_balance"])
+        duplicate = [same[0], {**same[1], "provider_id": "helius"}]
+        self.assertEqual(reconcile_wallet_balance_observations(duplicate)["status"], "provider_configuration_invalid")
+        same_host = [same[0], {**same[1], "endpoint_host": "mainnet.helius-rpc.com"}]
+        self.assertEqual(reconcile_wallet_balance_observations(same_host)["status"], "provider_configuration_invalid")
 
     def test_scoped_token_round_trip(self):
         token = issue_access_token(self.secret, "device-1", "session-1",
