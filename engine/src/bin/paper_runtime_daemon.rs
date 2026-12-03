@@ -136,7 +136,14 @@ fn candidate_objects(body: &str) -> Result<Vec<&str>, String> {
 fn process_candidate_preselection(
     client: &PaperLedgerClient, account_id: &str, runtime: &AdaptiveNetEdgeRuntime,
 ) -> Result<usize, String> {
-    let body = client.candidate_queue(100).map_err(|e| format!("candidate_queue_fetch:{e}"))?;
+    let candidate_batch_size: usize = env::var("PAPER_CANDIDATE_BATCH_SIZE")
+        .unwrap_or_else(|_| "20".into()).parse()
+        .map_err(|_| "invalid_candidate_batch_size")?;
+    if !(1..=50).contains(&candidate_batch_size) {
+        return Err("candidate_batch_size_must_be_1_to_50".into());
+    }
+    let body = client.candidate_queue(candidate_batch_size)
+        .map_err(|e| format!("candidate_queue_fetch:{e}"))?;
     if !body.contains("\"entry_authorization_supported\":false") {
         return Err("candidate_queue_authorization_contract_violation".into());
     }
