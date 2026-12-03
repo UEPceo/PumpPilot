@@ -86,6 +86,9 @@ jobs:
           assert urlparse(os.environ["SOLANA_PROVIDER_A_WS"]).hostname != "solana-rpc.publicnode.com"
           print("Helius and PublicNode are configured on distinct RPC hosts.")
           PY
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Rust StrategyInput/PAPER observer
+        run: cargo build --release --manifest-path engine/Cargo.toml --bin paper_runtime_daemon
       - name: Apply database migrations
         run: python -m collector.migrate
       - name: Run real on-chain observation window
@@ -159,9 +162,6 @@ jobs:
           printf 'PUMPPILOT_JWT_SECRET=%s\n' "$jwt_secret" >> "$GITHUB_ENV"
           printf 'PUMPPILOT_INTERNAL_PAPER_SECRET=%s\n' "$paper_secret" >> "$GITHUB_ENV"
           unset jwt_secret paper_secret
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build Rust StrategyInput/PAPER observer
-        run: cargo build --release --manifest-path engine/Cargo.toml --bin paper_runtime_daemon
       - name: Resolve persistent research-only PAPER account
         id: paper-account
         shell: bash
