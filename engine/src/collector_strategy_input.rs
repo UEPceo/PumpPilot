@@ -102,10 +102,21 @@ impl<'a> JsonParser<'a> {
                         b'u' => {
                             let digits = self.bytes.get(self.cursor..self.cursor + 4).ok_or(())?;
                             let hex = std::str::from_utf8(digits).map_err(|_| ())?;
-                            let code = u32::from_str_radix(hex, 16).map_err(|_| ())?;
-                            let character = char::from_u32(code).ok_or(())?;
-                            out.push(character);
+                            let mut code = u32::from_str_radix(hex, 16).map_err(|_| ())?;
                             self.cursor += 4;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.bytes.get(self.cursor..self.cursor + 2) != Some(b"\\u") { return Err(()); }
+                                self.cursor += 2;
+                                let low_digits = self.bytes.get(self.cursor..self.cursor + 4).ok_or(())?;
+                                let low_hex = std::str::from_utf8(low_digits).map_err(|_| ())?;
+                                let low = u32::from_str_radix(low_hex, 16).map_err(|_| ())?;
+                                if !(0xDC00..=0xDFFF).contains(&low) { return Err(()); }
+                                self.cursor += 4;
+                                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return Err(());
+                            }
+                            out.push(char::from_u32(code).ok_or(())?);
                         }
                         _ => return Err(()),
                     }
