@@ -112,7 +112,7 @@ async def _confirm_finalized(rpc: SolanaDevnetRpc, signature: str) -> dict[str, 
     raise DevnetSmokeError("devnet_finality_timeout")
 
 
-def _validate_transaction_result(info: dict[str, Any], fee_quote: int, signature: str) -> int:
+def _validate_transaction_result(info: dict[str, Any], fee_quote: int, signature: str, expected_public_key: str) -> int:
     meta = info.get("meta") if isinstance(info, dict) else None
     transaction = info.get("transaction") if isinstance(info, dict) else None
     if not isinstance(meta, dict) or not isinstance(transaction, dict):
@@ -130,11 +130,14 @@ def _validate_transaction_result(info: dict[str, Any], fee_quote: int, signature
         raise DevnetSmokeError("devnet_payer_balance_delta_mismatch")
     message = transaction.get("message") or {}
     account_keys = message.get("accountKeys")
+    signatures = transaction.get("signatures")
     if not isinstance(account_keys, list) or not account_keys:
         raise DevnetSmokeError("devnet_transaction_account_keys_missing")
     payer = account_keys[0].get("pubkey") if isinstance(account_keys[0], dict) else account_keys[0]
-    if not isinstance(payer, str):
-        raise DevnetSmokeError("devnet_transaction_payer_missing")
+    if payer != expected_public_key:
+        raise DevnetSmokeError("devnet_transaction_payer_binding_mismatch")
+    if not isinstance(signatures, list) or not signatures or signatures[0] != signature:
+        raise DevnetSmokeError("devnet_transaction_signature_reconciliation_mismatch")
     return actual_fee
 
 
@@ -214,7 +217,7 @@ async def run_turnkey_devnet_smoke(expected_account_id: str, expected_public_key
                 "maxSupportedTransactionVersion": 0,
             }],
         )
-        actual_fee = _validate_transaction_result(transaction_info, fee_quote, signature)
+        actual_fee = _validate_transaction_result(transaction_info, fee_quote, signature, expected_public_key)
         balance_after = int((await rpc.call(
             "getBalance", [expected_public_key, {"commitment": "finalized"}],
         ))["value"])
