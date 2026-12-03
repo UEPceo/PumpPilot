@@ -99,10 +99,33 @@ jobs:
           cache: gradle
       - uses: android-actions/setup-android@v3
         with:
-          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018'
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+      - name: Install Android NDK with bounded retry
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager_bin="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort | tail -n 1)"
+          if [ -z "$sdkmanager_bin" ]; then
+            echo "::error::Android sdkmanager was not found"
+            exit 1
+          fi
+          installed=false
+          for attempt in 1 2 3; do
+            rm -rf "$ANDROID_HOME/ndk/27.2.12479018"
+            if yes | "$sdkmanager_bin" --install "ndk;27.2.12479018"; then
+              installed=true
+              break
+            fi
+            echo "NDK install attempt $attempt failed; retrying after cleanup."
+            sleep $((attempt * 10))
+          done
+          if [ "$installed" != true ]; then
+            echo "::error::Could not install Android NDK 27.2.12479018 after three attempts"
+            exit 1
+          fi
       - name: Configure Android NDK
         run: echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> $GITHUB_ENV
       - uses: dtolnay/rust-toolchain@stable
