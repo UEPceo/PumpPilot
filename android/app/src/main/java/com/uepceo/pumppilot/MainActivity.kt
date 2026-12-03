@@ -122,6 +122,30 @@ private class AssistantChatClient(
     }
 }
 
+private class WalletOverviewClient(
+    private val apiBaseUrl: String,
+    private val client: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS).readTimeout(8, TimeUnit.SECONDS).build(),
+) {
+    fun fetch(token: String): JSONObject {
+        if (!apiBaseUrl.startsWith("https://") || apiBaseUrl.contains(".invalid"))
+            throw IllegalStateException("Backend HTTPS no configurado.")
+        val request = Request.Builder()
+            .url(apiBaseUrl.trimEnd('/') + "/v1/wallet/overview")
+            .header("Authorization", "Bearer " + token)
+            .get().build()
+        client.newCall(request).execute().use { response ->
+            val raw = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                val reason = runCatching { JSONObject(raw).optString("message") }.getOrNull()
+                    ?.takeIf { it.isNotBlank() } ?: "Cartera no disponible (" + response.code + ")."
+                throw IllegalStateException(reason)
+            }
+            return JSONObject(raw)
+        }
+    }
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -129,7 +153,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class Tab { RADAR, MAP, LAB }
+private enum class Tab { RADAR, MAP, WALLET, LAB }
 
 private data class LabScenario(val name:String,val expected:String,val dangerous:Boolean)
 
@@ -173,6 +197,14 @@ fun PumpPilotScreen() {
     var pumpfunReadAt by remember { mutableStateOf("") }
     var turnkeyWalletStatus by remember { mutableStateOf("Turnkey sin configurar") }
     var turnkeyWalletLabel by remember { mutableStateOf("") }
+    var brainEvidenceSummary by remember { mutableStateOf("Evidencia Neon: esperando consulta") }
+    val walletClient = remember { WalletOverviewClient(BuildConfig.PUMPPILOT_API_URL) }
+    var walletOverview by remember { mutableStateOf<JSONObject?>(null) }
+    var walletLoading by remember { mutableStateOf(false) }
+    var walletLoaded by remember { mutableStateOf(false) }
+    var walletError by remember { mutableStateOf<String?>(null) }
+    var withdrawalAmount by remember { mutableStateOf("") }
+    var withdrawalDestination by remember { mutableStateOf("") }
 
     LaunchedEffect(accessToken) {
         val token = accessToken
@@ -211,6 +243,21 @@ fun PumpPilotScreen() {
                         "En espera de evidencias: " + candidates.optInt("awaiting_evidence") +
                         " · Pendientes del motor: " + candidates.optInt("awaiting_engine_input") +
                         " · Bloqueados por riesgo: " + candidates.optInt("blocked")
+                    val evidence = telemetry.optJSONObject("evidence_inventory")
+                    brainEvidenceSummary = if (evidence == null) {
+                        "Evidencia Neon: inventario no disponible"
+                    } else {
+                        val missing = evidence.optJSONArray("missing_sources")
+                        val missingText = if (missing == null || missing.length() == 0) "sin faltantes declarados" else
+                            (0 until missing.length()).joinToString(", ") { missing.optString(it) }
+                        "24 h · raw " + evidence.optLong("raw_notifications_24h") +
+                            " · decodificados " + evidence.optLong("decoded_events_24h") +
+                            " · mercado " + evidence.optLong("market_snapshots_24h") +
+                            " · velas " + evidence.optLong("ohlcv_candles_24h") +
+                            " · grafo " + evidence.optLong("wallet_graph_evidence_24h") +
+                            " · flujos " + evidence.optLong("capital_flows_24h") +
+                            " · faltan: " + missingText
+                    }
                     val decisions = telemetry.optJSONArray("recent_decisions")
                     val items = mutableListOf<String>()
                     if (decisions != null) {
@@ -259,7 +306,7 @@ fun PumpPilotScreen() {
                 } catch (_: Exception) {
                     brainHealth = "Telemetría no disponible"
                 }
-                kotlinx.coroutines.delay(5000)
+                kotlinx.coroutines.delay(60_000)
             }
         }
     }
@@ -329,6 +376,30 @@ fun PumpPilotScreen() {
         }
     }
 
+    fun refreshWallet() {
+        val token = accessToken
+        if (token.isNullOrBlank() || walletLoading) return
+        walletLoading = true
+        walletError = null
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { walletClient.fetch(token) }
+                walletOverview = result
+                walletLoaded = true
+            } catch (error: Exception) {
+                walletError = error.message ?: "No se pudo consultar la cartera."
+            } finally {
+                walletLoading = false
+            }
+        }
+    }
+
+    LaunchedEffect(tab, accessToken) {
+        if (tab == Tab.WALLET && !accessToken.isNullOrBlank() && !walletLoaded && !walletLoading) {
+            refreshWallet()
+        }
+    }
+
     fun revokeDevice() {
         scope.launch {
             try {
@@ -346,6 +417,8 @@ fun PumpPilotScreen() {
                 labSessionId = null
                 labRelayStatus = "Telemetría detenida por revocación del dispositivo."
                 accessToken = null
+                walletOverview = null
+                walletLoaded = false
                 repository.disconnect()
                 running = false
                 connected = false
@@ -597,6 +670,7 @@ fun PumpPilotScreen() {
             NavigationBar(containerColor=Panel) {
                 NavigationBarItem(selected=tab==Tab.RADAR,onClick={tab=Tab.RADAR},icon={},label={Text("Inicio")})
                 NavigationBarItem(selected=tab==Tab.MAP,onClick={tab=Tab.MAP},icon={},label={Text("On-chain")})
+                NavigationBarItem(selected=tab==Tab.WALLET,onClick={tab=Tab.WALLET},icon={},label={Text("Wallet")})
             }
         }) { padding ->
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(padding).padding(horizontal=16.dp, vertical=12.dp), verticalArrangement=Arrangement.spacedBy(12.dp)) {
@@ -615,6 +689,21 @@ fun PumpPilotScreen() {
                         graphCursor = cursor
                         events.forEach { addGraphEvent(it) }
                     }
+                    Tab.WALLET -> WalletScreen(
+                        overview = walletOverview,
+                        loading = walletLoading,
+                        error = walletError,
+                        hasSession = accessToken != null,
+                        amount = withdrawalAmount,
+                        destination = withdrawalDestination,
+                        onAmountChange = { withdrawalAmount = it },
+                        onDestinationChange = { withdrawalDestination = it },
+                        onRefresh = { refreshWallet() },
+                        onCopyAddress = { address ->
+                            val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("PumpPilot wallet", address))
+                        },
+                    )
                     Tab.LAB -> Unit
                 }
                 BrainConsole(
@@ -641,6 +730,7 @@ fun PumpPilotScreen() {
                     pumpfunReadAt = pumpfunReadAt,
                     turnkeyWalletStatus = turnkeyWalletStatus,
                     turnkeyWalletLabel = turnkeyWalletLabel,
+                    evidenceSummary = brainEvidenceSummary,
                 )
             }
         }
@@ -672,6 +762,7 @@ private fun BrainConsole(
     pumpfunReadAt: String,
     turnkeyWalletStatus: String,
     turnkeyWalletLabel: String,
+    evidenceSummary: String,
 ) {
     PanelCard {
         Row(
@@ -696,6 +787,8 @@ private fun BrainConsole(
             if(entriesFrozen) Text("CIRCUITO DE SEGURIDAD: nuevas entradas congeladas", color=Danger, fontSize=12.sp)
             if(healthReason.isNotBlank()) Text(healthReason, color=Muted, fontSize=11.sp)
             Text(candidateSummary, color=Muted, fontSize=12.sp)
+            Text("NEON · EVIDENCIA DEL CEREBRO", color=Cyan, style=MaterialTheme.typography.labelSmall)
+            Text(evidenceSummary, color=Muted, fontSize=11.sp)
             Text(calibrationSummary, color=if(calibrationSummary.contains("completada")) Good else Danger, fontSize=12.sp)
             Text("PUMP.FUN · SOLO LECTURA", color=Cyan, style=MaterialTheme.typography.labelSmall)
             Text(pumpfunReadStatus + if(pumpfunReadAt.isNotBlank()) " · " + pumpfunReadAt else "", color=Muted, fontSize=12.sp)
@@ -808,6 +901,93 @@ private fun RadarScreen(
     PanelCard {
         Text("EVENTOS RECIENTES", style=MaterialTheme.typography.titleMedium)
         Text("El grafo solo incorpora instrucciones decodificadas de transacciones confirmadas.", color=Muted)
+    }
+}
+
+@Composable
+private fun WalletScreen(
+    overview: JSONObject?,
+    loading: Boolean,
+    error: String?,
+    hasSession: Boolean,
+    amount: String,
+    destination: String,
+    onAmountChange: (String) -> Unit,
+    onDestinationChange: (String) -> Unit,
+    onRefresh: () -> Unit,
+    onCopyAddress: (String) -> Unit,
+) {
+    val address = overview?.optString("deposit_address")?.takeIf { it.isNotBlank() && it != "null" }
+    val balanceVerified = overview?.optBoolean("balance_verified", false) == true
+    val balanceStatus = overview?.optString("balance_status", "unavailable") ?: "unavailable"
+    PanelCard {
+        Text("BILLETERA OPERATIVA · TURNKEY", color=Cyan, style=MaterialTheme.typography.titleMedium)
+        Text(
+            when {
+                !hasSession -> "Vincula primero el dispositivo para consultar la cartera."
+                loading -> "Consultando Turnkey y dos RPC independientes…"
+                error != null -> error
+                overview == null -> "Pulsa actualizar para consultar la cartera."
+                overview.optString("wallet_status") != "connected" -> "Turnkey: " + overview.optString("wallet_status")
+                else -> "Wallet verificada · Solana Mainnet"
+            },
+            color=if(error!=null) Danger else Muted,
+            fontSize=12.sp,
+        )
+        if (address != null) {
+            Text("DIRECCIÓN DE DEPÓSITO", color=Muted, style=MaterialTheme.typography.labelSmall)
+            Text(address, color=Color.White, fontSize=12.sp)
+            Button(onClick={onCopyAddress(address)}, modifier=Modifier.fillMaxWidth()) {
+                Text("COPIAR DIRECCIÓN")
+            }
+            Text("Envía únicamente SOL a esta dirección y selecciona la red Solana (Mainnet). No envíes activos de otras redes.", color=Muted, fontSize=11.sp)
+        } else {
+            Text("La dirección no se muestra hasta verificar la cuenta Turnkey y su asociación con PumpPilot.", color=Muted, fontSize=12.sp)
+        }
+        if (balanceVerified) {
+            Text("SALDO CONFIRMADO POR QUÓRUM RPC", color=Cyan, style=MaterialTheme.typography.labelSmall)
+            Text(String.format(java.util.Locale.US, "%.9f SOL", overview?.optDouble("sol_balance", 0.0) ?: 0.0),
+                color=Good, style=MaterialTheme.typography.headlineMedium)
+            Text("Slot confirmado: " + overview?.optLong("slot"), color=Muted, fontSize=11.sp)
+        } else {
+            Text(
+                if(balanceStatus=="provider_disagreement") "Saldo oculto: los dos proveedores RPC no coinciden."
+                else "Saldo no verificado por dos proveedores RPC independientes.",
+                color=Danger, fontSize=12.sp,
+            )
+        }
+        overview?.optJSONArray("providers")?.let { providers ->
+            for (index in 0 until providers.length()) {
+                val item = providers.optJSONObject(index) ?: continue
+                Text(item.optString("provider_id") + " · " + item.optString("status") +
+                    if(item.has("slot")) " · slot " + item.optLong("slot") else "",
+                    color=Muted, fontSize=11.sp)
+            }
+        }
+        OutlinedButton(onClick=onRefresh, enabled=hasSession && !loading, modifier=Modifier.fillMaxWidth()) {
+            Text(if(loading) "CONSULTANDO…" else "ACTUALIZAR SALDO")
+        }
+    }
+    PanelCard {
+        Text("RETIRAR SOL", color=Cyan, style=MaterialTheme.typography.titleMedium)
+        Text("La interfaz queda preparada, pero la retirada está bloqueada: el firmante de transacciones y la conciliación de retiradas aún no están implementados. No se enviará ninguna operación.", color=Muted, fontSize=12.sp)
+        OutlinedTextField(
+            value=amount, onValueChange=onAmountChange, modifier=Modifier.fillMaxWidth(),
+            singleLine=true, label={Text("Cantidad en SOL")}, enabled=false,
+        )
+        OutlinedTextField(
+            value=destination, onValueChange=onDestinationChange, modifier=Modifier.fillMaxWidth(),
+            singleLine=true, label={Text("Dirección de destino")}, enabled=false,
+        )
+        Button(onClick={}, enabled=false, modifier=Modifier.fillMaxWidth()) {
+            Text("RETIRADAS DESHABILITADAS")
+        }
+        Text("La activación requerirá límites de importe, simulación, allowlist, firma Turnkey y verificación finalizada en ambos RPC.", color=Danger, fontSize=11.sp)
+    }
+    PanelCard {
+        Text("SEGURIDAD DE CUSTODIA", color=Cyan, style=MaterialTheme.typography.labelMedium)
+        Text("La clave privada permanece en Turnkey. Neon almacena evidencias y metadatos públicos, nunca frases de recuperación, claves privadas ni tokens de firma.", color=Muted, fontSize=12.sp)
+        Text("La cartera del bot es independiente de tu wallet personal.", color=Muted, fontSize=12.sp)
     }
 }
 
