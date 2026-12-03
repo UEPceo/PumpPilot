@@ -180,32 +180,6 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 "launch-signature-" + mint, b58encode(bytes([4] * 32)), mint, provider, now,
             )
             await conn.execute(
-                """INSERT INTO wallet_graph_nodes
-                   (entity_id,entity_kind,first_seen_at,last_seen_at)
-                   VALUES($1,'token',$2,$2),($3,'wallet',$2,$2)""",
-                mint, now, wallet,
-            )
-            edge_id = await conn.fetchval(
-                """INSERT INTO wallet_graph_edges
-                   (from_entity_id,to_entity_id,relation,first_seen_at,last_seen_at,event_count,confidence)
-                   VALUES($1,$2,'bought',$3,$3,1,0.9) RETURNING id""",
-                mint, wallet, now,
-            )
-            await conn.execute(
-                """INSERT INTO wallet_graph_evidence
-                   (edge_id,provider_id,signature,slot,event_index,observed_at,confidence)
-                   VALUES($1,$2,$3,100,0,$4,0.9)""",
-                edge_id, provider_a, signature, now,
-            )
-            await conn.executemany(
-                """INSERT INTO collector_decoded_event_sources
-                   (signature,slot,event_index,program_id,provider_id,instruction_name,
-                    relation,actor_wallet,mint,decoder_version,observed_at,account_map)
-                   VALUES($1,100,0,$2,$3,'buy','bought',$4,$5,'test-decoder',$6,'{}'::jsonb)""",
-                [(signature, program, provider_a, wallet, mint, now),
-                 (signature, program, provider_b, wallet, mint, now)],
-            )
-            await conn.execute(
                 """INSERT INTO collector_market_snapshots
                    (token_mint,pair_address,target_is_base,price_usd,liquidity_usd,
                     observed_at,raw_payload)
@@ -290,6 +264,32 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                    (mint,creator,created_slot,created_at,program_id,decoder_version,completeness)
                    VALUES($1,$2,100,$3,'test-program','integration-test','partial')""",
                 mint, creator, now,
+            )
+            await conn.execute(
+                """INSERT INTO wallet_graph_nodes
+                   (entity_id,entity_kind,first_seen_at,last_seen_at)
+                   VALUES($1,'token',$2,$2),($3,'wallet',$2,$2)""",
+                mint, now, wallet,
+            )
+            edge_id = await conn.fetchval(
+                """INSERT INTO wallet_graph_edges
+                   (from_entity_id,to_entity_id,relation,first_seen_at,last_seen_at,event_count,confidence)
+                   VALUES($1,$2,'bought',$3,$3,1,0.9) RETURNING id""",
+                mint, wallet, now,
+            )
+            await conn.execute(
+                """INSERT INTO wallet_graph_evidence
+                   (edge_id,provider_id,signature,slot,event_index,observed_at,confidence)
+                   VALUES($1,$2,$3,100,0,$4,0.9)""",
+                edge_id, provider_a, signature, now,
+            )
+            await conn.executemany(
+                """INSERT INTO collector_decoded_event_sources
+                   (signature,slot,event_index,program_id,provider_id,instruction_name,
+                    relation,actor_wallet,mint,decoder_version,observed_at,account_map)
+                   VALUES($1,100,0,$2,$3,'buy','bought',$4,$5,'test-decoder',$6,'{}'::jsonb)""",
+                [(signature, program, provider_a, wallet, mint, now),
+                 (signature, program, provider_b, wallet, mint, now)],
             )
             await conn.execute(
                 """INSERT INTO collector_market_snapshots
