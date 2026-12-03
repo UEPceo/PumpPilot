@@ -68,17 +68,17 @@ class DecoderTests(unittest.TestCase):
         definition = next(v for v in self.registry.values()
                           if v["program_id"] == program and v["name"] == "buy_v2")
         keys = [f"pump-{i}" for i in range(len(definition["accounts"]))]
-        keys[1] = "UserWallet111111111111111111111111111111"
-        keys[2] = "BaseTokenMint11111111111111111111111111111"
-        keys[3] = "So11111111111111111111111111111111111111112"
+        keys[1] = "BaseTokenMint11111111111111111111111111111"
+        keys[2] = "So11111111111111111111111111111111111111112"
+        keys[13] = "UserWallet111111111111111111111111111111"
         ix = {"programId": program, "accounts": keys,
               "data": b58encode(bytes(definition["discriminator"]))}
         tx = {"result": {"transaction": {"message": {"accountKeys": keys, "instructions": [ix]}},
                          "meta": {"err": None}}}
         event = decode_transaction(tx, self.registry)[0]
-        self.assertEqual(event["actor_wallet"], keys[1])
-        self.assertEqual(event["mint"], keys[2])
-        self.assertEqual(event["quote_mint"], keys[3])
+        self.assertEqual(event["actor_wallet"], keys[13])
+        self.assertEqual(event["mint"], keys[1])
+        self.assertEqual(event["quote_mint"], keys[2])
 
     def test_decodes_pumpswap_v2_sell_account_roles(self):
         program = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
