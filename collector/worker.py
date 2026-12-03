@@ -37,6 +37,8 @@ MAX_PENDING_DECODE = int(os.getenv("COLLECTOR_MAX_PENDING_DECODE", "1000"))
 HTTP_TIMEOUT_SECONDS = float(os.getenv("COLLECTOR_HTTP_TIMEOUT_SECONDS", "8"))
 COLLECTOR_RUN_SECONDS = int(os.getenv("COLLECTOR_RUN_SECONDS", "0"))
 SHUTDOWN_GRACE_SECONDS = float(os.getenv("COLLECTOR_SHUTDOWN_GRACE_SECONDS", "10"))
+PENDING_RETRY_BATCH_SIZE = int(os.getenv("COLLECTOR_PENDING_RETRY_BATCH_SIZE", "20"))
+PENDING_RETRY_INTERVAL_SECONDS = float(os.getenv("COLLECTOR_PENDING_RETRY_INTERVAL_SECONDS", "5"))
 RECONNECT_MAX_SECONDS = 30
 
 
@@ -539,12 +541,43 @@ async def decode_and_persist(
 
 
 
+async def process_pending_retry_batch(
+    pool: asyncpg.Pool, providers: dict[str, Provider],
+    session: aiohttp.ClientSession, registry: dict,
+    semaphore: asyncio.Semaphore, rows: list[dict],
+) -> int:
+    """Retry a claimed batch concurrently while respecting the shared RPC semaphore."""
+    async def process(row: dict) -> bool:
+        provider = providers.get(row["provider_id"])
+        if provider is None:
+            LOG.warning("pending retry skipped unknown provider=%s", row["provider_id"])
+            return False
+        try:
+            async with semaphore:
+                await decode_and_persist(
+                    pool, session, provider, int(row["id"]), row["signature"],
+                    int(row["slot"]), row["received_at"], registry, providers,
+                )
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOG.warning("pending retry failed id=%s provider=%s error_type=%s",
+                        row["id"], provider.provider_id, type(exc).__name__)
+            return False
+
+    results = await asyncio.gather(*(process(row) for row in rows))
+    return sum(1 for result in results if result)
+
+
 async def reprocess_pending(
     pool: asyncpg.Pool, providers: dict[str, Provider],
     session: aiohttp.ClientSession, registry: dict,
     semaphore: asyncio.Semaphore,
 ) -> None:
-    """Retry raw-first notifications when the provider indexes a tx after its log."""
+    """Retry raw-first notifications in bounded concurrent batches."""
+    if not 1 <= PENDING_RETRY_BATCH_SIZE <= 100 or PENDING_RETRY_INTERVAL_SECONDS <= 0:
+        raise RuntimeError("collector pending retry batch/interval configuration is invalid")
     while True:
         claimed = []
         async with pool.acquire() as conn:
@@ -557,7 +590,8 @@ async def reprocess_pending(
                          AND (last_decode_attempt_at IS NULL
                               OR last_decode_attempt_at < now() - interval '30 seconds')
                        ORDER BY received_at
-                       LIMIT 10 FOR UPDATE SKIP LOCKED"""
+                       LIMIT $1 FOR UPDATE SKIP LOCKED""",
+                    PENDING_RETRY_BATCH_SIZE,
                 )
                 for row in rows:
                     await conn.execute(
@@ -565,16 +599,13 @@ async def reprocess_pending(
                         row["id"],
                     )
                     claimed.append(dict(row))
-        for row in claimed:
-            provider = providers.get(row["provider_id"])
-            if provider is None:
-                continue
-            async with semaphore:
-                await decode_and_persist(
-                    pool, session, provider, int(row["id"]), row["signature"],
-                    int(row["slot"]), row["received_at"], registry, providers,
-                )
-        await asyncio.sleep(10)
+        if claimed:
+            completed = await process_pending_retry_batch(
+                pool, providers, session, registry, semaphore, claimed,
+            )
+            LOG.info("pending retry batch claimed=%s completed=%s",
+                     len(claimed), completed)
+        await asyncio.sleep(PENDING_RETRY_INTERVAL_SECONDS)
 
 
 async def consume_provider(
