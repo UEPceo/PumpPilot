@@ -22,6 +22,7 @@ from typing import Any
 import aiohttp
 from solders.hash import Hash
 from solders.keypair import Keypair
+from solders.pubkey import Pubkey
 from solders.system_program import TransferParams, transfer
 from solders.transaction import Transaction
 
@@ -29,7 +30,6 @@ DEVNET_RPC_URL = "https://api.devnet.solana.com"
 DEVNET_GENESIS_HASH = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
 LAMPORTS_PER_SOL = 1_000_000_000
 MIN_FUNDING_LAMPORTS = 2_000_000  # 0.002 Devnet SOL; user should send 0.01.
-TRANSFER_LAMPORTS = 1_000
 MAX_WAIT_SECONDS = 1_200
 
 
@@ -149,12 +149,24 @@ async def _confirm(rpc: SolanaDevnetRpc, signature: str) -> dict:
     raise DevnetCycleError("devnet_confirmation_timeout")
 
 
-async def run_devnet_wallet_cycle() -> dict:
-    # Both keypairs are ephemeral. No private-key file, artifact, or secret is created.
+def validate_refund_address(value: str) -> str:
+    try:
+        address = str(Pubkey.from_string(value.strip()))
+    except Exception:
+        raise DevnetCycleError("devnet_refund_address_invalid") from None
+    if address != value.strip():
+        raise DevnetCycleError("devnet_refund_address_noncanonical")
+    return address
+
+
+async def run_devnet_wallet_cycle(refund_address: str) -> dict:
+    # The payer key is ephemeral. All funded balance except the actual network fee
+    # is swept back to the user's configured Phantom address before process exit.
     payer = Keypair()
-    receiver = Keypair()
     payer_address = str(payer.pubkey())
-    receiver_address = str(receiver.pubkey())
+    refund_address = validate_refund_address(refund_address)
+    if refund_address == payer_address:
+        raise DevnetCycleError("devnet_refund_address_matches_ephemeral_payer")
     timeout = aiohttp.ClientTimeout(total=25)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         rpc = SolanaDevnetRpc(session)
@@ -164,19 +176,46 @@ async def run_devnet_wallet_cycle() -> dict:
 
         _publish_funding_address(payer_address)
         funded_balance = await _wait_balance(rpc, payer_address, MIN_FUNDING_LAMPORTS)
-        before_receiver = int((await rpc.call(
-            "getBalance", [receiver_address, {"commitment": "confirmed"}]
+        refund_before = int((await rpc.call(
+            "getBalance", [refund_address, {"commitment": "confirmed"}]
         ))["value"])
         latest = await rpc.call("getLatestBlockhash", [{"commitment": "confirmed"}])
         blockhash = Hash.from_string(latest["value"]["blockhash"])
-        instruction = transfer(TransferParams(
+
+        # Obtain the exact network fee before sweeping the remainder.
+        placeholder_instruction = transfer(TransferParams(
+            from_pubkey=payer.pubkey(), to_pubkey=Pubkey.from_string(refund_address), lamports=1,
+        ))
+        placeholder = Transaction.new_signed_with_payer(
+            [placeholder_instruction], payer.pubkey(), [payer], blockhash
+        )
+        fee_response = await rpc.call(
+            "getFeeForMessage",
+            [base64.b64encode(placeholder.message_data()).decode("ascii"),
+             {"commitment": "confirmed"}],
+        )
+        fee_lamports = (fee_response or {}).get("value")
+        if not isinstance(fee_lamports, int) or fee_lamports <= 0:
+            raise DevnetCycleError("devnet_transaction_fee_unavailable")
+        refund_lamports = funded_balance - fee_lamports
+        if refund_lamports <= 0:
+            raise DevnetCycleError("devnet_funding_below_fee_reserve")
+
+        refund_instruction = transfer(TransferParams(
             from_pubkey=payer.pubkey(),
-            to_pubkey=receiver.pubkey(),
-            lamports=TRANSFER_LAMPORTS,
+            to_pubkey=Pubkey.from_string(refund_address),
+            lamports=refund_lamports,
         ))
         transaction = Transaction.new_signed_with_payer(
-            [instruction], payer.pubkey(), [payer], blockhash
+            [refund_instruction], payer.pubkey(), [payer], blockhash
         )
+        exact_fee_response = await rpc.call(
+            "getFeeForMessage",
+            [base64.b64encode(transaction.message_data()).decode("ascii"),
+             {"commitment": "confirmed"}],
+        )
+        if (exact_fee_response or {}).get("value") != fee_lamports:
+            raise DevnetCycleError("devnet_refund_fee_changed")
         encoded = base64.b64encode(bytes(transaction)).decode("ascii")
         signature = await rpc.call(
             "sendTransaction",
@@ -184,19 +223,34 @@ async def run_devnet_wallet_cycle() -> dict:
                        "preflightCommitment": "confirmed", "maxRetries": 3}],
         )
         confirmation = await _confirm(rpc, signature)
-        after_receiver = int((await rpc.call(
-            "getBalance", [receiver_address, {"commitment": "confirmed"}]
+        transaction_info = await rpc.call(
+            "getTransaction",
+            [signature, {"encoding": "json", "commitment": "confirmed",
+                         "maxSupportedTransactionVersion": 0}],
+        )
+        meta = (transaction_info or {}).get("meta") or {}
+        actual_fee = meta.get("fee")
+        payer_after = int((await rpc.call(
+            "getBalance", [payer_address, {"commitment": "confirmed"}]
         ))["value"])
-        if after_receiver - before_receiver != TRANSFER_LAMPORTS:
-            raise DevnetCycleError("devnet_receiver_balance_delta_mismatch")
+        refund_after = int((await rpc.call(
+            "getBalance", [refund_address, {"commitment": "confirmed"}]
+        ))["value"])
+        if actual_fee != fee_lamports:
+            raise DevnetCycleError("devnet_actual_fee_mismatch")
+        if payer_after != 0:
+            raise DevnetCycleError("devnet_ephemeral_balance_not_swept")
+        if refund_after - refund_before != refund_lamports:
+            raise DevnetCycleError("devnet_refund_balance_delta_mismatch")
         return {
             "cluster": "devnet",
             "payer": payer_address,
-            "receiver": receiver_address,
-            "payer_balance_before_transfer_lamports": funded_balance,
-            "transfer_signature": signature,
-            "transfer_lamports": TRANSFER_LAMPORTS,
-            "receiver_balance_delta_lamports": after_receiver - before_receiver,
+            "refund_to": refund_address,
+            "funded_lamports": funded_balance,
+            "network_fee_lamports": actual_fee,
+            "refunded_lamports": refund_lamports,
+            "refund_signature": signature,
+            "payer_balance_after_lamports": payer_after,
             "confirmation": confirmation.get("confirmationStatus"),
             "signed_and_broadcast": True,
             "mainnet_access": False,
@@ -208,10 +262,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run an explicit Solana Devnet wallet-cycle smoke test")
     parser.add_argument("--run-devnet", action="store_true", help="explicitly request a Devnet wallet cycle")
     args = parser.parse_args()
+    refund_address = os.getenv("PUMPPILOT_DEVNET_REFUND_ADDRESS", "").strip()
     if not args.run_devnet or os.getenv("PUMPPILOT_ALLOW_DEVNET_WALLET_TEST") != "1":
         parser.error("requires --run-devnet and PUMPPILOT_ALLOW_DEVNET_WALLET_TEST=1")
+    if not refund_address:
+        parser.error("PUMPPILOT_DEVNET_REFUND_ADDRESS is required")
     try:
-        result = asyncio.run(run_devnet_wallet_cycle())
+        result = asyncio.run(run_devnet_wallet_cycle(refund_address))
     except Exception as exc:
         safe_error = exc.args[0] if isinstance(exc, DevnetCycleError) and exc.args else type(exc).__name__
         print(json.dumps({"status": "failed", "error": safe_error}), flush=True)
