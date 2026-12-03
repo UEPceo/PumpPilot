@@ -138,6 +138,16 @@ fn candidate_objects(body: &str) -> Result<Vec<&str>, String> {
     Err("candidate_queue_unterminated_array".into())
 }
 
+fn stale_strategy_input_observation(component: &'static str) -> (String, String) {
+    let stale = [component];
+    let components = stale.iter().map(|name| format!("\"{}\"", name))
+        .collect::<Vec<_>>().join(",");
+    (
+        format!("{{\"status\":\"stale\",\"stale_components\":[{}]}}", components),
+        incomplete_strategy_decision_json(&stale),
+    )
+}
+
 fn incomplete_strategy_decision_json(missing: &[&'static str]) -> String {
     let reasons = missing.iter().map(|name| format!("\"{}\"", name))
         .collect::<Vec<_>>().join(",");
@@ -283,6 +293,11 @@ fn process_candidate_preselection(
                     format!("{{\"status\":\"incomplete\",\"missing_components\":[{}]}}", missing_json),
                     incomplete_strategy_decision_json(&missing),
                 )
+            }
+            Err(CollectorAdapterError::StaleComponent(component)) => {
+                // Stale evidence is a normal research observation, not a worker crash.
+                // Persist WATCH with the exact stale component; never promote it to entry.
+                stale_strategy_input_observation(component)
             }
             Err(error) => return Err(format!("strategy_input_adapter_rejected:{error:?}")),
         };
@@ -742,7 +757,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod candidate_queue_json_tests {
-    use super::{candidate_objects, json_field};
+    use super::{candidate_objects, json_field, stale_strategy_input_observation};
 
     #[test]
     fn accepts_json_serializer_whitespace_around_colons() {
@@ -756,6 +771,16 @@ mod candidate_queue_json_tests {
         let candidates = candidate_objects(body).unwrap();
         assert_eq!(candidates.len(), 1);
         assert!(candidates[0].contains("\"Mint111111111111111111111111111111111111\""));
+    }
+
+    #[test]
+    fn stale_strategy_components_persist_as_watch_observations() {
+        let (adapter, decision) = stale_strategy_input_observation("onchain_graph");
+        assert!(adapter.contains("\"status\":\"stale\""));
+        assert!(adapter.contains("onchain_graph"));
+        assert!(decision.contains("\"action\":\"Watch\""));
+        assert!(decision.contains("onchain_graph"));
+        assert!(!decision.contains("EnterPaper"));
     }
 
     #[test]
