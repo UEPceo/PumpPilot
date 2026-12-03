@@ -112,11 +112,11 @@ jobs:
                   counts["holder_samples_10m"] = await conn.fetchval(
                       "SELECT count(*) FROM collector_holder_sample_observations WHERE observed_at >= now()-interval '10 minutes'"
                   )
-                  recent_launches = await conn.fetchval(
-                      "SELECT count(*) FROM token_launches WHERE created_at >= now()-interval '2 hours'"
+                  recent_tokens = await conn.fetchval(
+                      "SELECT count(DISTINCT mint) FROM collector_decoded_events WHERE received_at >= now()-interval '2 hours'"
                   )
                   print(json.dumps({"providers": [dict(x) for x in feeds], "row_counts": counts,
-                                    "recent_launches_2h": recent_launches}, default=str, sort_keys=True))
+                                    "recent_decoded_tokens_2h": recent_tokens}, default=str, sort_keys=True))
                   required = {"helius", "publicnode"}
                   selected = [x for x in feeds if x["provider_id"] in required]
                   if {x["provider_id"] for x in selected} != required:
@@ -133,7 +133,7 @@ jobs:
                       raise SystemExit("Market observer did not persist any DEX Screener snapshots")
                   if counts["collector_ohlcv_candles"] < 1:
                       print("WARNING: no OHLCV candles yet; market pair discovery or GeckoTerminal polling needs follow-up")
-                  if recent_launches > 0 and counts["mint_authority_observations_10m"] < 1:
+                  if recent_tokens > 0 and counts["mint_authority_observations_10m"] < 1:
                       raise SystemExit("Token authority backfill produced no dual-RPC observations for recent launches")
                   if counts["mint_authority_observations_10m"] > 0 and counts["holder_samples_10m"] < 1:
                       print("WARNING: mint authority is observed but no holder samples passed the quorum")
