@@ -959,34 +959,34 @@ async def internal_market_context(request: web.Request) -> web.Response:
                    AND f.observed_at <= now()
                )
                SELECT
-                 COUNT(*) FILTER (WHERE attribution_status='single_swap_quote_reconciled'
+                 COUNT(*) FILTER (WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
                                    AND provider_count=2) AS valid_events_5m,
                  COUNT(*) AS all_events_5m,
                  COUNT(DISTINCT actor_wallet) FILTER (
-                   WHERE attribution_status='single_swap_quote_reconciled' AND provider_count=2
+                   WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count=2
                      AND direction='inflow_to_token'
                      AND observed_at >= now()-interval '30 seconds') AS buyers_30s,
                  COUNT(DISTINCT actor_wallet) FILTER (
-                   WHERE attribution_status='single_swap_quote_reconciled' AND provider_count=2
+                   WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count=2
                      AND direction='outflow_from_token'
                      AND observed_at >= now()-interval '30 seconds') AS sellers_30s,
                  COUNT(DISTINCT actor_wallet) FILTER (
-                   WHERE attribution_status='single_swap_quote_reconciled' AND provider_count=2
+                   WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count=2
                      AND direction='inflow_to_token'
                      AND observed_at < now()-interval '30 seconds'
                      AND observed_at >= now()-interval '60 seconds') AS buyers_previous_30s,
                  COUNT(DISTINCT actor_wallet) FILTER (
-                   WHERE attribution_status='single_swap_quote_reconciled' AND provider_count=2
+                   WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count=2
                      AND direction='inflow_to_token') AS buyers_5m,
                  COUNT(DISTINCT actor_wallet) FILTER (
-                   WHERE attribution_status='single_swap_quote_reconciled' AND provider_count=2
+                   WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count=2
                      AND direction='outflow_from_token') AS sellers_5m,
                  MAX(observed_at) FILTER (
-                   WHERE attribution_status='single_swap_quote_reconciled' AND provider_count=2
+                   WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count=2
                  ) AS latest_valid_event_at,
                  CASE WHEN COUNT(*)=0 THEN NULL
                       ELSE COUNT(*) FILTER (
-                        WHERE attribution_status='single_swap_quote_reconciled' AND provider_count=2
+                        WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count=2
                       )*100.0/COUNT(*) END AS provider_coverage_pct
                FROM evidence""",
             mint,
@@ -994,7 +994,7 @@ async def internal_market_context(request: web.Request) -> web.Response:
         flow_metrics = await conn.fetchrow(
             """WITH valid AS (
                  SELECT f.* FROM collector_capital_flow_events f
-                 WHERE f.token_mint=$1 AND f.attribution_status='single_swap_quote_reconciled'
+                 WHERE f.token_mint=$1 AND f.attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
                    AND f.observed_at >= now()-interval '5 minutes' AND f.observed_at <= now()
                    AND (SELECT COUNT(DISTINCT s.provider_id) FROM collector_decoded_event_sources s
                         WHERE s.signature=f.signature AND s.event_index=f.event_index
@@ -1225,7 +1225,7 @@ async def internal_wallet_capital_rotation(request: web.Request) -> web.Response
                       MAX(f.observed_at) AS last_observed_at
                FROM collector_capital_flow_events f
                WHERE f.actor_wallet=$1
-                 AND f.attribution_status='single_swap_quote_reconciled'
+                 AND f.attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
                  AND f.observed_at >= now()-($2::int * interval '1 second')
                  AND f.observed_at <= now()
                  AND (SELECT COUNT(DISTINCT s.provider_id)
@@ -1290,25 +1290,25 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
                    AND f.observed_at <= now()
                )
                SELECT quote_mint,quote_decimals,
-                      COUNT(*) FILTER (WHERE attribution_status='single_swap_quote_reconciled'
+                      COUNT(*) FILTER (WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
                                         AND matching_provider_count=2) AS valid_events,
-                      COUNT(*) FILTER (WHERE attribution_status<>'single_swap_quote_reconciled'
+                      COUNT(*) FILTER (WHERE attribution_status NOT IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
                                         OR matching_provider_count<>2) AS excluded_events,
                       COALESCE(SUM(quote_amount_raw) FILTER (
-                        WHERE attribution_status='single_swap_quote_reconciled'
+                        WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
                           AND matching_provider_count=2 AND direction='inflow_to_token'),0)::text AS buy_quote_raw,
                       COALESCE(SUM(quote_amount_raw) FILTER (
-                        WHERE attribution_status='single_swap_quote_reconciled'
+                        WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
                           AND matching_provider_count=2 AND direction='outflow_from_token'),0)::text AS sell_quote_raw,
                       COUNT(DISTINCT actor_wallet) FILTER (
-                        WHERE attribution_status='single_swap_quote_reconciled'
+                        WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
                           AND matching_provider_count=2 AND direction='inflow_to_token') AS unique_buyers,
                       COUNT(DISTINCT actor_wallet) FILTER (
-                        WHERE attribution_status='single_swap_quote_reconciled'
+                        WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
                           AND matching_provider_count=2 AND direction='outflow_from_token') AS unique_sellers,
                       MAX(matching_provider_count) AS provider_count,
                       COUNT(DISTINCT actor_wallet) FILTER (
-                        WHERE attribution_status='single_swap_quote_reconciled'
+                        WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
                           AND matching_provider_count=2) AS unique_wallets,
                       MAX(observed_at) AS latest_observed_at
                FROM evidence
@@ -1323,7 +1323,7 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
                       COALESCE(SUM(f.quote_amount_raw) FILTER (WHERE f.direction='outflow_from_token'),0)::text AS sell_quote_raw,
                       COUNT(*) AS event_count
                FROM collector_capital_flow_events f
-               WHERE f.token_mint=$1 AND f.attribution_status='single_swap_quote_reconciled'
+               WHERE f.token_mint=$1 AND f.attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
                  AND f.observed_at >= now()-($2::int * interval '1 second')
                  AND f.observed_at <= now()
                  AND (SELECT COUNT(DISTINCT s.provider_id)
@@ -1362,7 +1362,7 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
             "event_count": int(row["event_count"]),
             "identity_semantics": "wallet_address_not_proven_beneficial_owner",
         } for row in top_wallets],
-        "flow_semantics": "single_swap_quote_reconciled_only",
+        "flow_semantics": "single_swap_quote_reconciled_or_exact_instruction_quote_in",
         "native_sol_lamport_deltas_used_as_swap_notional": False,
         "transfer_tracing_available": False, "automatic_trade_signal": False,
     })
@@ -2221,7 +2221,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                  MAX(observed_at) AS latest_observed_at
                FROM collector_capital_flow_events f
                WHERE token_mint=$1
-                 AND attribution_status='single_swap_quote_reconciled'
+                 AND attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
                  AND observed_at >= now()-interval '5 minutes'
                  AND observed_at <= now()
                  AND (SELECT COUNT(DISTINCT provider_id)
