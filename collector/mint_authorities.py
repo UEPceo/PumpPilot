@@ -32,13 +32,14 @@ def _coption_pubkey(data: bytes, offset: int) -> str | None:
     key = data[offset + 4:offset + 36]
     if tag == 0:
         return None
-    # Solana public keys are base58; avoid a runtime dependency by using solders only
-    # if already present, otherwise fail closed rather than inventing an encoding.
-    try:
-        from solders.pubkey import Pubkey
-        return str(Pubkey.from_bytes(key))
-    except Exception as exc:
-        raise MintAccountError("base58_pubkey_decoder_unavailable") from exc
+    alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    number = int.from_bytes(key, "big")
+    encoded = ""
+    while number:
+        number, remainder = divmod(number, 58)
+        encoded = alphabet[remainder] + encoded
+    leading_zeroes = len(key) - len(key.lstrip(b"\\x00"))
+    return ("1" * leading_zeroes) + (encoded or ("" if leading_zeroes else "1"))
 
 
 def parse_mint_account(owner_program: str, raw: bytes) -> MintAuthority:
