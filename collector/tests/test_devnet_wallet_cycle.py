@@ -1,20 +1,22 @@
 import asyncio
-import base64
-import json
 import unittest
-from unittest.mock import AsyncMock
-
-from solders.keypair import Keypair
+from unittest.mock import AsyncMock, patch
 
 from collector.devnet_wallet_cycle import (
-    DevnetCycleError, _confirm, _wait_balance, load_fee_payer_secret,
+    DevnetCycleError, MIN_FUNDING_LAMPORTS, _confirm, _wait_balance,
 )
 
 
 class DevnetWalletCycleUnitTests(unittest.TestCase):
     def test_wait_balance_returns_when_funded(self):
-        rpc = type("Rpc", (), {"call": AsyncMock(return_value={"value": 100})})()
-        self.assertEqual(asyncio.run(_wait_balance(rpc, "test", 100)), 100)
+        rpc = type("Rpc", (), {"call": AsyncMock(return_value={"value": MIN_FUNDING_LAMPORTS})})()
+        self.assertEqual(asyncio.run(_wait_balance(rpc, "test", MIN_FUNDING_LAMPORTS)), MIN_FUNDING_LAMPORTS)
+
+    def test_wait_balance_times_out_cleanly(self):
+        rpc = type("Rpc", (), {"call": AsyncMock(return_value={"value": 0})})()
+        with patch("collector.devnet_wallet_cycle.MAX_WAIT_SECONDS", 0):
+            with self.assertRaisesRegex(DevnetCycleError, "devnet_funding_timeout"):
+                asyncio.run(_wait_balance(rpc, "test", 1))
 
     def test_confirmation_rejects_transaction_error(self):
         rpc = type("Rpc", (), {"call": AsyncMock(return_value={
@@ -29,20 +31,6 @@ class DevnetWalletCycleUnitTests(unittest.TestCase):
         })})()
         result = asyncio.run(_confirm(rpc, "signature"))
         self.assertEqual(result["confirmationStatus"], "finalized")
-
-    def test_missing_fee_payer_secret_is_actionable(self):
-        with self.assertRaisesRegex(DevnetCycleError, "devnet_pow_fee_payer_secret_required"):
-            load_fee_payer_secret("")
-
-    def test_fee_payer_secret_must_match_funded_address(self):
-        keypair = Keypair()
-        encoded = base64.b64encode(json.dumps(list(bytes(keypair))).encode()).decode()
-        with self.assertRaisesRegex(DevnetCycleError, "devnet_pow_fee_payer_pubkey_mismatch"):
-            load_fee_payer_secret(encoded)
-
-    def test_invalid_fee_payer_secret_is_rejected(self):
-        with self.assertRaisesRegex(DevnetCycleError, "devnet_pow_fee_payer_secret_invalid"):
-            load_fee_payer_secret("not-base64")
 
 
 if __name__ == "__main__":
