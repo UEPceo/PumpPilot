@@ -362,6 +362,12 @@ async def persist_decoded_event(
             if relation in {"bought", "sold"}:
                 flow = classify_capital_flow_event(
                     relation, balance_delta, same_actor_token_swap_count,
+                    {
+                        "quote_mint": event.get("quote_mint"),
+                        "quote_amount_raw": event.get("instruction_quote_amount_raw"),
+                        "quote_decimals": event.get("instruction_quote_decimals"),
+                        "source": event.get("instruction_quote_source"),
+                    },
                 )
                 await conn.execute(
                     """INSERT INTO collector_capital_flow_events
