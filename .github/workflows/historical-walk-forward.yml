@@ -1,0 +1,63 @@
+name: PumpPilot historical walk-forward research
+
+on:
+  workflow_dispatch:
+    inputs:
+      since:
+        description: "UTC lower bound for persisted closed OHLCV (ISO-8601 with offset)"
+        required: true
+        default: "2026-11-01T00:00:00+00:00"
+      max_candles:
+        description: "Maximum candles loaded from PostgreSQL"
+        required: true
+        default: "5000000"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pumppilot-walk-forward-research
+  cancel-in-progress: false
+
+jobs:
+  historical-walk-forward:
+    name: Reproducible real-data walk-forward
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      DATABASE_URL: ${{ secrets.PUMPPILOT_RESEARCH_DATABASE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: collector/requirements.txt
+      - name: Install pinned collector dependencies
+        run: python -m pip install -r collector/requirements.txt
+      - name: Run deterministic OHLCV and causal-join tests
+        run: python -m unittest collector.tests.test_ohlcv_walk_forward -v
+      - name: Require configured research database
+        shell: bash
+        run: |
+          if [ -z "${DATABASE_URL:-}" ]; then
+            echo "::error::Set repository secret PUMPPILOT_RESEARCH_DATABASE_URL to the collector PostgreSQL database containing persisted GeckoTerminal 1m candles and DEX Screener snapshots."
+            exit 1
+          fi
+      - name: Execute historical walk-forward against persisted market data
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m collector.ohlcv_walk_forward \
+            --since "${{ inputs.since }}" \
+            --max-candles "${{ inputs.max_candles }}" \
+            --output-dir ./artifacts/ohlcv-walk-forward \
+            | tee ./artifacts/walk-forward-console.json
+      - name: Upload reproducible report even when research gate fails
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pumppilot-real-data-walk-forward
+          path: artifacts/ohlcv-walk-forward/
+          if-no-files-found: warn
+          retention-days: 30
