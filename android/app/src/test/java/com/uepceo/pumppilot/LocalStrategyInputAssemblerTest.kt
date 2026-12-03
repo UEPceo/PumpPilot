@@ -20,7 +20,7 @@ class LocalStrategyInputAssemblerTest {
         observedAtMs = observedAtMs,
         instruction = PumpTransactionDecoder.DecodedInstruction(
             eventIndex = 2,
-            programId = PumpTransactionDecoder.PUMP_FUN_PROGRAM_ID,
+            programId = PumpTransactionDecoder.PUMP_PROGRAM,
             instructionName = "buy",
             relation = "bought",
             actorWallet = "wallet",
