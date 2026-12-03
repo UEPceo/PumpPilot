@@ -74,6 +74,7 @@ pub mod behavior;
 pub mod event_replay;
 pub mod rugpull;
 pub mod collector;
+pub mod collector_strategy_input;
 pub mod wallet_graph;
 pub mod lab;
 
