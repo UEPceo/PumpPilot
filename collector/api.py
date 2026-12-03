@@ -2208,6 +2208,8 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "mint_authority_active": authority_data["mint_authority_active"] if authority_data else None,
                 "freeze_authority_active": authority_data["freeze_authority_active"] if authority_data else None,
                 "top10_holder_pct": None,
+                "top10_account_balance_pct": authority_data["top10_account_balance_pct"] if authority_data else None,
+                "holder_sample_scope": authority_data["ownership_distribution_status"] if authority_data else "missing",
                 "creator_rug_rate": None,
                 "source_lag_ms": max(0, now_ms - observed_ms),
                 "pair_address": market["pair_address"],
