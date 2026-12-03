@@ -40,6 +40,8 @@ SHUTDOWN_GRACE_SECONDS = float(os.getenv("COLLECTOR_SHUTDOWN_GRACE_SECONDS", "10
 PENDING_RETRY_BATCH_SIZE = int(os.getenv("COLLECTOR_PENDING_RETRY_BATCH_SIZE", "20"))
 PENDING_RETRY_INTERVAL_SECONDS = float(os.getenv("COLLECTOR_PENDING_RETRY_INTERVAL_SECONDS", "5"))
 RECONNECT_MAX_SECONDS = 30
+TOKEN_RISK_REFRESH_SECONDS = max(30, int(os.getenv("TOKEN_RISK_REFRESH_SECONDS", "60")))
+TOKEN_RISK_BATCH_SIZE = max(1, min(10, int(os.getenv("TOKEN_RISK_BATCH_SIZE", "4"))))
 
 
 @dataclass(frozen=True)
@@ -750,6 +752,72 @@ async def decode_worker(
             queue.task_done()
 
 
+async def observe_token_risk_for_mint(pool, session, providers: list[Provider], mint: str) -> dict:
+    """Refresh dual-RPC mint controls and the explicitly partial top-20 holder sample."""
+    authority = await observe_mint_with_quorum(pool, session, providers, mint)
+    if authority.get("status") != "available":
+        return {"mint": mint, "authority_status": authority.get("status", "partial"),
+                "holder_status": "blocked_by_authority_quorum"}
+    holders = await observe_holder_sample_with_quorum(
+        pool, session, providers, mint,
+        authority["owner_program"], authority["supply_raw"],
+    )
+    return {"mint": mint, "authority_status": authority.get("status"),
+            "holder_status": holders.get("status", "partial")}
+
+
+async def token_risk_observer_loop(pool, session, providers: list[Provider]) -> None:
+    """Backfill and refresh token-control evidence for active launches, not only new creates."""
+    semaphore = asyncio.Semaphore(2)
+    while True:
+        try:
+            async with pool.acquire() as conn:
+                rows = await conn.fetch(
+                    """WITH authority AS (
+                         SELECT mint,COUNT(DISTINCT provider_id) AS provider_count,
+                                MAX(observed_at) AS latest_at
+                         FROM collector_mint_authority_observations
+                         GROUP BY mint
+                       ), holders AS (
+                         SELECT mint,COUNT(DISTINCT provider_id) AS provider_count,
+                                MAX(observed_at) AS latest_at
+                         FROM collector_holder_sample_observations
+                         GROUP BY mint
+                       )
+                       SELECT l.mint
+                       FROM token_launches l
+                       LEFT JOIN authority a ON a.mint=l.mint
+                       LEFT JOIN holders h ON h.mint=l.mint
+                       WHERE l.created_at >= now()-interval '2 hours'
+                         AND (
+                           COALESCE(a.provider_count,0)<2
+                           OR a.latest_at < now()-interval '90 seconds'
+                           OR COALESCE(h.provider_count,0)<2
+                           OR h.latest_at < now()-interval '90 seconds'
+                         )
+                       ORDER BY l.created_at DESC
+                       LIMIT $1""",
+                    TOKEN_RISK_BATCH_SIZE,
+                )
+            async def refresh(mint: str) -> None:
+                async with semaphore:
+                    try:
+                        result = await observe_token_risk_for_mint(pool, session, providers, mint)
+                        LOG.info("token risk refresh mint=%s authority=%s holders=%s",
+                                 mint[:10], result["authority_status"], result["holder_status"])
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        LOG.warning("token risk refresh incomplete mint=%s error_type=%s",
+                                    mint[:10], type(exc).__name__)
+            await asyncio.gather(*(refresh(row["mint"]) for row in rows))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOG.warning("token risk observer cycle failed error_type=%s", type(exc).__name__)
+        await asyncio.sleep(TOKEN_RISK_REFRESH_SECONDS)
+
+
 async def main() -> None:
     logging.basicConfig(
         level=os.getenv("LOG_LEVEL", "INFO"),
@@ -787,6 +855,7 @@ async def main() -> None:
         tasks.append(asyncio.create_task(discovery_loop(pool)))
         tasks.append(asyncio.create_task(market_observer_loop(pool)))
         tasks.append(asyncio.create_task(pumpfun_readonly_loop(pool)))
+        tasks.append(asyncio.create_task(token_risk_observer_loop(pool, session, providers)))
         tasks.append(await start_quote_task(pool))
         tasks.append(await start_jupiter_quote_task(pool))
         try:
