@@ -492,10 +492,57 @@ mod tests {
         assert_eq!(snapshot.liquidity_sol, None);
         assert_eq!(snapshot.volume_5m_sol, None);
         assert_eq!(decoded.parts.onchain_graph.unwrap().edge_count, 3);
-        assert_eq!(decoded.parts.candles.unwrap().len(), 1);
+        assert!(decoded.parts.candles.is_none(), "partial OHLCV must not enter StrategyInput");
         assert!(decoded.parts.behaviour.is_none());
         assert!(decoded.parts.execution.is_none());
         assert!(decoded.parts.account.is_none());
+    }
+
+    #[test]
+    fn json_decoder_accepts_only_complete_single_provider_ohlcv() {
+        let candles = (0..35).map(|i| format!(
+            r#"{{"opened_at_ms":{},"open":"1.0","high":"1.2","low":"0.9","close":"1.1","volume":"5","provider":"provider-a","fetched_at_ms":3099000}}"#,
+            1_000_000u64 + i * 60_000
+        )).collect::<Vec<_>>().join(",");
+        let json = format!(r#"{{
+          "schema_version":1,"mint":"11111111111111111111111111111111","generated_at_ms":3100000,
+          "components":{{
+            "token_snapshot":{{"status":"partial","source":"dex","observed_at_ms":3099000,"field_path":"token_snapshot","data":{{"age_seconds":1,"source_lag_ms":10}}}},
+            "onchain_graph":{{"status":"partial","source":"graph","observed_at_ms":3099000,"field_path":"onchain_graph","data":{{}}}},
+            "ohlcv_history":{{"status":"available","source":"collector_ohlcv_candles","observed_at_ms":3099000,"field_path":"ohlcv_history","data":{{"timeframe_seconds":60,"provider_ids":["provider-a"],"provider_consistent":true,"candles":[{}]}}}},
+            "launch_behaviour":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"launch_behaviour","data":null}},
+            "token_control_and_ownership_risk":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"token_control_and_ownership_risk","data":null}},
+            "execution_readiness":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"execution_readiness","data":null}},
+            "account_risk_snapshot":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"account_risk_snapshot","data":null}}
+          }}
+        }}"#, candles);
+        let decoded = decode_collector_strategy_input_json(json.as_bytes(), "11111111111111111111111111111111").unwrap();
+        assert_eq!(decoded.parts.candles.unwrap().len(), 35);
+    }
+
+    #[test]
+    fn json_decoder_rejects_candle_provider_mismatch() {
+        let candles = (0..35).map(|i| format!(
+            r#"{{"opened_at_ms":{},"open":1,"high":1.2,"low":0.9,"close":1.1,"volume":5,"provider":"{}","fetched_at_ms":3099000}}"#,
+            1_000_000u64 + i * 60_000,
+            if i == 17 { "provider-b" } else { "provider-a" }
+        )).collect::<Vec<_>>().join(",");
+        let json = format!(r#"{{
+          "schema_version":1,"mint":"11111111111111111111111111111111","generated_at_ms":3100000,
+          "components":{{
+            "token_snapshot":{{"status":"partial","source":"dex","observed_at_ms":3099000,"field_path":"token_snapshot","data":{{"age_seconds":1,"source_lag_ms":10}}}},
+            "onchain_graph":{{"status":"partial","source":"graph","observed_at_ms":3099000,"field_path":"onchain_graph","data":{{}}}},
+            "ohlcv_history":{{"status":"available","source":"collector_ohlcv_candles","observed_at_ms":3099000,"field_path":"ohlcv_history","data":{{"timeframe_seconds":60,"provider_ids":["provider-a"],"provider_consistent":true,"candles":[{}]}}}},
+            "launch_behaviour":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"launch_behaviour","data":null}},
+            "token_control_and_ownership_risk":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"token_control_and_ownership_risk","data":null}},
+            "execution_readiness":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"execution_readiness","data":null}},
+            "account_risk_snapshot":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"account_risk_snapshot","data":null}}
+          }}
+        }}"#, candles);
+        assert_eq!(
+            decode_collector_strategy_input_json(json.as_bytes(), "11111111111111111111111111111111").unwrap_err(),
+            CollectorAdapterError::InvalidComponentData("ohlcv_history")
+        );
     }
 
     #[test]
