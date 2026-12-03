@@ -23,6 +23,7 @@ from .onchain_flows import classify_capital_flow_event
 from .onchain_transfers import decode_direct_transfers
 from .strategy_quality import monitor_loop
 from .candidate_discovery import discovery_loop
+from .market_observer import run_with_pool as market_observer_loop
 from .pumpfun_readonly import pumpfun_readonly_loop
 from .pumpfun_curve_quotes import start_quote_task
 from .mint_authorities import observe_mint_with_quorum
@@ -681,6 +682,7 @@ async def main() -> None:
         ))
         tasks.append(asyncio.create_task(monitor_loop(pool)))
         tasks.append(asyncio.create_task(discovery_loop(pool)))
+        tasks.append(asyncio.create_task(market_observer_loop(pool)))
         tasks.append(asyncio.create_task(pumpfun_readonly_loop(pool)))
         tasks.append(await start_quote_task(pool))
         tasks.append(await start_jupiter_quote_task(pool))
