@@ -3,6 +3,8 @@
 //! this typed envelope without filling absent values. This module validates schema, mint,
 //! per-component provenance and freshness before invoking the sole StrategyInput builder.
 //! Displayed liquidity and bonding-curve quotes are never promoted to executable depth.
+use crate::behavior::LaunchBehaviour;
+use crate::rugpull::{MarketExitRisk, OwnershipRisk, RugpullSnapshot, TokenControlRisk};
 use crate::strategy_input_builder::{build_strategy_input, StrategyInputBuild, StrategyInputParts};
 
 pub const COLLECTOR_STRATEGY_INPUT_SCHEMA_VERSION: u16 = 1;
@@ -294,6 +296,81 @@ pub fn decode_collector_strategy_input_json(
         latest_event_age_ms: json_u64(data, "latest_event_age_ms"),
     });
 
+    // Build typed, explicitly partial launch features from fields the collector
+    // actually observed. Unknown feed integrity is represented as a blocking gap,
+    // never as a benign false value.
+    let launch_behaviour = component_data(components, "launch_behaviour")?.map(|data| {
+        let checkpoint = data.get("checkpoint");
+        let created_at_ms = json_u64(data, "created_at_ms");
+        let age_seconds = json_u64(data, "age_seconds").or_else(|| {
+            created_at_ms.map(|created| generated_at_ms.saturating_sub(created) / 1_000)
+        }).unwrap_or(u64::MAX);
+        LaunchBehaviour {
+            age_seconds,
+            feed_gap_detected: data.get("feed_gap_detected").and_then(|v| v.as_bool()).unwrap_or(true),
+            creator_prior_launches_60m: json_u64(data, "creator_prior_launches_60m").and_then(|v| u32::try_from(v).ok()),
+            creator_sold_within_60s: data.get("creator_sold_within_60s").and_then(|v| v.as_bool()),
+            creator_bundle_supply_pct: json_f64(data, "creator_bundle_supply_pct"),
+            first_block_external_buyers: json_u64(data, "first_block_external_buyers").and_then(|v| u32::try_from(v).ok()),
+            sniper_wallets_first_3_blocks: json_u64(data, "sniper_wallets_first_3_blocks").and_then(|v| u32::try_from(v).ok()),
+            organic_buyers_30s: json_u64(data, "organic_buyers_30s").and_then(|v| u32::try_from(v).ok()),
+            unique_buyers_5m: checkpoint.and_then(|v| json_u64(v, "unique_buyers")).and_then(|v| u32::try_from(v).ok()),
+            top10_holder_pct: checkpoint.and_then(|v| json_f64(v, "top10_holder_pct")),
+            sell_depth_to_position_ratio: checkpoint.and_then(|v| json_f64(v, "sell_depth_to_position_ratio")),
+            wash_trade_suspected: data.get("wash_trade_suspected").and_then(|v| v.as_bool()),
+            metadata_host: data.get("metadata_host").and_then(|v| v.as_str()).map(str::to_owned),
+        }
+    });
+
+    // Rugpull risk receives only independently observed controls and checkpoint
+    // fields. Token-2022 extensions, full holder census and unmeasured risk fields
+    // remain None so assess_rugpull() blocks rather than assuming they are absent.
+    let rugpull = component_data(components, "token_control_and_ownership_risk")?.map(|data| {
+        let checkpoint = components.get("launch_behaviour")
+            .and_then(|v| v.get("data"))
+            .and_then(|v| v.get("checkpoint"));
+        let observed_at_ms = components.get("token_control_and_ownership_risk")
+            .and_then(|v| v.get("observed_at_ms"))
+            .and_then(|v| v.as_u64()).unwrap_or(0);
+        let sell_quote_available = checkpoint.and_then(|v| v.get("sell_quote_available"))
+            .and_then(|v| v.as_bool());
+        RugpullSnapshot {
+            observed_at_ms,
+            controls: TokenControlRisk {
+                mint_authority_active: data.get("mint_authority_active").and_then(|v| v.as_bool()),
+                freeze_authority_active: data.get("freeze_authority_active").and_then(|v| v.as_bool()),
+                permanent_delegate: data.get("permanent_delegate").and_then(|v| v.as_bool()),
+                transfer_hook_present: data.get("transfer_hook_present").and_then(|v| v.as_bool()),
+                default_frozen: data.get("default_frozen").and_then(|v| v.as_bool()),
+                non_transferable: data.get("non_transferable").and_then(|v| v.as_bool()),
+                transfer_fee_pct: json_f64(data, "transfer_fee_pct"),
+                metadata_mutable: data.get("metadata_mutable").and_then(|v| v.as_bool()),
+            },
+            ownership: OwnershipRisk {
+                creator_sold_supply_pct_60s: json_f64(data, "creator_sold_supply_pct_60s"),
+                creator_sold_supply_pct_5m: json_f64(data, "creator_sold_supply_pct_5m"),
+                related_wallet_supply_pct: json_f64(data, "related_wallet_supply_pct"),
+                related_wallet_sold_supply_pct_5m: json_f64(data, "related_wallet_sold_supply_pct_5m"),
+                top1_holder_pct: checkpoint.and_then(|v| json_f64(v, "top1_holder_pct")),
+                top5_holder_pct: checkpoint.and_then(|v| json_f64(v, "top5_holder_pct")),
+                top10_holder_pct: checkpoint.and_then(|v| json_f64(v, "top10_holder_pct")),
+                creator_funding_cluster_detected: data.get("creator_funding_cluster_detected").and_then(|v| v.as_bool()),
+            },
+            market: MarketExitRisk {
+                liquidity_now_quote: checkpoint.and_then(|v| json_f64(v, "liquidity_quote")),
+                liquidity_60s_ago_quote: data.get("liquidity_60s_ago_quote").and_then(|v| v.as_f64()),
+                price_drawdown_60s_pct: data.get("price_drawdown_60s_pct").and_then(|v| v.as_f64()),
+                organic_buyers_30s: json_u64(data, "organic_buyers_30s").and_then(|v| u32::try_from(v).ok()),
+                wash_trading_suspected: data.get("wash_trade_suspected").and_then(|v| v.as_bool()),
+                sell_quote_available,
+                sell_quote_age_ms: checkpoint.and_then(|v| json_u64(v, "sell_quote_age_ms")),
+                sell_price_impact_pct: checkpoint.and_then(|v| json_f64(v, "sell_price_impact_pct")),
+                sell_depth_to_position_ratio: checkpoint.and_then(|v| json_f64(v, "sell_depth_to_position_ratio")),
+                feed_gap_detected: data.get("feed_gap_detected").and_then(|v| v.as_bool()).unwrap_or(true),
+            },
+        }
+    });
+
     let candles = if let Some(data) = component_data(components, "ohlcv_history")? {
         let component_status = components.get("ohlcv_history")
             .and_then(|v| v.get("status")).and_then(|v| v.as_str()).unwrap_or("");
@@ -349,7 +426,11 @@ pub fn decode_collector_strategy_input_json(
     } else { None };
 
     let mut provenance = Vec::new();
-    for name in ["token_snapshot", "onchain_graph", "ohlcv_history"] {
+    for name in [
+        "token_snapshot", "onchain_graph", "launch_behaviour",
+        "token_control_and_ownership_risk", "ohlcv_history",
+        "execution_readiness", "account_risk_snapshot",
+    ] {
         let component = components.get(name).ok_or(CollectorAdapterError::InvalidComponentData(name))?;
         let observed_at_ms = component.get("observed_at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
         if observed_at_ms > 0 && component.get("data").is_some_and(|v| !v.is_null()) {
@@ -364,7 +445,9 @@ pub fn decode_collector_strategy_input_json(
     Ok(CollectorStrategyInputEnvelope {
         schema_version, mint, generated_at_ms,
         parts: StrategyInputParts {
-            snapshot, onchain_graph, behaviour: None, rugpull: None, candles,
+            snapshot, onchain_graph, behaviour: launch_behaviour, rugpull, candles,
+            // These require independently verified size-specific route costs and a
+            // complete, reconciled account risk policy. They intentionally remain absent.
             execution: None, account: None, strategy_cohort: None,
         },
         provenance,
@@ -493,7 +576,10 @@ mod tests {
         assert_eq!(snapshot.volume_5m_sol, None);
         assert_eq!(decoded.parts.onchain_graph.unwrap().edge_count, 3);
         assert!(decoded.parts.candles.is_none(), "partial OHLCV must not enter StrategyInput");
-        assert!(decoded.parts.behaviour.is_none());
+        let behaviour = decoded.parts.behaviour.expect("partial launch data is typed, not discarded");
+        assert!(behaviour.feed_gap_detected, "unknown feed integrity must block review");
+        assert!(behaviour.unique_buyers_5m.is_none(), "absent buyer breadth is not defaulted");
+        assert!(decoded.parts.rugpull.is_none(), "missing control component remains absent");
         assert!(decoded.parts.execution.is_none());
         assert!(decoded.parts.account.is_none());
     }
