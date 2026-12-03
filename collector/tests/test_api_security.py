@@ -35,8 +35,8 @@ class AuthTests(unittest.TestCase):
 
     def test_wallet_balance_requires_two_provider_quorum(self):
         same = [
-            {"provider_id": "helius", "ok": True, "lamports": 123456789, "slot": 1000},
-            {"provider_id": "independent", "ok": True, "lamports": 123456789, "slot": 1010},
+            {"provider_id": "helius", "endpoint_host": "mainnet.helius-rpc.com", "ok": True, "lamports": 123456789, "slot": 1000},
+            {"provider_id": "independent", "endpoint_host": "api.mainnet-beta.solana.com", "ok": True, "lamports": 123456789, "slot": 1010},
         ]
         verified = reconcile_wallet_balance_observations(same)
         self.assertEqual(verified["status"], "verified")
