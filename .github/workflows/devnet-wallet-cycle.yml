@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       confirm_devnet:
-        description: "Run the Devnet Proof-of-Work faucet and send a 1,000-lamport transfer from a dedicated test wallet"
+        description: "Generate an ephemeral Devnet wallet, wait for a 0.01 SOL funding transfer from Phantom, and verify a tiny transfer"
         required: true
         type: boolean
         default: false
@@ -22,15 +22,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install Devnet Proof-of-Work faucet CLI
-        run: cargo install devnet-pow --version 0.1.4
       - name: Install collector dependencies
         run: python -m pip install -r collector/requirements.txt
       - name: Run offline unit tests
         run: python -m unittest collector.tests.test_devnet_wallet_cycle collector.tests.test_live_runtime_adapter
-      - name: Run Devnet PoW wallet transfer
+      - name: Generate ephemeral wallet and await Phantom funding
         env:
           PUMPPILOT_ALLOW_DEVNET_WALLET_TEST: "1"
-          DEVNET_POW_FEE_PAYER_KEYPAIR: ${{ secrets.DEVNET_POW_FEE_PAYER_KEYPAIR }}
         run: python -m collector.devnet_wallet_cycle --run-devnet
