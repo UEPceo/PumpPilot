@@ -47,14 +47,26 @@ def _integer(value: Any, name: str) -> int:
     return int(number)
 
 
-def _decimal(value: Any, name: str) -> Decimal:
+def _decimal(value: Any, name: str, *, allow_negative: bool = False) -> Decimal:
     try:
         number = Decimal(str(value))
     except (InvalidOperation, ValueError, TypeError):
         raise PaperQuoteContractError(f"{name}_invalid") from None
-    if not number.is_finite() or number < 0:
+    if not number.is_finite() or (number < 0 and not allow_negative):
         raise PaperQuoteContractError(f"{name}_invalid")
     return number
+
+
+def _nonnegative_integer(value: Any, name: str) -> int:
+    if isinstance(value, bool):
+        raise PaperQuoteContractError(f"{name}_invalid")
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        raise PaperQuoteContractError(f"{name}_invalid") from None
+    if not number.is_finite() or number < 0 or number != number.to_integral_value():
+        raise PaperQuoteContractError(f"{name}_invalid")
+    return int(number)
 
 
 def assess_round_trip(
@@ -111,8 +123,10 @@ def assess_round_trip(
         raise PaperQuoteContractError("sell_quantity_mismatch")
     if not buy.get("router") or not sell.get("router"):
         raise PaperQuoteContractError("route_missing")
-    buy_impact = _decimal(buy.get("price_impact_pct"), "buy_price_impact")
-    sell_impact = _decimal(sell.get("price_impact_pct"), "sell_price_impact")
+    buy_impact = _decimal(buy.get("price_impact_pct"), "buy_price_impact", allow_negative=True)
+    sell_impact = _decimal(sell.get("price_impact_pct"), "sell_price_impact", allow_negative=True)
+    if abs(buy_impact) > Decimal(100) or abs(sell_impact) > Decimal(100):
+        raise PaperQuoteContractError("price_impact_out_of_range")
     reasons: list[str] = []
     if buy_impact > max_leg_impact_pct or sell_impact > max_leg_impact_pct:
         reasons.append("route_impact_exceeds_limit")
@@ -145,7 +159,7 @@ def assess_round_trip(
     network_fee_lamports = 0
     if fees_complete:
         network_fee_lamports = sum(
-            _integer(buy[field], field) + _integer(sell[field], field)
+            _nonnegative_integer(buy[field], field) + _nonnegative_integer(sell[field], field)
             for field in fee_fields
         )
     fee_drag_pct = (
