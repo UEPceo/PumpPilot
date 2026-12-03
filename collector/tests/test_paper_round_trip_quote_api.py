@@ -94,6 +94,17 @@ class PaperRoundTripQuoteApiTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get(path, headers=self.headers("GET", path))
         self.assertEqual(response.status, 404)
 
+    async def test_position_exit_quote_requires_exact_positive_raw_quantity(self):
+        path = f"/internal/v1/market/{self.mint}/paper-position-exit-quote?token_amount_raw=0"
+        response = await self.client.get(path, headers=self.headers("GET", path))
+        self.assertEqual(response.status, 400)
+
+    async def test_position_exit_quote_fails_closed_without_dual_provider_authority(self):
+        path = f"/internal/v1/market/{self.mint}/paper-position-exit-quote?token_amount_raw=2000000000"
+        response = await self.client.get(path, headers=self.headers("GET", path))
+        self.assertEqual(response.status, 409)
+        self.assertIn("transfer_fee_unverified", await response.text())
+
     async def test_rejects_stale_quote(self):
         async with self.pool.acquire() as conn:
             await conn.execute(
