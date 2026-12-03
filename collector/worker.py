@@ -25,7 +25,7 @@ from .strategy_quality import monitor_loop
 from .candidate_discovery import discovery_loop
 from .market_observer import run_with_pool as market_observer_loop
 from .pumpfun_readonly import pumpfun_readonly_loop
-from .pumpfun_curve_quotes import start_quote_task
+from .pumpfun_curve_quotes import PUMP_PROGRAM_ID, start_quote_task
 from .mint_authorities import observe_mint_with_quorum
 from .holder_samples import observe_holder_sample_with_quorum
 from .jupiter_route_quotes import start_quote_task as start_jupiter_quote_task
@@ -37,6 +37,8 @@ MAX_PENDING_DECODE = int(os.getenv("COLLECTOR_MAX_PENDING_DECODE", "1000"))
 HTTP_TIMEOUT_SECONDS = float(os.getenv("COLLECTOR_HTTP_TIMEOUT_SECONDS", "8"))
 COLLECTOR_RUN_SECONDS = int(os.getenv("COLLECTOR_RUN_SECONDS", "0"))
 SHUTDOWN_GRACE_SECONDS = float(os.getenv("COLLECTOR_SHUTDOWN_GRACE_SECONDS", "10"))
+RISK_OBSERVATION_INTERVAL_SECONDS = max(60, int(os.getenv("RISK_OBSERVATION_INTERVAL_SECONDS", "120")))
+RISK_OBSERVATION_BATCH_SIZE = max(1, min(10, int(os.getenv("RISK_OBSERVATION_BATCH_SIZE", "2"))))
 RECONNECT_MAX_SECONDS = 30
 
 
@@ -650,6 +652,89 @@ async def decode_worker(
             queue.task_done()
 
 
+async def risk_observation_loop(pool: asyncpg.Pool) -> None:
+    """Backfill dual-provider mint and holder evidence for recently traded Pump mints."""
+    timeout = aiohttp.ClientTimeout(total=max(8.0, HTTP_TIMEOUT_SECONDS))
+    connector = aiohttp.TCPConnector(limit=2, ttl_dns_cache=300)
+    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+        while True:
+            try:
+                providers = load_providers()
+                async with pool.acquire() as conn:
+                    rows = await conn.fetch(
+                        """WITH recent_mints AS (
+                             SELECT mint,max(received_at) AS last_seen
+                             FROM collector_decoded_events
+                             WHERE program_id=$1 AND mint IS NOT NULL
+                               AND relation IN ('created','bought','sold')
+                               AND received_at >= now()-interval '24 hours'
+                             GROUP BY mint
+                           ),
+                           authority AS (
+                             SELECT mint,count(DISTINCT provider_id) AS provider_count,
+                                    count(DISTINCT (owner_program,mint_authority,freeze_authority,
+                                                    supply_raw,decimals,initialized)) AS variants,
+                                    max(slot)-min(slot) AS slot_spread,
+                                    (array_agg(owner_program ORDER BY observed_at DESC))[1] AS owner_program,
+                                    (array_agg(supply_raw::text ORDER BY observed_at DESC))[1] AS supply_raw
+                             FROM collector_mint_authority_observations
+                             WHERE observed_at >= now()-interval '6 hours'
+                             GROUP BY mint
+                           ),
+                           holders AS (
+                             SELECT mint,count(DISTINCT provider_id) AS provider_count
+                             FROM collector_holder_sample_observations
+                             WHERE observed_at >= now()-interval '6 hours'
+                             GROUP BY mint
+                           )
+                           SELECT r.mint,COALESCE(a.provider_count,0) AS authority_provider_count,
+                                  COALESCE(a.variants,0) AS authority_variants,
+                                  COALESCE(a.slot_spread,999999) AS authority_slot_spread,
+                                  a.owner_program,a.supply_raw,
+                                  COALESCE(h.provider_count,0) AS holder_provider_count
+                           FROM recent_mints r
+                           LEFT JOIN authority a ON a.mint=r.mint
+                           LEFT JOIN holders h ON h.mint=r.mint
+                           WHERE COALESCE(a.provider_count,0)<2
+                              OR (a.provider_count>=2 AND a.variants=1
+                                  AND a.slot_spread<=32 AND COALESCE(h.provider_count,0)<2)
+                           ORDER BY r.last_seen DESC LIMIT $2""",
+                        PUMP_PROGRAM_ID, RISK_OBSERVATION_BATCH_SIZE,
+                    )
+                for row in rows:
+                    owner_program = row["owner_program"]
+                    supply_raw = row["supply_raw"]
+                    if int(row["authority_provider_count"]) < 2:
+                        authority = await observe_mint_with_quorum(
+                            pool, session, providers, row["mint"],
+                        )
+                        LOG.info(
+                            "risk mint=%s authority_status=%s providers=%s",
+                            row["mint"][:10], authority.get("status"),
+                            authority.get("provider_count", 0),
+                        )
+                        if authority.get("status") != "available":
+                            continue
+                        owner_program = authority["owner_program"]
+                        supply_raw = authority["supply_raw"]
+                    elif int(row["authority_variants"]) != 1 or int(row["authority_slot_spread"]) > 32:
+                        continue
+                    if int(row["holder_provider_count"]) < 2 and owner_program and supply_raw:
+                        holder = await observe_holder_sample_with_quorum(
+                            pool, session, providers, row["mint"], owner_program, supply_raw,
+                        )
+                        LOG.info(
+                            "risk mint=%s holder_status=%s providers=%s",
+                            row["mint"][:10], holder.get("status"),
+                            holder.get("provider_count", 0),
+                        )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOG.warning("risk_observation_cycle_failed error_type=%s", type(exc).__name__)
+            await asyncio.sleep(RISK_OBSERVATION_INTERVAL_SECONDS)
+
+
 async def main() -> None:
     logging.basicConfig(
         level=os.getenv("LOG_LEVEL", "INFO"),
@@ -682,6 +767,7 @@ async def main() -> None:
         ))
         tasks.append(asyncio.create_task(monitor_loop(pool)))
         tasks.append(asyncio.create_task(discovery_loop(pool)))
+        tasks.append(asyncio.create_task(risk_observation_loop(pool)))
         tasks.append(asyncio.create_task(market_observer_loop(pool)))
         tasks.append(asyncio.create_task(pumpfun_readonly_loop(pool)))
         tasks.append(await start_quote_task(pool))
