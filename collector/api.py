@@ -2130,6 +2130,9 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                FROM collector_holder_sample_observations
                WHERE mint=$1 ORDER BY observed_at DESC LIMIT 2""", mint,
         )
+        paper_account = await conn.fetchrow(
+            """SELECT account_id FROM paper_accounts ORDER BY created_at DESC LIMIT 1"""
+        )
 
     now = datetime.now(timezone.utc)
     now_ms = int(now.timestamp() * 1000)
@@ -2189,6 +2192,27 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         authority_data["ownership_distribution_status"] = (
             "partial_top20_token_account_sample" if holder_data else "missing"
         )
+
+    account_risk_data = None
+    account_risk_missing_reason = "no_paper_account_available"
+    if paper_account is not None:
+        try:
+            recovered_account = await recover_account_snapshot(
+                request.app[POOL_KEY], paper_account["account_id"],
+            )
+            account_risk_data = {
+                "account_id": recovered_account["account"]["account_id"],
+                "account_mode": recovered_account["account"]["account_mode"],
+                "paused": recovered_account["account"]["paused"],
+                "entries_frozen": recovered_account["account"]["entries_frozen"],
+                "reconciliation": recovered_account["reconciliation"],
+                "source": recovered_account["source"],
+                **recovered_account["risk"],
+                "snapshot_scope": "fictitious_paper_account_only",
+            }
+            account_risk_missing_reason = "mark_to_market_and_executable_exit_quote_unavailable"
+        except (PaperLedgerCorruption, PaperAccountUnavailable):
+            account_risk_missing_reason = "paper_ledger_recovery_or_reconciliation_failed"
 
     if market is not None:
         observed_ms = int(market["observed_at"].timestamp() * 1000)
@@ -2341,15 +2365,21 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             "missing_reason": "two_provider_fresh_mint_authority_quorum_unavailable",
         }
 
-    # Execution and account risk remain fail-closed until independently validated.
-    for key, reason in (
-        ("execution_readiness", "no_size_specific_executable_sell_quote_or_all_in_cost_model"),
-        ("account_risk_snapshot", "account_state_must_come_from_reconciled_paper_ledger"),
-    ):
-        components[key] = {
-            "status": "missing", "source": None, "observed_at_ms": None,
-            "field_path": key, "data": None, "missing_reason": reason,
-        }
+    # A reconciled paper-ledger risk view is useful, but remains partial until
+    # position mark-to-market and executable exit quotes are independently sourced.
+    components["execution_readiness"] = {
+        "status": "missing", "source": None, "observed_at_ms": None,
+        "field_path": "execution_readiness", "data": None,
+        "missing_reason": "no_size_specific_executable_sell_quote_or_all_in_cost_model",
+    }
+    components["account_risk_snapshot"] = {
+        "status": "partial" if account_risk_data is not None else "missing",
+        "source": "postgresql_paper_fill_ledger" if account_risk_data is not None else None,
+        "observed_at_ms": now_ms if account_risk_data is not None else None,
+        "field_path": "account_risk_snapshot",
+        "data": account_risk_data,
+        "missing_reason": account_risk_missing_reason,
+    }
 
     return web.json_response({
         "schema_version": 1,
