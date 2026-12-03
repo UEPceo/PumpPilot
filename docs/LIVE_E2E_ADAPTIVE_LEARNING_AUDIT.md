@@ -61,3 +61,11 @@ The 100,000-transaction synthetic PAPER soak reported net PnL **−5.88617496509
 - PAPER candidate observer: decision audit only; no entries created by this observer.
 - Turnkey signer: isolated Devnet-only primitive; no broadcast.
 - Mainnet LIVE: **OFF / NOT READY**.
+
+## Neon runtime snapshot (2026-12-03 19:36 UTC)
+
+- 2/5 enabled feeds had a healthy heartbeat: Helius and Solana Public RPC. OnFinality and Vibestation were disconnected; PublicNode's heartbeat was stale.
+- 9 active candidates; 0 StrategyInput-ready; 0 entry-authorized; 0 strategy observations in the last 30 minutes.
+- 7 route quotes were fresh (<120 seconds), and all 7 had network-fee data. 0/7 had complete token transfer fees, 0/7 had simulation evidence, and 0/7 were execution-ready. All 7 had non-positive round-trip route return.
+
+This is improved market ingestion versus the previous zero-fresh-quote snapshot, but it does not satisfy the execution, risk, or learning gates.
