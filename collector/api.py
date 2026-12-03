@@ -261,6 +261,10 @@ async def _brain_evidence_inventory(conn) -> dict:
             ("mint_authority", "mint_authority_24h"),
             ("holder_samples", "holder_samples_24h"),
             ("jupiter_route_quotes", "jupiter_quotes_24h"),
+            ("pumpfun_curve_quotes", "curve_quotes_24h"),
+            ("executable_route_quotes", "executable_quotes_24h"),
+            ("paper_outcomes", "paper_outcomes_30d"),
+            ("paper_trade_scores", "paper_trade_scores_30d"),
         ) if int(values.get(key) or 0) == 0
     ]
     return values
