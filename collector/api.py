@@ -2435,8 +2435,13 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         "observed_at_ms": int(route_quote["observed_at"].timestamp() * 1000) if execution_data is not None else None,
         "field_path": "execution_readiness",
         "data": execution_data,
-        "missing_reason": "priority_fee_rent_transfer_fee_and_simulation_incomplete"
-            if execution_data is not None else "no_fresh_size_specific_buy_sell_route_quote",
+        "missing_reason": (
+            "transfer_fee_simulation_and_landing_incomplete"
+            if execution_data is not None and execution_data["network_fees_complete"]
+            else "network_fee_transfer_fee_simulation_and_landing_incomplete"
+            if execution_data is not None
+            else "no_fresh_size_specific_buy_sell_route_quote"
+        ),
     }
     components["account_risk_snapshot"] = {
         "status": "partial" if account_risk_data is not None else "missing",
