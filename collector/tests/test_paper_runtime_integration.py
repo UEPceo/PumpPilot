@@ -278,6 +278,13 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 mint, wallet, now,
             )
             await conn.execute(
+                """INSERT INTO collector_decoded_events
+                   (signature,slot,event_index,program_id,instruction_name,relation,
+                    actor_wallet,mint,provider_id,observed_at,decoder_version,account_map)
+                   VALUES($1,100,0,$2,'buy','bought',$3,$4,$5,$6,'test-decoder','{}'::jsonb)""",
+                signature, program, wallet, mint, provider_a, now,
+            )
+            await conn.execute(
                 """INSERT INTO wallet_graph_evidence
                    (edge_id,provider_id,signature,slot,event_index,observed_at,confidence)
                    VALUES($1,$2,$3,100,0,$4,0.9)""",
