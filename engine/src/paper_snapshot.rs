@@ -263,7 +263,7 @@ pub fn assess_jupiter_round_trip_quote(
         reasons.push("route_impact_exceeds_limit");
     }
     let stressed_net_return_pct = if fees_complete {
-        let fee_lamports: u128 = fees.iter().map(|value| *value.unwrap() as u128).sum();
+        let fee_lamports: u128 = fees.iter().map(|value| value.unwrap() as u128).sum();
         let fee_drag = fee_lamports as f64 / quote.buy_input_raw as f64 * 100.0;
         Some(route_return_pct - fee_drag - 1.0
             - quote.buy_price_impact_pct - quote.sell_price_impact_pct)
