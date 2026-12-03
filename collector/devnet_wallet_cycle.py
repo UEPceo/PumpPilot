@@ -85,11 +85,11 @@ def _publish_funding_address(address: str) -> None:
     expires_at = (datetime.now(timezone.utc) + timedelta(seconds=MAX_WAIT_SECONDS)).strftime("%Y-%m-%d %H:%M:%S UTC")
     run_url = f"https://github.com/{repository}/actions/runs/{run_id}"
     comment = (
-        "## PumpPilot Devnet funding address (temporary)\\n\\n"
-        f"**Network:** Solana Devnet only\\n\\n"
-        f"**Public address:** `{address}`\\n\\n"
-        f"**Expires:** approximately {expires_at} (20-minute funding window)\\n\\n"
-        f"**Workflow:** {run_url}\\n\\n"
+        "## PumpPilot Devnet funding address (temporary)\n\n"
+        f"**Network:** Solana Devnet only\n\n"
+        f"**Public address:** `{address}`\n\n"
+        f"**Expires:** approximately {expires_at} (20-minute funding window)\n\n"
+        f"**Workflow:** {run_url}\n\n"
         "Send only 0.01 Devnet SOL, and only while this exact run is still waiting. "
         "Never send Mainnet SOL. The private key remains only in runner memory and is not published."
     )
