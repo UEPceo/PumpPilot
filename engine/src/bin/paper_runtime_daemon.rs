@@ -10,7 +10,7 @@ use pumppilot_engine::indicator_intelligence::{analyze as analyze_indicators, In
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
-use pumppilot_engine::strategy_runtime::AdaptiveNetEdgeRuntime;
+use pumppilot_engine::strategy_runtime::{AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
 use pumppilot_engine::edge_optimizer::SetupKey;
 use std::env;
 use std::process::ExitCode;
@@ -227,10 +227,41 @@ fn process_candidate_preselection(
                     pumppilot_engine::strategy::EntryAction::EnterPaper
                         | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
                 ) {
-                    runtime.evaluate_entry(&build.input, SetupKey { regime, setup })
+                    // Candidate decisions must consume the same fresh, dual-provider
+                    // on-chain flow gate used by the persisted PAPER entry boundary.
+                    // A failed context fetch becomes an unhealthy snapshot and therefore WATCH.
+                    let context = client.market_context(mint).unwrap_or_else(|_| unhealthy_context());
+                    let flow = OnchainFlowEvidence {
+                        age_ms: if context.onchain_evidence_fresh { 0 } else { u64::MAX },
+                        provider_coverage_pct: context.onchain_provider_agreement_coverage_pct,
+                        event_count_5m: context.onchain_event_count_5m,
+                        unique_buyers_30s: context.onchain_unique_buyers_30s,
+                        unique_sellers_30s: context.onchain_unique_sellers_30s,
+                        net_flow_ratio_pct: context.onchain_net_flow_ratio_pct,
+                        top_wallet_share_pct: context.onchain_top_wallet_share_pct,
+                        buyer_change_pct: context.onchain_buyer_change_pct,
+                        creator_sold_60s: context.onchain_creator_sold_60s,
+                        price_change_pct: context.price_change_pct,
+                    };
+                    let gated = runtime.evaluate_entry_with_onchain_flow(
+                        &build.input, SetupKey { regime, setup }, &flow,
+                    );
+                    let flow_json = format!(
+                        "{{\"fresh\":{},\"provider_coverage_pct\":{},\"event_count_5m\":{},\"unique_buyers_30s\":{},\"unique_sellers_30s\":{},\"net_flow_ratio_pct\":{},\"top_wallet_share_pct\":{},\"buyer_change_pct\":{},\"creator_sold_60s\":{},\"price_change_pct\":{}}}",
+                        context.onchain_evidence_fresh,
+                        flow.provider_coverage_pct.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                        flow.event_count_5m, flow.unique_buyers_30s, flow.unique_sellers_30s,
+                        flow.net_flow_ratio_pct.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                        flow.top_wallet_share_pct.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                        flow.buyer_change_pct.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                        flow.creator_sold_60s.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                        flow.price_change_pct.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                    );
+                    (gated, flow_json)
                 } else {
-                    base_decision
+                    (base_decision, "null".to_string())
                 };
+                let (decision, flow_json) = decision;
                 let reasons = decision.reasons.iter().map(|reason| format!("\"{}\"", reason))
                     .collect::<Vec<_>>().join(",");
                 let decision_json = format!(
@@ -239,7 +270,7 @@ fn process_candidate_preselection(
                     decision.stages_passed, decision.stages_total, reasons
                 );
                 (
-                    format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{}}}", decision.action, setup, regime),
+                    format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{},\"onchain_flow\":{}}}", decision.action, setup, regime, flow_json),
                     decision_json,
                 )
             }
