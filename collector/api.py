@@ -2156,9 +2156,58 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                FROM collector_jupiter_route_quotes
                WHERE mint=$1 ORDER BY observed_at DESC,quote_id DESC LIMIT 1""", mint,
         )
+        feed_rows = await conn.fetch(
+            """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
+               FROM collector_feeds
+               WHERE enabled=TRUE
+                 AND provider_id IN (
+                   SELECT DISTINCT provider_id FROM collector_decoded_event_sources
+                   WHERE mint=$1
+                 )
+               ORDER BY provider_id""",
+            mint,
+        )
+        launch_flow = await conn.fetchrow(
+            """SELECT
+                 COUNT(*) AS reconciled_events_5m,
+                 COUNT(DISTINCT actor_wallet) FILTER (
+                   WHERE direction='inflow_to_token'
+                     AND observed_at >= now()-interval '30 seconds'
+                 ) AS organic_buyers_30s,
+                 COUNT(DISTINCT actor_wallet) FILTER (
+                   WHERE direction='inflow_to_token'
+                 ) AS unique_buyers_5m,
+                 BOOL_OR(
+                   direction='outflow_from_token' AND actor_wallet=$2
+                   AND observed_at >= now()-interval '60 seconds'
+                 ) AS creator_sold_60s,
+                 MAX(observed_at) AS latest_observed_at
+               FROM collector_capital_flow_events f
+               WHERE token_mint=$1
+                 AND attribution_status='single_swap_quote_reconciled'
+                 AND observed_at >= now()-interval '5 minutes'
+                 AND observed_at <= now()
+                 AND (SELECT COUNT(DISTINCT provider_id)
+                      FROM collector_decoded_event_sources s
+                      WHERE s.signature=f.signature AND s.event_index=f.event_index
+                        AND s.program_id=f.program_id)=2""",
+            mint, launch["creator"] if launch else None,
+        )
+
 
     now = datetime.now(timezone.utc)
     now_ms = int(now.timestamp() * 1000)
+    healthy_feeds = [
+        row for row in feed_rows
+        if bool(row["connected"]) and not bool(row["integrity_blocked"])
+        and row["last_heartbeat_at"] is not None
+        and 0 <= (now - row["last_heartbeat_at"]).total_seconds() <= 30
+    ]
+    feed_healthy = len(feed_rows) == 2 and len(healthy_feeds) == 2
+    feed_observed_at = (
+        min(row["last_heartbeat_at"] for row in feed_rows if row["last_heartbeat_at"] is not None)
+        if feed_rows and all(row["last_heartbeat_at"] is not None for row in feed_rows) else None
+    )
     components = {}
     holder_data = None
     authority_agreement = False
@@ -2182,6 +2231,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "supply_raw": first["supply_raw"], "decimals": int(first["decimals"]),
                 "initialized": bool(first["initialized"]),
                 "token_2022_extensions_present": any(row["token_2022_extensions_present"] for row in authority_rows),
+                "feed_gap_detected": not feed_healthy,
                 "top10_holder_pct": None,
                 "top10_account_balance_pct": holder_data["top10_account_balance_pct"] if holder_data else None,
                 "holder_sample": holder_data,
@@ -2296,12 +2346,13 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             "missing_reason": "no_wallet_graph_evidence",
         }
 
-    if launch is not None or checkpoint is not None:
-        observed = checkpoint["captured_at"] if checkpoint else launch["created_at"]
-        observed_ms = int(observed.timestamp() * 1000) if observed else None
+    if launch is not None or checkpoint is not None or feed_rows:
+        launch_observed = checkpoint["captured_at"] if checkpoint else (launch["created_at"] if launch else None)
+        component_times = [value for value in (launch_observed, feed_observed_at) if value is not None]
+        observed_ms = int(min(component_times).timestamp() * 1000) if component_times else None
         components["launch_behaviour"] = {
             "status": "partial",
-            "source": "token_launches+launch_checkpoints",
+            "source": "collector_feeds+dual_provider_capital_flow+token_launches+launch_checkpoints",
             "observed_at_ms": observed_ms,
             "field_path": "launch_behaviour",
             "data": {
@@ -2311,15 +2362,25 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "created_slot": launch["created_slot"] if launch else None,
                 "decoder_version": launch["decoder_version"] if launch else None,
                 "launch_completeness": launch["completeness"] if launch else None,
+                "feed_gap_detected": not feed_healthy,
+                "healthy_provider_count": len(healthy_feeds),
+                "reconciled_flow_events_5m": int(launch_flow["reconciled_events_5m"] or 0) if feed_healthy else None,
+                "organic_buyers_30s": int(launch_flow["organic_buyers_30s"] or 0) if feed_healthy else None,
+                "unique_buyers_5m": int(launch_flow["unique_buyers_5m"] or 0) if feed_healthy else None,
+                "creator_sold_within_60s": True if launch_flow["creator_sold_60s"] is True else None,
                 "checkpoint": _json_safe(dict(checkpoint)) if checkpoint else None,
             },
-            "missing_reason": "partial_checkpoint_is_not_complete_launch_behaviour",
+            "missing_reason": (
+                "partial_checkpoint_is_not_complete_launch_behaviour"
+                if launch is not None or checkpoint is not None
+                else "launch_metadata_unavailable_feed_health_only"
+            ),
         }
     else:
         components["launch_behaviour"] = {
             "status": "missing", "source": None, "observed_at_ms": None,
             "field_path": "launch_behaviour", "data": None,
-            "missing_reason": "no_launch_or_checkpoint",
+            "missing_reason": "no_launch_or_checkpoint_or_feed_health",
         }
 
     ordered_candles = list(reversed(candles))

@@ -3,6 +3,8 @@
 //! this typed envelope without filling absent values. This module validates schema, mint,
 //! per-component provenance and freshness before invoking the sole StrategyInput builder.
 //! Displayed liquidity and bonding-curve quotes are never promoted to executable depth.
+use crate::behavior::LaunchBehaviour;
+use crate::rugpull::{MarketExitRisk, OwnershipRisk, RugpullSnapshot, TokenControlRisk};
 use crate::strategy_input_builder::{build_strategy_input, StrategyInputBuild, StrategyInputParts};
 
 pub const COLLECTOR_STRATEGY_INPUT_SCHEMA_VERSION: u16 = 1;
@@ -250,8 +252,9 @@ fn component_data<'a>(
 }
 
 /// Decode collector JSON into typed Rust evidence. Only safe semantic/unit mappings are used.
-/// USD liquidity/volume never populate SOL-denominated fields. Incomplete behaviour, controls,
-/// execution readiness and account risk remain absent until their real sources exist.
+/// USD liquidity/volume never populate SOL-denominated fields. Partial launch and token-control
+/// observations become typed Option-rich components; unknown values remain None and block review.
+/// Execution readiness and account risk remain absent until their complete sources exist.
 pub fn decode_collector_strategy_input_json(
     raw: &[u8],
     expected_mint: &str,
@@ -292,6 +295,107 @@ pub fn decode_collector_strategy_input_json(
         provider_agreement_coverage_pct: json_f64(data, "provider_agreement_coverage_pct"),
         relation_types: json_u64(data, "relation_types").unwrap_or(0),
         latest_event_age_ms: json_u64(data, "latest_event_age_ms"),
+    });
+
+    // Build typed, explicitly partial launch features from fields the collector
+    // actually observed. Unknown feed integrity is represented as a blocking gap,
+    // never as a benign false value.
+    let launch_behaviour = component_data(components, "launch_behaviour")?.map(|data| {
+        let checkpoint = data.get("checkpoint");
+        let created_at_ms = json_u64(data, "created_at_ms");
+        let age_seconds = json_u64(data, "age_seconds").or_else(|| {
+            created_at_ms.map(|created| generated_at_ms.saturating_sub(created) / 1_000)
+        }).unwrap_or(u64::MAX);
+        LaunchBehaviour {
+            age_seconds,
+            feed_gap_detected: data.get("feed_gap_detected").and_then(|v| v.as_bool()).unwrap_or(true),
+            creator_prior_launches_60m: json_u64(data, "creator_prior_launches_60m").and_then(|v| u32::try_from(v).ok()),
+            creator_sold_within_60s: data.get("creator_sold_within_60s").and_then(|v| v.as_bool()),
+            creator_bundle_supply_pct: json_f64(data, "creator_bundle_supply_pct"),
+            first_block_external_buyers: json_u64(data, "first_block_external_buyers").and_then(|v| u32::try_from(v).ok()),
+            sniper_wallets_first_3_blocks: json_u64(data, "sniper_wallets_first_3_blocks").and_then(|v| u32::try_from(v).ok()),
+            organic_buyers_30s: json_u64(data, "organic_buyers_30s").and_then(|v| u32::try_from(v).ok()),
+            unique_buyers_5m: checkpoint.and_then(|v| json_u64(v, "unique_buyers")).and_then(|v| u32::try_from(v).ok()),
+            top10_holder_pct: checkpoint.and_then(|v| json_f64(v, "top10_holder_pct")),
+            sell_depth_to_position_ratio: checkpoint.and_then(|v| json_f64(v, "sell_depth_to_position_ratio")),
+            wash_trade_suspected: data.get("wash_trade_suspected").and_then(|v| v.as_bool()),
+            metadata_host: data.get("metadata_host").and_then(|v| v.as_str()).map(str::to_owned),
+        }
+    });
+
+    // Rugpull risk receives only independently observed controls and checkpoint
+    // fields. Token-2022 extensions, full holder census and unmeasured risk fields
+    // remain None so assess_rugpull() blocks rather than assuming they are absent.
+    let rugpull = component_data(components, "token_control_and_ownership_risk")?.map(|data| {
+        let checkpoint = components.get("launch_behaviour")
+            .and_then(|v| v.get("data"))
+            .and_then(|v| v.get("checkpoint"));
+        let observed_at_ms = components.get("token_control_and_ownership_risk")
+            .and_then(|v| v.get("observed_at_ms"))
+            .and_then(|v| v.as_u64()).unwrap_or(0);
+        let sell_quote_available = checkpoint.and_then(|v| v.get("sell_quote_available"))
+            .and_then(|v| v.as_bool());
+        RugpullSnapshot {
+            observed_at_ms,
+            controls: TokenControlRisk {
+                mint_authority_active: data.get("mint_authority_active").and_then(|v| v.as_bool()),
+                freeze_authority_active: data.get("freeze_authority_active").and_then(|v| v.as_bool()),
+                permanent_delegate: data.get("permanent_delegate").and_then(|v| v.as_bool()),
+                transfer_hook_present: data.get("transfer_hook_present").and_then(|v| v.as_bool()),
+                default_frozen: data.get("default_frozen").and_then(|v| v.as_bool()),
+                non_transferable: data.get("non_transferable").and_then(|v| v.as_bool()),
+                transfer_fee_pct: json_f64(data, "transfer_fee_pct"),
+                metadata_mutable: data.get("metadata_mutable").and_then(|v| v.as_bool()),
+            },
+            ownership: OwnershipRisk {
+                creator_sold_supply_pct_60s: json_f64(data, "creator_sold_supply_pct_60s"),
+                creator_sold_supply_pct_5m: json_f64(data, "creator_sold_supply_pct_5m"),
+                related_wallet_supply_pct: json_f64(data, "related_wallet_supply_pct"),
+                related_wallet_sold_supply_pct_5m: json_f64(data, "related_wallet_sold_supply_pct_5m"),
+                top1_holder_pct: checkpoint.and_then(|v| json_f64(v, "top1_holder_pct")),
+                top5_holder_pct: checkpoint.and_then(|v| json_f64(v, "top5_holder_pct")),
+                top10_holder_pct: checkpoint.and_then(|v| json_f64(v, "top10_holder_pct")),
+                creator_funding_cluster_detected: data.get("creator_funding_cluster_detected").and_then(|v| v.as_bool()),
+            },
+            market: MarketExitRisk {
+                liquidity_now_quote: checkpoint.and_then(|v| json_f64(v, "liquidity_quote")),
+                liquidity_60s_ago_quote: data.get("liquidity_60s_ago_quote").and_then(|v| v.as_f64()),
+                price_drawdown_60s_pct: data.get("price_drawdown_60s_pct").and_then(|v| v.as_f64()),
+                organic_buyers_30s: json_u64(data, "organic_buyers_30s").and_then(|v| u32::try_from(v).ok()),
+                wash_trading_suspected: data.get("wash_trade_suspected").and_then(|v| v.as_bool()),
+                sell_quote_available,
+                sell_quote_age_ms: checkpoint.and_then(|v| json_u64(v, "sell_quote_age_ms")),
+                sell_price_impact_pct: checkpoint.and_then(|v| json_f64(v, "sell_price_impact_pct")),
+                sell_depth_to_position_ratio: checkpoint.and_then(|v| json_f64(v, "sell_depth_to_position_ratio")),
+                feed_gap_detected: data.get("feed_gap_detected").and_then(|v| v.as_bool()).unwrap_or(true),
+            },
+        }
+    });
+
+    // Route quotes become a typed partial ExecutionReadiness record. A single
+    // Jupiter quote is not a two-provider quorum; missing size-specific exit depth,
+    // simulation and all-in costs remain None and are explicit blocking gates.
+    let execution_readiness = component_data(components, "execution_readiness")?.map(|data| {
+        let quote_age_ms = json_u64(data, "quote_age_ms");
+        let provider_count = data.get("quote_provider")
+            .and_then(|v| v.as_str())
+            .filter(|value| !value.trim().is_empty())
+            .map(|_| 1).unwrap_or(0);
+        crate::strategy::ExecutionReadiness {
+            provider_count,
+            matching_provider_count: 0,
+            mismatched_provider_count: 0,
+            provider_agreement_coverage_pct: None,
+            slot_gap_detected: true,
+            sell_quote_fresh: quote_age_ms.map(|age| age <= 3_000).unwrap_or(false),
+            sell_quote_age_ms: quote_age_ms,
+            sell_depth_to_position_ratio: json_f64(data, "sell_depth_to_position_ratio"),
+            round_trip_cost_fraction: json_f64(data, "round_trip_cost_fraction"),
+            expected_gross_edge_fraction: json_f64(data, "expected_gross_edge_fraction"),
+            minimum_net_edge_fraction: json_f64(data, "minimum_net_edge_fraction"),
+            estimated_entry_impact_pct: json_f64(data, "buy_price_impact_pct"),
+            estimated_exit_impact_pct: json_f64(data, "sell_price_impact_pct"),
+        }
     });
 
     let candles = if let Some(data) = component_data(components, "ohlcv_history")? {
@@ -349,7 +453,11 @@ pub fn decode_collector_strategy_input_json(
     } else { None };
 
     let mut provenance = Vec::new();
-    for name in ["token_snapshot", "onchain_graph", "ohlcv_history"] {
+    for name in [
+        "token_snapshot", "onchain_graph", "launch_behaviour",
+        "token_control_and_ownership_risk", "ohlcv_history",
+        "execution_readiness", "account_risk_snapshot",
+    ] {
         let component = components.get(name).ok_or(CollectorAdapterError::InvalidComponentData(name))?;
         let observed_at_ms = component.get("observed_at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
         if observed_at_ms > 0 && component.get("data").is_some_and(|v| !v.is_null()) {
@@ -364,8 +472,10 @@ pub fn decode_collector_strategy_input_json(
     Ok(CollectorStrategyInputEnvelope {
         schema_version, mint, generated_at_ms,
         parts: StrategyInputParts {
-            snapshot, onchain_graph, behaviour: None, rugpull: None, candles,
-            execution: None, account: None, strategy_cohort: None,
+            snapshot, onchain_graph, behaviour: launch_behaviour, rugpull, candles,
+            // AccountRisk still requires a reconciled policy, mark-to-market and
+            // stop-distance inputs; those are not inferred from a paper balance.
+            execution: execution_readiness, account: None, strategy_cohort: None,
         },
         provenance,
     })
@@ -413,7 +523,36 @@ pub fn adapt_collector_strategy_input(
             return Err(CollectorAdapterError::StaleComponent(component));
         }
     }
+    // When the seven-component draft is still incomplete, inspect any typed
+    // partial behaviour/risk components as well. This gives the candidate audit
+    // actionable field-level blockers without pretending a StrategyInput is ready.
     if !missing.is_empty() {
+        if let Some(behaviour) = envelope.parts.behaviour.as_ref() {
+            if !crate::behavior::assess_launch_behaviour(behaviour).eligible_for_paper_review {
+                missing.push("incomplete_launch_behaviour_fields");
+            }
+        }
+        if let Some(rugpull) = envelope.parts.rugpull.as_ref() {
+            if crate::rugpull::assess_rugpull(rugpull).block_new_entries {
+                missing.push("incomplete_token_control_ownership_or_exit_risk_fields");
+            }
+        }
+        if let Some(execution) = envelope.parts.execution.as_ref() {
+            if execution.provider_count < 2 || execution.matching_provider_count < 2
+                || execution.mismatched_provider_count != 0
+                || execution.provider_agreement_coverage_pct != Some(100.0)
+                || execution.slot_gap_detected {
+                missing.push("incomplete_execution_provider_quorum_and_slot_continuity");
+            }
+            if !execution.sell_quote_fresh
+                || execution.sell_quote_age_ms.map(|age| age > 3_000).unwrap_or(true)
+                || execution.sell_depth_to_position_ratio.map(|v| !v.is_finite() || v < 2.0).unwrap_or(true)
+                || execution.round_trip_cost_fraction.map(|v| !v.is_finite() || v < 0.0).unwrap_or(true)
+                || execution.expected_gross_edge_fraction.map(|v| !v.is_finite() || v <= 0.0).unwrap_or(true)
+                || execution.minimum_net_edge_fraction.map(|v| !v.is_finite() || v < 0.0).unwrap_or(true) {
+                missing.push("incomplete_execution_exit_depth_and_all_in_costs");
+            }
+        }
         return Err(CollectorAdapterError::MissingComponents(missing));
     }
     build_strategy_input(envelope.parts, now_ms).map_err(CollectorAdapterError::MissingComponents)
@@ -481,9 +620,9 @@ mod tests {
             "token_snapshot":{"status":"partial","source":"dexscreener","observed_at_ms":9990,"field_path":"token_snapshot","data":{"age_seconds":30,"source_lag_ms":10,"liquidity_usd":"1000","volume_m5_usd":"20","mint_authority_active":null}},
             "onchain_graph":{"status":"partial","source":"wallet_graph","observed_at_ms":9990,"field_path":"onchain_graph","data":{"edge_count":3,"connected_wallets":2,"event_count":4,"evidence_count":4,"provider_confirmed_evidence_count":2,"provider_agreement_coverage_pct":50.0,"relation_types":2,"latest_event_age_ms":10}},
             "ohlcv_history":{"status":"partial","source":"collector_ohlcv_candles","observed_at_ms":9990,"field_path":"ohlcv_history","data":{"timeframe_seconds":60,"candles":[{"opened_at_ms":9990,"open":"1.0","high":"1.2","low":"0.9","close":"1.1","volume":"5"}]}},
-            "launch_behaviour":{"status":"partial","source":"launch","observed_at_ms":9990,"field_path":"launch_behaviour","data":{}},
-            "token_control_and_ownership_risk":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"token_control_and_ownership_risk","data":null},
-            "execution_readiness":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"execution_readiness","data":null},
+            "launch_behaviour":{"status":"partial","source":"launch","observed_at_ms":9990,"field_path":"launch_behaviour","data":{"created_at_ms":9000,"checkpoint":{"unique_buyers":14,"top10_holder_pct":"55","sell_depth_to_position_ratio":"2.2","sell_quote_available":true}}},
+            "token_control_and_ownership_risk":{"status":"partial","source":"mint_authority_quorum","observed_at_ms":9990,"field_path":"token_control_and_ownership_risk","data":{"mint_authority_active":false,"freeze_authority_active":false}},
+            "execution_readiness":{"status":"partial","source":"jupiter_swap_v2_order","observed_at_ms":9990,"field_path":"execution_readiness","data":{"quote_provider":"jupiter","quote_age_ms":2000,"buy_price_impact_pct":"1.2","sell_price_impact_pct":"2.1","quote_only":true,"transaction_built":false,"simulated":false,"network_fees_complete":true,"transfer_fee_complete":false,"execution_ready":false}},
             "account_risk_snapshot":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"account_risk_snapshot","data":null}
           }
         }"#;
@@ -493,8 +632,30 @@ mod tests {
         assert_eq!(snapshot.volume_5m_sol, None);
         assert_eq!(decoded.parts.onchain_graph.unwrap().edge_count, 3);
         assert!(decoded.parts.candles.is_none(), "partial OHLCV must not enter StrategyInput");
-        assert!(decoded.parts.behaviour.is_none());
-        assert!(decoded.parts.execution.is_none());
+        let behaviour = decoded.parts.behaviour.expect("partial launch data is typed, not discarded");
+        assert!(behaviour.feed_gap_detected, "unknown feed integrity must block review");
+        assert_eq!(behaviour.age_seconds, 1);
+        assert_eq!(behaviour.unique_buyers_5m, Some(14));
+        assert_eq!(behaviour.top10_holder_pct, Some(55.0));
+        assert!(behaviour.organic_buyers_30s.is_none(), "absent buyer breadth is not defaulted");
+        let rugpull = decoded.parts.rugpull.expect("observed token controls are typed");
+        assert_eq!(rugpull.controls.mint_authority_active, Some(false));
+        assert_eq!(rugpull.controls.freeze_authority_active, Some(false));
+        assert!(rugpull.controls.permanent_delegate.is_none(), "unobserved Token-2022 controls remain unknown");
+        assert_eq!(rugpull.ownership.top10_holder_pct, Some(55.0));
+        assert!(rugpull.ownership.creator_sold_supply_pct_60s.is_none());
+        assert_eq!(rugpull.market.sell_quote_available, Some(true));
+        assert!(rugpull.market.liquidity_60s_ago_quote.is_none());
+        let execution = decoded.parts.execution.expect("route quote is preserved as typed partial execution evidence");
+        assert_eq!(execution.provider_count, 1);
+        assert_eq!(execution.matching_provider_count, 0);
+        assert!(execution.slot_gap_detected, "single quote cannot establish independent provider continuity");
+        assert!(execution.sell_quote_fresh);
+        assert_eq!(execution.sell_quote_age_ms, Some(2_000));
+        assert_eq!(execution.estimated_entry_impact_pct, Some(1.2));
+        assert_eq!(execution.estimated_exit_impact_pct, Some(2.1));
+        assert!(execution.sell_depth_to_position_ratio.is_none());
+        assert!(execution.round_trip_cost_fraction.is_none());
         assert!(decoded.parts.account.is_none());
     }
 
@@ -623,7 +784,13 @@ mod tests {
         let mut data = envelope();
         data.parts.account = None;
         assert_eq!(adapt_collector_strategy_input(data, "11111111111111111111111111111111", 10_000).unwrap_err(),
-            CollectorAdapterError::MissingComponents(vec!["account_risk_snapshot"]));
+            CollectorAdapterError::MissingComponents(vec![
+                "account_risk_snapshot",
+                "incomplete_launch_behaviour_fields",
+                "incomplete_token_control_ownership_or_exit_risk_fields",
+                "incomplete_execution_provider_quorum_and_slot_continuity",
+                "incomplete_execution_exit_depth_and_all_in_costs",
+            ]));
     }
 
     #[test]

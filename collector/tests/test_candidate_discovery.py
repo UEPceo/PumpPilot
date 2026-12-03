@@ -49,9 +49,10 @@ class CandidateDiscoveryTests(unittest.TestCase):
         self.assertEqual(result["candidate_state"], "awaiting_evidence")
         self.assertFalse(result["strategy_input_ready"])
         self.assertFalse(result["entry_authorized"])
-        self.assertIn("rust_strategy_input_adapter", result["missing_evidence"])
+        self.assertIn("fresh_market_snapshot", result["missing_evidence"])
+        self.assertNotIn("rust_strategy_input_adapter", result["missing_evidence"])
 
-    def test_complete_prefilter_still_waits_for_rust_input_adapter(self):
+    def test_complete_prefilter_routes_to_connected_rust_input_evaluator(self):
         row = {
             "market_data_age_ms": 1000, "price_usd": "0.00001", "liquidity_usd": "10000",
             "dual_provider_flow_events": 12, "unique_buyers_5m": 5,
@@ -67,7 +68,7 @@ class CandidateDiscoveryTests(unittest.TestCase):
         result = assess_candidate(row)
         self.assertEqual(result["candidate_state"], "awaiting_engine_input")
         self.assertGreaterEqual(result["preselection_score"], 70)
-        self.assertEqual(result["missing_evidence"], ["rust_strategy_input_adapter"])
+        self.assertEqual(result["missing_evidence"], [])
         self.assertFalse(result["entry_authorized"])
 
     def test_missing_or_stale_graph_is_required_evidence(self):
