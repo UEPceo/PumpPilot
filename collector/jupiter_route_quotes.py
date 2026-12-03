@@ -69,12 +69,12 @@ def _optional_lamports(payload: dict, key: str) -> int | None:
     if isinstance(value, bool):
         raise JupiterQuoteError("invalid_" + key)
     try:
-        number = int(value)
-    except (ValueError, TypeError, OverflowError):
+        decimal_value = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
         raise JupiterQuoteError("invalid_" + key) from None
-    if number < 0 or str(number) != str(value):
+    if not decimal_value.is_finite() or decimal_value < 0 or decimal_value != decimal_value.to_integral_value():
         raise JupiterQuoteError("invalid_" + key)
-    return number
+    return int(decimal_value)
 
 
 def _route_labels(route_plan) -> list[str]:
