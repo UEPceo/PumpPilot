@@ -102,10 +102,12 @@ mod tests {
 
     #[test]
     fn rejects_stale_mismatched_and_high_impact_quotes() {
+        let mut wrong_mint = quote(Venue::Orca, 1_000, 0.2, 200);
+        wrong_mint.output_mint = "OTHER".into();
         let quotes = vec![
             quote(Venue::Jupiter, 1_000, 0.2, 1_501),
             quote(Venue::Raydium, 1_000, 3.1, 200),
-            quote(Venue::Orca, 1_000, 0.2, 200),
+            wrong_mint,
         ];
         assert!(select_best_route(&quotes, "SOL", "TOKEN", 100, 1_500, 3.0).is_none());
     }
