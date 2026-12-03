@@ -1,0 +1,188 @@
+"""Dual-provider top-account sample and token-account owner mapping.
+
+The RPC method returns only the 20 largest token accounts, not a complete holder
+set. Results are deliberately labelled as a sample and never as full holder
+distribution or a rug-safety verdict.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+
+
+class HolderSampleError(ValueError):
+    pass
+
+
+def _b58encode(raw: bytes) -> str:
+    alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    number = int.from_bytes(raw, "big")
+    encoded = ""
+    while number:
+        number, remainder = divmod(number, 58)
+        encoded = alphabet[remainder] + encoded
+    zeros = len(raw) - len(raw.lstrip(b"\\x00"))
+    return ("1" * zeros) + encoded
+
+
+def _b58decode(value: str) -> bytes:
+    alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    number = 0
+    for char in value:
+        try:
+            digit = alphabet.index(char)
+        except ValueError as exc:
+            raise HolderSampleError("invalid_base58_pubkey") from exc
+        number = number * 58 + digit
+    body = number.to_bytes((number.bit_length() + 7) // 8, "big") if number else b""
+    zeros = len(value) - len(value.lstrip("1"))
+    result = (b"\\x00" * zeros) + body
+    if len(result) != 32:
+        raise HolderSampleError("invalid_pubkey_length")
+    return result
+
+
+def parse_token_account(mint: str, expected_program: str, account_address: str, value: dict) -> dict:
+    from .mint_authorities import TOKEN_PROGRAM, TOKEN_2022_PROGRAM
+    if expected_program not in (TOKEN_PROGRAM, TOKEN_2022_PROGRAM):
+        raise HolderSampleError("unsupported_token_program")
+    if not isinstance(value, dict) or value.get("owner") != expected_program:
+        raise HolderSampleError("token_account_owner_program_mismatch")
+    encoded = value.get("data")
+    if not isinstance(encoded, list) or len(encoded) < 2 or encoded[1] != "base64":
+        raise HolderSampleError("unexpected_token_account_encoding")
+    raw = base64.b64decode(encoded[0], validate=True)
+    if len(raw) < 165:
+        raise HolderSampleError("token_account_data_too_short")
+    if raw[108] not in (1, 2):
+        raise HolderSampleError("token_account_not_initialized")
+    if raw[0:32] != _b58decode(mint):
+        raise HolderSampleError("token_account_mint_mismatch")
+    amount = int.from_bytes(raw[64:72], "little")
+    owner = _b58encode(raw[32:64])
+    return {"token_account": account_address, "owner": owner, "amount_raw": str(amount)}
+
+
+async def _rpc(session, provider, method: str, params: list) -> dict:
+    request = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+    headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
+    async with session.post(provider.http_url, json=request, headers=headers) as response:
+        response.raise_for_status()
+        body = await response.json(content_type=None)
+    if body.get("error"):
+        raise HolderSampleError("rpc_" + method + "_error")
+    result = body.get("result")
+    if not isinstance(result, dict) or not isinstance(result.get("context"), dict):
+        raise HolderSampleError("missing_rpc_context")
+    return result
+
+
+async def fetch_holder_sample(session, provider, mint: str, owner_program: str, supply_raw: str) -> dict:
+    largest = await _rpc(session, provider, "getTokenLargestAccounts",
+                         [mint, {"commitment": "confirmed"}])
+    slot = largest["context"].get("slot")
+    values = largest.get("value")
+    if not isinstance(slot, int) or not isinstance(values, list) or not values:
+        raise HolderSampleError("largest_accounts_unavailable")
+    rows = []
+    for item in values[:20]:
+        if not isinstance(item, dict) or not isinstance(item.get("address"), str):
+            raise HolderSampleError("invalid_largest_account_item")
+        amount = item.get("amount")
+        if not isinstance(amount, str) or not amount.isdigit():
+            raise HolderSampleError("invalid_largest_account_amount")
+        rows.append({"address": item["address"], "amount_raw": amount})
+    addresses = [row["address"] for row in rows]
+    if len(set(addresses)) != len(addresses):
+        raise HolderSampleError("duplicate_largest_account")
+    mapped = await _rpc(session, provider, "getMultipleAccounts",
+                        [addresses, {"encoding": "base64", "commitment": "confirmed"}])
+    mapped_slot = mapped["context"].get("slot")
+    accounts = mapped.get("value")
+    if not isinstance(mapped_slot, int) or abs(mapped_slot - slot) > 32:
+        raise HolderSampleError("holder_mapping_slot_mismatch")
+    if not isinstance(accounts, list) or len(accounts) != len(rows):
+        raise HolderSampleError("holder_mapping_count_mismatch")
+    parsed = []
+    for row, account in zip(rows, accounts):
+        parsed_row = parse_token_account(mint, owner_program, row["address"], account)
+        if parsed_row["amount_raw"] != row["amount_raw"]:
+            raise HolderSampleError("largest_account_balance_mismatch")
+        parsed.append(parsed_row)
+    supply = int(supply_raw)
+    if supply <= 0:
+        raise HolderSampleError("invalid_mint_supply")
+    top10_raw = sum(int(row["amount_raw"]) for row in parsed[:10])
+    owner_totals = {}
+    for row in parsed:
+        owner_totals[row["owner"]] = owner_totals.get(row["owner"], 0) + int(row["amount_raw"])
+    observed_at = datetime.now(timezone.utc)
+    return {
+        "provider_id": provider.provider_id, "mint": mint, "slot": slot,
+        "observed_at": observed_at, "owner_program": owner_program,
+        "supply_raw": str(supply), "account_count": len(parsed),
+        "top10_account_balance_pct": str((Decimal(top10_raw) * Decimal(100) / Decimal(supply)).quantize(Decimal("0.0001"))),
+        "mapped_owner_count": len(owner_totals), "mapped_account_count": len(parsed),
+        "owner_mapping_coverage_pct": "100.0000",
+        "accounts": parsed,
+    }
+
+
+async def persist_holder_sample(pool, sample: dict) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """INSERT INTO collector_holder_sample_observations
+               (mint,provider_id,slot,observed_at,owner_program,supply_raw,
+                account_count,top10_account_balance_pct,mapped_owner_count,
+                mapped_account_count,owner_mapping_coverage_pct,accounts)
+               VALUES($1,$2,$3,$4,$5,$6::numeric,$7,$8::numeric,$9,$10,$11::numeric,$12::jsonb)
+               ON CONFLICT(mint,provider_id) DO UPDATE SET
+                 slot=EXCLUDED.slot,observed_at=EXCLUDED.observed_at,
+                 owner_program=EXCLUDED.owner_program,supply_raw=EXCLUDED.supply_raw,
+                 account_count=EXCLUDED.account_count,
+                 top10_account_balance_pct=EXCLUDED.top10_account_balance_pct,
+                 mapped_owner_count=EXCLUDED.mapped_owner_count,
+                 mapped_account_count=EXCLUDED.mapped_account_count,
+                 owner_mapping_coverage_pct=EXCLUDED.owner_mapping_coverage_pct,
+                 accounts=EXCLUDED.accounts""",
+            sample["mint"], sample["provider_id"], sample["slot"], sample["observed_at"],
+            sample["owner_program"], sample["supply_raw"], sample["account_count"],
+            sample["top10_account_balance_pct"], sample["mapped_owner_count"],
+            sample["mapped_account_count"], sample["owner_mapping_coverage_pct"],
+            json.dumps(sample["accounts"]),
+        )
+
+
+async def observe_holder_sample_with_quorum(pool, session, providers, mint: str,
+                                            owner_program: str, supply_raw: str) -> dict:
+    results = await asyncio.gather(
+        *(fetch_holder_sample(session, provider, mint, owner_program, supply_raw)
+          for provider in providers), return_exceptions=True)
+    samples = []
+    for result in results:
+        if isinstance(result, Exception):
+            continue
+        await persist_holder_sample(pool, result)
+        samples.append(result)
+    if len(samples) != 2:
+        return {"status": "partial", "provider_count": len(samples)}
+    a, b = samples
+    same_accounts = a["accounts"] == b["accounts"]
+    same_supply = a["supply_raw"] == b["supply_raw"]
+    slot_spread = abs(a["slot"] - b["slot"])
+    agreement = same_accounts and same_supply and a["owner_program"] == b["owner_program"]
+    fresh = all(0 <= (datetime.now(timezone.utc) - x["observed_at"]).total_seconds() <= 120 for x in samples)
+    return {
+        "status": "available" if agreement and slot_spread <= 32 and fresh else "partial",
+        "provider_count": 2, "agreement": agreement, "slot_spread": slot_spread,
+        "fresh": fresh,
+        "top10_account_balance_pct": a["top10_account_balance_pct"] if agreement else None,
+        "account_count": a["account_count"] if agreement else 0,
+        "mapped_owner_count": a["mapped_owner_count"] if agreement else 0,
+        "owner_mapping_coverage_pct": a["owner_mapping_coverage_pct"] if agreement else None,
+        "sample_scope": "top_20_token_accounts_only_not_complete_holder_distribution",
+        "accounts": a["accounts"] if agreement else [],
+    }
