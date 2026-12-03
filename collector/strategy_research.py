@@ -144,7 +144,9 @@ def run_walk_forward(series: dict, events: list[dict], *,
                      max_slippage_bps: D = D("500"),
                      max_open_positions: int = 5,
                      max_gap_seconds: int = 180,
-                     min_train_trades: int = 100) -> dict:
+                     min_train_trades: int = 100,
+                     min_volume_ratio: D = D("0"),
+                     volume_lookback: int = 5) -> dict:
     timestamps = sorted({
         snapshot.observed_at
         for snapshots in series.values()
