@@ -84,11 +84,12 @@ The supervisor now also receives a quote-asset-specific net-flow ratio `(buy_raw
 
 ## Next integration work
 
-1. Add an autonomous candidate-discovery scheduler and verified StrategyInput builder; only feed complete authority, holder, creator-risk, execution-cost and executable exit-quote evidence into the now-connected on-chain paper-entry gate.
-2. Add prequential prediction logs and outcome reconciliation; only closed, reconciled paper trades may update learners. Persist the profit-score version and compare score calibration against chronological out-of-sample net returns.
-3. Extend wallet activity with launch participation, creator-linked transfer histories and repeated timing statistics, while keeping relationship confidence separate from identity claims.
-4. Add pool-vault reconciliation and executable-size quotes before using transfer/swap notional for position sizing.
-5. Replay historical opportunities chronologically with identical fee/slippage/MEV assumptions and compare against a no-flow baseline before any promotion.
+1. Deploy the collector API and Rust PAPER daemon on a bounded, observable runtime; Neon is the database, not the process host.
+2. Implement the typed, authenticated PAPER entry lifecycle with exact-size quote evidence, complete fees, reserve/exposure checks, calibration lock, idempotency and persisted strategy/regime identity.
+3. Implement quote-backed partial/full PAPER exits with atomic ledger reconciliation and explicit exit attribution; stale/missing sell quotes must leave the position open and request review.
+4. Add PostgreSQL integration tests for candidate -> StrategyInput -> PAPER entry -> monitor -> partial/full exit -> restart recovery -> learner refresh.
+5. Add prequential prediction logs and outcome reconciliation; only closed, reconciled PAPER trades may update learners. Keep shadow labels separate.
+6. Replay opportunities chronologically with stressed fees/slippage/MEV assumptions and compare against a no-trade baseline before any promotion.
 
 ## Safety
 
