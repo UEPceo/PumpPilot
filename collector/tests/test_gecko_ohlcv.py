@@ -52,14 +52,18 @@ class GeckoOhlcvTests(unittest.TestCase):
 
 
 class FakeContent:
+    def __init__(self, chunks):
+        self.chunks = iter(chunks)
+
     async def read(self, limit):
-        return b"<html>temporary upstream challenge</html>"
+        return next(self.chunks, b"")
 
 
 class FakeResponse:
-    status = 200
-    headers = {"Content-Type": "text/html"}
-    content = FakeContent()
+    def __init__(self, chunks, content_type="application/json", status=200):
+        self.status = status
+        self.headers = {"Content-Type": content_type}
+        self.content = FakeContent(chunks)
 
     def raise_for_status(self):
         return None
@@ -72,14 +76,27 @@ class FakeResponse:
 
 
 class FakeSession:
+    def __init__(self, response):
+        self.response = response
+
     def get(self, *args, **kwargs):
-        return FakeResponse()
+        return self.response
 
 
 class GeckoFetchDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_json_error_includes_safe_response_context(self):
+        response = FakeResponse(
+            [b"<html>temporary upstream challenge</html>"],
+            content_type="text/html",
+        )
         with self.assertRaisesRegex(RuntimeError, "gecko_invalid_json_status_200_content_type_text/html"):
-            await fetch_ohlcv(FakeSession(), "Pool1")
+            await fetch_ohlcv(FakeSession(response), "Pool1")
+
+    async def test_reads_full_json_response_across_multiple_chunks(self):
+        payload = b'{"data":{"attributes":{"ohlcv_list":[]}}}'
+        response = FakeResponse([payload[:9], payload[9:21], payload[21:]])
+        result = await fetch_ohlcv(FakeSession(response), "Pool1")
+        self.assertEqual(result, {"data": {"attributes": {"ohlcv_list": []}}})
 
 
 if __name__ == "__main__":
