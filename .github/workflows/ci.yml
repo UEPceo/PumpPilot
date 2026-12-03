@@ -112,10 +112,11 @@ jobs:
             echo "::error::Android sdkmanager was not found"
             exit 1
           fi
+          yes | "$sdkmanager_bin" --licenses >/dev/null 2>&1 || true
           installed=false
           for attempt in 1 2 3; do
             rm -rf "$ANDROID_HOME/ndk/27.2.12479018"
-            if yes | "$sdkmanager_bin" --install "ndk;27.2.12479018"; then
+            if "$sdkmanager_bin" --install "ndk;27.2.12479018"; then
               installed=true
               break
             fi
