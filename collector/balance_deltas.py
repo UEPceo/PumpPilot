@@ -6,6 +6,7 @@ from typing import Any
 QUOTE_MINTS = {
     "So11111111111111111111111111111111111111112": "wSOL",
     "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v": "USDC",
+    "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB": "USDT",
 }
 
 
