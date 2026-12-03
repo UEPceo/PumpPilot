@@ -129,11 +129,11 @@ def assess_candidate(row: dict) -> dict:
     if not graph_complete:
         missing.append("fresh_onchain_wallet_graph")
 
-    # Deliberately never set ready: the complete seven-stage Rust StrategyInput
-    # builder is not yet connected to this collector-side candidate queue.
-    missing.append("rust_strategy_input_adapter")
+    # The Rust StrategyInput adapter is now connected in the PAPER supervisor.
+    # This prefilter only routes sufficiently complete candidates to that evaluator;
+    # it never sets strategy_input_ready or entry_authorized.
     return {
-        "candidate_state": "blocked" if blocked_reasons else ("awaiting_engine_input" if score >= 70 and missing == ["rust_strategy_input_adapter"] else "awaiting_evidence"),
+        "candidate_state": "blocked" if blocked_reasons else ("awaiting_engine_input" if score >= 70 and not missing else "awaiting_evidence"),
         "preselection_score": min(100, score),
         "missing_evidence": missing,
         "strategy_input_ready": False,
