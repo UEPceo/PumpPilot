@@ -49,7 +49,8 @@ def _json_value(value):
 def _sol_market_metrics(market: dict | None, authority_data: dict | None) -> dict:
     """Derive SOL-denominated screening metrics only for a verified wrapped-SOL quote pair."""
     empty = {"liquidity_sol": None, "market_cap_sol": None, "price_sol": None}
-    if not market or market.get("quote_token_address") != WRAPPED_SOL_MINT:
+    if (not market or market.get("target_is_base") is not True
+            or market.get("quote_token_address") != WRAPPED_SOL_MINT):
         return empty
     try:
         price = Decimal(str(market.get("price_native")))
@@ -2099,7 +2100,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                FROM token_launches WHERE mint=$1""", mint,
         )
         market = await conn.fetchrow(
-            """SELECT pair_address,quote_token_address,price_native::text,
+            """SELECT pair_address,target_is_base,quote_token_address,price_native::text,
                       liquidity_quote::text,price_usd::text,liquidity_usd::text,
                       volume_m5_usd::text,volume_h1_usd::text,
                       buys_m5,sells_m5,observed_at,source
