@@ -1,0 +1,204 @@
+"""Read-only Jupiter Swap API v2 route quotes for fixed-size buy/sell pairs.
+
+No taker is supplied, so the API returns quote data only (transaction=null).
+These quotes are size-specific route indications, not signed/simulated fills.
+Priority fees, rent/ATA, token transfer taxes and landing costs remain unknown;
+the StrategyInput component therefore stays partial and cannot authorize entries.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from urllib.parse import urlencode
+
+import aiohttp
+import asyncpg
+
+LOG = logging.getLogger("pumppilot.jupiter_route_quotes")
+JUPITER_ORDER_URL = "https://api.jup.ag/swap/v2/order"
+SOL_MINT = "So11111111111111111111111111111111111111112"
+PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+QUOTE_SIZE_SOL = Decimal(os.getenv("JUPITER_QUOTE_SIZE_SOL", "0.1"))
+POLL_SECONDS = max(15, int(os.getenv("JUPITER_QUOTE_POLL_SECONDS", "60")))
+BATCH_LIMIT = max(1, min(25, int(os.getenv("JUPITER_QUOTE_BATCH", "10"))))
+KEYLESS_INTERVAL_SECONDS = 2.1
+API_KEY_INTERVAL_SECONDS = max(0.1, float(os.getenv("JUPITER_REQUEST_INTERVAL_SECONDS", "1.1")))
+
+
+def _request_interval() -> float:
+    return API_KEY_INTERVAL_SECONDS if os.getenv("JUPITER_API_KEY", "").strip() else KEYLESS_INTERVAL_SECONDS
+
+
+class JupiterQuoteError(ValueError):
+    pass
+
+
+def _impact_pct(value) -> str | None:
+    if value is None:
+        return None
+    try:
+        fraction = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        raise JupiterQuoteError("invalid_price_impact")
+    if not fraction.is_finite() or fraction < 0 or fraction > 1:
+        raise JupiterQuoteError("price_impact_out_of_range")
+    return str(fraction * Decimal(100))
+
+
+def _route_labels(route_plan) -> list[str]:
+    if not isinstance(route_plan, list) or not route_plan:
+        raise JupiterQuoteError("route_plan_missing")
+    labels = []
+    for item in route_plan:
+        info = item.get("swapInfo") if isinstance(item, dict) else None
+        label = info.get("label") if isinstance(info, dict) else None
+        if not isinstance(label, str) or not label.strip():
+            raise JupiterQuoteError("route_label_missing")
+        labels.append(label.strip())
+    return labels
+
+
+def parse_order_quote(payload: dict, expected_input: str) -> dict:
+    if not isinstance(payload, dict):
+        raise JupiterQuoteError("quote_payload_invalid")
+    if payload.get("transaction") is not None:
+        raise JupiterQuoteError("unexpected_transaction_without_taker")
+    in_amount = payload.get("inAmount")
+    out_amount = payload.get("outAmount")
+    if not isinstance(in_amount, str) or not in_amount.isdigit() or in_amount != expected_input:
+        raise JupiterQuoteError("quote_input_amount_mismatch")
+    if not isinstance(out_amount, str) or not out_amount.isdigit() or int(out_amount) <= 0:
+        raise JupiterQuoteError("quote_output_amount_invalid")
+    router = payload.get("router")
+    if not isinstance(router, str) or not router:
+        raise JupiterQuoteError("quote_router_missing")
+    labels = _route_labels(payload.get("routePlan"))
+    fee_bps = payload.get("feeBps")
+    if fee_bps is not None and (isinstance(fee_bps, bool) or not isinstance(fee_bps, (int, float)) or not 0 <= fee_bps <= 10000):
+        raise JupiterQuoteError("quote_fee_bps_invalid")
+    fee_mint = payload.get("feeMint")
+    if fee_mint is not None and not isinstance(fee_mint, str):
+        raise JupiterQuoteError("quote_fee_mint_invalid")
+    return {
+        "in_amount": in_amount, "out_amount": out_amount, "router": router,
+        "route_labels": labels, "price_impact_pct": _impact_pct(payload.get("priceImpactPct")),
+        "fee_bps": fee_bps, "fee_mint": fee_mint,
+        "platform_fee": payload.get("platformFee"),
+    }
+
+
+async def fetch_order_quote(session: aiohttp.ClientSession, input_mint: str,
+                            output_mint: str, amount: str) -> dict:
+    if not amount.isdigit() or int(amount) <= 0:
+        raise JupiterQuoteError("quote_amount_invalid")
+    params = {"inputMint": input_mint, "outputMint": output_mint, "amount": amount}
+    headers = {}
+    api_key = os.getenv("JUPITER_API_KEY", "").strip()
+    if api_key:
+        headers["x-api-key"] = api_key
+    url = JUPITER_ORDER_URL + "?" + urlencode(params)
+    async with session.get(url, headers=headers) as response:
+        if response.status == 429:
+            raise JupiterQuoteError("jupiter_rate_limited")
+        if response.status >= 500:
+            raise JupiterQuoteError("jupiter_upstream_unavailable")
+        response.raise_for_status()
+        payload = await response.json(content_type=None)
+    if payload.get("errorCode") or payload.get("error"):
+        raise JupiterQuoteError("jupiter_no_route_or_quote_error")
+    quote = parse_order_quote(payload, amount)
+    await asyncio.sleep(_request_interval())
+    return quote
+
+
+async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
+                                 quote_size_lamports: int) -> dict:
+    observed_at = datetime.now(timezone.utc)
+    buy = await fetch_order_quote(session, SOL_MINT, mint, str(quote_size_lamports))
+    sell = await fetch_order_quote(session, mint, SOL_MINT, buy["out_amount"])
+    sell_out = int(sell["out_amount"])
+    round_trip_return = (Decimal(sell_out) / Decimal(quote_size_lamports) - 1) * Decimal(100)
+    return {
+        "mint": mint, "quote_provider": "jupiter_swap_v2_order",
+        "observed_at": observed_at, "quote_size_lamports": quote_size_lamports,
+        "buy": buy, "sell": sell, "round_trip_route_return_pct": str(round_trip_return),
+        "quote_only": True, "transaction_built": False, "simulated": False,
+        "priority_fee_estimate_lamports": None, "rent_and_ata_cost_lamports": None,
+        "transfer_fee_complete": False, "execution_ready": False,
+        "status": "partial",
+        "missing": ["priority_fee", "base_signature_fee", "rent_ata", "token_transfer_fees",
+                    "transaction_simulation", "landing_confirmation"],
+    }
+
+
+async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> None:
+    buy, sell = observation["buy"], observation["sell"]
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """INSERT INTO collector_jupiter_route_quotes
+               (mint,quote_provider,observed_at,quote_size_lamports,
+                buy_in_amount_raw,buy_out_amount_raw,buy_router,buy_route_labels,
+                buy_price_impact_pct,buy_fee_bps,buy_fee_mint,buy_platform_fee,
+                sell_in_amount_raw,sell_out_amount_raw,sell_router,sell_route_labels,
+                sell_price_impact_pct,sell_fee_bps,sell_fee_mint,sell_platform_fee,
+                round_trip_route_return_pct,quote_only,transaction_built,simulated,
+                priority_fee_estimate_lamports,rent_and_ata_cost_lamports,
+                transfer_fee_complete,execution_ready,missing)
+               VALUES($1,$2,$3,$4,$5::numeric,$6::numeric,$7,$8::jsonb,
+                      $9::numeric,$10,$11,$12::jsonb,$13::numeric,$14::numeric,
+                      $15,$16::jsonb,$17::numeric,$18,$19,$20::jsonb,$21::numeric,
+                      TRUE,FALSE,FALSE,NULL,NULL,FALSE,FALSE,$22::jsonb)""",
+            observation["mint"], observation["quote_provider"], observation["observed_at"],
+            observation["quote_size_lamports"], buy["in_amount"], buy["out_amount"],
+            buy["router"], json.dumps(buy["route_labels"]), buy["price_impact_pct"],
+            buy["fee_bps"], buy["fee_mint"], json.dumps(buy["platform_fee"]),
+            sell["in_amount"], sell["out_amount"], sell["router"],
+            json.dumps(sell["route_labels"]), sell["price_impact_pct"], sell["fee_bps"],
+            sell["fee_mint"], json.dumps(sell["platform_fee"]),
+            observation["round_trip_route_return_pct"], json.dumps(observation["missing"]),
+        )
+
+
+async def quote_loop(pool: asyncpg.Pool) -> None:
+    if not QUOTE_SIZE_SOL.is_finite() or not Decimal("0.001") <= QUOTE_SIZE_SOL <= Decimal("5"):
+        raise RuntimeError("JUPITER_QUOTE_SIZE_SOL_must_be_between_0.001_and_5")
+    quote_lamports = int(QUOTE_SIZE_SOL * Decimal(1_000_000_000))
+    timeout = aiohttp.ClientTimeout(total=12)
+    connector = aiohttp.TCPConnector(limit=4, ttl_dns_cache=300)
+    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+        while True:
+            try:
+                async with pool.acquire() as conn:
+                    rows = await conn.fetch(
+                        """SELECT l.mint FROM token_launches l
+                           WHERE l.completeness<>'invalid' AND l.program_id=$2
+                             AND NOT EXISTS (
+                               SELECT 1 FROM collector_jupiter_route_quotes q
+                               WHERE q.mint=l.mint
+                                 AND q.observed_at > now()-interval '30 seconds'
+                             )
+                           ORDER BY l.created_record_at DESC LIMIT $1""",
+                        BATCH_LIMIT, PUMP_PROGRAM_ID,
+                    )
+                for row in rows:
+                    try:
+                        observation = await fetch_round_trip_quote(session, row["mint"], quote_lamports)
+                        await persist_round_trip_quote(pool, observation)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        LOG.debug("jupiter_route_quote_unavailable mint=%s error=%s",
+                                  row["mint"][:10], type(exc).__name__)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOG.warning("jupiter_route_quote_cycle_failed error=%s", type(exc).__name__)
+            await asyncio.sleep(POLL_SECONDS)
+
+
+async def start_quote_task(pool: asyncpg.Pool) -> asyncio.Task:
+    return asyncio.create_task(quote_loop(pool), name="jupiter-route-quotes")
