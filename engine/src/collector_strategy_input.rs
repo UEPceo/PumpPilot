@@ -99,6 +99,14 @@ impl<'a> JsonParser<'a> {
                         b'"' => out.push('"'), b'\\' => out.push('\\'), b'/' => out.push('/'),
                         b'b' => out.push('\u{0008}'), b'f' => out.push('\u{000c}'),
                         b'n' => out.push('\n'), b'r' => out.push('\r'), b't' => out.push('\t'),
+                        b'u' => {
+                            let digits = self.bytes.get(self.cursor..self.cursor + 4).ok_or(())?;
+                            let hex = std::str::from_utf8(digits).map_err(|_| ())?;
+                            let code = u32::from_str_radix(hex, 16).map_err(|_| ())?;
+                            let character = char::from_u32(code).ok_or(())?;
+                            out.push(character);
+                            self.cursor += 4;
+                        }
                         _ => return Err(()),
                     }
                 }
