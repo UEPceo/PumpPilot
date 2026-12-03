@@ -2,6 +2,7 @@ import unittest
 
 from collector.candidate_discovery import (
     assess_candidate, is_candidate_mint, block_stale_quote_asset_candidates,
+    expire_stale_candidates,
 )
 
 
@@ -27,6 +28,19 @@ class CandidateDiscoveryTests(unittest.TestCase):
         self.assertIn("strategy_input_ready=FALSE", connection.sql)
         self.assertIn("entry_authorized=FALSE", connection.sql)
         self.assertIn("quote_asset_not_candidate", connection.sql)
+        self.assertIn("So11111111111111111111111111111111111111112", connection.args[0])
+
+
+    def test_expiration_preserves_explicit_quote_asset_blocks(self):
+        class FakeConnection:
+            async def execute(self, sql, *args):
+                self.sql = sql
+                self.args = args
+
+        connection = FakeConnection()
+        import asyncio
+        asyncio.run(expire_stale_candidates(connection))
+        self.assertIn("mint<>ALL($1::text[])", connection.sql)
         self.assertIn("So11111111111111111111111111111111111111112", connection.args[0])
 
 
