@@ -2433,7 +2433,10 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             "missing_reason": "no_launch_or_checkpoint_or_feed_health",
         }
 
-    ordered_candles = list(reversed(candles))
+    # The Rust StrategyInput decoder accepts at most 300 contiguous one-minute candles.
+    # Keep the newest bounded window; never let a long-lived token history invalidate
+    # the entire evidence envelope merely because the collector retains more history.
+    ordered_candles = list(reversed(candles))[-300:]
     candle_latest_ms = (
         int(ordered_candles[-1]["candle_opened_at"].timestamp() * 1000)
         if ordered_candles else None
@@ -2450,9 +2453,17 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         len(candle_providers) == 1
         and all(row["provider"] == candle_providers[0] for row in ordered_candles)
     )
+    # A recently fetched database row is not enough: every candle used by the
+    # indicator window must itself have fresh provider provenance. Otherwise the
+    # Rust decoder would reject the entire envelope instead of treating OHLCV as
+    # an explicitly partial component.
+    candle_fetches_fresh = all(
+        0 <= (now - row["fetched_at"]).total_seconds() <= 120
+        for row in ordered_candles
+    )
     candle_history_complete = (
         len(ordered_candles) >= 35 and all(gap == 60 for gap in candle_gaps)
-        and candle_provider_consistent
+        and candle_provider_consistent and candle_fetches_fresh
     )
     components["ohlcv_history"] = {
         "status": "available" if candle_history_complete else "partial",
@@ -2477,6 +2488,8 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         "missing_reason": (
             "mixed_or_missing_candle_provider_provenance"
             if not candle_provider_consistent else
+            "stale_candle_provider_provenance"
+            if not candle_fetches_fresh else
             "insufficient_or_gapped_closed_candles"
             if not candle_history_complete else None
         ),
