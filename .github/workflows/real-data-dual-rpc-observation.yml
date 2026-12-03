@@ -25,7 +25,7 @@ jobs:
   observe:
     name: Helius + public Solana RPC read-only observation
     runs-on: ubuntu-latest
-    timeout-minutes: 18
+    timeout-minutes: 30
     env:
       DATABASE_URL: ${{ secrets.PUMPPILOT_RESEARCH_DATABASE_URL }}
       SOLANA_PROVIDER_A_ID: helius
@@ -141,11 +141,131 @@ jobs:
                   await conn.close()
           asyncio.run(main())
           PY
+      - name: Create ephemeral internal API credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          jwt_secret="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+          paper_secret="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+          echo "::add-mask::$jwt_secret"
+          echo "::add-mask::$paper_secret"
+          printf 'PUMPPILOT_JWT_SECRET=%s\n' "$jwt_secret" >> "$GITHUB_ENV"
+          printf 'PUMPPILOT_INTERNAL_PAPER_SECRET=%s\n' "$paper_secret" >> "$GITHUB_ENV"
+          unset jwt_secret paper_secret
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Rust StrategyInput/PAPER observer
+        run: cargo build --release --manifest-path engine/Cargo.toml --bin paper_runtime_daemon
+      - name: Resolve persistent research-only PAPER account
+        id: paper-account
+        shell: bash
+        run: |
+          set -euo pipefail
+          account_id="$(python - <<'PY'
+          import asyncio, os
+          import asyncpg
+          from collector.paper_ledger import create_paper_account
+
+          async def main():
+              pool = await asyncpg.create_pool(os.environ["DATABASE_URL"], min_size=1, max_size=2)
+              try:
+                  async with pool.acquire() as conn:
+                      row = await conn.fetchrow(
+                          """SELECT account_id FROM paper_accounts
+                             WHERE label='PumpPilot bounded research observer'
+                               AND account_mode='research'
+                             ORDER BY created_at DESC LIMIT 1"""
+                      )
+                  account_id = row["account_id"] if row else await create_paper_account(
+                      pool, "research", "PumpPilot bounded research observer"
+                  )
+                  print(account_id)
+              finally:
+                  await pool.close()
+          asyncio.run(main())
+          PY
+          )"
+          test -n "$account_id"
+          echo "account_id=$account_id" >> "$GITHUB_OUTPUT"
+      - name: Start private loopback collector API
+        shell: bash
+        run: |
+          set -euo pipefail
+          nohup python -m collector.api > collector-api.log 2>&1 &
+          echo "$!" > collector-api.pid
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:8080/health >/dev/null; then
+              echo "Collector API healthy on loopback."
+              exit 0
+            fi
+            sleep 2
+          done
+          cat collector-api.log
+          exit 1
+      - name: Run bounded Rust StrategyInput evidence observer
+        shell: bash
+        env:
+          PAPER_ACCOUNT_ID: ${{ steps.paper-account.outputs.account_id }}
+          PUMPPILOT_INTERNAL_API_URL: http://127.0.0.1:8080
+          PAPER_OBSERVATION_MINUTES: "2"
+        run: |
+          set -euo pipefail
+          ./engine/target/release/paper_runtime_daemon 2>&1 | tee paper-runtime.log
+      - name: Clear ephemeral API credentials
+        if: always()
+        shell: bash
+        run: |
+          echo 'PUMPPILOT_JWT_SECRET=' >> "$GITHUB_ENV"
+          echo 'PUMPPILOT_INTERNAL_PAPER_SECRET=' >> "$GITHUB_ENV"
+      - name: Verify StrategyInput observations and PAPER safety boundary
+        env:
+          PAPER_ACCOUNT_ID: ${{ steps.paper-account.outputs.account_id }}
+        run: |
+          python - <<'PY'
+          import asyncio, json, os
+          from uuid import UUID
+          import asyncpg
+
+          async def main():
+              pool = await asyncpg.create_pool(os.environ["DATABASE_URL"], min_size=1, max_size=2)
+              try:
+                  account = UUID(os.environ["PAPER_ACCOUNT_ID"])
+                  async with pool.acquire() as conn:
+                      observations = await conn.fetchval(
+                          "SELECT count(*) FROM paper_strategy_observations WHERE account_id=$1", account
+                      )
+                      fills = await conn.fetchval(
+                          """SELECT count(*) FROM paper_fills f
+                             JOIN paper_positions p ON p.position_id=f.position_id
+                             WHERE p.account_id=$1""", account
+                      )
+                      positions = await conn.fetchval(
+                          "SELECT count(*) FROM paper_positions WHERE account_id=$1", account
+                      )
+                  print(json.dumps({"strategy_input_observations": observations,
+                                    "paper_fills": fills, "paper_positions": positions}, sort_keys=True))
+                  if observations < 1:
+                      raise SystemExit("No StrategyInput observations were persisted by the Rust observer")
+                  if fills != 0 or positions != 0:
+                      raise SystemExit("Research observer must not create PAPER fills or positions")
+              finally:
+                  await pool.close()
+          asyncio.run(main())
+          PY
+      - name: Stop private collector API
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f collector-api.pid ]]; then
+            kill "$(cat collector-api.pid)" 2>/dev/null || true
+          fi
       - name: Upload collector logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: pumppilot-dual-rpc-observation
-          path: collector-observation.log
+          path: |
+            collector-observation.log
+            collector-api.log
+            paper-runtime.log
           if-no-files-found: warn
           retention-days: 14
