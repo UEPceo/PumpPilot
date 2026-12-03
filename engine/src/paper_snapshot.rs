@@ -202,13 +202,20 @@ fn optional_string(map: &HashMap<String, Value>, key: &str) -> Result<Option<Str
 pub fn parse_ohlcv_history(input: &str) -> Result<OhlcvHistory, String> {
     let root = Parser::new(input).finish()?;
     let root = object(&root)?;
-    if string(root, "source")? != "geckoterminal" {
+    if string(root, "source")? != "collector_ohlcv_candles" {
         return Err("unexpected_ohlcv_source".into());
     }
     if number(root, "timeframe_seconds")? != 60.0 {
         return Err("unsupported_ohlcv_timeframe".into());
     }
     let provider_fresh = boolean(root, "fresh")?;
+    let provider_consistent = boolean(root, "provider_consistent")?;
+    let providers = array(field(root, "provider_ids")?)?;
+    if providers.len() > 8 || providers.iter().any(|value| {
+        !matches!(value, Value::String(name) if !name.trim().is_empty() && name.len() <= 128)
+    }) {
+        return Err("invalid_ohlcv_provider_ids".into());
+    }
     let pair_address = optional_string(root, "pair_address")?;
     let reason = optional_string(root, "reason")?;
     let latest_age_seconds = optional_number(root, "latest_age_seconds")?;
@@ -217,6 +224,10 @@ pub fn parse_ohlcv_history(input: &str) -> Result<OhlcvHistory, String> {
     let mut contiguous = true;
     for raw in array(field(root, "candles")?)? {
         let row = object(raw)?;
+        let candle_provider = string(row, "provider")?;
+        if candle_provider.trim().is_empty() || candle_provider.len() > 128 {
+            return Err("invalid_ohlcv_candle_provider".into());
+        }
         let timestamp = number(row, "opened_at_ms")?;
         if timestamp <= 0.0 || timestamp.fract() != 0.0 || timestamp > u64::MAX as f64 {
             return Err("invalid_ohlcv_timestamp".into());
@@ -247,9 +258,14 @@ pub fn parse_ohlcv_history(input: &str) -> Result<OhlcvHistory, String> {
     let age_valid = latest_age_seconds
         .map(|age| age.is_finite() && (0.0..=120.0).contains(&age))
         .unwrap_or(false);
-    let fresh = provider_fresh && candles.len() >= 35 && age_valid && contiguous;
+    let providers_match_rows = providers.len() == 1
+        && candles.len() > 0;
+    let fresh = provider_fresh && provider_consistent && providers_match_rows
+        && candles.len() >= 35 && age_valid && contiguous;
     let reason = if fresh { None } else {
-        reason.or_else(|| Some(if candles.len() < 35 {
+        reason.or_else(|| Some(if !provider_consistent || !providers_match_rows {
+            "mixed_or_unverified_candle_providers".into()
+        } else if candles.len() < 35 {
             "insufficient_closed_candles".into()
         } else if !contiguous {
             "candle_gap".into()
@@ -607,11 +623,12 @@ mod tests {
 
     #[test] fn parses_fresh_chronological_ohlcv_history() {
         let candles = (0..35).map(|i| format!(
-            r#"{{"opened_at_ms":{},"open":"1.0","high":"1.2","low":"0.9","close":"1.1","volume":"100"}}"#,
+            r#"{{"opened_at_ms":{},"open":"1.0","high":"1.2","low":"0.9","close":"1.1","volume":"100","provider":"geckoterminal"}}"#,
             1_700_000_000_000u64 + i * 60_000
         )).collect::<Vec<_>>().join(",");
         let body = format!(
-            r#"{{"source":"geckoterminal","timeframe_seconds":60,"pair_address":"pool-1",
+            r#"{{"source":"collector_ohlcv_candles","provider_ids":["geckoterminal"],
+                "provider_consistent":true,"timeframe_seconds":60,"pair_address":"pool-1",
                 "fresh":true,"reason":null,"latest_age_seconds":30,"candles":[{}]}}"#,
             candles
         );
@@ -625,12 +642,13 @@ mod tests {
         let candles = (0..35).map(|i| {
             let offset = if i >= 20 { 60_000 } else { 0 };
             format!(
-                r#"{{"opened_at_ms":{},"open":1,"high":1.2,"low":0.9,"close":1.1,"volume":100}}"#,
+                r#"{{"opened_at_ms":{},"open":1,"high":1.2,"low":0.9,"close":1.1,"volume":100,"provider":"geckoterminal"}}"#,
                 1_700_000_000_000u64 + i * 60_000 + offset
             )
         }).collect::<Vec<_>>().join(",");
         let body = format!(
-            r#"{{"source":"geckoterminal","timeframe_seconds":60,"pair_address":"pool-1",
+            r#"{{"source":"collector_ohlcv_candles","provider_ids":["geckoterminal"],
+                "provider_consistent":true,"timeframe_seconds":60,"pair_address":"pool-1",
                 "fresh":true,"reason":null,"latest_age_seconds":30,"candles":[{}]}}"#,
             candles
         );
@@ -641,9 +659,10 @@ mod tests {
 
     #[test] fn rejects_invalid_ohlcv_source_and_malformed_candles() {
         assert!(parse_ohlcv_history(r#"{"source":"other","timeframe_seconds":60,"fresh":false,"candles":[]}"#).is_err());
-        let bad = r#"{"source":"geckoterminal","timeframe_seconds":60,"fresh":true,
+        let bad = r#"{"source":"collector_ohlcv_candles","provider_ids":["geckoterminal"],
+            "provider_consistent":true,"timeframe_seconds":60,"fresh":true,
             "latest_age_seconds":10,"candles":[{"opened_at_ms":1700000000000,
-            "open":1,"high":0.5,"low":0.9,"close":1.1,"volume":10}]}"#;
+            "open":1,"high":0.5,"low":0.9,"close":1.1,"volume":10,"provider":"geckoterminal"}]}"#;
         assert!(parse_ohlcv_history(bad).is_err());
     }
 
