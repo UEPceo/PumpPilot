@@ -1,7 +1,9 @@
 """Explicitly opt-in, ephemeral-key Solana Devnet transfer round-trip test.
 
-This is a connectivity/signing/confirmation smoke test, not a Pump.fun swap test.
-It has no mainnet URL, accepts no user secret, and never prints key material.
+Devnet's public Solana RPC no longer serves requestAirdrop (HTTP 410).
+Configure DEVNET_RPC_URL with a Devnet RPC provider that explicitly supports
+faucets (e.g. Helius, QuickNode or Triton). The public endpoint remains the
+default for reads only. No user or Turnkey key is imported or persisted.
 """
 from __future__ import annotations
 
@@ -12,6 +14,7 @@ import json
 import os
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 import aiohttp
 from solders.hash import Hash
@@ -19,7 +22,7 @@ from solders.keypair import Keypair
 from solders.system_program import TransferParams, transfer
 from solders.transaction import Transaction
 
-DEVNET_RPC_URL = "https://api.devnet.solana.com"
+PUBLIC_DEVNET_RPC_URL = "https://api.devnet.solana.com"
 LAMPORTS_PER_SOL = 1_000_000_000
 AIRDROP_LAMPORTS = 100_000_000
 TRANSFER_LAMPORTS = 1_000
@@ -30,21 +33,43 @@ class DevnetCycleError(RuntimeError):
     pass
 
 
+def configured_rpc_url() -> str:
+    url = os.getenv("DEVNET_RPC_URL", "").strip()
+    if not url:
+        raise DevnetCycleError(
+            "devnet_faucet_provider_required: set GitHub Actions secret DEVNET_RPC_URL "
+            "to a Devnet RPC provider endpoint with requestAirdrop enabled; "
+            "api.devnet.solana.com returns HTTP 410 for faucet requests"
+        )
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise DevnetCycleError("devnet_rpc_url_must_be_https")
+    if parsed.hostname in {"api.mainnet-beta.solana.com", "api.mainnet.solana.com"}:
+        raise DevnetCycleError("mainnet_rpc_forbidden")
+    return url
+
+
 class SolanaDevnetRpc:
-    def __init__(self, session: aiohttp.ClientSession):
+    def __init__(self, session: aiohttp.ClientSession, url: str):
         self.session = session
+        self.url = url
         self._request_id = 0
 
     async def call(self, method: str, params: list[Any]) -> Any:
         self._request_id += 1
         async with self.session.post(
-            DEVNET_RPC_URL,
+            self.url,
             json={"jsonrpc": "2.0", "id": self._request_id, "method": method, "params": params},
         ) as response:
+            if response.status == 410 and method == "requestAirdrop":
+                raise DevnetCycleError("devnet_rpc_faucet_closed_http_410")
             if response.status != 200:
-                raise DevnetCycleError("devnet_rpc_http_error")
+                raise DevnetCycleError(f"devnet_rpc_http_{response.status}")
             payload = await response.json(content_type=None)
         if payload.get("error"):
+            error_code = payload["error"].get("code")
+            if method == "requestAirdrop":
+                raise DevnetCycleError(f"devnet_provider_airdrop_rejected_{error_code}")
             raise DevnetCycleError("devnet_rpc_" + method + "_failed")
         if "result" not in payload:
             raise DevnetCycleError("devnet_rpc_result_missing")
@@ -80,19 +105,23 @@ async def _confirm(rpc: SolanaDevnetRpc, signature: str) -> dict:
 
 
 async def run_devnet_wallet_cycle() -> dict:
-    # Keys are generated in memory for this invocation; no imported wallet or secret.
+    rpc_url = configured_rpc_url()
     payer = Keypair()
     receiver = Keypair()
     payer_address = str(payer.pubkey())
     receiver_address = str(receiver.pubkey())
-    timeout = aiohttp.ClientTimeout(total=15)
+    timeout = aiohttp.ClientTimeout(total=20)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        rpc = SolanaDevnetRpc(session)
-        airdrop = await rpc.call("requestAirdrop", [payer_address, AIRDROP_LAMPORTS, {"commitment": "confirmed"}])
-        receiver_airdrop = await rpc.call("requestAirdrop", [receiver_address, AIRDROP_LAMPORTS, {"commitment": "confirmed"}])
+        rpc = SolanaDevnetRpc(session, rpc_url)
+        # Only the payer needs SOL. The receiver is intentionally unfunded.
+        airdrop = await rpc.call(
+            "requestAirdrop",
+            [payer_address, AIRDROP_LAMPORTS, {"commitment": "confirmed"}],
+        )
         await _wait_balance(rpc, payer_address, AIRDROP_LAMPORTS)
-        await _wait_balance(rpc, receiver_address, AIRDROP_LAMPORTS)
-        before_receiver = int((await rpc.call("getBalance", [receiver_address, {"commitment": "confirmed"}]))["value"])
+        before_receiver = int((await rpc.call(
+            "getBalance", [receiver_address, {"commitment": "confirmed"}]
+        ))["value"])
         latest = await rpc.call("getLatestBlockhash", [{"commitment": "confirmed"}])
         blockhash = Hash.from_string(latest["value"]["blockhash"])
         instruction = transfer(TransferParams(
@@ -106,10 +135,13 @@ async def run_devnet_wallet_cycle() -> dict:
         encoded = base64.b64encode(bytes(transaction)).decode("ascii")
         signature = await rpc.call(
             "sendTransaction",
-            [encoded, {"encoding": "base64", "skipPreflight": False, "preflightCommitment": "confirmed", "maxRetries": 3}],
+            [encoded, {"encoding": "base64", "skipPreflight": False,
+                       "preflightCommitment": "confirmed", "maxRetries": 3}],
         )
         confirmation = await _confirm(rpc, signature)
-        after_receiver = int((await rpc.call("getBalance", [receiver_address, {"commitment": "confirmed"}]))["value"])
+        after_receiver = int((await rpc.call(
+            "getBalance", [receiver_address, {"commitment": "confirmed"}]
+        ))["value"])
         if after_receiver - before_receiver != TRANSFER_LAMPORTS:
             raise DevnetCycleError("devnet_receiver_balance_delta_mismatch")
         if confirmation.get("confirmationStatus") not in ("confirmed", "finalized"):
@@ -119,8 +151,7 @@ async def run_devnet_wallet_cycle() -> dict:
             "wallet_generated_ephemerally": True,
             "payer": payer_address,
             "receiver": receiver_address,
-            "payer_airdrop_signature": airdrop,
-            "receiver_airdrop_signature": receiver_airdrop,
+            "faucet_signature": airdrop,
             "transfer_signature": signature,
             "transfer_lamports": TRANSFER_LAMPORTS,
             "receiver_balance_delta_lamports": after_receiver - before_receiver,
@@ -139,8 +170,9 @@ def main() -> int:
     try:
         result = asyncio.run(run_devnet_wallet_cycle())
     except Exception as exc:
-        # Never include SDK/RPC bodies or key material in logs.
-        print(json.dumps({"status": "failed", "error": exc.args[0] if isinstance(exc, DevnetCycleError) and exc.args else type(exc).__name__}))
+        # Never include SDK/RPC bodies, endpoint credentials, or key material in logs.
+        safe_error = exc.args[0] if isinstance(exc, DevnetCycleError) and exc.args else type(exc).__name__
+        print(json.dumps({"status": "failed", "error": safe_error}))
         return 1
     print(json.dumps({"status": "success", **result}, sort_keys=True))
     return 0

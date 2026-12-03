@@ -1,9 +1,10 @@
 import asyncio
+import os
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from collector.devnet_wallet_cycle import (
-    DevnetCycleError, _confirm, _wait_balance, MAX_WAIT_SECONDS,
+    DevnetCycleError, _confirm, _wait_balance, configured_rpc_url,
 )
 
 
@@ -25,6 +26,20 @@ class DevnetWalletCycleUnitTests(unittest.TestCase):
         })})()
         result = asyncio.run(_confirm(rpc, "signature"))
         self.assertEqual(result["confirmationStatus"], "finalized")
+
+    def test_missing_provider_fails_with_actionable_message(self):
+        with patch.dict(os.environ, {"DEVNET_RPC_URL": ""}):
+            with self.assertRaisesRegex(DevnetCycleError, "devnet_faucet_provider_required"):
+                configured_rpc_url()
+
+    def test_mainnet_provider_is_rejected(self):
+        with patch.dict(os.environ, {"DEVNET_RPC_URL": "https://api.mainnet-beta.solana.com"}):
+            with self.assertRaisesRegex(DevnetCycleError, "mainnet_rpc_forbidden"):
+                configured_rpc_url()
+
+    def test_https_provider_is_accepted(self):
+        with patch.dict(os.environ, {"DEVNET_RPC_URL": "https://devnet.example-rpc.com/?api-key=hidden"}):
+            self.assertEqual(configured_rpc_url(), "https://devnet.example-rpc.com/?api-key=hidden")
 
 
 if __name__ == "__main__":

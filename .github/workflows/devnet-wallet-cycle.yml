@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       confirm_devnet:
-        description: "Request faucet SOL and send a 1,000-lamport transfer between ephemeral Devnet wallets"
+        description: "Request Devnet SOL through the configured RPC provider and send a 1,000-lamport transfer between ephemeral wallets"
         required: true
         type: boolean
         default: false
@@ -29,4 +29,5 @@ jobs:
       - name: Run ephemeral Devnet wallet transfer
         env:
           PUMPPILOT_ALLOW_DEVNET_WALLET_TEST: "1"
+          DEVNET_RPC_URL: ${{ secrets.DEVNET_RPC_URL }}
         run: python -m collector.devnet_wallet_cycle --run-devnet
