@@ -80,6 +80,9 @@ class BalanceDeltaTests(unittest.TestCase):
         self.assertIsNone(result["quote_mint"])
         self.assertEqual(result["wallet_lamport_delta_raw"], -100_000_000)
 
+    def test_usdt_is_a_supported_quote_asset(self):
+        self.assertIn("Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", QUOTE_MINTS)
+
     def test_event_quote_mint_allows_nonstandard_spl_quote_asset(self):
         quote = "QuoteTokenMint111111111111111111111111111"
         transaction = tx(
