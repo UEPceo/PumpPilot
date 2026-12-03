@@ -29,7 +29,7 @@ Every decision must retain its source, provider identity, signature/slot where a
 
 ## Known evidence gaps at the latest audit
 
-The database already contains raw notifications, decoded events, market snapshots, OHLCV, graph edges/evidence, capital-flow observations and transfer observations. The latest row-count audit found no recent mint-authority samples, holder samples or Jupiter route quotes. These remain explicit blockers; a non-zero table count elsewhere does not make a candidate executable. The API reports these missing sources so the brain can explain why a candidate is blocked.
+The database already contains raw notifications, decoded events, market snapshots, OHLCV, graph edges/evidence, capital-flow observations and transfer observations. The latest row-count audit found no mint-authority samples, holder samples, Jupiter route quotes, Pump curve quotes or Paper outcomes/trade scores. These remain explicit blockers; a non-zero table count elsewhere does not make a candidate executable. The collector previously attempted curve/Jupiter quotes only from `token_launches`, but that table is empty while 84 mints were already observed in decoded Pump trades. The quote loops now also discover recent Pump mints from confirmed decoded buy/sell events. A bounded risk-observation loop backfills mint authority and holder samples for those observed mints. The API reports all these missing sources so the brain can explain why a candidate is blocked.
 
 The existing collector-to-Rust adapter is a preflight evidence contract, not an order path. The current PAPER observer also does not create fills or autonomously open/close positions. LIVE signing and withdrawal remain disabled.
 
