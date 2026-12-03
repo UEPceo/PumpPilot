@@ -2,6 +2,8 @@ package com.uepceo.pumppilot
 
 import android.content.Context
 import java.net.URI
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 
 /** Public operational wallet address only. No seed phrase or private key is stored here. */
 class WalletAddressStore(context: Context) {
