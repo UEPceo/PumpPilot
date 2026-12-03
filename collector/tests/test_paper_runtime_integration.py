@@ -362,6 +362,18 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 [(mint, provider_a, 100, now, __import__("json").dumps(holder_accounts)),
                  (mint, provider_b, 101, now, __import__("json").dumps(holder_accounts))],
             )
+            await conn.execute(
+                """INSERT INTO collector_jupiter_route_quotes
+                   (mint,quote_provider,observed_at,quote_size_lamports,
+                    buy_in_amount_raw,buy_out_amount_raw,buy_router,buy_route_labels,
+                    buy_price_impact_pct,buy_fee_bps,buy_fee_mint,
+                    sell_in_amount_raw,sell_out_amount_raw,sell_router,sell_route_labels,
+                    sell_price_impact_pct,sell_fee_bps,sell_fee_mint,round_trip_route_return_pct)
+                   VALUES($1,'jupiter_swap_v2_order',$2,100000000,
+                          100000000,1234,'metis','["PumpSwap"]'::jsonb,1.25,50,$3,
+                          1234,101000000,'metis','["PumpSwap"]'::jsonb,2.0,50,$4,1.0)""",
+                mint, now, "So11111111111111111111111111111111111111112", mint,
+            )
 
         path = f"/internal/v1/market/{mint}/strategy-input-evidence"
         denied = await self.client.get(path)
@@ -399,7 +411,13 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ohlcv["data"]["provider_consistent"])
         self.assertEqual(ohlcv["data"]["candles"][0]["provider"], provider_a)
         self.assertIsInstance(ohlcv["data"]["candles"][0]["fetched_at_ms"], int)
-        self.assertEqual(payload["components"]["execution_readiness"]["status"], "missing")
+        execution = payload["components"]["execution_readiness"]
+        self.assertEqual(execution["status"], "partial")
+        self.assertEqual(execution["source"], "jupiter_swap_v2_order")
+        self.assertEqual(execution["data"]["quote_size_sol"], "0.1")
+        self.assertEqual(execution["data"]["buy_route_labels"], ["PumpSwap"])
+        self.assertFalse(execution["data"]["transaction_built"])
+        self.assertFalse(execution["data"]["execution_ready"])
         account_risk = payload["components"]["account_risk_snapshot"]
         self.assertEqual(account_risk["status"], "partial")
         self.assertEqual(account_risk["data"]["reconciliation"], "passed")
