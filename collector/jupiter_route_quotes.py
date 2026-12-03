@@ -21,6 +21,7 @@ import asyncpg
 LOG = logging.getLogger("pumppilot.jupiter_route_quotes")
 JUPITER_ORDER_URL = "https://api.jup.ag/swap/v2/order"
 SOL_MINT = "So11111111111111111111111111111111111111112"
+PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
 QUOTE_SIZE_SOL = Decimal(os.getenv("JUPITER_QUOTE_SIZE_SOL", "0.1"))
 POLL_SECONDS = max(15, int(os.getenv("JUPITER_QUOTE_POLL_SECONDS", "60")))
 BATCH_LIMIT = max(1, min(25, int(os.getenv("JUPITER_QUOTE_BATCH", "10"))))
@@ -169,14 +170,14 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                 async with pool.acquire() as conn:
                     rows = await conn.fetch(
                         """SELECT l.mint FROM token_launches l
-                           WHERE l.completeness<>'invalid'
+                           WHERE l.completeness<>'invalid' AND l.program_id=$2
                              AND NOT EXISTS (
                                SELECT 1 FROM collector_jupiter_route_quotes q
                                WHERE q.mint=l.mint
                                  AND q.observed_at > now()-interval '30 seconds'
                              )
                            ORDER BY l.created_record_at DESC LIMIT $1""",
-                        BATCH_LIMIT,
+                        BATCH_LIMIT, PUMP_PROGRAM_ID,
                     )
                 for row in rows:
                     try:
