@@ -26,6 +26,11 @@ QUOTE_SIZE_SOL = Decimal(os.getenv("JUPITER_QUOTE_SIZE_SOL", "0.1"))
 POLL_SECONDS = max(15, int(os.getenv("JUPITER_QUOTE_POLL_SECONDS", "60")))
 BATCH_LIMIT = max(1, min(25, int(os.getenv("JUPITER_QUOTE_BATCH", "10"))))
 KEYLESS_INTERVAL_SECONDS = 2.1
+API_KEY_INTERVAL_SECONDS = max(0.1, float(os.getenv("JUPITER_REQUEST_INTERVAL_SECONDS", "1.1")))
+
+
+def _request_interval() -> float:
+    return API_KEY_INTERVAL_SECONDS if os.getenv("JUPITER_API_KEY", "").strip() else KEYLESS_INTERVAL_SECONDS
 
 
 class JupiterQuoteError(ValueError):
@@ -105,15 +110,15 @@ async def fetch_order_quote(session: aiohttp.ClientSession, input_mint: str,
         payload = await response.json(content_type=None)
     if payload.get("errorCode") or payload.get("error"):
         raise JupiterQuoteError("jupiter_no_route_or_quote_error")
-    return parse_order_quote(payload, amount)
+    quote = parse_order_quote(payload, amount)
+    await asyncio.sleep(_request_interval())
+    return quote
 
 
 async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
                                  quote_size_lamports: int) -> dict:
     observed_at = datetime.now(timezone.utc)
     buy = await fetch_order_quote(session, SOL_MINT, mint, str(quote_size_lamports))
-    if not os.getenv("JUPITER_API_KEY", "").strip():
-        await asyncio.sleep(KEYLESS_INTERVAL_SECONDS)
     sell = await fetch_order_quote(session, mint, SOL_MINT, buy["out_amount"])
     sell_out = int(sell["out_amount"])
     round_trip_return = (Decimal(sell_out) / Decimal(quote_size_lamports) - 1) * Decimal(100)
