@@ -43,6 +43,8 @@ jobs:
       SHADOW_LABEL_INTERVAL_SECONDS: "120"
       PUMPFUN_READ_POLL_SECONDS: "300"
       JUPITER_QUOTE_POLL_SECONDS: "300"
+      PUMPFUN_CURVE_QUOTE_POLL_SECONDS: "60"
+      CANDIDATE_DISCOVERY_INTERVAL_SECONDS: "60"
       COLLECTOR_SHUTDOWN_GRACE_SECONDS: "10"
     steps:
       - uses: actions/checkout@v4
@@ -91,6 +93,7 @@ jobs:
             exit 1
           fi
           export COLLECTOR_RUN_SECONDS=$((minutes * 60))
+          echo "OBSERVATION_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
           echo "Starting read-only dual-provider collection for $minutes minute(s)."
           python -m collector.worker 2>&1 | tee collector-observation.log
           echo "Collector completed its bounded observation window and graceful shutdown."
@@ -102,10 +105,19 @@ jobs:
               conn = await asyncpg.connect(os.environ["DATABASE_URL"])
               try:
                   feeds = await conn.fetch("SELECT provider_id, connected, integrity_blocked, last_slot FROM collector_feeds ORDER BY provider_id")
+                  started = os.environ["OBSERVATION_STARTED_AT"]
                   counts = {}
-                  for table in ("collector_raw_notifications", "collector_decoded_events", "collector_market_snapshots", "collector_ohlcv_candles"):
-                      counts[table] = await conn.fetchval(f'SELECT count(*) FROM "{table}"')
-                  print(json.dumps({"providers": [dict(x) for x in feeds], "row_counts": counts}, default=str, sort_keys=True))
+                  for table, timestamp_column in (
+                      ("collector_raw_notifications", "received_at"),
+                      ("collector_decoded_events", "received_at"),
+                      ("collector_market_snapshots", "observed_at"),
+                      ("collector_ohlcv_candles", "fetched_at"),
+                  ):
+                      counts[table] = await conn.fetchval(
+                          f'SELECT count(*) FROM "{table}" WHERE "{timestamp_column}" >= $1::timestamptz',
+                          started,
+                      )
+                  print(json.dumps({"providers": [dict(x) for x in feeds], "rows_from_this_run": counts}, default=str, sort_keys=True))
                   required = {"helius", "solana-public"}
                   selected = [x for x in feeds if x["provider_id"] in required]
                   if {x["provider_id"] for x in selected} != required:
@@ -115,13 +127,13 @@ jobs:
                   if any(x["integrity_blocked"] for x in selected):
                       raise SystemExit("Provider integrity latch is active; do not use this dataset")
                   if counts["collector_raw_notifications"] < 1:
-                      raise SystemExit("No real on-chain notifications were persisted")
+                      raise SystemExit("No new real on-chain notifications were persisted in this run")
                   if counts["collector_decoded_events"] < 1:
-                      raise SystemExit("No on-chain events were decoded")
+                      raise SystemExit("No new on-chain events were decoded in this run")
                   if counts["collector_market_snapshots"] < 1:
-                      raise SystemExit("Market observer did not persist any DEX Screener snapshots")
+                      raise SystemExit("Market observer did not persist new DEX Screener snapshots in this run")
                   if counts["collector_ohlcv_candles"] < 1:
-                      print("WARNING: no OHLCV candles yet; market pair discovery or GeckoTerminal polling needs follow-up")
+                      print("WARNING: no new OHLCV candles in this run; existing historical candles remain available")
               finally:
                   await conn.close()
           asyncio.run(main())
