@@ -5,9 +5,11 @@ use crate::behavior::{assess_launch_behaviour, LaunchBehaviour, TraderCohort};
 use crate::market::Candle;
 use crate::rugpull::{assess_rugpull, RugpullSnapshot};
 use crate::strategy::{
-    AccountRisk, ExecutionReadiness, OnchainGraphEvidence, StrategyInput,
+    evaluate_entry, AccountRisk, EntryAction, ExecutionReadiness, OnchainGraphEvidence,
+    StrategyDecision, StrategyInput,
 };
 use crate::TokenSnapshot;
+use crate::market::Pattern;
 
 #[derive(Clone, Debug, Default)]
 pub struct StrategyInputParts {
@@ -27,6 +29,26 @@ pub struct StrategyInputBuild {
     /// Explicit blockers discovered while validating the assembled evidence.
     /// A non-empty list means the input is diagnostic/WATCH-only.
     pub missing_evidence: Vec<&'static str>,
+}
+
+impl StrategyInputBuild {
+    /// The only supported evaluation entry point for assembled inputs.
+    /// Any missing source evidence forces WATCH and prevents paper entry evaluation.
+    pub fn evaluate(&self) -> StrategyDecision {
+        if !self.missing_evidence.is_empty() {
+            return StrategyDecision {
+                action: EntryAction::Watch,
+                score: 0,
+                estimated_position_sol: 0.0,
+                pattern: Pattern::InsufficientData,
+                reasons: self.missing_evidence.clone(),
+                stages_passed: 0,
+                stages_total: 7,
+                research_mode: false,
+            };
+        }
+        evaluate_entry(&self.input)
+    }
 }
 
 pub fn build_strategy_input(parts: StrategyInputParts, now_ms: u64)
@@ -173,5 +195,9 @@ mod tests {
         assert!(built.missing_evidence.contains(&"complete_token_control_ownership_and_exit_risk"));
         assert!(built.missing_evidence.contains(&"at_least_35_valid_ohlcv_candles"));
         assert!(built.missing_evidence.contains(&"fresh_token_risk_snapshot_timestamp"));
+        let decision = built.evaluate();
+        assert_eq!(decision.action, EntryAction::Watch);
+        assert_eq!(decision.estimated_position_sol, 0.0);
+        assert_eq!(decision.stages_passed, 0);
     }
 }
