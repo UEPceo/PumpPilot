@@ -39,7 +39,27 @@ class PaperAttributionTests(unittest.TestCase):
         self.assertEqual(report["summary"]["closed_position_pnl_reconciliation_failures"], 0)
         self.assertTrue(report["summary"]["realized_metrics_reconciliation_valid"])
         self.assertEqual(report["summary"]["realized_close_sequence_max_drawdown_sol"], "0.02")
-        self.assertEqual(report["trades"][0]["loss_attribution_status"], "unclassified_exit_reason_not_persisted")
+        self.assertEqual(report["trades"][0]["loss_attribution_status"], "unclassified_exit_reason_missing")
+
+    def test_exit_intent_is_reported_without_claiming_causal_root_cause(self):
+        positions = [{
+            "position_id": "p3", "mint": "mint3", "status": "closed",
+            "position_mode": "research", "realized_net_pnl_sol": Decimal("-0.02"),
+            "decision": {},
+        }]
+        fills = [{
+            "position_id": "p3", "side": "sell", "fill_index": 0, "occurred_at": "2",
+            "fee_sol": Decimal("0.001"), "slippage_fraction": Decimal("0.01"),
+            "realized_net_pnl_sol": Decimal("-0.02"),
+            "exit_reason": "liquidity_risk",
+            "exit_context": {"source": "paper_supervisor", "rule_version": "exit-v1"},
+        }]
+        report = build_report(self.account, positions, fills, [], [])
+        trade = report["trades"][0]
+        self.assertEqual(trade["loss_attribution_status"], "exit_intent_recorded_not_causal")
+        self.assertEqual(trade["exit_reason_breakdown"]["liquidity_risk"]["negative_realized_pnl_sol"], "0.02")
+        self.assertEqual(report["summary"]["exit_intent_loss_distribution_sol"]["liquidity_risk"], "0.02")
+        self.assertEqual(report["summary"]["loss_cause_attribution"], "not_causal_root_cause_exit_intent_only")
 
     def test_mismatch_is_reported_not_silently_reconciled(self):
         positions = [{
