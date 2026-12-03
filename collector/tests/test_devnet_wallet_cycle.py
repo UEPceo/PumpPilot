@@ -34,11 +34,11 @@ class DevnetWalletCycleUnitTests(unittest.TestCase):
         with self.assertRaisesRegex(DevnetCycleError, "devnet_pow_fee_payer_secret_required"):
             load_fee_payer_secret("")
 
-    def test_fee_payer_secret_round_trip(self):
+    def test_fee_payer_secret_must_match_funded_address(self):
         keypair = Keypair()
         encoded = base64.b64encode(json.dumps(list(bytes(keypair))).encode()).decode()
-        restored = load_fee_payer_secret(encoded)
-        self.assertEqual(str(restored.pubkey()), str(keypair.pubkey()))
+        with self.assertRaisesRegex(DevnetCycleError, "devnet_pow_fee_payer_pubkey_mismatch"):
+            load_fee_payer_secret(encoded)
 
     def test_invalid_fee_payer_secret_is_rejected(self):
         with self.assertRaisesRegex(DevnetCycleError, "devnet_pow_fee_payer_secret_invalid"):
