@@ -455,6 +455,12 @@ mod tests {
     }
 
     #[test]
+    fn json_parser_handles_escaped_unicode_surrogate_pairs() {
+        let parsed = JsonParser::new(br#"{ "label":"launch-\\uD83D\\uDE80" }"#).parse().unwrap();
+        assert_eq!(parsed.get("label").and_then(|v| v.as_str()), Some("launch-🚀"));
+    }
+
+    #[test]
     fn json_decoder_rejects_malformed_payload_and_wrong_mint() {
         assert_eq!(decode_collector_strategy_input_json(b"not-json", "11111111111111111111111111111111").unwrap_err(),
             CollectorAdapterError::InvalidJson);
