@@ -193,7 +193,7 @@ mod tests {
             }),
             strategy_cohort: None,
         };
-        let built = build_strategy_input(parts, 10_000).unwrap();
+        let built = build_strategy_input(parts.clone(), 10_000).unwrap();
         assert!(built.missing_evidence.contains(&"fresh_evidence_backed_onchain_graph"));
         assert!(built.missing_evidence.contains(&"complete_launch_behaviour_evidence"));
         assert!(built.missing_evidence.contains(&"complete_token_control_ownership_and_exit_risk"));
@@ -203,5 +203,13 @@ mod tests {
         assert_eq!(decision.action, EntryAction::Watch);
         assert_eq!(decision.estimated_position_sol, 0.0);
         assert_eq!(decision.stages_passed, 0);
+
+        let mut single_provider = parts;
+        let graph = single_provider.onchain_graph.as_mut().unwrap();
+        graph.provider_confirmed_evidence_count = 0;
+        graph.provider_agreement_coverage_pct = Some(0.0);
+        let single_provider = build_strategy_input(single_provider, 10_000).unwrap();
+        assert!(single_provider.missing_evidence.contains(&"fresh_evidence_backed_onchain_graph"));
+        assert_eq!(single_provider.evaluate().action, EntryAction::Watch);
     }
 }
