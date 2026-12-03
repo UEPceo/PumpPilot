@@ -215,3 +215,16 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [x] Report losses by recorded exit intent without presenting intent as causal root cause.
 - [ ] Thread the actual controller/decision reason through Rust `PaperCloseRequest` and authenticated exit persistence; never default missing reason to a guessed category.
 - [ ] Add causal loss attribution only after independently validated market/execution evidence can distinguish selection, timing, exit-policy and liquidity failures.
+
+
+## LIVE runtime readiness (2026-12-03)
+- [x] Port fail-closed Rust control plane onto current main lineage; keep PAPER default.
+- [x] Register live runtime daemon with OOS, feed, provider agreement, adaptive, learner and risk gates.
+- [x] Add read-only size-specific Jupiter buy/reverse-sell route observations to StrategyInput (partial, 120s freshness).
+- [ ] Build collector-to-Rust continuous runtime adapter using the same StrategyInput and on-chain evidence path as PAPER.
+- [ ] Load chronological reconciled realized OOS evidence from the durable ledger; synthetic lab outcomes must not qualify.
+- [ ] Add real-wallet balance and open-position mark-to-market reconciliation from independent RPC providers.
+- [ ] Implement reviewed Turnkey transaction signing for a dedicated execution wallet; keep secrets outside app/repository.
+- [ ] Implement transaction construction, Token-2022 transfer-fee checks, simulation, broadcast, confirmation and durable retry/reconciliation.
+- [ ] Persist learning-window clock, kill switch, daily risk state and open-order state across process restarts.
+- [ ] Pass devnet end-to-end tests and operator-approved canary gates before any mainnet enablement.
