@@ -2069,30 +2069,34 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                ORDER BY captured_at DESC LIMIT 1""", mint,
         )
         graph = await conn.fetchrow(
-            """WITH edges AS (
-                 SELECT e.id,e.event_count,e.relation,e.last_seen_at,
-                        COUNT(DISTINCT we.provider_id) AS provider_count,
-                        COUNT(we.id) AS evidence_count
-                 FROM wallet_graph_edges e
-                 LEFT JOIN wallet_graph_evidence we ON we.edge_id=e.id
-                 WHERE e.from_entity_id=$1 OR e.to_entity_id=$1
-                 GROUP BY e.id
+            """WITH graph AS (
+                 SELECT COUNT(*) AS edge_count,
+                        COUNT(DISTINCT CASE WHEN from_entity_id=$1 THEN to_entity_id
+                                            ELSE from_entity_id END) AS connected_wallets,
+                        COALESCE(SUM(event_count),0) AS event_count,
+                        COUNT(DISTINCT relation) AS relation_types,
+                        MAX(last_seen_at) AS latest_event_at
+                 FROM wallet_graph_edges
+                 WHERE from_entity_id=$1 OR to_entity_id=$1
+               ), evidence AS (
+                 SELECT COUNT(*) AS evidence_count,
+                        COUNT(*) FILTER (WHERE provider_count>=2) AS provider_confirmed_evidence_count,
+                        CASE WHEN COUNT(*)=0 THEN 0
+                             ELSE COUNT(*) FILTER (WHERE provider_count>=2)*100.0/COUNT(*) END
+                          AS provider_agreement_coverage_pct
+                 FROM (
+                   SELECT e.id,COUNT(DISTINCT s.provider_id) AS provider_count
+                   FROM wallet_graph_evidence e
+                   JOIN wallet_graph_edges ge ON ge.id=e.edge_id
+                   LEFT JOIN collector_decoded_event_sources s
+                     ON s.signature=e.signature AND s.event_index=e.event_index
+                   WHERE ge.from_entity_id=$1 OR ge.to_entity_id=$1
+                   GROUP BY e.id
+                 ) verified
                )
-               SELECT COUNT(*) AS edge_count,
-                      COUNT(DISTINCT CASE WHEN e.from_entity_id=$1 THEN e.to_entity_id
-                                          ELSE e.from_entity_id END) AS connected_wallets,
-                      COALESCE(SUM(edges.event_count),0) AS event_count,
-                      COALESCE(SUM(edges.evidence_count),0) AS evidence_count,
-                      COALESCE(SUM(edges.evidence_count) FILTER (WHERE edges.provider_count >= 2),0)
-                        AS provider_confirmed_evidence_count,
-                      CASE WHEN COALESCE(SUM(edges.evidence_count),0)=0 THEN 0
-                           ELSE COALESCE(SUM(edges.evidence_count) FILTER (WHERE edges.provider_count >= 2),0)
-                                *100.0/SUM(edges.evidence_count) END
-                        AS provider_agreement_coverage_pct,
-                      COUNT(DISTINCT edges.relation) AS relation_types,
-                      MAX(edges.last_seen_at) AS latest_event_at
-               FROM edges
-               JOIN wallet_graph_edges e ON e.id=edges.id""", mint,
+               SELECT graph.*,evidence.evidence_count,evidence.provider_confirmed_evidence_count,
+                      evidence.provider_agreement_coverage_pct
+               FROM graph CROSS JOIN evidence""", mint,
         )
         candles = await conn.fetch(
             """SELECT candle_opened_at,open_usd::text,high_usd::text,
