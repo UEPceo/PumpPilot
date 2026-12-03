@@ -23,6 +23,24 @@ def is_candidate_mint(mint: str) -> bool:
     return isinstance(mint, str) and bool(mint) and mint not in EXCLUDED_QUOTE_MINTS
 
 
+async def block_stale_quote_asset_candidates(conn) -> None:
+    """Fail closed for quote-asset rows created before candidate filtering was deployed."""
+    if not EXCLUDED_QUOTE_MINTS:
+        return
+    await conn.execute(
+        """UPDATE paper_candidate_queue SET
+             candidate_state='blocked',
+             missing_evidence=jsonb_build_array('quote_asset_not_candidate'),
+             readiness_evidence=jsonb_build_object(
+               'source','collector_candidate_discovery',
+               'reason','quote_asset_not_candidate'
+             ),
+             strategy_input_ready=FALSE,entry_authorized=FALSE,updated_at=now()
+           WHERE mint=ANY($1::text[]) AND candidate_state<>'blocked'""",
+        list(EXCLUDED_QUOTE_MINTS),
+    )
+
+
 def assess_candidate(row: dict) -> dict:
     missing = []
     score = 0
@@ -116,6 +134,7 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
     if not 1 <= limit <= 500:
         raise ValueError("candidate_discovery_limit_out_of_range")
     async with pool.acquire() as conn:
+        await block_stale_quote_asset_candidates(conn)
         rows = await conn.fetch(
             """WITH recent AS (
                  SELECT mint,max(COALESCE(observed_at,received_at)) AS last_seen,
