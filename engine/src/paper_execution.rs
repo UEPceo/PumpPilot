@@ -1071,7 +1071,7 @@ mod tests {
     }
     #[test] fn duplicate_exit_does_not_double_count_realized_pnl() {
         let mut b=PaperBook::default();b.open(open_request()).unwrap();
-        let r=PaperCloseRequest{idempotency_key:"exit-half".into(),position_id:"mint-A-entry-1".into(),
+        let r=PaperCloseRequest{idempotency_key:"exit-half".into(),position_id:"mint-A-entry-1".into(),exit_reason:None,
             exit_quote_price:2.5,quote_age_ms:300,quote_fresh:true,close_fraction:0.5,
             fee_fraction:0.001,slippage_fraction:0.01};
         let a=b.close(r.clone()).unwrap();assert_eq!(b.close(r).unwrap(),a);
