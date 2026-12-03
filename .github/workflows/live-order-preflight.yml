@@ -1,0 +1,89 @@
+name: PumpPilot LIVE order preflight (read-only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mint:
+        description: "Token mint to quote (Solana base58)"
+        required: true
+        type: string
+      taker_public_key:
+        description: "Dedicated Turnkey wallet public key (base58)"
+        required: true
+        type: string
+      amount_lamports:
+        description: "Exact SOL input amount in lamports (maximum 1 SOL)"
+        required: true
+        default: "10000000"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pumppilot-live-order-preflight
+  cancel-in-progress: false
+
+jobs:
+  order-preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PUMPPILOT_ORDER_MINT: ${{ inputs.mint }}
+      PUMPPILOT_ORDER_AMOUNT_LAMPORTS: ${{ inputs.amount_lamports }}
+      TURNKEY_SOLANA_PUBLIC_KEY: ${{ inputs.taker_public_key }}
+      SOLANA_PROVIDER_A_HTTP: ${{ secrets.SOLANA_PROVIDER_A_HTTP }}
+      SOLANA_PROVIDER_A_BEARER_TOKEN: ${{ secrets.SOLANA_PROVIDER_A_BEARER_TOKEN }}
+      SOLANA_PROVIDER_B_HTTP: https://api.mainnet-beta.solana.com
+      JUPITER_API_KEY: ${{ secrets.JUPITER_API_KEY }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+
+      - name: Validate inputs and independent RPC configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          mint = os.environ["PUMPPILOT_ORDER_MINT"]
+          taker = os.environ["TURNKEY_SOLANA_PUBLIC_KEY"]
+          amount = os.environ["PUMPPILOT_ORDER_AMOUNT_LAMPORTS"]
+          alphabet = set("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
+          if not 32 <= len(mint) <= 44 or not set(mint) <= alphabet:
+              raise SystemExit("mint_must_be_a_valid_solana_base58_public_key")
+          if not 32 <= len(taker) <= 44 or not set(taker) <= alphabet:
+              raise SystemExit("taker_must_be_a_valid_solana_base58_public_key")
+          if not amount.isdigit() or not 1 <= int(amount) <= 1_000_000_000:
+              raise SystemExit("amount_lamports_must_be_between_1_and_1_SOL")
+          provider_a = os.environ["SOLANA_PROVIDER_A_HTTP"].strip()
+          provider_b = os.environ["SOLANA_PROVIDER_B_HTTP"].strip()
+          if not provider_a.startswith("https://") or provider_a == provider_b:
+              raise SystemExit("independent_https_provider_a_and_b_required")
+          from urllib.parse import urlparse
+          if urlparse(provider_a).hostname == urlparse(provider_b).hostname:
+              raise SystemExit("provider_hosts_must_be_independent")
+          PY
+
+      - name: Install pinned collector dependencies
+        run: python -m pip install -r collector/requirements.txt
+
+      - name: Fetch exact-notional buy/sell quote and dual-RPC simulate unsigned buy
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m collector.live_order_preflight | tee live-order-preflight.json
+
+      - name: Publish redacted preflight report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pumppilot-live-order-preflight
+          path: live-order-preflight.json
+          if-no-files-found: warn
+          retention-days: 7
