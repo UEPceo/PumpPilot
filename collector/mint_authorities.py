@@ -38,7 +38,7 @@ def _coption_pubkey(data: bytes, offset: int) -> str | None:
     while number:
         number, remainder = divmod(number, 58)
         encoded = alphabet[remainder] + encoded
-    leading_zeroes = len(key) - len(key.lstrip(b"\\x00"))
+    leading_zeroes = len(key) - len(key.lstrip(b"\x00"))
     return ("1" * leading_zeroes) + (encoded or ("" if leading_zeroes else "1"))
 
 
