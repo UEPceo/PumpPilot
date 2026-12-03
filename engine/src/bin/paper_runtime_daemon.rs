@@ -207,7 +207,7 @@ fn process_candidate_preselection(
         let observation_id = format!("preselect-{:016x}", fingerprint_hash);
         client.record_candidate_preselection_watch(
             account_id, mint, &observation_id, state, score, flow, buyers, sellers,
-            candles, age, readiness_evidence, missing_evidence, pumpfun_curve_quote, now_ms(),
+            candles, age, &readiness_evidence, missing_evidence, pumpfun_curve_quote, now_ms(),
         ).map_err(|e| format!("candidate_watch_persist:{e}"))?;
         persisted += 1;
     }
