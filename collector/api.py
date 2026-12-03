@@ -167,6 +167,40 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
                       count(*) FILTER (WHERE candidate_state='blocked') AS blocked
                FROM paper_candidate_queue WHERE candidate_state<>'expired'"""
         )
+        feed_rows = await conn.fetch(
+            """SELECT f.provider_id,f.connected,f.integrity_blocked,f.last_slot,f.last_error,
+                      CASE WHEN f.last_heartbeat_at IS NULL THEN NULL
+                           ELSE GREATEST(0,EXTRACT(EPOCH FROM (now()-f.last_heartbeat_at))::INTEGER)
+                      END AS heartbeat_age_seconds,
+                      events.latest_decoded_event_at,
+                      CASE WHEN events.latest_decoded_event_at IS NULL THEN NULL
+                           ELSE GREATEST(0,EXTRACT(EPOCH FROM (now()-events.latest_decoded_event_at))::INTEGER)
+                      END AS decoded_event_age_seconds,
+                      COALESCE(events.decoded_events_5m,0) AS decoded_events_5m
+               FROM collector_feeds f
+               LEFT JOIN LATERAL (
+                 SELECT MAX(received_at) AS latest_decoded_event_at,
+                        COUNT(*) FILTER (WHERE received_at>=now()-interval '5 minutes') AS decoded_events_5m
+                 FROM collector_decoded_event_sources s
+                 WHERE s.provider_id=f.provider_id
+               ) events ON TRUE
+               WHERE f.enabled=TRUE ORDER BY f.provider_id"""
+        )
+        agreement = await conn.fetchrow(
+            """WITH event_keys AS (
+                 SELECT signature,event_index,program_id,COUNT(DISTINCT provider_id) AS providers
+                 FROM collector_decoded_event_sources
+                 WHERE received_at>=now()-interval '5 minutes'
+                 GROUP BY signature,event_index,program_id
+               )
+               SELECT COUNT(*) AS observed_event_keys_5m,
+                      COUNT(*) FILTER (WHERE providers>=2) AS dual_provider_event_keys_5m,
+                      COUNT(*) FILTER (WHERE providers=1) AS single_provider_event_keys_5m,
+                      CASE WHEN COUNT(*)=0 THEN NULL
+                           ELSE COUNT(*) FILTER (WHERE providers>=2)*100.0/COUNT(*)
+                      END AS agreement_coverage_pct
+               FROM event_keys"""
+        )
         learning_calibration = await _runtime_calibration_status(conn)
         pumpfun_observation = None
         if account is not None:
@@ -198,6 +232,40 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
             "reasons": row["reasons"], "observed_at_ms": row["observed_at_ms"],
         } for row in decisions],
         "candidate_counts": dict(candidate_counts),
+        "feed_health": [{
+            "provider_id": row["provider_id"],
+            "connected": bool(row["connected"]),
+            "integrity_blocked": bool(row["integrity_blocked"]),
+            "last_slot": row["last_slot"],
+            "last_error": row["last_error"],
+            "heartbeat_age_seconds": row["heartbeat_age_seconds"],
+            "latest_decoded_event_at": _json_time(row["latest_decoded_event_at"]) if row["latest_decoded_event_at"] else None,
+            "decoded_event_age_seconds": row["decoded_event_age_seconds"],
+            "decoded_events_5m": int(row["decoded_events_5m"] or 0),
+            "transport_status": (
+                "degraded" if not row["connected"] or row["integrity_blocked"]
+                or row["heartbeat_age_seconds"] is None or row["heartbeat_age_seconds"] > 30
+                else "connected"
+            ),
+            "event_stream_status": (
+                "no_decoded_events" if row["latest_decoded_event_at"] is None
+                else "stale" if row["decoded_event_age_seconds"] is None or row["decoded_event_age_seconds"] > 120
+                else "fresh"
+            ),
+        } for row in feed_rows],
+        "provider_agreement": {
+            "window_seconds": 300,
+            "observed_event_keys": int(agreement["observed_event_keys_5m"] or 0),
+            "dual_provider_event_keys": int(agreement["dual_provider_event_keys_5m"] or 0),
+            "single_provider_event_keys": int(agreement["single_provider_event_keys_5m"] or 0),
+            "coverage_pct": float(agreement["agreement_coverage_pct"]) if agreement["agreement_coverage_pct"] is not None else None,
+            "status": (
+                "no_observations" if not agreement["observed_event_keys_5m"]
+                else "degraded" if not agreement["dual_provider_event_keys_5m"]
+                else "partial" if agreement["agreement_coverage_pct"] < 100
+                else "quorum"
+            ),
+        },
         "turnkey_wallet": await _turnkey_status_for_response(str(account["account_id"]) if account else None),
         "pumpfun_readonly": ({
             "wallet": pumpfun_observation["public_key"],
