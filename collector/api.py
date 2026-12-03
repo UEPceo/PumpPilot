@@ -2148,7 +2148,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                       buy_price_impact_pct::text,buy_fee_bps::text,buy_fee_mint,
                       sell_out_amount_raw::text,sell_router,sell_route_labels,
                       sell_price_impact_pct::text,sell_fee_bps::text,sell_fee_mint,
-                      round_trip_net_return_pct::text,quote_only,transaction_built,
+                      round_trip_route_return_pct::text,quote_only,transaction_built,
                       simulated,priority_fee_estimate_lamports,
                       rent_and_ata_cost_lamports,transfer_fee_complete,
                       execution_ready,missing
@@ -2412,7 +2412,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             "sell_price_impact_pct": route_quote["sell_price_impact_pct"],
             "sell_fee_bps": route_quote["sell_fee_bps"],
             "sell_fee_mint": route_quote["sell_fee_mint"],
-            "round_trip_net_return_pct": route_quote["round_trip_net_return_pct"],
+            "round_trip_route_return_pct": route_quote["round_trip_route_return_pct"],
             "quote_only": bool(route_quote["quote_only"]),
             "transaction_built": bool(route_quote["transaction_built"]),
             "simulated": bool(route_quote["simulated"]),
