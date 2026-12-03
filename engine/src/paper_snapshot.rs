@@ -217,7 +217,11 @@ pub struct JupiterRoundTripQuote {
 pub struct JupiterRoundTripAssessment {
     pub route_return_pct: f64,
     pub stressed_net_return_pct: Option<f64>,
+    /// Live/executable entry readiness. Quote-only observations never satisfy this.
     pub entry_eligible: bool,
+    /// Separate permission to model a PAPER fill from a fresh, cost-complete quote.
+    /// This does not claim a guaranteed fill or authorize signing/broadcast.
+    pub paper_simulation_eligible: bool,
     pub reasons: Vec<&'static str>,
 }
 
@@ -273,9 +277,21 @@ pub fn assess_jupiter_round_trip_quote(
     }
     // This quote contract is observational. A separate, validated execution model
     // is required before any quote may authorize a PAPER fill.
+    let paper_simulation_eligible =
+        quote.age_ms <= 20_000
+        && quote.token_decimals_verified
+        && quote.token_decimals.is_some()
+        && fees_complete
+        && quote.transfer_fee_complete
+        && quote.buy_price_impact_pct <= 2.0
+        && quote.sell_price_impact_pct <= 2.0
+        && stressed_net_return_pct.is_some_and(|value| value > 0.0);
+    // This quote contract is observational. A separate validated transaction model
+    // remains required before an executable entry may be authorized.
     let entry_eligible = false;
     Ok(JupiterRoundTripAssessment {
-        route_return_pct, stressed_net_return_pct, entry_eligible, reasons,
+        route_return_pct, stressed_net_return_pct, entry_eligible,
+        paper_simulation_eligible, reasons,
     })
 }
 
@@ -911,8 +927,29 @@ mod tests {
         assert!((assessment.route_return_pct - 2.0).abs() < 1e-9);
         assert!(assessment.stressed_net_return_pct.is_some_and(|value| value > 0.0));
         assert!(!assessment.entry_eligible);
+        assert!(!assessment.paper_simulation_eligible);
         assert!(assessment.reasons.contains(&"quote_is_indicative_only"));
         assert!(assessment.reasons.contains(&"transfer_fee_incomplete"));
+    }
+
+    #[test]
+    fn complete_quote_only_evidence_can_support_paper_simulation_but_not_live_entry() {
+        let body = r#"{"quote_id":8,"mint":"So11111111111111111111111111111111111111112",
+            "age_ms":1000,"quote_size_lamports":"100000000",
+            "buy":{"in_amount":"100000000","out_amount":"2000000000","router":"jupiter",
+                "price_impact_pct":"0.2","signature_fee_lamports":5000,
+                "priority_fee_lamports":1000,"rent_fee_lamports":0},
+            "sell":{"in_amount":"2000000000","out_amount":"102000000","router":"jupiter",
+                "price_impact_pct":"0.3","signature_fee_lamports":5000,
+                "priority_fee_lamports":1000,"rent_fee_lamports":0},
+            "quote_only":true,"transaction_built":false,"simulated":false,
+            "network_fees_complete":true,"transfer_fee_complete":true,
+            "execution_ready":false,"indicative_only":true,
+            "token_decimals":9,"token_decimals_verified":true}"#;
+        let quote = parse_jupiter_round_trip_quote(body).unwrap();
+        let assessment = assess_jupiter_round_trip_quote(&quote).unwrap();
+        assert!(assessment.paper_simulation_eligible);
+        assert!(!assessment.entry_eligible);
     }
 
     #[test]
