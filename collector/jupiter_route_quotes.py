@@ -125,7 +125,7 @@ async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
     return {
         "mint": mint, "quote_provider": "jupiter_swap_v2_order",
         "observed_at": observed_at, "quote_size_lamports": quote_size_lamports,
-        "buy": buy, "sell": sell, "round_trip_net_return_pct": str(round_trip_return),
+        "buy": buy, "sell": sell, "round_trip_route_return_pct": str(round_trip_return),
         "quote_only": True, "transaction_built": False, "simulated": False,
         "priority_fee_estimate_lamports": None, "rent_and_ata_cost_lamports": None,
         "transfer_fee_complete": False, "execution_ready": False,
@@ -145,7 +145,7 @@ async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> Non
                 buy_price_impact_pct,buy_fee_bps,buy_fee_mint,buy_platform_fee,
                 sell_in_amount_raw,sell_out_amount_raw,sell_router,sell_route_labels,
                 sell_price_impact_pct,sell_fee_bps,sell_fee_mint,sell_platform_fee,
-                round_trip_net_return_pct,quote_only,transaction_built,simulated,
+                round_trip_route_return_pct,quote_only,transaction_built,simulated,
                 priority_fee_estimate_lamports,rent_and_ata_cost_lamports,
                 transfer_fee_complete,execution_ready,missing)
                VALUES($1,$2,$3,$4,$5::numeric,$6::numeric,$7,$8::jsonb,
@@ -159,7 +159,7 @@ async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> Non
             sell["in_amount"], sell["out_amount"], sell["router"],
             json.dumps(sell["route_labels"]), sell["price_impact_pct"], sell["fee_bps"],
             sell["fee_mint"], json.dumps(sell["platform_fee"]),
-            observation["round_trip_net_return_pct"], json.dumps(observation["missing"]),
+            observation["round_trip_route_return_pct"], json.dumps(observation["missing"]),
         )
 
 
