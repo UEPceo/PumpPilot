@@ -61,6 +61,9 @@ class FakeResponse:
     headers = {"Content-Type": "text/html"}
     content = FakeContent()
 
+    def raise_for_status(self):
+        return None
+
     async def __aenter__(self):
         return self
 
