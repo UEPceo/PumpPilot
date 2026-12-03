@@ -41,6 +41,17 @@ async def block_stale_quote_asset_candidates(conn) -> None:
     )
 
 
+async def expire_stale_candidates(conn) -> None:
+    """Expire stale research candidates without overwriting explicit quote-asset blocks."""
+    await conn.execute(
+        """UPDATE paper_candidate_queue SET candidate_state='expired',updated_at=now()
+           WHERE last_seen_at < now()-interval '15 minutes'
+             AND candidate_state<>'expired'
+             AND mint<>ALL($1::text[])""",
+        list(EXCLUDED_QUOTE_MINTS),
+    )
+
+
 def assess_candidate(row: dict) -> dict:
     missing = []
     score = 0
@@ -286,11 +297,7 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                     }),
                 )
                 count += 1
-            await conn.execute(
-                """UPDATE paper_candidate_queue SET candidate_state='expired',updated_at=now()
-                   WHERE last_seen_at < now()-interval '15 minutes'
-                     AND candidate_state<>'expired'"""
-            )
+            await expire_stale_candidates(conn)
         return count
 
 
