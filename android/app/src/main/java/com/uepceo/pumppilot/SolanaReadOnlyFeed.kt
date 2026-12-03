@@ -23,6 +23,7 @@ class SolanaReadOnlyFeed(
     context: Context,
     private val config: SolanaProviderConfig,
     private val onStatus: (String) -> Unit = {},
+    private val onDecoded: (DecodedFeedEvent) -> Unit = {},
 ) : AutoCloseable {
     private val eventStore = LocalRuntimeStore(context.applicationContext)
     private val eventStoreLock = Any()
@@ -423,24 +424,40 @@ class SolanaReadOnlyFeed(
                                         synchronized(eventStoreLock) {
                                             if (!closed.get()) {
                                                 decoded.forEach { event ->
+                                                    val observedAtMs = System.currentTimeMillis()
                                                     val payload = JSONObject(event.toJson())
                                                         .put("signature", observation.signature)
                                                         .put("slot", observation.slot)
-                                                        .put("observed_at_ms", System.currentTimeMillis())
+                                                        .put("observed_at_ms", observedAtMs)
                                                         .put("transaction_fetch_provider", fetchProvider.id)
                                                         .put("evidence_provider", evidenceProvider.id)
                                                         .toString()
-                                                    eventStore.insertObservedEvent(
+                                                    val stored = eventStore.insertObservedEvent(
                                                         ObservedEvent(
                                                             providerId = evidenceProvider.id,
                                                             signature = observation.signature,
                                                             eventIndex = DECODED_EVENT_INDEX_BASE + event.eventIndex,
                                                             slot = observation.slot,
-                                                            observedAtMs = System.currentTimeMillis(),
+                                                            observedAtMs = observedAtMs,
                                                             eventType = "pumpfun_instruction_decoded",
                                                             payload = payload,
                                                         ),
                                                     )
+                                                    if (stored) {
+                                                        val quorum = eventStore.readRecentProviderQuorum()
+                                                            .firstOrNull { it.signature == observation.signature }
+                                                        if (quorum != null) onDecoded(
+                                                            DecodedFeedEvent(
+                                                                providerId = evidenceProvider.id,
+                                                                signature = observation.signature,
+                                                                slot = observation.slot,
+                                                                observedAtMs = observedAtMs,
+                                                                instruction = event,
+                                                                quorum = quorum,
+                                                                quorumUpdatedAtMs = eventStore.readProviderQuorumUpdatedAtMs(observation.signature),
+                                                            ),
+                                                        )
+                                                    }
                                                 }
                                                 decodedSuccessfully = true
                                             }
@@ -521,6 +538,16 @@ class SolanaReadOnlyFeed(
         val decodingInFlight: MutableSet<String> = ConcurrentHashMap.newKeySet()
         val backfillInFlight: MutableSet<String> = ConcurrentHashMap.newKeySet()
     }
+
+    data class DecodedFeedEvent(
+        val providerId: String,
+        val signature: String,
+        val slot: Long,
+        val observedAtMs: Long,
+        val instruction: PumpTransactionDecoder.DecodedInstruction,
+        val quorum: ProviderQuorumRecord?,
+        val quorumUpdatedAtMs: Long,
+    )
 
     data class LogObservation(
         val signature: String,
