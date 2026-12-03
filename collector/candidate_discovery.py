@@ -205,7 +205,7 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                LEFT JOIN graph g ON g.mint=r.mint
                LEFT JOIN token_launches t ON t.mint=r.mint
                LEFT JOIN checkpoints k ON k.mint=r.mint
-               ORDER BY r.last_seen DESC LIMIT $2""",
+               ORDER BY r.last_seen DESC LIMIT $3""",
             CANDIDATE_LOOKBACK_MINUTES, list(EXCLUDED_QUOTE_MINTS), limit,
         )
         count = 0
