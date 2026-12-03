@@ -194,6 +194,10 @@ mod tests {
         assert!(built.missing_evidence.contains(&"complete_launch_behaviour_evidence"));
         assert!(built.missing_evidence.contains(&"complete_token_control_ownership_and_exit_risk"));
         assert!(built.missing_evidence.contains(&"at_least_35_valid_ohlcv_candles"));
-        assert!(built.missing_evidence.contains(&"fresh_token_risk_snapshot_timestamp"));\n        let decision = built.evaluate();\n        assert_eq!(decision.action, EntryAction::Watch);\n        assert_eq!(decision.estimated_position_sol, 0.0);\n        assert_eq!(decision.stages_passed, 0);
+        assert!(built.missing_evidence.contains(&"fresh_token_risk_snapshot_timestamp"));
+        let decision = built.evaluate();
+        assert_eq!(decision.action, EntryAction::Watch);
+        assert_eq!(decision.estimated_position_sol, 0.0);
+        assert_eq!(decision.stages_passed, 0);
     }
 }
