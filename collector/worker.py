@@ -784,18 +784,23 @@ async def token_risk_observer_loop(pool, session, providers: list[Provider]) -> 
                          FROM collector_holder_sample_observations
                          GROUP BY mint
                        )
-                       SELECT l.mint
-                       FROM token_launches l
-                       LEFT JOIN authority a ON a.mint=l.mint
-                       LEFT JOIN holders h ON h.mint=l.mint
-                       WHERE l.created_at >= now()-interval '2 hours'
-                         AND (
-                           COALESCE(a.provider_count,0)<2
-                           OR a.latest_at < now()-interval '90 seconds'
-                           OR COALESCE(h.provider_count,0)<2
-                           OR h.latest_at < now()-interval '90 seconds'
-                         )
-                       ORDER BY l.created_at DESC
+                       , recent AS (
+                         SELECT mint,MAX(COALESCE(observed_at,received_at)) AS last_seen
+                         FROM collector_decoded_events
+                         WHERE received_at >= now()-interval '2 hours'
+                         GROUP BY mint
+                       )
+                       SELECT r.mint
+                       FROM recent r
+                       LEFT JOIN authority a ON a.mint=r.mint
+                       LEFT JOIN holders h ON h.mint=r.mint
+                       WHERE (
+                         COALESCE(a.provider_count,0)<2
+                         OR a.latest_at < now()-interval '90 seconds'
+                         OR COALESCE(h.provider_count,0)<2
+                         OR h.latest_at < now()-interval '90 seconds'
+                       )
+                       ORDER BY r.last_seen DESC
                        LIMIT $1""",
                     TOKEN_RISK_BATCH_SIZE,
                 )
