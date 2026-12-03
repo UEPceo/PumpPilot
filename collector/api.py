@@ -2433,7 +2433,10 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             "missing_reason": "no_launch_or_checkpoint_or_feed_health",
         }
 
-    ordered_candles = list(reversed(candles))
+    # The Rust StrategyInput decoder accepts at most 300 contiguous one-minute candles.
+    # Keep the newest bounded window; never let a long-lived token history invalidate
+    # the entire evidence envelope merely because the collector retains more history.
+    ordered_candles = list(reversed(candles))[-300:]
     candle_latest_ms = (
         int(ordered_candles[-1]["candle_opened_at"].timestamp() * 1000)
         if ordered_candles else None
