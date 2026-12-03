@@ -286,7 +286,19 @@ def main() -> int:
     try:
         result = asyncio.run(run_turnkey_devnet_smoke(account_id, public_key))
     except Exception as exc:
-        safe_error = exc.args[0] if isinstance(exc, DevnetSmokeError) and exc.args else type(exc).__name__
+        # Surface only known-safe machine error codes. Turnkey SDK and transport
+        # exceptions may contain request metadata, so never print arbitrary text.
+        message = str(exc) if type(exc) is RuntimeError else ""
+        is_safe_code = (
+            0 < len(message) <= 96
+            and message.replace("_", "").isalnum()
+            and message == message.lower()
+        )
+        safe_error = (
+            exc.args[0] if isinstance(exc, DevnetSmokeError) and exc.args
+            else message if is_safe_code
+            else type(exc).__name__
+        )
         print(json.dumps({"status": "failed", "error": safe_error}), flush=True)
         return 1
     print(json.dumps(result, sort_keys=True), flush=True)
