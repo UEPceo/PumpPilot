@@ -9,6 +9,7 @@ import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from urllib.parse import urlparse
 
 import asyncpg
 from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
@@ -95,6 +96,184 @@ async def turnkey_wallet_status(request: web.Request) -> web.Response:
     return web.json_response(await _turnkey_status_for_response(str(account_id) if account_id else None))
 
 
+def reconcile_wallet_balance_observations(observations: list[dict]) -> dict:
+    """Expose a spendable SOL balance only when two independent RPCs agree."""
+    valid = [item for item in observations if item.get("ok") is True]
+    if len(valid) != 2:
+        return {"status": "unavailable", "verified": False, "sol_balance": None}
+    if (len({item.get("provider_id") for item in valid}) != 2
+            or len({item.get("endpoint_host") for item in valid}) != 2
+            or None in {item.get("endpoint_host") for item in valid}):
+        return {"status": "provider_configuration_invalid", "verified": False, "sol_balance": None}
+    first, second = valid
+    if abs(int(first["slot"]) - int(second["slot"])) > 64 or int(first["lamports"]) != int(second["lamports"]):
+        return {"status": "provider_disagreement", "verified": False, "sol_balance": None}
+    lamports = int(first["lamports"])
+    return {
+        "status": "verified",
+        "verified": True,
+        "lamports": str(lamports),
+        "sol_balance": lamports / 1_000_000_000,
+        "slot": min(int(first["slot"]), int(second["slot"])),
+    }
+
+
+async def _fetch_wallet_balance(provider_id: str, url: str, bearer_token: str, public_key: str) -> dict:
+    host = urlparse(url).hostname if url.startswith("https://") else None
+    if not host:
+        return {"provider_id": provider_id, "endpoint_host": None, "ok": False, "reason": "provider_not_configured"}
+    headers = {"Accept": "application/json"}
+    if bearer_token:
+        headers["Authorization"] = "Bearer " + bearer_token
+    timeout = ClientTimeout(total=6, connect=3)
+    try:
+        async with ClientSession(timeout=timeout) as session:
+            async with session.post(
+                url,
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0", "id": "pumppilot-wallet-balance",
+                    "method": "getBalance",
+                    "params": [public_key, {"commitment": "confirmed"}],
+                },
+            ) as response:
+                if response.status != 200:
+                    return {"provider_id": provider_id, "endpoint_host": host, "ok": False, "reason": f"http_{response.status}"}
+                payload = await response.json(content_type=None)
+        result = payload.get("result") if isinstance(payload, dict) else None
+        context = result.get("context") if isinstance(result, dict) else None
+        value = result.get("value") if isinstance(result, dict) else None
+        slot = context.get("slot") if isinstance(context, dict) else None
+        if (isinstance(value, bool) or not isinstance(value, int) or value < 0
+                or isinstance(slot, bool) or not isinstance(slot, int) or slot < 0):
+            return {"provider_id": provider_id, "endpoint_host": host, "ok": False, "reason": "invalid_rpc_response"}
+        return {"provider_id": provider_id, "endpoint_host": host, "ok": True, "lamports": value, "slot": slot}
+    except asyncio.TimeoutError:
+        return {"provider_id": provider_id, "endpoint_host": host, "ok": False, "reason": "timeout"}
+    except Exception:
+        return {"provider_id": provider_id, "endpoint_host": host, "ok": False, "reason": "rpc_unavailable"}
+
+
+async def wallet_overview(request: web.Request) -> web.Response:
+    """Read-only bot-wallet overview; no DB writes and no signing/broadcasting."""
+    await authenticate(request, "wallet:read")
+    async with request.app[POOL_KEY].acquire() as conn:
+        account_id = await conn.fetchval(
+            "SELECT account_id FROM paper_accounts ORDER BY created_at DESC LIMIT 1"
+        )
+    turnkey = await _turnkey_status_for_response(str(account_id) if account_id else None)
+    public_key = turnkey.get("wallet_public_key") if turnkey.get("status") == "connected" else None
+    if not public_key:
+        return web.json_response({
+            "wallet_status": turnkey.get("status", "account_context_missing"),
+            "provider": "turnkey",
+            "cluster": "mainnet-beta",
+            "deposit_address": None,
+            "deposit_enabled": False,
+            "deposit_block_reason": "withdrawal_path_not_ready",
+            "balance_status": "unavailable",
+            "sol_balance": None,
+            "providers": [],
+            "withdrawal_enabled": False,
+            "withdrawal_block_reason": "turnkey_wallet_not_verified",
+            "signing_enabled": False,
+            "live_execution_enabled": False,
+        })
+    providers = []
+    for suffix in ("A", "B"):
+        providers.append((
+            os.getenv(f"SOLANA_PROVIDER_{suffix}_ID", f"provider-{suffix.lower()}").strip(),
+            os.getenv(f"SOLANA_PROVIDER_{suffix}_HTTP", "").strip(),
+            os.getenv(f"SOLANA_PROVIDER_{suffix}_BEARER_TOKEN", "").strip(),
+        ))
+    observations = await asyncio.gather(*(
+        _fetch_wallet_balance(provider_id, url, bearer, public_key)
+        for provider_id, url, bearer in providers
+    ))
+    reconciled = reconcile_wallet_balance_observations(observations)
+    return web.json_response({
+        "wallet_status": "connected",
+        "provider": "turnkey",
+        "cluster": "mainnet-beta",
+        "deposit_address": public_key,
+        "deposit_enabled": False,
+        "deposit_block_reason": "withdrawal_path_not_ready",
+        "balance_status": reconciled["status"],
+        "balance_verified": reconciled["verified"],
+        "sol_balance": reconciled["sol_balance"],
+        "lamports": reconciled.get("lamports"),
+        "slot": reconciled.get("slot"),
+        "providers": [{
+            "provider_id": item["provider_id"],
+            "status": "ok" if item.get("ok") else item.get("reason", "unavailable"),
+            "slot": item.get("slot"),
+        } for item in observations],
+        "withdrawal_enabled": False,
+        "withdrawal_block_reason": "transaction_signing_and_withdrawal_reconciliation_not_implemented",
+        "signing_enabled": False,
+        "live_execution_enabled": False,
+    })
+
+
+async def _brain_evidence_inventory(conn) -> dict:
+    row = await conn.fetchrow(
+        """SELECT
+          (SELECT count(*) FROM collector_raw_notifications WHERE received_at >= now()-interval '24 hours') AS raw_notifications_24h,
+          (SELECT max(received_at) FROM collector_raw_notifications) AS raw_latest_at,
+          (SELECT count(*) FROM collector_decoded_events WHERE received_at >= now()-interval '24 hours') AS decoded_events_24h,
+          (SELECT max(received_at) FROM collector_decoded_events) AS decoded_latest_at,
+          (SELECT count(*) FROM collector_market_snapshots WHERE observed_at >= now()-interval '24 hours') AS market_snapshots_24h,
+          (SELECT max(observed_at) FROM collector_market_snapshots) AS market_latest_at,
+          (SELECT count(*) FROM collector_ohlcv_candles WHERE fetched_at >= now()-interval '24 hours') AS ohlcv_candles_24h,
+          (SELECT max(fetched_at) FROM collector_ohlcv_candles) AS ohlcv_latest_at,
+          (SELECT count(*) FROM wallet_graph_edges) AS wallet_graph_edges_total,
+          (SELECT count(*) FROM wallet_graph_evidence WHERE observed_at >= now()-interval '24 hours') AS wallet_graph_evidence_24h,
+          (SELECT max(observed_at) FROM wallet_graph_evidence) AS graph_latest_at,
+          (SELECT count(*) FROM collector_capital_flow_events WHERE observed_at >= now()-interval '24 hours') AS capital_flows_24h,
+          (SELECT max(observed_at) FROM collector_capital_flow_events) AS capital_flow_latest_at,
+          (SELECT count(*) FROM collector_transfer_observations WHERE observed_at >= now()-interval '24 hours') AS transfers_24h,
+          (SELECT count(*) FROM collector_mint_authority_observations WHERE observed_at >= now()-interval '24 hours') AS mint_authority_24h,
+          (SELECT count(*) FROM collector_holder_sample_observations WHERE observed_at >= now()-interval '24 hours') AS holder_samples_24h,
+          (SELECT count(*) FROM pumpfun_curve_quotes WHERE observed_at >= now()-interval '24 hours') AS curve_quotes_24h,
+          (SELECT count(*) FROM collector_jupiter_route_quotes WHERE observed_at >= now()-interval '24 hours') AS jupiter_quotes_24h,
+          (SELECT count(*) FROM collector_jupiter_route_quotes WHERE execution_ready=TRUE AND observed_at >= now()-interval '24 hours') AS executable_quotes_24h,
+          (SELECT count(*) FROM paper_strategy_observations WHERE created_at >= now()-interval '24 hours') AS strategy_observations_24h,
+          (SELECT count(*) FROM paper_edge_outcomes WHERE closed_at >= now()-interval '30 days') AS paper_outcomes_30d,
+          (SELECT count(*) FROM paper_trade_scores WHERE scored_at >= now()-interval '30 days') AS paper_trade_scores_30d"""
+    )
+    feeds = await conn.fetch(
+        """SELECT provider_id,connected,integrity_blocked,last_slot,
+                  CASE WHEN last_heartbeat_at IS NULL THEN NULL
+                       ELSE GREATEST(0,EXTRACT(EPOCH FROM (now()-last_heartbeat_at))::INTEGER) END AS heartbeat_age_seconds
+           FROM collector_feeds WHERE enabled=TRUE ORDER BY provider_id"""
+    )
+    values = dict(row)
+    for key, value in list(values.items()):
+        if hasattr(value, "isoformat"):
+            values[key] = value.isoformat()
+        elif value is not None and not isinstance(value, (str, int, float, bool)):
+            values[key] = str(value)
+    values["providers"] = [{
+        "provider_id": item["provider_id"],
+        "connected": bool(item["connected"]),
+        "integrity_blocked": bool(item["integrity_blocked"]),
+        "last_slot": item["last_slot"],
+        "heartbeat_age_seconds": item["heartbeat_age_seconds"],
+    } for item in feeds]
+    values["missing_sources"] = [
+        name for name, key in (
+            ("mint_authority", "mint_authority_24h"),
+            ("holder_samples", "holder_samples_24h"),
+            ("jupiter_route_quotes", "jupiter_quotes_24h"),
+            ("pumpfun_curve_quotes", "curve_quotes_24h"),
+            ("executable_route_quotes", "executable_quotes_24h"),
+            ("paper_outcomes", "paper_outcomes_30d"),
+            ("paper_trade_scores", "paper_trade_scores_30d"),
+        ) if int(values.get(key) or 0) == 0
+    ]
+    return values
+
+
 async def strategy_telemetry(request: web.Request) -> web.Response:
     await authenticate(request, "strategy:read")
     async with request.app[POOL_KEY].acquire() as conn:
@@ -136,6 +315,7 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
                FROM paper_candidate_queue WHERE candidate_state<>'expired'"""
         )
         learning_calibration = await _runtime_calibration_status(conn)
+        evidence_inventory = await _brain_evidence_inventory(conn)
         pumpfun_observation = None
         if account is not None:
             pumpfun_observation = await conn.fetchrow(
@@ -160,6 +340,7 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
         "strategy_health_updated_at": _json_time(account["strategy_health_updated_at"]) if account else None,
         "entries_frozen": bool(account["entries_frozen"]) if account else True,
         "learning_calibration": learning_calibration,
+        "evidence_inventory": evidence_inventory,
         "health_report": dict(health) if health else None,
         "recent_decisions": [{
             "mint": row["mint"], "action": row["action"], "score": row["score"],
@@ -240,6 +421,7 @@ async def assistant_chat(request: web.Request) -> web.Response:
                FROM paper_candidate_queue WHERE candidate_state<>'expired'
                ORDER BY preselection_score DESC,last_seen_at DESC LIMIT 8"""
         )
+        evidence_inventory = await _brain_evidence_inventory(conn)
         pumpfun_observation = None
         if account is not None:
             pumpfun_observation = await conn.fetchrow(
@@ -259,6 +441,7 @@ async def assistant_chat(request: web.Request) -> web.Response:
             )
     context = {
         "candidate_queue": dict(candidate_counts),
+        "evidence_inventory": evidence_inventory,
         "candidate_shortlist": [{
             "mint": row["mint"], "state": row["candidate_state"],
             "preselection_score": row["preselection_score"],
@@ -2867,6 +3050,7 @@ def create_app(
     app.router.add_post("/v1/runtime/first-open", runtime_first_open)
     app.router.add_get("/internal/v1/runtime/calibration", internal_runtime_calibration_status)
     app.router.add_get("/v1/wallet/turnkey/status", turnkey_wallet_status)
+    app.router.add_get("/v1/wallet/overview", wallet_overview)
     app.router.add_post("/v1/assistant/chat", assistant_chat)
     app.router.add_post("/v1/device/pair", pair_device)
     app.router.add_post("/v1/device/refresh", refresh_device)

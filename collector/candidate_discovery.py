@@ -8,10 +8,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from decimal import Decimal, InvalidOperation
 
 LOG = logging.getLogger("pumppilot.candidate_discovery")
-DISCOVERY_INTERVAL_SECONDS = 10
+DISCOVERY_INTERVAL_SECONDS = max(30, int(os.getenv("CANDIDATE_DISCOVERY_INTERVAL_SECONDS", "60")))
 CANDIDATE_LOOKBACK_MINUTES = 10
 
 

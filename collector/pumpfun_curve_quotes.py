@@ -241,9 +241,20 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
             try:
                 async with pool.acquire() as conn:
                     rows = await conn.fetch(
-                        """SELECT mint FROM token_launches
-                           WHERE program_id=$1 AND completeness<>'invalid'
-                           ORDER BY created_record_at DESC LIMIT $2""",
+                        """WITH known_mints AS (
+                             SELECT mint,created_record_at AS relevance
+                             FROM token_launches
+                             WHERE program_id=$1 AND completeness<>'invalid'
+                             UNION ALL
+                             SELECT mint,max(received_at) AS relevance
+                             FROM collector_decoded_events
+                             WHERE program_id=$1 AND mint IS NOT NULL
+                               AND relation IN ('created','bought','sold')
+                               AND received_at >= now()-interval '24 hours'
+                             GROUP BY mint
+                           )
+                           SELECT mint FROM known_mints
+                           GROUP BY mint ORDER BY max(relevance) DESC LIMIT $2""",
                         PUMP_PROGRAM_ID, BATCH_LIMIT,
                     )
                 async def observe(mint: str) -> None:

@@ -1,6 +1,6 @@
 import unittest
 
-from collector.api import create_app
+from collector.api import create_app, reconcile_wallet_balance_observations
 from collector.auth import (
     ACCESS_TTL_SECONDS, contains_sensitive_key, has_scope,
     issue_access_token, validate_lab_event, verify_access_token,
@@ -20,6 +20,7 @@ class AuthTests(unittest.TestCase):
         self.assertIn("/v1/graph/cursor", paths)
         self.assertIn("/v1/graph/neighborhood", paths)
         self.assertIn("/v1/graph/stream", paths)
+        self.assertIn("/v1/wallet/overview", paths)
         self.assertIn("/internal/v1/paper/observation", paths)
         self.assertIn("/internal/v1/paper/entry", paths)
         self.assertIn("/internal/v1/paper/exit", paths)
@@ -31,6 +32,27 @@ class AuthTests(unittest.TestCase):
         self.assertIn("/v1/lab/sessions/{session_id}/ws", paths)
         with self.assertRaises(ValueError):
             create_app(object(), "too-short")
+
+    def test_wallet_balance_requires_two_provider_quorum(self):
+        same = [
+            {"provider_id": "helius", "endpoint_host": "mainnet.helius-rpc.com", "ok": True, "lamports": 123456789, "slot": 1000},
+            {"provider_id": "independent", "endpoint_host": "api.mainnet-beta.solana.com", "ok": True, "lamports": 123456789, "slot": 1010},
+        ]
+        verified = reconcile_wallet_balance_observations(same)
+        self.assertEqual(verified["status"], "verified")
+        self.assertTrue(verified["verified"])
+        self.assertEqual(verified["sol_balance"], 0.123456789)
+
+        mismatch = [same[0], {**same[1], "lamports": 123456790}]
+        self.assertEqual(reconcile_wallet_balance_observations(mismatch)["status"], "provider_disagreement")
+        stale = [same[0], {**same[1], "slot": 1200}]
+        self.assertEqual(reconcile_wallet_balance_observations(stale)["status"], "provider_disagreement")
+        single = [same[0], {"provider_id": "independent", "ok": False, "reason": "timeout"}]
+        self.assertIsNone(reconcile_wallet_balance_observations(single)["sol_balance"])
+        duplicate = [same[0], {**same[1], "provider_id": "helius"}]
+        self.assertEqual(reconcile_wallet_balance_observations(duplicate)["status"], "provider_configuration_invalid")
+        same_host = [same[0], {**same[1], "endpoint_host": "mainnet.helius-rpc.com"}]
+        self.assertEqual(reconcile_wallet_balance_observations(same_host)["status"], "provider_configuration_invalid")
 
     def test_scoped_token_round_trip(self):
         token = issue_access_token(self.secret, "device-1", "session-1",

@@ -242,14 +242,25 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
             try:
                 async with pool.acquire() as conn:
                     rows = await conn.fetch(
-                        """SELECT l.mint FROM token_launches l
-                           WHERE l.completeness<>'invalid' AND l.program_id=$2
-                             AND NOT EXISTS (
-                               SELECT 1 FROM collector_jupiter_route_quotes q
-                               WHERE q.mint=l.mint
-                                 AND q.observed_at > now()-interval '30 seconds'
-                             )
-                           ORDER BY l.created_record_at DESC LIMIT $1""",
+                        """WITH known_mints AS (
+                             SELECT l.mint,l.created_record_at AS relevance
+                             FROM token_launches l
+                             WHERE l.completeness<>'invalid' AND l.program_id=$2
+                             UNION ALL
+                             SELECT e.mint,max(e.received_at) AS relevance
+                             FROM collector_decoded_events e
+                             WHERE e.program_id=$2 AND e.mint IS NOT NULL
+                               AND e.relation IN ('created','bought','sold')
+                               AND e.received_at >= now()-interval '24 hours'
+                             GROUP BY e.mint
+                           )
+                           SELECT k.mint FROM known_mints k
+                           WHERE NOT EXISTS (
+                             SELECT 1 FROM collector_jupiter_route_quotes q
+                             WHERE q.mint=k.mint
+                               AND q.observed_at > now()-interval '30 seconds'
+                           )
+                           GROUP BY k.mint ORDER BY max(k.relevance) DESC LIMIT $1""",
                         BATCH_LIMIT, PUMP_PROGRAM_ID,
                     )
                 for row in rows:
