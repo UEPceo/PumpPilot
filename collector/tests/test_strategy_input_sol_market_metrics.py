@@ -28,6 +28,17 @@ class StrategyInputSolMarketMetricTests(unittest.TestCase):
         self.assertIsNone(metrics["market_cap_sol"])
         self.assertIsNone(metrics["price_sol"])
 
+    def test_does_not_invert_pair_when_target_is_quote_asset(self):
+        metrics = _sol_market_metrics({
+            "target_is_base": False,
+            "quote_token_address": WRAPPED_SOL_MINT,
+            "price_native": "0.01",
+            "liquidity_quote": "5",
+        }, {"supply_raw": "1000000", "decimals": 6})
+        self.assertIsNone(metrics["liquidity_sol"])
+        self.assertIsNone(metrics["market_cap_sol"])
+        self.assertIsNone(metrics["price_sol"])
+
     def test_market_cap_remains_missing_without_dual_provider_supply(self):
         metrics = _sol_market_metrics({
             "target_is_base": True,
