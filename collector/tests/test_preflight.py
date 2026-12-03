@@ -20,10 +20,17 @@ class StagingPreflightTests(unittest.IsolatedAsyncioTestCase):
                         {"provider_id": "b", "confirmed_slot": 11},
                     ])) as probe:
                         with patch.object(preflight, "check_database", new=AsyncMock(
-                            return_value={"migrations": 9, "registered_providers": 2,
-                                          "currently_connected": 2}
+                            return_value={"migrations": 36, "registered_providers": 2,
+                                          "currently_connected": 2, "latest_paper_account_id": "test-account",
+                                          "live_controls": {"mode": "disabled"}}
                         )) as database:
-                            result = await preflight.run_preflight()
+                            with patch.object(preflight, "probe_jupiter_quote", new=AsyncMock(
+                                return_value={"status": "connected", "quote_only": True}
+                            )):
+                                with patch.object(preflight, "turnkey_connection_status", new=AsyncMock(
+                                    return_value={"available": False, "status": "not_configured"}
+                                )):
+                                    result = await preflight.run_preflight()
         self.assertTrue(result["ready_for_observation"])
         self.assertEqual(result["mode"], "read-only-observation")
         self.assertEqual(probe.await_count, 2)
@@ -33,6 +40,11 @@ class StagingPreflightTests(unittest.IsolatedAsyncioTestCase):
         }))
         database.assert_awaited_once_with("postgresql://test", {"a", "b"})
         self.assertIn("No paper orders", " ".join(result["limitations"]))
+        self.assertEqual(result["jupiter"]["status"], "connected")
+        self.assertEqual(result["turnkey"]["status"], "not_configured")
+        self.assertFalse(result["live_execution_ready"])
+        self.assertIn("turnkey_wallet_preflight_not_connected", result["live_blockers"])
+        self.assertIn("mainnet_broadcast_and_confirmation_reconciliation_missing", result["live_blockers"])
 
     async def test_preflight_fails_closed_when_one_provider_is_unavailable(self):
         providers = [object(), object()]
