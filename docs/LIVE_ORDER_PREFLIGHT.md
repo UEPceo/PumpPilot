@@ -1,6 +1,6 @@
 # LIVE exact-notional order preflight
 
-This is a read-only safety stage for the future LIVE execution path. It requests a Jupiter Swap API v2 order for an exact input amount and the dedicated Turnkey wallet address, then simulates the unsigned assembled transaction on two independent Solana RPC providers.
+This is a read-only safety stage for the future LIVE execution path. It requests a Jupiter Swap API v2 order for an exact input amount and the dedicated Turnkey wallet address, then obtains a quote-only sell route for the exact expected token output and simulates the unsigned buy transaction on two independent Solana RPC providers.
 
 ## Invocation
 
@@ -24,8 +24,9 @@ The input amount is denominated in lamports because the input mint is wrapped SO
 - Exact input amount, assembled unsigned transaction, request ID, route labels, price impact and platform fee.
 - Transaction size ceiling and supported transaction version.
 - Explicit network-fee fields; absent fee components remain missing.
-- Two distinct HTTPS RPC endpoints, successful `simulateTransaction` results and context slots within two slots.
-- Explicit fail-closed output for missing Token-2022 transfer-fee verification, program/account allowlist, Turnkey signing, finalized reconciliation and durable arming/kill-switch.
+- Two distinct HTTPS RPC endpoints, successful buy `simulateTransaction` results and context slots within two slots.
+- Exact-output sell route quote to estimate gross round-trip route return. The sell leg is quote-only because the wallet does not yet own the bought tokens.
+- Explicit fail-closed output for missing Token-2022 transfer-fee verification, mint decimals/token-program verification, program/account allowlist, complete stressed round-trip costs, a fresh sell transaction and simulation at exit, Turnkey signing, finalized reconciliation and durable arming/kill-switch.
 
 ## Safety boundary
 
