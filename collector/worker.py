@@ -34,6 +34,8 @@ COMMITMENT = os.getenv("COLLECTOR_COMMITMENT", "confirmed")
 MAX_HTTP_CONCURRENCY = int(os.getenv("COLLECTOR_MAX_HTTP_CONCURRENCY", "8"))
 MAX_PENDING_DECODE = int(os.getenv("COLLECTOR_MAX_PENDING_DECODE", "1000"))
 HTTP_TIMEOUT_SECONDS = float(os.getenv("COLLECTOR_HTTP_TIMEOUT_SECONDS", "8"))
+COLLECTOR_RUN_SECONDS = int(os.getenv("COLLECTOR_RUN_SECONDS", "0"))
+SHUTDOWN_GRACE_SECONDS = float(os.getenv("COLLECTOR_SHUTDOWN_GRACE_SECONDS", "10"))
 RECONNECT_MAX_SECONDS = 30
 
 
@@ -183,23 +185,53 @@ async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, 
             "maxSupportedTransactionVersion": 0,
         }],
     }
+    last_reason = "unknown"
     for attempt in range(4):
+        retry_delay = min(0.75 * (2 ** attempt), 6.0)
         try:
             headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
             async with session.post(provider.http_url, json=request, headers=headers) as response:
                 if response.status == 429 or response.status >= 500:
-                    raise RuntimeError(f"transient RPC HTTP {response.status}")
+                    last_reason = f"http_{response.status}"
+                    retry_after = response.headers.get("Retry-After")
+                    if retry_after:
+                        try:
+                            retry_delay = min(max(float(retry_after), 0.25), 8.0)
+                        except ValueError:
+                            pass
+                    if attempt < 3:
+                        LOG.info("getTransaction transient provider=%s status=%s retry_in=%.2fs attempt=%s",
+                                 provider.provider_id, response.status, retry_delay, attempt + 1)
+                        await asyncio.sleep(retry_delay)
+                        continue
+                    break
                 response.raise_for_status()
                 body = await response.json(content_type=None)
                 if body.get("error"):
-                    raise RuntimeError("RPC getTransaction returned an error")
-                return body.get("result")
-        except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as exc:
+                    error = body["error"]
+                    code = error.get("code") if isinstance(error, dict) else "unknown"
+                    message = error.get("message", "rpc_error") if isinstance(error, dict) else "rpc_error"
+                    last_reason = f"rpc_{code}_{str(message)[:100]}"
+                    if attempt < 3 and code in (-32005, -32004, -32002):
+                        await asyncio.sleep(retry_delay)
+                        continue
+                    break
+                result = body.get("result")
+                if result is None:
+                    last_reason = "result_null_or_not_indexed"
+                return result
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            last_reason = type(exc).__name__
             if attempt == 3:
-                LOG.warning("getTransaction failed provider=%s signature=%s type=%s",
-                            provider.provider_id, signature[:10], type(exc).__name__)
-                return None
-            await asyncio.sleep(min(0.5 * (2 ** attempt), 4))
+                break
+            LOG.info("getTransaction transient provider=%s reason=%s retry_in=%.2fs attempt=%s",
+                     provider.provider_id, last_reason, retry_delay, attempt + 1)
+            await asyncio.sleep(retry_delay)
+        except Exception as exc:
+            last_reason = type(exc).__name__
+            break
+    LOG.warning("getTransaction unavailable provider=%s signature=%s reason=%s",
+                provider.provider_id, signature[:10], last_reason)
     return None
 
 
@@ -490,7 +522,7 @@ async def reprocess_pending(
                          AND (last_decode_attempt_at IS NULL
                               OR last_decode_attempt_at < now() - interval '30 seconds')
                        ORDER BY received_at
-                       LIMIT 50 FOR UPDATE SKIP LOCKED"""
+                       LIMIT 10 FOR UPDATE SKIP LOCKED"""
                 )
                 for row in rows:
                     await conn.execute(
@@ -646,12 +678,37 @@ async def main() -> None:
         tasks.append(await start_quote_task(pool))
         tasks.append(await start_jupiter_quote_task(pool))
         try:
-            await asyncio.gather(*tasks)
+            if COLLECTOR_RUN_SECONDS > 0:
+                LOG.info("bounded observation started duration_seconds=%s", COLLECTOR_RUN_SECONDS)
+                done, pending = await asyncio.wait(
+                    tasks, timeout=COLLECTOR_RUN_SECONDS,
+                    return_when=asyncio.FIRST_EXCEPTION,
+                )
+                for task in done:
+                    error = task.exception()
+                    if error is not None:
+                        raise error
+                if pending:
+                    LOG.info("observation window elapsed; beginning graceful shutdown pending_tasks=%s",
+                             len(pending))
+                else:
+                    raise RuntimeError("collector background task exited before observation window")
+            else:
+                await asyncio.gather(*tasks)
         finally:
             for task in tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            await pool.close()
+            done, pending = await asyncio.wait(tasks, timeout=SHUTDOWN_GRACE_SECONDS)
+            if pending:
+                LOG.error("collector shutdown grace expired pending_tasks=%s; cancelling again",
+                          len(pending))
+                for task in pending:
+                    task.cancel()
+            try:
+                await asyncio.wait_for(pool.close(), timeout=5)
+            except asyncio.TimeoutError:
+                LOG.error("database pool did not close within 5 seconds")
+                await pool.terminate()
 
 
 if __name__ == "__main__":
