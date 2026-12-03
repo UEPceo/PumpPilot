@@ -61,7 +61,7 @@ jobs:
         run: |
           set -euo pipefail
           minutes="${{ inputs.observation_minutes }}"
-          if [ -z "$minutes" ]; then minutes=3; fi
+          if [ -z "$minutes" ]; then minutes=2; fi
           if ! [[ "$minutes" =~ ^[1-8]$ ]]; then
             echo "::error::observation_minutes must be an integer from 1 to 8."
             exit 1
@@ -208,7 +208,7 @@ jobs:
         env:
           PAPER_ACCOUNT_ID: ${{ steps.paper-account.outputs.account_id }}
           PUMPPILOT_INTERNAL_API_URL: http://127.0.0.1:8080
-          PAPER_OBSERVATION_MINUTES: "2"
+          PAPER_OBSERVATION_MINUTES: "1"
         run: |
           set -euo pipefail
           ./engine/target/release/paper_runtime_daemon 2>&1 | tee paper-runtime.log
