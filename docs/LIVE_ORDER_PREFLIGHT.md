@@ -4,7 +4,7 @@ This is a read-only safety stage for the future LIVE execution path. It requests
 
 ## Invocation
 
-Run from the repository root in an environment with collector dependencies installed:
+Run from the repository root in an environment with collector dependencies installed, or use the manual [GitHub Actions workflow](../.github/workflows/live-order-preflight.yml) after it is merged:
 
 ```bash
 PUMPPILOT_ORDER_MINT="<token mint>" \
