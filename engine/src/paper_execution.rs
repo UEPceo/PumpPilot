@@ -265,7 +265,7 @@ impl PaperBook {
             candles: Some(input.candles.clone()),
             execution: Some(input.execution.clone()),
             account: Some(input.account.clone()),
-            strategy_cohort: input.strategy_cohort,
+            strategy_cohort: input.strategy_cohort.clone(),
         }, SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64)
             .map_err(|missing| format!("strategy_input_missing_components:{}", missing.join(",")))?;
         if assembled.missing_evidence.is_empty() {
