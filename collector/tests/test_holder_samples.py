@@ -1,0 +1,48 @@
+import base64
+import unittest
+
+from collector.holder_samples import HolderSampleError, _b58encode, parse_token_account
+from collector.mint_authorities import TOKEN_PROGRAM, TOKEN_2022_PROGRAM
+
+
+class HolderSampleParserTests(unittest.TestCase):
+    def setUp(self):
+        self.mint_raw = bytes([7]) + bytes(31)
+        self.owner_raw = bytes([9]) + bytes(31)
+        self.mint = _b58encode(self.mint_raw)
+        self.owner = _b58encode(self.owner_raw)
+
+    def account_value(self, owner_program=TOKEN_PROGRAM, mint_raw=None, amount=1234, state=1):
+        raw = bytearray(165)
+        raw[0:32] = mint_raw if mint_raw is not None else self.mint_raw
+        raw[32:64] = self.owner_raw
+        raw[64:72] = amount.to_bytes(8, "little")
+        raw[108] = state
+        return {"owner": owner_program, "data": [base64.b64encode(raw).decode(), "base64"]}
+
+    def test_parses_token_account_and_maps_owner(self):
+        result = parse_token_account(self.mint, TOKEN_PROGRAM, "token-account", self.account_value())
+        self.assertEqual(result["owner"], self.owner)
+        self.assertEqual(result["amount_raw"], "1234")
+
+    def test_supports_token_2022_account_base_layout(self):
+        result = parse_token_account(
+            self.mint, TOKEN_2022_PROGRAM, "token-account",
+            self.account_value(owner_program=TOKEN_2022_PROGRAM),
+        )
+        self.assertEqual(result["amount_raw"], "1234")
+
+    def test_rejects_program_mint_and_uninitialized_mismatch(self):
+        with self.assertRaisesRegex(HolderSampleError, "token_account_owner_program_mismatch"):
+            parse_token_account(self.mint, TOKEN_PROGRAM, "token-account",
+                                self.account_value(owner_program=TOKEN_2022_PROGRAM))
+        with self.assertRaisesRegex(HolderSampleError, "token_account_mint_mismatch"):
+            parse_token_account(self.mint, TOKEN_PROGRAM, "token-account",
+                                self.account_value(mint_raw=bytes(32)))
+        with self.assertRaisesRegex(HolderSampleError, "token_account_not_initialized"):
+            parse_token_account(self.mint, TOKEN_PROGRAM, "token-account",
+                                self.account_value(state=0))
+
+
+if __name__ == "__main__":
+    unittest.main()
