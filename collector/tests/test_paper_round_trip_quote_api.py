@@ -1,0 +1,101 @@
+import json
+import os
+import time
+import unittest
+import uuid
+from datetime import datetime, timezone
+
+import asyncpg
+from aiohttp.test_utils import TestClient, TestServer
+
+from collector import migrate
+from collector.api import create_app
+from collector.auth import internal_request_signature
+from collector.decoder import b58encode
+from collector.paper_ledger import create_paper_account
+
+DATABASE_URL = os.getenv("DATABASE_URL")
+JWT_SECRET = "paper-quote-api-jwt-" + ("j" * 40)
+INTERNAL_SECRET = "paper-quote-api-hmac-" + ("h" * 40)
+
+
+@unittest.skipUnless(DATABASE_URL, "requires PostgreSQL integration service")
+class PaperRoundTripQuoteApiTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        os.environ["DATABASE_URL"] = DATABASE_URL
+        await migrate.main()
+        self.pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=4)
+        self.account_id = await create_paper_account(
+            self.pool, "validated", "paper quote API integration"
+        )
+        self.mint = b58encode(bytes([31] * 32))
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO token_launches
+                   (mint,creator,created_slot,program_id,decoder_version,completeness)
+                   VALUES($1,$2,100,$3,'quote-api-test','complete')
+                   ON CONFLICT(mint) DO NOTHING""",
+                self.mint, b58encode(bytes([32] * 32)),
+                "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
+            )
+            await conn.execute(
+                """INSERT INTO collector_jupiter_route_quotes
+                   (mint,quote_provider,observed_at,quote_size_lamports,
+                    buy_in_amount_raw,buy_out_amount_raw,buy_router,buy_route_labels,
+                    buy_network_fees,sell_in_amount_raw,sell_out_amount_raw,
+                    sell_router,sell_route_labels,sell_network_fees,
+                    round_trip_route_return_pct,network_fees_complete,
+                    transfer_fee_complete,missing)
+                   VALUES($1,'jupiter_swap_v2_order',now(),100000000,
+                          100000000,2000000000,'metis','["raydium"]'::jsonb,
+                          '{"signature_fee_lamports":5000,"priority_fee_lamports":10000,"rent_fee_lamports":0}'::jsonb,
+                          2000000000,102000000,'metis','["raydium"]'::jsonb,
+                          '{"signature_fee_lamports":5000,"priority_fee_lamports":10000,"rent_fee_lamports":0}'::jsonb,
+                          2.0,TRUE,FALSE,'["token_2022_transfer_fee_verification"]'::jsonb)""",
+                self.mint,
+            )
+        self.client = TestClient(TestServer(create_app(self.pool, JWT_SECRET, INTERNAL_SECRET)))
+        await self.client.start_server()
+
+    async def asyncTearDown(self):
+        await self.client.close()
+        await self.pool.close()
+
+    def headers(self, method, path, body=b""):
+        timestamp = str(int(time.time()))
+        nonce = "quote-api-" + uuid.uuid4().hex
+        signature = internal_request_signature(
+            INTERNAL_SECRET, timestamp, nonce, method, path, body
+        )
+        return {
+            "X-PumpPilot-Timestamp": timestamp,
+            "X-PumpPilot-Nonce": nonce,
+            "X-PumpPilot-Signature": signature,
+        }
+
+    async def test_returns_exact_size_quote_pair_as_indicative_only(self):
+        path = f"/internal/v1/market/{self.mint}/paper-round-trip-quote?size_lamports=100000000&max_age_seconds=20"
+        response = await self.client.get(path, headers=self.headers("GET", path))
+        self.assertEqual(response.status, 200)
+        body = await response.json()
+        self.assertEqual(body["buy"]["in_amount"], "100000000")
+        self.assertEqual(body["sell"]["in_amount"], "2000000000")
+        self.assertTrue(body["quote_only"])
+        self.assertTrue(body["indicative_only"])
+        self.assertFalse(body["execution_ready"])
+        self.assertFalse(body["transfer_fee_complete"])
+
+    async def test_rejects_different_notional_and_missing_quote(self):
+        path = f"/internal/v1/market/{self.mint}/paper-round-trip-quote?size_lamports=200000000&max_age_seconds=20"
+        response = await self.client.get(path, headers=self.headers("GET", path))
+        self.assertEqual(response.status, 404)
+
+    async def test_rejects_stale_quote(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE collector_jupiter_route_quotes SET observed_at=now()-interval '2 minutes' WHERE mint=$1",
+                self.mint,
+            )
+        path = f"/internal/v1/market/{self.mint}/paper-round-trip-quote?size_lamports=100000000&max_age_seconds=20"
+        response = await self.client.get(path, headers=self.headers("GET", path))
+        self.assertEqual(response.status, 409)
