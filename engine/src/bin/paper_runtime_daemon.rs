@@ -235,11 +235,16 @@ fn process_candidate_preselection(
                 )
             }
             Err(CollectorAdapterError::MissingComponents(missing)) => {
+                // Keep every typed blocker in the durable strategy observation. A generic
+                // WATCH reason hid which source component must be collected next.
                 let missing_json = missing.iter().map(|name| format!("\"{}\"", name))
                     .collect::<Vec<_>>().join(",");
                 (
                     format!("{{\"status\":\"incomplete\",\"missing_components\":[{}]}}", missing_json),
-                    "{\"action\":\"Watch\",\"score\":0,\"research_mode\":false,\"stages_passed\":0,\"stages_total\":7,\"reasons\":[\"strategy_input_components_missing\"]}".to_string(),
+                    format!(
+                        "{{\"action\":\"Watch\",\"score\":0,\"research_mode\":false,\"stages_passed\":0,\"stages_total\":7,\"reasons\":[{}]}}",
+                        missing_json
+                    ),
                 )
             }
             Err(error) => return Err(format!("strategy_input_adapter_rejected:{error:?}")),
