@@ -239,6 +239,12 @@ async def run_live_order_preflight(
         session, input_mint=SOL_MINT, output_mint=mint,
         amount=amount_lamports, taker=taker,
     )
+    # Respect Jupiter's keyless 0.5 RPS limit (or configured keyed interval).
+    interval = (
+        max(0.1, float(os.getenv("JUPITER_REQUEST_INTERVAL_SECONDS", "1.1")))
+        if os.getenv("JUPITER_API_KEY", "").strip() else 2.1
+    )
+    await asyncio.sleep(interval)
     # A sell quote is fetched for the exact expected token output. It is deliberately
     # quote-only: simulating a sell before owning the tokens would be misleading.
     sell = await fetch_order_quote(
@@ -250,6 +256,7 @@ async def run_live_order_preflight(
         Decimal(sell["out_amount"]) / Decimal(amount_lamports) - Decimal(1)
     ) * Decimal(100)
     missing = [
+        "quote_blockhash_expiry_validation",
         "token_2022_transfer_fee_verification",
         "mint_decimals_and_token_program_verification",
         "instruction_program_and_account_allowlist",
