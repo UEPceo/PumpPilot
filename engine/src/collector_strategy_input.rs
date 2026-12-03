@@ -295,31 +295,57 @@ pub fn decode_collector_strategy_input_json(
     });
 
     let candles = if let Some(data) = component_data(components, "ohlcv_history")? {
-        if json_u64(data, "timeframe_seconds") != Some(60) {
-            return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history"));
-        }
-        let rows = data.get("candles").and_then(|v| v.as_array())
-            .ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?;
-        let mut decoded = Vec::with_capacity(rows.len());
-        let mut previous_opened_at_ms = None;
-        for row in rows {
-            let opened_at_ms = json_u64(row, "opened_at_ms")
-                .ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?;
-            if previous_opened_at_ms.is_some_and(|previous| opened_at_ms <= previous || opened_at_ms - previous != 60_000) {
+        let component_status = components.get("ohlcv_history")
+            .and_then(|v| v.get("status")).and_then(|v| v.as_str()).unwrap_or("");
+        if component_status != "available" {
+            None
+        } else {
+            if json_u64(data, "timeframe_seconds") != Some(60)
+                || data.get("provider_consistent").and_then(|v| v.as_bool()) != Some(true) {
                 return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history"));
             }
-            previous_opened_at_ms = Some(opened_at_ms);
-            let candle = crate::market::Candle {
-                open: json_f64(row, "open").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
-                high: json_f64(row, "high").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
-                low: json_f64(row, "low").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
-                close: json_f64(row, "close").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
-                volume: json_f64(row, "volume").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
-            };
-            if !candle.is_valid() { return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history")); }
-            decoded.push(candle);
+            let providers = data.get("provider_ids").and_then(|v| v.as_array())
+                .ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?;
+            if providers.len() != 1 {
+                return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history"));
+            }
+            let expected_provider = providers[0].as_str()
+                .filter(|value| !value.trim().is_empty() && value.len() <= 128)
+                .ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?;
+            let rows = data.get("candles").and_then(|v| v.as_array())
+                .ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?;
+            if rows.len() < 35 || rows.len() > 300 {
+                return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history"));
+            }
+            let mut decoded = Vec::with_capacity(rows.len());
+            let mut previous_opened_at_ms = None;
+            for row in rows {
+                if row.get("provider").and_then(|v| v.as_str()) != Some(expected_provider) {
+                    return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history"));
+                }
+                let fetched_at_ms = json_u64(row, "fetched_at_ms")
+                    .ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?;
+                if fetched_at_ms > generated_at_ms || generated_at_ms - fetched_at_ms > 120_000 {
+                    return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history"));
+                }
+                let opened_at_ms = json_u64(row, "opened_at_ms")
+                    .ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?;
+                if previous_opened_at_ms.is_some_and(|previous| opened_at_ms <= previous || opened_at_ms - previous != 60_000) {
+                    return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history"));
+                }
+                previous_opened_at_ms = Some(opened_at_ms);
+                let candle = crate::market::Candle {
+                    open: json_f64(row, "open").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
+                    high: json_f64(row, "high").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
+                    low: json_f64(row, "low").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
+                    close: json_f64(row, "close").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
+                    volume: json_f64(row, "volume").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
+                };
+                if !candle.is_valid() { return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history")); }
+                decoded.push(candle);
+            }
+            Some(decoded)
         }
-        Some(decoded)
     } else { None };
 
     let mut provenance = Vec::new();
@@ -466,10 +492,57 @@ mod tests {
         assert_eq!(snapshot.liquidity_sol, None);
         assert_eq!(snapshot.volume_5m_sol, None);
         assert_eq!(decoded.parts.onchain_graph.unwrap().edge_count, 3);
-        assert_eq!(decoded.parts.candles.unwrap().len(), 1);
+        assert!(decoded.parts.candles.is_none(), "partial OHLCV must not enter StrategyInput");
         assert!(decoded.parts.behaviour.is_none());
         assert!(decoded.parts.execution.is_none());
         assert!(decoded.parts.account.is_none());
+    }
+
+    #[test]
+    fn json_decoder_accepts_only_complete_single_provider_ohlcv() {
+        let candles = (0..35).map(|i| format!(
+            r#"{{"opened_at_ms":{},"open":"1.0","high":"1.2","low":"0.9","close":"1.1","volume":"5","provider":"provider-a","fetched_at_ms":3099000}}"#,
+            1_000_000u64 + i * 60_000
+        )).collect::<Vec<_>>().join(",");
+        let json = format!(r#"{{
+          "schema_version":1,"mint":"11111111111111111111111111111111","generated_at_ms":3100000,
+          "components":{{
+            "token_snapshot":{{"status":"partial","source":"dex","observed_at_ms":3099000,"field_path":"token_snapshot","data":{{"age_seconds":1,"source_lag_ms":10}}}},
+            "onchain_graph":{{"status":"partial","source":"graph","observed_at_ms":3099000,"field_path":"onchain_graph","data":{{}}}},
+            "ohlcv_history":{{"status":"available","source":"collector_ohlcv_candles","observed_at_ms":3099000,"field_path":"ohlcv_history","data":{{"timeframe_seconds":60,"provider_ids":["provider-a"],"provider_consistent":true,"candles":[{}]}}}},
+            "launch_behaviour":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"launch_behaviour","data":null}},
+            "token_control_and_ownership_risk":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"token_control_and_ownership_risk","data":null}},
+            "execution_readiness":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"execution_readiness","data":null}},
+            "account_risk_snapshot":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"account_risk_snapshot","data":null}}
+          }}
+        }}"#, candles);
+        let decoded = decode_collector_strategy_input_json(json.as_bytes(), "11111111111111111111111111111111").unwrap();
+        assert_eq!(decoded.parts.candles.unwrap().len(), 35);
+    }
+
+    #[test]
+    fn json_decoder_rejects_candle_provider_mismatch() {
+        let candles = (0..35).map(|i| format!(
+            r#"{{"opened_at_ms":{},"open":1,"high":1.2,"low":0.9,"close":1.1,"volume":5,"provider":"{}","fetched_at_ms":3099000}}"#,
+            1_000_000u64 + i * 60_000,
+            if i == 17 { "provider-b" } else { "provider-a" }
+        )).collect::<Vec<_>>().join(",");
+        let json = format!(r#"{{
+          "schema_version":1,"mint":"11111111111111111111111111111111","generated_at_ms":3100000,
+          "components":{{
+            "token_snapshot":{{"status":"partial","source":"dex","observed_at_ms":3099000,"field_path":"token_snapshot","data":{{"age_seconds":1,"source_lag_ms":10}}}},
+            "onchain_graph":{{"status":"partial","source":"graph","observed_at_ms":3099000,"field_path":"onchain_graph","data":{{}}}},
+            "ohlcv_history":{{"status":"available","source":"collector_ohlcv_candles","observed_at_ms":3099000,"field_path":"ohlcv_history","data":{{"timeframe_seconds":60,"provider_ids":["provider-a"],"provider_consistent":true,"candles":[{}]}}}},
+            "launch_behaviour":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"launch_behaviour","data":null}},
+            "token_control_and_ownership_risk":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"token_control_and_ownership_risk","data":null}},
+            "execution_readiness":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"execution_readiness","data":null}},
+            "account_risk_snapshot":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"account_risk_snapshot","data":null}}
+          }}
+        }}"#, candles);
+        assert_eq!(
+            decode_collector_strategy_input_json(json.as_bytes(), "11111111111111111111111111111111").unwrap_err(),
+            CollectorAdapterError::InvalidComponentData("ohlcv_history")
+        );
     }
 
     #[test]
