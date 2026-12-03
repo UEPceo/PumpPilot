@@ -7,7 +7,7 @@ This workflow avoids exporting Phantom credentials and avoids storing any wallet
 1. Start the workflow manually with `confirm_devnet=true`.
 2. The runner verifies the Solana Devnet genesis hash.
 3. It generates a fresh fee-payer keypair and a fresh receiver keypair in process memory.
-4. It prints only the fee-payer public address in the Actions log and job summary.
+4. It publishes only the fee-payer public address to the PR #80 conversation, the Actions log, and the job summary. The PR comment is a live fallback while GitHub withholds downloadable logs until the job finishes.
 5. Send **0.01 Devnet SOL** from Phantom to that address within 20 minutes. Make sure Phantom is switched to **Devnet**, not Mainnet.
 6. The workflow detects the confirmed balance, signs a 1,000-lamport System Program transfer to the ephemeral receiver, confirms it, and checks the exact receiver balance delta.
 
@@ -23,7 +23,7 @@ This workflow avoids exporting Phantom credentials and avoids storing any wallet
 
 ## Run
 
-Open **Actions → Solana Devnet wallet-cycle smoke test → Run workflow**, enable `confirm_devnet`, and start it. Open the job summary or the step log named **Generate ephemeral wallet and await Phantom funding** to copy the public address.
+Open **Actions → Solana Devnet wallet-cycle smoke test → Run workflow**, enable `confirm_devnet`, and start it. Copy the public address from the newest **PumpPilot Devnet funding address (temporary)** comment in PR #80. The same address is also in the job summary and step log.
 
 In Phantom, switch the network to Devnet and send 0.01 SOL to that address. Do not send Mainnet SOL.
 
