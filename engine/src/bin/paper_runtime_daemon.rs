@@ -239,7 +239,7 @@ fn process_candidate_preselection(
             age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             readiness_evidence, adapter_status, source_envelope, missing_evidence, pumpfun_curve_quote
         );
-        client.record_strategy_observation(
+        client.record_candidate_strategy_decision(
             account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
         ).map_err(|e| format!("candidate_decision_persist:{e}"))?;
         persisted += 1;
