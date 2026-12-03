@@ -656,7 +656,10 @@ mod tests {
             "price_change_pct":-18.5,"liquidity_drop_pct":42.0,"snapshot_age_ms":1200,
             "onchain_evidence_fresh":true,"onchain_event_count_5m":12,
             "onchain_unique_buyers_30s":8,"onchain_unique_sellers_30s":3,
-            "onchain_buyer_change_pct":-60.0,"onchain_creator_sold_60s":false,"onchain_provider_agreement_coverage_pct":100.0}"#;
+            "onchain_buyer_change_pct":-60.0,"onchain_creator_sold_60s":false,"onchain_provider_agreement_coverage_pct":100.0,
+            "onchain_graph":{"edge_count":3,"connected_wallets":2,"event_count":9,"evidence_count":9,
+                "provider_confirmed_evidence_count":9,"provider_agreement_coverage_pct":100.0,
+                "relation_types":2,"latest_event_age_ms":500}}"#;
         let x = parse_market_context(body).unwrap();
         assert!(x.feed_healthy && x.market_data_fresh);
         assert_eq!(x.price_change_pct, Some(-18.5));
@@ -665,6 +668,20 @@ mod tests {
         assert_eq!(x.onchain_buyer_change_pct, Some(-60.0));
         assert_eq!(x.onchain_creator_sold_60s, Some(false));
         assert_eq!(x.onchain_provider_agreement_coverage_pct, Some(100.0));
+        assert_eq!(x.graph_provider_confirmed_evidence_count, 9);
+        assert_eq!(x.graph_provider_agreement_coverage_pct, Some(100.0));
+    }
+
+    #[test] fn rejects_invalid_graph_provider_agreement_coverage() {
+        let body = r#"{"source":"dexscreener","feed_healthy":true,"market_data_fresh":true,
+            "price_change_pct":null,"liquidity_drop_pct":null,"onchain_evidence_fresh":false,
+            "onchain_event_count_5m":0,"onchain_unique_buyers_30s":0,"onchain_unique_sellers_30s":0,
+            "onchain_buyer_change_pct":null,"onchain_creator_sold_60s":null,
+            "onchain_provider_agreement_coverage_pct":null,
+            "onchain_graph":{"edge_count":1,"connected_wallets":1,"event_count":1,"evidence_count":1,
+                "provider_confirmed_evidence_count":1,"provider_agreement_coverage_pct":101.0,
+                "relation_types":1,"latest_event_age_ms":10}}"#;
+        assert!(parse_market_context(body).is_err());
     }
 
     #[test] fn rejects_stale_actionable_market_metrics_and_bad_liquidity() {
