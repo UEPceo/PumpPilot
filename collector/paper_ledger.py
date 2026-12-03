@@ -295,7 +295,9 @@ async def record_exit(
         "stop_loss", "take_profit", "trailing_stop", "time_stop",
         "signal_reversal", "liquidity_risk", "risk_limit", "manual", "unknown",
     }
-    if exit_reason is not None and exit_reason not in allowed_exit_reasons:
+    if exit_reason is not None and (
+        not isinstance(exit_reason, str) or exit_reason not in allowed_exit_reasons
+    ):
         raise ValueError("invalid_exit_reason")
     exit_context = request.get("exit_context", {})
     if not isinstance(exit_context, dict):
