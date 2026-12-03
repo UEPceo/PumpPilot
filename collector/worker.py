@@ -430,12 +430,39 @@ async def persist_transfer_observations(
     return persisted
 
 
+async def fetch_transaction_with_fallback(
+    session: aiohttp.ClientSession, provider: Provider,
+    providers: dict[str, Provider],
+    signature: str,
+):
+    """Hydrate a notification through its source RPC, then the independent peer RPC.
+
+    Provider provenance remains attached to the original notification; fallback
+    only supplies the canonical transaction payload and never creates a second event.
+    """
+    transaction = await fetch_transaction(session, provider, signature)
+    if transaction is not None:
+        return transaction
+    for fallback in providers.values():
+        if fallback.provider_id == provider.provider_id:
+            continue
+        LOG.info("getTransaction fallback primary=%s fallback=%s signature=%s",
+                 provider.provider_id, fallback.provider_id, signature[:10])
+        transaction = await fetch_transaction(session, fallback, signature)
+        if transaction is not None:
+            return transaction
+    return None
+
+
 async def decode_and_persist(
     pool: asyncpg.Pool, session: aiohttp.ClientSession, provider: Provider,
     raw_id: int, signature: str, slot: int, received_at: datetime,
-    registry: dict,
+    registry: dict, providers: dict[str, Provider] | None = None,
 ) -> None:
-    transaction = await fetch_transaction(session, provider, signature)
+    transaction = (
+        await fetch_transaction_with_fallback(session, provider, providers, signature)
+        if providers else await fetch_transaction(session, provider, signature)
+    )
     if transaction is not None:
         # Keep the complete fetched transaction before any decoder touches it.
         async with pool.acquire() as conn:
@@ -545,7 +572,7 @@ async def reprocess_pending(
             async with semaphore:
                 await decode_and_persist(
                     pool, session, provider, int(row["id"]), row["signature"],
-                    int(row["slot"]), row["received_at"], registry,
+                    int(row["slot"]), row["received_at"], registry, providers,
                 )
         await asyncio.sleep(10)
 
@@ -633,6 +660,7 @@ async def consume_provider(
 async def decode_worker(
     pool: asyncpg.Pool, session: aiohttp.ClientSession,
     queue: asyncio.Queue, semaphore: asyncio.Semaphore, registry: dict,
+    providers: dict[str, Provider],
 ) -> None:
     while True:
         provider, raw_id, signature, slot, received_at = await queue.get()
@@ -640,7 +668,7 @@ async def decode_worker(
             async with semaphore:
                 await decode_and_persist(
                     pool, session, provider, raw_id, signature,
-                    slot, received_at, registry,
+                    slot, received_at, registry, providers,
                 )
         except asyncio.CancelledError:
             raise
@@ -674,7 +702,7 @@ async def main() -> None:
         tasks = [asyncio.create_task(consume_provider(pool, p, registry, session, decode_queue))
                  for p in providers]
         tasks.extend(
-            asyncio.create_task(decode_worker(pool, session, decode_queue, semaphore, registry))
+            asyncio.create_task(decode_worker(pool, session, decode_queue, semaphore, registry, provider_map))
             for _ in range(MAX_HTTP_CONCURRENCY)
         )
         tasks.append(asyncio.create_task(
