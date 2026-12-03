@@ -1,6 +1,8 @@
 import unittest
 
-from collector.candidate_discovery import assess_candidate, is_candidate_mint
+from collector.candidate_discovery import (
+    assess_candidate, is_candidate_mint, block_stale_quote_asset_candidates,
+)
 
 
 class CandidateDiscoveryTests(unittest.TestCase):
@@ -8,6 +10,25 @@ class CandidateDiscoveryTests(unittest.TestCase):
         self.assertFalse(is_candidate_mint("So11111111111111111111111111111111111111112"))
         self.assertFalse(is_candidate_mint("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"))
         self.assertTrue(is_candidate_mint("8QD88G1bSuig2NwVgcQsL8oKpQQyhkWGynxAqwgwpump"))
+
+    def test_quote_asset_cleanup_blocks_old_rows_and_clears_authorization(self):
+        class FakeConnection:
+            def __init__(self):
+                self.sql = ""
+                self.args = None
+            async def execute(self, sql, *args):
+                self.sql = sql
+                self.args = args
+
+        connection = FakeConnection()
+        import asyncio
+        asyncio.run(block_stale_quote_asset_candidates(connection))
+        self.assertIn("candidate_state='blocked'", connection.sql)
+        self.assertIn("strategy_input_ready=FALSE", connection.sql)
+        self.assertIn("entry_authorized=FALSE", connection.sql)
+        self.assertIn("quote_asset_not_candidate", connection.sql)
+        self.assertIn("So11111111111111111111111111111111111111112", connection.args[0])
+
 
     def test_incomplete_candidate_never_authorizes_entry(self):
         result = assess_candidate({})
