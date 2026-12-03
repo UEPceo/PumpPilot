@@ -240,6 +240,46 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(gap_payload["fresh"])
         self.assertEqual(gap_payload["reason"], "candle_gap")
 
+
+    async def test_strategy_input_evidence_contract_is_versioned_partial_and_fail_closed(self):
+        mint = b58encode(uuid.uuid4().bytes * 2)
+        creator = b58encode(uuid.uuid4().bytes * 2)
+        pair = b58encode(uuid.uuid4().bytes * 2)
+        now = await self.pool.fetchval("SELECT now()")
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO token_launches
+                   (mint,creator,created_slot,created_at,program_id,decoder_version,completeness)
+                   VALUES($1,$2,100,$3,'test-program','integration-test','partial')""",
+                mint, creator, now,
+            )
+            await conn.execute(
+                """INSERT INTO collector_market_snapshots
+                   (token_mint,pair_address,target_is_base,price_usd,liquidity_usd,
+                    volume_m5_usd,volume_h1_usd,buys_m5,sells_m5,observed_at,source,raw_payload)
+                   VALUES($1,$2,TRUE,1.25,10000,500,2000,12,4,$3,'dexscreener','{}'::jsonb)""",
+                mint, pair, now,
+            )
+
+        path = f"/internal/v1/market/{mint}/strategy-input-evidence"
+        denied = await self.client.get(path)
+        self.assertEqual(denied.status, 401)
+        response = await self.client.get(path, headers=self.signed_headers("GET", path))
+        self.assertEqual(response.status, 200)
+        payload = await response.json()
+        self.assertEqual(payload["schema_version"], 1)
+        self.assertEqual(payload["mint"], mint)
+        self.assertFalse(payload["entry_authorization_supported"])
+        self.assertEqual(payload["components"]["token_snapshot"]["status"], "partial")
+        snapshot = payload["components"]["token_snapshot"]["data"]
+        self.assertIsNone(snapshot["mint_authority_active"])
+        self.assertIsNone(snapshot["freeze_authority_active"])
+        self.assertEqual(snapshot["liquidity_semantics"], "displayed_market_liquidity_not_executable_depth")
+        self.assertEqual(payload["components"]["onchain_graph"]["status"], "missing")
+        self.assertEqual(payload["components"]["execution_readiness"]["status"], "missing")
+        self.assertEqual(payload["components"]["account_risk_snapshot"]["status"], "missing")
+        self.assertEqual(payload["decision"], "WATCH_ONLY_UNTIL_ALL_TYPED_COMPONENTS_AND_PROVENANCE_VALIDATE")
+
     async def test_authenticated_entry_snapshot_exit_and_idempotent_retry(self):
         entry_path = "/internal/v1/paper/entry"
         payload = self.entry_body()
