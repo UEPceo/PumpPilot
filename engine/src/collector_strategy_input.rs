@@ -295,10 +295,20 @@ pub fn decode_collector_strategy_input_json(
     });
 
     let candles = if let Some(data) = component_data(components, "ohlcv_history")? {
+        if json_u64(data, "timeframe_seconds") != Some(60) {
+            return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history"));
+        }
         let rows = data.get("candles").and_then(|v| v.as_array())
             .ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?;
         let mut decoded = Vec::with_capacity(rows.len());
+        let mut previous_opened_at_ms = None;
         for row in rows {
+            let opened_at_ms = json_u64(row, "opened_at_ms")
+                .ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?;
+            if previous_opened_at_ms.is_some_and(|previous| opened_at_ms <= previous || opened_at_ms - previous != 60_000) {
+                return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history"));
+            }
+            previous_opened_at_ms = Some(opened_at_ms);
             let candle = crate::market::Candle {
                 open: json_f64(row, "open").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
                 high: json_f64(row, "high").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
@@ -444,7 +454,7 @@ mod tests {
           "components":{
             "token_snapshot":{"status":"partial","source":"dexscreener","observed_at_ms":9990,"field_path":"token_snapshot","data":{"age_seconds":30,"source_lag_ms":10,"liquidity_usd":"1000","volume_m5_usd":"20","mint_authority_active":null}},
             "onchain_graph":{"status":"partial","source":"wallet_graph","observed_at_ms":9990,"field_path":"onchain_graph","data":{"edge_count":3,"connected_wallets":2,"event_count":4,"evidence_count":4,"provider_confirmed_evidence_count":2,"provider_agreement_coverage_pct":50.0,"relation_types":2,"latest_event_age_ms":10}},
-            "ohlcv_history":{"status":"partial","source":"collector_ohlcv_candles","observed_at_ms":9990,"field_path":"ohlcv_history","data":{"candles":[{"open":"1.0","high":"1.2","low":"0.9","close":"1.1","volume":"5"}]}},
+            "ohlcv_history":{"status":"partial","source":"collector_ohlcv_candles","observed_at_ms":9990,"field_path":"ohlcv_history","data":{"timeframe_seconds":60,"candles":[{"opened_at_ms":9990,"open":"1.0","high":"1.2","low":"0.9","close":"1.1","volume":"5"}]}},
             "launch_behaviour":{"status":"partial","source":"launch","observed_at_ms":9990,"field_path":"launch_behaviour","data":{}},
             "token_control_and_ownership_risk":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"token_control_and_ownership_risk","data":null},
             "execution_readiness":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"execution_readiness","data":null},
@@ -460,6 +470,29 @@ mod tests {
         assert!(decoded.parts.behaviour.is_none());
         assert!(decoded.parts.execution.is_none());
         assert!(decoded.parts.account.is_none());
+    }
+
+    #[test]
+    fn json_decoder_rejects_gapped_ohlcv_even_when_rows_are_individually_valid() {
+        let json = br#"{
+          "schema_version":1,"mint":"11111111111111111111111111111111","generated_at_ms":10000,
+          "components":{
+            "token_snapshot":{"status":"partial","source":"dex","observed_at_ms":9990,"field_path":"token_snapshot","data":{"age_seconds":1,"source_lag_ms":10}},
+            "onchain_graph":{"status":"partial","source":"graph","observed_at_ms":9990,"field_path":"onchain_graph","data":{}},
+            "ohlcv_history":{"status":"available","source":"candles","observed_at_ms":9990,"field_path":"ohlcv_history","data":{"timeframe_seconds":60,"candles":[
+              {"opened_at_ms":9000,"open":"1","high":"1.2","low":"0.9","close":"1.1","volume":"5"},
+              {"opened_at_ms":15000,"open":"1","high":"1.2","low":"0.9","close":"1.1","volume":"5"}
+            ]}},
+            "launch_behaviour":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"launch_behaviour","data":null},
+            "token_control_and_ownership_risk":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"token_control_and_ownership_risk","data":null},
+            "execution_readiness":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"execution_readiness","data":null},
+            "account_risk_snapshot":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"account_risk_snapshot","data":null}
+          }
+        }"#;
+        assert_eq!(
+            decode_collector_strategy_input_json(json, "11111111111111111111111111111111").unwrap_err(),
+            CollectorAdapterError::InvalidComponentData("ohlcv_history")
+        );
     }
 
     #[test]
