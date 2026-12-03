@@ -84,6 +84,10 @@ class PaperRoundTripQuoteApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(body["indicative_only"])
         self.assertFalse(body["execution_ready"])
         self.assertFalse(body["transfer_fee_complete"])
+        # The fixture has no dual-provider mint-authority observations; decimals
+        # must remain explicitly unverified rather than inferred from quote data.
+        self.assertIsNone(body["token_decimals"])
+        self.assertFalse(body["token_decimals_verified"])
 
     async def test_rejects_different_notional_and_missing_quote(self):
         path = f"/internal/v1/market/{self.mint}/paper-round-trip-quote?size_lamports=200000000&max_age_seconds=20"
