@@ -77,8 +77,10 @@ The supervisor now also receives a quote-asset-specific net-flow ratio `(buy_raw
 - The API exposes raw quote units and decimals. A normalized SOL/USD value needs a time-aligned, independently sourced quote conversion and must retain its source/age.
 - The 2-provider quorum confirms the decoded instruction observation, but the quote amount itself remains owner-level transaction delta. It is not a pool-vault reconciliation or executable quote.
 - The Rust `paper_runtime_daemon` now consumes the autonomous candidate queue and persists candidate StrategyInput/adaptive decisions as observations. It is not an entry worker: it does not call the PAPER entry endpoint, create fills, or create positions. The open-position supervisor continues to persist review/freeze/reduction directives only; without a fresh size-specific sell quote it cannot execute an exit.
-- No live provider credentials, database or on-chain feed were available in this work session; no live flow data has been observed.
-- No local tests or CI were executed. The collector migration must be applied before deploying the updated API; otherwise the context query will fail closed and the supervisor will freeze new entries.
+- The Rust `paper_runtime_daemon` consumes the autonomous candidate queue and persists candidate StrategyInput/adaptive decisions as observations. It is not an entry worker: it does not call the PAPER entry endpoint, create fills, or create positions. The open-position supervisor persists review/freeze/reduction directives only; without a fresh size-specific sell quote it cannot execute an exit.
+- The candidate observer requires the Rust daemon to be running with a reachable private collector API and a valid PAPER account. Neon storage alone does not run either service; no always-on runtime host is currently configured in the repository workflow.
+- Jupiter route rows are quote-only observations with `execution_ready=false`; they must not be converted into simulated fills. A dedicated PAPER quote contract must validate exact notional, freshness, route, fees and sell depth before any paper fill.
+- No real PAPER fills or closed outcomes have yet been established in the verified Neon dataset, so the realized adaptive learner remains cold-start/research-only. Shadow labels are sampled price paths, not net PnL, and remain excluded from realized learner training.
 
 ## Next integration work
 
