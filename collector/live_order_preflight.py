@@ -15,7 +15,6 @@ from decimal import Decimal, InvalidOperation
 from urllib.parse import urlencode
 
 import aiohttp
-import asyncpg
 
 ORDER_URL = "https://api.jup.ag/swap/v2/order"
 SOL_MINT = "So11111111111111111111111111111111111111112"
@@ -187,6 +186,8 @@ async def _simulate_on_provider(
     result = payload.get("result") or {}
     context = result.get("context") or {}
     value = result.get("value") or {}
+    if not isinstance(value, dict) or "err" not in value:
+        raise LiveOrderPreflightError("simulation_result_incomplete")
     slot = context.get("slot")
     units = value.get("unitsConsumed")
     if not isinstance(slot, int) or slot <= 0:
