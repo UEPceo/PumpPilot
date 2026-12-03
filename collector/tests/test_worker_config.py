@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, patch
 from collector.worker import (
     is_slot_regression, load_providers, fetch_transaction, Provider,
     process_pending_retry_batch, drain_decode_queue,
+    persist_token_launch_record,
 )
 
 
@@ -128,6 +129,48 @@ class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["slot"], 456)
         self.assertEqual(len(session.requests), 2)
 
+
+
+class TokenLaunchTrackingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_first_trade_tracks_mint_without_fabricating_creator_or_launch_time(self):
+        from datetime import datetime, timezone
+
+        class FakeConnection:
+            async def execute(self, sql, *args):
+                self.args = args
+
+        connection = FakeConnection()
+        observed_at = datetime(2026, 12, 3, tzinfo=timezone.utc)
+        event = {
+            "relation": "bought", "mint": "TradeMint", "actor_wallet": "Trader",
+            "program_id": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+            "decoder_version": "test",
+        }
+        await persist_token_launch_record(connection, "helius", 123, observed_at, event)
+        self.assertEqual(connection.args[0], "TradeMint")
+        self.assertIsNone(connection.args[1])
+        self.assertIsNone(connection.args[2])
+        self.assertIsNone(connection.args[3])
+        self.assertEqual(connection.args[6], "helius")
+
+    async def test_create_event_fills_creator_and_actual_launch_slot(self):
+        from datetime import datetime, timezone
+
+        class FakeConnection:
+            async def execute(self, sql, *args):
+                self.args = args
+
+        connection = FakeConnection()
+        observed_at = datetime(2026, 12, 3, tzinfo=timezone.utc)
+        event = {
+            "relation": "created", "mint": "TradeMint", "actor_wallet": "Creator",
+            "program_id": "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
+            "decoder_version": "test",
+        }
+        await persist_token_launch_record(connection, "helius", 456, observed_at, event)
+        self.assertEqual(connection.args[1], "Creator")
+        self.assertEqual(connection.args[2], 456)
+        self.assertEqual(connection.args[3], observed_at)
 
 
 class PendingRetryBatchTests(unittest.IsolatedAsyncioTestCase):
