@@ -7,3 +7,4 @@ name = "pumppilot_engine"
 path = "src/lib.rs"
 crate-type = ["rlib", "cdylib"]
 [dependencies]
+serde_json = "1"
