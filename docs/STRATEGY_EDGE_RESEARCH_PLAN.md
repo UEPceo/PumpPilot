@@ -242,3 +242,12 @@ The market-context API sources buyer/seller breadth and momentum from the dual-p
 - Degraded strategy health reduces new paper candidate size by 75%; critical health latches an account entry freeze. The Rust persisted entry path fetches the latest report before processing a candidate.
 - Android hides the virtual laboratory from normal navigation and exposes a compact expandable brain panel with telemetry, recent decisions, candidate counts and server-side chat.
 - The autonomous queue is not yet a full candidate-to-entry loop: its Rust StrategyInput adapter is intentionally not marked ready. Missing authority/holder/rugpull/executable quote fields are never fabricated.
+
+
+### Cognitive-loop wiring update — 2026-12-03
+
+The persistent PAPER supervisor now sends each complete candidate envelope through the same restored `AdaptiveNetEdgeRuntime` used for learning from reconciled closed trades. The setup key is derived deterministically from the validated candle regime and detected pattern. The resulting Reject/Watch/EnterPaper/EnterPaperResearch decision, learner reasons, versioned StrategyInput envelope and collector evidence are persisted as an immutable strategy observation. This record is a decision audit only: the candidate observer never calls the paper-entry endpoint and never creates a fill or position. Incomplete typed evidence remains an explicit Watch with named missing components.
+
+For open positions, fresh validated OHLCV now reaches `evaluate_position_indicators` as well as the market/on-chain adaptive controller. The indicator learner's historical cohort assessment can therefore add risk-review directives. When candles are missing or stale, the supervisor uses the market-only controller, freezes new entries through its existing fail-closed data gates, and does not invent an indicator exit. Because the original strategy setup is not yet persisted on each position, open-position indicator learning uses a named pooled setup bucket (0) rather than guessing the entry pattern.
+
+This closes the observation-to-decision-to-memory path, but it does not prove a profitable edge or authorize entries. Missing holder census/beneficial-owner clusters, creator history, complete executable buy/sell quotes, mark-to-market and fully calibrated chronological OOS evidence still block promotion. No model can increase hard risk limits; no synthetic or shadow outcome is promoted into realized learning.
