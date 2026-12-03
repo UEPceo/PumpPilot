@@ -8,6 +8,8 @@ use crate::edge_optimizer::SetupKey;
 use crate::strategy_runtime::{apply_strategy_health_gate, AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
 use crate::indicator_intelligence::analyze as analyze_indicators;
 use crate::paper_ledger_client::PaperLedgerClient;
+use crate::paper_snapshot::OhlcvHistory;
+use crate::market::Candle;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaperOpenRequest {
@@ -153,6 +155,25 @@ fn optional_bool_json(value: Option<bool>) -> String {
     value.map(|v| v.to_string()).unwrap_or_else(|| "null".into())
 }
 
+/// Only closed, contiguous, fresh collector candles may feed a persisted entry decision.
+/// The caller-supplied StrategyInput candle vector is deliberately not trusted.
+fn require_fresh_strategy_candles(history: &OhlcvHistory) -> Result<Vec<Candle>, String> {
+    if !history.fresh {
+        return Err(format!(
+            "strategy_input_ohlcv_not_fresh:{}",
+            history.reason.as_deref().unwrap_or("unknown")
+        ));
+    }
+    if history.candles.len() < 35 {
+        return Err("strategy_input_ohlcv_insufficient_closed_candles".into());
+    }
+    let candles: Vec<Candle> = history.candles.iter().map(|(_, candle)| *candle).collect();
+    if candles.iter().any(|candle| !candle.is_valid()) {
+        return Err("strategy_input_ohlcv_contains_invalid_candle".into());
+    }
+    Ok(candles)
+}
+
 impl PaperBook {
     /// Apply an entry to a candidate book, persist it, and only then publish it
     /// to the in-memory book. A lost HTTP response can be retried safely because
@@ -230,9 +251,11 @@ impl PaperBook {
         evidence_json: &str,
         engine_version: &str,
     ) -> Result<PaperFill, String> {
-        // Fetch current market/on-chain evidence at the point of candidate entry.
-        // Failure is fail-closed: no stale or missing flow snapshot can authorize a paper entry.
+        // Fetch current market/on-chain evidence and closed OHLCV at the point of candidate entry.
+        // The candle vector supplied by the caller is not trusted for persisted decisions.
         let context = client.market_context(&request.mint).map_err(|error| error.to_string())?;
+        let ohlcv = client.ohlcv_history(&request.mint, 120).map_err(|error| error.to_string())?;
+        let source_candles = require_fresh_strategy_candles(&ohlcv)?;
         let flow_evidence = OnchainFlowEvidence {
             age_ms: if context.onchain_evidence_fresh { 0 } else { u64::MAX },
             provider_coverage_pct: context.onchain_provider_agreement_coverage_pct,
@@ -262,7 +285,7 @@ impl PaperBook {
             onchain_graph: Some(graph_evidence),
             behaviour: Some(input.behaviour.clone()),
             rugpull: Some(input.rugpull.clone()),
-            candles: Some(input.candles.clone()),
+            candles: Some(source_candles.clone()),
             execution: Some(input.execution.clone()),
             account: Some(input.account.clone()),
             strategy_cohort: input.strategy_cohort.clone(),
@@ -286,7 +309,7 @@ impl PaperBook {
             return Err("evidence_must_be_object_without_reserved_adaptive_fields".into());
         }
         let separator = if trimmed == "{}" { "" } else { "," };
-        let indicator_json = analyze_indicators(&input.candles)
+        let indicator_json = analyze_indicators(&source_candles)
             .map(|analysis| analysis.to_json()).unwrap_or_else(|| "null".to_string());
         let graph_json = format!(
             "{{\"edge_count\":{},\"connected_wallets\":{},\"event_count\":{},\"evidence_count\":{},\"provider_confirmed_evidence_count\":{},\"provider_agreement_coverage_pct\":{},\"relation_types\":{},\"latest_event_age_ms\":{}}}",
@@ -307,9 +330,22 @@ impl PaperBook {
             optional_number_json(context.onchain_top_wallet_share_pct),
             optional_number_json(context.price_change_pct), graph_json,
         );
+        let pair_json = ohlcv.pair_address.as_deref()
+            .map(|pair| format!("\"{}\"", escape_json(pair)))
+            .unwrap_or_else(|| "null".into());
+        let ohlcv_source_json = format!(
+            "{{\"source\":\"geckoterminal\",\"pair_address\":{},\"fresh\":{},\"latest_age_seconds\":{},\"closed_candle_count\":{}}}",
+            pair_json, ohlcv.fresh, optional_number_json(ohlcv.latest_age_seconds), source_candles.len()
+        );
+        let strategy_sources_json = format!(
+            "{{\"ohlcv\":{},\"onchain_graph\":{{\"source\":\"collector_market_context\",\"provider_confirmed_evidence_count\":{},\"provider_agreement_coverage_pct\":{}}}}}",
+            ohlcv_source_json, context.graph_provider_confirmed_evidence_count,
+            optional_number_json(context.graph_provider_agreement_coverage_pct)
+        );
         let enriched_evidence = format!(
-            "{}{},\"adaptive_edge\":{{\"regime\":{},\"setup\":{}}},\"indicator_intelligence\":{},\"onchain_intelligence\":{}",
-            &trimmed[..trimmed.len()-1], separator, key.regime, key.setup, indicator_json, onchain_json
+            "{}{},\"strategy_input_sources\":{},\"adaptive_edge\":{{\"regime\":{},\"setup\":{}}},\"indicator_intelligence\":{},\"onchain_intelligence\":{}",
+            &trimmed[..trimmed.len()-1], separator, strategy_sources_json,
+            key.regime, key.setup, indicator_json, onchain_json
         );
         let observed_at_ms = SystemTime::now().duration_since(UNIX_EPOCH)
             .unwrap_or_default().as_millis().min(u64::MAX as u128) as u64;
@@ -1022,6 +1058,41 @@ mod tests {
             1.8,5000,false,0.001,0.01),Err("exit_quote_stale"));
         assert!(!b.position("mint-A-entry-1").unwrap().closed);
     }
+    #[test] fn persisted_strategy_candles_must_be_fresh_and_complete() {
+        let candles = (0..35).map(|i| (
+            i * 60_000,
+            Candle { open: 1.0, high: 1.1, low: 0.9, close: 1.0, volume: 10.0 }
+        )).collect();
+        let fresh = OhlcvHistory {
+            pair_address: Some("pair".into()), fresh: true, reason: None,
+            latest_age_seconds: Some(20.0), candles,
+        };
+        assert_eq!(require_fresh_strategy_candles(&fresh).unwrap().len(), 35);
+
+        let stale = OhlcvHistory {
+            pair_address: Some("pair".into()), fresh: false, reason: Some("stale_candles".into()),
+            latest_age_seconds: Some(180.0), candles: fresh.candles.clone(),
+        };
+        assert!(require_fresh_strategy_candles(&stale).unwrap_err().contains("not_fresh"));
+    }
+
+    #[test] fn persisted_strategy_candles_reject_invalid_ohlcv() {
+        let candles = (0..35).map(|i| (
+            i * 60_000,
+            Candle { open: 1.0, high: 1.1, low: 0.9, close: 1.0, volume: 10.0 }
+        )).collect::<Vec<_>>();
+        let mut candles = candles;
+        candles[12].high = f64::NAN;
+        let history = OhlcvHistory {
+            pair_address: Some("pair".into()), fresh: true, reason: None,
+            latest_age_seconds: Some(20.0), candles,
+        };
+        assert_eq!(
+            require_fresh_strategy_candles(&history).unwrap_err(),
+            "strategy_input_ohlcv_contains_invalid_candle"
+        );
+    }
+
     #[test] fn exit_review_is_not_an_automatic_full_exit() {
         let mut b=PaperBook::default();b.open(open_request()).unwrap();
         let d=AdaptiveDecision{regime:MarketRegime::Capitulation,
