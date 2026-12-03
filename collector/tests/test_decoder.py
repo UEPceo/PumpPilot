@@ -133,6 +133,23 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual([i for i, _ in _instructions(tx)], [0, 1, 2])
 
 
+    def test_exact_quote_in_argument_reads_only_exact_quote_in_instruction(self):
+        from collector.decoder import _exact_quote_in_argument
+        definition = {
+            "name": "buy_exact_quote_in_v2",
+            "args": [{"name": "spendable_quote_in", "type": "u64"}],
+        }
+        amount = 125_000_000
+        raw = bytes([0] * 8) + amount.to_bytes(8, "little")
+        self.assertEqual(_exact_quote_in_argument(raw, definition), amount)
+        max_cost = {
+            "name": "buy_v2",
+            "args": [{"name": "amount", "type": "u64"},
+                     {"name": "max_sol_cost", "type": "u64"}],
+        }
+        self.assertIsNone(_exact_quote_in_argument(raw, max_cost))
+
+
     def test_pumpswap_reverse_mint_order_is_normalized_and_ambiguous_pools_are_ignored(self):
         from collector.decoder import _resolve_trade_and_quote_mints
         token = "TradeTokenMint1111111111111111111111111111"

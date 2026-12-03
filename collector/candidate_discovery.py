@@ -173,7 +173,10 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                    WHERE s.signature=e.signature AND s.event_index=e.event_index
                      AND s.program_id=e.program_id
                  ) src ON src.providers>=2
-                 WHERE e.attribution_status='single_swap_quote_reconciled'
+                 WHERE e.attribution_status IN (
+                         'single_swap_quote_reconciled',
+                         'single_swap_instruction_quote_exact'
+                       )
                    AND e.observed_at >= now()-interval '5 minutes'
                  GROUP BY e.token_mint
                ),
