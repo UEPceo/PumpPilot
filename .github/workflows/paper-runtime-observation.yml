@@ -113,19 +113,11 @@ jobs:
         env:
           PAPER_ACCOUNT_ID: ${{ steps.account.outputs.account_id }}
           PUMPPILOT_INTERNAL_API_URL: http://127.0.0.1:8080
-          OBSERVATION_MINUTES: ${{ inputs.observation_minutes }}
+          PAPER_OBSERVATION_MINUTES: ${{ inputs.observation_minutes }}
         run: |
           set -euo pipefail
-          set +e
-          timeout --signal=INT --kill-after=8s "${OBSERVATION_MINUTES}m" \
-            ./engine/target/release/paper_runtime_daemon 2>&1 | tee paper-runtime.log
-          status=${PIPESTATUS[0]}
-          set -e
-          if [[ "$status" -ne 0 && "$status" -ne 124 && "$status" -ne 130 ]]; then
-            echo "PAPER runtime failed with exit code $status"
-            exit "$status"
-          fi
-          echo "Bounded observation completed (timeout status: $status)."
+          ./engine/target/release/paper_runtime_daemon 2>&1 | tee paper-runtime.log
+          echo "Bounded observation completed cleanly."
 
       - name: Verify persisted candidate observations and ensure no fills
         env:
