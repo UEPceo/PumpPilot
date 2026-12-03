@@ -1,8 +1,9 @@
 """Autonomous candidate discovery and conservative preselection queue.
 
-The queue is informational only: it cannot authorize an entry. Full Rust StrategyInput
-construction and execution-readiness validation remain separate mandatory gates.
+The Rust paper runtime consumes this queue, fetches the versioned evidence envelope and
+evaluates StrategyInput. The queue itself remains informational and cannot authorize entry.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -92,11 +93,11 @@ def assess_candidate(row: dict) -> dict:
     if not graph_complete:
         missing.append("fresh_onchain_wallet_graph")
 
-    # Deliberately never set ready: the complete seven-stage Rust StrategyInput
-    # builder is not yet connected to this collector-side candidate queue.
-    missing.append("rust_strategy_input_adapter")
+    # Rust StrategyInput evaluation happens downstream in paper_runtime_daemon.
+    # This collector prefilter only classifies evidence completeness; it never
+    # marks the engine input ready or authorizes a paper entry.
     return {
-        "candidate_state": "blocked" if blocked_reasons else ("awaiting_engine_input" if score >= 70 and missing == ["rust_strategy_input_adapter"] else "awaiting_evidence"),
+        "candidate_state": "blocked" if blocked_reasons else ("awaiting_engine_input" if score >= 70 and not missing else "awaiting_evidence"),
         "preselection_score": min(100, score),
         "missing_evidence": missing,
         "strategy_input_ready": False,
