@@ -251,6 +251,32 @@ def transaction_observed_at(transaction: dict) -> datetime | None:
     return None
 
 
+async def persist_token_launch_record(
+    conn, provider_id: str, slot: int, evidence_time: datetime, event: dict,
+) -> None:
+    """Track a Pump mint from first trade without inventing creator or launch time."""
+    relation = event.get("relation")
+    if relation not in {"created", "bought", "sold"}:
+        return
+    is_create = relation == "created"
+    await conn.execute(
+        """INSERT INTO token_launches
+           (mint,creator,created_slot,created_at,program_id,decoder_version,
+            completeness,first_seen_provider)
+           VALUES($1,$2,$3,$4,$5,$6,'partial',$7)
+           ON CONFLICT(mint) DO UPDATE SET
+             creator=COALESCE(token_launches.creator,EXCLUDED.creator),
+             created_slot=COALESCE(token_launches.created_slot,EXCLUDED.created_slot),
+             created_at=COALESCE(token_launches.created_at,EXCLUDED.created_at),
+             program_id=CASE WHEN EXCLUDED.creator IS NOT NULL
+                             THEN EXCLUDED.program_id ELSE token_launches.program_id END,
+             decoder_version=EXCLUDED.decoder_version""",
+        event["mint"], event["actor_wallet"] if is_create else None,
+        slot if is_create else None, evidence_time if is_create else None,
+        event["program_id"], event["decoder_version"], provider_id,
+    )
+
+
 async def persist_decoded_event(
     pool: asyncpg.Pool, provider_id: str, signature: str, slot: int,
     observed_at: datetime | None, received_at: datetime, event: dict,
@@ -297,6 +323,8 @@ async def persist_decoded_event(
             )
             if not decoded:
                 return False
+
+            await persist_token_launch_record(conn, provider_id, slot, evidence_time, event)
 
             for entity_id, kind in ((actor, "wallet"), (mint, "token")):
                 await conn.execute(
