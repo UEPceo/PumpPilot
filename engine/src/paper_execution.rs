@@ -249,6 +249,8 @@ impl PaperBook {
             connected_wallets: context.graph_connected_wallets,
             event_count: context.graph_event_count,
             evidence_count: context.graph_evidence_count,
+            provider_confirmed_evidence_count: context.graph_provider_confirmed_evidence_count,
+            provider_agreement_coverage_pct: context.graph_provider_agreement_coverage_pct,
             relation_types: context.graph_relation_types,
             latest_event_age_ms: context.graph_latest_event_age_ms,
         };
