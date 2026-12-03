@@ -218,9 +218,11 @@ fn component_data<'a>(
     let source = component.get("source").and_then(|v| v.as_str()).unwrap_or("");
     let observed_at_ms = component.get("observed_at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
     let field_path = component.get("field_path").and_then(|v| v.as_str()).unwrap_or("");
-    if source.is_empty() || observed_at_ms == 0 || field_path != name {
+    if source.is_empty() || field_path != name {
         return Err(CollectorAdapterError::InvalidComponentData(name));
     }
+    // A non-empty component without an observation timestamp is not evidence.
+    if observed_at_ms == 0 { return Ok(None); }
     Ok(Some(data))
 }
 
@@ -286,10 +288,11 @@ pub fn decode_collector_strategy_input_json(
     let mut provenance = Vec::new();
     for name in ["token_snapshot", "onchain_graph", "ohlcv_history"] {
         let component = components.get(name).ok_or(CollectorAdapterError::InvalidComponentData(name))?;
-        if component.get("data").is_some_and(|v| !v.is_null()) {
+        let observed_at_ms = component.get("observed_at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+        if observed_at_ms > 0 && component.get("data").is_some_and(|v| !v.is_null()) {
             provenance.push(EvidenceProvenance {
                 source: component.get("source").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
-                observed_at_ms: component.get("observed_at_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+                observed_at_ms,
                 field_path: component.get("field_path").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
             });
         }
