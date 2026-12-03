@@ -1,10 +1,16 @@
 name: PumpPilot real-data dual RPC observation
 
 on:
+  # Periodic bounded collection feeds Neon with real on-chain observations.
+  # This is intentionally not an always-on daemon; each run is short and read-only.
+  schedule:
+    - cron: "*/30 * * * *"
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       observation_minutes:
-        description: "Minutes to collect confirmed on-chain notifications (1-8)"
+        description: "Minutes to collect confirmed on-chain notifications (1-8); scheduled and push smoke runs default to 3"
         required: true
         default: "8"
 
@@ -34,7 +40,7 @@ jobs:
       LOG_LEVEL: INFO
       COLLECTOR_MAX_HTTP_CONCURRENCY: "2"
       COLLECTOR_MAX_PENDING_DECODE: "200"
-      COLLECTOR_RUN_SECONDS: ${{ fromJSON(inputs.observation_minutes) * 60 }}
+      COLLECTOR_RUN_SECONDS: ${{ fromJSON(inputs.observation_minutes || '3') * 60 }}
       COLLECTOR_SHUTDOWN_GRACE_SECONDS: "10"
     steps:
       - uses: actions/checkout@v4
