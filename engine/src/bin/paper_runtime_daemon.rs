@@ -176,8 +176,9 @@ fn process_candidate_preselection(
             return Err("candidate_authorization_invariant_violation".into());
         }
         // Pull the versioned source envelope and decode it through the typed Rust boundary.
-        // Missing behaviour/rug/authority/exit/account data is preserved as missing; this
-        // candidate path records WATCH only and never creates an order.
+        // Missing behaviour/rug/authority/exit/account data is preserved as missing.
+        // Complete inputs are evaluated by the restored learner; decisions are audited
+        // only and this candidate observer never creates an order.
         let source_envelope = client.strategy_input_evidence(mint)
             .map_err(|error| format!("strategy_input_evidence_fetch:{error}"))?;
         let decoded = decode_collector_strategy_input_json(source_envelope.as_bytes(), mint)
@@ -188,7 +189,7 @@ fn process_candidate_preselection(
                 // Regime is inferred from validated candles; setup IDs are stable pattern buckets.
                 let indicators = analyze_indicators(&build.input.candles);
                 let regime = indicators.as_ref().map(|value| value.regime as u8).unwrap_or(0);
-                let setup = match pumppilot_engine::market::detect_pattern(&build.input.candles) {
+                let setup = match pumppilot_engine::market::detect_pattern(&build.input.candles, 20) {
                     pumppilot_engine::market::Pattern::BullishBreakout => 1,
                     pumppilot_engine::market::Pattern::BearishBreakdown => 2,
                     pumppilot_engine::market::Pattern::BullishPullback => 3,
