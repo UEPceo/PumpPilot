@@ -224,6 +224,7 @@ pub struct JupiterPositionExitQuote {
     pub signature_fee_lamports: u64,
     pub priority_fee_lamports: u64,
     pub rent_fee_lamports: u64,
+    pub network_fees_complete: bool,
     pub transfer_fee_complete: bool,
     pub quote_only: bool,
     pub execution_ready: bool,
@@ -518,6 +519,7 @@ pub fn parse_jupiter_position_exit_quote(input: &str) -> Result<JupiterPositionE
             .ok_or("exit_priority_fee_missing")?,
         rent_fee_lamports: optional_u64(sell, "rent_fee_lamports")?
             .ok_or("exit_rent_fee_missing")?,
+        network_fees_complete: boolean(root, "network_fees_complete")?,
         transfer_fee_complete: boolean(root, "transfer_fee_complete")?,
         quote_only: boolean(root, "quote_only")?,
         execution_ready: boolean(root, "execution_ready")?,
@@ -526,7 +528,8 @@ pub fn parse_jupiter_position_exit_quote(input: &str) -> Result<JupiterPositionE
         || quote.out_amount_lamports == 0 || quote.age_ms > 3_000
         || !quote.price_impact_pct.is_finite()
         || quote.price_impact_pct < 0.0 || quote.price_impact_pct > 2.0
-        || !quote.transfer_fee_complete || !quote.quote_only || quote.execution_ready
+        || !quote.network_fees_complete || !quote.transfer_fee_complete
+        || !quote.quote_only || quote.execution_ready
         || quote.token_decimals > 18 {
         return Err("position_exit_quote_not_eligible_for_paper_model".into());
     }
@@ -807,6 +810,8 @@ mod tests {
         assert!(quote.transfer_fee_complete);
         let mismatch = body.replace("\"in_amount\":\"2000000000\"", "\"in_amount\":\"1000000000\"");
         assert!(parse_jupiter_position_exit_quote(&mismatch).is_err());
+        let incomplete_fees = body.replace("\"network_fees_complete\":true", "\"network_fees_complete\":false");
+        assert!(parse_jupiter_position_exit_quote(&incomplete_fees).is_err());
     }
 
     #[test] fn parses_reconciled_snapshot_and_negative_pnl() {
