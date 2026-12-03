@@ -249,6 +249,14 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
         return rows
     }
 
+    /** Timestamp of the latest provider observation used to form this signature quorum. */
+    @Synchronized
+    fun readProviderQuorumUpdatedAtMs(signature: String): Long =
+        readableDatabase.rawQuery(
+            "SELECT updated_at_ms FROM provider_event_quorum WHERE signature = ?",
+            arrayOf(signature),
+        ).use { cursor -> if (cursor.moveToFirst()) cursor.getLong(0) else 0L }
+
     @Synchronized
     fun readBackfillCursor(providerId: String, programId: String): BackfillCursor? {
         readableDatabase.rawQuery(
