@@ -218,9 +218,11 @@ fn process_candidate_preselection(
             .map_err(|error| format!("strategy_input_evidence_fetch:{error}"))?;
         // Attach the exact-notional Jupiter round-trip evidence to every candidate.
         // This is an assessment only: quote_only observations can never authorize fills.
+        let mut quote_entry_eligible = false;
         let quote_assessment_json = match client.paper_round_trip_quote(mint, quote_size_lamports, 20) {
             Ok(quote) => match assess_jupiter_round_trip_quote(&quote) {
                 Ok(assessment) => {
+                    quote_entry_eligible = assessment.entry_eligible;
                     let reasons = assessment.reasons.iter()
                         .map(|reason| format!("\"{}\"", reason)).collect::<Vec<_>>().join(",");
                     let stressed = assessment.stressed_net_return_pct
@@ -294,7 +296,17 @@ fn process_candidate_preselection(
                 } else {
                     (base_decision, "null".to_string())
                 };
-                let (decision, flow_json) = decision;
+                let (mut decision, flow_json) = decision;
+                if matches!(
+                    decision.action,
+                    pumppilot_engine::strategy::EntryAction::EnterPaper
+                        | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
+                ) && !quote_entry_eligible {
+                    decision.action = pumppilot_engine::strategy::EntryAction::Watch;
+                    decision.estimated_position_sol = 0.0;
+                    decision.research_mode = false;
+                    decision.reasons.push("jupiter_round_trip_quote_not_execution_ready");
+                }
                 let reasons = decision.reasons.iter().map(|reason| format!("\"{}\"", reason))
                     .collect::<Vec<_>>().join(",");
                 let decision_json = format!(
