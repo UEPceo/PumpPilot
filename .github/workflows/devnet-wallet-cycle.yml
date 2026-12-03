@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: read
+  issues: write
 
 jobs:
   devnet-wallet-cycle:
@@ -29,4 +30,6 @@ jobs:
       - name: Generate ephemeral wallet and await Phantom funding
         env:
           PUMPPILOT_ALLOW_DEVNET_WALLET_TEST: "1"
+          GITHUB_TOKEN: ${{ github.token }}
+          PUMPPILOT_PR_NUMBER: "80"
         run: python -m collector.devnet_wallet_cycle --run-devnet
