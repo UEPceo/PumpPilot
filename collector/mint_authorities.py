@@ -1,0 +1,136 @@
+"""Dual-provider SPL mint authority observation (read-only, confirmed commitment)."""
+from __future__ import annotations
+
+import base64
+import json
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+MINT_BASE_SIZE = 82
+
+
+class MintAccountError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class MintAuthority:
+    owner_program: str
+    mint_authority: str | None
+    freeze_authority: str | None
+    supply_raw: int
+    decimals: int
+    initialized: bool
+
+
+def _coption_pubkey(data: bytes, offset: int) -> str | None:
+    tag = int.from_bytes(data[offset:offset + 4], "little")
+    if tag not in (0, 1):
+        raise MintAccountError("invalid_coption_tag")
+    key = data[offset + 4:offset + 36]
+    if tag == 0:
+        return None
+    # Solana public keys are base58; avoid a runtime dependency by using solders only
+    # if already present, otherwise fail closed rather than inventing an encoding.
+    try:
+        from solders.pubkey import Pubkey
+        return str(Pubkey.from_bytes(key))
+    except Exception as exc:
+        raise MintAccountError("base58_pubkey_decoder_unavailable") from exc
+
+
+def parse_mint_account(owner_program: str, raw: bytes) -> MintAuthority:
+    if owner_program not in (TOKEN_PROGRAM, TOKEN_2022_PROGRAM):
+        raise MintAccountError("unsupported_token_program_owner")
+    if len(raw) < MINT_BASE_SIZE:
+        raise MintAccountError("mint_account_too_short")
+    mint_authority = _coption_pubkey(raw, 0)
+    supply = int.from_bytes(raw[36:44], "little")
+    decimals = raw[44]
+    initialized = raw[45]
+    if initialized not in (0, 1):
+        raise MintAccountError("invalid_initialized_flag")
+    freeze_authority = _coption_pubkey(raw, 46)
+    return MintAuthority(owner_program, mint_authority, freeze_authority, supply, decimals, bool(initialized))
+
+
+async def fetch_mint_account(session, provider, mint: str) -> dict:
+    request = {"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo",
+               "params": [mint, {"encoding": "base64", "commitment": "confirmed"}]}
+    headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
+    async with session.post(provider.http_url, json=request, headers=headers) as response:
+        response.raise_for_status()
+        body = await response.json(content_type=None)
+    if body.get("error"):
+        raise MintAccountError("rpc_getAccountInfo_error")
+    result = body.get("result")
+    value = result.get("value") if isinstance(result, dict) else None
+    context = result.get("context") if isinstance(result, dict) else None
+    if not isinstance(value, dict) or not isinstance(context, dict) or not isinstance(context.get("slot"), int):
+        raise MintAccountError("missing_account_or_slot")
+    encoded = value.get("data")
+    if not isinstance(encoded, list) or len(encoded) < 2 or encoded[1] != "base64":
+        raise MintAccountError("unexpected_account_encoding")
+    raw = base64.b64decode(encoded[0], validate=True)
+    parsed = parse_mint_account(value.get("owner", ""), raw)
+    return {"provider_id": provider.provider_id, "mint": mint, "slot": context["slot"],
+            "observed_at": datetime.now(timezone.utc), "owner_program": parsed.owner_program,
+            "mint_authority": parsed.mint_authority, "freeze_authority": parsed.freeze_authority,
+            "supply_raw": str(parsed.supply_raw), "decimals": parsed.decimals,
+            "initialized": parsed.initialized, "account_data_len": len(raw),
+            "token_2022_extensions_present": len(raw) > MINT_BASE_SIZE}
+
+
+async def persist_mint_observation(pool, observation: dict) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """INSERT INTO collector_mint_authority_observations
+               (mint,provider_id,slot,observed_at,owner_program,mint_authority,
+                freeze_authority,supply_raw,decimals,initialized,account_data_len,
+                token_2022_extensions_present)
+               VALUES($1,$2,$3,$4,$5,$6,$7,$8::numeric,$9,$10,$11,$12)
+               ON CONFLICT(mint,provider_id) DO UPDATE SET
+                 slot=EXCLUDED.slot,observed_at=EXCLUDED.observed_at,
+                 owner_program=EXCLUDED.owner_program,mint_authority=EXCLUDED.mint_authority,
+                 freeze_authority=EXCLUDED.freeze_authority,supply_raw=EXCLUDED.supply_raw,
+                 decimals=EXCLUDED.decimals,initialized=EXCLUDED.initialized,
+                 account_data_len=EXCLUDED.account_data_len,
+                 token_2022_extensions_present=EXCLUDED.token_2022_extensions_present""",
+            observation["mint"], observation["provider_id"], observation["slot"],
+            observation["observed_at"], observation["owner_program"],
+            observation["mint_authority"], observation["freeze_authority"],
+            observation["supply_raw"], observation["decimals"], observation["initialized"],
+            observation["account_data_len"], observation["token_2022_extensions_present"],
+        )
+
+
+async def observe_mint_with_quorum(pool, session, providers, mint: str) -> dict:
+    import asyncio
+    results = await asyncio.gather(
+        *(fetch_mint_account(session, provider, mint) for provider in providers),
+        return_exceptions=True,
+    )
+    observations = []
+    for result in results:
+        if isinstance(result, Exception):
+            continue
+        await persist_mint_observation(pool, result)
+        observations.append(result)
+    if len(observations) != 2:
+        return {"status": "partial", "provider_count": len(observations)}
+    a, b = observations
+    agreement = all(a[key] == b[key] for key in (
+        "owner_program", "mint_authority", "freeze_authority", "supply_raw", "decimals", "initialized"
+    ))
+    slot_spread = abs(a["slot"] - b["slot"])
+    return {"status": "available" if agreement and slot_spread <= 32 else "partial",
+            "provider_count": 2, "agreement": agreement, "slot_spread": slot_spread,
+            "mint_authority": a["mint_authority"] if agreement else None,
+            "freeze_authority": a["freeze_authority"] if agreement else None,
+            "owner_program": a["owner_program"] if agreement else None,
+            "supply_raw": a["supply_raw"] if agreement else None,
+            "decimals": a["decimals"] if agreement else None,
+            "initialized": a["initialized"] if agreement else None,
+            "token_2022_extensions_present": any(x["token_2022_extensions_present"] for x in observations)}
