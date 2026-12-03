@@ -2488,6 +2488,8 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         "missing_reason": (
             "mixed_or_missing_candle_provider_provenance"
             if not candle_provider_consistent else
+            "stale_candle_provider_provenance"
+            if not candle_fetches_fresh else
             "insufficient_or_gapped_closed_candles"
             if not candle_history_complete else None
         ),
