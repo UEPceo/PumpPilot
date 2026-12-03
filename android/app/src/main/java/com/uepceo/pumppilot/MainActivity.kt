@@ -125,7 +125,7 @@ private class AssistantChatClient(
 private class WalletOverviewClient(
     private val apiBaseUrl: String,
     private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS).readTimeout(8, TimeUnit.SECONDS).build(),
+        .connectTimeout(5, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build(),
 ) {
     fun fetch(token: String): JSONObject {
         if (!apiBaseUrl.startsWith("https://") || apiBaseUrl.contains(".invalid"))
