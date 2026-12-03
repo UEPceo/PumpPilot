@@ -417,6 +417,7 @@ async def assistant_chat(request: web.Request) -> web.Response:
                FROM paper_candidate_queue WHERE candidate_state<>'expired'
                ORDER BY preselection_score DESC,last_seen_at DESC LIMIT 8"""
         )
+        evidence_inventory = await _brain_evidence_inventory(conn)
         pumpfun_observation = None
         if account is not None:
             pumpfun_observation = await conn.fetchrow(
@@ -436,6 +437,7 @@ async def assistant_chat(request: web.Request) -> web.Response:
             )
     context = {
         "candidate_queue": dict(candidate_counts),
+        "evidence_inventory": evidence_inventory,
         "candidate_shortlist": [{
             "mint": row["mint"], "state": row["candidate_state"],
             "preselection_score": row["preselection_score"],
