@@ -155,6 +155,22 @@ fn optional_bool_json(value: Option<bool>) -> String {
     value.map(|v| v.to_string()).unwrap_or_else(|| "null".into())
 }
 
+fn escape_evidence_json(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Only closed, contiguous, fresh collector candles may feed a persisted entry decision.
 /// The caller-supplied StrategyInput candle vector is deliberately not trusted.
 fn require_fresh_strategy_candles(history: &OhlcvHistory) -> Result<Vec<Candle>, String> {
@@ -331,7 +347,7 @@ impl PaperBook {
             optional_number_json(context.price_change_pct), graph_json,
         );
         let pair_json = ohlcv.pair_address.as_deref()
-            .map(|pair| format!("\"{}\"", escape_json(pair)))
+            .map(|pair| format!("\"{}\"", escape_evidence_json(pair)))
             .unwrap_or_else(|| "null".into());
         let ohlcv_source_json = format!(
             "{{\"source\":\"geckoterminal\",\"pair_address\":{},\"fresh\":{},\"latest_age_seconds\":{},\"closed_candle_count\":{}}}",
@@ -1082,7 +1098,7 @@ mod tests {
             Candle { open: 1.0, high: 1.1, low: 0.9, close: 1.0, volume: 10.0 }
         )).collect::<Vec<_>>();
         let mut candles = candles;
-        candles[12].high = f64::NAN;
+        candles[12].1.high = f64::NAN;
         let history = OhlcvHistory {
             pair_address: Some("pair".into()), fresh: true, reason: None,
             latest_age_seconds: Some(20.0), candles,
