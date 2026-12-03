@@ -47,8 +47,13 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$OBSERVATION_MINUTES" =~ ^[1-4]$ ]]
-          echo "PUMPPILOT_JWT_SECRET=$(python -c 'import secrets; print(secrets.token_hex(32))')" >> "$GITHUB_ENV"
-          echo "PUMPPILOT_INTERNAL_PAPER_SECRET=$(python -c 'import secrets; print(secrets.token_hex(32))')" >> "$GITHUB_ENV"
+          jwt_secret="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+          paper_secret="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+          echo "::add-mask::$jwt_secret"
+          echo "::add-mask::$paper_secret"
+          printf 'PUMPPILOT_JWT_SECRET=%s\\n' "$jwt_secret" >> "$GITHUB_ENV"
+          printf 'PUMPPILOT_INTERNAL_PAPER_SECRET=%s\\n' "$paper_secret" >> "$GITHUB_ENV"
+          unset jwt_secret paper_secret
 
       - name: Install collector dependencies
         run: python -m pip install -r collector/requirements.txt
@@ -126,6 +131,13 @@ jobs:
             exit "$status"
           fi
           echo "Bounded observation completed (timeout status: $status)."
+
+      - name: Clear ephemeral runtime credentials
+        if: always()
+        shell: bash
+        run: |
+          echo 'PUMPPILOT_JWT_SECRET=' >> "$GITHUB_ENV"
+          echo 'PUMPPILOT_INTERNAL_PAPER_SECRET=' >> "$GITHUB_ENV"
 
       - name: Verify persisted candidate observations and ensure no fills
         env:
