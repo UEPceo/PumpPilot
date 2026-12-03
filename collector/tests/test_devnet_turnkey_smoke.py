@@ -46,7 +46,7 @@ class DevnetTurnkeySmokeTests(unittest.TestCase):
     def test_rejects_fee_or_balance_mismatch(self):
         info = {
             "meta": {"err": None, "fee": 5000, "preBalances": [10000, 1], "postBalances": [1000, 1]},
-            "transaction": {"signatures": ["signature"], "message": {"accountKeys": [self.wallet]}},
+            "transaction": {"signatures": ["signature"], "message": {"accountKeys": [self.wallet, "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"]}},
         }
         with self.assertRaisesRegex(DevnetSmokeError, "devnet_payer_balance_delta_mismatch"):
             _validate_transaction_result(info, 5000, "signature", self.wallet)
