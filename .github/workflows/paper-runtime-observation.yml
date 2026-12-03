@@ -23,8 +23,6 @@ jobs:
     timeout-minutes: 12
     env:
       DATABASE_URL: ${{ secrets.PUMPPILOT_RESEARCH_DATABASE_URL }}
-      PUMPPILOT_JWT_SECRET: ${{ steps.secrets.outputs.jwt_secret }}
-      PUMPPILOT_INTERNAL_PAPER_SECRET: ${{ steps.secrets.outputs.internal_secret }}
       COLLECTOR_API_HOST: 127.0.0.1
       COLLECTOR_API_PORT: "8080"
       PAPER_RECONCILE_INTERVAL_SECONDS: "30"
@@ -48,8 +46,8 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$OBSERVATION_MINUTES" =~ ^[1-4]$ ]]
-          echo "jwt_secret=$(python -c 'import secrets; print(secrets.token_hex(32))')" >> "$GITHUB_OUTPUT"
-          echo "internal_secret=$(python -c 'import secrets; print(secrets.token_hex(32))')" >> "$GITHUB_OUTPUT"
+          echo "PUMPPILOT_JWT_SECRET=$(python -c 'import secrets; print(secrets.token_hex(32))')" >> "$GITHUB_ENV"
+          echo "PUMPPILOT_INTERNAL_PAPER_SECRET=$(python -c 'import secrets; print(secrets.token_hex(32))')" >> "$GITHUB_ENV"
 
       - name: Install collector dependencies
         run: python -m pip install -r collector/requirements.txt
@@ -95,6 +93,9 @@ jobs:
 
       - name: Start private loopback collector API
         shell: bash
+        env:
+          PUMPPILOT_JWT_SECRET: ${{ env.PUMPPILOT_JWT_SECRET }}
+          PUMPPILOT_INTERNAL_PAPER_SECRET: ${{ env.PUMPPILOT_INTERNAL_PAPER_SECRET }}
         run: |
           set -euo pipefail
           nohup python -m collector.api > collector-api.log 2>&1 &
@@ -114,6 +115,7 @@ jobs:
         env:
           PAPER_ACCOUNT_ID: ${{ steps.account.outputs.account_id }}
           PUMPPILOT_INTERNAL_API_URL: http://127.0.0.1:8080
+          PUMPPILOT_INTERNAL_PAPER_SECRET: ${{ env.PUMPPILOT_INTERNAL_PAPER_SECRET }}
           OBSERVATION_MINUTES: ${{ inputs.observation_minutes }}
         run: |
           set -euo pipefail
@@ -168,7 +170,7 @@ jobs:
 
       - name: Upload bounded runtime diagnostics
         if: always()
-        uses: actions/upload-artifact@ea8e5e9792b6f2a4c7c4f6c1d9e3a9d8b7b2c1a0
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: pumppilot-paper-runtime-observation
           path: |
