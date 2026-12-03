@@ -62,20 +62,151 @@ fn provenance_for<'a>(
 }
 
 
-fn json_u64(value: &serde_json::Value, key: &str) -> Option<u64> {
+
+#[derive(Clone, Debug, PartialEq)]
+enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(std::collections::BTreeMap<String, JsonValue>),
+}
+
+struct JsonParser<'a> { bytes: &'a [u8], cursor: usize }
+
+impl<'a> JsonParser<'a> {
+    fn new(bytes: &'a [u8]) -> Self { Self { bytes, cursor: 0 } }
+    fn whitespace(&mut self) {
+        while self.cursor < self.bytes.len() && self.bytes[self.cursor].is_ascii_whitespace() { self.cursor += 1; }
+    }
+    fn consume(&mut self, expected: u8) -> Result<(), ()> {
+        self.whitespace();
+        if self.bytes.get(self.cursor) != Some(&expected) { return Err(()); }
+        self.cursor += 1; Ok(())
+    }
+    fn string(&mut self) -> Result<String, ()> {
+        self.consume(b'"')?;
+        let mut out = String::new();
+        while let Some(&byte) = self.bytes.get(self.cursor) {
+            self.cursor += 1;
+            match byte {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let escaped = *self.bytes.get(self.cursor).ok_or(())?;
+                    self.cursor += 1;
+                    match escaped {
+                        b'"' => out.push('"'), b'\\' => out.push('\\'), b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'), b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'), b'r' => out.push('\r'), b't' => out.push('\t'),
+                        _ => return Err(()),
+                    }
+                }
+                0..=31 => return Err(()),
+                value if value.is_ascii() => out.push(value as char),
+                _ => {
+                    let begin = self.cursor - 1;
+                    let width = if byte & 0xE0 == 0xC0 { 2 } else if byte & 0xF0 == 0xE0 { 3 } else if byte & 0xF8 == 0xF0 { 4 } else { return Err(()); };
+                    let end = begin + width;
+                    let slice = self.bytes.get(begin..end).ok_or(())?;
+                    out.push_str(std::str::from_utf8(slice).map_err(|_| ())?);
+                    self.cursor = end;
+                }
+            }
+        }
+        Err(())
+    }
+    fn value(&mut self, depth: usize) -> Result<JsonValue, ()> {
+        if depth > 32 { return Err(()); }
+        self.whitespace();
+        match self.bytes.get(self.cursor).copied().ok_or(())? {
+            b'{' => {
+                self.cursor += 1;
+                let mut map = std::collections::BTreeMap::new();
+                self.whitespace();
+                if self.bytes.get(self.cursor) == Some(&b'}') { self.cursor += 1; return Ok(JsonValue::Object(map)); }
+                loop {
+                    let key = self.string()?;
+                    self.consume(b':')?;
+                    let value = self.value(depth + 1)?;
+                    if map.insert(key, value).is_some() { return Err(()); }
+                    self.whitespace();
+                    if self.bytes.get(self.cursor) == Some(&b'}') { self.cursor += 1; break; }
+                    self.consume(b',')?;
+                }
+                Ok(JsonValue::Object(map))
+            }
+            b'[' => {
+                self.cursor += 1;
+                let mut values = Vec::new();
+                self.whitespace();
+                if self.bytes.get(self.cursor) == Some(&b']') { self.cursor += 1; return Ok(JsonValue::Array(values)); }
+                loop {
+                    values.push(self.value(depth + 1)?);
+                    self.whitespace();
+                    if self.bytes.get(self.cursor) == Some(&b']') { self.cursor += 1; break; }
+                    self.consume(b',')?;
+                }
+                Ok(JsonValue::Array(values))
+            }
+            b'"' => Ok(JsonValue::String(self.string()?)),
+            b't' if self.bytes.get(self.cursor..self.cursor+4) == Some(b"true") => { self.cursor += 4; Ok(JsonValue::Bool(true)) }
+            b'f' if self.bytes.get(self.cursor..self.cursor+5) == Some(b"false") => { self.cursor += 5; Ok(JsonValue::Bool(false)) }
+            b'n' if self.bytes.get(self.cursor..self.cursor+4) == Some(b"null") => { self.cursor += 4; Ok(JsonValue::Null) }
+            b'-' | b'0'..=b'9' => {
+                let start = self.cursor;
+                while self.cursor < self.bytes.len() && matches!(self.bytes[self.cursor], b'-'|b'+'|b'.'|b'e'|b'E'|b'0'..=b'9') { self.cursor += 1; }
+                let number = std::str::from_utf8(&self.bytes[start..self.cursor]).map_err(|_| ())?.parse::<f64>().map_err(|_| ())?;
+                if !number.is_finite() { return Err(()); }
+                Ok(JsonValue::Number(number))
+            }
+            _ => Err(()),
+        }
+    }
+    fn parse(mut self) -> Result<JsonValue, ()> {
+        let value = self.value(0)?;
+        self.whitespace();
+        if self.cursor != self.bytes.len() { return Err(()); }
+        Ok(value)
+    }
+}
+
+impl JsonValue {
+    fn get(&self, key: &str) -> Option<&JsonValue> {
+        match self { Self::Object(map) => map.get(key), _ => None }
+    }
+    fn as_str(&self) -> Option<&str> {
+        match self { Self::String(value) => Some(value), _ => None }
+    }
+    fn as_u64(&self) -> Option<u64> {
+        match self { Self::Number(value) if *value >= 0.0 && value.fract() == 0.0 && *value <= u64::MAX as f64 => Some(*value as u64), _ => None }
+    }
+    fn as_f64(&self) -> Option<f64> {
+        match self { Self::Number(value) => Some(*value), _ => None }
+    }
+    fn as_bool(&self) -> Option<bool> {
+        match self { Self::Bool(value) => Some(*value), _ => None }
+    }
+    fn as_array(&self) -> Option<&[JsonValue]> {
+        match self { Self::Array(values) => Some(values), _ => None }
+    }
+    fn is_null(&self) -> bool { matches!(self, Self::Null) }
+}
+
+fn json_u64(value: &JsonValue, key: &str) -> Option<u64> {
     value.get(key)?.as_u64()
 }
 
-fn json_f64(value: &serde_json::Value, key: &str) -> Option<f64> {
+fn json_f64(value: &JsonValue, key: &str) -> Option<f64> {
     let field = value.get(key)?;
     field.as_f64().or_else(|| field.as_str()?.parse::<f64>().ok())
         .filter(|number| number.is_finite())
 }
 
 fn component_data<'a>(
-    components: &'a serde_json::Value,
+    components: &'a JsonValue,
     name: &'static str,
-) -> Result<Option<&'a serde_json::Value>, CollectorAdapterError> {
+) -> Result<Option<&'a JsonValue>, CollectorAdapterError> {
     let component = components.get(name)
         .ok_or(CollectorAdapterError::InvalidComponentData(name))?;
     if component.get("status").and_then(|v| v.as_str()) == Some("missing") {
@@ -93,17 +224,14 @@ fn component_data<'a>(
     Ok(Some(data))
 }
 
-/// Decode the collector's versioned JSON response into typed Rust evidence.
-/// Only fields with safe unit/meaning mappings are populated. USD liquidity and volume
-/// are deliberately not mapped into SOL-denominated TokenSnapshot fields. Launch behaviour,
-/// rug/authority risk, executable quote readiness and account risk remain absent until
-/// dedicated, semantically compatible sources are available.
+/// Decode collector JSON into typed Rust evidence. Only safe semantic/unit mappings are used.
+/// USD liquidity/volume never populate SOL-denominated fields. Incomplete behaviour, controls,
+/// execution readiness and account risk remain absent until their real sources exist.
 pub fn decode_collector_strategy_input_json(
     raw: &[u8],
     expected_mint: &str,
 ) -> Result<CollectorStrategyInputEnvelope, CollectorAdapterError> {
-    let root: serde_json::Value =
-        serde_json::from_slice(raw).map_err(|_| CollectorAdapterError::InvalidJson)?;
+    let root = JsonParser::new(raw).parse().map_err(|_| CollectorAdapterError::InvalidJson)?;
     let schema_version = root.get("schema_version").and_then(|v| v.as_u64())
         .ok_or(CollectorAdapterError::InvalidJson)? as u16;
     let mint = root.get("mint").and_then(|v| v.as_str())
@@ -113,26 +241,20 @@ pub fn decode_collector_strategy_input_json(
     if mint != expected_mint || !valid_base58_pubkey(expected_mint) {
         return Err(CollectorAdapterError::InvalidMint);
     }
-    let components = root.get("components")
-        .ok_or(CollectorAdapterError::InvalidJson)?;
+    let components = root.get("components").ok_or(CollectorAdapterError::InvalidJson)?;
 
-    let snapshot_data = component_data(components, "token_snapshot")?;
-    let snapshot = snapshot_data.map(|data| crate::TokenSnapshot {
+    let snapshot = component_data(components, "token_snapshot")?.map(|data| crate::TokenSnapshot {
         age_seconds: json_u64(data, "age_seconds").unwrap_or(u64::MAX),
-        liquidity_sol: None,
-        market_cap_sol: None,
+        liquidity_sol: None, market_cap_sol: None,
         mint_authority_active: data.get("mint_authority_active").and_then(|v| v.as_bool()),
         freeze_authority_active: data.get("freeze_authority_active").and_then(|v| v.as_bool()),
         top10_holder_pct: json_f64(data, "top10_holder_pct"),
         creator_rug_rate: json_f64(data, "creator_rug_rate"),
-        buy_sell_ratio: None,
-        volume_5m_sol: None,
-        volume_1h_sol: None,
+        buy_sell_ratio: None, volume_5m_sol: None, volume_1h_sol: None,
         source_lag_ms: json_u64(data, "source_lag_ms").unwrap_or(u64::MAX),
     });
 
-    let graph_data = component_data(components, "onchain_graph")?;
-    let onchain_graph = graph_data.map(|data| crate::strategy::OnchainGraphEvidence {
+    let onchain_graph = component_data(components, "onchain_graph")?.map(|data| crate::strategy::OnchainGraphEvidence {
         edge_count: json_u64(data, "edge_count").unwrap_or(0),
         connected_wallets: json_u64(data, "connected_wallets").unwrap_or(0),
         event_count: json_u64(data, "event_count").unwrap_or(0),
@@ -143,8 +265,7 @@ pub fn decode_collector_strategy_input_json(
         latest_event_age_ms: json_u64(data, "latest_event_age_ms"),
     });
 
-    let candle_data = component_data(components, "ohlcv_history")?;
-    let candles = if let Some(data) = candle_data {
+    let candles = if let Some(data) = component_data(components, "ohlcv_history")? {
         let rows = data.get("candles").and_then(|v| v.as_array())
             .ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?;
         let mut decoded = Vec::with_capacity(rows.len());
@@ -156,20 +277,15 @@ pub fn decode_collector_strategy_input_json(
                 close: json_f64(row, "close").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
                 volume: json_f64(row, "volume").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
             };
-            if !candle.is_valid() {
-                return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history"));
-            }
+            if !candle.is_valid() { return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history")); }
             decoded.push(candle);
         }
         Some(decoded)
-    } else {
-        None
-    };
+    } else { None };
 
     let mut provenance = Vec::new();
     for name in ["token_snapshot", "onchain_graph", "ohlcv_history"] {
-        let component = components.get(name)
-            .ok_or(CollectorAdapterError::InvalidComponentData(name))?;
+        let component = components.get(name).ok_or(CollectorAdapterError::InvalidComponentData(name))?;
         if component.get("data").is_some_and(|v| !v.is_null()) {
             provenance.push(EvidenceProvenance {
                 source: component.get("source").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
@@ -180,18 +296,10 @@ pub fn decode_collector_strategy_input_json(
     }
 
     Ok(CollectorStrategyInputEnvelope {
-        schema_version,
-        mint,
-        generated_at_ms,
+        schema_version, mint, generated_at_ms,
         parts: StrategyInputParts {
-            snapshot,
-            onchain_graph,
-            behaviour: None,
-            rugpull: None,
-            candles,
-            execution: None,
-            account: None,
-            strategy_cohort: None,
+            snapshot, onchain_graph, behaviour: None, rugpull: None, candles,
+            execution: None, account: None, strategy_cohort: None,
         },
         provenance,
     })
