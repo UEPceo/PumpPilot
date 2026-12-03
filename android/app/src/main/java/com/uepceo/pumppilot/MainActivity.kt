@@ -256,7 +256,17 @@ fun PumpPilotScreen() {
                             " · velas " + evidence.optLong("ohlcv_candles_24h") +
                             " · grafo " + evidence.optLong("wallet_graph_evidence_24h") +
                             " · flujos " + evidence.optLong("capital_flows_24h") +
-                            " · faltan: " + missingText
+                            " · faltan: " + missingText +
+                            " · RPC: " + (evidence.optJSONArray("providers")?.let { providers ->
+                                (0 until providers.length()).joinToString(", ") { index ->
+                                    val provider = providers.optJSONObject(index)
+                                    if (provider == null) "desconocido" else
+                                        provider.optString("provider_id") + "=" +
+                                        (if(provider.optBoolean("connected")) "conectado" else "caído") +
+                                        (if(provider.optBoolean("integrity_blocked")) "/bloqueado" else "") +
+                                        " slot " + provider.optLong("last_slot")
+                                }
+                            } ?: "sin datos")
                     }
                     val decisions = telemetry.optJSONArray("recent_decisions")
                     val items = mutableListOf<String>()
