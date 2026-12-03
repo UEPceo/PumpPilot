@@ -89,7 +89,9 @@ async def run_devnet_wallet_cycle() -> dict:
     async with aiohttp.ClientSession(timeout=timeout) as session:
         rpc = SolanaDevnetRpc(session)
         airdrop = await rpc.call("requestAirdrop", [payer_address, AIRDROP_LAMPORTS, {"commitment": "confirmed"}])
+        receiver_airdrop = await rpc.call("requestAirdrop", [receiver_address, AIRDROP_LAMPORTS, {"commitment": "confirmed"}])
         await _wait_balance(rpc, payer_address, AIRDROP_LAMPORTS)
+        await _wait_balance(rpc, receiver_address, AIRDROP_LAMPORTS)
         before_receiver = int((await rpc.call("getBalance", [receiver_address, {"commitment": "confirmed"}]))["value"])
         latest = await rpc.call("getLatestBlockhash", [{"commitment": "confirmed"}])
         blockhash = Hash.from_string(latest["value"]["blockhash"])
@@ -117,7 +119,8 @@ async def run_devnet_wallet_cycle() -> dict:
             "wallet_generated_ephemerally": True,
             "payer": payer_address,
             "receiver": receiver_address,
-            "airdrop_signature": airdrop,
+            "payer_airdrop_signature": airdrop,
+            "receiver_airdrop_signature": receiver_airdrop,
             "transfer_signature": signature,
             "transfer_lamports": TRANSFER_LAMPORTS,
             "receiver_balance_delta_lamports": after_receiver - before_receiver,
