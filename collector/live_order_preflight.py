@@ -27,16 +27,17 @@ class LiveOrderPreflightError(ValueError):
     pass
 
 
-def _positive_int(value, field: str) -> int:
+def _nonnegative_int(value, field: str) -> int:
     if isinstance(value, bool):
         raise LiveOrderPreflightError(f"invalid_{field}")
     try:
-        parsed = int(value)
-    except (ValueError, TypeError):
+        decimal_value = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
         raise LiveOrderPreflightError(f"invalid_{field}") from None
-    if parsed <= 0 or str(parsed) != str(value):
+    if (not decimal_value.is_finite() or decimal_value < 0
+            or decimal_value != decimal_value.to_integral_value()):
         raise LiveOrderPreflightError(f"invalid_{field}")
-    return parsed
+    return int(decimal_value)
 
 
 def parse_execution_order(
@@ -71,6 +72,9 @@ def parse_execution_order(
     router = payload.get("router")
     if not isinstance(router, str) or not router.strip():
         raise LiveOrderPreflightError("jupiter_router_missing")
+    version = payload.get("transactionVersion", 0)
+    if version not in (0, 1, "0", "1"):
+        raise LiveOrderPreflightError("unsupported_transaction_version")
     route_plan = payload.get("routePlan")
     if not isinstance(route_plan, list) or not route_plan:
         raise LiveOrderPreflightError("route_plan_missing")
@@ -101,7 +105,7 @@ def parse_execution_order(
             fee_fields[key] = None
             missing_fees.append(key)
         else:
-            fee_fields[key] = _positive_int(value, key) if int(value) > 0 else 0
+            fee_fields[key] = _nonnegative_int(value, key)
     return {
         "input_mint": input_mint,
         "output_mint": output_mint,
@@ -120,7 +124,7 @@ def parse_execution_order(
         "transaction_bytes": tx_bytes,
         "request_id": request_id,
         "last_valid_block_height": payload.get("lastValidBlockHeight"),
-        "transaction_version": payload.get("transactionVersion"),
+        "transaction_version": int(version),
         "observed_at": datetime.now(timezone.utc),
     }
 
