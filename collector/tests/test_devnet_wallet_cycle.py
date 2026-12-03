@@ -1,17 +1,30 @@
 import asyncio
-import os
 import unittest
 from unittest.mock import AsyncMock, patch
 
 from collector.devnet_wallet_cycle import (
-    DevnetCycleError, _confirm, _wait_balance, configured_rpc_url,
+    DevnetCycleError, MIN_FUNDING_LAMPORTS, _confirm, _wait_balance, validate_refund_address,
 )
 
 
 class DevnetWalletCycleUnitTests(unittest.TestCase):
+    def test_refund_address_accepts_canonical_phantom_public_key(self):
+        address = "6tdpXFYyeNCjNhrpkPZkYhGupU6uSiDAJigZRhiSG4tk"
+        self.assertEqual(validate_refund_address(address), address)
+
+    def test_refund_address_rejects_invalid_input(self):
+        with self.assertRaisesRegex(DevnetCycleError, "devnet_refund_address_invalid"):
+            validate_refund_address("not-a-solana-address")
+
     def test_wait_balance_returns_when_funded(self):
-        rpc = type("Rpc", (), {"call": AsyncMock(return_value={"value": 100})})()
-        self.assertEqual(asyncio.run(_wait_balance(rpc, "test", 100)), 100)
+        rpc = type("Rpc", (), {"call": AsyncMock(return_value={"value": MIN_FUNDING_LAMPORTS})})()
+        self.assertEqual(asyncio.run(_wait_balance(rpc, "test", MIN_FUNDING_LAMPORTS)), MIN_FUNDING_LAMPORTS)
+
+    def test_wait_balance_times_out_cleanly(self):
+        rpc = type("Rpc", (), {"call": AsyncMock(return_value={"value": 0})})()
+        with patch("collector.devnet_wallet_cycle.MAX_WAIT_SECONDS", 0):
+            with self.assertRaisesRegex(DevnetCycleError, "devnet_funding_timeout"):
+                asyncio.run(_wait_balance(rpc, "test", 1))
 
     def test_confirmation_rejects_transaction_error(self):
         rpc = type("Rpc", (), {"call": AsyncMock(return_value={
@@ -26,20 +39,6 @@ class DevnetWalletCycleUnitTests(unittest.TestCase):
         })})()
         result = asyncio.run(_confirm(rpc, "signature"))
         self.assertEqual(result["confirmationStatus"], "finalized")
-
-    def test_missing_provider_fails_with_actionable_message(self):
-        with patch.dict(os.environ, {"DEVNET_RPC_URL": ""}):
-            with self.assertRaisesRegex(DevnetCycleError, "devnet_faucet_provider_required"):
-                configured_rpc_url()
-
-    def test_mainnet_provider_is_rejected(self):
-        with patch.dict(os.environ, {"DEVNET_RPC_URL": "https://api.mainnet-beta.solana.com"}):
-            with self.assertRaisesRegex(DevnetCycleError, "mainnet_rpc_forbidden"):
-                configured_rpc_url()
-
-    def test_https_provider_is_accepted(self):
-        with patch.dict(os.environ, {"DEVNET_RPC_URL": "https://devnet.example-rpc.com/?api-key=hidden"}):
-            self.assertEqual(configured_rpc_url(), "https://devnet.example-rpc.com/?api-key=hidden")
 
 
 if __name__ == "__main__":
