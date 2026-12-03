@@ -1,9 +1,11 @@
+import base64
 import os
 import unittest
 from unittest.mock import patch
 
 from solders.hash import Hash
 from solders.pubkey import Pubkey
+from solders.message import to_bytes_versioned
 
 from collector.devnet_turnkey_smoke import (
     DEVNET_GENESIS_HASH,
@@ -24,6 +26,13 @@ class DevnetTurnkeySmokeTests(unittest.TestCase):
         self.assertTrue(encoded)
         self.assertEqual(len(unsigned.signatures), 1)
         self.assertEqual(unsigned.message.account_keys[0], Pubkey.from_string(self.wallet))
+
+    def test_fee_rpc_message_uses_versioned_wire_encoding(self):
+        unsigned, _ = _build_unsigned_memo_transaction(self.wallet, self.blockhash)
+        encoded_message = base64.b64encode(to_bytes_versioned(unsigned.message)).decode("ascii")
+        decoded = base64.b64decode(encoded_message, validate=True)
+        self.assertEqual(decoded, to_bytes_versioned(unsigned.message))
+        self.assertEqual(decoded[0] & 0x80, 0x80)
 
     def test_signed_transaction_must_preserve_exact_message_and_signature(self):
         unsigned, _ = _build_unsigned_memo_transaction(self.wallet, self.blockhash)
