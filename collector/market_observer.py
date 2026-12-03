@@ -187,11 +187,8 @@ async def mark_batch_error(pool: asyncpg.Pool, mints: list[str], error: str) -> 
             )
 
 
-async def run() -> None:
-    database_url = os.getenv("DATABASE_URL", "").strip()
-    if not database_url:
-        raise RuntimeError("DATABASE_URL is required")
-    pool = await asyncpg.create_pool(database_url, min_size=1, max_size=4, command_timeout=15)
+async def run_with_pool(pool: asyncpg.Pool) -> None:
+    """Run market snapshots and OHLCV ingestion using the collector's shared DB pool."""
     timeout = aiohttp.ClientTimeout(total=8)
     connector = aiohttp.TCPConnector(limit=4, ttl_dns_cache=300)
     ohlcv_task = None
@@ -231,6 +228,16 @@ async def run() -> None:
                 await ohlcv_task
             except asyncio.CancelledError:
                 pass
+
+
+async def run() -> None:
+    database_url = os.getenv("DATABASE_URL", "").strip()
+    if not database_url:
+        raise RuntimeError("DATABASE_URL is required")
+    pool = await asyncpg.create_pool(database_url, min_size=1, max_size=4, command_timeout=15)
+    try:
+        await run_with_pool(pool)
+    finally:
         await pool.close()
 
 
