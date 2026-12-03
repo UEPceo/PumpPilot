@@ -40,11 +40,21 @@ class LocalRuntimeService : Service() {
                 } else {
                     runCatching {
                         feed?.close()
-                        feed = SolanaReadOnlyFeed(applicationContext, config) { health ->
-                            if (store.readState().status == LocalRuntimeStore.ACTIVE) {
-                                store.setState(LocalRuntimeStore.ACTIVE, health)
-                            }
-                        }.also { it.start() }
+                        feed = SolanaReadOnlyFeed(
+                            applicationContext,
+                            config,
+                            onStatus = { health ->
+                                if (store.readState().status == LocalRuntimeStore.ACTIVE) {
+                                    store.setState(LocalRuntimeStore.ACTIVE, health)
+                                }
+                            },
+                            onDecoded = { observation ->
+                                runCatching {
+                                    LocalStrategyInputAssembler.build(observation, System.currentTimeMillis())
+                                        ?.let(store::insertStrategyDecision)
+                                }
+                            },
+                        ).also { it.start() }
                         store.setState(LocalRuntimeStore.ACTIVE, "Feed Solana iniciado · Pump/PumpSwap · solo lectura")
                     }.onFailure { error ->
                         feed?.close()
