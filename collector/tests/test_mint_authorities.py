@@ -27,6 +27,13 @@ class MintAuthorityParserTests(unittest.TestCase):
         result = parse_mint_account(TOKEN_2022_PROGRAM, self.mint_bytes(size=100))
         self.assertEqual(result.owner_program, TOKEN_2022_PROGRAM)
 
+    def test_decodes_active_authority_pubkey_as_base58(self):
+        data = bytearray(self.mint_bytes(mint_tag=1))
+        data[4:36] = bytes([1]) * 32
+        result = parse_mint_account(TOKEN_PROGRAM, bytes(data))
+        self.assertIsNotNone(result.mint_authority)
+        self.assertTrue(32 <= len(result.mint_authority) <= 44)
+
     def test_rejects_unknown_owner(self):
         with self.assertRaisesRegex(MintAccountError, "unsupported_token_program_owner"):
             parse_mint_account("not-a-token-program", self.mint_bytes())
