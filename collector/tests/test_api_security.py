@@ -54,6 +54,12 @@ class AuthTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             issue_access_token("short", "device-1", "session-1", ["graph:read"])
 
+    def test_strategy_observation_metadata_does_not_trigger_sensitive_key_filter(self):
+        # "authorization" is reserved for credential-like values. The observation
+        # metadata must describe the entry gate without using that sensitive key.
+        self.assertFalse(contains_sensitive_key({"entry_gate_supported": False}))
+        self.assertTrue(contains_sensitive_key({"entry_authorization_supported": False}))
+
     def test_rejects_sensitive_telemetry_fields(self):
         self.assertTrue(contains_sensitive_key({"nested": {"seed_phrase": "never"}}))
         with self.assertRaises(ValueError):
