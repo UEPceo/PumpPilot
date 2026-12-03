@@ -146,6 +146,40 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(unpaired.status, 401)
 
 
+    async def test_strategy_telemetry_exposes_feed_freshness_and_provider_quorum(self):
+        _, paired = await self.pair_device()
+        headers = {"Authorization": "Bearer " + paired["access_token"]}
+        now = datetime.now(timezone.utc)
+        signature = "C" * 64
+        async with self.pool.acquire() as conn:
+            for provider_id in ("integration-provider", "integration-provider-b"):
+                await conn.execute(
+                    """INSERT INTO collector_feeds(provider_id,endpoint_label,enabled,connected,
+                       integrity_blocked,last_heartbeat_at,last_slot)
+                       VALUES($1,$1,TRUE,TRUE,FALSE,$2,101)
+                       ON CONFLICT(provider_id) DO UPDATE SET enabled=TRUE,connected=TRUE,
+                         integrity_blocked=FALSE,last_heartbeat_at=EXCLUDED.last_heartbeat_at,
+                         last_slot=EXCLUDED.last_slot""",
+                    provider_id, now,
+                )
+                await conn.execute(
+                    """INSERT INTO collector_decoded_event_sources
+                       (signature,slot,event_index,program_id,provider_id,instruction_name,
+                        relation,actor_wallet,mint,decoder_version,observed_at,received_at,account_map)
+                       VALUES($1,101,0,$2,$3,'buy','bought',$4,$5,'test-decoder',$6,$6,'{}'::jsonb)
+                       ON CONFLICT(provider_id,signature,event_index,program_id) DO NOTHING""",
+                    signature, PROGRAM, provider_id, WALLET, MINT, now,
+                )
+        response = await self.client.get("/v1/strategy/telemetry", headers=headers)
+        self.assertEqual(response.status, 200)
+        result = await response.json()
+        feed_by_id = {item["provider_id"]: item for item in result["feed_health"]}
+        self.assertTrue(feed_by_id["integration-provider"]["connected"])
+        self.assertEqual(feed_by_id["integration-provider"]["event_stream_status"], "fresh")
+        self.assertGreaterEqual(feed_by_id["integration-provider"]["decoded_events_5m"], 1)
+        self.assertGreaterEqual(result["provider_agreement"]["dual_provider_event_keys"], 1)
+        self.assertIn(result["provider_agreement"]["status"], {"partial", "quorum"})
+
     async def test_market_flow_endpoint_is_scoped_and_excludes_incomplete_amounts(self):
         _, paired = await self.pair_device()
         headers = {"Authorization": "Bearer " + paired["access_token"]}
@@ -433,7 +467,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await conn.execute(
                 """INSERT INTO collector_pairing_codes(id,code_hash,scopes,expires_at)
                    VALUES($1,$2,$3,now()+interval '10 minutes')""",
-                uuid.uuid4(), hash_secret(code), ["graph:read", "lab:read", "lab:write", "wallet:read", "market:read"],
+                uuid.uuid4(), hash_secret(code), ["graph:read", "lab:read", "lab:write", "wallet:read", "market:read", "strategy:read"],
             )
         response = await self.client.post(
             "/v1/device/pair", json={"pairing_code": code, "device_id": "integration-device"}
