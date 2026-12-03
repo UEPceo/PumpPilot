@@ -2149,9 +2149,10 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                       sell_out_amount_raw::text,sell_router,sell_route_labels,
                       sell_price_impact_pct::text,sell_fee_bps::text,sell_fee_mint,
                       round_trip_route_return_pct::text,quote_only,transaction_built,
-                      simulated,priority_fee_estimate_lamports,
-                      rent_and_ata_cost_lamports,transfer_fee_complete,
-                      execution_ready,missing
+                      simulated,signature_fee_lamports,priority_fee_estimate_lamports,
+                      rent_and_ata_cost_lamports,network_fee_total_lamports,
+                      network_fees_complete,buy_network_fees,sell_network_fees,
+                      transfer_fee_complete,execution_ready,missing
                FROM collector_jupiter_route_quotes
                WHERE mint=$1 ORDER BY observed_at DESC,quote_id DESC LIMIT 1""", mint,
         )
@@ -2416,8 +2417,13 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             "quote_only": bool(route_quote["quote_only"]),
             "transaction_built": bool(route_quote["transaction_built"]),
             "simulated": bool(route_quote["simulated"]),
+            "signature_fee_lamports": route_quote["signature_fee_lamports"],
             "priority_fee_estimate_lamports": route_quote["priority_fee_estimate_lamports"],
             "rent_and_ata_cost_lamports": route_quote["rent_and_ata_cost_lamports"],
+            "network_fee_total_lamports": route_quote["network_fee_total_lamports"],
+            "network_fees_complete": bool(route_quote["network_fees_complete"]),
+            "buy_network_fees": _json_value(route_quote["buy_network_fees"]),
+            "sell_network_fees": _json_value(route_quote["sell_network_fees"]),
             "transfer_fee_complete": bool(route_quote["transfer_fee_complete"]),
             "execution_ready": bool(route_quote["execution_ready"]),
             "missing": _json_value(route_quote["missing"]),
