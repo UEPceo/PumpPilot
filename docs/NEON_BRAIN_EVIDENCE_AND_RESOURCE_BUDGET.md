@@ -49,6 +49,6 @@ The Neon Free plan currently documents 100 CU-hours and 1 GB Postgres storage pe
 
 The bot wallet is the dedicated Turnkey wallet, separate from the user's personal wallet. Neon stores only public wallet identity and public transaction evidence. It must never store a recovery phrase, raw private key, wallet authorization token or Turnkey API private key.
 
-Deposits are made by sending SOL to the verified Turnkey public address. The UI displays the address only after Turnkey preflight confirms the configured key/account. The SOL balance is shown only after dual-RPC agreement.
+The UI displays the verified Turnkey public address only after preflight confirms the configured key/account, and shows SOL balance only after dual-RPC agreement. Funding is explicitly not recommended or enabled until the audited withdrawal path is implemented and tested; otherwise funds could be stranded in the bot wallet.
 
 Withdrawal UI is present but disabled. The repository currently has no audited withdrawal transaction builder, signing endpoint, instruction allowlist, simulation, idempotent broadcast or dual-provider settlement reconciliation. Do not enable withdrawal or LIVE trading until those components and the user-approved limits are implemented and tested.
