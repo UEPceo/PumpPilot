@@ -43,10 +43,10 @@ pub fn apply_paper_portfolio_allocation(
     let weight = paper_allocation_fraction(portfolio, family_key);
     let report_authorized = report.map(|item| {
         item.gates_passed
-            && matches!(item.decision,
+            && matches!(&item.decision,
                 crate::portfolio_allocator::AllocationDecision::Allow { fraction }
-                if fraction.is_finite() && fraction > 0.0
-                    && (fraction - item.weight).abs() <= 1e-12)
+                if fraction.is_finite() && *fraction > 0.0
+                    && (*fraction - item.weight).abs() <= 1e-12)
     }).unwrap_or(false);
     let book_valid = portfolio.cash_reserve_fraction.is_finite()
         && portfolio.cash_reserve_fraction >= MIN_CASH_RESERVE
