@@ -27,7 +27,8 @@ pub fn allocate_paper_portfolio(
 
 /// Apply the allocator's equity fraction at the PAPER strategy boundary.
 /// A missing family, failed gate, frozen portfolio, invalid equity, or invalid
-/// requested size blocks the candidate; this pub fn apply_paper_portfolio_allocation(
+/// requested size blocks the candidate; this helper has no LIVE execution path.
+pub fn apply_paper_portfolio_allocation(
     mut decision: StrategyDecision,
     portfolio: &PortfolioState,
     family_key: &str,
