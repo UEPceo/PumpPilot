@@ -29,6 +29,8 @@ pub struct PaperOpenRequest {
 pub struct PaperCloseRequest {
     pub idempotency_key: String,
     pub position_id: String,
+    /// Explicit exit intent. None remains unknown; callers must never infer it from PnL.
+    pub exit_reason: Option<PaperExitReason>,
     pub exit_quote_price: f64,
     pub quote_age_ms: u64,
     pub quote_fresh: bool,
@@ -36,6 +38,35 @@ pub struct PaperCloseRequest {
     pub close_fraction: f64,
     pub fee_fraction: f64,
     pub slippage_fraction: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaperExitReason {
+    StopLoss,
+    TakeProfit,
+    TrailingStop,
+    TimeStop,
+    SignalReversal,
+    LiquidityRisk,
+    RiskLimit,
+    Manual,
+    Unknown,
+}
+
+impl PaperExitReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StopLoss => "stop_loss",
+            Self::TakeProfit => "take_profit",
+            Self::TrailingStop => "trailing_stop",
+            Self::TimeStop => "time_stop",
+            Self::SignalReversal => "signal_reversal",
+            Self::LiquidityRisk => "liquidity_risk",
+            Self::RiskLimit => "risk_limit",
+            Self::Manual => "manual",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -686,7 +717,7 @@ impl PaperBook {
         if basis_points == 0 { return Err("no_reduction_requested"); }
         let request = PaperCloseRequest {
             idempotency_key: idempotency_key.clone(), position_id: position_id.to_string(),
-            exit_quote_price, quote_age_ms, quote_fresh,
+            exit_reason: None, exit_quote_price, quote_age_ms, quote_fresh,
             close_fraction: basis_points as f64 / 10_000.0,
             fee_fraction, slippage_fraction,
         };
@@ -789,7 +820,7 @@ pub fn run_portfolio_lab_smoke() -> bool {
         && s.available_after_reserve_sol >= 0.0) { return false; }
     let exit = PaperCloseRequest {
         idempotency_key: "portfolio-lab-a-exit".into(),
-        position_id: first.position_id.clone(), exit_quote_price: 2.2,
+        position_id: first.position_id.clone(), exit_reason: None, exit_quote_price: 2.2,
         quote_age_ms: 100, quote_fresh: true, close_fraction: 1.0,
         fee_fraction: 0.001, slippage_fraction: 0.01,
     };
@@ -827,7 +858,7 @@ pub fn run_lab_smoke() -> bool {
     let entry = match book.open(open) { Ok(v) => v, Err(_) => return false };
     let exit = PaperCloseRequest {
         idempotency_key: "lab-paper-exit".into(), position_id: entry.position_id.clone(),
-        exit_quote_price: 2.2, quote_age_ms: 100, quote_fresh: true,
+        exit_reason: None, exit_quote_price: 2.2, quote_age_ms: 100, quote_fresh: true,
         close_fraction: 1.0, fee_fraction: 0.001, slippage_fraction: 0.01,
     };
     match book.close(exit) {
@@ -870,7 +901,7 @@ mod tests {
         let mut req = open_request(); req.idempotency_key = "old-entry".into();
         assert_eq!(book.open(req), Err("recovered_idempotency_key_requires_ledger_replay"));
         let close = PaperCloseRequest { idempotency_key: "old-exit".into(),
-            position_id: "restored-1".into(), exit_quote_price: 2.0, quote_age_ms: 10,
+            position_id: "restored-1".into(), exit_reason: None, exit_quote_price: 2.0, quote_age_ms: 10,
             quote_fresh: true, close_fraction: 1.0, fee_fraction: 0.001, slippage_fraction: 0.0 };
         assert_eq!(book.close(close), Err("recovered_idempotency_key_requires_ledger_replay"));
     }
@@ -1031,7 +1062,7 @@ mod tests {
     }
     #[test] fn partial_exit_realizes_net_pnl_and_keeps_remaining_cost_basis() {
         let mut b=PaperBook::default();b.open(open_request()).unwrap();
-        let r=PaperCloseRequest{idempotency_key:"exit-half".into(),position_id:"mint-A-entry-1".into(),
+        let r=PaperCloseRequest{idempotency_key:"exit-half".into(),position_id:"mint-A-entry-1".into(),exit_reason:None,
             exit_quote_price:2.5,quote_age_ms:300,quote_fresh:true,close_fraction:0.5,
             fee_fraction:0.001,slippage_fraction:0.01};
         let f=b.close(r).unwrap();assert!(f.partial);assert!(f.realized_net_pnl_sol>0.0);
@@ -1048,7 +1079,7 @@ mod tests {
     }
     #[test] fn full_exit_closes_position() {
         let mut b=PaperBook::default();b.open(open_request()).unwrap();
-        let r=PaperCloseRequest{idempotency_key:"exit-all".into(),position_id:"mint-A-entry-1".into(),
+        let r=PaperCloseRequest{idempotency_key:"exit-all".into(),position_id:"mint-A-entry-1".into(),exit_reason:None,
             exit_quote_price:1.5,quote_age_ms:300,quote_fresh:true,close_fraction:1.0,
             fee_fraction:0.001,slippage_fraction:0.01};
         let f=b.close(r).unwrap();assert_eq!(f.remaining_token_quantity,0.0);
