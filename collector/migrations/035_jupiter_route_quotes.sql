@@ -1,0 +1,35 @@
+-- Size-specific, quote-only Jupiter route observations. Never execution-ready.
+CREATE TABLE IF NOT EXISTS collector_jupiter_route_quotes (
+  quote_id BIGSERIAL PRIMARY KEY,
+  mint TEXT NOT NULL REFERENCES token_launches(mint),
+  quote_provider TEXT NOT NULL CHECK (quote_provider='jupiter_swap_v2_order'),
+  observed_at TIMESTAMPTZ NOT NULL,
+  quote_size_lamports BIGINT NOT NULL CHECK (quote_size_lamports > 0),
+  buy_in_amount_raw NUMERIC(40,0) NOT NULL,
+  buy_out_amount_raw NUMERIC(40,0) NOT NULL,
+  buy_router TEXT NOT NULL,
+  buy_route_labels JSONB NOT NULL,
+  buy_price_impact_pct NUMERIC(12,8),
+  buy_fee_bps NUMERIC(10,4),
+  buy_fee_mint TEXT,
+  buy_platform_fee JSONB,
+  sell_in_amount_raw NUMERIC(40,0) NOT NULL,
+  sell_out_amount_raw NUMERIC(40,0) NOT NULL,
+  sell_router TEXT NOT NULL,
+  sell_route_labels JSONB NOT NULL,
+  sell_price_impact_pct NUMERIC(12,8),
+  sell_fee_bps NUMERIC(10,4),
+  sell_fee_mint TEXT,
+  sell_platform_fee JSONB,
+  round_trip_route_return_pct NUMERIC(20,10) NOT NULL,
+  quote_only BOOLEAN NOT NULL DEFAULT TRUE CHECK (quote_only),
+  transaction_built BOOLEAN NOT NULL DEFAULT FALSE CHECK (NOT transaction_built),
+  simulated BOOLEAN NOT NULL DEFAULT FALSE CHECK (NOT simulated),
+  priority_fee_estimate_lamports BIGINT,
+  rent_and_ata_cost_lamports BIGINT,
+  transfer_fee_complete BOOLEAN NOT NULL DEFAULT FALSE,
+  execution_ready BOOLEAN NOT NULL DEFAULT FALSE CHECK (NOT execution_ready),
+  missing JSONB NOT NULL DEFAULT '[]'::jsonb
+);
+CREATE INDEX IF NOT EXISTS collector_jupiter_route_quotes_latest_idx
+  ON collector_jupiter_route_quotes(mint,observed_at DESC,quote_id DESC);
