@@ -99,6 +99,30 @@ def _decode_signed_transaction(result: dict[str, Any], unsigned: VersionedTransa
     return signed
 
 
+async def _ensure_devnet_fee_balance(
+    rpc: SolanaDevnetRpc, public_key: str, balance_lamports: int, required_lamports: int,
+) -> int:
+    """Top up only the disposable Devnet wallet with faucet SOL when needed."""
+    if balance_lamports >= required_lamports:
+        return balance_lamports
+    # Devnet faucet tokens have no Mainnet value. Request a bounded 0.02 SOL once;
+    # the test never exports keys or transfers funds from another wallet.
+    airdrop_signature = await rpc.call(
+        "requestAirdrop",
+        [public_key, 20_000_000, {"commitment": "confirmed"}],
+    )
+    if not isinstance(airdrop_signature, str) or not airdrop_signature:
+        raise DevnetSmokeError("devnet_faucet_signature_missing")
+    await _confirm_finalized(rpc, airdrop_signature)
+    updated = await rpc.call(
+        "getBalance", [public_key, {"commitment": "finalized"}],
+    )
+    updated_balance = (updated or {}).get("value")
+    if not isinstance(updated_balance, int) or updated_balance < required_lamports:
+        raise DevnetSmokeError("devnet_airdrop_insufficient_balance")
+    return updated_balance
+
+
 async def _confirm_finalized(rpc: SolanaDevnetRpc, signature: str) -> dict[str, Any]:
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
@@ -182,8 +206,9 @@ async def run_turnkey_devnet_smoke(expected_account_id: str, expected_public_key
         fee_quote = (fee_response or {}).get("value")
         if not isinstance(fee_quote, int) or fee_quote <= 0:
             raise DevnetSmokeError("devnet_transaction_fee_unavailable")
-        if balance_before < fee_quote + 10_000:
-            raise DevnetSmokeError("turnkey_devnet_wallet_needs_devnet_sol_for_fee")
+        balance_before = await _ensure_devnet_fee_balance(
+            rpc, expected_public_key, balance_before, fee_quote + 10_000,
+        )
 
         signed_result = await sign_devnet_transaction(
             unsigned_b64,

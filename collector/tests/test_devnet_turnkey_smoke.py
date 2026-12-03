@@ -12,8 +12,41 @@ from collector.devnet_turnkey_smoke import (
     DevnetSmokeError,
     _build_unsigned_memo_transaction,
     _decode_signed_transaction,
+    _ensure_devnet_fee_balance,
     _validate_transaction_result,
 )
+
+
+class DevnetFaucetFundingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_requests_only_bounded_devnet_faucet_funding_when_balance_is_low(self):
+        class FakeRpc:
+            def __init__(self):
+                self.calls = []
+            async def call(self, method, params):
+                self.calls.append((method, params))
+                if method == "requestAirdrop":
+                    return "devnet-airdrop-signature"
+                if method == "getSignatureStatuses":
+                    return {"value": [{"err": None, "confirmationStatus": "finalized"}]}
+                if method == "getBalance":
+                    return {"value": 20_000_000}
+                raise AssertionError(f"unexpected_rpc_method:{method}")
+
+        rpc = FakeRpc()
+        balance = await _ensure_devnet_fee_balance(rpc, "11111111111111111111111111111111", 0, 15_000)
+        self.assertEqual(balance, 20_000_000)
+        self.assertEqual(rpc.calls[0][0], "requestAirdrop")
+        self.assertEqual(rpc.calls[0][1][1], 20_000_000)
+        self.assertIn(("getSignatureStatuses", [["devnet-airdrop-signature"], {"searchTransactionHistory": True}]), rpc.calls)
+
+    async def test_does_not_request_faucet_when_wallet_is_already_funded(self):
+        class FakeRpc:
+            async def call(self, method, params):
+                raise AssertionError("faucet_or_rpc_must_not_be_called_when_funded")
+        balance = await _ensure_devnet_fee_balance(
+            FakeRpc(), "11111111111111111111111111111111", 50_000, 15_000,
+        )
+        self.assertEqual(balance, 50_000)
 
 
 class DevnetTurnkeySmokeTests(unittest.TestCase):
