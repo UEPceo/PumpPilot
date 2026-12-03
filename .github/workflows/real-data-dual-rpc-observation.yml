@@ -40,7 +40,6 @@ jobs:
       LOG_LEVEL: INFO
       COLLECTOR_MAX_HTTP_CONCURRENCY: "2"
       COLLECTOR_MAX_PENDING_DECODE: "200"
-      COLLECTOR_RUN_SECONDS: ${{ fromJSON(inputs.observation_minutes || '3') * 60 }}
       COLLECTOR_SHUTDOWN_GRACE_SECONDS: "10"
     steps:
       - uses: actions/checkout@v4
@@ -80,7 +79,15 @@ jobs:
       - name: Run real on-chain observation window
         shell: bash
         run: |
-          set -o pipefail
+          set -euo pipefail
+          minutes="${{ inputs.observation_minutes }}"
+          if [ -z "$minutes" ]; then minutes=3; fi
+          if ! [[ "$minutes" =~ ^[1-8]$ ]]; then
+            echo "::error::observation_minutes must be an integer from 1 to 8."
+            exit 1
+          fi
+          export COLLECTOR_RUN_SECONDS=$((minutes * 60))
+          echo "Starting read-only dual-provider collection for $minutes minute(s)."
           python -m collector.worker 2>&1 | tee collector-observation.log
           echo "Collector completed its bounded observation window and graceful shutdown."
       - name: Verify provider registration and persisted observations
