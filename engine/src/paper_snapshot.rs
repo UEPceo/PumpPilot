@@ -789,6 +789,26 @@ mod tests {
     use super::*;
     const SNAPSHOT: &str = r#"{"account":{"account_mode":"validated","paused":false,"entries_frozen":true},"positions":[{"position_id":"p-1","mint":"mint-1","position_mode":"validated","status":"open","remaining_token_quantity":"1.25","remaining_cost_basis_sol":"0.2","realized_net_pnl_sol":"-0.01","requested_reduction_bps":2500,"exit_review_required":true}],"seen_idempotency_keys":["entry-1","exit-1"],"reconciliation":"passed","source":"postgresql_fill_ledger"}"#;
 
+    #[test]
+    fn parses_fresh_exact_quantity_paper_exit_quote_and_rejects_mismatch() {
+        let body = r#"{"mint":"So11111111111111111111111111111111111111112",
+            "token_amount_raw":"2000000000","token_decimals":9,
+            "token_decimals_verified":true,"transfer_fee_complete":true,
+            "age_ms":100,"network_fees_complete":true,"quote_only":true,
+            "transaction_built":false,"simulated":false,"execution_ready":false,
+            "indicative_only":true,
+            "sell":{"in_amount":"2000000000","out_amount":"102000000",
+                "router":"jupiter","price_impact_pct":0.2,
+                "signature_fee_lamports":5000,"priority_fee_lamports":1000,
+                "rent_fee_lamports":0}}"#;
+        let quote = parse_jupiter_position_exit_quote(body).unwrap();
+        assert_eq!(quote.token_amount_raw, 2_000_000_000);
+        assert_eq!(quote.out_amount_lamports, 102_000_000);
+        assert!(quote.transfer_fee_complete);
+        let mismatch = body.replace("\"in_amount\":\"2000000000\"", "\"in_amount\":\"1000000000\"");
+        assert!(parse_jupiter_position_exit_quote(&mismatch).is_err());
+    }
+
     #[test] fn parses_reconciled_snapshot_and_negative_pnl() {
         let s = parse_recovery_snapshot(SNAPSHOT).unwrap();
         assert_eq!(s.positions.len(), 1);
