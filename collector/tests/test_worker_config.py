@@ -29,8 +29,10 @@ class FakeResponse:
 class FakeSession:
     def __init__(self, responses):
         self.responses = iter(responses)
+        self.requests = []
 
     def post(self, *args, **kwargs):
+        self.requests.append(kwargs.get("json", {}))
         return next(self.responses)
 
 
@@ -97,6 +99,9 @@ class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
         with patch("collector.worker.asyncio.sleep", new=AsyncMock()):
             result = await fetch_transaction(session, provider, "signature")
         self.assertEqual(result, {"slot": 123})
+        self.assertEqual(
+            session.requests[-1]["params"][1]["maxSupportedTransactionVersion"], 1,
+        )
 
     async def test_null_result_is_reported_as_unindexed_and_returns_none(self):
         provider = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
