@@ -1060,6 +1060,17 @@ mod tests {
         let mut b=PaperBook::default();let mut r=open_request();r.decision.action=EntryAction::Watch;
         assert_eq!(b.open(r),Err("strategy_did_not_authorize_paper_entry"));
     }
+    #[test] fn exit_reason_wire_vocabulary_matches_collector_contract() {
+        assert_eq!(PaperExitReason::StopLoss.as_str(), "stop_loss");
+        assert_eq!(PaperExitReason::TakeProfit.as_str(), "take_profit");
+        assert_eq!(PaperExitReason::TrailingStop.as_str(), "trailing_stop");
+        assert_eq!(PaperExitReason::TimeStop.as_str(), "time_stop");
+        assert_eq!(PaperExitReason::SignalReversal.as_str(), "signal_reversal");
+        assert_eq!(PaperExitReason::LiquidityRisk.as_str(), "liquidity_risk");
+        assert_eq!(PaperExitReason::RiskLimit.as_str(), "risk_limit");
+        assert_eq!(PaperExitReason::Manual.as_str(), "manual");
+        assert_eq!(PaperExitReason::Unknown.as_str(), "unknown");
+    }
     #[test] fn partial_exit_realizes_net_pnl_and_keeps_remaining_cost_basis() {
         let mut b=PaperBook::default();b.open(open_request()).unwrap();
         let r=PaperCloseRequest{idempotency_key:"exit-half".into(),position_id:"mint-A-entry-1".into(),exit_reason:None,
