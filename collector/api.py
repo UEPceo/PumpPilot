@@ -2213,14 +2213,27 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         int((b["candle_opened_at"] - a["candle_opened_at"]).total_seconds())
         for a, b in zip(ordered_candles, ordered_candles[1:])
     ]
+    candle_providers = sorted({
+        row["provider"] for row in ordered_candles
+        if isinstance(row["provider"], str) and row["provider"].strip()
+    })
+    candle_provider_consistent = (
+        len(candle_providers) == 1
+        and all(row["provider"] == candle_providers[0] for row in ordered_candles)
+    )
+    candle_history_complete = (
+        len(ordered_candles) >= 35 and all(gap == 60 for gap in candle_gaps)
+        and candle_provider_consistent
+    )
     components["ohlcv_history"] = {
-        "status": "partial" if len(ordered_candles) < 35 or any(gap != 60 for gap in candle_gaps) else "available",
+        "status": "available" if candle_history_complete else "partial",
         "source": "collector_ohlcv_candles",
         "observed_at_ms": candle_latest_ms,
         "field_path": "ohlcv_history",
         "data": {
             "timeframe_seconds": 60,
-            "provider": "geckoterminal",
+            "provider_ids": candle_providers,
+            "provider_consistent": candle_provider_consistent,
             "pair_address": ordered_candles[-1]["pair_address"] if ordered_candles else None,
             "count": len(ordered_candles),
             "max_gap_seconds": max(candle_gaps, default=0),
@@ -2228,12 +2241,15 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "opened_at_ms": int(row["candle_opened_at"].timestamp() * 1000),
                 "open": row["open_usd"], "high": row["high_usd"],
                 "low": row["low_usd"], "close": row["close_usd"],
-                "volume": row["volume_usd"],
+                "volume": row["volume_usd"], "provider": row["provider"],
+                "fetched_at_ms": int(row["fetched_at"].timestamp() * 1000),
             } for row in ordered_candles],
         },
         "missing_reason": (
+            "mixed_or_missing_candle_provider_provenance"
+            if not candle_provider_consistent else
             "insufficient_or_gapped_closed_candles"
-            if len(ordered_candles) < 35 or any(gap != 60 for gap in candle_gaps) else None
+            if not candle_history_complete else None
         ),
     }
 
