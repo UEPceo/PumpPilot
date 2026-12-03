@@ -36,6 +36,15 @@ def _json_time(value):
     return value.isoformat() if value is not None else None
 
 
+def _json_value(value):
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except (ValueError, TypeError):
+            return value
+    return value
+
+
 async def _body(request: web.Request) -> dict:
     try:
         value = await request.json()
@@ -2393,13 +2402,13 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             "quote_size_sol": str(Decimal(route_quote["quote_size_lamports"]) / Decimal(1_000_000_000)),
             "buy_out_amount_raw": route_quote["buy_out_amount_raw"],
             "buy_router": route_quote["buy_router"],
-            "buy_route_labels": route_quote["buy_route_labels"],
+            "buy_route_labels": _json_value(route_quote["buy_route_labels"]),
             "buy_price_impact_pct": route_quote["buy_price_impact_pct"],
             "buy_fee_bps": route_quote["buy_fee_bps"],
             "buy_fee_mint": route_quote["buy_fee_mint"],
             "sell_out_amount_lamports": route_quote["sell_out_amount_raw"],
             "sell_router": route_quote["sell_router"],
-            "sell_route_labels": route_quote["sell_route_labels"],
+            "sell_route_labels": _json_value(route_quote["sell_route_labels"]),
             "sell_price_impact_pct": route_quote["sell_price_impact_pct"],
             "sell_fee_bps": route_quote["sell_fee_bps"],
             "sell_fee_mint": route_quote["sell_fee_mint"],
@@ -2411,7 +2420,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             "rent_and_ata_cost_lamports": route_quote["rent_and_ata_cost_lamports"],
             "transfer_fee_complete": bool(route_quote["transfer_fee_complete"]),
             "execution_ready": bool(route_quote["execution_ready"]),
-            "missing": route_quote["missing"],
+            "missing": _json_value(route_quote["missing"]),
             "scope": "jupiter_route_quote_not_simulated_or_fill_guarantee",
         }
     components["execution_readiness"] = {
