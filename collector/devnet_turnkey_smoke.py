@@ -124,20 +124,22 @@ def _validate_transaction_result(info: dict[str, Any], fee_quote: int, signature
         raise DevnetSmokeError("devnet_actual_fee_mismatch")
     pre = meta.get("preBalances")
     post = meta.get("postBalances")
-    if not isinstance(pre, list) or not isinstance(post, list) or len(pre) != 1 or len(post) != 1:
-        raise DevnetSmokeError("devnet_memo_balance_reconciliation_invalid")
-    if pre[0] - post[0] != actual_fee:
-        raise DevnetSmokeError("devnet_payer_balance_delta_mismatch")
     message = transaction.get("message") or {}
     account_keys = message.get("accountKeys")
     signatures = transaction.get("signatures")
     if not isinstance(account_keys, list) or not account_keys:
         raise DevnetSmokeError("devnet_transaction_account_keys_missing")
+    if not isinstance(pre, list) or not isinstance(post, list) or len(pre) != len(account_keys) or len(post) != len(account_keys):
+        raise DevnetSmokeError("devnet_memo_balance_reconciliation_invalid")
     payer = account_keys[0].get("pubkey") if isinstance(account_keys[0], dict) else account_keys[0]
     if payer != expected_public_key:
         raise DevnetSmokeError("devnet_transaction_payer_binding_mismatch")
     if not isinstance(signatures, list) or not signatures or signatures[0] != signature:
         raise DevnetSmokeError("devnet_transaction_signature_reconciliation_mismatch")
+    if pre[0] - post[0] != actual_fee:
+        raise DevnetSmokeError("devnet_payer_balance_delta_mismatch")
+    if any(before != after for before, after in zip(pre[1:], post[1:])):
+        raise DevnetSmokeError("devnet_non_payer_balance_changed")
     return actual_fee
 
 
