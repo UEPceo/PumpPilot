@@ -1,10 +1,8 @@
-"""Devnet-only wallet round-trip funded manually from Phantom.
+"""Devnet-only fee-payer smoke test funded manually from Phantom.
 
-A fresh fee-payer keypair is generated inside the GitHub Actions runner.
-Only its public address is printed. The private key remains in process memory
-and is discarded when the job ends. The workflow waits for a small Devnet SOL
-transfer from the user, then signs a 1,000-lamport System Program transfer to
-a second ephemeral receiver and verifies the confirmed balance delta.
+A fresh fee-payer keypair is generated in runner memory. It signs one transfer
+that returns the funded balance minus the measured network fee to the user's
+configured Phantom address. The ephemeral key is then discarded.
 """
 from __future__ import annotations
 
@@ -65,7 +63,8 @@ def _publish_funding_address(address: str) -> None:
         f"**Network:** Solana Devnet (not Mainnet)\n\n"
         f"**Address:** `{address}`\n\n"
         "**Action:** In Phantom, switch to Devnet and send **0.01 Devnet SOL** "
-        "to this address within 20 minutes. The workflow will continue automatically.\n\n"
+        "to this address within 20 minutes. The workflow pays the network fee and "
+        "returns the remaining balance to your configured Phantom address.\n\n"
         "The private key is generated only in this runner process, is never printed "
         "or uploaded, and is discarded when the job ends."
     )
@@ -91,6 +90,7 @@ def _publish_funding_address(address: str) -> None:
         f"**Expires:** approximately {expires_at} (20-minute funding window)\n\n"
         f"**Workflow:** {run_url}\n\n"
         "Send only 0.01 Devnet SOL, and only while this exact run is still waiting. "
+        "The workflow returns the balance minus the measured fee to the configured Phantom address. "
         "Never send Mainnet SOL. The private key remains only in runner memory and is not published."
     )
     request = urllib.request.Request(
