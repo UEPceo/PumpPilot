@@ -1,46 +1,30 @@
-# Solana Devnet Proof-of-Work wallet-cycle test
+# Solana Devnet wallet-cycle test (Phantom-funded, ephemeral keys)
 
-This workflow uses the Solana Foundation-documented `devnet-pow` faucet, then sends a 1,000-lamport System Program transfer and verifies its confirmed receiver balance delta.
+This workflow avoids exporting Phantom credentials and avoids storing any wallet private key in GitHub.
 
-## One-time test-wallet setup
+## How it works
 
-The Proof-of-Work faucet pays the fee-payer wallet, but its transaction itself requires a small amount of Devnet SOL for transaction fees. Therefore, create a **dedicated disposable Devnet-only fee-payer wallet**, fund it once with a small Devnet faucet amount (at least 0.0001 SOL), and store its Solana CLI keypair JSON as a GitHub Actions secret.
+1. Start the workflow manually with `confirm_devnet=true`.
+2. The runner verifies the Solana Devnet genesis hash.
+3. It generates a fresh fee-payer keypair and a fresh receiver keypair in process memory.
+4. It prints only the fee-payer public address in the Actions log and job summary.
+5. Send **0.01 Devnet SOL** from Phantom to that address within 20 minutes. Make sure Phantom is switched to **Devnet**, not Mainnet.
+6. The workflow detects the confirmed balance, signs a 1,000-lamport System Program transfer to the ephemeral receiver, confirms it, and checks the exact receiver balance delta.
 
-The secret must contain the private keypair corresponding exactly to this already-funded public address:\n\n`6tdpXFYyeNCjNhrpkPZkYhGupU6uSiDAJigZRhiSG4tk`\n\nThe workflow checks this match before making any network request. A different keypair is rejected. The secret must be named:
+## Security properties
 
-`DEVNET_POW_FEE_PAYER_KEYPAIR`
+- No Phantom recovery phrase or private key is requested.
+- No wallet keypair is saved to a file, GitHub secret, artifact, cache, or repository.
+- The ephemeral private key exists only in the workflow process memory and is discarded when the job ends.
+- Only the public address is printed.
+- The RPC endpoint is hardcoded to `https://api.devnet.solana.com` and the Devnet genesis hash is checked before funding is requested.
+- No Mainnet endpoint, wallet, token swap, or trading operation is used.
+- The workflow has a 20-minute funding window. If it expires, rerun it; a new address will be generated. Any SOL sent to an expired run's address is not recoverable by this workflow, so verify that the workflow is still waiting before sending.
 
-Its value must be the **base64 encoding of the JSON byte array** in the Solana keypair file (64 integers) for that exact address. Never use a Mainnet, personal, or Turnkey wallet. Do not paste the keypair into issues, pull requests, workflow inputs, or chat. The workflow writes it only to a permission-restricted temporary file and deletes that file when the process exits.
+## Run
 
-To create the secret value from an existing dedicated Devnet keypair file on a trusted local machine:
+Open **Actions → Solana Devnet wallet-cycle smoke test → Run workflow**, enable `confirm_devnet`, and start it. Open the job summary or the step log named **Generate ephemeral wallet and await Phantom funding** to copy the public address.
 
-```bash
-base64 -w 0 devnet-test-keypair.json
-```
+In Phantom, switch the network to Devnet and send 0.01 SOL to that address. Do not send Mainnet SOL.
 
-On macOS:
-
-```bash
-base64 < devnet-test-keypair.json | tr -d '\\n'
-```
-
-Use a Devnet web faucet manually for this one-time seed only. The Solana faucet page explicitly directs automated agents to the programmatic Proof-of-Work faucet rather than its web UI.
-
-## Workflow
-
-1. Open **Settings → Secrets and variables → Actions** in the repository.
-2. Add `DEVNET_POW_FEE_PAYER_KEYPAIR` as a repository secret.
-3. Open **Actions → Solana Devnet wallet-cycle smoke test → Run workflow**.
-4. Enable `confirm_devnet` and run it.
-
-The workflow installs `devnet-pow`, runs the official difficulty-3 / 0.02-SOL faucet configuration against Devnet, and then signs and broadcasts a 1,000-lamport transfer to a fresh receiver keypair. It verifies confirmation and the exact receiver balance delta.
-
-The workflow uses only `https://api.devnet.solana.com` and verifies the Devnet genesis hash before proceeding. No Helius RPC credential is used. It never imports the PumpPilot/Turnkey wallet, trades tokens, or accesses Mainnet.
-
-## Offline tests
-
-```bash
-python -m unittest collector.tests.test_devnet_wallet_cycle
-```
-
-A successful run proves Devnet PoW faucet access and a basic native SOL transfer. It does not prove Jupiter swaps, Pump.fun program compatibility, Turnkey signing, token-2022 fee handling, or Mainnet readiness.
+A successful run proves only a basic Devnet native-SOL transfer. It does not prove Jupiter swaps, Pump.fun program compatibility, Turnkey signing, token-2022 fee handling, or Mainnet readiness.
