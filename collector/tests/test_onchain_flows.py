@@ -32,6 +32,34 @@ class OnchainFlowsTests(unittest.TestCase):
         self.assertEqual(flow["quote_amount_raw"], 2_000_000_000)
         self.assertEqual(flow["direction"], "inflow_to_token")
 
+    def test_exact_quote_in_instruction_is_attributed_without_wallet_lamport_delta(self):
+        flow = classify_capital_flow_event(
+            "bought", None, 1,
+            {
+                "quote_mint": WSOL,
+                "quote_amount_raw": "125000000",
+                "quote_decimals": 9,
+                "source": "pump_idl_buy_exact_quote_in_v2",
+            },
+        )
+        self.assertEqual(flow["attribution_status"], "single_swap_instruction_quote_exact")
+        self.assertEqual(flow["quote_amount_raw"], 125000000)
+        self.assertEqual(flow["quote_decimals"], 9)
+        self.assertEqual(flow["source_attribution"], "pump_idl_buy_exact_quote_in_v2")
+
+    def test_exact_quote_in_is_rejected_for_ambiguous_or_unknown_quote(self):
+        instruction_quote = {
+            "quote_mint": WSOL, "quote_amount_raw": "125000000",
+            "quote_decimals": 9, "source": "pump_idl_buy_exact_quote_in_v2",
+        }
+        ambiguous = classify_capital_flow_event("bought", None, 2, instruction_quote)
+        unknown = classify_capital_flow_event(
+            "bought", None, 1, {**instruction_quote, "quote_mint": "unknown-mint"},
+        )
+        self.assertEqual(ambiguous["attribution_status"], "ambiguous_transaction_quote")
+        self.assertEqual(unknown["attribution_status"], "missing_quote")
+
+
     def test_multiple_swaps_and_missing_quote_never_create_notional(self):
         balance = {
             "balance_status": "complete", "quote_mint": WSOL,
