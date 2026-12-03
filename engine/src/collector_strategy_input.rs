@@ -37,6 +37,8 @@ pub enum CollectorAdapterError {
     FutureObservation,
     StaleComponent(&'static str),
     MissingComponents(Vec<&'static str>),
+    InvalidJson,
+    InvalidComponentData(&'static str),
 }
 
 fn valid_base58_pubkey(value: &str) -> bool {
@@ -57,6 +59,142 @@ fn provenance_for<'a>(
         return Err(CollectorAdapterError::InvalidProvenance);
     }
     Ok(matching)
+}
+
+
+fn json_u64(value: &serde_json::Value, key: &str) -> Option<u64> {
+    value.get(key)?.as_u64()
+}
+
+fn json_f64(value: &serde_json::Value, key: &str) -> Option<f64> {
+    let field = value.get(key)?;
+    field.as_f64().or_else(|| field.as_str()?.parse::<f64>().ok())
+        .filter(|number| number.is_finite())
+}
+
+fn component_data<'a>(
+    components: &'a serde_json::Value,
+    name: &'static str,
+) -> Result<Option<&'a serde_json::Value>, CollectorAdapterError> {
+    let component = components.get(name)
+        .ok_or(CollectorAdapterError::InvalidComponentData(name))?;
+    if component.get("status").and_then(|v| v.as_str()) == Some("missing") {
+        return Ok(None);
+    }
+    let data = component.get("data")
+        .ok_or(CollectorAdapterError::InvalidComponentData(name))?;
+    if data.is_null() { return Ok(None); }
+    let source = component.get("source").and_then(|v| v.as_str()).unwrap_or("");
+    let observed_at_ms = component.get("observed_at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+    let field_path = component.get("field_path").and_then(|v| v.as_str()).unwrap_or("");
+    if source.is_empty() || observed_at_ms == 0 || field_path != name {
+        return Err(CollectorAdapterError::InvalidComponentData(name));
+    }
+    Ok(Some(data))
+}
+
+/// Decode the collector's versioned JSON response into typed Rust evidence.
+/// Only fields with safe unit/meaning mappings are populated. USD liquidity and volume
+/// are deliberately not mapped into SOL-denominated TokenSnapshot fields. Launch behaviour,
+/// rug/authority risk, executable quote readiness and account risk remain absent until
+/// dedicated, semantically compatible sources are available.
+pub fn decode_collector_strategy_input_json(
+    raw: &[u8],
+    expected_mint: &str,
+) -> Result<CollectorStrategyInputEnvelope, CollectorAdapterError> {
+    let root: serde_json::Value =
+        serde_json::from_slice(raw).map_err(|_| CollectorAdapterError::InvalidJson)?;
+    let schema_version = root.get("schema_version").and_then(|v| v.as_u64())
+        .ok_or(CollectorAdapterError::InvalidJson)? as u16;
+    let mint = root.get("mint").and_then(|v| v.as_str())
+        .ok_or(CollectorAdapterError::InvalidJson)?.to_owned();
+    let generated_at_ms = root.get("generated_at_ms").and_then(|v| v.as_u64())
+        .ok_or(CollectorAdapterError::InvalidJson)?;
+    if mint != expected_mint || !valid_base58_pubkey(expected_mint) {
+        return Err(CollectorAdapterError::InvalidMint);
+    }
+    let components = root.get("components")
+        .ok_or(CollectorAdapterError::InvalidJson)?;
+
+    let snapshot_data = component_data(components, "token_snapshot")?;
+    let snapshot = snapshot_data.map(|data| crate::TokenSnapshot {
+        age_seconds: json_u64(data, "age_seconds").unwrap_or(u64::MAX),
+        liquidity_sol: None,
+        market_cap_sol: None,
+        mint_authority_active: data.get("mint_authority_active").and_then(|v| v.as_bool()),
+        freeze_authority_active: data.get("freeze_authority_active").and_then(|v| v.as_bool()),
+        top10_holder_pct: json_f64(data, "top10_holder_pct"),
+        creator_rug_rate: json_f64(data, "creator_rug_rate"),
+        buy_sell_ratio: None,
+        volume_5m_sol: None,
+        volume_1h_sol: None,
+        source_lag_ms: json_u64(data, "source_lag_ms").unwrap_or(u64::MAX),
+    });
+
+    let graph_data = component_data(components, "onchain_graph")?;
+    let onchain_graph = graph_data.map(|data| crate::strategy::OnchainGraphEvidence {
+        edge_count: json_u64(data, "edge_count").unwrap_or(0),
+        connected_wallets: json_u64(data, "connected_wallets").unwrap_or(0),
+        event_count: json_u64(data, "event_count").unwrap_or(0),
+        evidence_count: json_u64(data, "evidence_count").unwrap_or(0),
+        provider_confirmed_evidence_count: json_u64(data, "provider_confirmed_evidence_count").unwrap_or(0),
+        provider_agreement_coverage_pct: json_f64(data, "provider_agreement_coverage_pct"),
+        relation_types: json_u64(data, "relation_types").unwrap_or(0),
+        latest_event_age_ms: json_u64(data, "latest_event_age_ms"),
+    });
+
+    let candle_data = component_data(components, "ohlcv_history")?;
+    let candles = if let Some(data) = candle_data {
+        let rows = data.get("candles").and_then(|v| v.as_array())
+            .ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?;
+        let mut decoded = Vec::with_capacity(rows.len());
+        for row in rows {
+            let candle = crate::market::Candle {
+                open: json_f64(row, "open").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
+                high: json_f64(row, "high").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
+                low: json_f64(row, "low").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
+                close: json_f64(row, "close").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
+                volume: json_f64(row, "volume").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
+            };
+            if !candle.is_valid() {
+                return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history"));
+            }
+            decoded.push(candle);
+        }
+        Some(decoded)
+    } else {
+        None
+    };
+
+    let mut provenance = Vec::new();
+    for name in ["token_snapshot", "onchain_graph", "ohlcv_history"] {
+        let component = components.get(name)
+            .ok_or(CollectorAdapterError::InvalidComponentData(name))?;
+        if component.get("data").is_some_and(|v| !v.is_null()) {
+            provenance.push(EvidenceProvenance {
+                source: component.get("source").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                observed_at_ms: component.get("observed_at_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+                field_path: component.get("field_path").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+            });
+        }
+    }
+
+    Ok(CollectorStrategyInputEnvelope {
+        schema_version,
+        mint,
+        generated_at_ms,
+        parts: StrategyInputParts {
+            snapshot,
+            onchain_graph,
+            behaviour: None,
+            rugpull: None,
+            candles,
+            execution: None,
+            account: None,
+            strategy_cohort: None,
+        },
+        provenance,
+    })
 }
 
 /// Validate a decoded collector envelope and assemble the only supported StrategyInputBuild.
@@ -156,6 +294,43 @@ mod tests {
                 field_path: (*name).into(),
             }).collect(),
         }
+    }
+
+
+    #[test]
+    fn json_decoder_preserves_missing_components_and_maps_only_safe_units() {
+        let json = br#"{
+          "schema_version":1,
+          "mint":"11111111111111111111111111111111",
+          "generated_at_ms":10000,
+          "components":{
+            "token_snapshot":{"status":"partial","source":"dexscreener","observed_at_ms":9990,"field_path":"token_snapshot","data":{"age_seconds":30,"source_lag_ms":10,"liquidity_usd":"1000","volume_m5_usd":"20","mint_authority_active":null}},
+            "onchain_graph":{"status":"partial","source":"wallet_graph","observed_at_ms":9990,"field_path":"onchain_graph","data":{"edge_count":3,"connected_wallets":2,"event_count":4,"evidence_count":4,"provider_confirmed_evidence_count":2,"provider_agreement_coverage_pct":50.0,"relation_types":2,"latest_event_age_ms":10}},
+            "ohlcv_history":{"status":"partial","source":"collector_ohlcv_candles","observed_at_ms":9990,"field_path":"ohlcv_history","data":{"candles":[{"open":"1.0","high":"1.2","low":"0.9","close":"1.1","volume":"5"}]}},
+            "launch_behaviour":{"status":"partial","source":"launch","observed_at_ms":9990,"field_path":"launch_behaviour","data":{}},
+            "token_control_and_ownership_risk":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"token_control_and_ownership_risk","data":null},
+            "execution_readiness":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"execution_readiness","data":null},
+            "account_risk_snapshot":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"account_risk_snapshot","data":null}
+          }
+        }"#;
+        let decoded = decode_collector_strategy_input_json(json, "11111111111111111111111111111111").unwrap();
+        let snapshot = decoded.parts.snapshot.unwrap();
+        assert_eq!(snapshot.liquidity_sol, None);
+        assert_eq!(snapshot.volume_5m_sol, None);
+        assert_eq!(decoded.parts.onchain_graph.unwrap().edge_count, 3);
+        assert_eq!(decoded.parts.candles.unwrap().len(), 1);
+        assert!(decoded.parts.behaviour.is_none());
+        assert!(decoded.parts.execution.is_none());
+        assert!(decoded.parts.account.is_none());
+    }
+
+    #[test]
+    fn json_decoder_rejects_malformed_payload_and_wrong_mint() {
+        assert_eq!(decode_collector_strategy_input_json(b"not-json", "11111111111111111111111111111111").unwrap_err(),
+            CollectorAdapterError::InvalidJson);
+        let payload = br#"{"schema_version":1,"mint":"22222222222222222222222222222222","generated_at_ms":10000,"components":{}}"#;
+        assert_eq!(decode_collector_strategy_input_json(payload, "11111111111111111111111111111111").unwrap_err(),
+            CollectorAdapterError::InvalidMint);
     }
 
     #[test]
