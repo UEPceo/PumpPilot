@@ -27,6 +27,7 @@ jobs:
       COLLECTOR_API_PORT: "8080"
       PAPER_RECONCILE_INTERVAL_SECONDS: "30"
       PAPER_MARKET_CONTEXT_CONCURRENCY: "2"
+      PAPER_CANDIDATE_BATCH_SIZE: "10"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
