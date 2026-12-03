@@ -5,7 +5,7 @@ use pumppilot_engine::paper_execution::PaperBook;
 use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
 use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, decode_collector_strategy_input_json, CollectorAdapterError};
 use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
-use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory};
+use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, assess_jupiter_round_trip_quote};
 use pumppilot_engine::indicator_intelligence::{analyze as analyze_indicators, IndicatorAlignment};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -172,6 +172,10 @@ fn process_candidate_preselection(
         return Err("candidate_queue_authorization_contract_violation".into());
     }
     let candidates = candidate_objects(&body)?;
+    let quote_size_lamports: u64 = env::var("PAPER_QUOTE_SIZE_LAMPORTS")
+        .unwrap_or_else(|_| "100000000".into()).parse()
+        .map_err(|_| "invalid_paper_quote_size_lamports")?;
+    if quote_size_lamports == 0 { return Err("paper_quote_size_must_be_positive".into()); }
     let mut persisted = 0usize;
     for object in candidates {
         let mint = json_field(object, "mint").ok_or("candidate_missing_mint")?;
@@ -212,6 +216,25 @@ fn process_candidate_preselection(
         // only and this candidate observer never creates an order.
         let source_envelope = client.strategy_input_evidence(mint)
             .map_err(|error| format!("strategy_input_evidence_fetch:{error}"))?;
+        // Attach the exact-notional Jupiter round-trip evidence to every candidate.
+        // This is an assessment only: quote_only observations can never authorize fills.
+        let quote_assessment_json = match client.paper_round_trip_quote(mint, quote_size_lamports, 20) {
+            Ok(quote) => match assess_jupiter_round_trip_quote(&quote) {
+                Ok(assessment) => {
+                    let reasons = assessment.reasons.iter()
+                        .map(|reason| format!("\"{}\"", reason)).collect::<Vec<_>>().join(",");
+                    let stressed = assessment.stressed_net_return_pct
+                        .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
+                    format!(
+                        "{{\"status\":\"assessed\",\"quote_id\":{},\"age_ms\":{},\"route_return_pct\":{},\"stressed_net_return_pct\":{},\"entry_eligible\":{},\"reasons\":[{}]}}",
+                        quote.quote_id, quote.age_ms, assessment.route_return_pct,
+                        stressed, assessment.entry_eligible, reasons
+                    )
+                }
+                Err(_) => "{\"status\":\"invalid_quote_contract\",\"entry_eligible\":false}".into(),
+            },
+            Err(_) => "{\"status\":\"quote_unavailable\",\"entry_eligible\":false}".into(),
+        };
         let decoded = decode_collector_strategy_input_json(source_envelope.as_bytes(), mint)
             .map_err(|error| format!("strategy_input_evidence_decode:{error:?}"))?;
         let (adapter_status, decision_json) = match adapt_collector_strategy_input(decoded, mint, now_ms()) {
@@ -314,10 +337,11 @@ fn process_candidate_preselection(
         // EnterPaper/EnterPaperResearch result is an audit intent only here: this worker
         // never calls the paper-entry endpoint and never creates a fill or position.
         let evidence_json = format!(
-            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"entry_authorization_supported\":false,\"paper_entry_submitted\":false}}",
+            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"entry_authorization_supported\":false,\"paper_entry_submitted\":false}}",
             state, score, flow, buyers, sellers, candles,
             age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-            readiness_evidence, adapter_status, source_envelope, missing_evidence, pumpfun_curve_quote
+            readiness_evidence, adapter_status, source_envelope, missing_evidence, pumpfun_curve_quote,
+            quote_assessment_json
         );
         client.record_candidate_strategy_decision(
             account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
