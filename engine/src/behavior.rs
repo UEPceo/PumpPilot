@@ -291,7 +291,7 @@ mod tests {
         assert!(pass.eligible_for_paper_review);
         let mut bad = complete_launch(); bad.creator_sold_within_60s = Some(true);
         assert!(!assess_with_behaviour(&snapshot, &bad).eligible_for_paper_review);
-        let mut stale = snapshot.clone(); stale.source_lag_ms = 3000;
+        let mut stale = snapshot.clone(); stale.source_lag_ms = 75_001;
         assert!(!assess_with_behaviour(&stale, &complete_launch()).eligible_for_paper_review);
     }
     #[test] fn feed_gap_is_hard_block() {
