@@ -8,6 +8,7 @@ import asyncio
 import os
 import json
 from pathlib import Path
+from decimal import Decimal
 from urllib.parse import urlparse
 
 import aiohttp
