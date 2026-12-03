@@ -32,6 +32,10 @@ jobs:
       SOLANA_PROVIDER_B_BEARER_TOKEN: ""
       COLLECTOR_COMMITMENT: confirmed
       LOG_LEVEL: INFO
+      COLLECTOR_MAX_HTTP_CONCURRENCY: "2"
+      COLLECTOR_MAX_PENDING_DECODE: "200"
+      COLLECTOR_RUN_SECONDS: ${{ fromJSON(inputs.observation_minutes) * 60 }}
+      COLLECTOR_SHUTDOWN_GRACE_SECONDS: "10"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -65,15 +69,9 @@ jobs:
       - name: Run real on-chain observation window
         shell: bash
         run: |
-          set +e
-          timeout --signal=INT --kill-after=20s "${{ inputs.observation_minutes }}"m python -m collector.worker 2>&1 | tee collector-observation.log
-          status=${PIPESTATUS[0]}
-          set -e
-          if [ "$status" -ne 124 ] && [ "$status" -ne 130 ]; then
-            echo "::error::Collector exited unexpectedly with status $status"
-            exit "$status"
-          fi
-          echo "Observation window completed."
+          set -o pipefail
+          python -m collector.worker 2>&1 | tee collector-observation.log
+          echo "Collector completed its bounded observation window and graceful shutdown."
       - name: Verify provider registration and persisted observations
         run: |
           python - <<'PY'
