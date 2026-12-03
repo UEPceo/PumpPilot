@@ -519,6 +519,39 @@ mod tests {
     }
 }
 
+fn observation_cycle_limit(minutes: u64, interval_seconds: u64) -> Result<u64, String> {
+    if minutes > 4 { return Err("observation_minutes_must_be_0_to_4".into()); }
+    if !(5..=300).contains(&interval_seconds) {
+        return Err("reconcile_interval_must_be_5_to_300_seconds".into());
+    }
+    if minutes == 0 { return Ok(0); }
+    Ok((minutes * 60 / interval_seconds).max(1))
+}
+
+#[cfg(test)]
+mod bounded_shutdown_tests {
+    use super::observation_cycle_limit;
+
+    #[test]
+    fn zero_minutes_preserves_unbounded_local_mode() {
+        assert_eq!(observation_cycle_limit(0, 30).unwrap(), 0);
+    }
+
+    #[test]
+    fn bounded_windows_map_to_expected_cycle_counts() {
+        assert_eq!(observation_cycle_limit(1, 30).unwrap(), 2);
+        assert_eq!(observation_cycle_limit(2, 30).unwrap(), 4);
+        assert_eq!(observation_cycle_limit(4, 30).unwrap(), 8);
+    }
+
+    #[test]
+    fn invalid_duration_and_interval_fail_closed() {
+        assert!(observation_cycle_limit(5, 30).is_err());
+        assert!(observation_cycle_limit(2, 4).is_err());
+        assert!(observation_cycle_limit(2, 301).is_err());
+    }
+}
+
 fn run() -> Result<(), String> {
     let base_url = required("PUMPPILOT_INTERNAL_API_URL")?;
     let secret = required("PUMPPILOT_INTERNAL_PAPER_SECRET")?;
@@ -528,10 +561,7 @@ fn run() -> Result<(), String> {
     if !(5..=300).contains(&interval) { return Err("reconcile_interval_must_be_5_to_300_seconds".into()); }
     let observation_minutes: u64 = env::var("PAPER_OBSERVATION_MINUTES")
         .unwrap_or_else(|_| "0".into()).parse().map_err(|_| "invalid_observation_minutes")?;
-    if observation_minutes > 4 { return Err("observation_minutes_must_be_0_to_4".into()); }
-    let max_cycles = if observation_minutes == 0 { 0 } else {
-        (observation_minutes * 60 / interval).max(1)
-    };
+    let max_cycles = observation_cycle_limit(observation_minutes, interval)?;
     let market_concurrency: usize = env::var("PAPER_MARKET_CONTEXT_CONCURRENCY")
         .unwrap_or_else(|_| "8".into()).parse().map_err(|_| "invalid_market_context_concurrency")?;
     if !(1..=32).contains(&market_concurrency) { return Err("market_context_concurrency_must_be_1_to_32".into()); }
@@ -575,7 +605,7 @@ fn run() -> Result<(), String> {
         if let Err(error) = book.reconcile_persisted(&client, &account_id) {
             let reconcile_ms = reconcile_started.elapsed().as_millis();
             eprintln!("paper_runtime_integrity_failure={error};reconcile_ms={reconcile_ms}");
-            if max_cycles > 0 && cycles >= max_cycles { break Ok(()); }
+            if max_cycles > 0 && cycles >= max_cycles { break Err(error); }
             continue;
         }
         let reconcile_ms = reconcile_started.elapsed().as_millis();
