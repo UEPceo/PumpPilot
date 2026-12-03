@@ -252,8 +252,9 @@ fn component_data<'a>(
 }
 
 /// Decode collector JSON into typed Rust evidence. Only safe semantic/unit mappings are used.
-/// USD liquidity/volume never populate SOL-denominated fields. Incomplete behaviour, controls,
-/// execution readiness and account risk remain absent until their real sources exist.
+/// USD liquidity/volume never populate SOL-denominated fields. Partial launch and token-control
+/// observations become typed Option-rich components; unknown values remain None and block review.
+/// Execution readiness and account risk remain absent until their complete sources exist.
 pub fn decode_collector_strategy_input_json(
     raw: &[u8],
     expected_mint: &str,
