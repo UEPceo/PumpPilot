@@ -1,16 +1,14 @@
 name: PumpPilot real-data dual RPC observation
 
 on:
-  # Periodic bounded collection feeds Neon with real on-chain observations.
-  # This is intentionally not an always-on daemon; each run is short and read-only.
+  # Bounded collection only; no push-triggered Neon compute.
+  # Four short windows/day provide fresh samples without running a 24/7 collector.
   schedule:
-    - cron: "*/15 * * * *"
-  push:
-    branches: [main]
+    - cron: "17 */6 * * *"
   workflow_dispatch:
     inputs:
       observation_minutes:
-        description: "Minutes to collect confirmed on-chain notifications (1-8); scheduled and push smoke runs default to 3"
+        description: "Minutes to collect confirmed on-chain notifications (1-8); scheduled runs default to 3"
         required: true
         default: "8"
 
@@ -19,7 +17,7 @@ permissions:
 
 concurrency:
   group: pumppilot-dual-rpc-observation
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   observe:
@@ -39,9 +37,12 @@ jobs:
       COLLECTOR_COMMITMENT: confirmed
       LOG_LEVEL: INFO
       COLLECTOR_MAX_HTTP_CONCURRENCY: "1"
-      COLLECTOR_MAX_PENDING_DECODE: "200"
-      GECKO_MIN_REQUEST_INTERVAL_SECONDS: "30"
-      OHLCV_PAIR_REFRESH_SECONDS: "180"
+      COLLECTOR_MAX_PENDING_DECODE: "100"
+      MARKET_POLL_INTERVAL_SECONDS: "30"
+      MARKET_TOKEN_REFRESH_SECONDS: "180"
+      SHADOW_LABEL_INTERVAL_SECONDS: "120"
+      PUMPFUN_READ_POLL_SECONDS: "300"
+      JUPITER_QUOTE_POLL_SECONDS: "300"
       COLLECTOR_SHUTDOWN_GRACE_SECONDS: "10"
     steps:
       - uses: actions/checkout@v4
