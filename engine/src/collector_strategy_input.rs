@@ -277,12 +277,15 @@ pub fn decode_collector_strategy_input_json(
 
     let snapshot = component_data(components, "token_snapshot")?.map(|data| crate::TokenSnapshot {
         age_seconds: json_u64(data, "age_seconds").unwrap_or(u64::MAX),
-        liquidity_sol: None, market_cap_sol: None,
+        liquidity_sol: json_f64(data, "liquidity_sol"),
+        market_cap_sol: json_f64(data, "market_cap_sol"),
         mint_authority_active: data.get("mint_authority_active").and_then(|v| v.as_bool()),
         freeze_authority_active: data.get("freeze_authority_active").and_then(|v| v.as_bool()),
         top10_holder_pct: json_f64(data, "top10_holder_pct"),
         creator_rug_rate: json_f64(data, "creator_rug_rate"),
-        buy_sell_ratio: None, volume_5m_sol: None, volume_1h_sol: None,
+        buy_sell_ratio: json_f64(data, "buy_sell_ratio"),
+        volume_5m_sol: json_f64(data, "volume_5m_sol"),
+        volume_1h_sol: json_f64(data, "volume_1h_sol"),
         source_lag_ms: json_u64(data, "source_lag_ms").unwrap_or(u64::MAX),
     });
 
@@ -617,7 +620,7 @@ mod tests {
           "mint":"11111111111111111111111111111111",
           "generated_at_ms":10000,
           "components":{
-            "token_snapshot":{"status":"partial","source":"dexscreener","observed_at_ms":9990,"field_path":"token_snapshot","data":{"age_seconds":30,"source_lag_ms":10,"liquidity_usd":"1000","volume_m5_usd":"20","mint_authority_active":null}},
+            "token_snapshot":{"status":"partial","source":"dexscreener","observed_at_ms":9990,"field_path":"token_snapshot","data":{"age_seconds":30,"source_lag_ms":10,"liquidity_usd":"1000","volume_m5_usd":"20","liquidity_sol":"12.5","market_cap_sol":"340.0","buy_sell_ratio":"1.4","mint_authority_active":null}},
             "onchain_graph":{"status":"partial","source":"wallet_graph","observed_at_ms":9990,"field_path":"onchain_graph","data":{"edge_count":3,"connected_wallets":2,"event_count":4,"evidence_count":4,"provider_confirmed_evidence_count":2,"provider_agreement_coverage_pct":50.0,"relation_types":2,"latest_event_age_ms":10}},
             "ohlcv_history":{"status":"partial","source":"collector_ohlcv_candles","observed_at_ms":9990,"field_path":"ohlcv_history","data":{"timeframe_seconds":60,"candles":[{"opened_at_ms":9990,"open":"1.0","high":"1.2","low":"0.9","close":"1.1","volume":"5"}]}},
             "launch_behaviour":{"status":"partial","source":"launch","observed_at_ms":9990,"field_path":"launch_behaviour","data":{"created_at_ms":9000,"checkpoint":{"unique_buyers":14,"top10_holder_pct":"55","sell_depth_to_position_ratio":"2.2","sell_quote_available":true}}},
@@ -628,8 +631,10 @@ mod tests {
         }"#;
         let decoded = decode_collector_strategy_input_json(json, "11111111111111111111111111111111").unwrap();
         let snapshot = decoded.parts.snapshot.unwrap();
-        assert_eq!(snapshot.liquidity_sol, None);
-        assert_eq!(snapshot.volume_5m_sol, None);
+        assert_eq!(snapshot.liquidity_sol, Some(12.5));
+        assert_eq!(snapshot.market_cap_sol, Some(340.0));
+        assert_eq!(snapshot.buy_sell_ratio, Some(1.4));
+        assert_eq!(snapshot.volume_5m_sol, None, "USD volume is never converted into SOL without an FX source");
         assert_eq!(decoded.parts.onchain_graph.unwrap().edge_count, 3);
         assert!(decoded.parts.candles.is_none(), "partial OHLCV must not enter StrategyInput");
         let behaviour = decoded.parts.behaviour.expect("partial launch data is typed, not discarded");
