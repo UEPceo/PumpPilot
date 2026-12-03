@@ -182,6 +182,103 @@ pub struct MarketContextSnapshot {
     pub graph_latest_event_age_ms: Option<u64>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct JupiterRoundTripQuote {
+    pub quote_id: u64,
+    pub mint: String,
+    pub age_ms: u64,
+    pub quote_size_lamports: u64,
+    pub buy_input_raw: u64,
+    pub buy_output_raw: u128,
+    pub sell_input_raw: u128,
+    pub sell_output_lamports: u64,
+    pub buy_router: String,
+    pub sell_router: String,
+    pub buy_price_impact_pct: f64,
+    pub sell_price_impact_pct: f64,
+    pub network_fees_complete: bool,
+    pub transfer_fee_complete: bool,
+    pub quote_only: bool,
+    pub transaction_built: bool,
+    pub simulated: bool,
+    pub execution_ready: bool,
+    pub indicative_only: bool,
+    pub token_decimals: Option<u8>,
+    pub token_decimals_verified: bool,
+    pub buy_signature_fee_lamports: Option<u64>,
+    pub buy_priority_fee_lamports: Option<u64>,
+    pub buy_rent_fee_lamports: Option<u64>,
+    pub sell_signature_fee_lamports: Option<u64>,
+    pub sell_priority_fee_lamports: Option<u64>,
+    pub sell_rent_fee_lamports: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JupiterRoundTripAssessment {
+    pub route_return_pct: f64,
+    pub stressed_net_return_pct: Option<f64>,
+    pub entry_eligible: bool,
+    pub reasons: Vec<&'static str>,
+}
+
+pub fn assess_jupiter_round_trip_quote(
+    quote: &JupiterRoundTripQuote,
+) -> Result<JupiterRoundTripAssessment, String> {
+    if quote.mint.len() < 32 || quote.mint.len() > 44
+        || quote.quote_size_lamports == 0
+        || quote.buy_input_raw != quote.quote_size_lamports
+        || quote.buy_output_raw == 0
+        || quote.sell_input_raw != quote.buy_output_raw
+        || quote.sell_output_lamports == 0
+        || quote.buy_router.trim().is_empty() || quote.sell_router.trim().is_empty()
+        || !quote.buy_price_impact_pct.is_finite()
+        || !quote.sell_price_impact_pct.is_finite()
+        || quote.buy_price_impact_pct.abs() > 100.0
+        || quote.sell_price_impact_pct.abs() > 100.0 {
+        return Err("invalid_jupiter_round_trip_quote".into());
+    }
+    let route_return_pct =
+        (quote.sell_output_lamports as f64 / quote.buy_input_raw as f64 - 1.0) * 100.0;
+    if !route_return_pct.is_finite() {
+        return Err("invalid_jupiter_round_trip_return".into());
+    }
+    let fees = [
+        quote.buy_signature_fee_lamports, quote.buy_priority_fee_lamports,
+        quote.buy_rent_fee_lamports, quote.sell_signature_fee_lamports,
+        quote.sell_priority_fee_lamports, quote.sell_rent_fee_lamports,
+    ];
+    let fees_complete = fees.iter().all(Option::is_some) && quote.network_fees_complete;
+    let mut reasons = Vec::new();
+    if quote.age_ms > 20_000 { reasons.push("quote_stale"); }
+    if !quote.token_decimals_verified || quote.token_decimals.is_none() {
+        reasons.push("token_decimals_unverified");
+    }
+    if !fees_complete { reasons.push("network_fees_incomplete"); }
+    if !quote.transfer_fee_complete { reasons.push("transfer_fee_incomplete"); }
+    if quote.quote_only { reasons.push("quote_is_indicative_only"); }
+    if !quote.transaction_built { reasons.push("transaction_not_built"); }
+    if !quote.simulated { reasons.push("transaction_not_simulated"); }
+    if !quote.execution_ready { reasons.push("execution_readiness_not_proven"); }
+    if quote.buy_price_impact_pct > 2.0 || quote.sell_price_impact_pct > 2.0 {
+        reasons.push("route_impact_exceeds_limit");
+    }
+    let stressed_net_return_pct = if fees_complete {
+        let fee_lamports: u128 = fees.iter().map(|value| *value.unwrap() as u128).sum();
+        let fee_drag = fee_lamports as f64 / quote.buy_input_raw as f64 * 100.0;
+        Some(route_return_pct - fee_drag - 1.0
+            - quote.buy_price_impact_pct - quote.sell_price_impact_pct)
+    } else { None };
+    if stressed_net_return_pct.is_some_and(|value| value <= 0.0) {
+        reasons.push("stressed_net_edge_non_positive");
+    }
+    // This quote contract is observational. A separate, validated execution model
+    // is required before any quote may authorize a PAPER fill.
+    let entry_eligible = false;
+    Ok(JupiterRoundTripAssessment {
+        route_return_pct, stressed_net_return_pct, entry_eligible, reasons,
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct OhlcvHistory {
     pub pair_address: Option<String>,
@@ -308,6 +405,59 @@ fn required_u32(map: &HashMap<String, Value>, key: &str) -> Result<u32, String> 
         return Err(format!("invalid_market_context_integer:{key}"));
     }
     Ok(value as u32)
+}
+
+fn optional_u64(map: &HashMap<String, Value>, key: &str) -> Result<Option<u64>, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) | Some(Value::Number(raw)) =>
+            Ok(Some(raw.parse::<u64>().map_err(|_| format!("invalid_quote_integer:{key}"))?)),
+        _ => Err(format!("invalid_quote_integer_type:{key}")),
+    }
+}
+
+fn quote_leg<'a>(map: &'a HashMap<String, Value>, key: &str) -> Result<&'a HashMap<String, Value>, String> {
+    object(field(map, key)?)
+}
+
+pub fn parse_jupiter_round_trip_quote(input: &str) -> Result<JupiterRoundTripQuote, String> {
+    let root = Parser::new(input).finish()?;
+    let root = object(&root)?;
+    let buy = quote_leg(root, "buy")?;
+    let sell = quote_leg(root, "sell")?;
+    let decimals = optional_u64(root, "token_decimals")?
+        .map(|value| u8::try_from(value).map_err(|_| "invalid_token_decimals"))
+        .transpose()?;
+    let fees = |leg: &HashMap<String, Value>, key: &str| optional_u64(leg, key);
+    Ok(JupiterRoundTripQuote {
+        quote_id: number(root, "quote_id")? as u64,
+        mint: string(root, "mint")?,
+        age_ms: number(root, "age_ms")? as u64,
+        quote_size_lamports: optional_u64(root, "quote_size_lamports")?.ok_or("quote_size_missing")?,
+        buy_input_raw: optional_u64(buy, "in_amount")?.ok_or("buy_input_missing")?,
+        buy_output_raw: optional_u64(buy, "out_amount")?.map(u128::from).ok_or("buy_output_missing")?,
+        sell_input_raw: optional_u64(sell, "in_amount")?.map(u128::from).ok_or("sell_input_missing")?,
+        sell_output_lamports: optional_u64(sell, "out_amount")?.ok_or("sell_output_missing")?,
+        buy_router: string(buy, "router")?,
+        sell_router: string(sell, "router")?,
+        buy_price_impact_pct: number(buy, "price_impact_pct")?,
+        sell_price_impact_pct: number(sell, "price_impact_pct")?,
+        network_fees_complete: boolean(root, "network_fees_complete")?,
+        transfer_fee_complete: boolean(root, "transfer_fee_complete")?,
+        quote_only: boolean(root, "quote_only")?,
+        transaction_built: boolean(root, "transaction_built")?,
+        simulated: boolean(root, "simulated")?,
+        execution_ready: boolean(root, "execution_ready")?,
+        indicative_only: boolean(root, "indicative_only")?,
+        token_decimals: decimals,
+        token_decimals_verified: boolean(root, "token_decimals_verified")?,
+        buy_signature_fee_lamports: fees(buy, "signature_fee_lamports")?,
+        buy_priority_fee_lamports: fees(buy, "priority_fee_lamports")?,
+        buy_rent_fee_lamports: fees(buy, "rent_fee_lamports")?,
+        sell_signature_fee_lamports: fees(sell, "signature_fee_lamports")?,
+        sell_priority_fee_lamports: fees(sell, "priority_fee_lamports")?,
+        sell_rent_fee_lamports: fees(sell, "rent_fee_lamports")?,
+    })
 }
 
 pub fn parse_market_context(input: &str) -> Result<MarketContextSnapshot, String> {
