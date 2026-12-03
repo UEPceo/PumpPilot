@@ -34,7 +34,7 @@ class DevnetTurnkeySmokeTests(unittest.TestCase):
             "broadcasted": False,
         }
         with self.assertRaisesRegex(DevnetSmokeError, "turnkey_signed_transaction_invalid"):
-            _decode_signed_transaction(fake, unsigned)
+            _decode_signed_transaction(fake, unsigned, self.wallet)
 
     def test_reconciles_exact_fee_and_payer_delta(self):
         info = {
