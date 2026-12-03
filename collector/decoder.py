@@ -15,6 +15,32 @@ SUPPORTED_RELATIONS = {
     "sell_v2": "sold",
 }
 
+# Known quote assets. PumpSwap's base/quote labels are pool-specific and may
+# place wrapped SOL on either side; never assume base_mint is the traded token.
+KNOWN_QUOTE_MINTS = {
+    "So11111111111111111111111111111111111111112",  # wrapped/native SOL mint
+    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",  # USDC
+    "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",  # USDT
+}
+
+
+def _resolve_trade_and_quote_mints(account_map: dict[str, str], instruction_name: str) -> tuple[str | None, str | None]:
+    base_mint = account_map.get("base_mint")
+    quote_mint = account_map.get("quote_mint")
+    if not base_mint or not quote_mint or base_mint == quote_mint:
+        return None, None
+    base_is_quote = base_mint in KNOWN_QUOTE_MINTS
+    quote_is_quote = quote_mint in KNOWN_QUOTE_MINTS
+    if base_is_quote != quote_is_quote:
+        return (quote_mint, base_mint) if base_is_quote else (base_mint, quote_mint)
+    # Pump.fun launch mints conventionally carry the "pump" suffix. This is
+    # only a fallback when neither side is a known quote asset; ambiguity fails closed.
+    base_is_launch = base_mint.endswith("pump")
+    quote_is_launch = quote_mint.endswith("pump")
+    if base_is_launch != quote_is_launch:
+        return (base_mint, quote_mint) if base_is_launch else (quote_mint, base_mint)
+    return None, None
+
 
 def b58decode(value: str) -> bytes:
     alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -172,8 +198,19 @@ def decode_transaction(transaction: dict[str, Any], registry: dict[str, dict[str
                 account_map[account_name] = keys[account_index]
             elif isinstance(account_index, str):
                 account_map[account_name] = account_index
-        mint_key = "mint" if name == "create" else ("mint" if "mint" in account_map else "base_mint")
-        mint = account_map.get(mint_key)
+        quote_mint = None
+        if name == "create":
+            mint = account_map.get("mint")
+        elif "mint" in account_map:
+            mint = account_map.get("mint")
+        elif "base_mint" in account_map and "quote_mint" in account_map:
+            mint, quote_mint = _resolve_trade_and_quote_mints(account_map, name)
+            if mint is None:
+                continue
+        else:
+            mint = account_map.get("base_mint")
+        if quote_mint:
+            account_map["resolved_quote_mint"] = quote_mint
         if name == "create":
             try:
                 actor = _create_creator_argument(raw, definition)
@@ -195,6 +232,7 @@ def decode_transaction(transaction: dict[str, Any], registry: dict[str, dict[str
             "relation": relation,
             "actor_wallet": actor,
             "mint": mint,
+            "quote_mint": quote_mint,
             "account_map": account_map,
             "decoder_version": DECODER_VERSION,
         })
