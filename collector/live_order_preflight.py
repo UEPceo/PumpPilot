@@ -313,9 +313,24 @@ async def main() -> None:
     if not mint or not taker or amount <= 0:
         raise RuntimeError("PUMPPILOT_ORDER_MINT, TURNKEY_SOLANA_PUBLIC_KEY and positive PUMPPILOT_ORDER_AMOUNT_LAMPORTS required")
     timeout = aiohttp.ClientTimeout(total=15)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        result = await run_live_order_preflight(session, mint=mint, amount_lamports=amount, taker=taker)
-    print(json.dumps(result, sort_keys=True))
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            result = await run_live_order_preflight(session, mint=mint, amount_lamports=amount, taker=taker)
+        print(json.dumps({"status": "preflight_observed", **result}, sort_keys=True))
+    except LiveOrderPreflightError as exc:
+        print(json.dumps({
+            "status": "blocked", "execution_ready": False,
+            "signature_created": False, "network_broadcast": False,
+            "reason": str(exc),
+        }, sort_keys=True))
+        raise SystemExit(1)
+    except Exception:
+        print(json.dumps({
+            "status": "blocked", "execution_ready": False,
+            "signature_created": False, "network_broadcast": False,
+            "reason": "preflight_unexpected_error",
+        }, sort_keys=True))
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
