@@ -7,6 +7,7 @@ from collector.api import WRAPPED_SOL_MINT, _sol_market_metrics
 class StrategyInputSolMarketMetricTests(unittest.TestCase):
     def test_derives_sol_liquidity_and_market_cap_only_for_wrapped_sol_pairs(self):
         market = {
+            "target_is_base": True,
             "quote_token_address": WRAPPED_SOL_MINT,
             "price_native": "0.000002",
             "liquidity_quote": "18.5",
@@ -29,6 +30,7 @@ class StrategyInputSolMarketMetricTests(unittest.TestCase):
 
     def test_market_cap_remains_missing_without_dual_provider_supply(self):
         metrics = _sol_market_metrics({
+            "target_is_base": True,
             "quote_token_address": WRAPPED_SOL_MINT,
             "price_native": "0.01",
             "liquidity_quote": "5",
