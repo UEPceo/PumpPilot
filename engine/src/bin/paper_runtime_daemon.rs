@@ -526,6 +526,12 @@ fn run() -> Result<(), String> {
     let interval: u64 = env::var("PAPER_RECONCILE_INTERVAL_SECONDS")
         .unwrap_or_else(|_| "15".into()).parse().map_err(|_| "invalid_reconcile_interval")?;
     if !(5..=300).contains(&interval) { return Err("reconcile_interval_must_be_5_to_300_seconds".into()); }
+    let observation_minutes: u64 = env::var("PAPER_OBSERVATION_MINUTES")
+        .unwrap_or_else(|_| "0".into()).parse().map_err(|_| "invalid_observation_minutes")?;
+    if observation_minutes > 4 { return Err("observation_minutes_must_be_0_to_4".into()); }
+    let max_cycles = if observation_minutes == 0 { 0 } else {
+        (observation_minutes * 60 / interval).max(1)
+    };
     let market_concurrency: usize = env::var("PAPER_MARKET_CONTEXT_CONCURRENCY")
         .unwrap_or_else(|_| "8".into()).parse().map_err(|_| "invalid_market_context_concurrency")?;
     if !(1..=32).contains(&market_concurrency) { return Err("market_context_concurrency_must_be_1_to_32".into()); }
@@ -569,6 +575,7 @@ fn run() -> Result<(), String> {
         if let Err(error) = book.reconcile_persisted(&client, &account_id) {
             let reconcile_ms = reconcile_started.elapsed().as_millis();
             eprintln!("paper_runtime_integrity_failure={error};reconcile_ms={reconcile_ms}");
+            if max_cycles > 0 && cycles >= max_cycles { break; }
             continue;
         }
         let reconcile_ms = reconcile_started.elapsed().as_millis();
@@ -626,6 +633,10 @@ fn run() -> Result<(), String> {
                 eprintln!("paper_runtime_edge_history_failure={error}");
                 return Err(error);
             }
+        }
+        if max_cycles > 0 && cycles >= max_cycles {
+            println!("{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"bounded_observation_complete\",\"cycles\":{}}}", cycles);
+            break;
         }
     }
 }
