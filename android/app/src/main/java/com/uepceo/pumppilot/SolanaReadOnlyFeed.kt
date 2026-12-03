@@ -373,9 +373,26 @@ class SolanaReadOnlyFeed(
         reportHealth()
     }
 
-    /** Fetches the transaction from the same provider; raw evidence remains primary. */
+    /**
+     * Hydrates a transaction from the observing provider first, then the independent RPC.
+     * Raw quorum provenance remains tied to the provider that observed the signature;
+     * transaction-fetch provenance is recorded separately in the decoded payload.
+     */
     private fun fetchAndStoreDecodedTransaction(provider: Provider, observation: LogObservation) {
         if (closed.get() || !provider.decodingInFlight.add(observation.signature)) return
+        fetchTransactionAttempt(provider, provider, observation, 0)
+    }
+
+    private fun fetchTransactionAttempt(
+        evidenceProvider: Provider,
+        fetchProvider: Provider,
+        observation: LogObservation,
+        attempt: Int,
+    ) {
+        if (closed.get()) {
+            evidenceProvider.decodingInFlight.remove(observation.signature)
+            return
+        }
         val body = JSONObject()
             .put("jsonrpc", "2.0")
             .put("id", 2)
@@ -388,47 +405,77 @@ class SolanaReadOnlyFeed(
                     .put("maxSupportedTransactionVersion", 0)))
             .toString()
             .toRequestBody(JSON_MEDIA_TYPE)
-        rpcClient.newCall(Request.Builder().url(provider.rpcUrl).post(body).build())
+        rpcClient.newCall(Request.Builder().url(fetchProvider.rpcUrl).post(body).build())
             .enqueue(object : okhttp3.Callback {
                 override fun onFailure(call: okhttp3.Call, error: java.io.IOException) {
-                    provider.decodingInFlight.remove(observation.signature)
+                    retryWithPeerOrFinish(evidenceProvider, fetchProvider, observation, attempt)
                 }
 
                 override fun onResponse(call: okhttp3.Call, response: Response) {
+                    var decodedSuccessfully = false
                     try {
                         response.use {
-                            if (closed.get() || !it.isSuccessful) return
-                            val raw = it.body?.string().orEmpty()
-                            if (raw.isBlank() || raw.length > MAX_TRANSACTION_RESPONSE_CHARS) return
-                            val decoded = PumpTransactionDecoder.decodeRpcResponse(raw)
-                            if (decoded.isEmpty()) return
-                            synchronized(eventStoreLock) {
-                                if (closed.get()) return
-                                decoded.forEach { event ->
-                                    val payload = JSONObject(event.toJson())
-                                        .put("signature", observation.signature)
-                                        .put("slot", observation.slot)
-                                        .put("observed_at_ms", System.currentTimeMillis())
-                                        .toString()
-                                    eventStore.insertObservedEvent(
-                                        ObservedEvent(
-                                            providerId = provider.id,
-                                            signature = observation.signature,
-                                            eventIndex = DECODED_EVENT_INDEX_BASE + event.eventIndex,
-                                            slot = observation.slot,
-                                            observedAtMs = System.currentTimeMillis(),
-                                            eventType = "pumpfun_instruction_decoded",
-                                            payload = payload,
-                                        ),
-                                    )
+                            if (!closed.get() && it.isSuccessful) {
+                                val raw = it.body?.string().orEmpty()
+                                if (raw.isNotBlank() && raw.length <= MAX_TRANSACTION_RESPONSE_CHARS) {
+                                    val decoded = PumpTransactionDecoder.decodeRpcResponse(raw)
+                                    if (decoded.isNotEmpty()) {
+                                        synchronized(eventStoreLock) {
+                                            if (!closed.get()) {
+                                                decoded.forEach { event ->
+                                                    val payload = JSONObject(event.toJson())
+                                                        .put("signature", observation.signature)
+                                                        .put("slot", observation.slot)
+                                                        .put("observed_at_ms", System.currentTimeMillis())
+                                                        .put("transaction_fetch_provider", fetchProvider.id)
+                                                        .put("evidence_provider", evidenceProvider.id)
+                                                        .toString()
+                                                    eventStore.insertObservedEvent(
+                                                        ObservedEvent(
+                                                            providerId = evidenceProvider.id,
+                                                            signature = observation.signature,
+                                                            eventIndex = DECODED_EVENT_INDEX_BASE + event.eventIndex,
+                                                            slot = observation.slot,
+                                                            observedAtMs = System.currentTimeMillis(),
+                                                            eventType = "pumpfun_instruction_decoded",
+                                                            payload = payload,
+                                                        ),
+                                                    )
+                                                }
+                                                decodedSuccessfully = true
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     } finally {
-                        provider.decodingInFlight.remove(observation.signature)
+                        if (decodedSuccessfully || attempt >= 1 || closed.get()) {
+                            evidenceProvider.decodingInFlight.remove(observation.signature)
+                        } else {
+                            retryWithPeerOrFinish(evidenceProvider, fetchProvider, observation, attempt)
+                        }
                     }
                 }
             })
+    }
+
+    private fun retryWithPeerOrFinish(
+        evidenceProvider: Provider,
+        failedProvider: Provider,
+        observation: LogObservation,
+        attempt: Int,
+    ) {
+        if (closed.get() || attempt >= 1) {
+            evidenceProvider.decodingInFlight.remove(observation.signature)
+            return
+        }
+        val peer = providers.firstOrNull { it !== failedProvider }
+        if (peer == null) {
+            evidenceProvider.decodingInFlight.remove(observation.signature)
+            return
+        }
+        fetchTransactionAttempt(evidenceProvider, peer, observation, attempt + 1)
     }
 
     private fun reportHealth() {
