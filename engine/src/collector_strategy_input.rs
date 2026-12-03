@@ -464,7 +464,7 @@ mod tests {
 
     #[test]
     fn json_parser_handles_escaped_unicode_surrogate_pairs() {
-        let parsed = JsonParser::new(br#"{ "label":"launch-\\uD83D\\uDE80" }"#).parse().unwrap();
+        let parsed = JsonParser::new(br#"{ "label":"launch-\uD83D\uDE80" }"#).parse().unwrap();
         assert_eq!(parsed.get("label").and_then(|v| v.as_str()), Some("launch-🚀"));
     }
 
