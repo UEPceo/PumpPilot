@@ -62,6 +62,8 @@ pub fn build_strategy_input(parts: StrategyInputParts, now_ms: u64)
     }
     if onchain_graph.edge_count == 0 || onchain_graph.connected_wallets == 0
         || onchain_graph.event_count == 0 || onchain_graph.evidence_count == 0
+        || onchain_graph.provider_confirmed_evidence_count == 0
+        || onchain_graph.provider_agreement_coverage_pct != Some(100.0)
         || onchain_graph.latest_event_age_ms.map(|age| age > 120_000).unwrap_or(true) {
         missing_evidence.push("fresh_evidence_backed_onchain_graph");
     }
@@ -141,7 +143,9 @@ mod tests {
             }),
             onchain_graph: Some(OnchainGraphEvidence {
                 edge_count: 2, connected_wallets: 2, event_count: 4,
-                evidence_count: 4, relation_types: 2, latest_event_age_ms: Some(120_001),
+                evidence_count: 4, provider_confirmed_evidence_count: 4,
+                provider_agreement_coverage_pct: Some(100.0),
+                relation_types: 2, latest_event_age_ms: Some(120_001),
             }),
             behaviour: Some(LaunchBehaviour {
                 age_seconds: 90, feed_gap_detected: false, creator_prior_launches_60m: None,
