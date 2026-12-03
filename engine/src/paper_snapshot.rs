@@ -214,6 +214,22 @@ pub struct JupiterRoundTripQuote {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct JupiterPositionExitQuote {
+    pub mint: String,
+    pub token_amount_raw: u128,
+    pub token_decimals: u8,
+    pub out_amount_lamports: u64,
+    pub age_ms: u64,
+    pub price_impact_pct: f64,
+    pub signature_fee_lamports: u64,
+    pub priority_fee_lamports: u64,
+    pub rent_fee_lamports: u64,
+    pub transfer_fee_complete: bool,
+    pub quote_only: bool,
+    pub execution_ready: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct JupiterRoundTripAssessment {
     pub route_return_pct: f64,
     pub stressed_net_return_pct: Option<f64>,
@@ -474,6 +490,47 @@ pub fn parse_jupiter_round_trip_quote(input: &str) -> Result<JupiterRoundTripQuo
         sell_priority_fee_lamports: fees(sell, "priority_fee_lamports")?,
         sell_rent_fee_lamports: fees(sell, "rent_fee_lamports")?,
     })
+}
+
+pub fn parse_jupiter_position_exit_quote(input: &str) -> Result<JupiterPositionExitQuote, String> {
+    let root = Parser::new(input).finish()?;
+    let root = object(&root)?;
+    let sell = object(field(root, "sell")?)?;
+    let token_amount_raw = string(root, "token_amount_raw")?
+        .parse::<u128>().map_err(|_| "invalid_exit_token_amount")?;
+    let sell_input = string(sell, "in_amount")?
+        .parse::<u128>().map_err(|_| "invalid_exit_sell_input")?;
+    if token_amount_raw == 0 || sell_input != token_amount_raw {
+        return Err("exit_quote_quantity_mismatch".into());
+    }
+    let quote = JupiterPositionExitQuote {
+        mint: string(root, "mint")?,
+        token_amount_raw,
+        token_decimals: u8::try_from(number(root, "token_decimals")? as u64)
+            .map_err(|_| "invalid_exit_token_decimals")?,
+        out_amount_lamports: string(sell, "out_amount")?.parse::<u64>()
+            .map_err(|_| "invalid_exit_sell_output")?,
+        age_ms: number(root, "age_ms")? as u64,
+        price_impact_pct: number(sell, "price_impact_pct")?,
+        signature_fee_lamports: optional_u64(sell, "signature_fee_lamports")?
+            .ok_or("exit_signature_fee_missing")?,
+        priority_fee_lamports: optional_u64(sell, "priority_fee_lamports")?
+            .ok_or("exit_priority_fee_missing")?,
+        rent_fee_lamports: optional_u64(sell, "rent_fee_lamports")?
+            .ok_or("exit_rent_fee_missing")?,
+        transfer_fee_complete: boolean(root, "transfer_fee_complete")?,
+        quote_only: boolean(root, "quote_only")?,
+        execution_ready: boolean(root, "execution_ready")?,
+    };
+    if quote.mint.len() < 32 || quote.mint.len() > 44
+        || quote.out_amount_lamports == 0 || quote.age_ms > 3_000
+        || !quote.price_impact_pct.is_finite()
+        || quote.price_impact_pct < 0.0 || quote.price_impact_pct > 2.0
+        || !quote.transfer_fee_complete || !quote.quote_only || quote.execution_ready
+        || quote.token_decimals > 18 {
+        return Err("position_exit_quote_not_eligible_for_paper_model".into());
+    }
+    Ok(quote)
 }
 
 pub fn parse_market_context(input: &str) -> Result<MarketContextSnapshot, String> {
