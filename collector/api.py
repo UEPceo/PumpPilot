@@ -1780,6 +1780,7 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
                       MIN(slot) AS min_slot, MAX(slot) AS max_slot,
                       COUNT(DISTINCT (owner_program,mint_authority,freeze_authority,
                                       supply_raw,decimals,initialized)) AS agreement_count,
+                      MIN(owner_program) AS owner_program,
                       MAX(observed_at) AS latest_observed_at,
                       BOOL_OR(token_2022_extensions_present) AS token_2022_extensions_present
                FROM collector_mint_authority_observations
@@ -1796,6 +1797,14 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
         and decimals["min_slot"] is not None and decimals["max_slot"] is not None
         and int(decimals["max_slot"]) - int(decimals["min_slot"]) <= 32
         and 0 <= int(decimals["min_decimals"]) <= 18
+    )
+    transfer_fee_verified = bool(
+        row is not None
+        and row["transfer_fee_complete"]
+        and decimals_verified
+        and decimals is not None
+        and decimals["owner_program"] == "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        and not decimals["token_2022_extensions_present"]
     )
     if row is None:
         raise web.HTTPNotFound(text="exact_size_round_trip_quote_not_found")
@@ -1823,7 +1832,7 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
         "transaction_built": bool(row["transaction_built"]),
         "simulated": bool(row["simulated"]),
         "network_fees_complete": bool(row["network_fees_complete"]),
-        "transfer_fee_complete": bool(row["transfer_fee_complete"]),
+        "transfer_fee_complete": transfer_fee_verified,
         "execution_ready": bool(row["execution_ready"]),
         "missing": row["missing"],
         "indicative_only": True,
