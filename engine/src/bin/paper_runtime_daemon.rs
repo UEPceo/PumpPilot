@@ -88,8 +88,13 @@ fn json_raw_value<'a>(object: &'a str, key: &str) -> Option<&'a str> {
 }
 
 fn candidate_objects(body: &str) -> Result<Vec<&str>, String> {
-    let marker = "\"candidates\":[";
-    let start = body.find(marker).ok_or("candidate_queue_missing_array")? + marker.len();
+    let key = "\"candidates\"";
+    let key_start = body.find(key).ok_or("candidate_queue_missing_array")? + key.len();
+    let after_key = &body[key_start..];
+    let colon = after_key.find(':').ok_or("candidate_queue_missing_array")?;
+    let array_prefix = after_key[colon + 1..].trim_start();
+    let array_start = array_prefix.strip_prefix('[').ok_or("candidate_queue_missing_array")?;
+    let start = body.len() - array_start.len();
     let bytes = body.as_bytes();
     let mut index = start;
     let mut objects = Vec::new();
@@ -144,7 +149,7 @@ fn process_candidate_preselection(
     }
     let body = client.candidate_queue(candidate_batch_size)
         .map_err(|e| format!("candidate_queue_fetch:{e}"))?;
-    if !body.contains("\"entry_authorization_supported\":false") {
+    if json_field(&body, "entry_authorization_supported") != Some("false") {
         return Err("candidate_queue_authorization_contract_violation".into());
     }
     let candidates = candidate_objects(&body)?;
@@ -634,5 +639,31 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => { eprintln!("paper_runtime_fatal={error}"); ExitCode::FAILURE }
+    }
+}
+
+
+#[cfg(test)]
+mod candidate_queue_json_tests {
+    use super::{candidate_objects, json_field};
+
+    #[test]
+    fn accepts_json_serializer_whitespace_around_colons() {
+        let body = r#"{
+            "entry_authorization_supported": false,
+            "candidates": [
+                {"mint": "Mint111111111111111111111111111111111111", "state": "awaiting_evidence"}
+            ]
+        }"#;
+        assert_eq!(json_field(body, "entry_authorization_supported"), Some("false"));
+        let candidates = candidate_objects(body).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert!(candidates[0].contains("\"Mint111111111111111111111111111111111111\""));
+    }
+
+    #[test]
+    fn rejects_missing_or_non_array_candidates() {
+        assert!(candidate_objects(r#"{"candidates": null}"#).is_err());
+        assert!(candidate_objects(r#"{"other": []}"#).is_err());
     }
 }
