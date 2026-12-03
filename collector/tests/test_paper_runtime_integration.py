@@ -373,6 +373,13 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["mint"], mint)
         self.assertFalse(payload["entry_authorization_supported"])
         self.assertEqual(payload["components"]["token_snapshot"]["status"], "partial")
+        launch_behaviour = payload["components"]["launch_behaviour"]
+        self.assertEqual(launch_behaviour["status"], "partial")
+        self.assertFalse(launch_behaviour["data"]["feed_gap_detected"])
+        self.assertEqual(launch_behaviour["data"]["healthy_provider_count"], 2)
+        self.assertEqual(launch_behaviour["data"]["organic_buyers_30s"], 0)
+        self.assertEqual(launch_behaviour["data"]["unique_buyers_5m"], 0)
+        self.assertIsNone(launch_behaviour["data"]["creator_sold_within_60s"])
         snapshot = payload["components"]["token_snapshot"]["data"]
         self.assertFalse(snapshot["mint_authority_active"])
         self.assertTrue(snapshot["freeze_authority_active"])
