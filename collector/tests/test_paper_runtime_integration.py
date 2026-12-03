@@ -223,11 +223,28 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get(path, headers=self.signed_headers("GET", path.split("?")[0]))
         self.assertEqual(response.status, 200)
         payload = await response.json()
-        self.assertEqual(payload["source"], "geckoterminal")
+        self.assertEqual(payload["source"], "collector_ohlcv_candles")
+        self.assertEqual(payload["provider_ids"], ["geckoterminal"])
+        self.assertTrue(payload["provider_consistent"])
         self.assertTrue(payload["fresh"])
         self.assertEqual(len(payload["candles"]), 40)
         self.assertEqual(payload["candles"][0]["open"], "1.000000000000000000")
+        self.assertEqual(payload["candles"][0]["provider"], "geckoterminal")
+        self.assertIsNotNone(payload["candles"][0]["fetched_at"])
         self.assertEqual(payload["max_gap_seconds"], 60)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE collector_ohlcv_candles SET provider='unverified-second-provider'
+                   WHERE pair_address=$1 AND candle_opened_at=$2""",
+                pair, minute - __import__("datetime").timedelta(minutes=10),
+            )
+        mixed = await self.client.get(path, headers=self.signed_headers("GET", path.split("?")[0]))
+        self.assertEqual(mixed.status, 200)
+        mixed_payload = await mixed.json()
+        self.assertFalse(mixed_payload["fresh"])
+        self.assertFalse(mixed_payload["provider_consistent"])
+        self.assertEqual(mixed_payload["reason"], "mixed_or_missing_candle_providers")
+        self.assertEqual(mixed_payload["provider_ids"], ["geckoterminal", "unverified-second-provider"])
         async with self.pool.acquire() as conn:
             await conn.execute(
                 """DELETE FROM collector_ohlcv_candles
