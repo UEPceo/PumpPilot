@@ -6,7 +6,7 @@
 use crate::paper_execution::{PaperCloseRequest, PaperFill, PaperOpenRequest, PaperPosition, PaperSide};
 use crate::strategy::EntryAction;
 use crate::paper_execution::PaperRecoverySnapshot;
-use crate::paper_snapshot::{parse_recovery_snapshot, parse_edge_history_page, parse_market_context, parse_position_controller_state, parse_ohlcv_history, parse_jupiter_round_trip_quote, PaperEdgeHistoryPage, MarketContextSnapshot, PaperPositionControllerState, OhlcvHistory, JupiterRoundTripQuote};
+use crate::paper_snapshot::{parse_recovery_snapshot, parse_edge_history_page, parse_market_context, parse_position_controller_state, parse_ohlcv_history, parse_jupiter_round_trip_quote, parse_jupiter_position_exit_quote, PaperEdgeHistoryPage, MarketContextSnapshot, PaperPositionControllerState, OhlcvHistory, JupiterRoundTripQuote, JupiterPositionExitQuote};
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -379,6 +379,23 @@ impl PaperLedgerClient {
         );
         let body = self.send("GET", &path, b"")?;
         parse_jupiter_round_trip_quote(&body).map_err(PaperLedgerClientError)
+    }
+
+    pub fn paper_position_exit_quote(
+        &self, mint: &str, token_amount_raw: u128,
+    ) -> Result<JupiterPositionExitQuote, PaperLedgerClientError> {
+        let valid_mint = (32..=44).contains(&mint.len()) && mint.bytes().all(
+            |b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'I' | b'O' | b'l')
+        );
+        if !valid_mint || token_amount_raw == 0 {
+            return Err(PaperLedgerClientError("invalid position exit quote request".into()));
+        }
+        let path = format!(
+            "/internal/v1/market/{}/paper-position-exit-quote?token_amount_raw={}",
+            mint, token_amount_raw
+        );
+        let body = self.send("GET", &path, b"")?;
+        parse_jupiter_position_exit_quote(&body).map_err(PaperLedgerClientError)
     }
 
     pub fn candidate_queue(&self, limit: usize) -> Result<String, PaperLedgerClientError> {
