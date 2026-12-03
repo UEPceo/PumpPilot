@@ -12,9 +12,6 @@ import base64
 import json
 import os
 import time
-import urllib.error
-import urllib.request
-from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import aiohttp
@@ -60,57 +57,21 @@ class SolanaDevnetRpc:
 def _publish_funding_address(address: str) -> None:
     message = (
         "## PumpPilot Devnet test wallet\n\n"
-        f"**Network:** Solana Devnet (not Mainnet)\n\n"
-        f"**Address:** `{address}`\n\n"
+        "**Network:** Solana Devnet only (not Mainnet)\n\n"
+        f"**Temporary address:** `{address}`\n\n"
         "**Action:** In Phantom, switch to Devnet and send **0.01 Devnet SOL** "
         "to this address within 20 minutes. The workflow pays the network fee and "
         "returns the remaining balance to your configured Phantom address.\n\n"
-        "The private key is generated only in this runner process, is never printed "
-        "or uploaded, and is discarded when the job ends."
+        "The private key exists only in this runner's memory, is never printed or "
+        "uploaded, and is discarded when the job ends."
     )
     summary_path = os.getenv("GITHUB_STEP_SUMMARY")
     if summary_path:
         with open(summary_path, "a", encoding="utf-8") as summary:
             summary.write(message + "\n")
 
-    # Publish the public address to the PR conversation as a live fallback:
-    # Actions log archives are not downloadable until the job finishes.
-    token = os.getenv("GITHUB_TOKEN")
-    repository = os.getenv("GITHUB_REPOSITORY")
-    run_id = os.getenv("GITHUB_RUN_ID")
-    pr_number = os.getenv("PUMPPILOT_PR_NUMBER")
-    if not all((token, repository, run_id, pr_number)):
-        raise DevnetCycleError("github_live_address_publication_config_missing")
-    expires_at = (datetime.now(timezone.utc) + timedelta(seconds=MAX_WAIT_SECONDS)).strftime("%Y-%m-%d %H:%M:%S UTC")
-    run_url = f"https://github.com/{repository}/actions/runs/{run_id}"
-    comment = (
-        "## PumpPilot Devnet funding address (temporary)\n\n"
-        f"**Network:** Solana Devnet only\n\n"
-        f"**Public address:** `{address}`\n\n"
-        f"**Expires:** approximately {expires_at} (20-minute funding window)\n\n"
-        f"**Workflow:** {run_url}\n\n"
-        "Send only 0.01 Devnet SOL, and only while this exact run is still waiting. "
-        "The workflow returns the balance minus the measured fee to the configured Phantom address. "
-        "Never send Mainnet SOL. The private key remains only in runner memory and is not published."
-    )
-    request = urllib.request.Request(
-        f"https://api.github.com/repos/{repository}/issues/{pr_number}/comments",
-        data=json.dumps({"body": comment}).encode("utf-8"),
-        headers={
-            "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {token}",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=15) as response:
-            if response.status not in (200, 201):
-                raise DevnetCycleError("github_live_address_publication_failed")
-    except (urllib.error.URLError, TimeoutError):
-        raise DevnetCycleError("github_live_address_publication_failed") from None
-
+    # stdout is streamed by the Actions UI while this step is running. This avoids
+    # a dependency on PR comments or a GitHub API token to reveal the public key.
     print(json.dumps({
         "status": "awaiting_devnet_funding",
         "cluster": "devnet",
@@ -118,8 +79,8 @@ def _publish_funding_address(address: str) -> None:
         "minimum_lamports": MIN_FUNDING_LAMPORTS,
         "recommended_amount_sol": 0.01,
         "expires_in_seconds": MAX_WAIT_SECONDS,
+        "private_key_persisted": False,
     }), flush=True)
-
 
 async def _wait_balance(rpc: SolanaDevnetRpc, address: str, minimum: int) -> int:
     deadline = time.monotonic() + MAX_WAIT_SECONDS

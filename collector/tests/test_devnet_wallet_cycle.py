@@ -1,9 +1,13 @@
 import asyncio
+import json
+import os
+import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
 from collector.devnet_wallet_cycle import (
-    DevnetCycleError, MIN_FUNDING_LAMPORTS, _confirm, _wait_balance, validate_refund_address,
+    DevnetCycleError, MIN_FUNDING_LAMPORTS, _confirm, _publish_funding_address,
+    _wait_balance, validate_refund_address,
 )
 
 
@@ -15,6 +19,23 @@ class DevnetWalletCycleUnitTests(unittest.TestCase):
     def test_refund_address_rejects_invalid_input(self):
         with self.assertRaisesRegex(DevnetCycleError, "devnet_refund_address_invalid"):
             validate_refund_address("not-a-solana-address")
+
+    def test_publisher_exposes_only_public_address_in_live_log_and_summary(self):
+        address = "6tdpXFYyeNCjNhrpkPZkYhGupU6uSiDAJigZRhiSG4tk"
+        with tempfile.TemporaryDirectory() as directory:
+            summary = os.path.join(directory, "summary.md")
+            with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": summary}, clear=True):
+                with patch("builtins.print") as output:
+                    _publish_funding_address(address)
+            payload = json.loads(output.call_args.args[0])
+            self.assertEqual(payload["address"], address)
+            self.assertEqual(payload["cluster"], "devnet")
+            self.assertFalse(payload["private_key_persisted"])
+            with open(summary, encoding="utf-8") as handle:
+                content = handle.read()
+            self.assertIn(address, content)
+            self.assertIn("Devnet only", content)
+            self.assertNotIn("private key", payload)
 
     def test_wait_balance_returns_when_funded(self):
         rpc = type("Rpc", (), {"call": AsyncMock(return_value={"value": MIN_FUNDING_LAMPORTS})})()
