@@ -206,3 +206,12 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [ ] Provision two independent provider accounts, apply migrations in staging, run preflight and confirm actual RPC coverage/rate limits.
 - [ ] Collect timestamped on-chain pool reserves and historical OHLCV; validate against independent sources.
 - [ ] Implement fresh size-specific sell quotes and paper fill replay; do not infer executable depth from DEX Screener displayed liquidity.
+
+
+## Exit intent and loss attribution provenance (2026-12-03)
+- [x] Add nullable per-sell-fill exit reason and bounded structured context; preserve NULL for historical/unknown reasons.
+- [x] Validate exit reasons against a closed taxonomy and reject invalid context before ledger mutation.
+- [x] Include exit provenance in idempotent fill replay and read-only attribution export.
+- [x] Report losses by recorded exit intent without presenting intent as causal root cause.
+- [ ] Thread the actual controller/decision reason through Rust `PaperCloseRequest` and authenticated exit persistence; never default missing reason to a guessed category.
+- [ ] Add causal loss attribution only after independently validated market/execution evidence can distinguish selection, timing, exit-policy and liquidity failures.

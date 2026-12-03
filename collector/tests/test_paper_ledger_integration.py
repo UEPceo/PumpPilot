@@ -182,6 +182,8 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         exit_request = {
             "idempotency_key": "paper-roundtrip-002:exit",
             "exit_quote_price": "1.40", "quote_age_ms": 120,
+            "exit_reason": "take_profit",
+            "exit_context": {"source": "paper_supervisor", "rule_version": "exit-v1"},
         }
         exit_fill = {
             "filled_size_sol": "0.055", "token_quantity": "0.0398",
@@ -215,6 +217,16 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Decimal(row["remaining_token_quantity"]), Decimal("0"))
         self.assertEqual(Decimal(row["realized_net_pnl_sol"]), Decimal("0.004"))
         self.assertEqual(row["version"], 2)
+        async with self.pool.acquire() as conn:
+            exit_row = await conn.fetchrow(
+                "SELECT exit_reason,exit_context FROM paper_fills WHERE idempotency_key=$1",
+                exit_request["idempotency_key"],
+            )
+        self.assertEqual(exit_row["exit_reason"], "take_profit")
+        exit_context = exit_row["exit_context"]
+        if isinstance(exit_context, str):
+            exit_context = json.loads(exit_context)
+        self.assertEqual(exit_context["source"], "paper_supervisor")
         self.assertEqual(fills, 1)
 
     async def test_closed_adaptive_trade_persists_net_edge_outcome_once(self):
@@ -721,6 +733,40 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Decimal(row["realized_net_pnl_sol"]), Decimal("0"))
         self.assertEqual(row["version"], 1)
 
+
+    async def test_invalid_exit_reason_is_rejected_before_ledger_mutation(self):
+        payload = self.entry_payload("paper-exit-invalid-reason-010")
+        await self.persist_entry(payload)
+        with self.assertRaisesRegex(ValueError, "invalid_exit_reason"):
+            await record_exit(
+                self.pool, account_id=self.account_id,
+                position_id=payload["position"]["position_id"],
+                request={
+                    "idempotency_key": "paper-exit-invalid-reason-010:exit",
+                    "exit_reason": "profitable_because_ai_said_so",
+                },
+                fill={
+                    "filled_size_sol": "0.055", "token_quantity": "0.0398",
+                    "effective_price": "1.397", "fee_sol": "0.000055",
+                    "slippage_fraction": "0.002", "realized_net_pnl_sol": "0.004",
+                },
+                position={
+                    "remaining_token_quantity": "0", "remaining_cost_basis_sol": "0",
+                    "realized_net_pnl_sol": "0.004", "closed": True,
+                },
+            )
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT status,version FROM paper_positions WHERE position_id=$1",
+                payload["position"]["position_id"],
+            )
+            count = await conn.fetchval(
+                "SELECT COUNT(*) FROM paper_fills WHERE position_id=$1 AND side='sell'",
+                payload["position"]["position_id"],
+            )
+        self.assertEqual(row["status"], "open")
+        self.assertEqual(row["version"], 1)
+        self.assertEqual(count, 0)
 
 if __name__ == "__main__":
     unittest.main()

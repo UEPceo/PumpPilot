@@ -90,7 +90,7 @@ async def _existing_request(conn, key: str, fingerprint: str):
         raise IdempotencyConflict("idempotency_key_conflict")
     fills = await conn.fetch(
         """SELECT fill_index,position_id,side,filled_size_sol,token_quantity,
-                  effective_price,fee_sol,slippage_fraction,realized_net_pnl_sol,occurred_at
+                  effective_price,fee_sol,slippage_fraction,realized_net_pnl_sol,exit_reason,exit_context,occurred_at
            FROM paper_fills WHERE idempotency_key=$1 ORDER BY fill_index""",
         key,
     )
@@ -261,7 +261,7 @@ async def record_entry(
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """SELECT fill_index,position_id,side,filled_size_sol,token_quantity,
-                      effective_price,fee_sol,slippage_fraction,realized_net_pnl_sol,occurred_at
+                      effective_price,fee_sol,slippage_fraction,realized_net_pnl_sol,exit_reason,exit_context,occurred_at
                FROM paper_fills WHERE idempotency_key=$1 ORDER BY fill_index""",
             key,
         )
@@ -290,6 +290,21 @@ async def record_exit(
     closed = position.get("closed")
     if not isinstance(closed, bool):
         raise ValueError("invalid_closed_state")
+    exit_reason = request.get("exit_reason")
+    allowed_exit_reasons = {
+        "stop_loss", "take_profit", "trailing_stop", "time_stop",
+        "signal_reversal", "liquidity_risk", "risk_limit", "manual", "unknown",
+    }
+    if exit_reason is not None and (
+        not isinstance(exit_reason, str) or exit_reason not in allowed_exit_reasons
+    ):
+        raise ValueError("invalid_exit_reason")
+    exit_context = request.get("exit_context", {})
+    if not isinstance(exit_context, dict):
+        raise ValueError("invalid_exit_context")
+    exit_context_json = _json(exit_context)
+    if len(exit_context_json.encode("utf-8")) > 8192:
+        raise ValueError("exit_context_too_large")
     fingerprint = _fingerprint(account_id, {
         "position_id": position_id, "request": request, "fill": fill, "position": position,
     })
@@ -364,11 +379,13 @@ async def record_exit(
             await conn.execute(
                 """INSERT INTO paper_fills
                    (idempotency_key,fill_index,position_id,side,filled_size_sol,
-                    token_quantity,effective_price,fee_sol,slippage_fraction,realized_net_pnl_sol)
-                   VALUES($1,0,$2,'sell',$3,$4,$5,$6,$7,$8)""",
+                    token_quantity,effective_price,fee_sol,slippage_fraction,realized_net_pnl_sol,
+                    exit_reason,exit_context)
+                   VALUES($1,0,$2,'sell',$3,$4,$5,$6,$7,$8,$9,$10::jsonb)""",
                 key, position_id, str(fill["filled_size_sol"]), str(fill["token_quantity"]),
                 str(fill["effective_price"]), str(fill["fee_sol"]),
                 str(fill["slippage_fraction"]), str(fill["realized_net_pnl_sol"]),
+                exit_reason, exit_context_json,
             )
             if closed:
                 # Serialize final-close outcome sequence per account so the BIGSERIAL
@@ -467,7 +484,7 @@ async def record_exit(
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """SELECT fill_index,position_id,side,filled_size_sol,token_quantity,
-                      effective_price,fee_sol,slippage_fraction,realized_net_pnl_sol,occurred_at
+                      effective_price,fee_sol,slippage_fraction,realized_net_pnl_sol,exit_reason,exit_context,occurred_at
                FROM paper_fills WHERE idempotency_key=$1 ORDER BY fill_index""",
             key,
         )

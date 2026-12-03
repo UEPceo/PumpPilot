@@ -176,11 +176,14 @@ impl PaperLedgerClient {
             || position.position_id != request.position_id {
             return Err(PaperLedgerClientError("inconsistent paper exit persistence payload".into()));
         }
+        let exit_reason_json = request.exit_reason
+            .map(|reason| format!(",\"exit_reason\":\"{}\"", reason.as_str()))
+            .unwrap_or_default();
         let request_json = format!(
-            "{{\"idempotency_key\":\"{}\",\"exit_quote_price\":{},\"quote_age_ms\":{},\"quote_fresh\":{},\"close_fraction\":{},\"fee_fraction\":{},\"slippage_fraction\":{}}}",
+            "{{\"idempotency_key\":\"{}\",\"exit_quote_price\":{},\"quote_age_ms\":{},\"quote_fresh\":{},\"close_fraction\":{},\"fee_fraction\":{},\"slippage_fraction\":{}{} }}",
             escape_json(&request.idempotency_key), number(request.exit_quote_price)?,
             request.quote_age_ms, request.quote_fresh, number(request.close_fraction)?,
-            number(request.fee_fraction)?, number(request.slippage_fraction)?
+            number(request.fee_fraction)?, number(request.slippage_fraction)?, exit_reason_json
         );
         let fill_json = format!(
             "{{\"filled_size_sol\":{},\"token_quantity\":{},\"effective_price\":{},\"fee_sol\":{},\"slippage_fraction\":{},\"realized_net_pnl_sol\":{}}}",

@@ -64,6 +64,7 @@ def build_report(account: dict, positions: list[dict], fills: list[dict],
     total_fees = Decimal(0)
     unclassified_loss = Decimal(0)
     sell_slippage = []
+    exit_intent_loss_distribution: dict[str, Decimal] = defaultdict(Decimal)
     reconciliation_failures = 0
 
     for position in sorted(positions, key=lambda p: (str(p.get("opened_at")), str(p["position_id"]))):
@@ -87,6 +88,11 @@ def build_report(account: dict, positions: list[dict], fills: list[dict],
             elif position_pnl < 0:
                 gross_loss += -position_pnl
                 unclassified_loss += -position_pnl
+            for sell in sells:
+                sell_pnl_value = _decimal(sell.get("realized_net_pnl_sol"))
+                if sell_pnl_value < 0:
+                    reason = sell.get("exit_reason") or "unknown"
+                    exit_intent_loss_distribution[str(reason)] += -sell_pnl_value
             total_fees += buy_fees + sell_fees
             sell_slippage.extend(_decimal(f["slippage_fraction"]) for f in sells)
         trade_rows.append({
@@ -106,8 +112,23 @@ def build_report(account: dict, positions: list[dict], fills: list[dict],
             "realized_net_pnl_sol": str(position_pnl),
             "sell_fill_pnl_sum_sol": str(sell_pnl),
             "pnl_reconciliation_delta_sol": str(delta),
-            # Exit intent/reason is not persisted in the current fill schema.
-            "loss_attribution_status": "unclassified_exit_reason_not_persisted",
+            "exit_reason_breakdown": _json_value({
+                str(reason): {
+                    "sell_fill_count": sum(1 for fill in sells if (fill.get("exit_reason") or "unknown") == reason),
+                    "negative_realized_pnl_sol": str(sum(
+                        (-_decimal(fill.get("realized_net_pnl_sol")) for fill in sells
+                         if (fill.get("exit_reason") or "unknown") == reason
+                         and _decimal(fill.get("realized_net_pnl_sol")) < 0),
+                        Decimal(0),
+                    )),
+                }
+                for reason in sorted({str(fill.get("exit_reason") or "unknown") for fill in sells})
+            }),
+            "loss_attribution_status": (
+                "exit_intent_recorded_not_causal"
+                if sells and all(fill.get("exit_reason") for fill in sells)
+                else "unclassified_exit_reason_missing"
+            ),
         })
 
     wins = sum(1 for value in pnl_values if value > 0)
@@ -168,7 +189,10 @@ def build_report(account: dict, positions: list[dict], fills: list[dict],
             ),
             "closed_position_pnl_reconciliation_failures": reconciliation_failures,
             "realized_metrics_reconciliation_valid": reconciliation_failures == 0,
-            "loss_cause_attribution": "not_available_exit_reason_not_persisted",
+            "exit_intent_loss_distribution_sol": {
+                reason: str(amount) for reason, amount in sorted(exit_intent_loss_distribution.items())
+            },
+            "loss_cause_attribution": "not_causal_root_cause_exit_intent_only",
         },
         "opportunity_counts": dict(sorted(action_counts.items())),
         "opportunities": _json_value(decisions),
@@ -209,7 +233,7 @@ async def export_account(database_url: str, account_id: str) -> dict:
                 fills = await conn.fetch(
                     """SELECT f.position_id,f.fill_index,f.side,f.filled_size_sol,f.token_quantity,
                               f.effective_price,f.fee_sol,f.slippage_fraction,
-                              f.realized_net_pnl_sol,f.occurred_at
+                              f.realized_net_pnl_sol,f.exit_reason,f.exit_context,f.occurred_at
                        FROM paper_fills f JOIN paper_positions p ON p.position_id=f.position_id
                        WHERE p.account_id=$1 ORDER BY f.position_id,f.occurred_at,f.fill_index""",
                     account_uuid
