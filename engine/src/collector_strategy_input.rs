@@ -372,6 +372,32 @@ pub fn decode_collector_strategy_input_json(
         }
     });
 
+    // Route quotes become a typed partial ExecutionReadiness record. A single
+    // Jupiter quote is not a two-provider quorum; missing size-specific exit depth,
+    // simulation and all-in costs remain None and are explicit blocking gates.
+    let execution_readiness = component_data(components, "execution_readiness")?.map(|data| {
+        let quote_age_ms = json_u64(data, "quote_age_ms");
+        let provider_count = data.get("quote_provider")
+            .and_then(|v| v.as_str())
+            .filter(|value| !value.trim().is_empty())
+            .map(|_| 1).unwrap_or(0);
+        crate::strategy::ExecutionReadiness {
+            provider_count,
+            matching_provider_count: 0,
+            mismatched_provider_count: 0,
+            provider_agreement_coverage_pct: None,
+            slot_gap_detected: true,
+            sell_quote_fresh: quote_age_ms.map(|age| age <= 3_000).unwrap_or(false),
+            sell_quote_age_ms: quote_age_ms,
+            sell_depth_to_position_ratio: json_f64(data, "sell_depth_to_position_ratio"),
+            round_trip_cost_fraction: json_f64(data, "round_trip_cost_fraction"),
+            expected_gross_edge_fraction: json_f64(data, "expected_gross_edge_fraction"),
+            minimum_net_edge_fraction: json_f64(data, "minimum_net_edge_fraction"),
+            estimated_entry_impact_pct: json_f64(data, "buy_price_impact_pct"),
+            estimated_exit_impact_pct: json_f64(data, "sell_price_impact_pct"),
+        }
+    });
+
     let candles = if let Some(data) = component_data(components, "ohlcv_history")? {
         let component_status = components.get("ohlcv_history")
             .and_then(|v| v.get("status")).and_then(|v| v.as_str()).unwrap_or("");
@@ -447,9 +473,9 @@ pub fn decode_collector_strategy_input_json(
         schema_version, mint, generated_at_ms,
         parts: StrategyInputParts {
             snapshot, onchain_graph, behaviour: launch_behaviour, rugpull, candles,
-            // These require independently verified size-specific route costs and a
-            // complete, reconciled account risk policy. They intentionally remain absent.
-            execution: None, account: None, strategy_cohort: None,
+            // AccountRisk still requires a reconciled policy, mark-to-market and
+            // stop-distance inputs; those are not inferred from a paper balance.
+            execution: execution_readiness, account: None, strategy_cohort: None,
         },
         provenance,
     })
@@ -509,6 +535,22 @@ pub fn adapt_collector_strategy_input(
         if let Some(rugpull) = envelope.parts.rugpull.as_ref() {
             if crate::rugpull::assess_rugpull(rugpull).block_new_entries {
                 missing.push("incomplete_token_control_ownership_or_exit_risk_fields");
+            }
+        }
+        if let Some(execution) = envelope.parts.execution.as_ref() {
+            if execution.provider_count < 2 || execution.matching_provider_count < 2
+                || execution.mismatched_provider_count != 0
+                || execution.provider_agreement_coverage_pct != Some(100.0)
+                || execution.slot_gap_detected {
+                missing.push("incomplete_execution_provider_quorum_and_slot_continuity");
+            }
+            if !execution.sell_quote_fresh
+                || execution.sell_quote_age_ms.map(|age| age > 3_000).unwrap_or(true)
+                || execution.sell_depth_to_position_ratio.map(|v| !v.is_finite() || v < 2.0).unwrap_or(true)
+                || execution.round_trip_cost_fraction.map(|v| !v.is_finite() || v < 0.0).unwrap_or(true)
+                || execution.expected_gross_edge_fraction.map(|v| !v.is_finite() || v <= 0.0).unwrap_or(true)
+                || execution.minimum_net_edge_fraction.map(|v| !v.is_finite() || v < 0.0).unwrap_or(true) {
+                missing.push("incomplete_execution_exit_depth_and_all_in_costs");
             }
         }
         return Err(CollectorAdapterError::MissingComponents(missing));
