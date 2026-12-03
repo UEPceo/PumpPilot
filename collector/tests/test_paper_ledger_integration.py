@@ -223,7 +223,10 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 exit_request["idempotency_key"],
             )
         self.assertEqual(exit_row["exit_reason"], "take_profit")
-        self.assertEqual(exit_row["exit_context"]["source"], "paper_supervisor")
+        exit_context = exit_row["exit_context"]
+        if isinstance(exit_context, str):
+            exit_context = json.loads(exit_context)
+        self.assertEqual(exit_context["source"], "paper_supervisor")
         self.assertEqual(fills, 1)
 
     async def test_closed_adaptive_trade_persists_net_edge_outcome_once(self):
