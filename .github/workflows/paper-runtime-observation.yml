@@ -51,8 +51,8 @@ jobs:
           paper_secret="$(python -c 'import secrets; print(secrets.token_hex(32))')"
           echo "::add-mask::$jwt_secret"
           echo "::add-mask::$paper_secret"
-          printf 'PUMPPILOT_JWT_SECRET=%s\\n' "$jwt_secret" >> "$GITHUB_ENV"
-          printf 'PUMPPILOT_INTERNAL_PAPER_SECRET=%s\\n' "$paper_secret" >> "$GITHUB_ENV"
+          printf 'PUMPPILOT_JWT_SECRET=%s\n' "$jwt_secret" >> "$GITHUB_ENV"
+          printf 'PUMPPILOT_INTERNAL_PAPER_SECRET=%s\n' "$paper_secret" >> "$GITHUB_ENV"
           unset jwt_secret paper_secret
 
       - name: Install collector dependencies
