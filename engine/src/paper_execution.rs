@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 use crate::adaptive::{AdaptiveDecision, PositionAction};
 use crate::strategy::{EntryAction, OnchainGraphEvidence, StrategyDecision, StrategyInput};
+use crate::strategy_input_builder::{build_strategy_input, StrategyInputParts};
 use crate::edge_optimizer::SetupKey;
 use crate::strategy_runtime::{apply_strategy_health_gate, AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
 use crate::indicator_intelligence::analyze as analyze_indicators;
@@ -254,8 +255,24 @@ impl PaperBook {
             relation_types: context.graph_relation_types,
             latest_event_age_ms: context.graph_latest_event_age_ms,
         };
-        let strategy_input = input.with_onchain_graph(graph_evidence);
-        request.decision = runtime.evaluate_entry_with_onchain_flow(&strategy_input, key, &flow_evidence);
+        // Assemble the candidate from its typed source evidence plus the latest collector
+        // snapshot. This is the enforced construction path before any persisted paper entry.
+        let assembled = build_strategy_input(StrategyInputParts {
+            snapshot: Some(input.snapshot.clone()),
+            onchain_graph: Some(graph_evidence),
+            behaviour: Some(input.behaviour.clone()),
+            rugpull: Some(input.rugpull.clone()),
+            candles: Some(input.candles.clone()),
+            execution: Some(input.execution.clone()),
+            account: Some(input.account.clone()),
+            strategy_cohort: input.strategy_cohort,
+        }, SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64)
+            .map_err(|missing| format!("strategy_input_missing_components:{}", missing.join(",")))?;
+        if assembled.missing_evidence.is_empty() {
+            request.decision = runtime.evaluate_entry_with_onchain_flow(&assembled.input, key, &flow_evidence);
+        } else {
+            request.decision = assembled.evaluate();
+        }
         // Strategy-quality reports are computed continuously from reconciled closed trades.
         // Critical degradation blocks entries; degraded cohorts receive a 75% size reduction.
         let strategy_health = client.strategy_health_status(account_id).map_err(|error| error.to_string())?;
@@ -272,9 +289,11 @@ impl PaperBook {
         let indicator_json = analyze_indicators(&input.candles)
             .map(|analysis| analysis.to_json()).unwrap_or_else(|| "null".to_string());
         let graph_json = format!(
-            "{{\"edge_count\":{},\"connected_wallets\":{},\"event_count\":{},\"evidence_count\":{},\"relation_types\":{},\"latest_event_age_ms\":{}}}",
+            "{{\"edge_count\":{},\"connected_wallets\":{},\"event_count\":{},\"evidence_count\":{},\"provider_confirmed_evidence_count\":{},\"provider_agreement_coverage_pct\":{},\"relation_types\":{},\"latest_event_age_ms\":{}}}",
             context.graph_edge_count, context.graph_connected_wallets, context.graph_event_count,
-            context.graph_evidence_count, context.graph_relation_types,
+            context.graph_evidence_count, context.graph_provider_confirmed_evidence_count,
+            optional_number_json(context.graph_provider_agreement_coverage_pct),
+            context.graph_relation_types,
             context.graph_latest_event_age_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
         );
         let onchain_json = format!(
