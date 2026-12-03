@@ -49,6 +49,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          minutes="${{ inputs.observation_minutes }}"
+          if ! [[ "$minutes" =~ ^[1-8]$ ]]; then
+            echo "::error::observation_minutes must be an integer from 1 to 8."
+            exit 1
+          fi
           for name in DATABASE_URL SOLANA_PROVIDER_A_HTTP SOLANA_PROVIDER_A_WS; do
             if [ -z "${!name:-}" ]; then
               echo "::error::Missing repository Actions secret for ${name}. Add PUMPPILOT_RESEARCH_DATABASE_URL, SOLANA_PROVIDER_A_HTTP and SOLANA_PROVIDER_A_WS in Settings > Secrets and variables > Actions."
