@@ -945,12 +945,12 @@ private fun WalletScreen(
             fontSize=12.sp,
         )
         if (address != null) {
-            Text("DIRECCIÓN DE DEPÓSITO", color=Muted, style=MaterialTheme.typography.labelSmall)
+            Text("DIRECCIÓN PÚBLICA · NO FONDEAR AÚN", color=Danger, style=MaterialTheme.typography.labelSmall)
             Text(address, color=Color.White, fontSize=12.sp)
             Button(onClick={onCopyAddress(address)}, modifier=Modifier.fillMaxWidth()) {
                 Text("COPIAR DIRECCIÓN")
             }
-            Text("Envía únicamente SOL a esta dirección y selecciona la red Solana (Mainnet). No envíes activos de otras redes.", color=Muted, fontSize=11.sp)
+            Text("No envíes fondos todavía. La firma y la retirada no están implementadas ni probadas; primero hay que cerrar el ciclo completo para evitar fondos bloqueados.", color=Danger, fontSize=11.sp)
         } else {
             Text("La dirección no se muestra hasta verificar la cuenta Turnkey y su asociación con PumpPilot.", color=Muted, fontSize=12.sp)
         }
