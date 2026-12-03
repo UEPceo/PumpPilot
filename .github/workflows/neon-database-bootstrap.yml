@@ -1,0 +1,81 @@
+name: PumpPilot Neon database bootstrap
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pumppilot-neon-schema-bootstrap
+  cancel-in-progress: false
+
+jobs:
+  migrate-and-verify:
+    name: Apply ordered collector migrations and verify schema
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DATABASE_URL: ${{ secrets.PUMPPILOT_RESEARCH_DATABASE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: collector/requirements.txt
+      - name: Install pinned collector dependencies
+        run: python -m pip install -r collector/requirements.txt
+      - name: Require database secret
+        shell: bash
+        run: |
+          if [ -z "${DATABASE_URL:-}" ]; then
+            echo "::error::Missing repository secret PUMPPILOT_RESEARCH_DATABASE_URL"
+            exit 1
+          fi
+      - name: Apply ordered migrations
+        run: python -m collector.migrate
+      - name: Verify required market-data schema
+        run: |
+          python - <<'PY'
+          import asyncio
+          import os
+          import asyncpg
+
+          REQUIRED = {
+              "schema_migrations",
+              "collector_raw_notifications",
+              "collector_market_snapshots",
+              "collector_ohlcv_candles",
+          }
+
+          async def main():
+              conn = await asyncpg.connect(os.environ["DATABASE_URL"], timeout=20)
+              try:
+                  rows = await conn.fetch("""
+                      SELECT table_name
+                      FROM information_schema.tables
+                      WHERE table_schema='public' AND table_type='BASE TABLE'
+                  """)
+                  found = {row["table_name"] for row in rows}
+                  missing = sorted(REQUIRED - found)
+                  applied = await conn.fetchval("SELECT count(*) FROM schema_migrations")
+                  counts = {}
+                  for table in sorted(REQUIRED - {"schema_migrations"}):
+                      if table in found:
+                          counts[table] = await conn.fetchval(
+                              f'SELECT count(*) FROM public."{table}"'
+                          )
+                  print({
+                      "migration_count": applied,
+                      "required_tables": sorted(REQUIRED),
+                      "missing_tables": missing,
+                      "row_counts": counts,
+                  })
+                  if missing or applied == 0:
+                      raise SystemExit("database_schema_verification_failed")
+              finally:
+                  await conn.close()
+
+          asyncio.run(main())
+          PY
