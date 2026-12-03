@@ -338,6 +338,15 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb)""",
                 candle_rows,
             )
+            await conn.executemany(
+                """INSERT INTO collector_mint_authority_observations
+                   (mint,provider_id,slot,observed_at,owner_program,mint_authority,
+                    freeze_authority,supply_raw,decimals,initialized,account_data_len,
+                    token_2022_extensions_present)
+                   VALUES($1,$2,$3,$4,'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+                          NULL,'FreezeAuthority111111111111111111111111111',1000000,6,TRUE,82,FALSE)""",
+                [(mint, provider_a, 100, now), (mint, provider_b, 101, now)],
+            )
 
         path = f"/internal/v1/market/{mint}/strategy-input-evidence"
         denied = await self.client.get(path)
@@ -350,8 +359,13 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(payload["entry_authorization_supported"])
         self.assertEqual(payload["components"]["token_snapshot"]["status"], "partial")
         snapshot = payload["components"]["token_snapshot"]["data"]
-        self.assertIsNone(snapshot["mint_authority_active"])
-        self.assertIsNone(snapshot["freeze_authority_active"])
+        self.assertFalse(snapshot["mint_authority_active"])
+        self.assertTrue(snapshot["freeze_authority_active"])
+        authority = payload["components"]["token_control_and_ownership_risk"]
+        self.assertEqual(authority["status"], "partial")
+        self.assertEqual(authority["data"]["provider_agreement_count"], 2)
+        self.assertEqual(authority["data"]["freeze_authority"], "FreezeAuthority111111111111111111111111111")
+        self.assertIsNone(authority["data"]["top10_holder_pct"])
         self.assertEqual(snapshot["liquidity_semantics"], "displayed_market_liquidity_not_executable_depth")
         self.assertEqual(payload["components"]["onchain_graph"]["status"], "partial")
         graph = payload["components"]["onchain_graph"]["data"]
