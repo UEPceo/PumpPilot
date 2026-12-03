@@ -15,7 +15,7 @@ The collector writes normalized evidence into the existing tables:
 | Wallet and capital-flow graph | `wallet_graph_nodes`, `wallet_graph_edges`, `wallet_graph_evidence`, `collector_capital_flow_events`, `collector_transfer_observations`, `collector_wallet_funding_links` | On-chain graph, capital rotation and dual-provider attribution |
 | Token risk | `collector_mint_authority_observations`, `collector_holder_sample_observations`, `token_launches`, `launch_checkpoints` | Mint/freeze authority, sampled concentration and launch-risk gates |
 | Learning and outcomes | `paper_strategy_observations`, `paper_edge_outcomes`, `paper_trade_scores`, `paper_strategy_shadow_outcomes`, `runtime_learning_calibration` | Adaptive learner and strategy-quality gates |
-| Paper lifecycle and audit | `paper_accounts`, `paper_positions`, `paper_fills`, `paper_decisions`, `paper_exit_attribution` (where installed) | Paper-only accounting and restart recovery |
+| Paper lifecycle and audit | `paper_accounts`, `paper_positions`, `paper_fills.exit_reason/exit_context`, `paper_decisions` | Paper-only accounting and restart recovery |
 
 Every decision must retain its source, provider identity, signature/slot where available, observation and receipt timestamps, decoder/schema version, freshness and quorum. Missing evidence remains missing; it must not be synthesized or silently promoted to a positive signal.
 
