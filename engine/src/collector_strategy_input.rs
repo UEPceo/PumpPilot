@@ -622,7 +622,7 @@ mod tests {
             "ohlcv_history":{"status":"partial","source":"collector_ohlcv_candles","observed_at_ms":9990,"field_path":"ohlcv_history","data":{"timeframe_seconds":60,"candles":[{"opened_at_ms":9990,"open":"1.0","high":"1.2","low":"0.9","close":"1.1","volume":"5"}]}},
             "launch_behaviour":{"status":"partial","source":"launch","observed_at_ms":9990,"field_path":"launch_behaviour","data":{"created_at_ms":9000,"checkpoint":{"unique_buyers":14,"top10_holder_pct":"55","sell_depth_to_position_ratio":"2.2","sell_quote_available":true}}},
             "token_control_and_ownership_risk":{"status":"partial","source":"mint_authority_quorum","observed_at_ms":9990,"field_path":"token_control_and_ownership_risk","data":{"mint_authority_active":false,"freeze_authority_active":false}},
-            "execution_readiness":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"execution_readiness","data":null},
+            "execution_readiness":{"status":"partial","source":"jupiter_swap_v2_order","observed_at_ms":9990,"field_path":"execution_readiness","data":{"quote_provider":"jupiter","quote_age_ms":2000,"buy_price_impact_pct":"1.2","sell_price_impact_pct":"2.1","quote_only":true,"transaction_built":false,"simulated":false,"network_fees_complete":true,"transfer_fee_complete":false,"execution_ready":false}},
             "account_risk_snapshot":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"account_risk_snapshot","data":null}
           }
         }"#;
@@ -646,7 +646,16 @@ mod tests {
         assert!(rugpull.ownership.creator_sold_supply_pct_60s.is_none());
         assert_eq!(rugpull.market.sell_quote_available, Some(true));
         assert!(rugpull.market.liquidity_60s_ago_quote.is_none());
-        assert!(decoded.parts.execution.is_none());
+        let execution = decoded.parts.execution.expect("route quote is preserved as typed partial execution evidence");
+        assert_eq!(execution.provider_count, 1);
+        assert_eq!(execution.matching_provider_count, 0);
+        assert!(execution.slot_gap_detected, "single quote cannot establish independent provider continuity");
+        assert!(execution.sell_quote_fresh);
+        assert_eq!(execution.sell_quote_age_ms, Some(2_000));
+        assert_eq!(execution.estimated_entry_impact_pct, Some(1.2));
+        assert_eq!(execution.estimated_exit_impact_pct, Some(2.1));
+        assert!(execution.sell_depth_to_position_ratio.is_none());
+        assert!(execution.round_trip_cost_fraction.is_none());
         assert!(decoded.parts.account.is_none());
     }
 
@@ -779,6 +788,8 @@ mod tests {
                 "account_risk_snapshot",
                 "incomplete_launch_behaviour_fields",
                 "incomplete_token_control_ownership_or_exit_risk_fields",
+                "incomplete_execution_provider_quorum_and_slot_continuity",
+                "incomplete_execution_exit_depth_and_all_in_costs",
             ]));
     }
 
