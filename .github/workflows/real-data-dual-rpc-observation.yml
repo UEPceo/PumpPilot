@@ -5,6 +5,8 @@ on:
   # This is intentionally not an always-on daemon; each run is short and read-only.
   schedule:
     - cron: "*/15 * * * *"
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       observation_minutes:
