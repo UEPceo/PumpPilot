@@ -197,7 +197,7 @@ async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, 
                     retry_after = response.headers.get("Retry-After")
                     if retry_after:
                         try:
-                            retry_delay = min(max(float(retry_after), 0.25), 8.0)
+                            retry_delay = min(max(float(retry_after), 0.25), 60.0)
                         except ValueError:
                             pass
                     if attempt < 3:
