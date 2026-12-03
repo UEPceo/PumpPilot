@@ -1777,6 +1777,9 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
         decimals = await conn.fetchrow(
             """SELECT COUNT(DISTINCT provider_id) AS provider_count,
                       MIN(decimals) AS min_decimals, MAX(decimals) AS max_decimals,
+                      MIN(slot) AS min_slot, MAX(slot) AS max_slot,
+                      COUNT(DISTINCT (owner_program,mint_authority,freeze_authority,
+                                      supply_raw,decimals,initialized)) AS agreement_count,
                       MAX(observed_at) AS latest_observed_at,
                       BOOL_OR(token_2022_extensions_present) AS token_2022_extensions_present
                FROM collector_mint_authority_observations
@@ -1789,6 +1792,9 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
         and int(decimals["provider_count"] or 0) >= 2
         and decimals["min_decimals"] is not None
         and decimals["min_decimals"] == decimals["max_decimals"]
+        and int(decimals["agreement_count"] or 0) == 1
+        and decimals["min_slot"] is not None and decimals["max_slot"] is not None
+        and int(decimals["max_slot"]) - int(decimals["min_slot"]) <= 32
         and 0 <= int(decimals["min_decimals"]) <= 18
     )
     if row is None:
