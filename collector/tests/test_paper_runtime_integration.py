@@ -368,7 +368,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     buy_in_amount_raw,buy_out_amount_raw,buy_router,buy_route_labels,
                     buy_price_impact_pct,buy_fee_bps,buy_fee_mint,
                     sell_in_amount_raw,sell_out_amount_raw,sell_router,sell_route_labels,
-                    sell_price_impact_pct,sell_fee_bps,sell_fee_mint,round_trip_net_return_pct)
+                    sell_price_impact_pct,sell_fee_bps,sell_fee_mint,round_trip_route_return_pct)
                    VALUES($1,'jupiter_swap_v2_order',$2,100000000,
                           100000000,1234,'metis','["PumpSwap"]'::jsonb,1.25,50,$3,
                           1234,101000000,'metis','["PumpSwap"]'::jsonb,2.0,50,$4,1.0)""",
