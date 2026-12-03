@@ -74,7 +74,7 @@ def _build_unsigned_memo_transaction(public_key: str, blockhash: str) -> tuple[V
     return unsigned, encoded
 
 
-def _decode_signed_transaction(result: dict[str, Any], unsigned: VersionedTransaction) -> VersionedTransaction:
+def _decode_signed_transaction(result: dict[str, Any], unsigned: VersionedTransaction, expected_public_key: str) -> VersionedTransaction:
     encoded = result.get("signed_transaction")
     if not isinstance(encoded, str) or not encoded:
         raise DevnetSmokeError("turnkey_signed_transaction_missing")
@@ -90,7 +90,11 @@ def _decode_signed_transaction(result: dict[str, Any], unsigned: VersionedTransa
         raise DevnetSmokeError("turnkey_signed_message_changed")
     if not signed.signatures or signed.signatures[0] != returned_signature:
         raise DevnetSmokeError("turnkey_signature_binding_mismatch")
-    if result.get("cluster") != "devnet" or result.get("broadcasted") is not False:
+    if (result.get("cluster") != "devnet"
+            or result.get("wallet_public_key") != expected_public_key
+            or result.get("is_complete") is not True
+            or result.get("broadcasted") is not False
+            or result.get("execution_enabled") is not False):
         raise DevnetSmokeError("turnkey_signer_response_contract_violation")
     return signed
 
@@ -186,7 +190,7 @@ async def run_turnkey_devnet_smoke(expected_account_id: str, expected_public_key
             expected_account_id=expected_account_id,
             expected_public_key=expected_public_key,
         )
-        signed = _decode_signed_transaction(signed_result, unsigned)
+        signed = _decode_signed_transaction(signed_result, unsigned, expected_public_key)
         signature = str(signed.signatures[0])
 
         encoded_signed = base64.b64encode(bytes(signed)).decode("ascii")
