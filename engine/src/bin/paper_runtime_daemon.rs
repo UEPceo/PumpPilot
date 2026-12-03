@@ -224,7 +224,7 @@ fn process_candidate_preselection(
             "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{}}}",
             readiness_evidence, adapter_status, source_envelope
         );
-        let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote);
+        let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote, decision_json);
         let fingerprint_hash = fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
             (hash ^ byte as u64).wrapping_mul(0x100000001b3)
         });
@@ -371,7 +371,13 @@ fn persist_and_apply_market_directives(
             top_wallet_flow_share_pct: context.onchain_top_wallet_share_pct,
         };
         let setup_key = SetupKey { regime: indicator_analysis.as_ref().map(|value| value.regime as u8).unwrap_or(0), setup: 0 };
-        let decision = runtime.evaluate_position_indicators(&position_id, &observation, &candles, setup_key);
+        let decision = if indicator_analysis.is_some() {
+            // The position has no persisted strategy-setup label yet, so use the
+            // explicit pooled setup bucket 0 rather than guessing its entry pattern.
+            runtime.evaluate_position_indicators(&position_id, &observation, &candles, setup_key)
+        } else {
+            runtime.evaluate_position_market(&position_id, &observation)
+        };
         // Persist the updated hysteresis counter before persisting/applying any resulting directive.
         runtime.persist_position_controller_state(client, account_id, &position_id, now_ms())
             .map_err(|error| format!("persist_adaptive_controller_state:{error}"))?;
