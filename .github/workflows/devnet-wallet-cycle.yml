@@ -41,10 +41,10 @@ jobs:
         run: |
           set -o pipefail
           python -m collector.devnet_wallet_cycle --run-devnet | while IFS= read -r line; do
-            printf '%s\\n' "$line"
+            printf '%s\n' "$line"
             if printf '%s' "$line" | jq -e '.status == "awaiting_devnet_funding"' >/dev/null 2>&1; then
               address="$(printf '%s' "$line" | jq -r '.address')"
-              body="$(printf '## Active Devnet funding request\\n\\n**Temporary address:** `%s`\\n\\n**Send:** 0.01 SOL on **Solana Devnet only**, within 20 minutes. The workflow will pay the measured network fee and refund the remainder to the configured Phantom address.\\n\\n**Run:** %s\\n\\nThe private key remains in runner memory only; it is not printed or uploaded.' "$address" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")"
+              body="$(printf '## Active Devnet funding request\n\n**Temporary address:** `%s`\n\n**Send:** 0.01 SOL on **Solana Devnet only**, within 20 minutes. The workflow will pay the measured network fee and refund the remainder to the configured Phantom address.\n\n**Run:** %s\n\nThe private key remains in runner memory only; it is not printed or uploaded.' "$address" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")"
               payload="$(jq -n --arg body "$body" '{body: $body}')"
               curl --fail-with-body --silent --show-error \
                 -X POST \
