@@ -81,6 +81,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let close_request = PaperCloseRequest {
             idempotency_key: format!("{trade_id}:exit"),
             position_id: entry.position_id.clone(),
+            exit_reason: None,
             exit_quote_price: exit_price,
             quote_age_ms: 120,
             quote_fresh: true,
