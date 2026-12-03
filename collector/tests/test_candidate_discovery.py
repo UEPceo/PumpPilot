@@ -1,9 +1,14 @@
 import unittest
 
-from collector.candidate_discovery import assess_candidate
+from collector.candidate_discovery import assess_candidate, is_candidate_mint
 
 
 class CandidateDiscoveryTests(unittest.TestCase):
+    def test_quote_assets_are_never_discovered_as_token_candidates(self):
+        self.assertFalse(is_candidate_mint("So11111111111111111111111111111111111111112"))
+        self.assertFalse(is_candidate_mint("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"))
+        self.assertTrue(is_candidate_mint("8QD88G1bSuig2NwVgcQsL8oKpQQyhkWGynxAqwgwpump"))
+
     def test_incomplete_candidate_never_authorizes_entry(self):
         result = assess_candidate({})
         self.assertEqual(result["candidate_state"], "awaiting_evidence")
