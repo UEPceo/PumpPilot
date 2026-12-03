@@ -15,6 +15,7 @@ from decimal import Decimal, InvalidOperation
 from urllib.parse import urlencode
 
 import aiohttp
+from .jupiter_route_quotes import fetch_order_quote
 
 ORDER_URL = "https://api.jup.ag/swap/v2/order"
 SOL_MINT = "So11111111111111111111111111111111111111112"
@@ -234,28 +235,62 @@ async def simulate_dual_rpc(
 async def run_live_order_preflight(
     session: aiohttp.ClientSession, *, mint: str, amount_lamports: int, taker: str,
 ) -> dict:
-    order = await fetch_execution_order(
+    buy = await fetch_execution_order(
         session, input_mint=SOL_MINT, output_mint=mint,
         amount=amount_lamports, taker=taker,
     )
-    simulation = await simulate_dual_rpc(session, order["transaction"])
+    # A sell quote is fetched for the exact expected token output. It is deliberately
+    # quote-only: simulating a sell before owning the tokens would be misleading.
+    sell = await fetch_order_quote(
+        session, input_mint=mint, output_mint=SOL_MINT,
+        amount=str(buy["out_amount"]),
+    )
+    simulation = await simulate_dual_rpc(session, buy["transaction"])
+    round_trip_return = (
+        Decimal(sell["out_amount"]) / Decimal(amount_lamports) - Decimal(1)
+    ) * Decimal(100)
     missing = [
         "token_2022_transfer_fee_verification",
+        "mint_decimals_and_token_program_verification",
         "instruction_program_and_account_allowlist",
+        "complete_stressed_round_trip_cost_model",
+        "fresh_sell_transaction_and_simulation_at_exit",
         "turnkey_signer_transaction_signing",
         "finalized_transaction_reconciliation",
         "durable_live_arming_and_kill_switch",
     ]
-    if order["missing_network_fees"]:
-        missing.extend("network_fee:" + item for item in order["missing_network_fees"])
+    if buy["missing_network_fees"]:
+        missing.extend("buy_network_fee:" + item for item in buy["missing_network_fees"])
+    sell_fee_missing = [
+        name for name, value in (
+            ("signatureFeeLamports", sell["signature_fee_lamports"]),
+            ("prioritizationFeeLamports", sell["priority_fee_lamports"]),
+            ("rentFeeLamports", sell["rent_fee_lamports"]),
+        ) if value is None
+    ]
+    if sell_fee_missing:
+        missing.extend("sell_network_fee:" + item for item in sell_fee_missing)
     return {
-        "mint": mint, "taker": taker, "request_id": order["request_id"],
+        "mint": mint, "taker": taker, "request_id": buy["request_id"],
         "quote_provider": "jupiter_swap_v2_order",
-        "observed_at": order["observed_at"].isoformat(),
-        "in_amount_lamports": order["in_amount"], "out_amount_raw": order["out_amount"],
-        "router": order["router"], "route_labels": order["route_labels"],
-        "price_impact": order["price_impact"], "fee_bps": order["fee_bps"],
-        "fee_mint": order["fee_mint"], "network_fees": order["network_fees"],
+        "observed_at": buy["observed_at"].isoformat(),
+        "in_amount_lamports": buy["in_amount"], "buy_out_amount_raw": buy["out_amount"],
+        "buy_router": buy["router"], "buy_route_labels": buy["route_labels"],
+        "buy_price_impact": buy["price_impact"], "buy_fee_bps": buy["fee_bps"],
+        "buy_fee_mint": buy["fee_mint"], "buy_network_fees": buy["network_fees"],
+        "sell_quote": {
+            "in_amount_raw": sell["in_amount"], "out_amount_lamports": sell["out_amount"],
+            "router": sell["router"], "route_labels": sell["route_labels"],
+            "price_impact_pct": sell["price_impact_pct"], "fee_bps": sell["fee_bps"],
+            "fee_mint": sell["fee_mint"],
+            "network_fees": {
+                "signature_fee_lamports": sell["signature_fee_lamports"],
+                "priority_fee_lamports": sell["priority_fee_lamports"],
+                "rent_fee_lamports": sell["rent_fee_lamports"],
+            },
+            "quote_only": True,
+        },
+        "round_trip_route_return_pct": str(round_trip_return),
         "simulation": simulation,
         "unsigned_transaction_assembled": True,
         "transaction_simulated": True,
