@@ -2653,8 +2653,11 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
             "unique_sellers_5m": row["unique_sellers_5m"],
             "candles_1m_count": row["candles_1m_count"],
             "market_data_age_ms": row["market_data_age_ms"],
-            "missing_evidence": row["missing_evidence"],
-            "readiness_evidence": row["readiness_evidence"],
+            # asyncpg returns json/jsonb columns as strings unless a custom codec
+            # is installed. Emit native JSON values so the Rust candidate parser
+            # receives an object/array instead of a quoted JSON string.
+            "missing_evidence": _json_value(row["missing_evidence"]),
+            "readiness_evidence": _json_value(row["readiness_evidence"]),
             "strategy_input_ready": row["strategy_input_ready"],
             "entry_authorized": row["entry_authorized"],
             "last_seen_at_ms": row["last_seen_at_ms"],
