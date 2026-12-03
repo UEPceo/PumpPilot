@@ -4,10 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       confirm_devnet:
-        description: "Generate an ephemeral Devnet wallet, wait for a 0.01 SOL funding transfer from Phantom, and verify a tiny transfer"
+        description: "Generate an ephemeral Devnet fee payer, test a network fee, and refund the remainder"
         required: true
         type: boolean
         default: false
+      refund_address:
+        description: "Your Phantom public address on Devnet; the workflow returns the balance minus its fee here"
+        required: true
+        type: string
+        default: "6tdpXFYyeNCjNhrpkPZkYhGupU6uSiDAJigZRhiSG4tk"
 
 permissions:
   contents: read
@@ -32,4 +37,5 @@ jobs:
           PUMPPILOT_ALLOW_DEVNET_WALLET_TEST: "1"
           GITHUB_TOKEN: ${{ github.token }}
           PUMPPILOT_PR_NUMBER: "80"
+          PUMPPILOT_DEVNET_REFUND_ADDRESS: ${{ inputs.refund_address }}
         run: python -m collector.devnet_wallet_cycle --run-devnet
