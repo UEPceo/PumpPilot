@@ -126,9 +126,6 @@ class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(session.requests), 2)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class DecodeQueueShutdownTests(unittest.IsolatedAsyncioTestCase):
     async def test_drain_waits_for_queued_decode_work(self):
@@ -140,7 +137,6 @@ class DecodeQueueShutdownTests(unittest.IsolatedAsyncioTestCase):
             queue.task_done()
 
         task = asyncio.create_task(worker())
-        from collector.worker import drain_decode_queue
         self.assertTrue(await drain_decode_queue(queue, 0.5))
         await task
         self.assertEqual(queue.qsize(), 0)
@@ -151,3 +147,7 @@ class DecodeQueueShutdownTests(unittest.IsolatedAsyncioTestCase):
         from collector.worker import drain_decode_queue
         self.assertFalse(await drain_decode_queue(queue, 0.01))
         self.assertEqual(queue.qsize(), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
