@@ -47,7 +47,7 @@ class PaperQuoteContractTests(unittest.TestCase):
             token_decimals=9,
             token_decimals_verified=True,
             transfer_fee_complete=True,
-            now=datetime(2026, 12, 3, 12, 0, 5, tzinfo=timezone.utc),
+            now=kwargs.pop("now", datetime(2026, 12, 3, 12, 0, 5, tzinfo=timezone.utc)),
             **kwargs,
         )
 
