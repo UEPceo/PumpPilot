@@ -40,6 +40,7 @@ fun LocalRuntimePanel() {
     var secondaryRpc by remember { mutableStateOf(savedConfig?.secondaryRpcUrl.orEmpty()) }
     var secondaryWs by remember { mutableStateOf(savedConfig?.secondaryWsUrl.orEmpty()) }
     var expanded by remember { mutableStateOf(savedConfig == null) }
+    var configReady by remember { mutableStateOf(savedConfig != null) }
     var configStatus by remember { mutableStateOf(if (savedConfig == null) "Dos proveedores aún no configurados" else "Dos proveedores guardados cifrados") }
     val snapshot by repository.observeRuntimeState().collectAsState(
         initial = RuntimeSnapshot(LocalRuntimeStore.STOPPED, 0L, "Estado local listo"),
@@ -55,31 +56,34 @@ fun LocalRuntimePanel() {
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text("RUNTIME LOCAL · ANDROID", color = RuntimeCyan)
+            Text("CONTROL PRINCIPAL DEL BOT · ANDROID", color = RuntimeCyan)
             Text(
                 when (snapshot.status) {
-                    LocalRuntimeStore.ACTIVE -> "FEED SOLANA ACTIVO · SOLO LECTURA"
-                    LocalRuntimeStore.PAUSED -> "PAUSADO"
-                    else -> "DETENIDO"
+                    LocalRuntimeStore.ACTIVE -> "ACTIVADO · OBSERVACIÓN ON-CHAIN"
+                    LocalRuntimeStore.PAUSED -> "PAUSADO · SIN INGESTA"
+                    else -> "DESACTIVADO"
                 },
                 color = Color.White,
             )
             Text(snapshot.reason, color = RuntimeMuted)
             Text(configStatus, color = RuntimeMuted)
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = { sendRuntimeCommand(context, LocalRuntimeService.ACTION_START) },
-                    enabled = snapshot.status != LocalRuntimeStore.ACTIVE,
-                ) { Text("INICIAR FEED") }
-                OutlinedButton(
-                    onClick = { sendRuntimeCommand(context, LocalRuntimeService.ACTION_PAUSE) },
-                    enabled = snapshot.status == LocalRuntimeStore.ACTIVE,
-                ) { Text("PAUSAR") }
-                OutlinedButton(
-                    onClick = { sendRuntimeCommand(context, LocalRuntimeService.ACTION_STOP) },
-                    enabled = snapshot.status != LocalRuntimeStore.STOPPED,
-                ) { Text("DETENER") }
+            Button(
+                onClick = {
+                    sendRuntimeCommand(
+                        context,
+                        if (snapshot.status == LocalRuntimeStore.ACTIVE) LocalRuntimeService.ACTION_STOP
+                        else LocalRuntimeService.ACTION_START,
+                    )
+                },
+                enabled = configReady || snapshot.status == LocalRuntimeStore.ACTIVE,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(if (snapshot.status == LocalRuntimeStore.ACTIVE) "DESACTIVAR BOT" else "ACTIVAR BOT")
             }
+            Text(
+                "Al activarlo se inicia el feed local de Solana y la observación de mercado. Esta versión no firma ni envía transacciones: el modo de ejecución LIVE permanece bloqueado hasta superar sus verificaciones.",
+                color = RuntimeMuted,
+            )
             OutlinedButton(onClick = { expanded = !expanded }, modifier = Modifier.fillMaxWidth()) {
                 Text(if (expanded) "OCULTAR PROVEEDORES" else "CONFIGURAR PROVEEDORES SOLANA")
             }
@@ -95,6 +99,7 @@ fun LocalRuntimePanel() {
                     onClick = {
                         runCatching {
                             configStore.save(SolanaProviderConfig(primaryRpc.trim(), primaryWs.trim(), secondaryRpc.trim(), secondaryWs.trim()))
+                            configReady = true
                             configStatus = "Configuración válida y cifrada en este dispositivo"
                             expanded = false
                         }.onFailure { configStatus = it.message ?: "Configuración no válida" }
@@ -104,6 +109,7 @@ fun LocalRuntimePanel() {
                 OutlinedButton(
                     onClick = {
                         configStore.clear()
+                        configReady = false
                         primaryRpc = ""; primaryWs = ""; secondaryRpc = ""; secondaryWs = ""
                         configStatus = "Configuración eliminada"
                     },
