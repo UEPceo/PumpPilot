@@ -6,6 +6,7 @@ transaction-signing or broadcasting operation; live execution remains disabled.
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 import time
 from typing import Any
@@ -126,6 +127,90 @@ async def turnkey_connection_status(
         _cache_account_id = expected_account_id
         _cache_at = time.monotonic()
         return dict(result)
+
+
+def _decode_versioned_transaction(raw: bytes):
+    from solders.transaction import VersionedTransaction
+    return VersionedTransaction.from_bytes(raw)
+
+
+def _create_turnkey_signer(config: dict[str, str]):
+    from solana_keychain.turnkey import TurnkeySigner, TurnkeySignerConfig
+    signer_config = {
+        key: config[key] for key in (
+            "api_public_key", "api_private_key", "organization_id",
+            "private_key_id", "public_key", "api_base_url",
+        )
+    }
+    return TurnkeySigner(TurnkeySignerConfig(**signer_config))
+
+
+async def sign_devnet_transaction(
+    unsigned_transaction_b64: str,
+    *,
+    expected_account_id: str,
+    expected_public_key: str,
+) -> dict[str, Any]:
+    """Sign one Devnet transaction with Turnkey; never broadcasts or submits it.
+
+    This is deliberately unavailable unless a separate Devnet-only approval flag is
+    explicitly enabled. Mainnet is rejected here regardless of any other setting.
+    """
+    if os.getenv("PUMPPILOT_DEVNET_SIGNING_APPROVED", "").strip().lower() != "true":
+        raise RuntimeError("devnet_signing_not_approved")
+    if os.getenv("PUMPPILOT_EXECUTION_CLUSTER", "").strip().lower() != "devnet":
+        raise RuntimeError("signing_cluster_must_be_devnet")
+    if not expected_account_id or not expected_public_key:
+        raise RuntimeError("expected_wallet_binding_required")
+    if not isinstance(unsigned_transaction_b64, str) or not unsigned_transaction_b64:
+        raise RuntimeError("unsigned_transaction_missing")
+    try:
+        raw = base64.b64decode(unsigned_transaction_b64, validate=True)
+    except Exception:
+        raise RuntimeError("unsigned_transaction_base64_invalid") from None
+    if not raw or len(raw) > 1232:
+        raise RuntimeError("unsigned_transaction_size_invalid")
+
+    config = _configuration()
+    if config["public_key"] != expected_public_key:
+        raise RuntimeError("turnkey_public_key_binding_mismatch")
+    if config["paper_account_id"] != expected_account_id:
+        raise RuntimeError("turnkey_account_binding_mismatch")
+
+    status = await turnkey_connection_status(
+        expected_account_id=expected_account_id, force_refresh=True
+    )
+    if not status.get("available") or status.get("wallet_public_key") != expected_public_key:
+        raise RuntimeError("turnkey_signer_preflight_not_available")
+
+    transaction = _decode_versioned_transaction(raw)
+    signer = _create_turnkey_signer(config)
+    if str(signer.pubkey) != expected_public_key:
+        raise RuntimeError("turnkey_signer_pubkey_mismatch")
+    if not await asyncio.wait_for(signer.is_available(), timeout=10.0):
+        raise RuntimeError("turnkey_signer_unavailable")
+    signed = await asyncio.wait_for(signer.sign_transaction(transaction), timeout=20.0)
+    encoded = getattr(signed, "encoded_transaction", None)
+    signature = getattr(signed, "signature", None)
+    complete = getattr(signed, "is_complete", False)
+    if not isinstance(encoded, str) or not encoded or signature is None or complete is not True:
+        raise RuntimeError("turnkey_signed_transaction_incomplete")
+    try:
+        signed_bytes = base64.b64decode(encoded, validate=True)
+    except Exception:
+        raise RuntimeError("turnkey_signed_transaction_encoding_invalid") from None
+    if not signed_bytes or len(signed_bytes) > 1232:
+        raise RuntimeError("turnkey_signed_transaction_size_invalid")
+    return {
+        "provider": "turnkey",
+        "cluster": "devnet",
+        "wallet_public_key": expected_public_key,
+        "signed_transaction": encoded,
+        "signature": str(signature),
+        "is_complete": True,
+        "broadcasted": False,
+        "execution_enabled": False,
+    }
 
 
 def reset_turnkey_status_cache_for_tests() -> None:

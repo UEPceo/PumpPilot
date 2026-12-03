@@ -4,11 +4,15 @@
 
 The Android local runtime can ingest Pump/PumpSwap events from two independent Solana RPC providers and persist on-device observations. Its start/stop service is read-only. The collector-to-Rust `live_strategy_input_adapter` validates a signed evidence envelope and emits a strategy decision report, with `transaction_built=false`, `signature_created=false`, and `network_broadcast=false`.
 
-`collector/live_runtime_adapter.py` is an observe-only bridge. `collector/turnkey_signer.py` performs Turnkey connectivity and key-match preflight only. Its response hardcodes `signing_enabled=false` and `live_execution_enabled=false`. There is currently no implemented end-to-end LIVE signer, transaction builder, simulation, broadcast, confirmation, or fill reconciliation path. The current Android app therefore must not present the observer toggle as real-money trading activation.
+`collector/live_runtime_adapter.py` is an observe-only bridge. `collector/turnkey_signer.py` performs Turnkey connectivity and key-match preflight. It now also contains an isolated Devnet-only `sign_devnet_transaction` primitive gated by `PUMPPILOT_DEVNET_SIGNING_APPROVED=true` and `PUMPPILOT_EXECUTION_CLUSTER=devnet`; it signs a supplied versioned transaction and returns it without broadcasting. The function is not yet wired to an execution endpoint or order lifecycle. There is still no implemented end-to-end LIVE transaction builder, execution submission, confirmation, or fill reconciliation path. The current Android app therefore must not present the observer toggle as real-money trading activation.
 
 ## Android master switch
 
 The master switch in `LocalRuntimePanel` starts or stops the local read-only on-chain observer. It is labelled as observation and explicitly reports that LIVE execution remains blocked. It is a functional feed kill switch, not an execution arming control.
+
+## Devnet signing boundary
+
+The new signer primitive is intended only for controlled Devnet integration tests. It checks the configured public-key and research-account binding, forces a fresh Turnkey availability preflight, enforces a 10-second availability timeout and 20-second signing timeout, rejects incomplete signatures and never broadcasts. The explicit approval flag defaults off. Mainnet is rejected by this function.
 
 ## Required LIVE implementation sequence
 
