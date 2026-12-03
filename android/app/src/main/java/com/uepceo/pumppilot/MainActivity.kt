@@ -2,6 +2,9 @@ package com.uepceo.pumppilot
 
 import android.os.Bundle
 import android.content.Intent
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.widget.Toast
 import android.os.Handler
 import android.os.Looper
 import androidx.activity.ComponentActivity
@@ -33,6 +36,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+import java.math.BigDecimal
 
 private val Navy = Color(0xFF080D1A)
 private val Panel = Color(0xFF111827)
@@ -129,7 +133,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class Tab { RADAR, MAP, LAB }
+private enum class Tab { RADAR, MAP, WALLET, LAB }
 
 private data class LabScenario(val name:String,val expected:String,val dangerous:Boolean)
 
@@ -597,6 +601,7 @@ fun PumpPilotScreen() {
             NavigationBar(containerColor=Panel) {
                 NavigationBarItem(selected=tab==Tab.RADAR,onClick={tab=Tab.RADAR},icon={},label={Text("Inicio")})
                 NavigationBarItem(selected=tab==Tab.MAP,onClick={tab=Tab.MAP},icon={},label={Text("On-chain")})
+                NavigationBarItem(selected=tab==Tab.WALLET,onClick={tab=Tab.WALLET},icon={},label={Text("Cartera")})
             }
         }) { padding ->
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(padding).padding(horizontal=16.dp, vertical=12.dp), verticalArrangement=Arrangement.spacedBy(12.dp)) {
@@ -615,6 +620,7 @@ fun PumpPilotScreen() {
                         graphCursor = cursor
                         events.forEach { addGraphEvent(it) }
                     }
+                    Tab.WALLET -> WalletManagementScreen()
                     Tab.LAB -> Unit
                 }
                 BrainConsole(
@@ -1077,6 +1083,113 @@ private fun Metric(label:String,value:String,modifier:Modifier=Modifier) {
         Column(Modifier.padding(10.dp)) {
             Text(label,color=Muted,fontSize=10.sp)
             Text(value,style=MaterialTheme.typography.headlineSmall)
+        }
+    }
+}
+
+
+
+@Composable
+private fun WalletManagementScreen() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val addressStore = remember { WalletAddressStore(context) }
+    val providerStore = remember { SolanaProviderConfigStore(context) }
+    val balanceClient = remember { SolanaBalanceClient() }
+    var publicKey by remember { mutableStateOf(addressStore.load().orEmpty()) }
+    var savedAddress by remember { mutableStateOf(addressStore.load()) }
+    var balance by remember { mutableStateOf("—") }
+    var status by remember { mutableStateOf("Configura la dirección pública de la wallet operativa.") }
+    var busy by remember { mutableStateOf(false) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Card(colors = CardDefaults.cardColors(containerColor = Panel), modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("CARTERA OPERATIVA", color = Cyan, style = MaterialTheme.typography.titleMedium)
+                Text("Solo se guarda la dirección pública. No introduzcas aquí una recovery phrase ni una clave privada.", color = Muted)
+                OutlinedTextField(
+                    value = publicKey,
+                    onValueChange = { publicKey = it.trim() },
+                    label = { Text("Dirección pública Solana") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Button(
+                    onClick = {
+                        runCatching { addressStore.save(publicKey); savedAddress = publicKey; balance = "—"; status = "Dirección pública guardada localmente. Aún debes verificarla contra Turnkey antes de depositar." }
+                            .onFailure { status = it.message ?: "No se pudo guardar la dirección." }
+                    },
+                    enabled = WalletAddressStore.isValidSolanaPublicKey(publicKey),
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("GUARDAR DIRECCIÓN") }
+                if (savedAddress != null) {
+                    Text("Dirección configurada", color = Muted, fontSize = 12.sp)
+                    Text(savedAddress.orEmpty(), color = Color.White, fontSize = 12.sp)
+                    OutlinedButton(
+                        onClick = {
+                            val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            clipboard.setPrimaryClip(ClipData.newPlainText("PumpPilot wallet", savedAddress))
+                            Toast.makeText(context, "Dirección copiada", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("COPIAR DIRECCIÓN DE DEPÓSITO") }
+                    Button(
+                        onClick = {
+                            busy = true
+                            status = "Consultando saldo en dos proveedores independientes…"
+                            scope.launch {
+                                try {
+                                    val result = withContext(Dispatchers.IO) {
+                                        val providers = providerStore.load()
+                                            ?: throw IllegalStateException("Configura primero los dos RPC Solana.")
+                                        balanceClient.getQuorumBalance(savedAddress.orEmpty(), providers)
+                                    }
+                                    balance = BigDecimal.valueOf(result.lamports).movePointLeft(9).stripTrailingZeros().toPlainString()
+                                    status = "Saldo confirmado por dos proveedores · slot conservador ${result.slot}"
+                                } catch (error: Exception) {
+                                    balance = "—"
+                                    status = error.message ?: "No se pudo verificar el saldo."
+                                } finally {
+                                    busy = false
+                                }
+                            }
+                        },
+                        enabled = !busy && savedAddress != null,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(if (busy) "CONSULTANDO…" else "CONSULTAR SALDO") }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Saldo SOL", color = Muted)
+                        Text(balance, color = Color.White, style = MaterialTheme.typography.titleLarge)
+                    }
+                    Text(
+                        "No deposites hasta comprobar que esta dirección coincide exactamente con la wallet operativa de Turnkey y que los RPC configurados pertenecen a la red correcta.",
+                        color = Danger,
+                        fontSize = 12.sp,
+                    )
+                    OutlinedButton(onClick = {
+                        addressStore.clear()
+                        publicKey = ""
+                        savedAddress = null
+                        balance = "—"
+                        status = "Dirección local eliminada."
+                    }, modifier = Modifier.fillMaxWidth()) { Text("BORRAR DIRECCIÓN") }
+                }
+            }
+        }
+        Card(colors = CardDefaults.cardColors(containerColor = Panel), modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("DEPÓSITOS Y RETIRADAS", color = Cyan, style = MaterialTheme.typography.titleMedium)
+                Text("Depósito: copia la dirección pública anterior y verifica la red antes de enviar SOL.", color = Muted)
+                Button(onClick = {}, enabled = false, modifier = Modifier.fillMaxWidth()) {
+                    Text("RETIRAR · BLOQUEADO")
+                }
+                Text(
+                    "Las retiradas seguirán deshabilitadas hasta completar la firma Turnkey integrada en Android, la simulación exacta, el envío y la conciliación finalizada en cadena.",
+                    color = Muted,
+                    fontSize = 12.sp,
+                )
+                Text(status, color = Muted, fontSize = 12.sp)
+            }
         }
     }
 }
