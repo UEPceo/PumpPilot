@@ -92,7 +92,7 @@ pub fn build_strategy_input(parts: StrategyInputParts, now_ms: u64)
     let account = parts.account.expect("validated account component");
 
     let mut missing_evidence = Vec::new();
-    if snapshot.source_lag_ms > 2_000 { missing_evidence.push("fresh_token_snapshot"); }
+    if snapshot.source_lag_ms > 75_000 { missing_evidence.push("fresh_token_snapshot"); }
     if snapshot.liquidity_sol.map(|v| !v.is_finite() || v <= 0.0).unwrap_or(true)
         || snapshot.market_cap_sol.map(|v| !v.is_finite() || v <= 0.0).unwrap_or(true)
         || snapshot.mint_authority_active.is_none()
