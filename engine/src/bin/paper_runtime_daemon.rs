@@ -575,7 +575,7 @@ fn run() -> Result<(), String> {
         if let Err(error) = book.reconcile_persisted(&client, &account_id) {
             let reconcile_ms = reconcile_started.elapsed().as_millis();
             eprintln!("paper_runtime_integrity_failure={error};reconcile_ms={reconcile_ms}");
-            if max_cycles > 0 && cycles >= max_cycles { break; }
+            if max_cycles > 0 && cycles >= max_cycles { break Ok(()); }
             continue;
         }
         let reconcile_ms = reconcile_started.elapsed().as_millis();
@@ -636,7 +636,7 @@ fn run() -> Result<(), String> {
         }
         if max_cycles > 0 && cycles >= max_cycles {
             println!("{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"bounded_observation_complete\",\"cycles\":{}}}", cycles);
-            break;
+            break Ok(());
         }
     }
 }
