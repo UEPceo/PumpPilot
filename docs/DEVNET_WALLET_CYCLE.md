@@ -7,7 +7,7 @@ This workflow tests that a newly generated disposable Devnet account can pay one
 1. Start the workflow manually with confirm_devnet=true.
 2. Keep the prefilled refund address equal to your own Phantom public address. It is a public address, never a secret.
 3. The runner verifies the Solana Devnet genesis hash.
-4. It generates a fresh fee-payer keypair in process memory and publishes only its public address in the PR #80 conversation, the Actions log and the job summary.
+4. It generates a fresh fee-payer keypair in process memory and publishes only its public address to the live Actions log and the job summary.
 5. Send 0.01 Devnet SOL from Phantom to that temporary address within 20 minutes.
 6. The runner obtains the exact fee for a simple System Program transfer, sends the funded balance minus that fee back to your configured Phantom address, and verifies the transaction fee, refund delta and zero remaining balance on the ephemeral payer.
 
@@ -22,7 +22,7 @@ This workflow tests that a newly generated disposable Devnet account can pay one
 
 ## Run
 
-Open Actions → Solana Devnet wallet-cycle smoke test → Run workflow. Enable confirm_devnet. Keep the prefilled refund address as your Phantom public address unless you deliberately want to refund to a different Devnet address. Start the run, then copy the public funding address from the newest PumpPilot Devnet funding address (temporary) comment in PR #80.
+Open Actions → Solana Devnet wallet-cycle smoke test → Run workflow. Enable confirm_devnet. Keep the prefilled refund address as your Phantom public address unless you deliberately want to refund to a different Devnet address. Start the run, open the active job, expand the “Generate ephemeral wallet and publish funding address to live log” step, and copy the address from its live log output. The same address is also recorded in the job summary after the step finishes.
 
 In Phantom, switch to Solana Devnet and send 0.01 SOL to that address. The workflow will pay the network fee and refund the remainder.
 
