@@ -183,7 +183,7 @@ async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, 
         "jsonrpc": "2.0", "id": 1, "method": "getTransaction",
         "params": [signature, {
             "encoding": "json", "commitment": COMMITMENT,
-            "maxSupportedTransactionVersion": 0,
+            "maxSupportedTransactionVersion": 1,
         }],
     }
     last_reason = "unknown"
