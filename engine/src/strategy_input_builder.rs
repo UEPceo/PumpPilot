@@ -51,65 +51,11 @@ impl StrategyInputBuild {
     }
 }
 
-pub fn build_strategy_input(parts: StrategyInputParts, now_ms: u64)
-    -> Result<StrategyInputBuild, Vec<&'static str>>
-{
-    let mut missing_components = Vec::new();
-    if parts.snapshot.is_none() { missing_components.push("token_snapshot"); }
-    if parts.onchain_graph.is_none() { missing_components.push("onchain_graph"); }
-    if parts.behaviour.is_none() { missing_components.push("launch_behaviour"); }
-    if parts.rugpull.is_none() { missing_components.push("token_control_and_ownership_risk"); }
-    if parts.candles.is_none() { missing_components.push("ohlcv_history"); }
-    if parts.execution.is_none() { missing_components.push("execution_readiness"); }
-    if parts.account.is_none() { missing_components.push("account_risk_snapshot"); }
-    if !missing_components.is_empty() { return Err(missing_components); }
-
-    let snapshot = parts.snapshot.expect("validated snapshot component");
-    let onchain_graph = parts.onchain_graph.expect("validated graph component");
-    let behaviour = parts.behaviour.expect("validated behaviour component");
-    let rugpull = parts.rugpull.expect("validated rugpull component");
-    let candles = parts.candles.expect("validated candles component");
-    let execution = parts.execution.expect("validated execution component");
-    let account = parts.account.expect("validated account component");
-
-    let mut missing_evidence = Vec::new();
-    if snapshot.source_lag_ms > 2_000 { missing_evidence.push("fresh_token_snapshot"); }
-    if snapshot.liquidity_sol.map(|v| !v.is_finite() || v <= 0.0).unwrap_or(true)
-        || snapshot.market_cap_sol.map(|v| !v.is_finite() || v <= 0.0).unwrap_or(true)
-        || snapshot.mint_authority_active.is_none()
-        || snapshot.freeze_authority_active.is_none()
-        || snapshot.top10_holder_pct.is_none()
-        || snapshot.creator_rug_rate.is_none() {
-        missing_evidence.push("complete_token_snapshot_controls_and_market");
-    }
-    if onchain_graph.edge_count == 0 || onchain_graph.connected_wallets == 0
-        || onchain_graph.event_count == 0 || onchain_graph.evidence_count == 0
-        || onchain_graph.provider_confirmed_evidence_count == 0
-        || onchain_graph.provider_agreement_coverage_pct != Some(100.0)
-        || onchain_graph.latest_event_age_ms.map(|age| age > 120_000).unwrap_or(true) {
-        missing_evidence.push("fresh_evidence_backed_onchain_graph");
-    }
-    if !assess_launch_behaviour(&behaviour).eligible_for_paper_review {
-        missing_evidence.push("complete_launch_behaviour_evidence");
-    }
-    if assess_rugpull(&rugpull).block_new_entries {
-        missing_evidence.push("complete_token_control_ownership_and_exit_risk");
-    }
-    if candles.len() < 35 || candles.iter().any(|c| !c.is_valid()) {
-        missing_evidence.push("at_least_35_valid_ohlcv_candles");
-    }
-    if execution.provider_count < 2 || execution.matching_provider_count < 2
-        || execution.mismatched_provider_count != 0
-        || execution.provider_agreement_coverage_pct != Some(100.0)
-        || execution.slot_gap_detected {
-        missing_evidence.push("independent_provider_quorum_and_slot_continuity");
-    }
+fn execution_evidence_is_valid(execution: &ExecutionReadiness) -> bool {
     if !execution.sell_quote_fresh
         || execution.sell_quote_age_ms.map(|age| age > 3_000).unwrap_or(true)
         || execution.sell_depth_to_position_ratio.map(|v| !v.is_finite() || v < 2.0).unwrap_or(true)
-        || execution.round_trip_cost_fraction.is_none()
-        || execution.expected_gross_edge_fraction.is_none()
-        || execution.minimum_net_edge_fraction.is_none() {
+        || !execution_evidence_is_valid(&execution) {
         missing_evidence.push("fresh_size_specific_exit_quote_depth_and_all_in_costs");
     }
     let account_values = [
@@ -151,6 +97,40 @@ mod tests {
             "token_control_and_ownership_risk", "ohlcv_history",
             "execution_readiness", "account_risk_snapshot",
         ]);
+    }
+
+    fn valid_execution_readiness() -> ExecutionReadiness {
+        ExecutionReadiness {
+            provider_count: 2, matching_provider_count: 2, mismatched_provider_count: 0,
+            provider_agreement_coverage_pct: Some(100.0), slot_gap_detected: false,
+            sell_quote_fresh: true, sell_quote_age_ms: Some(100),
+            sell_depth_to_position_ratio: Some(3.0),
+            round_trip_cost_fraction: Some(0.02),
+            expected_gross_edge_fraction: Some(0.08),
+            minimum_net_edge_fraction: Some(0.01),
+            estimated_entry_impact_pct: Some(0.5),
+            estimated_exit_impact_pct: Some(1.0),
+        }
+    }
+
+    #[test]
+    fn execution_evidence_rejects_out_of_range_costs_and_impacts() {
+        let mut execution = valid_execution_readiness();
+        execution.round_trip_cost_fraction = Some(0.25);
+        execution.estimated_exit_impact_pct = Some(6.0);
+        let invalid = execution;
+        assert!(!execution_evidence_is_valid(&invalid));
+    }
+
+    #[test]
+    fn execution_evidence_requires_positive_net_edge_after_costs_and_buffer() {
+        let mut execution = valid_execution_readiness();
+        execution.expected_gross_edge_fraction = Some(0.03);
+        execution.round_trip_cost_fraction = Some(0.02);
+        execution.minimum_net_edge_fraction = Some(0.02);
+        assert!(!execution_evidence_is_valid(&execution));
+        let valid = valid_execution_readiness();
+        assert!(execution_evidence_is_valid(&valid));
     }
 
     #[test]
