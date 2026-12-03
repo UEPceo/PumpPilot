@@ -1,7 +1,7 @@
 import base64
 import unittest
 
-from collector.holder_samples import HolderSampleError, _b58encode, parse_token_account
+from collector.holder_samples import HolderSampleError, _b58decode, _b58encode, parse_token_account
 from collector.mint_authorities import TOKEN_PROGRAM, TOKEN_2022_PROGRAM
 
 
@@ -19,6 +19,10 @@ class HolderSampleParserTests(unittest.TestCase):
         raw[64:72] = amount.to_bytes(8, "little")
         raw[108] = state
         return {"owner": owner_program, "data": [base64.b64encode(raw).decode(), "base64"]}
+
+    def test_base58_round_trip_preserves_leading_zero_bytes(self):
+        raw = bytes(4) + bytes([17]) + bytes(27)
+        self.assertEqual(_b58decode(_b58encode(raw)), raw)
 
     def test_parses_token_account_and_maps_owner(self):
         result = parse_token_account(self.mint, TOKEN_PROGRAM, "token-account", self.account_value())
