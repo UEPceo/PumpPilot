@@ -213,7 +213,9 @@ async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> Non
             sell["fee_mint"], json.dumps(sell["platform_fee"]), json.dumps(sell_network_fees),
             observation["round_trip_route_return_pct"],
             (
-                observation["network_fee_total_lamports"] - buy["priority_fee_lamports"] - sell["priority_fee_lamports"]
+                observation["network_fee_total_lamports"]
+                - buy["priority_fee_lamports"] - sell["priority_fee_lamports"]
+                - buy["rent_fee_lamports"] - sell["rent_fee_lamports"]
                 if observation["network_fees_complete"] else None
             ),
             (
