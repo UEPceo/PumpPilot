@@ -1,0 +1,275 @@
+"""Exact-notional Jupiter order + dual-RPC simulation preflight.
+
+This module may assemble and simulate an unsigned transaction, but it never signs,
+submits, or records a fill. Missing transfer-fee/account-program evidence keeps
+execution_ready false even when both simulations pass.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from urllib.parse import urlencode
+
+import aiohttp
+import asyncpg
+
+ORDER_URL = "https://api.jup.ag/swap/v2/order"
+SOL_MINT = "So11111111111111111111111111111111111111112"
+MAX_TX_BYTES = 1232
+MAX_SIMULATION_LOGS = 100
+
+
+class LiveOrderPreflightError(ValueError):
+    pass
+
+
+def _positive_int(value, field: str) -> int:
+    if isinstance(value, bool):
+        raise LiveOrderPreflightError(f"invalid_{field}")
+    try:
+        parsed = int(value)
+    except (ValueError, TypeError):
+        raise LiveOrderPreflightError(f"invalid_{field}") from None
+    if parsed <= 0 or str(parsed) != str(value):
+        raise LiveOrderPreflightError(f"invalid_{field}")
+    return parsed
+
+
+def parse_execution_order(
+    payload: dict,
+    *,
+    input_mint: str,
+    output_mint: str,
+    amount: int,
+    taker: str,
+) -> dict:
+    if not isinstance(payload, dict):
+        raise LiveOrderPreflightError("order_payload_invalid")
+    if payload.get("errorCode") or payload.get("error"):
+        raise LiveOrderPreflightError("jupiter_order_rejected")
+    if payload.get("inAmount") != str(amount):
+        raise LiveOrderPreflightError("order_input_amount_mismatch")
+    out_amount = payload.get("outAmount")
+    if not isinstance(out_amount, str) or not out_amount.isdigit() or int(out_amount) <= 0:
+        raise LiveOrderPreflightError("order_output_amount_invalid")
+    transaction = payload.get("transaction")
+    if not isinstance(transaction, str) or not transaction:
+        raise LiveOrderPreflightError("assembled_transaction_missing")
+    try:
+        tx_bytes = base64.b64decode(transaction, validate=True)
+    except Exception:
+        raise LiveOrderPreflightError("assembled_transaction_base64_invalid") from None
+    if not tx_bytes or len(tx_bytes) > MAX_TX_BYTES:
+        raise LiveOrderPreflightError("assembled_transaction_size_invalid")
+    request_id = payload.get("requestId")
+    if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 128:
+        raise LiveOrderPreflightError("jupiter_request_id_missing")
+    router = payload.get("router")
+    if not isinstance(router, str) or not router.strip():
+        raise LiveOrderPreflightError("jupiter_router_missing")
+    route_plan = payload.get("routePlan")
+    if not isinstance(route_plan, list) or not route_plan:
+        raise LiveOrderPreflightError("route_plan_missing")
+    labels = []
+    for item in route_plan:
+        info = item.get("swapInfo") if isinstance(item, dict) else None
+        label = info.get("label") if isinstance(info, dict) else None
+        if not isinstance(label, str) or not label.strip():
+            raise LiveOrderPreflightError("route_label_missing")
+        labels.append(label.strip())
+    impact_raw = payload.get("priceImpact")
+    if impact_raw is None:
+        impact_raw = payload.get("priceImpactPct")
+    try:
+        impact = Decimal(str(impact_raw))
+    except (InvalidOperation, ValueError, TypeError):
+        raise LiveOrderPreflightError("price_impact_missing_or_invalid") from None
+    if not impact.is_finite() or impact < -100 or impact > 100:
+        raise LiveOrderPreflightError("price_impact_out_of_range")
+    fee_bps = payload.get("feeBps")
+    if isinstance(fee_bps, bool) or not isinstance(fee_bps, (int, float)) or not 0 <= fee_bps <= 10000:
+        raise LiveOrderPreflightError("platform_fee_bps_missing_or_invalid")
+    fee_fields = {}
+    missing_fees = []
+    for key in ("signatureFeeLamports", "prioritizationFeeLamports", "rentFeeLamports"):
+        value = payload.get(key)
+        if value is None:
+            fee_fields[key] = None
+            missing_fees.append(key)
+        else:
+            fee_fields[key] = _positive_int(value, key) if int(value) > 0 else 0
+    return {
+        "input_mint": input_mint,
+        "output_mint": output_mint,
+        "taker": taker,
+        "in_amount": amount,
+        "out_amount": int(out_amount),
+        "router": router,
+        "route_labels": labels,
+        "price_impact": str(impact),
+        "fee_bps": float(fee_bps),
+        "fee_mint": payload.get("feeMint"),
+        "platform_fee": payload.get("platformFee"),
+        "network_fees": fee_fields,
+        "missing_network_fees": missing_fees,
+        "transaction": transaction,
+        "transaction_bytes": tx_bytes,
+        "request_id": request_id,
+        "last_valid_block_height": payload.get("lastValidBlockHeight"),
+        "transaction_version": payload.get("transactionVersion"),
+        "observed_at": datetime.now(timezone.utc),
+    }
+
+
+async def fetch_execution_order(
+    session: aiohttp.ClientSession,
+    *,
+    input_mint: str,
+    output_mint: str,
+    amount: int,
+    taker: str,
+) -> dict:
+    if amount <= 0 or not input_mint or not output_mint or not taker:
+        raise LiveOrderPreflightError("order_request_parameters_invalid")
+    params = {
+        "inputMint": input_mint,
+        "outputMint": output_mint,
+        "amount": str(amount),
+        "taker": taker,
+    }
+    headers = {}
+    api_key = os.getenv("JUPITER_API_KEY", "").strip()
+    if api_key:
+        headers["x-api-key"] = api_key
+    async with session.get(ORDER_URL + "?" + urlencode(params), headers=headers) as response:
+        if response.status == 429:
+            raise LiveOrderPreflightError("jupiter_rate_limited")
+        if response.status >= 500:
+            raise LiveOrderPreflightError("jupiter_upstream_unavailable")
+        response.raise_for_status()
+        payload = await response.json(content_type=None)
+    return parse_execution_order(
+        payload, input_mint=input_mint, output_mint=output_mint,
+        amount=amount, taker=taker,
+    )
+
+
+async def _simulate_on_provider(
+    session: aiohttp.ClientSession, *, url: str, bearer: str, transaction: str,
+) -> dict:
+    headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
+    request = {
+        "jsonrpc": "2.0", "id": 1, "method": "simulateTransaction",
+        "params": [transaction, {
+            "encoding": "base64", "commitment": "confirmed",
+            "sigVerify": False, "replaceRecentBlockhash": False,
+            "innerInstructions": False,
+        }],
+    }
+    async with session.post(url, json=request, headers=headers) as response:
+        if response.status == 429 or response.status >= 500:
+            raise LiveOrderPreflightError("simulation_provider_transient_http")
+        response.raise_for_status()
+        raw = await response.content.read(2_000_001)
+        if len(raw) > 2_000_000:
+            raise LiveOrderPreflightError("simulation_response_too_large")
+        payload = json.loads(raw)
+    if payload.get("error"):
+        raise LiveOrderPreflightError("simulation_provider_rpc_error")
+    result = payload.get("result") or {}
+    context = result.get("context") or {}
+    value = result.get("value") or {}
+    slot = context.get("slot")
+    units = value.get("unitsConsumed")
+    if not isinstance(slot, int) or slot <= 0:
+        raise LiveOrderPreflightError("simulation_slot_missing")
+    if not isinstance(units, int) or units <= 0:
+        raise LiveOrderPreflightError("simulation_compute_units_missing")
+    logs = value.get("logs") or []
+    if not isinstance(logs, list) or len(logs) > MAX_SIMULATION_LOGS:
+        raise LiveOrderPreflightError("simulation_logs_invalid")
+    return {
+        "slot": slot, "err": value.get("err"), "units_consumed": units,
+        "logs": logs[:MAX_SIMULATION_LOGS],
+        "return_data_present": value.get("returnData") is not None,
+    }
+
+
+async def simulate_dual_rpc(
+    session: aiohttp.ClientSession, transaction: str,
+) -> dict:
+    configs = []
+    for suffix in ("A", "B"):
+        url = os.getenv(f"SOLANA_PROVIDER_{suffix}_HTTP", "").strip()
+        bearer = os.getenv(f"SOLANA_PROVIDER_{suffix}_BEARER_TOKEN", "").strip()
+        if not url.startswith("https://"):
+            raise LiveOrderPreflightError("two_https_solana_rpc_providers_required")
+        configs.append((url, bearer))
+    if configs[0][0] == configs[1][0]:
+        raise LiveOrderPreflightError("independent_solana_rpc_providers_required")
+    a, b = await asyncio.gather(
+        _simulate_on_provider(session, url=configs[0][0], bearer=configs[0][1], transaction=transaction),
+        _simulate_on_provider(session, url=configs[1][0], bearer=configs[1][1], transaction=transaction),
+    )
+    if abs(a["slot"] - b["slot"]) > 2:
+        raise LiveOrderPreflightError("simulation_provider_slot_disagreement")
+    if a["err"] is not None or b["err"] is not None:
+        raise LiveOrderPreflightError("transaction_simulation_failed")
+    return {
+        "passed": True, "provider_a": {k: v for k, v in a.items() if k != "logs"},
+        "provider_b": {k: v for k, v in b.items() if k != "logs"},
+        "slot_delta": abs(a["slot"] - b["slot"]),
+    }
+
+
+async def run_live_order_preflight(
+    session: aiohttp.ClientSession, *, mint: str, amount_lamports: int, taker: str,
+) -> dict:
+    order = await fetch_execution_order(
+        session, input_mint=SOL_MINT, output_mint=mint,
+        amount=amount_lamports, taker=taker,
+    )
+    simulation = await simulate_dual_rpc(session, order["transaction"])
+    missing = [
+        "token_2022_transfer_fee_verification",
+        "instruction_program_and_account_allowlist",
+        "turnkey_signer_transaction_signing",
+        "finalized_transaction_reconciliation",
+        "durable_live_arming_and_kill_switch",
+    ]
+    if order["missing_network_fees"]:
+        missing.extend("network_fee:" + item for item in order["missing_network_fees"])
+    return {
+        "mint": mint, "taker": taker, "request_id": order["request_id"],
+        "quote_provider": "jupiter_swap_v2_order",
+        "observed_at": order["observed_at"].isoformat(),
+        "in_amount_lamports": order["in_amount"], "out_amount_raw": order["out_amount"],
+        "router": order["router"], "route_labels": order["route_labels"],
+        "price_impact": order["price_impact"], "fee_bps": order["fee_bps"],
+        "fee_mint": order["fee_mint"], "network_fees": order["network_fees"],
+        "simulation": simulation,
+        "unsigned_transaction_assembled": True,
+        "transaction_simulated": True,
+        "signature_created": False, "network_broadcast": False,
+        "execution_ready": False, "missing": missing,
+    }
+
+
+async def main() -> None:
+    mint = os.getenv("PUMPPILOT_ORDER_MINT", "").strip()
+    taker = os.getenv("TURNKEY_SOLANA_PUBLIC_KEY", "").strip()
+    amount = int(os.getenv("PUMPPILOT_ORDER_AMOUNT_LAMPORTS", "0"))
+    if not mint or not taker or amount <= 0:
+        raise RuntimeError("PUMPPILOT_ORDER_MINT, TURNKEY_SOLANA_PUBLIC_KEY and positive PUMPPILOT_ORDER_AMOUNT_LAMPORTS required")
+    timeout = aiohttp.ClientTimeout(total=15)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        result = await run_live_order_preflight(session, mint=mint, amount_lamports=amount, taker=taker)
+    print(json.dumps(result, sort_keys=True))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
