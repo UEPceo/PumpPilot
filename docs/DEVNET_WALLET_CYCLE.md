@@ -6,11 +6,11 @@ This workflow uses the Solana Foundation-documented `devnet-pow` faucet, then se
 
 The Proof-of-Work faucet pays the fee-payer wallet, but its transaction itself requires a small amount of Devnet SOL for transaction fees. Therefore, create a **dedicated disposable Devnet-only fee-payer wallet**, fund it once with a small Devnet faucet amount (at least 0.0001 SOL), and store its Solana CLI keypair JSON as a GitHub Actions secret.
 
-The secret must be named:
+The secret must contain the private keypair corresponding exactly to this already-funded public address:\n\n`6tdpXFYyeNCjNhrpkPZkYhGupU6uSiDAJigZRhiSG4tk`\n\nThe workflow checks this match before making any network request. A different keypair is rejected. The secret must be named:
 
 `DEVNET_POW_FEE_PAYER_KEYPAIR`
 
-Its value must be the **base64 encoding of the JSON byte array** in a Solana keypair file (64 integers). Never use a Mainnet, personal, or Turnkey wallet. Do not paste the keypair into issues, pull requests, workflow inputs, or chat. The workflow writes it only to a permission-restricted temporary file and deletes that file when the process exits.
+Its value must be the **base64 encoding of the JSON byte array** in the Solana keypair file (64 integers) for that exact address. Never use a Mainnet, personal, or Turnkey wallet. Do not paste the keypair into issues, pull requests, workflow inputs, or chat. The workflow writes it only to a permission-restricted temporary file and deletes that file when the process exits.
 
 To create the secret value from an existing dedicated Devnet keypair file on a trusted local machine:
 
