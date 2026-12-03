@@ -1,6 +1,8 @@
 import unittest
 
-from collector.jupiter_route_quotes import JupiterQuoteError, parse_order_quote
+from collector.jupiter_route_quotes import (JupiterQuoteError, parse_order_quote,
+                                             apply_mint_authority_assessment)
+from collector.mint_authorities import TOKEN_PROGRAM, TOKEN_2022_PROGRAM
 
 
 class JupiterOrderQuoteTests(unittest.TestCase):
@@ -50,6 +52,33 @@ class JupiterOrderQuoteTests(unittest.TestCase):
         payload["priceImpact"] = -0.15
         quote = parse_order_quote(payload, "100000000")
         self.assertEqual(quote["price_impact_pct"], "-0.15")
+
+    def test_classic_spl_dual_provider_agreement_completes_zero_transfer_fee_gate(self):
+        observation = {"missing": ["token_2022_transfer_fee_verification", "transaction_simulation"]}
+        authority = {
+            "status": "available", "provider_count": 2, "agreement": True,
+            "initialized": True, "decimals": 6, "owner_program": TOKEN_PROGRAM,
+            "token_2022_extensions_present": False,
+        }
+        result = apply_mint_authority_assessment(observation, authority)
+        self.assertTrue(result["token_decimals_verified"])
+        self.assertEqual(result["token_decimals"], 6)
+        self.assertTrue(result["transfer_fee_complete"])
+        self.assertNotIn("token_2022_transfer_fee_verification", result["missing"])
+        self.assertIn("transaction_simulation", result["missing"])
+
+    def test_token_2022_or_provider_disagreement_keeps_transfer_fee_gate_closed(self):
+        for authority in (
+            {"status": "available", "provider_count": 2, "agreement": True,
+             "initialized": True, "decimals": 9, "owner_program": TOKEN_2022_PROGRAM,
+             "token_2022_extensions_present": True},
+            {"status": "partial", "provider_count": 1, "agreement": False,
+             "initialized": True, "decimals": 9, "owner_program": TOKEN_PROGRAM,
+             "token_2022_extensions_present": False},
+        ):
+            result = apply_mint_authority_assessment({"missing": []}, authority)
+            self.assertFalse(result["transfer_fee_complete"])
+            self.assertIn("token_2022_transfer_fee_verification", result["missing"])
 
     def test_rejects_missing_route_and_invalid_impact(self):
         payload = self.payload()
