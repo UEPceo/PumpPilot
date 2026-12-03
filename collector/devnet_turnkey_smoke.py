@@ -17,7 +17,7 @@ from typing import Any
 import aiohttp
 from solders.hash import Hash
 from solders.instruction import Instruction
-from solders.message import MessageV0
+from solders.message import MessageV0, to_bytes_versioned
 from solders.pubkey import Pubkey
 from solders.signature import Signature
 from solders.transaction import VersionedTransaction
@@ -177,7 +177,7 @@ async def run_turnkey_devnet_smoke(expected_account_id: str, expected_public_key
 
         fee_response = await rpc.call(
             "getFeeForMessage",
-            [base64.b64encode(bytes(unsigned.message)).decode("ascii"), {"commitment": "confirmed"}],
+            [base64.b64encode(to_bytes_versioned(unsigned.message)).decode("ascii"), {"commitment": "confirmed"}],
         )
         fee_quote = (fee_response or {}).get("value")
         if not isinstance(fee_quote, int) or fee_quote <= 0:
