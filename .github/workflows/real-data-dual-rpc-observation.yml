@@ -245,13 +245,20 @@ jobs:
                              JOIN paper_positions p ON p.position_id=f.position_id
                              WHERE p.account_id=$1""", account
                       )
+                      entry_actions = await conn.fetchval(
+                          """SELECT count(*) FROM paper_strategy_observations
+                             WHERE account_id=$1 AND action IN ('EnterPaper','EnterPaperResearch')""", account
+                      )
                       positions = await conn.fetchval(
                           "SELECT count(*) FROM paper_positions WHERE account_id=$1", account
                       )
                   print(json.dumps({"strategy_input_observations": observations,
+                                    "entry_actions": entry_actions,
                                     "paper_fills": fills, "paper_positions": positions}, sort_keys=True))
                   if observations < 1:
                       raise SystemExit("No StrategyInput observations were persisted by the Rust observer")
+                  if entry_actions != 0:
+                      raise SystemExit("Incomplete evidence must remain WATCH/REJECT; no PAPER entry decision is allowed")
                   if fills != 0 or positions != 0:
                       raise SystemExit("Research observer must not create PAPER fills or positions")
               finally:
