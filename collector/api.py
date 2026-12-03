@@ -2123,6 +2123,13 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                FROM collector_mint_authority_observations
                WHERE mint=$1 ORDER BY observed_at DESC LIMIT 2""", mint,
         )
+        holder_rows = await conn.fetch(
+            """SELECT provider_id,slot,observed_at,owner_program,supply_raw::text,
+                      account_count,top10_account_balance_pct::text,mapped_owner_count,
+                      mapped_account_count,owner_mapping_coverage_pct::text,accounts
+               FROM collector_holder_sample_observations
+               WHERE mint=$1 ORDER BY observed_at DESC LIMIT 2""", mint,
+        )
 
     now = datetime.now(timezone.utc)
     now_ms = int(now.timestamp() * 1000)
@@ -2149,7 +2156,32 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "initialized": bool(first["initialized"]),
                 "token_2022_extensions_present": any(row["token_2022_extensions_present"] for row in authority_rows),
                 "top10_holder_pct": None,
-                "ownership_distribution_status": "missing",
+                "top10_account_balance_pct": holder_data["top10_account_balance_pct"] if holder_data else None,
+                "holder_sample": holder_data,
+                "ownership_distribution_status": "partial_top20_token_account_sample" if holder_data else "missing",
+            }
+
+    holder_data = None
+    if len(holder_rows) == 2 and holder_rows[0]["provider_id"] != holder_rows[1]["provider_id"]:
+        first_holder, second_holder = holder_rows
+        holder_agreement = (
+            first_holder["owner_program"] == second_holder["owner_program"]
+            and first_holder["supply_raw"] == second_holder["supply_raw"]
+            and first_holder["accounts"] == second_holder["accounts"]
+        )
+        holder_slot_spread = abs(int(first_holder["slot"]) - int(second_holder["slot"]))
+        holder_fresh = all(0 <= (now - row["observed_at"]).total_seconds() <= 120 for row in holder_rows)
+        if holder_agreement and holder_slot_spread <= 32 and holder_fresh:
+            holder_data = {
+                "provider_ids": [first_holder["provider_id"], second_holder["provider_id"]],
+                "provider_agreement_count": 2, "slot_spread": holder_slot_spread,
+                "account_count": int(first_holder["account_count"]),
+                "top10_account_balance_pct": first_holder["top10_account_balance_pct"],
+                "mapped_owner_count": int(first_holder["mapped_owner_count"]),
+                "mapped_account_count": int(first_holder["mapped_account_count"]),
+                "owner_mapping_coverage_pct": first_holder["owner_mapping_coverage_pct"],
+                "sample_scope": "top_20_token_accounts_only_not_complete_holder_distribution",
+                "accounts": first_holder["accounts"],
             }
 
     if market is not None:
@@ -2292,7 +2324,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             "observed_at_ms": authority_observed_ms,
             "field_path": "token_control_and_ownership_risk",
             "data": authority_data,
-            "missing_reason": "holder_distribution_and_complete_rug_snapshot_unavailable",
+            "missing_reason": "complete_holder_census_beneficial_owner_clusters_and_full_rug_snapshot_unavailable",
         }
     else:
         components["token_control_and_ownership_risk"] = {
