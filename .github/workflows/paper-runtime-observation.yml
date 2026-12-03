@@ -94,9 +94,6 @@ jobs:
 
       - name: Start private loopback collector API
         shell: bash
-        env:
-          PUMPPILOT_JWT_SECRET: ${{ env.PUMPPILOT_JWT_SECRET }}
-          PUMPPILOT_INTERNAL_PAPER_SECRET: ${{ env.PUMPPILOT_INTERNAL_PAPER_SECRET }}
         run: |
           set -euo pipefail
           nohup python -m collector.api > collector-api.log 2>&1 &
@@ -116,7 +113,6 @@ jobs:
         env:
           PAPER_ACCOUNT_ID: ${{ steps.account.outputs.account_id }}
           PUMPPILOT_INTERNAL_API_URL: http://127.0.0.1:8080
-          PUMPPILOT_INTERNAL_PAPER_SECRET: ${{ env.PUMPPILOT_INTERNAL_PAPER_SECRET }}
           OBSERVATION_MINUTES: ${{ inputs.observation_minutes }}
         run: |
           set -euo pipefail
@@ -137,13 +133,14 @@ jobs:
         run: |
           python - <<'PY'
           import asyncio, json, os
+          from uuid import UUID
           import asyncpg
 
           async def main():
               pool = await asyncpg.create_pool(os.environ["DATABASE_URL"], min_size=1, max_size=2)
               try:
                   async with pool.acquire() as conn:
-                      account = os.environ["PAPER_ACCOUNT_ID"]
+                      account = UUID(os.environ["PAPER_ACCOUNT_ID"])
                       counts = {}
                       for table in ("paper_strategy_observations", "paper_decisions", "paper_fills", "paper_positions", "paper_edge_outcomes"):
                           counts[table] = await conn.fetchval(
