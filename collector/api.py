@@ -1774,6 +1774,23 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
                ORDER BY observed_at DESC,quote_id DESC LIMIT 1""",
             mint, expected_size,
         )
+        decimals = await conn.fetchrow(
+            """SELECT COUNT(DISTINCT provider_id) AS provider_count,
+                      MIN(decimals) AS min_decimals, MAX(decimals) AS max_decimals,
+                      MAX(observed_at) AS latest_observed_at,
+                      BOOL_OR(token_2022_extensions_present) AS token_2022_extensions_present
+               FROM collector_mint_authority_observations
+               WHERE mint=$1 AND observed_at<=now()
+                 AND observed_at>=now()-interval '120 seconds'""",
+            mint,
+        )
+    decimals_verified = bool(
+        decimals is not None
+        and int(decimals["provider_count"] or 0) >= 2
+        and decimals["min_decimals"] is not None
+        and decimals["min_decimals"] == decimals["max_decimals"]
+        and 0 <= int(decimals["min_decimals"]) <= 18
+    )
     if row is None:
         raise web.HTTPNotFound(text="exact_size_round_trip_quote_not_found")
     if row["age_ms"] > max_age * 1000:
@@ -1804,6 +1821,11 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
         "execution_ready": bool(row["execution_ready"]),
         "missing": row["missing"],
         "indicative_only": True,
+        "token_decimals": int(decimals["min_decimals"]) if decimals_verified else None,
+        "token_decimals_verified": decimals_verified,
+        "token_2022_extensions_present": (
+            bool(decimals["token_2022_extensions_present"]) if decimals is not None else None
+        ),
     })
 
 
