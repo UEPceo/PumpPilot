@@ -176,6 +176,8 @@ pub struct MarketContextSnapshot {
     pub graph_connected_wallets: u64,
     pub graph_event_count: u64,
     pub graph_evidence_count: u64,
+    pub graph_provider_confirmed_evidence_count: u64,
+    pub graph_provider_agreement_coverage_pct: Option<f64>,
     pub graph_relation_types: u64,
     pub graph_latest_event_age_ms: Option<u64>,
 }
@@ -324,6 +326,17 @@ pub fn parse_market_context(input: &str) -> Result<MarketContextSnapshot, String
     let graph_connected_wallets = graph_u64("connected_wallets")?;
     let graph_event_count = graph_u64("event_count")?;
     let graph_evidence_count = graph_u64("evidence_count")?;
+    let graph_provider_confirmed_evidence_count = graph_u64("provider_confirmed_evidence_count")?;
+    let graph_provider_agreement_coverage_pct = match graph.get("provider_agreement_coverage_pct") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(raw)) => Some(raw.parse::<f64>()
+            .map_err(|_| "invalid_graph_provider_coverage".to_string())?),
+        _ => return Err("invalid_graph_provider_agreement_coverage_pct".into()),
+    };
+    if graph_provider_agreement_coverage_pct
+        .map(|v| !v.is_finite() || !(0.0..=100.0).contains(&v)).unwrap_or(false) {
+        return Err("graph_provider_coverage_out_of_range".into());
+    }
     let graph_relation_types = graph_u64("relation_types")?;
     let graph_latest_event_age_ms = match graph.get("latest_event_age_ms") {
         None | Some(Value::Null) => Ok(None),
@@ -357,7 +370,8 @@ pub fn parse_market_context(input: &str) -> Result<MarketContextSnapshot, String
         onchain_unique_sellers_30s, onchain_buyer_change_pct, onchain_creator_sold_60s,
         onchain_provider_agreement_coverage_pct, onchain_net_flow_ratio_pct,
         onchain_top_wallet_share_pct, graph_edge_count, graph_connected_wallets,
-        graph_event_count, graph_evidence_count, graph_relation_types, graph_latest_event_age_ms,
+        graph_event_count, graph_evidence_count, graph_provider_confirmed_evidence_count,
+        graph_provider_agreement_coverage_pct, graph_relation_types, graph_latest_event_age_ms,
     })
 }
 
