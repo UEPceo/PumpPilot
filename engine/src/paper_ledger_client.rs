@@ -403,6 +403,29 @@ impl PaperLedgerClient {
         self.send("POST", "/internal/v1/paper/observation", body.as_bytes()).map(|_| ())
     }
 
+    /// Persist the actual Rust candidate decision and its immutable source envelope.
+    /// This is an observation record only; it never creates a paper fill or position.
+    pub fn record_candidate_strategy_decision(
+        &self, account_id: &str, mint: &str, observation_id: &str,
+        decision_json: &str, evidence_json: &str, observed_at_ms: u64,
+    ) -> Result<(), PaperLedgerClientError> {
+        let valid_mint = (32..=64).contains(&mint.len()) && mint.bytes().all(
+            |b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'I' | b'O' | b'l')
+        );
+        if account_id.is_empty() || account_id.len() > 64 || !valid_mint
+            || observation_id.is_empty() || observation_id.len() > 128
+            || observed_at_ms == 0 || !is_json_object(decision_json)
+            || !is_json_object(evidence_json) {
+            return Err(PaperLedgerClientError("invalid strategy observation payload".into()));
+        }
+        let body = format!(
+            "{{\"account_id\":\"{}\",\"observation_id\":\"{}\",\"mint\":\"{}\",\"decision\":{},\"evidence\":{},\"engine_version\":\"{}\",\"observed_at_ms\":{}}}",
+            escape_json(account_id), escape_json(observation_id), mint, decision_json,
+            evidence_json, env!("CARGO_PKG_VERSION"), observed_at_ms
+        );
+        self.send("POST", "/internal/v1/paper/observation", body.as_bytes()).map(|_| ())
+    }
+
     fn send(&self, method: &str, path: &str, body: &[u8]) -> Result<String, PaperLedgerClientError> {
         let allowed_path = path.starts_with("/internal/v1/paper/")
             || path.starts_with("/internal/v1/market/")

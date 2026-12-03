@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use pumppilot_engine::strategy_runtime::AdaptiveNetEdgeRuntime;
+use pumppilot_engine::edge_optimizer::SetupKey;
 use std::env;
 use std::process::ExitCode;
 use std::thread;
@@ -133,7 +134,7 @@ fn candidate_objects(body: &str) -> Result<Vec<&str>, String> {
 }
 
 fn process_candidate_preselection(
-    client: &PaperLedgerClient, account_id: &str,
+    client: &PaperLedgerClient, account_id: &str, runtime: &AdaptiveNetEdgeRuntime,
 ) -> Result<usize, String> {
     let body = client.candidate_queue(100).map_err(|e| format!("candidate_queue_fetch:{e}"))?;
     if !body.contains("\"entry_authorization_supported\":false") {
@@ -175,40 +176,83 @@ fn process_candidate_preselection(
             return Err("candidate_authorization_invariant_violation".into());
         }
         // Pull the versioned source envelope and decode it through the typed Rust boundary.
-        // Missing behaviour/rug/authority/exit/account data is preserved as missing; this
-        // candidate path records WATCH only and never creates an order.
+        // Missing behaviour/rug/authority/exit/account data is preserved as missing.
+        // Complete inputs are evaluated by the restored learner; decisions are audited
+        // only and this candidate observer never creates an order.
         let source_envelope = client.strategy_input_evidence(mint)
             .map_err(|error| format!("strategy_input_evidence_fetch:{error}"))?;
         let decoded = decode_collector_strategy_input_json(source_envelope.as_bytes(), mint)
             .map_err(|error| format!("strategy_input_evidence_decode:{error:?}"))?;
-        let adapter_status = match adapt_collector_strategy_input(decoded, mint, now_ms()) {
+        let (adapter_status, decision_json) = match adapt_collector_strategy_input(decoded, mint, now_ms()) {
             Ok(build) => {
-                let decision = build.evaluate();
-                format!(
-                    "{{\"status\":\"decoded\",\"action\":\"{:?}\",\"reasons\":[{}]}}",
-                    decision.action,
-                    decision.reasons.iter().map(|reason| format!("\"{}\"", reason)).collect::<Vec<_>>().join(",")
+                // Use the same restored, outcome-trained learner as the position supervisor.
+                // Regime is inferred from validated candles; setup IDs are stable pattern buckets.
+                let indicators = analyze_indicators(&build.input.candles);
+                let regime = indicators.as_ref().map(|value| value.regime as u8).unwrap_or(0);
+                let setup = match pumppilot_engine::market::detect_pattern(&build.input.candles, 20) {
+                    pumppilot_engine::market::Pattern::BullishBreakout => 1,
+                    pumppilot_engine::market::Pattern::BearishBreakdown => 2,
+                    pumppilot_engine::market::Pattern::BullishPullback => 3,
+                    pumppilot_engine::market::Pattern::BearishPullback => 4,
+                    pumppilot_engine::market::Pattern::Range => 5,
+                    pumppilot_engine::market::Pattern::InsufficientData => 0,
+                    pumppilot_engine::market::Pattern::InvalidData => 0,
+                };
+                // The builder's missing-evidence gate is authoritative. Never bypass it
+                // by invoking the learner directly on a partially populated StrategyInput.
+                let base_decision = build.evaluate();
+                let decision = if matches!(
+                    base_decision.action,
+                    pumppilot_engine::strategy::EntryAction::EnterPaper
+                        | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
+                ) {
+                    runtime.evaluate_entry(&build.input, SetupKey { regime, setup })
+                } else {
+                    base_decision
+                };
+                let reasons = decision.reasons.iter().map(|reason| format!("\"{}\"", reason))
+                    .collect::<Vec<_>>().join(",");
+                let decision_json = format!(
+                    "{{\"action\":\"{:?}\",\"score\":{},\"research_mode\":{},\"stages_passed\":{},\"stages_total\":{},\"reasons\":[{}]}}",
+                    decision.action, decision.score, decision.research_mode,
+                    decision.stages_passed, decision.stages_total, reasons
+                );
+                (
+                    format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{}}}", decision.action, setup, regime),
+                    decision_json,
                 )
             }
-            Err(CollectorAdapterError::MissingComponents(missing)) => format!(
-                "{{\"status\":\"incomplete\",\"missing_components\":[{}]}}",
-                missing.iter().map(|name| format!("\"{}\"", name)).collect::<Vec<_>>().join(",")
-            ),
+            Err(CollectorAdapterError::MissingComponents(missing)) => {
+                let missing_json = missing.iter().map(|name| format!("\"{}\"", name))
+                    .collect::<Vec<_>>().join(",");
+                (
+                    format!("{{\"status\":\"incomplete\",\"missing_components\":[{}]}}", missing_json),
+                    "{\"action\":\"Watch\",\"score\":0,\"research_mode\":false,\"stages_passed\":0,\"stages_total\":7,\"reasons\":[\"strategy_input_components_missing\"]}".to_string(),
+                )
+            }
             Err(error) => return Err(format!("strategy_input_adapter_rejected:{error:?}")),
         };
         let readiness_evidence = format!(
             "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{}}}",
             readiness_evidence, adapter_status, source_envelope
         );
-        let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote);
+        let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote, decision_json);
         let fingerprint_hash = fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
             (hash ^ byte as u64).wrapping_mul(0x100000001b3)
         });
         let observation_id = format!("preselect-{:016x}", fingerprint_hash);
-        client.record_candidate_preselection_watch(
-            account_id, mint, &observation_id, state, score, flow, buyers, sellers,
-            candles, age, &readiness_evidence, missing_evidence, pumpfun_curve_quote, now_ms(),
-        ).map_err(|e| format!("candidate_watch_persist:{e}"))?;
+        // Candidate observations preserve the learner's actual decision. Even an
+        // EnterPaper/EnterPaperResearch result is an audit intent only here: this worker
+        // never calls the paper-entry endpoint and never creates a fill or position.
+        let evidence_json = format!(
+            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"entry_authorization_supported\":false,\"paper_entry_submitted\":false}}",
+            state, score, flow, buyers, sellers, candles,
+            age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            readiness_evidence, adapter_status, source_envelope, missing_evidence, pumpfun_curve_quote
+        );
+        client.record_candidate_strategy_decision(
+            account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
+        ).map_err(|e| format!("candidate_decision_persist:{e}"))?;
         persisted += 1;
     }
     Ok(persisted)
@@ -338,7 +382,14 @@ fn persist_and_apply_market_directives(
             net_quote_flow_ratio_pct: context.onchain_net_flow_ratio_pct,
             top_wallet_flow_share_pct: context.onchain_top_wallet_share_pct,
         };
-        let decision = runtime.evaluate_position_market(&position_id, &observation);
+        let setup_key = SetupKey { regime: indicator_analysis.as_ref().map(|value| value.regime as u8).unwrap_or(0), setup: 0 };
+        let decision = if indicator_analysis.is_some() {
+            // The position has no persisted strategy-setup label yet, so use the
+            // explicit pooled setup bucket 0 rather than guessing its entry pattern.
+            runtime.evaluate_position_indicators(&position_id, &observation, &candles, setup_key)
+        } else {
+            runtime.evaluate_position_market(&position_id, &observation)
+        };
         // Persist the updated hysteresis counter before persisting/applying any resulting directive.
         runtime.persist_position_controller_state(client, account_id, &position_id, now_ms())
             .map_err(|error| format!("persist_adaptive_controller_state:{error}"))?;
@@ -534,7 +585,7 @@ fn run() -> Result<(), String> {
             );
         }
 
-        let candidate_observations = match process_candidate_preselection(&client, &account_id) {
+        let candidate_observations = match process_candidate_preselection(&client, &account_id, &runtime) {
             Ok(count) => count,
             Err(error) => {
                 // Candidate ingestion is advisory only. Existing positions continue to be
