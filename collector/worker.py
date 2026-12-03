@@ -18,7 +18,7 @@ import asyncpg
 import websockets
 
 from .decoder import DECODER_VERSION, decode_transaction, load_registry
-from .balance_deltas import extract_event_balance_deltas
+from .balance_deltas import QUOTE_MINTS, extract_event_balance_deltas
 from .onchain_flows import classify_capital_flow_event
 from .onchain_transfers import decode_direct_transfers
 from .strategy_quality import monitor_loop
@@ -788,6 +788,7 @@ async def token_risk_observer_loop(pool, session, providers: list[Provider]) -> 
                          SELECT mint,MAX(COALESCE(observed_at,received_at)) AS last_seen
                          FROM collector_decoded_events
                          WHERE received_at >= now()-interval '2 hours'
+                           AND mint <> ALL($2::text[])
                          GROUP BY mint
                        )
                        SELECT r.mint
@@ -802,7 +803,7 @@ async def token_risk_observer_loop(pool, session, providers: list[Provider]) -> 
                        )
                        ORDER BY r.last_seen DESC
                        LIMIT $1""",
-                    TOKEN_RISK_BATCH_SIZE,
+                    TOKEN_RISK_BATCH_SIZE, list(QUOTE_MINTS),
                 )
             async def refresh(mint: str) -> None:
                 async with semaphore:
