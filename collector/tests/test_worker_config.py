@@ -1,7 +1,37 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
-from collector.worker import is_slot_regression, load_providers
+from collector.worker import is_slot_regression, load_providers, fetch_transaction, Provider
+
+
+class FakeResponse:
+    def __init__(self, status, payload=None, headers=None):
+        self.status = status
+        self.payload = payload or {}
+        self.headers = headers or {}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def json(self, content_type=None):
+        return self.payload
+
+    def raise_for_status(self):
+        if self.status >= 400:
+            from aiohttp import ClientResponseError
+            from yarl import URL
+            raise ClientResponseError(None, (), status=self.status, request_info=None, history=())
+
+
+class FakeSession:
+    def __init__(self, responses):
+        self.responses = iter(responses)
+
+    def post(self, *args, **kwargs):
+        return next(self.responses)
 
 
 class ProviderConfigTests(unittest.TestCase):
@@ -55,6 +85,24 @@ class ProviderConfigTests(unittest.TestCase):
         with patch.dict("os.environ", env, clear=True):
             with self.assertRaises(RuntimeError):
                 load_providers()
+
+
+class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retries_rate_limit_then_returns_transaction(self):
+        provider = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
+        session = FakeSession([
+            FakeResponse(429, headers={"Retry-After": "0"}),
+            FakeResponse(200, {"result": {"slot": 123}}),
+        ])
+        with patch("collector.worker.asyncio.sleep", new=AsyncMock()):
+            result = await fetch_transaction(session, provider, "signature")
+        self.assertEqual(result, {"slot": 123})
+
+    async def test_null_result_is_reported_as_unindexed_and_returns_none(self):
+        provider = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
+        session = FakeSession([FakeResponse(200, {"result": None})])
+        result = await fetch_transaction(session, provider, "signature")
+        self.assertIsNone(result)
 
 
 if __name__ == "__main__":

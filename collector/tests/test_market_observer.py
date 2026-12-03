@@ -1,8 +1,10 @@
+import asyncio
 import unittest
 from datetime import datetime, timezone
 from decimal import Decimal
+from unittest.mock import AsyncMock, patch
 
-from collector.market_observer import decimal_or_none, int_or_none, parse_pair
+from collector.market_observer import decimal_or_none, int_or_none, parse_pair, run_with_pool
 
 TOKEN = "TokenMint111111111111111111111111111111111"
 QUOTE = "So11111111111111111111111111111111111111112"
@@ -58,6 +60,34 @@ class MarketObserverTests(unittest.TestCase):
         self.assertIsNone(int_or_none(2.5))
         self.assertIsNone(int_or_none(True))
         self.assertEqual(int_or_none(2), 2)
+
+
+class FakeSessionContext:
+    def __init__(self, session):
+        self.session = session
+
+    async def __aenter__(self):
+        return self.session
+
+    async def __aexit__(self, *args):
+        return False
+
+
+class MarketObserverRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shared_pool_runtime_starts_and_cancels_ohlcv_task(self):
+        pool = object()
+        background = asyncio.create_task(asyncio.sleep(60))
+        session = object()
+        with patch("collector.market_observer.aiohttp.ClientSession",
+                   return_value=FakeSessionContext(session)), \
+             patch("collector.market_observer.start_ohlcv_task",
+                   new=AsyncMock(return_value=background)) as start_ohlcv, \
+             patch("collector.market_observer.claim_tokens",
+                   new=AsyncMock(side_effect=asyncio.CancelledError)):
+            with self.assertRaises(asyncio.CancelledError):
+                await run_with_pool(pool)
+        start_ohlcv.assert_awaited_once_with(pool, session)
+        self.assertTrue(background.cancelled())
 
 
 if __name__ == "__main__":

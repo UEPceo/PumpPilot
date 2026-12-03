@@ -1,10 +1,16 @@
 name: PumpPilot real-data dual RPC observation
 
 on:
+  # Periodic bounded collection feeds Neon with real on-chain observations.
+  # This is intentionally not an always-on daemon; each run is short and read-only.
+  schedule:
+    - cron: "*/15 * * * *"
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       observation_minutes:
-        description: "Minutes to collect confirmed on-chain notifications (1-8)"
+        description: "Minutes to collect confirmed on-chain notifications (1-8); scheduled and push smoke runs default to 3"
         required: true
         default: "8"
 
@@ -32,6 +38,9 @@ jobs:
       SOLANA_PROVIDER_B_BEARER_TOKEN: ""
       COLLECTOR_COMMITMENT: confirmed
       LOG_LEVEL: INFO
+      COLLECTOR_MAX_HTTP_CONCURRENCY: "2"
+      COLLECTOR_MAX_PENDING_DECODE: "200"
+      COLLECTOR_SHUTDOWN_GRACE_SECONDS: "10"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -45,6 +54,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          minutes="${{ inputs.observation_minutes }}"
+          if ! [[ "$minutes" =~ ^[1-8]$ ]]; then
+            echo "::error::observation_minutes must be an integer from 1 to 8."
+            exit 1
+          fi
           for name in DATABASE_URL SOLANA_PROVIDER_A_HTTP SOLANA_PROVIDER_A_WS; do
             if [ -z "${!name:-}" ]; then
               echo "::error::Missing repository Actions secret for ${name}. Add PUMPPILOT_RESEARCH_DATABASE_URL, SOLANA_PROVIDER_A_HTTP and SOLANA_PROVIDER_A_WS in Settings > Secrets and variables > Actions."
@@ -65,15 +79,17 @@ jobs:
       - name: Run real on-chain observation window
         shell: bash
         run: |
-          set +e
-          timeout --signal=INT --kill-after=20s "${{ inputs.observation_minutes }}"m python -m collector.worker 2>&1 | tee collector-observation.log
-          status=${PIPESTATUS[0]}
-          set -e
-          if [ "$status" -ne 124 ] && [ "$status" -ne 130 ]; then
-            echo "::error::Collector exited unexpectedly with status $status"
-            exit "$status"
+          set -euo pipefail
+          minutes="${{ inputs.observation_minutes }}"
+          if [ -z "$minutes" ]; then minutes=3; fi
+          if ! [[ "$minutes" =~ ^[1-8]$ ]]; then
+            echo "::error::observation_minutes must be an integer from 1 to 8."
+            exit 1
           fi
-          echo "Observation window completed."
+          export COLLECTOR_RUN_SECONDS=$((minutes * 60))
+          echo "Starting read-only dual-provider collection for $minutes minute(s)."
+          python -m collector.worker 2>&1 | tee collector-observation.log
+          echo "Collector completed its bounded observation window and graceful shutdown."
       - name: Verify provider registration and persisted observations
         run: |
           python - <<'PY'
@@ -88,8 +104,18 @@ jobs:
                   print(json.dumps({"providers": [dict(x) for x in feeds], "row_counts": counts}, default=str, sort_keys=True))
                   if {x["provider_id"] for x in feeds} != {"helius", "solana-public"}:
                       raise SystemExit("Both provider registrations are not present")
+                  if not all(x["connected"] for x in feeds):
+                      raise SystemExit("One or more RPC providers are not connected")
                   if any(x["integrity_blocked"] for x in feeds):
                       raise SystemExit("Provider integrity latch is active; do not use this dataset")
+                  if counts["collector_raw_notifications"] < 1:
+                      raise SystemExit("No real on-chain notifications were persisted")
+                  if counts["collector_decoded_events"] < 1:
+                      raise SystemExit("No on-chain events were decoded")
+                  if counts["collector_market_snapshots"] < 1:
+                      raise SystemExit("Market observer did not persist any DEX Screener snapshots")
+                  if counts["collector_ohlcv_candles"] < 1:
+                      print("WARNING: no OHLCV candles yet; market pair discovery or GeckoTerminal polling needs follow-up")
               finally:
                   await conn.close()
           asyncio.run(main())
