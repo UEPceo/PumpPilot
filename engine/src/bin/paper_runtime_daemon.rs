@@ -3,6 +3,7 @@
 //! can request durable review/reduction directives, but no quote-backed exit is executed.
 use pumppilot_engine::paper_execution::PaperBook;
 use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
+use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, decode_collector_strategy_input_json, CollectorAdapterError};
 use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
 use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory};
 use pumppilot_engine::indicator_intelligence::{analyze as analyze_indicators, IndicatorAlignment};
@@ -173,6 +174,32 @@ fn process_candidate_preselection(
             || json_field(object, "entry_authorized") != Some("false") {
             return Err("candidate_authorization_invariant_violation".into());
         }
+        // Pull the versioned source envelope and decode it through the typed Rust boundary.
+        // Missing behaviour/rug/authority/exit/account data is preserved as missing; this
+        // candidate path records WATCH only and never creates an order.
+        let source_envelope = client.strategy_input_evidence(mint)
+            .map_err(|error| format!("strategy_input_evidence_fetch:{error}"))?;
+        let decoded = decode_collector_strategy_input_json(source_envelope.as_bytes(), mint)
+            .map_err(|error| format!("strategy_input_evidence_decode:{error:?}"))?;
+        let adapter_status = match adapt_collector_strategy_input(decoded, mint, now_ms()) {
+            Ok(build) => {
+                let decision = build.evaluate();
+                format!(
+                    "{{\"status\":\"decoded\",\"action\":\"{:?}\",\"reasons\":[{}]}}",
+                    decision.action,
+                    decision.reasons.iter().map(|reason| format!("\"{}\"", reason)).collect::<Vec<_>>().join(",")
+                )
+            }
+            Err(CollectorAdapterError::MissingComponents(missing)) => format!(
+                "{{\"status\":\"incomplete\",\"missing_components\":[{}]}}",
+                missing.iter().map(|name| format!("\"{}\"", name)).collect::<Vec<_>>().join(",")
+            ),
+            Err(error) => return Err(format!("strategy_input_adapter_rejected:{error:?}")),
+        };
+        let readiness_evidence = format!(
+            "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{}}}",
+            readiness_evidence, adapter_status, source_envelope
+        );
         let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote);
         let fingerprint_hash = fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
             (hash ^ byte as u64).wrapping_mul(0x100000001b3)
