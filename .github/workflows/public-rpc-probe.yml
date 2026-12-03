@@ -1,0 +1,31 @@
+name: Solana public RPC compatibility probe
+
+on:
+  pull_request:
+    paths:
+      - "collector/public_rpc_probe.py"
+      - ".github/workflows/public-rpc-probe.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: solana-public-rpc-probe
+  cancel-in-progress: true
+
+jobs:
+  public-mainnet-rpc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: collector/requirements.txt
+      - name: Install collector dependencies
+        run: python -m pip install -r collector/requirements.txt
+      - name: Probe public HTTP and WebSocket RPC
+        run: python -m collector.public_rpc_probe
