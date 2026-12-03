@@ -42,7 +42,7 @@ jobs:
       COLLECTOR_MAX_PENDING_DECODE: "200"
       GECKO_MIN_REQUEST_INTERVAL_SECONDS: "30"
       OHLCV_PAIR_REFRESH_SECONDS: "180"
-      COLLECTOR_SHUTDOWN_GRACE_SECONDS: "10"
+      COLLECTOR_SHUTDOWN_GRACE_SECONDS: "45"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
