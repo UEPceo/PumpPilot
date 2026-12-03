@@ -49,6 +49,34 @@ def _impact_pct(value) -> str | None:
     return str(fraction * Decimal(100))
 
 
+def _price_impact(payload: dict) -> str | None:
+    # V2 priceImpact is already percentage points; priceImpactPct is a deprecated 0..1 ratio.
+    if payload.get("priceImpact") is not None:
+        try:
+            value = Decimal(str(payload["priceImpact"]))
+        except (InvalidOperation, ValueError, TypeError):
+            raise JupiterQuoteError("invalid_price_impact")
+        if not value.is_finite() or value < -100 or value > 100:
+            raise JupiterQuoteError("price_impact_out_of_range")
+        return str(value)
+    return _impact_pct(payload.get("priceImpactPct"))
+
+
+def _optional_lamports(payload: dict, key: str) -> int | None:
+    value = payload.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise JupiterQuoteError("invalid_" + key)
+    try:
+        number = int(value)
+    except (ValueError, TypeError, OverflowError):
+        raise JupiterQuoteError("invalid_" + key) from None
+    if number < 0 or str(number) != str(value):
+        raise JupiterQuoteError("invalid_" + key)
+    return number
+
+
 def _route_labels(route_plan) -> list[str]:
     if not isinstance(route_plan, list) or not route_plan:
         raise JupiterQuoteError("route_plan_missing")
@@ -85,9 +113,16 @@ def parse_order_quote(payload: dict, expected_input: str) -> dict:
         raise JupiterQuoteError("quote_fee_mint_invalid")
     return {
         "in_amount": in_amount, "out_amount": out_amount, "router": router,
-        "route_labels": labels, "price_impact_pct": _impact_pct(payload.get("priceImpactPct")),
+        "route_labels": labels, "price_impact_pct": _price_impact(payload),
         "fee_bps": fee_bps, "fee_mint": fee_mint,
         "platform_fee": payload.get("platformFee"),
+        "signature_fee_lamports": _optional_lamports(payload, "signatureFeeLamports"),
+        "priority_fee_lamports": _optional_lamports(payload, "prioritizationFeeLamports"),
+        "rent_fee_lamports": _optional_lamports(payload, "rentFeeLamports"),
+        "gasless": payload.get("gasless") if isinstance(payload.get("gasless"), bool) else None,
+        "signature_fee_payer": payload.get("signatureFeePayer"),
+        "priority_fee_payer": payload.get("prioritizationFeePayer"),
+        "rent_fee_payer": payload.get("rentFeePayer"),
     }
 
 
@@ -122,16 +157,24 @@ async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
     sell = await fetch_order_quote(session, mint, SOL_MINT, buy["out_amount"])
     sell_out = int(sell["out_amount"])
     round_trip_return = (Decimal(sell_out) / Decimal(quote_size_lamports) - 1) * Decimal(100)
+    network_fee_fields = ("signature_fee_lamports", "priority_fee_lamports", "rent_fee_lamports")
+    network_fees_complete = all(buy[key] is not None and sell[key] is not None for key in network_fee_fields)
+    network_fee_total = (
+        sum(buy[key] + sell[key] for key in network_fee_fields)
+        if network_fees_complete else None
+    )
+    missing = ["token_2022_transfer_fee_verification", "transaction_simulation", "landing_confirmation"]
+    if not network_fees_complete:
+        missing.append("network_fee_estimates")
     return {
         "mint": mint, "quote_provider": "jupiter_swap_v2_order",
         "observed_at": observed_at, "quote_size_lamports": quote_size_lamports,
         "buy": buy, "sell": sell, "round_trip_route_return_pct": str(round_trip_return),
         "quote_only": True, "transaction_built": False, "simulated": False,
-        "priority_fee_estimate_lamports": None, "rent_and_ata_cost_lamports": None,
+        "network_fees_complete": network_fees_complete,
+        "network_fee_total_lamports": network_fee_total,
         "transfer_fee_complete": False, "execution_ready": False,
-        "status": "partial",
-        "missing": ["priority_fee", "base_signature_fee", "rent_ata", "token_transfer_fees",
-                    "transaction_simulation", "landing_confirmation"],
+        "status": "partial", "missing": missing,
     }
 
 
