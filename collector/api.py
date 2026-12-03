@@ -2134,6 +2134,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     now = datetime.now(timezone.utc)
     now_ms = int(now.timestamp() * 1000)
     components = {}
+    holder_data = None
     authority_agreement = False
     authority_fresh = False
     authority_data = None
@@ -2161,7 +2162,6 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "ownership_distribution_status": "partial_top20_token_account_sample" if holder_data else "missing",
             }
 
-    holder_data = None
     if len(holder_rows) == 2 and holder_rows[0]["provider_id"] != holder_rows[1]["provider_id"]:
         first_holder, second_holder = holder_rows
         holder_agreement = (
@@ -2183,6 +2183,12 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "sample_scope": "top_20_token_accounts_only_not_complete_holder_distribution",
                 "accounts": first_holder["accounts"],
             }
+    if authority_data is not None:
+        authority_data["top10_account_balance_pct"] = holder_data["top10_account_balance_pct"] if holder_data else None
+        authority_data["holder_sample"] = holder_data
+        authority_data["ownership_distribution_status"] = (
+            "partial_top20_token_account_sample" if holder_data else "missing"
+        )
 
     if market is not None:
         observed_ms = int(market["observed_at"].timestamp() * 1000)
