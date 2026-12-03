@@ -51,6 +51,26 @@ impl StrategyInputBuild {
     }
 }
 
+fn execution_evidence_is_valid(execution: &ExecutionReadiness) -> bool {
+    let cost = execution.round_trip_cost_fraction;
+    let gross = execution.expected_gross_edge_fraction;
+    let buffer = execution.minimum_net_edge_fraction;
+    let all_in_cost_valid = cost.map(|v| v.is_finite() && (0.0..=0.20).contains(&v)).unwrap_or(false)
+        && gross.map(|v| v.is_finite() && (0.0..=1.0).contains(&v)).unwrap_or(false)
+        && buffer.map(|v| v.is_finite() && (0.0..=0.10).contains(&v)).unwrap_or(false);
+    let impact_valid = execution.estimated_entry_impact_pct
+        .map(|v| v.is_finite() && (0.0..=3.0).contains(&v)).unwrap_or(false)
+        && execution.estimated_exit_impact_pct
+            .map(|v| v.is_finite() && (0.0..=5.0).contains(&v)).unwrap_or(false);
+    let positive_net_edge = match (cost, gross, buffer) {
+        (Some(cost), Some(gross), Some(buffer)) =>
+            gross.is_finite() && cost.is_finite() && buffer.is_finite()
+                && gross > cost + buffer,
+        _ => false,
+    };
+    all_in_cost_valid && impact_valid && positive_net_edge
+}
+
 pub fn build_strategy_input(parts: StrategyInputParts, now_ms: u64)
     -> Result<StrategyInputBuild, Vec<&'static str>>
 {
@@ -107,9 +127,7 @@ pub fn build_strategy_input(parts: StrategyInputParts, now_ms: u64)
     if !execution.sell_quote_fresh
         || execution.sell_quote_age_ms.map(|age| age > 3_000).unwrap_or(true)
         || execution.sell_depth_to_position_ratio.map(|v| !v.is_finite() || v < 2.0).unwrap_or(true)
-        || execution.round_trip_cost_fraction.is_none()
-        || execution.expected_gross_edge_fraction.is_none()
-        || execution.minimum_net_edge_fraction.is_none() {
+        || !execution_evidence_is_valid(&execution) {
         missing_evidence.push("fresh_size_specific_exit_quote_depth_and_all_in_costs");
     }
     let account_values = [
@@ -142,6 +160,45 @@ pub fn build_strategy_input(parts: StrategyInputParts, now_ms: u64)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn valid_execution_readiness() -> ExecutionReadiness {
+        ExecutionReadiness {
+            provider_count: 2, matching_provider_count: 2, mismatched_provider_count: 0,
+            provider_agreement_coverage_pct: Some(100.0), slot_gap_detected: false,
+            sell_quote_fresh: true, sell_quote_age_ms: Some(100),
+            sell_depth_to_position_ratio: Some(3.0),
+            round_trip_cost_fraction: Some(0.02),
+            expected_gross_edge_fraction: Some(0.08),
+            minimum_net_edge_fraction: Some(0.01),
+            estimated_entry_impact_pct: Some(0.5),
+            estimated_exit_impact_pct: Some(1.0),
+        }
+    }
+
+    #[test]
+    fn execution_evidence_rejects_out_of_range_costs_and_impacts() {
+        let mut execution = valid_execution_readiness();
+        execution.round_trip_cost_fraction = Some(0.25);
+        assert!(!execution_evidence_is_valid(&execution));
+
+        execution = valid_execution_readiness();
+        execution.estimated_exit_impact_pct = Some(6.0);
+        assert!(!execution_evidence_is_valid(&execution));
+
+        execution = valid_execution_readiness();
+        execution.estimated_entry_impact_pct = Some(f64::NAN);
+        assert!(!execution_evidence_is_valid(&execution));
+    }
+
+    #[test]
+    fn execution_evidence_requires_positive_net_edge_after_costs_and_buffer() {
+        let mut execution = valid_execution_readiness();
+        execution.expected_gross_edge_fraction = Some(0.03);
+        execution.round_trip_cost_fraction = Some(0.02);
+        execution.minimum_net_edge_fraction = Some(0.02);
+        assert!(!execution_evidence_is_valid(&execution));
+        assert!(execution_evidence_is_valid(&valid_execution_readiness()));
+    }
 
     #[test]
     fn missing_components_are_reported_without_fabricated_defaults() {
