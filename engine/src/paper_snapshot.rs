@@ -176,6 +176,8 @@ pub struct MarketContextSnapshot {
     pub graph_connected_wallets: u64,
     pub graph_event_count: u64,
     pub graph_evidence_count: u64,
+    pub graph_provider_confirmed_evidence_count: u64,
+    pub graph_provider_agreement_coverage_pct: Option<f64>,
     pub graph_relation_types: u64,
     pub graph_latest_event_age_ms: Option<u64>,
 }
@@ -324,6 +326,17 @@ pub fn parse_market_context(input: &str) -> Result<MarketContextSnapshot, String
     let graph_connected_wallets = graph_u64("connected_wallets")?;
     let graph_event_count = graph_u64("event_count")?;
     let graph_evidence_count = graph_u64("evidence_count")?;
+    let graph_provider_confirmed_evidence_count = graph_u64("provider_confirmed_evidence_count")?;
+    let graph_provider_agreement_coverage_pct = match graph.get("provider_agreement_coverage_pct") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(raw)) => Some(raw.parse::<f64>()
+            .map_err(|_| "invalid_graph_provider_coverage".to_string())?),
+        _ => return Err("invalid_graph_provider_agreement_coverage_pct".into()),
+    };
+    if graph_provider_agreement_coverage_pct
+        .map(|v| !v.is_finite() || !(0.0..=100.0).contains(&v)).unwrap_or(false) {
+        return Err("graph_provider_coverage_out_of_range".into());
+    }
     let graph_relation_types = graph_u64("relation_types")?;
     let graph_latest_event_age_ms = match graph.get("latest_event_age_ms") {
         None | Some(Value::Null) => Ok(None),
@@ -357,7 +370,8 @@ pub fn parse_market_context(input: &str) -> Result<MarketContextSnapshot, String
         onchain_unique_sellers_30s, onchain_buyer_change_pct, onchain_creator_sold_60s,
         onchain_provider_agreement_coverage_pct, onchain_net_flow_ratio_pct,
         onchain_top_wallet_share_pct, graph_edge_count, graph_connected_wallets,
-        graph_event_count, graph_evidence_count, graph_relation_types, graph_latest_event_age_ms,
+        graph_event_count, graph_evidence_count, graph_provider_confirmed_evidence_count,
+        graph_provider_agreement_coverage_pct, graph_relation_types, graph_latest_event_age_ms,
     })
 }
 
@@ -642,7 +656,10 @@ mod tests {
             "price_change_pct":-18.5,"liquidity_drop_pct":42.0,"snapshot_age_ms":1200,
             "onchain_evidence_fresh":true,"onchain_event_count_5m":12,
             "onchain_unique_buyers_30s":8,"onchain_unique_sellers_30s":3,
-            "onchain_buyer_change_pct":-60.0,"onchain_creator_sold_60s":false,"onchain_provider_agreement_coverage_pct":100.0}"#;
+            "onchain_buyer_change_pct":-60.0,"onchain_creator_sold_60s":false,"onchain_provider_agreement_coverage_pct":100.0,
+            "onchain_graph":{"edge_count":3,"connected_wallets":2,"event_count":9,"evidence_count":9,
+                "provider_confirmed_evidence_count":9,"provider_agreement_coverage_pct":100.0,
+                "relation_types":2,"latest_event_age_ms":500}}"#;
         let x = parse_market_context(body).unwrap();
         assert!(x.feed_healthy && x.market_data_fresh);
         assert_eq!(x.price_change_pct, Some(-18.5));
@@ -651,6 +668,20 @@ mod tests {
         assert_eq!(x.onchain_buyer_change_pct, Some(-60.0));
         assert_eq!(x.onchain_creator_sold_60s, Some(false));
         assert_eq!(x.onchain_provider_agreement_coverage_pct, Some(100.0));
+        assert_eq!(x.graph_provider_confirmed_evidence_count, 9);
+        assert_eq!(x.graph_provider_agreement_coverage_pct, Some(100.0));
+    }
+
+    #[test] fn rejects_invalid_graph_provider_agreement_coverage() {
+        let body = r#"{"source":"dexscreener","feed_healthy":true,"market_data_fresh":true,
+            "price_change_pct":null,"liquidity_drop_pct":null,"onchain_evidence_fresh":false,
+            "onchain_event_count_5m":0,"onchain_unique_buyers_30s":0,"onchain_unique_sellers_30s":0,
+            "onchain_buyer_change_pct":null,"onchain_creator_sold_60s":null,
+            "onchain_provider_agreement_coverage_pct":null,
+            "onchain_graph":{"edge_count":1,"connected_wallets":1,"event_count":1,"evidence_count":1,
+                "provider_confirmed_evidence_count":1,"provider_agreement_coverage_pct":101.0,
+                "relation_types":1,"latest_event_age_ms":10}}"#;
+        assert!(parse_market_context(body).is_err());
     }
 
     #[test] fn rejects_stale_actionable_market_metrics_and_bad_liquidity() {
