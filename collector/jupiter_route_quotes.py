@@ -180,29 +180,52 @@ async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
 
 async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> None:
     buy, sell = observation["buy"], observation["sell"]
+    buy_network_fees = {key: buy[key] for key in (
+        "signature_fee_lamports", "priority_fee_lamports", "rent_fee_lamports",
+        "gasless", "signature_fee_payer", "priority_fee_payer", "rent_fee_payer",
+    )}
+    sell_network_fees = {key: sell[key] for key in (
+        "signature_fee_lamports", "priority_fee_lamports", "rent_fee_lamports",
+        "gasless", "signature_fee_payer", "priority_fee_payer", "rent_fee_payer",
+    )}
     async with pool.acquire() as conn:
         await conn.execute(
             """INSERT INTO collector_jupiter_route_quotes
                (mint,quote_provider,observed_at,quote_size_lamports,
                 buy_in_amount_raw,buy_out_amount_raw,buy_router,buy_route_labels,
-                buy_price_impact_pct,buy_fee_bps,buy_fee_mint,buy_platform_fee,
+                buy_price_impact_pct,buy_fee_bps,buy_fee_mint,buy_platform_fee,buy_network_fees,
                 sell_in_amount_raw,sell_out_amount_raw,sell_router,sell_route_labels,
-                sell_price_impact_pct,sell_fee_bps,sell_fee_mint,sell_platform_fee,
+                sell_price_impact_pct,sell_fee_bps,sell_fee_mint,sell_platform_fee,sell_network_fees,
                 round_trip_route_return_pct,quote_only,transaction_built,simulated,
-                priority_fee_estimate_lamports,rent_and_ata_cost_lamports,
+                signature_fee_lamports,priority_fee_estimate_lamports,rent_and_ata_cost_lamports,
+                network_fee_total_lamports,network_fees_complete,
                 transfer_fee_complete,execution_ready,missing)
                VALUES($1,$2,$3,$4,$5::numeric,$6::numeric,$7,$8::jsonb,
-                      $9::numeric,$10,$11,$12::jsonb,$13::numeric,$14::numeric,
-                      $15,$16::jsonb,$17::numeric,$18,$19,$20::jsonb,$21::numeric,
-                      TRUE,FALSE,FALSE,NULL,NULL,FALSE,FALSE,$22::jsonb)""",
+                      $9::numeric,$10,$11,$12::jsonb,$13::jsonb,
+                      $14::numeric,$15::numeric,$16,$17::jsonb,$18::numeric,$19,$20,$21::jsonb,$22::jsonb,
+                      $23::numeric,TRUE,FALSE,FALSE,$24,$25,$26,$27,$28,FALSE,FALSE,$29::jsonb)""",
             observation["mint"], observation["quote_provider"], observation["observed_at"],
             observation["quote_size_lamports"], buy["in_amount"], buy["out_amount"],
             buy["router"], json.dumps(buy["route_labels"]), buy["price_impact_pct"],
-            buy["fee_bps"], buy["fee_mint"], json.dumps(buy["platform_fee"]),
+            buy["fee_bps"], buy["fee_mint"], json.dumps(buy["platform_fee"]), json.dumps(buy_network_fees),
             sell["in_amount"], sell["out_amount"], sell["router"],
             json.dumps(sell["route_labels"]), sell["price_impact_pct"], sell["fee_bps"],
-            sell["fee_mint"], json.dumps(sell["platform_fee"]),
-            observation["round_trip_route_return_pct"], json.dumps(observation["missing"]),
+            sell["fee_mint"], json.dumps(sell["platform_fee"]), json.dumps(sell_network_fees),
+            observation["round_trip_route_return_pct"],
+            (
+                observation["network_fee_total_lamports"] - buy["priority_fee_lamports"] - sell["priority_fee_lamports"]
+                if observation["network_fees_complete"] else None
+            ),
+            (
+                buy["priority_fee_lamports"] + sell["priority_fee_lamports"]
+                if observation["network_fees_complete"] else None
+            ),
+            (
+                buy["rent_fee_lamports"] + sell["rent_fee_lamports"]
+                if observation["network_fees_complete"] else None
+            ),
+            observation["network_fee_total_lamports"], observation["network_fees_complete"],
+            json.dumps(observation["missing"]),
         )
 
 
