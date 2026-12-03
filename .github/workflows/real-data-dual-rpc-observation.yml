@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       observation_minutes:
-        description: "Minutes to collect confirmed on-chain notifications (1-8); scheduled and push smoke runs default to 3"
+        description: "Minutes to collect confirmed on-chain notifications (1-8); scheduled and push smoke runs default to 2"
         required: true
         default: "8"
 
@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   observe:
-    name: Helius + public Solana RPC read-only observation
+    name: Helius + PublicNode read-only observation
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -47,6 +47,11 @@ jobs:
       GECKO_MIN_REQUEST_INTERVAL_SECONDS: "30"
       OHLCV_PAIR_REFRESH_SECONDS: "180"
       COLLECTOR_SHUTDOWN_GRACE_SECONDS: "60"
+      COLLECTOR_API_HOST: 127.0.0.1
+      COLLECTOR_API_PORT: "8080"
+      PAPER_RECONCILE_INTERVAL_SECONDS: "15"
+      PAPER_MARKET_CONTEXT_CONCURRENCY: "2"
+      PAPER_CANDIDATE_BATCH_SIZE: "10"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -88,7 +93,7 @@ jobs:
         run: |
           set -euo pipefail
           minutes="${{ inputs.observation_minutes }}"
-          if [ -z "$minutes" ]; then minutes=3; fi
+          if [ -z "$minutes" ]; then minutes=2; fi
           if ! [[ "$minutes" =~ ^[1-8]$ ]]; then
             echo "::error::observation_minutes must be an integer from 1 to 8."
             exit 1
