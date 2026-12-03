@@ -1,4 +1,4 @@
--- Size-specific, quote-only Jupiter route observations. Never execution-ready.
+-- Quote-only Jupiter Swap API v2 route observations; never execution-ready.
 CREATE TABLE IF NOT EXISTS collector_jupiter_route_quotes (
   quote_id BIGSERIAL PRIMARY KEY,
   mint TEXT NOT NULL REFERENCES token_launches(mint),
@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS collector_jupiter_route_quotes (
   buy_fee_bps NUMERIC(10,4),
   buy_fee_mint TEXT,
   buy_platform_fee JSONB,
+  buy_network_fees JSONB NOT NULL,
   sell_in_amount_raw NUMERIC(40,0) NOT NULL,
   sell_out_amount_raw NUMERIC(40,0) NOT NULL,
   sell_router TEXT NOT NULL,
@@ -21,12 +22,16 @@ CREATE TABLE IF NOT EXISTS collector_jupiter_route_quotes (
   sell_fee_bps NUMERIC(10,4),
   sell_fee_mint TEXT,
   sell_platform_fee JSONB,
+  sell_network_fees JSONB NOT NULL,
   round_trip_route_return_pct NUMERIC(20,10) NOT NULL,
   quote_only BOOLEAN NOT NULL DEFAULT TRUE CHECK (quote_only),
   transaction_built BOOLEAN NOT NULL DEFAULT FALSE CHECK (NOT transaction_built),
   simulated BOOLEAN NOT NULL DEFAULT FALSE CHECK (NOT simulated),
+  signature_fee_lamports BIGINT,
   priority_fee_estimate_lamports BIGINT,
   rent_and_ata_cost_lamports BIGINT,
+  network_fee_total_lamports BIGINT,
+  network_fees_complete BOOLEAN NOT NULL DEFAULT FALSE,
   transfer_fee_complete BOOLEAN NOT NULL DEFAULT FALSE,
   execution_ready BOOLEAN NOT NULL DEFAULT FALSE CHECK (NOT execution_ready),
   missing JSONB NOT NULL DEFAULT '[]'::jsonb
