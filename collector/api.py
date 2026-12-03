@@ -2033,6 +2033,228 @@ async def internal_runtime_calibration_status(request: web.Request) -> web.Respo
         status = await _runtime_calibration_status(conn)
     return web.json_response(status)
 
+async def internal_strategy_input_evidence(request: web.Request) -> web.Response:
+    """Versioned, HMAC-authenticated evidence envelope. Partial observations stay partial."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    mint = request.match_info.get("mint", "")
+    if not 32 <= len(mint) <= 44 or any(
+        char not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        for char in mint
+    ):
+        raise web.HTTPBadRequest(text="mint must be a base58 public key")
+
+    async with request.app[POOL_KEY].acquire() as conn:
+        launch = await conn.fetchrow(
+            """SELECT creator,created_at,created_slot,decoder_version,completeness
+               FROM token_launches WHERE mint=$1""", mint,
+        )
+        market = await conn.fetchrow(
+            """SELECT pair_address,price_usd::text,liquidity_usd::text,
+                      volume_m5_usd::text,volume_h1_usd::text,
+                      buys_m5,sells_m5,observed_at,source
+               FROM collector_market_snapshots
+               WHERE token_mint=$1 AND target_is_base=TRUE
+                 AND observed_at <= now()
+               ORDER BY observed_at DESC,snapshot_id DESC LIMIT 1""", mint,
+        )
+        checkpoint = await conn.fetchrow(
+            """SELECT checkpoint_name,captured_at,drift_ms,slot,liquidity_quote::text,
+                      market_cap_quote::text,unique_buyers,unique_sellers,
+                      creator_sold_supply_pct::text,related_wallet_sold_supply_pct::text,
+                      top1_holder_pct::text,top5_holder_pct::text,top10_holder_pct::text,
+                      sell_quote_available,sell_quote_age_ms,sell_price_impact_pct::text,
+                      sell_depth_to_position_ratio::text,feed_coverage,completeness
+               FROM launch_checkpoints WHERE mint=$1
+               ORDER BY captured_at DESC LIMIT 1""", mint,
+        )
+        graph = await conn.fetchrow(
+            """WITH graph AS (
+                 SELECT COUNT(*) AS edge_count,
+                        COUNT(DISTINCT CASE WHEN from_entity_id=$1 THEN to_entity_id
+                                            ELSE from_entity_id END) AS connected_wallets,
+                        COALESCE(SUM(event_count),0) AS event_count,
+                        COUNT(DISTINCT relation) AS relation_types,
+                        MAX(last_seen_at) AS latest_event_at
+                 FROM wallet_graph_edges
+                 WHERE from_entity_id=$1 OR to_entity_id=$1
+               ), evidence AS (
+                 SELECT COUNT(*) AS evidence_count,
+                        COUNT(*) FILTER (WHERE provider_count>=2) AS provider_confirmed_evidence_count,
+                        CASE WHEN COUNT(*)=0 THEN 0
+                             ELSE COUNT(*) FILTER (WHERE provider_count>=2)*100.0/COUNT(*) END
+                          AS provider_agreement_coverage_pct
+                 FROM (
+                   SELECT e.id,COUNT(DISTINCT s.provider_id) AS provider_count
+                   FROM wallet_graph_evidence e
+                   JOIN wallet_graph_edges ge ON ge.id=e.edge_id
+                   LEFT JOIN collector_decoded_event_sources s
+                     ON s.signature=e.signature AND s.event_index=e.event_index
+                   WHERE ge.from_entity_id=$1 OR ge.to_entity_id=$1
+                   GROUP BY e.id
+                 ) verified
+               )
+               SELECT graph.*,evidence.evidence_count,evidence.provider_confirmed_evidence_count,
+                      evidence.provider_agreement_coverage_pct
+               FROM graph CROSS JOIN evidence""", mint,
+        )
+        candles = await conn.fetch(
+            """SELECT candle_opened_at,open_usd::text,high_usd::text,
+                      low_usd::text,close_usd::text,volume_usd::text,
+                      fetched_at,provider,pair_address
+               FROM collector_ohlcv_candles
+               WHERE token_mint=$1 AND timeframe_seconds=60
+                 AND candle_opened_at + interval '60 seconds' <= now()
+               ORDER BY candle_opened_at DESC LIMIT 120""", mint,
+        )
+
+    now = datetime.now(timezone.utc)
+    now_ms = int(now.timestamp() * 1000)
+    components = {}
+
+    if market is not None:
+        observed_ms = int(market["observed_at"].timestamp() * 1000)
+        components["token_snapshot"] = {
+            "status": "partial",
+            "source": market["source"],
+            "observed_at_ms": observed_ms,
+            "field_path": "token_snapshot",
+            "data": {
+                "age_seconds": max(0, (now_ms - observed_ms) // 1000),
+                "price_usd": market["price_usd"],
+                "liquidity_usd": market["liquidity_usd"],
+                "volume_m5_usd": market["volume_m5_usd"],
+                "volume_h1_usd": market["volume_h1_usd"],
+                "buys_m5": market["buys_m5"],
+                "sells_m5": market["sells_m5"],
+                "mint_authority_active": None,
+                "freeze_authority_active": None,
+                "top10_holder_pct": None,
+                "creator_rug_rate": None,
+                "source_lag_ms": max(0, now_ms - observed_ms),
+                "pair_address": market["pair_address"],
+                "liquidity_semantics": "displayed_market_liquidity_not_executable_depth",
+            },
+        }
+    else:
+        components["token_snapshot"] = {
+            "status": "missing", "source": None, "observed_at_ms": None,
+            "field_path": "token_snapshot", "data": None,
+            "missing_reason": "no_market_snapshot",
+        }
+
+    if graph is not None and int(graph["evidence_count"] or 0) > 0:
+        observed_ms = int(graph["latest_event_at"].timestamp() * 1000) if graph["latest_event_at"] else None
+        components["onchain_graph"] = {
+            "status": "partial",
+            "source": "wallet_graph_edges+wallet_graph_evidence",
+            "observed_at_ms": observed_ms,
+            "field_path": "onchain_graph",
+            "data": {
+                "edge_count": int(graph["edge_count"] or 0),
+                "connected_wallets": int(graph["connected_wallets"] or 0),
+                "event_count": int(graph["event_count"] or 0),
+                "evidence_count": int(graph["evidence_count"] or 0),
+                "provider_confirmed_evidence_count": int(graph["provider_confirmed_evidence_count"] or 0),
+                "provider_agreement_coverage_pct": float(graph["provider_agreement_coverage_pct"] or 0),
+                "relation_types": int(graph["relation_types"] or 0),
+                "latest_event_age_ms": max(0, now_ms - observed_ms) if observed_ms else None,
+                "scope": "direct_wallet_token_edges_only",
+            },
+        }
+    else:
+        components["onchain_graph"] = {
+            "status": "missing", "source": None, "observed_at_ms": None,
+            "field_path": "onchain_graph", "data": None,
+            "missing_reason": "no_wallet_graph_evidence",
+        }
+
+    if launch is not None or checkpoint is not None:
+        observed = checkpoint["captured_at"] if checkpoint else launch["created_at"]
+        observed_ms = int(observed.timestamp() * 1000) if observed else None
+        components["launch_behaviour"] = {
+            "status": "partial",
+            "source": "token_launches+launch_checkpoints",
+            "observed_at_ms": observed_ms,
+            "field_path": "launch_behaviour",
+            "data": {
+                "creator": launch["creator"] if launch else None,
+                "created_at_ms": int(launch["created_at"].timestamp() * 1000)
+                    if launch and launch["created_at"] else None,
+                "created_slot": launch["created_slot"] if launch else None,
+                "decoder_version": launch["decoder_version"] if launch else None,
+                "launch_completeness": launch["completeness"] if launch else None,
+                "checkpoint": _json_safe(dict(checkpoint)) if checkpoint else None,
+            },
+            "missing_reason": "partial_checkpoint_is_not_complete_launch_behaviour",
+        }
+    else:
+        components["launch_behaviour"] = {
+            "status": "missing", "source": None, "observed_at_ms": None,
+            "field_path": "launch_behaviour", "data": None,
+            "missing_reason": "no_launch_or_checkpoint",
+        }
+
+    ordered_candles = list(reversed(candles))
+    candle_latest_ms = (
+        int(ordered_candles[-1]["candle_opened_at"].timestamp() * 1000)
+        if ordered_candles else None
+    )
+    candle_gaps = [
+        int((b["candle_opened_at"] - a["candle_opened_at"]).total_seconds())
+        for a, b in zip(ordered_candles, ordered_candles[1:])
+    ]
+    components["ohlcv_history"] = {
+        "status": "partial" if len(ordered_candles) < 35 or any(gap != 60 for gap in candle_gaps) else "available",
+        "source": "collector_ohlcv_candles",
+        "observed_at_ms": candle_latest_ms,
+        "field_path": "ohlcv_history",
+        "data": {
+            "timeframe_seconds": 60,
+            "provider": "geckoterminal",
+            "pair_address": ordered_candles[-1]["pair_address"] if ordered_candles else None,
+            "count": len(ordered_candles),
+            "max_gap_seconds": max(candle_gaps, default=0),
+            "candles": [{
+                "opened_at_ms": int(row["candle_opened_at"].timestamp() * 1000),
+                "open": row["open_usd"], "high": row["high_usd"],
+                "low": row["low_usd"], "close": row["close_usd"],
+                "volume": row["volume_usd"],
+            } for row in ordered_candles],
+        },
+        "missing_reason": (
+            "insufficient_or_gapped_closed_candles"
+            if len(ordered_candles) < 35 or any(gap != 60 for gap in candle_gaps) else None
+        ),
+    }
+
+    # No current collector source supplies these typed components safely.
+    for key, reason in (
+        ("token_control_and_ownership_risk", "mint_freeze_authorities_and_complete_rug_snapshot_unavailable"),
+        ("execution_readiness", "no_size_specific_executable_sell_quote_or_all_in_cost_model"),
+        ("account_risk_snapshot", "account_state_must_come_from_reconciled_paper_ledger"),
+    ):
+        components[key] = {
+            "status": "missing", "source": None, "observed_at_ms": None,
+            "field_path": key, "data": None, "missing_reason": reason,
+        }
+
+    return web.json_response({
+        "schema_version": 1,
+        "mint": mint,
+        "generated_at_ms": now_ms,
+        "components": components,
+        "entry_authorization_supported": False,
+        "decision": "WATCH_ONLY_UNTIL_ALL_TYPED_COMPONENTS_AND_PROVENANCE_VALIDATE",
+        "limitations": {
+            "displayed_liquidity_is_not_executable_depth": True,
+            "bonding_curve_quote_is_not_a_size_specific_sell_quote": True,
+            "partial_launch_checkpoint_is_not_complete_behaviour": True,
+            "absent_values_are_null_not_defaults": True,
+        },
+    })
+
+
 async def internal_candidate_queue(request: web.Request) -> web.Response:
     raw = await request.read()
     await authenticate_internal_paper(request, raw)
@@ -2445,6 +2667,7 @@ def create_app(
     app.router.add_get("/internal/v1/market/{mint}/capital-flows", internal_capital_flows)
     app.router.add_get("/internal/v1/wallet/{wallet}/capital-rotation", internal_wallet_capital_rotation)
     app.router.add_get("/internal/v1/market/{mint}/ohlcv", internal_ohlcv_candles)
+    app.router.add_get("/internal/v1/market/{mint}/strategy-input-evidence", internal_strategy_input_evidence)
     app.router.add_get("/v1/graph/stream", graph_stream)
     app.router.add_post("/internal/v1/paper/observation", internal_strategy_observation)
     app.router.add_post("/internal/v1/paper/entry", internal_paper_entry)
