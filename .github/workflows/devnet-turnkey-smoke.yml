@@ -27,6 +27,7 @@ jobs:
       TURNKEY_SOLANA_PUBLIC_KEY: ${{ secrets.TURNKEY_SOLANA_PUBLIC_KEY }}
       TURNKEY_PAPER_ACCOUNT_ID: ${{ secrets.TURNKEY_PAPER_ACCOUNT_ID }}
       TURNKEY_API_BASE_URL: ${{ secrets.TURNKEY_API_BASE_URL || 'https://api.turnkey.com' }}
+      DEVNET_RPC_URL: ${{ secrets.DEVNET_RPC_URL }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
