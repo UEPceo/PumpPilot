@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       observation_minutes:
-        description: "Minutes to collect confirmed on-chain notifications (1-8); scheduled and push smoke runs default to 3"
+        description: "Minutes to collect confirmed on-chain notifications (1-8); scheduled and push smoke runs default to 2"
         required: true
         default: "8"
 
@@ -23,28 +23,35 @@ concurrency:
 
 jobs:
   observe:
-    name: Helius + public Solana RPC read-only observation
+    name: Helius + PublicNode read-only observation
     runs-on: ubuntu-latest
-    timeout-minutes: 18
+    timeout-minutes: 30
     env:
       DATABASE_URL: ${{ secrets.PUMPPILOT_RESEARCH_DATABASE_URL }}
       SOLANA_PROVIDER_A_ID: helius
       SOLANA_PROVIDER_A_HTTP: ${{ secrets.SOLANA_PROVIDER_A_HTTP }}
       SOLANA_PROVIDER_A_WS: ${{ secrets.SOLANA_PROVIDER_A_WS }}
       SOLANA_PROVIDER_A_BEARER_TOKEN: ${{ secrets.SOLANA_PROVIDER_A_BEARER_TOKEN }}
-      SOLANA_PROVIDER_B_ID: solana-public
-      SOLANA_PROVIDER_B_HTTP: https://api.mainnet-beta.solana.com
-      SOLANA_PROVIDER_B_WS: wss://api.mainnet-beta.solana.com
+      SOLANA_PROVIDER_B_ID: publicnode
+      SOLANA_PROVIDER_B_HTTP: https://solana-rpc.publicnode.com
+      SOLANA_PROVIDER_B_WS: wss://solana-rpc.publicnode.com
       SOLANA_PROVIDER_B_BEARER_TOKEN: ""
       COLLECTOR_COMMITMENT: confirmed
       LOG_LEVEL: INFO
-      COLLECTOR_MAX_HTTP_CONCURRENCY: "4"
-      COLLECTOR_MAX_PENDING_DECODE: "400"
+      COLLECTOR_MAX_HTTP_CONCURRENCY: "2"
+      COLLECTOR_MAX_PENDING_DECODE: "200"
+      TOKEN_RISK_BATCH_SIZE: "2"
+      TOKEN_RISK_REFRESH_SECONDS: "60"
       COLLECTOR_PENDING_RETRY_BATCH_SIZE: "20"
       COLLECTOR_PENDING_RETRY_INTERVAL_SECONDS: "5"
       GECKO_MIN_REQUEST_INTERVAL_SECONDS: "30"
       OHLCV_PAIR_REFRESH_SECONDS: "180"
       COLLECTOR_SHUTDOWN_GRACE_SECONDS: "60"
+      COLLECTOR_API_HOST: 127.0.0.1
+      COLLECTOR_API_PORT: "8080"
+      PAPER_RECONCILE_INTERVAL_SECONDS: "15"
+      PAPER_MARKET_CONTEXT_CONCURRENCY: "2"
+      PAPER_CANDIDATE_BATCH_SIZE: "10"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -59,7 +66,7 @@ jobs:
         run: |
           set -euo pipefail
           minutes="${{ inputs.observation_minutes }}"
-          if [ -z "$minutes" ]; then minutes=3; fi
+          if [ -z "$minutes" ]; then minutes=2; fi
           if ! [[ "$minutes" =~ ^[1-8]$ ]]; then
             echo "::error::observation_minutes must be an integer from 1 to 8."
             exit 1
@@ -75,10 +82,13 @@ jobs:
           from urllib.parse import urlparse
           assert urlparse(os.environ["SOLANA_PROVIDER_A_HTTP"]).scheme == "https"
           assert urlparse(os.environ["SOLANA_PROVIDER_A_WS"]).scheme == "wss"
-          assert urlparse(os.environ["SOLANA_PROVIDER_A_HTTP"]).hostname != "api.mainnet-beta.solana.com"
-          assert urlparse(os.environ["SOLANA_PROVIDER_A_WS"]).hostname != "api.mainnet-beta.solana.com"
-          print("Helius and official Solana public RPC are configured on distinct hosts.")
+          assert urlparse(os.environ["SOLANA_PROVIDER_A_HTTP"]).hostname != "solana-rpc.publicnode.com"
+          assert urlparse(os.environ["SOLANA_PROVIDER_A_WS"]).hostname != "solana-rpc.publicnode.com"
+          print("Helius and PublicNode are configured on distinct RPC hosts.")
           PY
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Rust StrategyInput/PAPER observer
+        run: cargo build --release --manifest-path engine/Cargo.toml --bin paper_runtime_daemon
       - name: Apply database migrations
         run: python -m collector.migrate
       - name: Run real on-chain observation window
@@ -86,7 +96,7 @@ jobs:
         run: |
           set -euo pipefail
           minutes="${{ inputs.observation_minutes }}"
-          if [ -z "$minutes" ]; then minutes=3; fi
+          if [ -z "$minutes" ]; then minutes=2; fi
           if ! [[ "$minutes" =~ ^[1-8]$ ]]; then
             echo "::error::observation_minutes must be an integer from 1 to 8."
             exit 1
@@ -106,8 +116,18 @@ jobs:
                   counts = {}
                   for table in ("collector_raw_notifications", "collector_decoded_events", "collector_market_snapshots", "collector_ohlcv_candles"):
                       counts[table] = await conn.fetchval(f'SELECT count(*) FROM "{table}"')
-                  print(json.dumps({"providers": [dict(x) for x in feeds], "row_counts": counts}, default=str, sort_keys=True))
-                  required = {"helius", "solana-public"}
+                  counts["mint_authority_observations_10m"] = await conn.fetchval(
+                      "SELECT count(*) FROM collector_mint_authority_observations WHERE observed_at >= now()-interval '10 minutes'"
+                  )
+                  counts["holder_samples_10m"] = await conn.fetchval(
+                      "SELECT count(*) FROM collector_holder_sample_observations WHERE observed_at >= now()-interval '10 minutes'"
+                  )
+                  recent_tokens = await conn.fetchval(
+                      "SELECT count(DISTINCT mint) FROM collector_decoded_events WHERE received_at >= now()-interval '2 hours'"
+                  )
+                  print(json.dumps({"providers": [dict(x) for x in feeds], "row_counts": counts,
+                                    "recent_decoded_tokens_2h": recent_tokens}, default=str, sort_keys=True))
+                  required = {"helius", "publicnode"}
                   selected = [x for x in feeds if x["provider_id"] in required]
                   if {x["provider_id"] for x in selected} != required:
                       raise SystemExit("Both provider registrations are not present")
@@ -123,15 +143,143 @@ jobs:
                       raise SystemExit("Market observer did not persist any DEX Screener snapshots")
                   if counts["collector_ohlcv_candles"] < 1:
                       print("WARNING: no OHLCV candles yet; market pair discovery or GeckoTerminal polling needs follow-up")
+                  if recent_tokens > 0 and counts["mint_authority_observations_10m"] < 1:
+                      raise SystemExit("Token authority backfill produced no dual-RPC observations for recent launches")
+                  if counts["mint_authority_observations_10m"] > 0 and counts["holder_samples_10m"] < 1:
+                      print("WARNING: mint authority is observed but no holder samples passed the quorum")
               finally:
                   await conn.close()
           asyncio.run(main())
           PY
+      - name: Create ephemeral internal API credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          jwt_secret="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+          paper_secret="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+          echo "::add-mask::$jwt_secret"
+          echo "::add-mask::$paper_secret"
+          printf 'PUMPPILOT_JWT_SECRET=%s\n' "$jwt_secret" >> "$GITHUB_ENV"
+          printf 'PUMPPILOT_INTERNAL_PAPER_SECRET=%s\n' "$paper_secret" >> "$GITHUB_ENV"
+          unset jwt_secret paper_secret
+      - name: Resolve persistent research-only PAPER account
+        id: paper-account
+        shell: bash
+        run: |
+          set -euo pipefail
+          account_id="$(python - <<'PY'
+          import asyncio, os
+          import asyncpg
+          from collector.paper_ledger import create_paper_account
+
+          async def main():
+              pool = await asyncpg.create_pool(os.environ["DATABASE_URL"], min_size=1, max_size=2)
+              try:
+                  async with pool.acquire() as conn:
+                      row = await conn.fetchrow(
+                          """SELECT account_id FROM paper_accounts
+                             WHERE label='PumpPilot bounded research observer'
+                               AND account_mode='research'
+                             ORDER BY created_at DESC LIMIT 1"""
+                      )
+                  account_id = row["account_id"] if row else await create_paper_account(
+                      pool, "research", "PumpPilot bounded research observer"
+                  )
+                  print(account_id)
+              finally:
+                  await pool.close()
+          asyncio.run(main())
+          PY
+          )"
+          test -n "$account_id"
+          echo "account_id=$account_id" >> "$GITHUB_OUTPUT"
+      - name: Start private loopback collector API
+        shell: bash
+        run: |
+          set -euo pipefail
+          nohup python -m collector.api > collector-api.log 2>&1 &
+          echo "$!" > collector-api.pid
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:8080/health >/dev/null; then
+              echo "Collector API healthy on loopback."
+              exit 0
+            fi
+            sleep 2
+          done
+          cat collector-api.log
+          exit 1
+      - name: Run bounded Rust StrategyInput evidence observer
+        shell: bash
+        env:
+          PAPER_ACCOUNT_ID: ${{ steps.paper-account.outputs.account_id }}
+          PUMPPILOT_INTERNAL_API_URL: http://127.0.0.1:8080
+          PAPER_OBSERVATION_MINUTES: "1"
+        run: |
+          set -euo pipefail
+          ./engine/target/release/paper_runtime_daemon 2>&1 | tee paper-runtime.log
+      - name: Clear ephemeral API credentials
+        if: always()
+        shell: bash
+        run: |
+          echo 'PUMPPILOT_JWT_SECRET=' >> "$GITHUB_ENV"
+          echo 'PUMPPILOT_INTERNAL_PAPER_SECRET=' >> "$GITHUB_ENV"
+      - name: Verify StrategyInput observations and PAPER safety boundary
+        env:
+          PAPER_ACCOUNT_ID: ${{ steps.paper-account.outputs.account_id }}
+        run: |
+          python - <<'PY'
+          import asyncio, json, os
+          from uuid import UUID
+          import asyncpg
+
+          async def main():
+              pool = await asyncpg.create_pool(os.environ["DATABASE_URL"], min_size=1, max_size=2)
+              try:
+                  account = UUID(os.environ["PAPER_ACCOUNT_ID"])
+                  async with pool.acquire() as conn:
+                      observations = await conn.fetchval(
+                          "SELECT count(*) FROM paper_strategy_observations WHERE account_id=$1", account
+                      )
+                      fills = await conn.fetchval(
+                          """SELECT count(*) FROM paper_fills f
+                             JOIN paper_positions p ON p.position_id=f.position_id
+                             WHERE p.account_id=$1""", account
+                      )
+                      entry_actions = await conn.fetchval(
+                          """SELECT count(*) FROM paper_strategy_observations
+                             WHERE account_id=$1 AND action IN ('EnterPaper','EnterPaperResearch')""", account
+                      )
+                      positions = await conn.fetchval(
+                          "SELECT count(*) FROM paper_positions WHERE account_id=$1", account
+                      )
+                  print(json.dumps({"strategy_input_observations": observations,
+                                    "entry_actions": entry_actions,
+                                    "paper_fills": fills, "paper_positions": positions}, sort_keys=True))
+                  if observations < 1:
+                      raise SystemExit("No StrategyInput observations were persisted by the Rust observer")
+                  if entry_actions != 0:
+                      raise SystemExit("Incomplete evidence must remain WATCH/REJECT; no PAPER entry decision is allowed")
+                  if fills != 0 or positions != 0:
+                      raise SystemExit("Research observer must not create PAPER fills or positions")
+              finally:
+                  await pool.close()
+          asyncio.run(main())
+          PY
+      - name: Stop private collector API
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f collector-api.pid ]]; then
+            kill "$(cat collector-api.pid)" 2>/dev/null || true
+          fi
       - name: Upload collector logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: pumppilot-dual-rpc-observation
-          path: collector-observation.log
+          path: |
+            collector-observation.log
+            collector-api.log
+            paper-runtime.log
           if-no-files-found: warn
           retention-days: 14

@@ -13,7 +13,7 @@ pub struct Assessment { pub accepted:bool,pub score:u8,pub reasons:Vec<RejectRea
 
 pub fn assess(t:&TokenSnapshot)->Assessment {
  let mut reasons=Vec::new(); let mut notes=Vec::new();
- if t.source_lag_ms>2000 {reasons.push(RejectReason::StaleEvent);}
+ if t.source_lag_ms>75_000 {reasons.push(RejectReason::StaleEvent);}
  let (Some(liq),Some(cap),Some(mint),Some(freeze),Some(holders),Some(creator))=(t.liquidity_sol,t.market_cap_sol,t.mint_authority_active,t.freeze_authority_active,t.top10_holder_pct,t.creator_rug_rate)
  else {reasons.push(RejectReason::MissingCriticalData);return Assessment{accepted:false,score:0,reasons,notes};};
  if !liq.is_finite()||!cap.is_finite()||!holders.is_finite()||!creator.is_finite()||liq<0.0||cap<=0.0||!(0.0..=100.0).contains(&holders)||!(0.0..=1.0).contains(&creator){reasons.push(RejectReason::InvalidMarketData);}
@@ -44,7 +44,7 @@ pub fn market_structure(h:&[f64],l:&[f64])->Pattern{if h.len()<2||l.len()<2{retu
 #[cfg(test)] mod tests{
  use super::*;
  fn good()->TokenSnapshot{TokenSnapshot{age_seconds:90,liquidity_sol:Some(50.0),market_cap_sol:Some(500.0),mint_authority_active:Some(false),freeze_authority_active:Some(false),top10_holder_pct:Some(20.0),creator_rug_rate:Some(0.0),buy_sell_ratio:Some(1.2),volume_5m_sol:Some(10.0),volume_1h_sol:Some(100.0),source_lag_ms:100}}
- #[test]fn rejects_stale_feed(){let mut t=good();t.source_lag_ms=2001;assert!(assess(&t).reasons.contains(&RejectReason::StaleEvent));}
+ #[test]fn rejects_stale_feed(){let mut t=good();t.source_lag_ms=75_001;assert!(assess(&t).reasons.contains(&RejectReason::StaleEvent));}
  #[test]fn rejects_unknown_critical_data(){let mut t=good();t.freeze_authority_active=None;assert_eq!(assess(&t).reasons,vec![RejectReason::MissingCriticalData]);}
  #[test]fn rejects_active_authorities(){let mut t=good();t.mint_authority_active=Some(true);t.freeze_authority_active=Some(true);let a=assess(&t);assert!(a.reasons.contains(&RejectReason::MintAuthorityActive));assert!(a.reasons.contains(&RejectReason::FreezeAuthorityActive));}
  #[test]fn rejects_low_liquidity_and_concentration(){let mut t=good();t.liquidity_sol=Some(2.0);t.top10_holder_pct=Some(80.0);let a=assess(&t);assert!(!a.accepted);assert!(a.reasons.contains(&RejectReason::InsufficientLiquidity));assert!(a.reasons.contains(&RejectReason::HolderConcentration));}

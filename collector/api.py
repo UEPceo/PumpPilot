@@ -25,6 +25,7 @@ from .paper_recovery import PaperLedgerCorruption, recover_account_snapshot
 REFRESH_TTL_DAYS = 30
 MAX_GRAPH_EDGES = 100
 MAX_LAB_PAGE = 500
+WRAPPED_SOL_MINT = "So11111111111111111111111111111111111111112"
 LAB_AUTH_RECHECK_SECONDS = 30
 POOL_KEY = web.AppKey("pool", object)
 JWT_SECRET_KEY = web.AppKey("jwt_secret", str)
@@ -43,6 +44,37 @@ def _json_value(value):
         except (ValueError, TypeError):
             return value
     return value
+
+
+def _sol_market_metrics(market: dict | None, authority_data: dict | None) -> dict:
+    """Derive SOL-denominated screening metrics only for a verified wrapped-SOL quote pair."""
+    empty = {"liquidity_sol": None, "market_cap_sol": None, "price_sol": None}
+    if (not market or market.get("target_is_base") is not True
+            or market.get("quote_token_address") != WRAPPED_SOL_MINT):
+        return empty
+    try:
+        price = Decimal(str(market.get("price_native")))
+        liquidity = Decimal(str(market.get("liquidity_quote")))
+        if not price.is_finite() or price <= 0 or not liquidity.is_finite() or liquidity < 0:
+            return empty
+    except (InvalidOperation, TypeError, ValueError):
+        return empty
+    market_cap = None
+    if authority_data is not None:
+        try:
+            supply_raw = Decimal(str(authority_data["supply_raw"]))
+            decimals = int(authority_data["decimals"])
+            if supply_raw > 0 and 0 <= decimals <= 18:
+                candidate = price * supply_raw / (Decimal(10) ** decimals)
+                if candidate.is_finite() and candidate > 0:
+                    market_cap = str(candidate)
+        except (KeyError, InvalidOperation, TypeError, ValueError):
+            market_cap = None
+    return {
+        "liquidity_sol": str(liquidity),
+        "market_cap_sol": market_cap,
+        "price_sol": str(price),
+    }
 
 
 async def _body(request: web.Request) -> dict:
@@ -2068,13 +2100,18 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                FROM token_launches WHERE mint=$1""", mint,
         )
         market = await conn.fetchrow(
-            """SELECT pair_address,price_usd::text,liquidity_usd::text,
+            """SELECT pair_address,target_is_base,quote_token_address,price_native::text,
+                      liquidity_quote::text,price_usd::text,liquidity_usd::text,
                       volume_m5_usd::text,volume_h1_usd::text,
                       buys_m5,sells_m5,observed_at,source
                FROM collector_market_snapshots
                WHERE token_mint=$1 AND target_is_base=TRUE
                  AND observed_at <= now()
-               ORDER BY observed_at DESC,snapshot_id DESC LIMIT 1""", mint,
+               ORDER BY (
+                   quote_token_address='So11111111111111111111111111111111111111112'
+                   AND price_native IS NOT NULL AND liquidity_quote IS NOT NULL
+                   AND observed_at >= now()-interval '75 seconds'
+               ) DESC, observed_at DESC,snapshot_id DESC LIMIT 1""", mint,
         )
         checkpoint = await conn.fetchrow(
             """SELECT checkpoint_name,captured_at,drift_ms,slot,liquidity_quote::text,
@@ -2289,6 +2326,10 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
 
     if market is not None:
         observed_ms = int(market["observed_at"].timestamp() * 1000)
+        sol_metrics = _sol_market_metrics(dict(market), authority_data)
+        buy_sell_ratio = None
+        if market["sells_m5"] is not None and int(market["sells_m5"]) > 0:
+            buy_sell_ratio = str(Decimal(int(market["buys_m5"] or 0)) / Decimal(int(market["sells_m5"])))
         components["token_snapshot"] = {
             "status": "partial",
             "source": market["source"],
@@ -2300,6 +2341,11 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "liquidity_usd": market["liquidity_usd"],
                 "volume_m5_usd": market["volume_m5_usd"],
                 "volume_h1_usd": market["volume_h1_usd"],
+                "price_sol": sol_metrics["price_sol"],
+                "liquidity_sol": sol_metrics["liquidity_sol"],
+                "market_cap_sol": sol_metrics["market_cap_sol"],
+                "market_quote_mint": market["quote_token_address"],
+                "buy_sell_ratio": buy_sell_ratio,
                 "buys_m5": market["buys_m5"],
                 "sells_m5": market["sells_m5"],
                 "mint_authority_active": authority_data["mint_authority_active"] if authority_data else None,
@@ -2310,7 +2356,11 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "creator_rug_rate": None,
                 "source_lag_ms": max(0, now_ms - observed_ms),
                 "pair_address": market["pair_address"],
-                "liquidity_semantics": "displayed_market_liquidity_not_executable_depth",
+                "liquidity_semantics": (
+                    "wrapped_sol_quote_side_reserve_not_executable_depth"
+                    if sol_metrics["liquidity_sol"] is not None
+                    else "displayed_market_liquidity_not_executable_depth"
+                ),
             },
         }
     else:
