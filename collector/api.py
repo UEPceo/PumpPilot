@@ -2451,6 +2451,8 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         "limitations": {
             "displayed_liquidity_is_not_executable_depth": True,
             "bonding_curve_quote_is_not_a_size_specific_sell_quote": True,
+            "jupiter_route_quote_is_not_simulated_or_fill_guarantee": True,
+            "priority_fee_rent_and_transfer_fee_costs_may_be_incomplete": True,
             "partial_launch_checkpoint_is_not_complete_behaviour": True,
             "absent_values_are_null_not_defaults": True,
         },
