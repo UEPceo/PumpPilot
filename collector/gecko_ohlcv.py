@@ -25,7 +25,7 @@ TIMEFRAME_SECONDS = 60
 CANDLE_LIMIT = 1000
 POLL_INTERVAL_SECONDS = max(60, int(os.getenv("OHLCV_PAIR_REFRESH_SECONDS", "60")))
 # Public GeckoTerminal API documents approximately 10 requests/minute.
-MIN_REQUEST_INTERVAL_SECONDS = max(7.5, float(os.getenv("GECKO_MIN_REQUEST_INTERVAL_SECONDS", "8")))
+MIN_REQUEST_INTERVAL_SECONDS = max(10.0, float(os.getenv("GECKO_MIN_REQUEST_INTERVAL_SECONDS", "10")) )
 MAX_RESPONSE_BYTES = 2_000_000
 
 
@@ -289,8 +289,10 @@ async def run_ohlcv_loop(pool: asyncpg.Pool, session: aiohttp.ClientSession) -> 
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            await mark_ohlcv_error(pool, mint, pair, type(exc).__name__)
-            LOG.warning("ohlcv poll failed pair=%s type=%s", pair, type(exc).__name__)
+            reason = str(exc).replace("\\n", " ")[:140] or type(exc).__name__
+            await mark_ohlcv_error(pool, mint, pair, f"{type(exc).__name__}:{reason}")
+            LOG.warning("ohlcv poll failed pair=%s type=%s reason=%s",
+                        pair, type(exc).__name__, reason)
 
 
 async def start_ohlcv_task(pool: asyncpg.Pool, session: aiohttp.ClientSession) -> asyncio.Task:
