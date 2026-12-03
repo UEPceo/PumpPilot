@@ -80,6 +80,20 @@ class BalanceDeltaTests(unittest.TestCase):
         self.assertIsNone(result["quote_mint"])
         self.assertEqual(result["wallet_lamport_delta_raw"], -100_000_000)
 
+    def test_usdt_is_a_supported_quote_asset(self):
+        self.assertIn("Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", QUOTE_MINTS)
+
+    def test_event_quote_mint_allows_nonstandard_spl_quote_asset(self):
+        quote = "QuoteTokenMint111111111111111111111111111"
+        transaction = tx(
+            [balance(WALLET, TOKEN, 0, 6), balance(WALLET, quote, 1_000, 6)],
+            [balance(WALLET, TOKEN, 5_000, 6), balance(WALLET, quote, 900, 6)],
+        )
+        result = extract_event_balance_deltas(transaction, {**event(), "quote_mint": quote})
+        self.assertEqual(result["balance_status"], "complete")
+        self.assertEqual(result["quote_mint"], quote)
+        self.assertEqual(result["quote_delta_raw"], -100)
+
     def test_multiple_quote_assets_are_ambiguous(self):
         transaction = tx(
             [balance(WALLET, TOKEN, 0, 6), balance(WALLET, WSOL, 100, 9), balance(WALLET, USDC, 100, 6)],

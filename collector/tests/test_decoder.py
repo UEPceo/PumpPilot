@@ -68,6 +68,9 @@ class DecoderTests(unittest.TestCase):
         definition = next(v for v in self.registry.values()
                           if v["program_id"] == program and v["name"] == "buy_v2")
         keys = [f"pump-{i}" for i in range(len(definition["accounts"]))]
+        keys[1] = "BaseTokenMint11111111111111111111111111111"
+        keys[2] = "So11111111111111111111111111111111111111112"
+        keys[13] = "UserWallet111111111111111111111111111111"
         ix = {"programId": program, "accounts": keys,
               "data": b58encode(bytes(definition["discriminator"]))}
         tx = {"result": {"transaction": {"message": {"accountKeys": keys, "instructions": [ix]}},
@@ -75,12 +78,16 @@ class DecoderTests(unittest.TestCase):
         event = decode_transaction(tx, self.registry)[0]
         self.assertEqual(event["actor_wallet"], keys[13])
         self.assertEqual(event["mint"], keys[1])
+        self.assertEqual(event["quote_mint"], keys[2])
 
     def test_decodes_pumpswap_v2_sell_account_roles(self):
         program = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
         definition = next(v for v in self.registry.values()
                           if v["program_id"] == program and v["name"] == "sell_v2")
         keys = [f"amm-{i}" for i in range(len(definition["accounts"]))]
+        keys[1] = "UserWallet111111111111111111111111111111"
+        keys[3] = "So11111111111111111111111111111111111111112"
+        keys[4] = "TradeTokenMint1111111111111111111111111111"
         ix = {"programId": program, "accounts": keys,
               "data": b58encode(bytes(definition["discriminator"]))}
         tx = {"result": {"transaction": {"message": {"accountKeys": keys, "instructions": [ix]}},
@@ -88,7 +95,8 @@ class DecoderTests(unittest.TestCase):
         event = decode_transaction(tx, self.registry)[0]
         self.assertEqual(event["relation"], "sold")
         self.assertEqual(event["actor_wallet"], keys[1])
-        self.assertEqual(event["mint"], keys[3])
+        self.assertEqual(event["mint"], keys[4])
+        self.assertEqual(event["quote_mint"], keys[3])
 
     def test_instruction_provenance_preserves_outer_inner_and_stack_context(self):
         program = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
@@ -123,6 +131,24 @@ class DecoderTests(unittest.TestCase):
         tx = {"result": {"transaction": {"message": {"instructions": [ix, ix]}},
                          "meta": {"innerInstructions": [{"index": 0, "instructions": [ix]}]}}}
         self.assertEqual([i for i, _ in _instructions(tx)], [0, 1, 2])
+
+
+    def test_pumpswap_reverse_mint_order_is_normalized_and_ambiguous_pools_are_ignored(self):
+        from collector.decoder import _resolve_trade_and_quote_mints
+        token = "TradeTokenMint1111111111111111111111111111"
+        wsol = "So11111111111111111111111111111111111111112"
+        self.assertEqual(
+            _resolve_trade_and_quote_mints({"base_mint": wsol, "quote_mint": token}, "buy"),
+            (token, wsol),
+        )
+        self.assertEqual(
+            _resolve_trade_and_quote_mints({"base_mint": token, "quote_mint": wsol}, "buy"),
+            (token, wsol),
+        )
+        self.assertEqual(
+            _resolve_trade_and_quote_mints({"base_mint": "unknown-a", "quote_mint": "unknown-b"}, "buy"),
+            (None, None),
+        )
 
     def test_failed_transaction_never_becomes_trade(self):
         tx = {"result": {"transaction": {"message": {"accountKeys": [], "instructions": []}},
