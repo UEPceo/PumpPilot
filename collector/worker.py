@@ -25,6 +25,8 @@ from .strategy_quality import monitor_loop
 from .candidate_discovery import discovery_loop
 from .pumpfun_readonly import pumpfun_readonly_loop
 from .pumpfun_curve_quotes import start_quote_task
+from .mint_authorities import observe_mint_with_quorum
+from .holder_samples import observe_holder_sample_with_quorum
 
 LOG = logging.getLogger("pumppilot.collector")
 COMMITMENT = os.getenv("COLLECTOR_COMMITMENT", "confirmed")
@@ -429,6 +431,32 @@ async def decode_and_persist(
                     observed_at, received_at, event, transaction,
                     swap_counts.get((event["actor_wallet"], event["mint"]), 1),
                 )
+                if event.get("relation") == "created":
+                    try:
+                        authority_evidence = await observe_mint_with_quorum(
+                            pool, session, load_providers(), event["mint"],
+                        )
+                        LOG.info(
+                            "mint authority observation mint=%s status=%s providers=%s",
+                            event["mint"][:10], authority_evidence.get("status"),
+                            authority_evidence.get("provider_count", 0),
+                        )
+                        if authority_evidence.get("status") == "available":
+                            holder_evidence = await observe_holder_sample_with_quorum(
+                                pool, session, load_providers(), event["mint"],
+                                authority_evidence["owner_program"],
+                                authority_evidence["supply_raw"],
+                            )
+                            LOG.info(
+                                "holder sample mint=%s status=%s providers=%s",
+                                event["mint"][:10], holder_evidence.get("status"),
+                                holder_evidence.get("provider_count", 0),
+                            )
+                    except Exception as authority_error:
+                        LOG.warning(
+                            "mint authority observation incomplete mint=%s error_type=%s",
+                            event["mint"][:10], type(authority_error).__name__,
+                        )
         except (KeyError, TypeError, ValueError, IndexError) as exc:
             LOG.exception("decode error provider=%s signature=%s", provider.provider_id, signature[:10])
             status = "decode_error"

@@ -338,6 +338,30 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb)""",
                 candle_rows,
             )
+            await conn.executemany(
+                """INSERT INTO collector_mint_authority_observations
+                   (mint,provider_id,slot,observed_at,owner_program,mint_authority,
+                    freeze_authority,supply_raw,decimals,initialized,account_data_len,
+                    token_2022_extensions_present)
+                   VALUES($1,$2,$3,$4,'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+                          NULL,'FreezeAuthority111111111111111111111111111',1000000,6,TRUE,82,FALSE)""",
+                [(mint, provider_a, 100, now), (mint, provider_b, 101, now)],
+            )
+            holder_accounts = [
+                {"token_account": "LargestTokenAccount111111111111111111111111",
+                 "owner": "HolderWallet11111111111111111111111111111",
+                 "amount_raw": "250000"}
+            ]
+            await conn.executemany(
+                """INSERT INTO collector_holder_sample_observations
+                   (mint,provider_id,slot,observed_at,owner_program,supply_raw,
+                    account_count,top10_account_balance_pct,mapped_owner_count,
+                    mapped_account_count,owner_mapping_coverage_pct,accounts)
+                   VALUES($1,$2,$3,$4,'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+                          1000000,1,25.0,1,1,100.0,$5::jsonb)""",
+                [(mint, provider_a, 100, now, __import__("json").dumps(holder_accounts)),
+                 (mint, provider_b, 101, now, __import__("json").dumps(holder_accounts))],
+            )
 
         path = f"/internal/v1/market/{mint}/strategy-input-evidence"
         denied = await self.client.get(path)
@@ -350,8 +374,20 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(payload["entry_authorization_supported"])
         self.assertEqual(payload["components"]["token_snapshot"]["status"], "partial")
         snapshot = payload["components"]["token_snapshot"]["data"]
-        self.assertIsNone(snapshot["mint_authority_active"])
-        self.assertIsNone(snapshot["freeze_authority_active"])
+        self.assertFalse(snapshot["mint_authority_active"])
+        self.assertTrue(snapshot["freeze_authority_active"])
+        authority = payload["components"]["token_control_and_ownership_risk"]
+        self.assertEqual(authority["status"], "partial")
+        self.assertEqual(authority["data"]["provider_agreement_count"], 2)
+        self.assertEqual(authority["data"]["freeze_authority"], "FreezeAuthority111111111111111111111111111")
+        self.assertIsNone(authority["data"]["top10_holder_pct"])
+        self.assertEqual(authority["data"]["top10_account_balance_pct"], "25.0000")
+        self.assertEqual(authority["data"]["holder_sample"]["provider_agreement_count"], 2)
+        self.assertEqual(authority["data"]["holder_sample"]["mapped_owner_count"], 1)
+        self.assertEqual(
+            authority["data"]["holder_sample"]["sample_scope"],
+            "top_20_token_accounts_only_not_complete_holder_distribution",
+        )
         self.assertEqual(snapshot["liquidity_semantics"], "displayed_market_liquidity_not_executable_depth")
         self.assertEqual(payload["components"]["onchain_graph"]["status"], "partial")
         graph = payload["components"]["onchain_graph"]["data"]
@@ -364,7 +400,12 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ohlcv["data"]["candles"][0]["provider"], provider_a)
         self.assertIsInstance(ohlcv["data"]["candles"][0]["fetched_at_ms"], int)
         self.assertEqual(payload["components"]["execution_readiness"]["status"], "missing")
-        self.assertEqual(payload["components"]["account_risk_snapshot"]["status"], "missing")
+        account_risk = payload["components"]["account_risk_snapshot"]
+        self.assertEqual(account_risk["status"], "partial")
+        self.assertEqual(account_risk["data"]["reconciliation"], "passed")
+        self.assertEqual(account_risk["data"]["snapshot_scope"], "fictitious_paper_account_only")
+        self.assertFalse(account_risk["data"]["mark_to_market_available"])
+        self.assertEqual(account_risk["data"]["open_position_count"], 0)
         self.assertEqual(payload["decision"], "WATCH_ONLY_UNTIL_ALL_TYPED_COMPONENTS_AND_PROVENANCE_VALIDATE")
 
     async def test_authenticated_entry_snapshot_exit_and_idempotent_retry(self):

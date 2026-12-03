@@ -2116,10 +2116,103 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                  AND candle_opened_at + interval '60 seconds' <= now()
                ORDER BY candle_opened_at DESC LIMIT 120""", mint,
         )
+        authority_rows = await conn.fetch(
+            """SELECT provider_id,slot,observed_at,owner_program,mint_authority,
+                      freeze_authority,supply_raw::text,decimals,initialized,
+                      token_2022_extensions_present
+               FROM collector_mint_authority_observations
+               WHERE mint=$1 ORDER BY observed_at DESC LIMIT 2""", mint,
+        )
+        holder_rows = await conn.fetch(
+            """SELECT provider_id,slot,observed_at,owner_program,supply_raw::text,
+                      account_count,top10_account_balance_pct::text,mapped_owner_count,
+                      mapped_account_count,owner_mapping_coverage_pct::text,accounts
+               FROM collector_holder_sample_observations
+               WHERE mint=$1 ORDER BY observed_at DESC LIMIT 2""", mint,
+        )
+        paper_account = await conn.fetchrow(
+            """SELECT account_id FROM paper_accounts ORDER BY created_at DESC LIMIT 1"""
+        )
 
     now = datetime.now(timezone.utc)
     now_ms = int(now.timestamp() * 1000)
     components = {}
+    holder_data = None
+    authority_agreement = False
+    authority_fresh = False
+    authority_data = None
+    if len(authority_rows) == 2 and authority_rows[0]["provider_id"] != authority_rows[1]["provider_id"]:
+        first, second = authority_rows
+        fields = ("owner_program", "mint_authority", "freeze_authority", "supply_raw", "decimals", "initialized")
+        authority_agreement = all(first[field] == second[field] for field in fields)
+        slot_spread = abs(int(first["slot"]) - int(second["slot"]))
+        authority_fresh = all(0 <= (now - row["observed_at"]).total_seconds() <= 120 for row in authority_rows)
+        if authority_agreement and slot_spread <= 32 and authority_fresh:
+            authority_data = {
+                "provider_ids": [first["provider_id"], second["provider_id"]],
+                "provider_agreement_count": 2, "slot_spread": slot_spread,
+                "owner_program": first["owner_program"],
+                "mint_authority": first["mint_authority"],
+                "freeze_authority": first["freeze_authority"],
+                "mint_authority_active": first["mint_authority"] is not None,
+                "freeze_authority_active": first["freeze_authority"] is not None,
+                "supply_raw": first["supply_raw"], "decimals": int(first["decimals"]),
+                "initialized": bool(first["initialized"]),
+                "token_2022_extensions_present": any(row["token_2022_extensions_present"] for row in authority_rows),
+                "top10_holder_pct": None,
+                "top10_account_balance_pct": holder_data["top10_account_balance_pct"] if holder_data else None,
+                "holder_sample": holder_data,
+                "ownership_distribution_status": "partial_top20_token_account_sample" if holder_data else "missing",
+            }
+
+    if len(holder_rows) == 2 and holder_rows[0]["provider_id"] != holder_rows[1]["provider_id"]:
+        first_holder, second_holder = holder_rows
+        holder_agreement = (
+            first_holder["owner_program"] == second_holder["owner_program"]
+            and first_holder["supply_raw"] == second_holder["supply_raw"]
+            and first_holder["accounts"] == second_holder["accounts"]
+        )
+        holder_slot_spread = abs(int(first_holder["slot"]) - int(second_holder["slot"]))
+        holder_fresh = all(0 <= (now - row["observed_at"]).total_seconds() <= 120 for row in holder_rows)
+        if holder_agreement and holder_slot_spread <= 32 and holder_fresh:
+            holder_data = {
+                "provider_ids": [first_holder["provider_id"], second_holder["provider_id"]],
+                "provider_agreement_count": 2, "slot_spread": holder_slot_spread,
+                "account_count": int(first_holder["account_count"]),
+                "top10_account_balance_pct": first_holder["top10_account_balance_pct"],
+                "mapped_owner_count": int(first_holder["mapped_owner_count"]),
+                "mapped_account_count": int(first_holder["mapped_account_count"]),
+                "owner_mapping_coverage_pct": first_holder["owner_mapping_coverage_pct"],
+                "sample_scope": "top_20_token_accounts_only_not_complete_holder_distribution",
+                "accounts": first_holder["accounts"],
+            }
+    if authority_data is not None:
+        authority_data["top10_account_balance_pct"] = holder_data["top10_account_balance_pct"] if holder_data else None
+        authority_data["holder_sample"] = holder_data
+        authority_data["ownership_distribution_status"] = (
+            "partial_top20_token_account_sample" if holder_data else "missing"
+        )
+
+    account_risk_data = None
+    account_risk_missing_reason = "no_paper_account_available"
+    if paper_account is not None:
+        try:
+            recovered_account = await recover_account_snapshot(
+                request.app[POOL_KEY], paper_account["account_id"],
+            )
+            account_risk_data = {
+                "account_id": recovered_account["account"]["account_id"],
+                "account_mode": recovered_account["account"]["account_mode"],
+                "paused": recovered_account["account"]["paused"],
+                "entries_frozen": recovered_account["account"]["entries_frozen"],
+                "reconciliation": recovered_account["reconciliation"],
+                "source": recovered_account["source"],
+                **recovered_account["risk"],
+                "snapshot_scope": "fictitious_paper_account_only",
+            }
+            account_risk_missing_reason = "mark_to_market_and_executable_exit_quote_unavailable"
+        except (PaperLedgerCorruption, PaperAccountUnavailable):
+            account_risk_missing_reason = "paper_ledger_recovery_or_reconciliation_failed"
 
     if market is not None:
         observed_ms = int(market["observed_at"].timestamp() * 1000)
@@ -2136,9 +2229,11 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "volume_h1_usd": market["volume_h1_usd"],
                 "buys_m5": market["buys_m5"],
                 "sells_m5": market["sells_m5"],
-                "mint_authority_active": None,
-                "freeze_authority_active": None,
+                "mint_authority_active": authority_data["mint_authority_active"] if authority_data else None,
+                "freeze_authority_active": authority_data["freeze_authority_active"] if authority_data else None,
                 "top10_holder_pct": None,
+                "top10_account_balance_pct": authority_data["top10_account_balance_pct"] if authority_data else None,
+                "holder_sample_scope": authority_data["ownership_distribution_status"] if authority_data else "missing",
                 "creator_rug_rate": None,
                 "source_lag_ms": max(0, now_ms - observed_ms),
                 "pair_address": market["pair_address"],
@@ -2253,16 +2348,38 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         ),
     }
 
-    # No current collector source supplies these typed components safely.
-    for key, reason in (
-        ("token_control_and_ownership_risk", "mint_freeze_authorities_and_complete_rug_snapshot_unavailable"),
-        ("execution_readiness", "no_size_specific_executable_sell_quote_or_all_in_cost_model"),
-        ("account_risk_snapshot", "account_state_must_come_from_reconciled_paper_ledger"),
-    ):
-        components[key] = {
-            "status": "missing", "source": None, "observed_at_ms": None,
-            "field_path": key, "data": None, "missing_reason": reason,
+    if authority_data is not None:
+        authority_observed_ms = int(min(row["observed_at"] for row in authority_rows).timestamp() * 1000)
+        components["token_control_and_ownership_risk"] = {
+            "status": "partial",
+            "source": "collector_mint_authority_observations",
+            "observed_at_ms": authority_observed_ms,
+            "field_path": "token_control_and_ownership_risk",
+            "data": authority_data,
+            "missing_reason": "complete_holder_census_beneficial_owner_clusters_and_full_rug_snapshot_unavailable",
         }
+    else:
+        components["token_control_and_ownership_risk"] = {
+            "status": "missing", "source": None, "observed_at_ms": None,
+            "field_path": "token_control_and_ownership_risk", "data": None,
+            "missing_reason": "two_provider_fresh_mint_authority_quorum_unavailable",
+        }
+
+    # A reconciled paper-ledger risk view is useful, but remains partial until
+    # position mark-to-market and executable exit quotes are independently sourced.
+    components["execution_readiness"] = {
+        "status": "missing", "source": None, "observed_at_ms": None,
+        "field_path": "execution_readiness", "data": None,
+        "missing_reason": "no_size_specific_executable_sell_quote_or_all_in_cost_model",
+    }
+    components["account_risk_snapshot"] = {
+        "status": "partial" if account_risk_data is not None else "missing",
+        "source": "postgresql_paper_fill_ledger" if account_risk_data is not None else None,
+        "observed_at_ms": now_ms if account_risk_data is not None else None,
+        "field_path": "account_risk_snapshot",
+        "data": account_risk_data,
+        "missing_reason": account_risk_missing_reason,
+    }
 
     return web.json_response({
         "schema_version": 1,

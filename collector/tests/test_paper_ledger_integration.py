@@ -635,6 +635,11 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         recovered = await recover_account_snapshot(self.pool, self.account_id)
         self.assertEqual(recovered["reconciliation"], "passed")
         self.assertEqual(recovered["open_position_count"], 1)
+        self.assertEqual(recovered["risk"]["risk_snapshot_completeness"], "partial")
+        self.assertEqual(Decimal(recovered["risk"]["realized_net_pnl_total_sol"]), Decimal("0.002"))
+        self.assertEqual(Decimal(recovered["risk"]["open_cost_basis_exposure_sol"]), Decimal("0.025025"))
+        self.assertEqual(Decimal(recovered["risk"]["daily_realized_pnl_24h_sol"]), Decimal("0.002"))
+        self.assertFalse(recovered["risk"]["mark_to_market_available"])
         position = recovered["positions"][0]
         self.assertEqual(Decimal(position["remaining_token_quantity"]), Decimal("0.0199"))
         self.assertEqual(Decimal(position["remaining_cost_basis_sol"]), Decimal("0.025025"))
