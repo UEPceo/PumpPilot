@@ -220,6 +220,13 @@ async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, 
                 if result is None:
                     last_reason = "result_null_or_not_indexed"
                 return result
+        except aiohttp.ClientResponseError as exc:
+            last_reason = f"http_{exc.status}"
+            if attempt == 3:
+                break
+            LOG.info("getTransaction HTTP error provider=%s status=%s retry_in=%.2fs attempt=%s",
+                     provider.provider_id, exc.status, retry_delay, attempt + 1)
+            await asyncio.sleep(retry_delay)
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             last_reason = type(exc).__name__
             if attempt == 3:
