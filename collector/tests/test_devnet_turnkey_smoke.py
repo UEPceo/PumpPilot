@@ -39,7 +39,7 @@ class DevnetTurnkeySmokeTests(unittest.TestCase):
     def test_reconciles_exact_fee_and_payer_delta(self):
         info = {
             "meta": {"err": None, "fee": 5000, "preBalances": [10000, 1], "postBalances": [5000, 1]},
-            "transaction": {"signatures": ["signature"], "message": {"accountKeys": [self.wallet]}},
+            "transaction": {"signatures": ["signature"], "message": {"accountKeys": [self.wallet, "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"]}},
         }
         self.assertEqual(_validate_transaction_result(info, 5000, "signature", self.wallet), 5000)
 
