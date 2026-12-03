@@ -43,6 +43,8 @@ pub struct OnchainGraphEvidence {
     pub connected_wallets: u64,
     pub event_count: u64,
     pub evidence_count: u64,
+    pub provider_confirmed_evidence_count: u64,
+    pub provider_agreement_coverage_pct: Option<f64>,
     pub relation_types: u64,
     pub latest_event_age_ms: Option<u64>,
 }
@@ -130,6 +132,8 @@ pub fn evaluate_entry(x: &StrategyInput) -> StrategyDecision {
     if x.onchain_graph.evidence_count == 0
         || x.onchain_graph.edge_count == 0
         || x.onchain_graph.connected_wallets == 0
+        || x.onchain_graph.provider_confirmed_evidence_count == 0
+        || x.onchain_graph.provider_agreement_coverage_pct != Some(100.0)
         || x.onchain_graph.latest_event_age_ms.map(|age| age > 120_000).unwrap_or(true) {
         reasons.push("onchain_wallet_graph_missing_or_stale");
         watch = true;
@@ -321,7 +325,9 @@ mod tests {
         StrategyInput {
             onchain_graph: OnchainGraphEvidence {
                 edge_count: 4, connected_wallets: 3, event_count: 12,
-                evidence_count: 12, relation_types: 3, latest_event_age_ms: Some(250),
+                evidence_count: 12, provider_confirmed_evidence_count: 12,
+                provider_agreement_coverage_pct: Some(100.0),
+                relation_types: 3, latest_event_age_ms: Some(250),
             },
             snapshot: TokenSnapshot{age_seconds:90,liquidity_sol:Some(50.0),market_cap_sol:Some(500.0),
                 mint_authority_active:Some(false),freeze_authority_active:Some(false),top10_holder_pct:Some(20.0),
