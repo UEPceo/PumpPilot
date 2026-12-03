@@ -22,6 +22,26 @@ KNOWN_QUOTE_MINTS = {
     "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",  # USDC
     "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",  # USDT
 }
+QUOTE_MINT_DECIMALS = {
+    "So11111111111111111111111111111111111111112": 9,
+    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v": 6,
+    "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB": 6,
+}
+
+
+def _exact_quote_in_argument(instruction_data: bytes, definition: dict[str, Any]) -> int | None:
+    """Decode only Pump's exact quote-in argument; max-cost/min-output caps are not fills."""
+    if definition.get("name") != "buy_exact_quote_in_v2":
+        return None
+    args = definition.get("args") or []
+    if not args or args[0].get("name") != "spendable_quote_in" or args[0].get("type") != "u64":
+        return None
+    if len(instruction_data) < 16:
+        raise ValueError("truncated exact quote-in instruction")
+    amount = int.from_bytes(instruction_data[8:16], "little")
+    return amount if amount > 0 else None
+
+
 
 
 def _resolve_trade_and_quote_mints(account_map: dict[str, str], instruction_name: str) -> tuple[str | None, str | None]:
@@ -233,6 +253,16 @@ def decode_transaction(transaction: dict[str, Any], registry: dict[str, dict[str
             "actor_wallet": actor,
             "mint": mint,
             "quote_mint": quote_mint,
+            "instruction_quote_amount_raw": (
+                str(_exact_quote_in_argument(raw, definition))
+                if _exact_quote_in_argument(raw, definition) is not None else None
+            ),
+            "instruction_quote_decimals": QUOTE_MINT_DECIMALS.get(quote_mint),
+            "instruction_quote_source": (
+                "pump_idl_buy_exact_quote_in_v2"
+                if _exact_quote_in_argument(raw, definition) is not None
+                   and quote_mint in QUOTE_MINT_DECIMALS else None
+            ),
             "account_map": account_map,
             "decoder_version": DECODER_VERSION,
         })
