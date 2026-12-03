@@ -1,0 +1,88 @@
+import base64
+import unittest
+
+from collector.live_order_preflight import LiveOrderPreflightError, parse_execution_order
+
+
+class LiveOrderPreflightParserTests(unittest.TestCase):
+    def payload(self):
+        return {
+            "inAmount": "10000000",
+            "outAmount": "987654321",
+            "router": "metis",
+            "requestId": "req-123",
+            "transaction": base64.b64encode(b"unsigned-versioned-transaction").decode(),
+            "transactionVersion": 0,
+            "priceImpact": 0.75,
+            "feeBps": 50,
+            "feeMint": "So11111111111111111111111111111111111111112",
+            "signatureFeeLamports": 5000,
+            "prioritizationFeeLamports": 0,
+            "rentFeeLamports": 2039280,
+            "routePlan": [{"swapInfo": {"label": "PumpSwap"}}],
+        }
+
+    def parse(self, payload):
+        return parse_execution_order(
+            payload,
+            input_mint="So11111111111111111111111111111111111111112",
+            output_mint="TokenMint1111111111111111111111111111111111",
+            amount=10_000_000,
+            taker="Taker11111111111111111111111111111111111111",
+        )
+
+    def test_accepts_exact_size_unsigned_order_and_keeps_transaction_out_of_report(self):
+        parsed = self.parse(self.payload())
+        self.assertEqual(parsed["in_amount"], 10_000_000)
+        self.assertEqual(parsed["out_amount"], 987654321)
+        self.assertEqual(parsed["transaction_version"], 0)
+        self.assertEqual(parsed["network_fees"]["prioritizationFeeLamports"], 0)
+        self.assertEqual(parsed["missing_network_fees"], [])
+        self.assertEqual(parsed["route_labels"], ["PumpSwap"])
+        self.assertTrue(parsed["transaction_bytes"])
+
+    def test_rejects_input_amount_mismatch(self):
+        payload = self.payload()
+        payload["inAmount"] = "10000001"
+        with self.assertRaisesRegex(LiveOrderPreflightError, "order_input_amount_mismatch"):
+            self.parse(payload)
+
+    def test_rejects_missing_transaction_and_request_id(self):
+        payload = self.payload()
+        payload["transaction"] = ""
+        with self.assertRaisesRegex(LiveOrderPreflightError, "assembled_transaction_missing"):
+            self.parse(payload)
+        payload = self.payload()
+        payload.pop("requestId")
+        with self.assertRaisesRegex(LiveOrderPreflightError, "jupiter_request_id_missing"):
+            self.parse(payload)
+
+    def test_rejects_oversized_transaction_and_unsupported_version(self):
+        payload = self.payload()
+        payload["transaction"] = base64.b64encode(b"x" * 1233).decode()
+        with self.assertRaisesRegex(LiveOrderPreflightError, "assembled_transaction_size_invalid"):
+            self.parse(payload)
+        payload = self.payload()
+        payload["transactionVersion"] = 2
+        with self.assertRaisesRegex(LiveOrderPreflightError, "unsupported_transaction_version"):
+            self.parse(payload)
+
+    def test_rejects_negative_or_fractional_network_fee(self):
+        payload = self.payload()
+        payload["signatureFeeLamports"] = -1
+        with self.assertRaisesRegex(LiveOrderPreflightError, "invalid_signatureFeeLamports"):
+            self.parse(payload)
+        payload = self.payload()
+        payload["signatureFeeLamports"] = 1.5
+        with self.assertRaisesRegex(LiveOrderPreflightError, "invalid_signatureFeeLamports"):
+            self.parse(payload)
+
+    def test_missing_network_fees_remain_explicitly_missing(self):
+        payload = self.payload()
+        payload.pop("rentFeeLamports")
+        parsed = self.parse(payload)
+        self.assertIn("rentFeeLamports", parsed["missing_network_fees"])
+
+
+if __name__ == "__main__":
+    unittest.main()
