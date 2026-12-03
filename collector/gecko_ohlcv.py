@@ -105,7 +105,12 @@ async def fetch_ohlcv(session: aiohttp.ClientSession, pair_address: str) -> Any:
         try:
             body = json.loads(raw)
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise RuntimeError("gecko_invalid_json") from exc
+            content_type = str(response.headers.get("Content-Type", "unknown"))[:60]
+            preview = raw[:100].decode("utf-8", errors="replace").replace("\\r", " ").replace("\\n", " ")
+            preview = " ".join(preview.split())[:100]
+            raise RuntimeError(
+                f"gecko_invalid_json_status_{response.status}_content_type_{content_type}_preview_{preview}"
+            ) from exc
     return body
 
 
