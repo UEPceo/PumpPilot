@@ -2107,7 +2107,11 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                FROM collector_market_snapshots
                WHERE token_mint=$1 AND target_is_base=TRUE
                  AND observed_at <= now()
-               ORDER BY observed_at DESC,snapshot_id DESC LIMIT 1""", mint,
+               ORDER BY (
+                   quote_token_address='So11111111111111111111111111111111111111112'
+                   AND price_native IS NOT NULL AND liquidity_quote IS NOT NULL
+                   AND observed_at >= now()-interval '75 seconds'
+               ) DESC, observed_at DESC,snapshot_id DESC LIMIT 1""", mint,
         )
         checkpoint = await conn.fetchrow(
             """SELECT checkpoint_name,captured_at,drift_ms,slot,liquidity_quote::text,
