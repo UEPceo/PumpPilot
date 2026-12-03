@@ -400,7 +400,12 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ohlcv["data"]["candles"][0]["provider"], provider_a)
         self.assertIsInstance(ohlcv["data"]["candles"][0]["fetched_at_ms"], int)
         self.assertEqual(payload["components"]["execution_readiness"]["status"], "missing")
-        self.assertEqual(payload["components"]["account_risk_snapshot"]["status"], "missing")
+        account_risk = payload["components"]["account_risk_snapshot"]
+        self.assertEqual(account_risk["status"], "partial")
+        self.assertEqual(account_risk["data"]["reconciliation"], "passed")
+        self.assertEqual(account_risk["data"]["snapshot_scope"], "fictitious_paper_account_only")
+        self.assertFalse(account_risk["data"]["mark_to_market_available"])
+        self.assertEqual(account_risk["data"]["open_position_count"], 0)
         self.assertEqual(payload["decision"], "WATCH_ONLY_UNTIL_ALL_TYPED_COMPONENTS_AND_PROVENANCE_VALIDATE")
 
     async def test_authenticated_entry_snapshot_exit_and_idempotent_retry(self):
