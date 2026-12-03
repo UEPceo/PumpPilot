@@ -4,9 +4,7 @@ on:
   # Periodic bounded collection feeds Neon with real on-chain observations.
   # This is intentionally not an always-on daemon; each run is short and read-only.
   schedule:
-    - cron: "*/30 * * * *"
-  push:
-    branches: [main]
+    - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
       observation_minutes:
