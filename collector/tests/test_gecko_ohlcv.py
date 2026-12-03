@@ -2,7 +2,7 @@ import unittest
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from collector.gecko_ohlcv import parse_ohlcv_rows, _positive_decimal
+from collector.gecko_ohlcv import parse_ohlcv_rows, _positive_decimal, fetch_ohlcv
 
 
 class GeckoOhlcvTests(unittest.TestCase):
@@ -49,6 +49,34 @@ class GeckoOhlcvTests(unittest.TestCase):
         self.assertIsNone(_positive_decimal("0"))
         self.assertEqual(_positive_decimal("1.25"), Decimal("1.25"))
         self.assertIsNone(_positive_decimal("1e30"))
+
+
+class FakeContent:
+    async def read(self, limit):
+        return b"<html>temporary upstream challenge</html>"
+
+
+class FakeResponse:
+    status = 200
+    headers = {"Content-Type": "text/html"}
+    content = FakeContent()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+
+class FakeSession:
+    def get(self, *args, **kwargs):
+        return FakeResponse()
+
+
+class GeckoFetchDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_invalid_json_error_includes_safe_response_context(self):
+        with self.assertRaisesRegex(RuntimeError, "gecko_invalid_json_status_200_content_type_text/html"):
+            await fetch_ohlcv(FakeSession(), "Pool1")
 
 
 if __name__ == "__main__":
