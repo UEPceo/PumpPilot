@@ -14,7 +14,7 @@ The `.github/workflows/paper-runtime-observation.yml` workflow provides an on-de
 
 ## Cost and limits
 
-The workflow is manual-only (`workflow_dispatch`) and defaults to two minutes, with a hard maximum of four minutes. This avoids background polling and unnecessary Neon compute consumption. Candidate polling is bounded by the daemon's current batch and interval settings. Artifacts are retained for seven days.
+The workflow is manual-only (`workflow_dispatch`) and defaults to two minutes, with a hard maximum of four minutes. This avoids background polling and unnecessary Neon compute consumption. The observer checks at most 10 candidates per 30-second cycle, with market-context concurrency capped at 2. This deliberately trades throughput for low Neon compute and connection usage. Artifacts are retained for seven days.
 
 ## Required configuration
 
