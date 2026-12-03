@@ -1067,10 +1067,21 @@ async def internal_market_context(request: web.Request) -> web.Response:
                FROM wallet_graph_edges
                WHERE from_entity_id=$1 OR to_entity_id=$1""", mint
         )
-        graph_evidence = await conn.fetchval(
-            """SELECT COUNT(*) FROM wallet_graph_evidence e
-               JOIN wallet_graph_edges g ON g.id=e.edge_id
-               WHERE g.from_entity_id=$1 OR g.to_entity_id=$1""", mint
+        graph_evidence = await conn.fetchrow(
+            """SELECT COUNT(*) AS evidence_count,
+                      COUNT(*) FILTER (WHERE provider_count>=2) AS provider_confirmed_evidence_count,
+                      CASE WHEN COUNT(*)=0 THEN NULL
+                           ELSE (100.0*COUNT(*) FILTER (WHERE provider_count>=2)/COUNT(*)) END
+                        AS provider_agreement_coverage_pct
+               FROM (
+                 SELECT e.id,COUNT(DISTINCT s.provider_id) AS provider_count
+                 FROM wallet_graph_evidence e
+                 JOIN wallet_graph_edges g ON g.id=e.edge_id
+                 LEFT JOIN collector_decoded_event_sources s
+                   ON s.signature=e.signature AND s.event_index=e.event_index
+                 WHERE g.from_entity_id=$1 OR g.to_entity_id=$1
+                 GROUP BY e.id
+               ) evidence""", mint
         )
     graph_age_ms = (
         max(0, int((now-graph["latest_event_at"]).total_seconds()*1000))
@@ -1083,7 +1094,12 @@ async def internal_market_context(request: web.Request) -> web.Response:
             "edge_count": int(graph["edge_count"] or 0),
             "connected_wallets": int(graph["connected_wallets"] or 0),
             "event_count": int(graph["event_count"] or 0),
-            "evidence_count": int(graph_evidence or 0),
+            "evidence_count": int(graph_evidence["evidence_count"] or 0),
+            "provider_confirmed_evidence_count": int(graph_evidence["provider_confirmed_evidence_count"] or 0),
+            "provider_agreement_coverage_pct": (
+                float(graph_evidence["provider_agreement_coverage_pct"])
+                if graph_evidence["provider_agreement_coverage_pct"] is not None else None
+            ),
             "relation_types": int(graph["relation_types"] or 0),
             "latest_event_age_ms": graph_age_ms,
             "scope": "direct_wallet_token_edges_only",
