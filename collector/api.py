@@ -9,6 +9,7 @@ import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from urllib.parse import urlparse
 
 import asyncpg
 from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
@@ -100,6 +101,10 @@ def reconcile_wallet_balance_observations(observations: list[dict]) -> dict:
     valid = [item for item in observations if item.get("ok") is True]
     if len(valid) != 2:
         return {"status": "unavailable", "verified": False, "sol_balance": None}
+    if (len({item.get("provider_id") for item in valid}) != 2
+            or len({item.get("endpoint_host") for item in valid}) != 2
+            or None in {item.get("endpoint_host") for item in valid}):
+        return {"status": "provider_configuration_invalid", "verified": False, "sol_balance": None}
     first, second = valid
     if abs(int(first["slot"]) - int(second["slot"])) > 64 or int(first["lamports"]) != int(second["lamports"]):
         return {"status": "provider_disagreement", "verified": False, "sol_balance": None}
@@ -114,8 +119,9 @@ def reconcile_wallet_balance_observations(observations: list[dict]) -> dict:
 
 
 async def _fetch_wallet_balance(provider_id: str, url: str, bearer_token: str, public_key: str) -> dict:
-    if not url.startswith("https://"):
-        return {"provider_id": provider_id, "ok": False, "reason": "provider_not_configured"}
+    host = urlparse(url).hostname if url.startswith("https://") else None
+    if not host:
+        return {"provider_id": provider_id, "endpoint_host": None, "ok": False, "reason": "provider_not_configured"}
     headers = {"Accept": "application/json"}
     if bearer_token:
         headers["Authorization"] = "Bearer " + bearer_token
@@ -132,7 +138,7 @@ async def _fetch_wallet_balance(provider_id: str, url: str, bearer_token: str, p
                 },
             ) as response:
                 if response.status != 200:
-                    return {"provider_id": provider_id, "ok": False, "reason": f"http_{response.status}"}
+                    return {"provider_id": provider_id, "endpoint_host": host, "ok": False, "reason": f"http_{response.status}"}
                 payload = await response.json(content_type=None)
         result = payload.get("result") if isinstance(payload, dict) else None
         context = result.get("context") if isinstance(result, dict) else None
@@ -140,12 +146,12 @@ async def _fetch_wallet_balance(provider_id: str, url: str, bearer_token: str, p
         slot = context.get("slot") if isinstance(context, dict) else None
         if (isinstance(value, bool) or not isinstance(value, int) or value < 0
                 or isinstance(slot, bool) or not isinstance(slot, int) or slot < 0):
-            return {"provider_id": provider_id, "ok": False, "reason": "invalid_rpc_response"}
-        return {"provider_id": provider_id, "ok": True, "lamports": value, "slot": slot}
+            return {"provider_id": provider_id, "endpoint_host": host, "ok": False, "reason": "invalid_rpc_response"}
+        return {"provider_id": provider_id, "endpoint_host": host, "ok": True, "lamports": value, "slot": slot}
     except asyncio.TimeoutError:
-        return {"provider_id": provider_id, "ok": False, "reason": "timeout"}
+        return {"provider_id": provider_id, "endpoint_host": host, "ok": False, "reason": "timeout"}
     except Exception:
-        return {"provider_id": provider_id, "ok": False, "reason": "rpc_unavailable"}
+        return {"provider_id": provider_id, "endpoint_host": host, "ok": False, "reason": "rpc_unavailable"}
 
 
 async def wallet_overview(request: web.Request) -> web.Response:
