@@ -322,6 +322,22 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                    VALUES($1,$2,TRUE,1.25,10000,500,2000,12,4,$3,'dexscreener','{}'::jsonb)""",
                 mint, pair, now,
             )
+            candle_rows = []
+            minute = now.replace(second=0, microsecond=0)
+            for index in range(35):
+                opened = minute - __import__("datetime").timedelta(minutes=35-index)
+                candle_rows.append((
+                    pair, mint, 60, opened, "1.0", "1.2", "0.9",
+                    "1.1", "100", provider_a, now, "[]",
+                ))
+            await conn.executemany(
+                """INSERT INTO collector_ohlcv_candles
+                   (pair_address,token_mint,timeframe_seconds,candle_opened_at,
+                    open_usd,high_usd,low_usd,close_usd,volume_usd,provider,
+                    fetched_at,raw_payload)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb)""",
+                candle_rows,
+            )
 
         path = f"/internal/v1/market/{mint}/strategy-input-evidence"
         denied = await self.client.get(path)
@@ -341,6 +357,12 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         graph = payload["components"]["onchain_graph"]["data"]
         self.assertEqual(graph["provider_confirmed_evidence_count"], 1)
         self.assertEqual(graph["provider_agreement_coverage_pct"], 100.0)
+        ohlcv = payload["components"]["ohlcv_history"]
+        self.assertEqual(ohlcv["status"], "available")
+        self.assertEqual(ohlcv["data"]["provider_ids"], [provider_a])
+        self.assertTrue(ohlcv["data"]["provider_consistent"])
+        self.assertEqual(ohlcv["data"]["candles"][0]["provider"], provider_a)
+        self.assertIsInstance(ohlcv["data"]["candles"][0]["fetched_at_ms"], int)
         self.assertEqual(payload["components"]["execution_readiness"]["status"], "missing")
         self.assertEqual(payload["components"]["account_risk_snapshot"]["status"], "missing")
         self.assertEqual(payload["decision"], "WATCH_ONLY_UNTIL_ALL_TYPED_COMPONENTS_AND_PROVENANCE_VALIDATE")
