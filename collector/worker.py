@@ -801,7 +801,7 @@ async def token_risk_observer_loop(pool, session, providers: list[Provider]) -> 
                          OR COALESCE(h.provider_count,0)<2
                          OR h.latest_at < now()-interval '90 seconds'
                        )
-                       ORDER BY r.last_seen DESC
+                       ORDER BY md5(r.mint || date_trunc('minute',now())::text)
                        LIMIT $1""",
                     TOKEN_RISK_BATCH_SIZE, list(QUOTE_MINTS),
                 )
