@@ -195,7 +195,9 @@ fn unhealthy_context() -> MarketContextSnapshot {
         onchain_buyer_change_pct: None, onchain_creator_sold_60s: None, onchain_provider_agreement_coverage_pct: None,
         onchain_net_flow_ratio_pct: None, onchain_top_wallet_share_pct: None,
         graph_edge_count: 0, graph_connected_wallets: 0, graph_event_count: 0,
-        graph_evidence_count: 0, graph_relation_types: 0, graph_latest_event_age_ms: None,
+        graph_evidence_count: 0, graph_provider_confirmed_evidence_count: 0,
+        graph_provider_agreement_coverage_pct: None,
+        graph_relation_types: 0, graph_latest_event_age_ms: None,
     }
 }
 
