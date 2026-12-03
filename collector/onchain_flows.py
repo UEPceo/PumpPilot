@@ -15,6 +15,12 @@ from typing import Any
 SUPPORTED_QUOTE_MINTS = {
     "So11111111111111111111111111111111111111112": "SOL",
     "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v": "USDC",
+    "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB": "USDT",
+}
+SUPPORTED_QUOTE_DECIMALS = {
+    "So11111111111111111111111111111111111111112": 9,
+    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v": 6,
+    "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB": 6,
 }
 
 
@@ -30,6 +36,7 @@ def _positive_int(value: Any) -> int | None:
 
 def classify_capital_flow_event(
     relation: str, balance_delta: dict[str, Any] | None, same_actor_token_swap_count: int,
+    instruction_quote: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Map one decoded swap to an auditable flow row without inventing notional."""
     if relation not in {"bought", "sold"}:
@@ -42,6 +49,29 @@ def classify_capital_flow_event(
     decimals = None
     source = "none"
     details = {"same_actor_token_swap_count": same_actor_token_swap_count}
+    if (relation == "bought" and same_actor_token_swap_count == 1
+            and isinstance(instruction_quote, dict)):
+        quote_mint = instruction_quote.get("quote_mint")
+        amount_raw = _positive_int(instruction_quote.get("quote_amount_raw"))
+        decimals = instruction_quote.get("quote_decimals")
+        source = instruction_quote.get("source") or ""
+        if (quote_mint in SUPPORTED_QUOTE_MINTS and amount_raw is not None
+                and decimals == SUPPORTED_QUOTE_DECIMALS.get(quote_mint)
+                and source == "pump_idl_buy_exact_quote_in_v2"):
+            return {
+                "attribution_status": "single_swap_instruction_quote_exact",
+                "quote_mint": quote_mint,
+                "quote_amount_raw": amount_raw,
+                "quote_decimals": decimals,
+                "source_attribution": source,
+                "direction": "inflow_to_token",
+                "details": {
+                    **details,
+                    "instruction_quote_amount_raw": str(amount_raw),
+                    "instruction_quote_source": source,
+                    "quote_semantics": "exact_quote_in_instruction_argument_not_wallet_lamport_delta",
+                },
+            }
     if same_actor_token_swap_count > 1:
         status = "ambiguous_transaction_quote"
     elif balance_delta is None:
