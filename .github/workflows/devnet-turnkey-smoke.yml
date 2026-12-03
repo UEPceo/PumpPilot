@@ -1,0 +1,40 @@
+name: PumpPilot Turnkey Devnet signer-to-finality validation
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_devnet_turnkey:
+        description: "Authorize one zero-value Memo transaction using the configured disposable Turnkey wallet on Solana Devnet"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  turnkey-devnet-smoke:
+    if: ${{ inputs.confirm_devnet_turnkey == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PUMPPILOT_DEVNET_SIGNING_APPROVED: "true"
+      PUMPPILOT_EXECUTION_CLUSTER: "devnet"
+      TURNKEY_API_PUBLIC_KEY: ${{ secrets.TURNKEY_API_PUBLIC_KEY }}
+      TURNKEY_API_PRIVATE_KEY: ${{ secrets.TURNKEY_API_PRIVATE_KEY }}
+      TURNKEY_ORGANIZATION_ID: ${{ secrets.TURNKEY_ORGANIZATION_ID }}
+      TURNKEY_PRIVATE_KEY_ID: ${{ secrets.TURNKEY_PRIVATE_KEY_ID }}
+      TURNKEY_SOLANA_PUBLIC_KEY: ${{ secrets.TURNKEY_SOLANA_PUBLIC_KEY }}
+      TURNKEY_PAPER_ACCOUNT_ID: ${{ secrets.TURNKEY_PAPER_ACCOUNT_ID }}
+      TURNKEY_API_BASE_URL: ${{ secrets.TURNKEY_API_BASE_URL || 'https://api.turnkey.com' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install collector dependencies
+        run: python -m pip install -r collector/requirements.txt
+      - name: Run Devnet signer smoke unit tests
+        run: python -m unittest collector.tests.test_devnet_turnkey_smoke collector.tests.test_turnkey_signer -v
+      - name: Sign, simulate, broadcast, finalize and reconcile one Memo transaction
+        run: python -m collector.devnet_turnkey_smoke --run-devnet
