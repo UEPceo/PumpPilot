@@ -37,3 +37,7 @@ The new signer primitive is intended only for controlled Devnet integration test
 - Independent security review and explicit user approval before any mainnet funds are exposed.
 
 Until these conditions are met, LIVE stays disabled. PAPER and read-only observation remain separate modes.
+
+## Adaptive-learning boundary (verified 2026-12-03)
+
+The persistent adaptive learner is connected to the PAPER supervisor only. It restores and refreshes from closed, reconciled PAPER outcomes. The typed candidate observer may persist a decision using the restored learner, but it does not create a paper order, fill, or position. No LIVE execution outcome currently feeds a learner. See `docs/LIVE_E2E_ADAPTIVE_LEARNING_AUDIT.md` for the verified stage matrix and remaining acceptance sequence.
