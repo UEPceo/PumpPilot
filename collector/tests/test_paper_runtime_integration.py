@@ -418,6 +418,8 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(execution["data"]["buy_route_labels"], ["PumpSwap"])
         self.assertFalse(execution["data"]["transaction_built"])
         self.assertFalse(execution["data"]["execution_ready"])
+        self.assertFalse(execution["data"]["network_fees_complete"])
+        self.assertIsNone(execution["data"]["network_fee_total_lamports"])
         account_risk = payload["components"]["account_risk_snapshot"]
         self.assertEqual(account_risk["status"], "partial")
         self.assertEqual(account_risk["data"]["reconciliation"], "passed")
