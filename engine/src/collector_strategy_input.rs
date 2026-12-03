@@ -497,7 +497,20 @@ pub fn adapt_collector_strategy_input(
             return Err(CollectorAdapterError::StaleComponent(component));
         }
     }
+    // When the seven-component draft is still incomplete, inspect any typed
+    // partial behaviour/risk components as well. This gives the candidate audit
+    // actionable field-level blockers without pretending a StrategyInput is ready.
     if !missing.is_empty() {
+        if let Some(behaviour) = envelope.parts.behaviour.as_ref() {
+            if !crate::behavior::assess_launch_behaviour(behaviour).eligible_for_paper_review {
+                missing.push("incomplete_launch_behaviour_fields");
+            }
+        }
+        if let Some(rugpull) = envelope.parts.rugpull.as_ref() {
+            if crate::rugpull::assess_rugpull(rugpull).block_new_entries {
+                missing.push("incomplete_token_control_ownership_or_exit_risk_fields");
+            }
+        }
         return Err(CollectorAdapterError::MissingComponents(missing));
     }
     build_strategy_input(envelope.parts, now_ms).map_err(CollectorAdapterError::MissingComponents)
@@ -720,7 +733,11 @@ mod tests {
         let mut data = envelope();
         data.parts.account = None;
         assert_eq!(adapt_collector_strategy_input(data, "11111111111111111111111111111111", 10_000).unwrap_err(),
-            CollectorAdapterError::MissingComponents(vec!["account_risk_snapshot"]));
+            CollectorAdapterError::MissingComponents(vec![
+                "account_risk_snapshot",
+                "incomplete_launch_behaviour_fields",
+                "incomplete_token_control_ownership_or_exit_risk_fields",
+            ]));
     }
 
     #[test]
