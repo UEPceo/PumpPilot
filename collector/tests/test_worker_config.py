@@ -2,7 +2,10 @@ import asyncio
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from collector.worker import is_slot_regression, load_providers, fetch_transaction, Provider, drain_decode_queue
+from collector.worker import (
+    is_slot_regression, load_providers, fetch_transaction, Provider,
+    process_pending_retry_batch,
+), drain_decode_queue
 
 
 class FakeResponse:
@@ -125,6 +128,36 @@ class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["slot"], 456)
         self.assertEqual(len(session.requests), 2)
 
+
+
+class PendingRetryBatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_batch_processes_rows_concurrently_with_shared_semaphore(self):
+        import asyncio
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock, patch
+
+        provider = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
+        rows = [
+            {"id": i, "provider_id": "alpha", "signature": f"sig-{i}",
+             "slot": 100+i, "received_at": datetime.now(timezone.utc)}
+            for i in range(3)
+        ]
+        active = 0
+        peak = 0
+
+        async def fake_decode(*args):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.01)
+            active -= 1
+
+        with patch("collector.worker.decode_and_persist", new=AsyncMock(side_effect=fake_decode)):
+            completed = await process_pending_retry_batch(
+                object(), {"alpha": provider}, object(), {}, asyncio.Semaphore(2), rows,
+            )
+        self.assertEqual(completed, 3)
+        self.assertEqual(peak, 2)
 
 
 class DecodeQueueShutdownTests(unittest.IsolatedAsyncioTestCase):
