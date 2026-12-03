@@ -29,7 +29,7 @@ DEVNET_RPC_URL = "https://api.devnet.solana.com"
 DEVNET_GENESIS_HASH = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
 LAMPORTS_PER_SOL = 1_000_000_000
 POW_REWARD_LAMPORTS = 20_000_000
-MIN_INITIAL_FEE_PAYER_LAMPORTS = 5_000
+MIN_INITIAL_FEE_PAYER_LAMPORTS = 100_000
 TRANSFER_LAMPORTS = 1_000
 MAX_WAIT_SECONDS = 90
 
@@ -150,7 +150,7 @@ async def run_devnet_wallet_cycle() -> dict:
 
         _run_pow_faucet(payer)
         funded_balance = await _wait_balance(
-            rpc, payer_address, initial_balance + POW_REWARD_LAMPORTS
+            rpc, payer_address, initial_balance + POW_REWARD_LAMPORTS - 1_000_000
         )
         before_receiver = int((await rpc.call(
             "getBalance", [receiver_address, {"commitment": "confirmed"}]
