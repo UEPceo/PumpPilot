@@ -1,0 +1,35 @@
+# LIVE execution readiness and safety gates
+
+## Current verified boundary (2026-12-03)
+
+The Android local runtime can ingest Pump/PumpSwap events from two independent Solana RPC providers and persist on-device observations. Its start/stop service is read-only. The collector-to-Rust `live_strategy_input_adapter` validates a signed evidence envelope and emits a strategy decision report, with `transaction_built=false`, `signature_created=false`, and `network_broadcast=false`.
+
+`collector/live_runtime_adapter.py` is an observe-only bridge. `collector/turnkey_signer.py` performs Turnkey connectivity and key-match preflight only. Its response hardcodes `signing_enabled=false` and `live_execution_enabled=false`. There is currently no implemented end-to-end LIVE signer, transaction builder, simulation, broadcast, confirmation, or fill reconciliation path. The current Android app therefore must not present the observer toggle as real-money trading activation.
+
+## Android master switch
+
+The master switch in `LocalRuntimePanel` starts or stops the local read-only on-chain observer. It is labelled as observation and explicitly reports that LIVE execution remains blocked. It is a functional feed kill switch, not an execution arming control.
+
+## Required LIVE implementation sequence
+
+1. **Wallet identity and custody**: bind the dedicated Turnkey Solana wallet to an immutable account ID and expected public key. Prove signer availability and key match with redacted evidence. Never import Phantom recovery phrases or export private keys to Android.
+2. **Execution quote contract**: obtain fresh, exact-notional, mint-direction buy and sell routes. Require route provenance, mint decimals, quote age, slippage/impact, priority fee, ATA/rent, Token-2022 transfer fees and conservative all-in round-trip costs. Reject unknown fees and stale quotes.
+3. **Strategy/risk gate**: re-evaluate the latest versioned StrategyInput immediately before execution. Require complete evidence, dual-provider quorum, launch/holder/authority checks, liquidity and sellability checks, calibration readiness, positive stressed net edge, portfolio exposure/reserve limits, per-token cap and global kill switch.
+4. **Transaction construction**: construct only from the verified quote, validate all account/program IDs and instruction bounds, enforce spend/output limits, block unexpected instructions and enforce a short transaction lifetime.
+5. **Simulation**: simulate the exact transaction against the target cluster immediately before signing; reject any simulation error, changed account state, unexpected compute/fees or slippage breach.
+6. **Signing**: use Turnkey remote signing with explicit transaction digest and wallet binding. No seed phrase or raw private key in app, Neon, GitHub Actions, logs or repository.
+7. **Broadcast and confirmation**: send through an independently configured RPC route, track signature status to finalized commitment, handle timeouts/duplicate sends idempotently and never infer success from an HTTP 200 alone.
+8. **Reconciliation**: derive actual token/SOL deltas, fees, rent, partial fills and realized costs from finalized on-chain transactions; reconcile wallet balances and persist immutable execution provenance before updating the learner.
+9. **Kill switch**: OFF must immediately prevent new signing/broadcast and cancel pending local work. For open positions it must invoke a separately tested risk policy; it must not silently abandon them. UI must show actual backend state and last confirmed transition, not just local Compose state.
+10. **Operational controls**: staged rollout with devnet integration, mainnet read-only shadow, explicit user arming, small capped exposure, daily loss limit, drawdown stop, stale-feed stop, provider-disagreement stop, signer outage stop and audit trail.
+
+## Acceptance criteria
+
+- End-to-end Devnet transaction lifecycle tests with the dedicated disposable wallet, including failure injection, retries, duplicate requests, stale quotes, signer mismatch, RPC disagreement, simulation failure and restart recovery.
+- Mainnet read-only shadow period with measurable source freshness, provider quorum and quote completeness.
+- No transaction is signed unless all gates pass; no transaction is broadcast unless exact simulation and signer checks pass.
+- Finalized transaction reconciliation is required before a fill is recorded or the learner is updated.
+- UI ON/OFF state is backed by an authenticated runtime control endpoint and durable audit event; OFF is fail-closed on app restart, network loss and API failure.
+- Independent security review and explicit user approval before any mainnet funds are exposed.
+
+Until these conditions are met, LIVE stays disabled. PAPER and read-only observation remain separate modes.
