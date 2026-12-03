@@ -210,6 +210,7 @@ impl JsonValue {
         match self { Self::Array(values) => Some(values), _ => None }
     }
     fn is_null(&self) -> bool { matches!(self, Self::Null) }
+    fn is_object(&self) -> bool { matches!(self, Self::Object(_)) }
 }
 
 fn json_u64(value: &JsonValue, key: &str) -> Option<u64> {
@@ -234,6 +235,9 @@ fn component_data<'a>(
     let data = component.get("data")
         .ok_or(CollectorAdapterError::InvalidComponentData(name))?;
     if data.is_null() { return Ok(None); }
+    if !data.is_object() {
+        return Err(CollectorAdapterError::InvalidComponentData(name));
+    }
     let source = component.get("source").and_then(|v| v.as_str()).unwrap_or("");
     let observed_at_ms = component.get("observed_at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
     let field_path = component.get("field_path").and_then(|v| v.as_str()).unwrap_or("");
@@ -253,8 +257,12 @@ pub fn decode_collector_strategy_input_json(
     expected_mint: &str,
 ) -> Result<CollectorStrategyInputEnvelope, CollectorAdapterError> {
     let root = JsonParser::new(raw).parse().map_err(|_| CollectorAdapterError::InvalidJson)?;
-    let schema_version = root.get("schema_version").and_then(|v| v.as_u64())
-        .ok_or(CollectorAdapterError::InvalidJson)? as u16;
+    let schema_raw = root.get("schema_version").and_then(|v| v.as_u64())
+        .ok_or(CollectorAdapterError::InvalidJson)?;
+    if schema_raw > u16::MAX as u64 {
+        return Err(CollectorAdapterError::UnsupportedSchemaVersion);
+    }
+    let schema_version = schema_raw as u16;
     let mint = root.get("mint").and_then(|v| v.as_str())
         .ok_or(CollectorAdapterError::InvalidJson)?.to_owned();
     let generated_at_ms = root.get("generated_at_ms").and_then(|v| v.as_u64())
