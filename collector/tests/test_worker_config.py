@@ -109,6 +109,21 @@ class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
         result = await fetch_transaction(session, provider, "signature")
         self.assertIsNone(result)
 
+    async def test_transaction_hydration_falls_back_to_independent_provider(self):
+        from collector.worker import fetch_transaction_with_fallback
+        primary = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
+        fallback = Provider("beta", "wss://beta.example/ws", "https://beta.example/rpc")
+        session = FakeSession([
+            FakeResponse(200, {"result": None}),
+            FakeResponse(200, {"result": {"slot": 456, "meta": {"err": None}}}),
+        ])
+        with patch("collector.worker.asyncio.sleep", new=AsyncMock()):
+            result = await fetch_transaction_with_fallback(
+                session, primary, {"alpha": primary, "beta": fallback}, "signature",
+            )
+        self.assertEqual(result["slot"], 456)
+        self.assertEqual(len(session.requests), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
