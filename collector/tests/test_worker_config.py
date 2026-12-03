@@ -4,8 +4,8 @@ from unittest.mock import AsyncMock, patch
 
 from collector.worker import (
     is_slot_regression, load_providers, fetch_transaction, Provider,
-    process_pending_retry_batch,
-), drain_decode_queue
+    process_pending_retry_batch, drain_decode_queue,
+)
 
 
 class FakeResponse:
