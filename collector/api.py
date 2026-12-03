@@ -769,13 +769,15 @@ async def internal_ohlcv_candles(request: web.Request) -> web.Response:
         )
         if pair is None:
             return web.json_response({
-                "source": "geckoterminal", "timeframe_seconds": 60,
+                "source": "collector_ohlcv_candles", "timeframe_seconds": 60,
+                "provider_ids": [], "provider_consistent": False,
                 "pair_address": None, "fresh": False, "reason": "no_recent_pair",
                 "candles": [],
             })
         rows = await conn.fetch(
             """SELECT candle_opened_at,open_usd::text,high_usd::text,
-                      low_usd::text,close_usd::text,volume_usd::text,fetched_at
+                      low_usd::text,close_usd::text,volume_usd::text,
+                      provider,fetched_at
                FROM collector_ohlcv_candles
                WHERE token_mint=$1 AND pair_address=$2 AND timeframe_seconds=60
                  AND candle_opened_at + interval '60 seconds' <= now()
@@ -803,8 +805,14 @@ async def internal_ohlcv_candles(request: web.Request) -> web.Response:
         reason = "stale_candles"
     elif not gap_free:
         reason = "candle_gap"
+    providers = sorted({row["provider"] for row in ordered if row["provider"]})
+    provider_consistent = len(providers) == 1
+    if not provider_consistent and fresh:
+        fresh = False
+        reason = "mixed_or_missing_candle_providers"
     return web.json_response({
-        "source": "geckoterminal", "timeframe_seconds": 60,
+        "source": "collector_ohlcv_candles", "timeframe_seconds": 60,
+        "provider_ids": providers, "provider_consistent": provider_consistent,
         "pair_address": pair["pair_address"], "fresh": fresh,
         "reason": reason, "latest_age_seconds": latest_age,
         "max_gap_seconds": max(gaps, default=0),
@@ -812,7 +820,8 @@ async def internal_ohlcv_candles(request: web.Request) -> web.Response:
             "opened_at_ms": int(row["candle_opened_at"].timestamp() * 1000),
             "open": row["open_usd"], "high": row["high_usd"],
             "low": row["low_usd"], "close": row["close_usd"],
-            "volume": row["volume_usd"],
+            "volume": row["volume_usd"], "provider": row["provider"],
+            "fetched_at": _json_time(row["fetched_at"]),
         } for row in ordered],
     })
 
