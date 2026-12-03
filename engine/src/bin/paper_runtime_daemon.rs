@@ -647,6 +647,15 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn position_token_amount_conversion_requires_exact_representable_raw_quantity() {
+        assert_eq!(exact_token_amount_raw(1.25, 6).unwrap(), 1_250_000);
+        assert!(exact_token_amount_raw(0.0, 6).is_err());
+        assert!(exact_token_amount_raw(1.0, 19).is_err());
+        assert!(exact_token_amount_raw(1.0000004, 6).is_err());
+        assert!(exact_token_amount_raw(10_000_000_000.0, 9).is_err());
+    }
+
+    #[test]
     fn incomplete_strategy_decision_preserves_every_component_blocker() {
         let json = incomplete_strategy_decision_json(&[
             "account_risk_snapshot",
