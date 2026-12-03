@@ -10,9 +10,17 @@ import json
 import logging
 from decimal import Decimal, InvalidOperation
 
+from collector.balance_deltas import QUOTE_MINTS
+
 LOG = logging.getLogger("pumppilot.candidate_discovery")
 DISCOVERY_INTERVAL_SECONDS = 10
 CANDIDATE_LOOKBACK_MINUTES = 10
+EXCLUDED_QUOTE_MINTS = tuple(QUOTE_MINTS)
+
+
+def is_candidate_mint(mint: str) -> bool:
+    """Quote assets are liquidity legs, never token candidates."""
+    return isinstance(mint, str) and bool(mint) and mint not in EXCLUDED_QUOTE_MINTS
 
 
 def assess_candidate(row: dict) -> dict:
@@ -114,6 +122,7 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                         max(slot) AS last_slot
                  FROM collector_decoded_events
                  WHERE received_at >= now()-($1::int*interval '1 minute')
+                   AND mint <> ALL($2::text[])
                  GROUP BY mint
                ),
                market AS (
@@ -197,7 +206,7 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                LEFT JOIN token_launches t ON t.mint=r.mint
                LEFT JOIN checkpoints k ON k.mint=r.mint
                ORDER BY r.last_seen DESC LIMIT $2""",
-            CANDIDATE_LOOKBACK_MINUTES, limit,
+            CANDIDATE_LOOKBACK_MINUTES, list(EXCLUDED_QUOTE_MINTS), limit,
         )
         count = 0
         async with conn.transaction():
