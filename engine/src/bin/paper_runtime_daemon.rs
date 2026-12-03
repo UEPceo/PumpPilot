@@ -757,7 +757,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod candidate_queue_json_tests {
-    use super::{candidate_objects, json_field};
+    use super::{candidate_objects, json_field, stale_strategy_input_observation};
 
     #[test]
     fn accepts_json_serializer_whitespace_around_colons() {
