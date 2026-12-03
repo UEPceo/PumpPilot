@@ -24,7 +24,7 @@ def _b58encode(raw: bytes) -> str:
     while number:
         number, remainder = divmod(number, 58)
         encoded = alphabet[remainder] + encoded
-    zeros = len(raw) - len(raw.lstrip(b"\\x00"))
+    zeros = len(raw) - len(raw.lstrip(b"\x00"))
     return ("1" * zeros) + encoded
 
 
@@ -39,7 +39,7 @@ def _b58decode(value: str) -> bytes:
         number = number * 58 + digit
     body = number.to_bytes((number.bit_length() + 7) // 8, "big") if number else b""
     zeros = len(value) - len(value.lstrip("1"))
-    result = (b"\\x00" * zeros) + body
+    result = (b"\x00" * zeros) + body
     if len(result) != 32:
         raise HolderSampleError("invalid_pubkey_length")
     return result
