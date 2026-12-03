@@ -36,6 +36,15 @@ def _json_time(value):
     return value.isoformat() if value is not None else None
 
 
+def _json_value(value):
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except (ValueError, TypeError):
+            return value
+    return value
+
+
 async def _body(request: web.Request) -> dict:
     try:
         value = await request.json()
@@ -2133,6 +2142,20 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         paper_account = await conn.fetchrow(
             """SELECT account_id FROM paper_accounts ORDER BY created_at DESC LIMIT 1"""
         )
+        route_quote = await conn.fetchrow(
+            """SELECT quote_provider,observed_at,quote_size_lamports,
+                      buy_out_amount_raw::text,buy_router,buy_route_labels,
+                      buy_price_impact_pct::text,buy_fee_bps::text,buy_fee_mint,
+                      sell_out_amount_raw::text,sell_router,sell_route_labels,
+                      sell_price_impact_pct::text,sell_fee_bps::text,sell_fee_mint,
+                      round_trip_route_return_pct::text,quote_only,transaction_built,
+                      simulated,signature_fee_lamports,priority_fee_estimate_lamports,
+                      rent_and_ata_cost_lamports,network_fee_total_lamports,
+                      network_fees_complete,buy_network_fees,sell_network_fees,
+                      transfer_fee_complete,execution_ready,missing
+               FROM collector_jupiter_route_quotes
+               WHERE mint=$1 ORDER BY observed_at DESC,quote_id DESC LIMIT 1""", mint,
+        )
 
     now = datetime.now(timezone.utc)
     now_ms = int(now.timestamp() * 1000)
@@ -2365,12 +2388,60 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             "missing_reason": "two_provider_fresh_mint_authority_quorum_unavailable",
         }
 
-    # A reconciled paper-ledger risk view is useful, but remains partial until
-    # position mark-to-market and executable exit quotes are independently sourced.
+    # Jupiter /order without a taker provides a current size-specific route quote,
+    # not a signed/simulated transaction or a guaranteed fill.
+    quote_age_ms = (
+        max(0, int((now - route_quote["observed_at"]).total_seconds() * 1000))
+        if route_quote is not None else None
+    )
+    quote_is_fresh = route_quote is not None and quote_age_ms <= 120_000
+    execution_data = None
+    if quote_is_fresh:
+        execution_data = {
+            "quote_provider": route_quote["quote_provider"],
+            "quote_age_ms": quote_age_ms,
+            "quote_size_sol": str(Decimal(route_quote["quote_size_lamports"]) / Decimal(1_000_000_000)),
+            "buy_out_amount_raw": route_quote["buy_out_amount_raw"],
+            "buy_router": route_quote["buy_router"],
+            "buy_route_labels": _json_value(route_quote["buy_route_labels"]),
+            "buy_price_impact_pct": route_quote["buy_price_impact_pct"],
+            "buy_fee_bps": route_quote["buy_fee_bps"],
+            "buy_fee_mint": route_quote["buy_fee_mint"],
+            "sell_out_amount_lamports": route_quote["sell_out_amount_raw"],
+            "sell_router": route_quote["sell_router"],
+            "sell_route_labels": _json_value(route_quote["sell_route_labels"]),
+            "sell_price_impact_pct": route_quote["sell_price_impact_pct"],
+            "sell_fee_bps": route_quote["sell_fee_bps"],
+            "sell_fee_mint": route_quote["sell_fee_mint"],
+            "round_trip_route_return_pct": route_quote["round_trip_route_return_pct"],
+            "quote_only": bool(route_quote["quote_only"]),
+            "transaction_built": bool(route_quote["transaction_built"]),
+            "simulated": bool(route_quote["simulated"]),
+            "signature_fee_lamports": route_quote["signature_fee_lamports"],
+            "priority_fee_estimate_lamports": route_quote["priority_fee_estimate_lamports"],
+            "rent_and_ata_cost_lamports": route_quote["rent_and_ata_cost_lamports"],
+            "network_fee_total_lamports": route_quote["network_fee_total_lamports"],
+            "network_fees_complete": bool(route_quote["network_fees_complete"]),
+            "buy_network_fees": _json_value(route_quote["buy_network_fees"]),
+            "sell_network_fees": _json_value(route_quote["sell_network_fees"]),
+            "transfer_fee_complete": bool(route_quote["transfer_fee_complete"]),
+            "execution_ready": bool(route_quote["execution_ready"]),
+            "missing": _json_value(route_quote["missing"]),
+            "scope": "jupiter_route_quote_not_simulated_or_fill_guarantee",
+        }
     components["execution_readiness"] = {
-        "status": "missing", "source": None, "observed_at_ms": None,
-        "field_path": "execution_readiness", "data": None,
-        "missing_reason": "no_size_specific_executable_sell_quote_or_all_in_cost_model",
+        "status": "partial" if execution_data is not None else "missing",
+        "source": "jupiter_swap_v2_order" if execution_data is not None else None,
+        "observed_at_ms": int(route_quote["observed_at"].timestamp() * 1000) if execution_data is not None else None,
+        "field_path": "execution_readiness",
+        "data": execution_data,
+        "missing_reason": (
+            "transfer_fee_simulation_and_landing_incomplete"
+            if execution_data is not None and execution_data["network_fees_complete"]
+            else "network_fee_transfer_fee_simulation_and_landing_incomplete"
+            if execution_data is not None
+            else "no_fresh_size_specific_buy_sell_route_quote"
+        ),
     }
     components["account_risk_snapshot"] = {
         "status": "partial" if account_risk_data is not None else "missing",

@@ -27,6 +27,7 @@ from .pumpfun_readonly import pumpfun_readonly_loop
 from .pumpfun_curve_quotes import start_quote_task
 from .mint_authorities import observe_mint_with_quorum
 from .holder_samples import observe_holder_sample_with_quorum
+from .jupiter_route_quotes import start_quote_task as start_jupiter_quote_task
 
 LOG = logging.getLogger("pumppilot.collector")
 COMMITMENT = os.getenv("COLLECTOR_COMMITMENT", "confirmed")
@@ -643,6 +644,7 @@ async def main() -> None:
         tasks.append(asyncio.create_task(discovery_loop(pool)))
         tasks.append(asyncio.create_task(pumpfun_readonly_loop(pool)))
         tasks.append(await start_quote_task(pool))
+        tasks.append(await start_jupiter_quote_task(pool))
         try:
             await asyncio.gather(*tasks)
         finally:

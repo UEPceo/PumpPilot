@@ -64,8 +64,7 @@ fn execution_evidence_is_valid(execution: &ExecutionReadiness) -> bool {
             .map(|v| v.is_finite() && (0.0..=5.0).contains(&v)).unwrap_or(false);
     let positive_net_edge = match (cost, gross, buffer) {
         (Some(cost), Some(gross), Some(buffer)) =>
-            gross.is_finite() && cost.is_finite() && buffer.is_finite()
-                && gross > cost + buffer,
+            crate::cost_model::net_edge_clears(gross, cost, buffer),
         _ => false,
     };
     all_in_cost_valid && impact_valid && positive_net_edge
