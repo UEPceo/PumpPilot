@@ -114,7 +114,11 @@ async def recover_account_snapshot(pool, account_id: UUID) -> dict[str, Any]:
     async with pool.acquire() as conn:
         async with conn.transaction(isolation="repeatable_read", readonly=True):
             account = await conn.fetchrow(
-                """SELECT account_id,account_mode,label,paused,entries_frozen,created_at
+                """SELECT account_id,account_mode,label,paused,entries_frozen,created_at,
+                          starting_capital_sol::text,reserve_fraction::text,
+                          max_single_position_fraction::text,
+                          max_aggregate_exposure_fraction::text,max_open_positions,
+                          max_positions_per_mint
                    FROM paper_accounts WHERE account_id=$1""",
                 account_id,
             )
@@ -144,6 +148,14 @@ async def recover_account_snapshot(pool, account_id: UUID) -> dict[str, Any]:
                    WHERE account_id=$1 ORDER BY created_at,idempotency_key""",
                 account_id,
             )
+            daily_realized_pnl = await conn.fetchval(
+                """SELECT COALESCE(SUM(f.realized_net_pnl_sol),0)::text
+                   FROM paper_fills f
+                   JOIN paper_positions p ON p.position_id=f.position_id
+                   WHERE p.account_id=$1 AND f.side='sell'
+                     AND f.occurred_at >= now()-interval '24 hours'""",
+                account_id,
+            )
 
     fills_by_position: dict[str, list[Any]] = {}
     for fill in fills:
@@ -153,6 +165,24 @@ async def recover_account_snapshot(pool, account_id: UUID) -> dict[str, Any]:
         _recover_position(position, fills_by_position.get(position["position_id"], []))
         for position in positions
     ]
+    starting_capital = _decimal(account["starting_capital_sol"], "starting_capital")
+    realized_total = sum((_decimal(item["realized_net_pnl_sol"], "realized_pnl") for item in recovered), ZERO)
+    open_exposure = sum((
+        _decimal(item["remaining_cost_basis_sol"], "remaining_cost_basis")
+        for item in recovered if item["status"] == "open"
+    ), ZERO)
+    equity_realized_only = starting_capital + realized_total
+    reserve_amount = equity_realized_only * _decimal(account["reserve_fraction"], "reserve_fraction")
+    recent_closed = sorted(
+        (item for item in recovered if item["status"] == "closed"),
+        key=lambda item: item["closed_at"] or "", reverse=True,
+    )
+    consecutive_losses = 0
+    for item in recent_closed:
+        if _decimal(item["realized_net_pnl_sol"], "realized_pnl") < ZERO:
+            consecutive_losses += 1
+        else:
+            break
     return {
         "account": {
             "account_id": str(account["account_id"]),
@@ -161,6 +191,24 @@ async def recover_account_snapshot(pool, account_id: UUID) -> dict[str, Any]:
             "paused": bool(account["paused"]),
             "entries_frozen": bool(account["entries_frozen"]),
             "created_at": account["created_at"].isoformat(),
+            "starting_capital_sol": str(starting_capital),
+            "reserve_fraction": str(account["reserve_fraction"]),
+            "max_single_position_fraction": str(account["max_single_position_fraction"]),
+            "max_aggregate_exposure_fraction": str(account["max_aggregate_exposure_fraction"]),
+            "max_open_positions": int(account["max_open_positions"]),
+            "max_positions_per_mint": int(account["max_positions_per_mint"]),
+        },
+        "risk": {
+            "realized_net_pnl_total_sol": str(realized_total),
+            "equity_realized_only_sol": str(equity_realized_only),
+            "open_cost_basis_exposure_sol": str(open_exposure),
+            "reserve_amount_sol": str(reserve_amount),
+            "estimated_available_capital_sol": str(max(ZERO, equity_realized_only - open_exposure - reserve_amount)),
+            "daily_realized_pnl_24h_sol": str(_decimal(daily_realized_pnl or "0", "daily_realized_pnl")),
+            "consecutive_losing_closed_positions": consecutive_losses,
+            "open_position_count": sum(item["status"] == "open" for item in recovered),
+            "mark_to_market_available": False,
+            "risk_snapshot_completeness": "partial",
         },
         "positions": recovered,
         "position_count": len(recovered),
