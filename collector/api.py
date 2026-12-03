@@ -2453,9 +2453,17 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         len(candle_providers) == 1
         and all(row["provider"] == candle_providers[0] for row in ordered_candles)
     )
+    # A recently fetched database row is not enough: every candle used by the
+    # indicator window must itself have fresh provider provenance. Otherwise the
+    # Rust decoder would reject the entire envelope instead of treating OHLCV as
+    # an explicitly partial component.
+    candle_fetches_fresh = all(
+        0 <= (now - row["fetched_at"]).total_seconds() <= 120
+        for row in ordered_candles
+    )
     candle_history_complete = (
         len(ordered_candles) >= 35 and all(gap == 60 for gap in candle_gaps)
-        and candle_provider_consistent
+        and candle_provider_consistent and candle_fetches_fresh
     )
     components["ohlcv_history"] = {
         "status": "available" if candle_history_complete else "partial",
