@@ -306,7 +306,7 @@ fun PumpPilotScreen() {
                 } catch (_: Exception) {
                     brainHealth = "Telemetría no disponible"
                 }
-                kotlinx.coroutines.delay(60_000)
+                kotlinx.coroutines.delay(300_000)
             }
         }
     }
@@ -973,11 +973,11 @@ private fun WalletScreen(
         Text("La interfaz queda preparada, pero la retirada está bloqueada: el firmante de transacciones y la conciliación de retiradas aún no están implementados. No se enviará ninguna operación.", color=Muted, fontSize=12.sp)
         OutlinedTextField(
             value=amount, onValueChange=onAmountChange, modifier=Modifier.fillMaxWidth(),
-            singleLine=true, label={Text("Cantidad en SOL")}, enabled=false,
+            singleLine=true, label={Text("Cantidad en SOL")}, enabled=true,
         )
         OutlinedTextField(
             value=destination, onValueChange=onDestinationChange, modifier=Modifier.fillMaxWidth(),
-            singleLine=true, label={Text("Dirección de destino")}, enabled=false,
+            singleLine=true, label={Text("Dirección de destino")}, enabled=true,
         )
         Button(onClick={}, enabled=false, modifier=Modifier.fillMaxWidth()) {
             Text("RETIRADAS DESHABILITADAS")
