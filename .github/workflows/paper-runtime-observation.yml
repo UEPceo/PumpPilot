@@ -137,13 +137,14 @@ jobs:
         run: |
           python - <<'PY'
           import asyncio, json, os
+          from uuid import UUID
           import asyncpg
 
           async def main():
               pool = await asyncpg.create_pool(os.environ["DATABASE_URL"], min_size=1, max_size=2)
               try:
                   async with pool.acquire() as conn:
-                      account = os.environ["PAPER_ACCOUNT_ID"]
+                      account = UUID(os.environ["PAPER_ACCOUNT_ID"])
                       counts = {}
                       for table in ("paper_strategy_observations", "paper_decisions", "paper_fills", "paper_positions", "paper_edge_outcomes"):
                           counts[table] = await conn.fetchval(
