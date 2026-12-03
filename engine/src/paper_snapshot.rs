@@ -909,6 +909,7 @@ mod tests {
         assert_eq!(quote.sell_input_raw, 2_000_000_000);
         let assessment = assess_jupiter_round_trip_quote(&quote).unwrap();
         assert!((assessment.route_return_pct - 2.0).abs() < 1e-9);
+        assert!(assessment.stressed_net_return_pct.is_some_and(|value| value > 0.0));
         assert!(!assessment.entry_eligible);
         assert!(assessment.reasons.contains(&"quote_is_indicative_only"));
         assert!(assessment.reasons.contains(&"transfer_fee_incomplete"));
