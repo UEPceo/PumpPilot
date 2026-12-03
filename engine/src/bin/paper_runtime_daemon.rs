@@ -198,7 +198,18 @@ fn process_candidate_preselection(
                     pumppilot_engine::market::Pattern::InsufficientData => 0,
                     pumppilot_engine::market::Pattern::InvalidData => 0,
                 };
-                let decision = runtime.evaluate_entry(&build.input, SetupKey { regime, setup });
+                // The builder's missing-evidence gate is authoritative. Never bypass it
+                // by invoking the learner directly on a partially populated StrategyInput.
+                let base_decision = build.evaluate();
+                let decision = if matches!(
+                    base_decision.action,
+                    pumppilot_engine::strategy::EntryAction::EnterPaper
+                        | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
+                ) {
+                    runtime.evaluate_entry(&build.input, SetupKey { regime, setup })
+                } else {
+                    base_decision
+                };
                 let reasons = decision.reasons.iter().map(|reason| format!("\"{}\"", reason))
                     .collect::<Vec<_>>().join(",");
                 let decision_json = format!(
