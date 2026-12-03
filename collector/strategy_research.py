@@ -144,7 +144,9 @@ def run_walk_forward(series: dict, events: list[dict], *,
                      max_slippage_bps: D = D("500"),
                      max_open_positions: int = 5,
                      max_gap_seconds: int = 180,
-                     min_train_trades: int = 100) -> dict:
+                     min_train_trades: int = 100,
+                     min_volume_ratio: D = D("0"),
+                     volume_lookback: int = 5) -> dict:
     timestamps = sorted({
         snapshot.observed_at
         for snapshots in series.values()
@@ -180,6 +182,8 @@ def run_walk_forward(series: dict, events: list[dict], *,
                 momentum_threshold_bps=D(spec.momentum_bps),
                 min_liquidity_usd=D(spec.min_liquidity_usd),
                 max_gap_seconds=max_gap_seconds,
+                min_volume_ratio=min_volume_ratio,
+                volume_lookback=volume_lookback,
             )
             candidate_cache[spec.name] = candidates
             metrics = _evaluate(
@@ -312,6 +316,11 @@ def run_walk_forward(series: dict, events: list[dict], *,
         "minimum_oos_trades_per_fold": 150,
         "cost_stress_multiplier": str(COST_STRESS_MULTIPLIER),
         "maximum_snapshot_gap_seconds": max_gap_seconds,
+        "volume_confirmation": {
+            "minimum_current_to_prior_average_ratio": str(min_volume_ratio),
+            "prior_candles": volume_lookback,
+            "enabled": min_volume_ratio > 0,
+        },
         "selection_rules": {
             "minimum_training_profit_factor": "1.3",
             "minimum_training_expectancy_lower_bound": ">0",

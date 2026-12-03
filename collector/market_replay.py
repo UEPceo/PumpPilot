@@ -33,6 +33,7 @@ class Snapshot:
     observed_at: datetime
     price_usd: Decimal
     liquidity_usd: Decimal
+    volume_usd: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -78,7 +79,8 @@ def load_series(rows: Iterable[dict]) -> dict[tuple[str, str], list[Snapshot]]:
                 or liquidity is None or liquidity <= 0 or not isinstance(observed, datetime)):
             continue
         key = (row["token_mint"], row["pair_address"])
-        grouped[key].append(Snapshot(int(row.get("snapshot_id", 0)), key[0], key[1], observed, price, liquidity))
+        volume = dec(row.get("volume_usd"))
+        grouped[key].append(Snapshot(int(row.get("snapshot_id", 0)), key[0], key[1], observed, price, liquidity, volume))
     for snapshots in grouped.values():
         snapshots.sort(key=lambda x: x.observed_at)
     return grouped
@@ -90,18 +92,23 @@ def build_candidates(
     momentum_threshold_bps: Decimal = D("150"),
     min_liquidity_usd: Decimal = D("10000"),
     max_gap_seconds: int = 180,
+    min_volume_ratio: Decimal = D("0"),
+    volume_lookback: int = 5,
 ) -> list[Candidate]:
     candidates: list[Candidate] = []
     for snapshots in series.values():
         if len(snapshots) < lookback + holding_snapshots + 1:
             continue
-        index = lookback
+        if min_volume_ratio < 0 or volume_lookback < 1:
+            raise ValueError("invalid_volume_confirmation_parameters")
+        index = max(lookback, volume_lookback) if min_volume_ratio > 0 else lookback
         while index + holding_snapshots < len(snapshots):
             entry = snapshots[index]
             baseline = snapshots[index - lookback]
             exit_snapshot = snapshots[index + holding_snapshots]
             # Only the lookback and entry snapshot are knowable at decision time.
-            entry_window = snapshots[index - lookback:index + 1]
+            entry_window_start = min(index - lookback, index - volume_lookback) if min_volume_ratio > 0 else index - lookback
+            entry_window = snapshots[entry_window_start:index + 1]
             if any((b.observed_at - a.observed_at).total_seconds() <= 0
                    or (b.observed_at - a.observed_at).total_seconds() > max_gap_seconds
                    for a, b in zip(entry_window, entry_window[1:])):
@@ -114,11 +121,23 @@ def build_candidates(
                 for a, b in zip(future_window, future_window[1:])
             )
             momentum = (entry.price_usd / baseline.price_usd - D(1)) * D(10000)
+            volume_confirmed = True
+            if min_volume_ratio > 0:
+                prior_volumes = [point.volume_usd for point in
+                                 snapshots[index - volume_lookback:index]]
+                current_volume = entry.volume_usd
+                if (current_volume is None or current_volume <= 0
+                        or any(value is None or value <= 0 for value in prior_volumes)):
+                    volume_confirmed = False
+                else:
+                    average_volume = sum(prior_volumes, D(0)) / D(volume_lookback)
+                    volume_confirmed = current_volume >= average_volume * min_volume_ratio
             # Entry eligibility may only use information available at entry time.
             # Future exit liquidity and future data gaps are outcome/execution
             # evidence; they cannot retroactively suppress a valid entry signal.
             if (momentum >= momentum_threshold_bps
-                    and entry.liquidity_usd >= min_liquidity_usd):
+                    and entry.liquidity_usd >= min_liquidity_usd
+                    and volume_confirmed):
                 candidates.append(Candidate(
                     entry.snapshot_id, exit_snapshot.snapshot_id, entry.mint, entry.pair, entry.observed_at, exit_snapshot.observed_at,
                     entry.price_usd, exit_snapshot.price_usd,
