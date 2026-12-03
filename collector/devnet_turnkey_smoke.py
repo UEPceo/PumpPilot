@@ -213,10 +213,26 @@ async def run_turnkey_devnet_smoke(expected_account_id: str, expected_public_key
         balance_before = int((await rpc.call(
             "getBalance", [expected_public_key, {"commitment": "confirmed"}],
         ))["value"])
+        # Estimate the fee to decide whether the disposable wallet needs a faucet top-up.
         latest = await rpc.call("getLatestBlockhash", [{"commitment": "confirmed"}])
         blockhash = latest["value"]["blockhash"]
         unsigned, unsigned_b64 = _build_unsigned_memo_transaction(expected_public_key, blockhash)
+        fee_response = await rpc.call(
+            "getFeeForMessage",
+            [base64.b64encode(to_bytes_versioned(unsigned.message)).decode("ascii"), {"commitment": "confirmed"}],
+        )
+        initial_fee_quote = (fee_response or {}).get("value")
+        if not isinstance(initial_fee_quote, int) or initial_fee_quote <= 0:
+            raise DevnetSmokeError("devnet_transaction_fee_unavailable")
+        balance_before = await _ensure_devnet_fee_balance(
+            rpc, expected_public_key, balance_before, initial_fee_quote + 10_000,
+        )
 
+        # Faucet finality can take minutes. Never sign a blockhash obtained before
+        # funding; refresh it and re-quote the exact message immediately before signing.
+        latest = await rpc.call("getLatestBlockhash", [{"commitment": "confirmed"}])
+        blockhash = latest["value"]["blockhash"]
+        unsigned, unsigned_b64 = _build_unsigned_memo_transaction(expected_public_key, blockhash)
         fee_response = await rpc.call(
             "getFeeForMessage",
             [base64.b64encode(to_bytes_versioned(unsigned.message)).decode("ascii"), {"commitment": "confirmed"}],
@@ -224,9 +240,8 @@ async def run_turnkey_devnet_smoke(expected_account_id: str, expected_public_key
         fee_quote = (fee_response or {}).get("value")
         if not isinstance(fee_quote, int) or fee_quote <= 0:
             raise DevnetSmokeError("devnet_transaction_fee_unavailable")
-        balance_before = await _ensure_devnet_fee_balance(
-            rpc, expected_public_key, balance_before, fee_quote + 10_000,
-        )
+        if balance_before < fee_quote + 10_000:
+            raise DevnetSmokeError("devnet_balance_below_fresh_fee_quote")
 
         signed_result = await sign_devnet_transaction(
             unsigned_b64,
