@@ -498,8 +498,9 @@ mod tests {
         assert_eq!(adapt_collector_strategy_input(data, "11111111111111111111111111111111", 10_000).unwrap_err(),
             CollectorAdapterError::FutureObservation);
         let mut data = envelope();
+        data.generated_at_ms = 200_000;
         data.provenance[0].observed_at_ms = 1;
-        assert_eq!(adapt_collector_strategy_input(data, "11111111111111111111111111111111", 10_000).unwrap_err(),
+        assert_eq!(adapt_collector_strategy_input(data, "11111111111111111111111111111111", 200_000).unwrap_err(),
             CollectorAdapterError::StaleComponent("token_snapshot"));
     }
 
