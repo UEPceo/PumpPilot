@@ -21,6 +21,22 @@ fn required(name: &str) -> Result<String, String> {
     env::var(name).map_err(|_| format!("missing_required_env:{name}"))
 }
 
+fn exact_token_amount_raw(token_quantity: f64, decimals: u8) -> Result<u128, String> {
+    if !token_quantity.is_finite() || token_quantity <= 0.0 || decimals > 18 {
+        return Err("invalid_position_token_quantity".into());
+    }
+    let raw = token_quantity * 10_f64.powi(decimals as i32);
+    // f64 cannot represent every integer above 2^53. Refuse ambiguous raw quantities.
+    if !raw.is_finite() || raw <= 0.0 || raw > 9_007_199_254_740_991.0 {
+        return Err("position_token_quantity_exceeds_exact_float_range".into());
+    }
+    let rounded = raw.round();
+    if (raw - rounded).abs() > 0.25 {
+        return Err("position_token_quantity_not_exact_at_mint_decimals".into());
+    }
+    Ok(rounded as u128)
+}
+
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
@@ -522,6 +538,54 @@ fn persist_and_apply_market_directives(
             directives_written += 1;
         }
         book.apply_adaptive_decision_for_position(&position_id, &decision).map_err(str::to_string)?;
+
+        // An adaptive ReduceExposure directive is an explicit partial-exit intent.
+        // Execute it only after a fresh round-trip quote confirms decimals and a new
+        // Jupiter sell quote matches the exact remaining token quantity.
+        let reduction = book.position(&position_id).cloned()
+            .map(|position| (position, book.position(&position_id).map(|p| p.requested_reduction_bps).unwrap_or(0)));
+        if let Some((position, basis_points)) = reduction {
+            if basis_points > 0 && !position.closed {
+                let quote_size_lamports: u64 = env::var("PAPER_QUOTE_SIZE_LAMPORTS")
+                    .unwrap_or_else(|_| "100000000".into()).parse()
+                    .map_err(|_| "invalid_paper_quote_size_lamports")?;
+                let decimals_quote = client.paper_round_trip_quote(&mint, quote_size_lamports, 20)
+                    .map_err(|error| format!("position_exit_decimals_quote:{error}"))?;
+                if !decimals_quote.token_decimals_verified || !decimals_quote.transfer_fee_complete
+                    || decimals_quote.age_ms > 20_000 {
+                    return Err("position_exit_token_decimals_or_transfer_fee_unverified".into());
+                }
+                let decimals = decimals_quote.token_decimals.ok_or("position_exit_token_decimals_missing")?;
+                let token_amount_raw = exact_token_amount_raw(position.remaining_token_quantity, decimals)?;
+                let exit_quote = client.paper_position_exit_quote(&mint, token_amount_raw)
+                    .map_err(|error| format!("position_sized_exit_quote:{error}"))?;
+                if exit_quote.mint != mint || exit_quote.token_amount_raw != token_amount_raw
+                    || exit_quote.token_decimals != decimals || exit_quote.age_ms > 3_000
+                    || !exit_quote.transfer_fee_complete {
+                    return Err("position_sized_exit_quote_contract_mismatch".into());
+                }
+                let gross_proceeds_sol = exit_quote.out_amount_lamports as f64 / 1_000_000_000.0;
+                let exit_price = gross_proceeds_sol / position.remaining_token_quantity;
+                let network_fee_lamports = exit_quote.signature_fee_lamports as u128
+                    + exit_quote.priority_fee_lamports as u128
+                    + exit_quote.rent_fee_lamports as u128;
+                let fee_fraction = network_fee_lamports as f64
+                    / exit_quote.out_amount_lamports as f64;
+                let slippage_fraction = exit_quote.price_impact_pct / 100.0 + 0.005;
+                let idempotency_key = format!(
+                    "{}-reduce-{}-{}", position_id, basis_points, token_amount_raw
+                );
+                let fill = book.execute_requested_reduction_persisted(
+                    client, account_id, idempotency_key, &position_id, exit_price,
+                    exit_quote.age_ms, fee_fraction, slippage_fraction,
+                ).map_err(|error| format!("persist_adaptive_position_reduction:{error}"))?;
+                println!(
+                    "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"paper_partial_exit_reconciled\",\"position_id\":\"{}\",\"token_quantity\":{},\"realized_net_pnl_sol\":{},\"remaining_token_quantity\":{},\"quote_age_ms\":{},\"mode\":\"paper_simulated_quote_only\"}}",
+                    position_id, fill.token_quantity, fill.realized_net_pnl_sol,
+                    fill.remaining_token_quantity, exit_quote.age_ms
+                );
+            }
+        }
         println!(
             "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"market_position_observed\",\"position_id\":\"{}\",\"mint\":\"{}\",\"regime\":\"{:?}\",\"actions\":\"{:?}\",\"market_data_fresh\":{},\"feed_healthy\":{},\"onchain_evidence_fresh\":{},\"onchain_events_5m\":{},\"unique_buyers_30s\":{},\"unique_sellers_30s\":{},\"creator_sold_60s\":{:?},\"provider_agreement_pct\":{:?},\"net_quote_flow_ratio_pct\":{:?},\"top_wallet_flow_share_pct\":{:?},\"sell_quote_fresh\":false}}",
             position_id, mint, decision.regime, decision.actions, context.market_data_fresh,
