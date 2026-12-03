@@ -99,9 +99,17 @@ async def fetch_ohlcv(session: aiohttp.ClientSession, pair_address: str) -> Any:
         if response.status == 429 or response.status >= 500:
             raise RuntimeError(f"gecko_transient_http_{response.status}")
         response.raise_for_status()
-        raw = await response.content.read(MAX_RESPONSE_BYTES + 1)
-        if len(raw) > MAX_RESPONSE_BYTES:
-            raise RuntimeError("gecko_response_too_large")
+        chunks = []
+        total_bytes = 0
+        while True:
+            chunk = await response.content.read(64 * 1024)
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if total_bytes > MAX_RESPONSE_BYTES:
+                raise RuntimeError("gecko_response_too_large")
+            chunks.append(chunk)
+        raw = b"".join(chunks)
         try:
             body = json.loads(raw)
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
