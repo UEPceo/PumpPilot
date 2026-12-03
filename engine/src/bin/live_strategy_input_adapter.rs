@@ -26,7 +26,7 @@ fn main() {
     };
     let mut raw = String::new();
     if io::stdin().read_to_string(&mut raw).is_err() || raw.is_empty() {
-        println!("{\"status\":\"blocked\",\"reason\":\"collector_envelope_missing\"}");
+        println!("{}", r#"{"status":"blocked","reason":"collector_envelope_missing"}"#);
         std::process::exit(1);
     }
     let envelope = match decode_collector_strategy_input_json(raw.as_bytes(), &mint) {
