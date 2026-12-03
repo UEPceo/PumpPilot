@@ -2083,9 +2083,11 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                                           ELSE e.from_entity_id END) AS connected_wallets,
                       COALESCE(SUM(edges.event_count),0) AS event_count,
                       COALESCE(SUM(edges.evidence_count),0) AS evidence_count,
-                      COUNT(*) FILTER (WHERE edges.provider_count >= 2) AS provider_confirmed_edges,
-                      CASE WHEN COUNT(*)=0 THEN 0
-                           ELSE COUNT(*) FILTER (WHERE edges.provider_count >= 2)*100.0/COUNT(*) END
+                      COALESCE(SUM(edges.evidence_count) FILTER (WHERE edges.provider_count >= 2),0)
+                        AS provider_confirmed_evidence_count,
+                      CASE WHEN COALESCE(SUM(edges.evidence_count),0)=0 THEN 0
+                           ELSE COALESCE(SUM(edges.evidence_count) FILTER (WHERE edges.provider_count >= 2),0)
+                                *100.0/SUM(edges.evidence_count) END
                         AS provider_agreement_coverage_pct,
                       COUNT(DISTINCT edges.relation) AS relation_types,
                       MAX(edges.last_seen_at) AS latest_event_at
@@ -2149,7 +2151,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "connected_wallets": int(graph["connected_wallets"] or 0),
                 "event_count": int(graph["event_count"] or 0),
                 "evidence_count": int(graph["evidence_count"] or 0),
-                "provider_confirmed_evidence_count": int(graph["provider_confirmed_edges"] or 0),
+                "provider_confirmed_evidence_count": int(graph["provider_confirmed_evidence_count"] or 0),
                 "provider_agreement_coverage_pct": float(graph["provider_agreement_coverage_pct"] or 0),
                 "relation_types": int(graph["relation_types"] or 0),
                 "latest_event_age_ms": max(0, now_ms - observed_ms) if observed_ms else None,
