@@ -363,6 +363,22 @@ mod tests {
         assert!(decision.reasons.contains(&"onchain_wallet_graph_missing_or_stale"));
     }
 
+    #[test] fn graph_without_dual_provider_confirmation_never_enters() {
+        let mut single_provider = fixture();
+        single_provider.onchain_graph.provider_confirmed_evidence_count = 0;
+        single_provider.onchain_graph.provider_agreement_coverage_pct = Some(0.0);
+        let decision = evaluate_entry(&single_provider);
+        assert_eq!(decision.action, EntryAction::Watch);
+        assert_eq!(decision.estimated_position_sol, 0.0);
+        assert!(decision.reasons.contains(&"onchain_wallet_graph_missing_or_stale"));
+
+        let mut partial = fixture();
+        partial.onchain_graph.provider_agreement_coverage_pct = Some(99.9);
+        let decision = evaluate_entry(&partial);
+        assert_eq!(decision.action, EntryAction::Watch);
+        assert_eq!(decision.estimated_position_sol, 0.0);
+    }
+
     #[test] fn complete_evidence_can_only_authorize_paper_entry() {
         let d=evaluate_entry(&fixture());
         assert_eq!(d.action,EntryAction::EnterPaper);
