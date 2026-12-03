@@ -416,7 +416,8 @@ mod tests {
                 onchain_provider_agreement_coverage_pct: Some(100.0),
                 onchain_net_flow_ratio_pct: Some(15.0), onchain_top_wallet_share_pct: Some(20.0),
                 graph_edge_count: 2, graph_connected_wallets: 2, graph_event_count: 4,
-                graph_evidence_count: 4, graph_relation_types: 2,
+                graph_evidence_count: 4, graph_provider_confirmed_evidence_count: 4,
+                graph_provider_agreement_coverage_pct: Some(100.0), graph_relation_types: 2,
                 graph_latest_event_age_ms: Some(100),
             }
         });
