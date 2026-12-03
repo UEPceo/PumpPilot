@@ -6,7 +6,89 @@ use crate::paper_execution::PaperBook;
 use crate::paper_ledger_client::PaperLedgerClient;
 use crate::strategy::{evaluate_entry, EntryAction, StrategyDecision, StrategyInput};
 use crate::indicator_intelligence::{analyze as analyze_indicators, AdaptiveIndicatorLearner};
+use crate::portfolio_allocator::{
+    allocate_portfolio, paper_allocation_fraction, strategy_policy, AllocationContext,
+    PortfolioState, StrategyInput as PortfolioStrategyInput, MIN_CASH_RESERVE,
+};
 use std::collections::HashMap;
+
+
+
+/// Build the paper-only portfolio allocation from reconciled out-of-sample evidence.
+/// Callers must supply one input per family with a causal signal generator and a
+/// complete closed-trade evidence series. Families without a generator or evidence
+/// are deliberately absent and therefore receive a zero weight.
+pub fn allocate_paper_portfolio(
+    inputs: &[PortfolioStrategyInput],
+    context: &AllocationContext,
+) -> PortfolioState {
+    allocate_portfolio(inputs, context)
+}
+
+/// Apply the allocator's equity fraction at the PAPER strategy boundary.
+/// A missing family, failed gate, frozen portfolio, invalid equity, or invalid
+/// requested size blocks the candidate; this helper has no LIVE execution path.
+pub fn apply_paper_portfolio_allocation(
+    mut decision: StrategyDecision,
+    portfolio: &PortfolioState,
+    family_key: &str,
+    paper_equity_sol: f64,
+) -> StrategyDecision {
+    if !matches!(decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch) {
+        return decision;
+    }
+
+    let report = portfolio.allocations.iter().find(|item| item.key == family_key);
+    let policy = strategy_policy(family_key);
+    let weight = paper_allocation_fraction(portfolio, family_key);
+    let report_authorized = report.map(|item| {
+        item.gates_passed
+            && matches!(&item.decision,
+                crate::portfolio_allocator::AllocationDecision::Allow { fraction }
+                if fraction.is_finite() && *fraction > 0.0
+                    && (*fraction - item.weight).abs() <= 1e-12)
+    }).unwrap_or(false);
+    let book_valid = portfolio.cash_reserve_fraction.is_finite()
+        && portfolio.cash_reserve_fraction >= MIN_CASH_RESERVE
+        && portfolio.total_allocated.is_finite()
+        && portfolio.total_allocated >= 0.0
+        && portfolio.total_allocated <= 1.0 - MIN_CASH_RESERVE + 1e-12
+        && (portfolio.cash_reserve_fraction + portfolio.total_allocated - 1.0).abs() <= 1e-9
+        && portfolio.freeze_reasons.is_empty();
+    let policy_valid = policy.map(|item| weight <= item.max_weight + 1e-12).unwrap_or(false);
+
+    if portfolio.frozen || !book_valid || !report_authorized || !policy_valid
+        || !paper_equity_sol.is_finite() || paper_equity_sol <= 0.0
+        || !weight.is_finite() || weight <= 0.0
+        || !decision.estimated_position_sol.is_finite() || decision.estimated_position_sol <= 0.0
+    {
+        decision.action = EntryAction::Reject;
+        decision.estimated_position_sol = 0.0;
+        decision.research_mode = false;
+        decision.reasons.push("paper_portfolio_allocation_missing_or_blocked");
+        return decision;
+    }
+
+    let family_cap_sol = paper_equity_sol * weight;
+    if !family_cap_sol.is_finite() || family_cap_sol <= 0.0 {
+        decision.action = EntryAction::Reject;
+        decision.estimated_position_sol = 0.0;
+        decision.research_mode = false;
+        decision.reasons.push("paper_portfolio_allocation_invalid_cap");
+        return decision;
+    }
+
+    decision.estimated_position_sol = decision.estimated_position_sol.min(family_cap_sol);
+    if !decision.estimated_position_sol.is_finite() || decision.estimated_position_sol <= 0.0 {
+        decision.action = EntryAction::Reject;
+        decision.estimated_position_sol = 0.0;
+        decision.research_mode = false;
+        decision.reasons.push("paper_portfolio_allocation_zero_size");
+    } else {
+        decision.reasons.push("paper_portfolio_allocation_applied");
+    }
+    decision
+}
 
 pub fn apply_edge_gate(mut decision: StrategyDecision, edge: &EdgeAssessment) -> StrategyDecision {
     if !matches!(decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch) {
@@ -455,6 +537,69 @@ mod tests {
             provider_agreement_coverage_pct: Some(100.0),
             net_quote_flow_ratio_pct: Some(10.0), top_wallet_flow_share_pct: Some(20.0),
         }
+    }
+
+    #[test]
+    fn missing_signal_family_gets_zero_allocation_and_blocks_paper_entry() {
+        let state = PortfolioState {
+            allocations: vec![],
+            cash_reserve_fraction: 1.0,
+            total_allocated: 0.0,
+            frozen: false,
+            freeze_reasons: vec![],
+        };
+        let decision = apply_paper_portfolio_allocation(
+            paper_decision(), &state, "mean_reversion_range", 10.0,
+        );
+        assert_eq!(decision.action, EntryAction::Reject);
+        assert_eq!(decision.estimated_position_sol, 0.0);
+        assert!(decision.reasons.contains(&"paper_portfolio_allocation_missing_or_blocked"));
+    }
+
+    #[test]
+    fn paper_allocation_caps_position_at_family_equity_weight() {
+        let state = PortfolioState {
+            allocations: vec![crate::portfolio_allocator::StrategyReport {
+                key: "selective_launch".to_string(),
+                gates_passed: true,
+                decision: crate::portfolio_allocator::AllocationDecision::Allow { fraction: 0.12 },
+                weight: 0.12,
+                stressed_lcb_95: Some(0.001),
+                profit_factor: Some(1.5),
+                trades: 300,
+                regime: MarketRegime::Expansion,
+                reasons: vec![],
+            }],
+            cash_reserve_fraction: 0.88,
+            total_allocated: 0.12,
+            frozen: false,
+            freeze_reasons: vec![],
+        };
+        let decision = apply_paper_portfolio_allocation(
+            paper_decision(), &state, "selective_launch", 1.0,
+        );
+        assert_eq!(decision.action, EntryAction::EnterPaper);
+        assert!((decision.estimated_position_sol - 0.12).abs() < 1e-12);
+        assert!(decision.reasons.contains(&"paper_portfolio_allocation_applied"));
+    }
+
+    #[test]
+    fn frozen_portfolio_and_invalid_equity_fail_closed() {
+        let state = PortfolioState {
+            allocations: vec![],
+            cash_reserve_fraction: 1.0,
+            total_allocated: 0.0,
+            frozen: true,
+            freeze_reasons: vec!["provider_disagreement"],
+        };
+        let frozen = apply_paper_portfolio_allocation(
+            paper_decision(), &state, "selective_launch", 10.0,
+        );
+        assert_eq!(frozen.action, EntryAction::Reject);
+        let invalid_equity = apply_paper_portfolio_allocation(
+            paper_decision(), &state, "selective_launch", f64::NAN,
+        );
+        assert_eq!(invalid_equity.action, EntryAction::Reject);
     }
 
     #[test]
