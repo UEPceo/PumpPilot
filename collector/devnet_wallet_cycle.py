@@ -1,10 +1,10 @@
-"""Devnet-only wallet round-trip using Solana's Proof-of-Work faucet.
+"""Devnet-only wallet round-trip funded manually from Phantom.
 
-A dedicated Devnet fee-payer keypair is supplied as a GitHub Actions secret.
-The key is never printed or persisted in the repository. The public Devnet RPC
-is used for all chain traffic; no provider credentials or Mainnet endpoint are
-accepted. The PoW faucet sends its reward to the fee payer, which then signs a
-small System Program transfer to a fresh receiver keypair.
+A fresh fee-payer keypair is generated inside the GitHub Actions runner.
+Only its public address is printed. The private key remains in process memory
+and is discarded when the job ends. The workflow waits for a small Devnet SOL
+transfer from the user, then signs a 1,000-lamport System Program transfer to
+a second ephemeral receiver and verifies the confirmed balance delta.
 """
 from __future__ import annotations
 
@@ -13,10 +13,7 @@ import asyncio
 import base64
 import json
 import os
-import subprocess
-import tempfile
 import time
-from pathlib import Path
 from typing import Any
 
 import aiohttp
@@ -28,33 +25,13 @@ from solders.transaction import Transaction
 DEVNET_RPC_URL = "https://api.devnet.solana.com"
 DEVNET_GENESIS_HASH = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
 LAMPORTS_PER_SOL = 1_000_000_000
-POW_REWARD_LAMPORTS = 20_000_000
-MIN_INITIAL_FEE_PAYER_LAMPORTS = 100_000
+MIN_FUNDING_LAMPORTS = 2_000_000  # 0.002 Devnet SOL; user should send 0.01.
 TRANSFER_LAMPORTS = 1_000
-MAX_WAIT_SECONDS = 90
+MAX_WAIT_SECONDS = 1_200
 
 
 class DevnetCycleError(RuntimeError):
     pass
-
-
-EXPECTED_FEE_PAYER_PUBKEY = "6tdpXFYyeNCjNhrpkPZkYhGupU6uSiDAJigZRhiSG4tk"\n\n\ndef load_fee_payer_secret(value: str | None = None) -> Keypair:
-    encoded = (value if value is not None else os.getenv("DEVNET_POW_FEE_PAYER_KEYPAIR", "")).strip()
-    if not encoded:
-        raise DevnetCycleError(
-            "devnet_pow_fee_payer_secret_required: configure DEVNET_POW_FEE_PAYER_KEYPAIR "
-            "as base64-encoded Solana keypair JSON for a dedicated Devnet-only wallet"
-        )
-    try:
-        raw = base64.b64decode(encoded, validate=True)
-        secret_array = json.loads(raw.decode("utf-8"))
-        if not isinstance(secret_array, list) or len(secret_array) != 64:
-            raise ValueError("invalid keypair array")
-        keypair = Keypair.from_bytes(bytes(secret_array))\n        if str(keypair.pubkey()) != EXPECTED_FEE_PAYER_PUBKEY:\n            raise DevnetCycleError("devnet_pow_fee_payer_pubkey_mismatch")\n        return keypair
-    except DevnetCycleError:
-        raise
-    except Exception as exc:
-        raise DevnetCycleError("devnet_pow_fee_payer_secret_invalid") from exc
 
 
 class SolanaDevnetRpc:
@@ -79,6 +56,30 @@ class SolanaDevnetRpc:
         return payload["result"]
 
 
+def _publish_funding_address(address: str) -> None:
+    message = (
+        "## PumpPilot Devnet test wallet\n\n"
+        f"**Network:** Solana Devnet (not Mainnet)\n\n"
+        f"**Address:** `{address}`\n\n"
+        "**Action:** In Phantom, switch to Devnet and send **0.01 Devnet SOL** "
+        "to this address within 20 minutes. The workflow will continue automatically.\n\n"
+        "The private key is generated only in this runner process, is never printed "
+        "or uploaded, and is discarded when the job ends."
+    )
+    summary_path = os.getenv("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        with open(summary_path, "a", encoding="utf-8") as summary:
+            summary.write(message + "\n")
+    print(json.dumps({
+        "status": "awaiting_devnet_funding",
+        "cluster": "devnet",
+        "address": address,
+        "minimum_lamports": MIN_FUNDING_LAMPORTS,
+        "recommended_amount_sol": 0.01,
+        "expires_in_seconds": MAX_WAIT_SECONDS,
+    }), flush=True)
+
+
 async def _wait_balance(rpc: SolanaDevnetRpc, address: str, minimum: int) -> int:
     deadline = time.monotonic() + MAX_WAIT_SECONDS
     while time.monotonic() < deadline:
@@ -86,12 +87,12 @@ async def _wait_balance(rpc: SolanaDevnetRpc, address: str, minimum: int) -> int
         balance = int(result["value"])
         if balance >= minimum:
             return balance
-        await asyncio.sleep(2)
-    raise DevnetCycleError("devnet_pow_reward_balance_timeout")
+        await asyncio.sleep(5)
+    raise DevnetCycleError("devnet_funding_timeout_send_0_01_devnet_sol_and_rerun")
 
 
 async def _confirm(rpc: SolanaDevnetRpc, signature: str) -> dict:
-    deadline = time.monotonic() + MAX_WAIT_SECONDS
+    deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
         result = await rpc.call(
             "getSignatureStatuses",
@@ -107,53 +108,21 @@ async def _confirm(rpc: SolanaDevnetRpc, signature: str) -> dict:
     raise DevnetCycleError("devnet_confirmation_timeout")
 
 
-def _run_pow_faucet(payer: Keypair) -> None:
-    with tempfile.TemporaryDirectory(prefix="pumppilot-devnet-") as temp_dir:
-        keypair_path = Path(temp_dir) / "fee-payer.json"
-        keypair_path.write_text(json.dumps(list(bytes(payer))), encoding="utf-8")
-        keypair_path.chmod(0o600)
-        command = [
-            "devnet-pow", "-u", "dev", "-k", str(keypair_path),
-            "mine", "-d", "3", "--reward", "0.02", "--no-infer",
-            "-t", str(POW_REWARD_LAMPORTS),
-        ]
-        try:
-            completed = subprocess.run(
-                command, check=False, capture_output=True, text=True, timeout=600
-            )
-        except FileNotFoundError as exc:
-            raise DevnetCycleError("devnet_pow_cli_not_installed") from exc
-        except subprocess.TimeoutExpired as exc:
-            raise DevnetCycleError("devnet_pow_mining_timeout") from exc
-        # Never forward stdout/stderr: CLI output is not needed and may contain
-        # addresses or provider diagnostics. Key material is not printed by CLI.
-        if completed.returncode != 0:
-            raise DevnetCycleError("devnet_pow_mining_failed_check_faucet_balance_and_fee_payer_seed")
-
-
 async def run_devnet_wallet_cycle() -> dict:
-    payer = load_fee_payer_secret()
+    # Both keypairs are ephemeral. No private-key file, artifact, or secret is created.
+    payer = Keypair()
     receiver = Keypair()
     payer_address = str(payer.pubkey())
     receiver_address = str(receiver.pubkey())
-    timeout = aiohttp.ClientTimeout(total=20)
+    timeout = aiohttp.ClientTimeout(total=25)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         rpc = SolanaDevnetRpc(session)
         genesis = await rpc.call("getGenesisHash", [])
         if genesis != DEVNET_GENESIS_HASH:
             raise DevnetCycleError("devnet_genesis_hash_mismatch")
-        initial_balance = int((await rpc.call(
-            "getBalance", [payer_address, {"commitment": "confirmed"}]
-        ))["value"])
-        if initial_balance < MIN_INITIAL_FEE_PAYER_LAMPORTS:
-            raise DevnetCycleError(
-                "devnet_pow_fee_payer_needs_seed_lamports_5000: fund this dedicated Devnet test wallet once"
-            )
 
-        _run_pow_faucet(payer)
-        funded_balance = await _wait_balance(
-            rpc, payer_address, initial_balance + POW_REWARD_LAMPORTS - 1_000_000
-        )
+        _publish_funding_address(payer_address)
+        funded_balance = await _wait_balance(rpc, payer_address, MIN_FUNDING_LAMPORTS)
         before_receiver = int((await rpc.call(
             "getBalance", [receiver_address, {"commitment": "confirmed"}]
         ))["value"])
@@ -181,24 +150,22 @@ async def run_devnet_wallet_cycle() -> dict:
             raise DevnetCycleError("devnet_receiver_balance_delta_mismatch")
         return {
             "cluster": "devnet",
-            "fee_payer_is_dedicated_test_wallet": True,
-            "receiver_keypair_generated_ephemerally": True,
             "payer": payer_address,
             "receiver": receiver_address,
-            "pow_reward_lamports": POW_REWARD_LAMPORTS,
-            "payer_balance_after_pow_lamports": funded_balance,
+            "payer_balance_before_transfer_lamports": funded_balance,
             "transfer_signature": signature,
             "transfer_lamports": TRANSFER_LAMPORTS,
             "receiver_balance_delta_lamports": after_receiver - before_receiver,
             "confirmation": confirmation.get("confirmationStatus"),
             "signed_and_broadcast": True,
             "mainnet_access": False,
+            "private_keys_persisted": False,
         }
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run an explicit Solana Devnet PoW faucet and transfer smoke test")
-    parser.add_argument("--run-devnet", action="store_true", help="explicitly request Devnet PoW and transfer")
+    parser = argparse.ArgumentParser(description="Run an explicit Solana Devnet wallet-cycle smoke test")
+    parser.add_argument("--run-devnet", action="store_true", help="explicitly request a Devnet wallet cycle")
     args = parser.parse_args()
     if not args.run_devnet or os.getenv("PUMPPILOT_ALLOW_DEVNET_WALLET_TEST") != "1":
         parser.error("requires --run-devnet and PUMPPILOT_ALLOW_DEVNET_WALLET_TEST=1")
@@ -206,9 +173,9 @@ def main() -> int:
         result = asyncio.run(run_devnet_wallet_cycle())
     except Exception as exc:
         safe_error = exc.args[0] if isinstance(exc, DevnetCycleError) and exc.args else type(exc).__name__
-        print(json.dumps({"status": "failed", "error": safe_error}))
+        print(json.dumps({"status": "failed", "error": safe_error}), flush=True)
         return 1
-    print(json.dumps({"status": "success", **result}, sort_keys=True))
+    print(json.dumps({"status": "success", **result}, sort_keys=True), flush=True)
     return 0
 
 
