@@ -347,6 +347,21 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                           NULL,'FreezeAuthority111111111111111111111111111',1000000,6,TRUE,82,FALSE)""",
                 [(mint, provider_a, 100, now), (mint, provider_b, 101, now)],
             )
+            holder_accounts = [
+                {"token_account": "LargestTokenAccount111111111111111111111111",
+                 "owner": "HolderWallet11111111111111111111111111111",
+                 "amount_raw": "250000"}
+            ]
+            await conn.executemany(
+                """INSERT INTO collector_holder_sample_observations
+                   (mint,provider_id,slot,observed_at,owner_program,supply_raw,
+                    account_count,top10_account_balance_pct,mapped_owner_count,
+                    mapped_account_count,owner_mapping_coverage_pct,accounts)
+                   VALUES($1,$2,$3,$4,'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+                          1000000,1,25.0,1,1,100.0,$5::jsonb)""",
+                [(mint, provider_a, 100, now, __import__("json").dumps(holder_accounts)),
+                 (mint, provider_b, 101, now, __import__("json").dumps(holder_accounts))],
+            )
 
         path = f"/internal/v1/market/{mint}/strategy-input-evidence"
         denied = await self.client.get(path)
@@ -366,6 +381,13 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(authority["data"]["provider_agreement_count"], 2)
         self.assertEqual(authority["data"]["freeze_authority"], "FreezeAuthority111111111111111111111111111")
         self.assertIsNone(authority["data"]["top10_holder_pct"])
+        self.assertEqual(authority["data"]["top10_account_balance_pct"], "25.0000")
+        self.assertEqual(authority["data"]["holder_sample"]["provider_agreement_count"], 2)
+        self.assertEqual(authority["data"]["holder_sample"]["mapped_owner_count"], 1)
+        self.assertEqual(
+            authority["data"]["holder_sample"]["sample_scope"],
+            "top_20_token_accounts_only_not_complete_holder_distribution",
+        )
         self.assertEqual(snapshot["liquidity_semantics"], "displayed_market_liquidity_not_executable_depth")
         self.assertEqual(payload["components"]["onchain_graph"]["status"], "partial")
         graph = payload["components"]["onchain_graph"]["data"]
