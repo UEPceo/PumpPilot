@@ -7,8 +7,8 @@ use crate::paper_ledger_client::PaperLedgerClient;
 use crate::strategy::{evaluate_entry, EntryAction, StrategyDecision, StrategyInput};
 use crate::indicator_intelligence::{analyze as analyze_indicators, AdaptiveIndicatorLearner};
 use crate::portfolio_allocator::{
-    allocate_portfolio, paper_allocation_fraction, AllocationContext, PortfolioState,
-    StrategyInput as PortfolioStrategyInput,
+    allocate_portfolio, paper_allocation_fraction, strategy_policy, AllocationContext,
+    PortfolioState, StrategyInput as PortfolioStrategyInput, MIN_CASH_RESERVE,
 };
 use std::collections::HashMap;
 
@@ -27,8 +27,7 @@ pub fn allocate_paper_portfolio(
 
 /// Apply the allocator's equity fraction at the PAPER strategy boundary.
 /// A missing family, failed gate, frozen portfolio, invalid equity, or invalid
-/// requested size blocks the candidate; this helper has no LIVE execution path.
-pub fn apply_paper_portfolio_allocation(
+/// requested size blocks the candidate; this pub fn apply_paper_portfolio_allocation(
     mut decision: StrategyDecision,
     portfolio: &PortfolioState,
     family_key: &str,
@@ -38,8 +37,27 @@ pub fn apply_paper_portfolio_allocation(
         return decision;
     }
 
+    let report = portfolio.allocations.iter().find(|item| item.key == family_key);
+    let policy = strategy_policy(family_key);
     let weight = paper_allocation_fraction(portfolio, family_key);
-    if portfolio.frozen || !paper_equity_sol.is_finite() || paper_equity_sol <= 0.0
+    let report_authorized = report.map(|item| {
+        item.gates_passed
+            && matches!(item.decision,
+                crate::portfolio_allocator::AllocationDecision::Allow { fraction }
+                if fraction.is_finite() && fraction > 0.0
+                    && (fraction - item.weight).abs() <= 1e-12)
+    }).unwrap_or(false);
+    let book_valid = portfolio.cash_reserve_fraction.is_finite()
+        && portfolio.cash_reserve_fraction >= MIN_CASH_RESERVE
+        && portfolio.total_allocated.is_finite()
+        && portfolio.total_allocated >= 0.0
+        && portfolio.total_allocated <= 1.0 - MIN_CASH_RESERVE + 1e-12
+        && (portfolio.cash_reserve_fraction + portfolio.total_allocated - 1.0).abs() <= 1e-9
+        && portfolio.freeze_reasons.is_empty();
+    let policy_valid = policy.map(|item| weight <= item.max_weight + 1e-12).unwrap_or(false);
+
+    if portfolio.frozen || !book_valid || !report_authorized || !policy_valid
+        || !paper_equity_sol.is_finite() || paper_equity_sol <= 0.0
         || !weight.is_finite() || weight <= 0.0
         || !decision.estimated_position_sol.is_finite() || decision.estimated_position_sol <= 0.0
     {
