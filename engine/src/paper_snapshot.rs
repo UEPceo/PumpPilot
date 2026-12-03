@@ -216,6 +216,9 @@ pub fn parse_ohlcv_history(input: &str) -> Result<OhlcvHistory, String> {
     }) {
         return Err("invalid_ohlcv_provider_ids".into());
     }
+    let expected_provider = if providers.len() == 1 {
+        match &providers[0] { Value::String(name) => Some(name.as_str()), _ => None }
+    } else { None };
     let pair_address = optional_string(root, "pair_address")?;
     let reason = optional_string(root, "reason")?;
     let latest_age_seconds = optional_number(root, "latest_age_seconds")?;
@@ -227,6 +230,9 @@ pub fn parse_ohlcv_history(input: &str) -> Result<OhlcvHistory, String> {
         let candle_provider = string(row, "provider")?;
         if candle_provider.trim().is_empty() || candle_provider.len() > 128 {
             return Err("invalid_ohlcv_candle_provider".into());
+        }
+        if expected_provider.map(|expected| expected != candle_provider).unwrap_or(true) {
+            return Err("ohlcv_candle_provider_set_mismatch".into());
         }
         let timestamp = number(row, "opened_at_ms")?;
         if timestamp <= 0.0 || timestamp.fract() != 0.0 || timestamp > u64::MAX as f64 {
