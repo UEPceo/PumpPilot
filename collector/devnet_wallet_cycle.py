@@ -51,6 +51,8 @@ EXPECTED_FEE_PAYER_PUBKEY = "6tdpXFYyeNCjNhrpkPZkYhGupU6uSiDAJigZRhiSG4tk"\n\n\n
         if not isinstance(secret_array, list) or len(secret_array) != 64:
             raise ValueError("invalid keypair array")
         keypair = Keypair.from_bytes(bytes(secret_array))\n        if str(keypair.pubkey()) != EXPECTED_FEE_PAYER_PUBKEY:\n            raise DevnetCycleError("devnet_pow_fee_payer_pubkey_mismatch")\n        return keypair
+    except DevnetCycleError:
+        raise
     except Exception as exc:
         raise DevnetCycleError("devnet_pow_fee_payer_secret_invalid") from exc
 
