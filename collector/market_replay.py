@@ -107,7 +107,8 @@ def build_candidates(
             baseline = snapshots[index - lookback]
             exit_snapshot = snapshots[index + holding_snapshots]
             # Only the lookback and entry snapshot are knowable at decision time.
-            entry_window = snapshots[index - lookback:index + 1]
+            entry_window_start = min(index - lookback, index - volume_lookback) if min_volume_ratio > 0 else index - lookback
+            entry_window = snapshots[entry_window_start:index + 1]
             if any((b.observed_at - a.observed_at).total_seconds() <= 0
                    or (b.observed_at - a.observed_at).total_seconds() > max_gap_seconds
                    for a, b in zip(entry_window, entry_window[1:])):
