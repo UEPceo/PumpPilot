@@ -405,7 +405,7 @@ impl PaperLedgerClient {
 
     /// Persist the actual Rust candidate decision and its immutable source envelope.
     /// This is an observation record only; it never creates a paper fill or position.
-    pub fn record_strategy_observation(
+    pub fn record_candidate_strategy_decision(
         &self, account_id: &str, mint: &str, observation_id: &str,
         decision_json: &str, evidence_json: &str, observed_at_ms: u64,
     ) -> Result<(), PaperLedgerClientError> {
