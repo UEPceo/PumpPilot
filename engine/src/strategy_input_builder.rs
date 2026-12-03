@@ -84,6 +84,8 @@ pub fn build_strategy_input(parts: StrategyInputParts, now_ms: u64)
     }
     if onchain_graph.edge_count == 0 || onchain_graph.connected_wallets == 0
         || onchain_graph.event_count == 0 || onchain_graph.evidence_count == 0
+        || onchain_graph.provider_confirmed_evidence_count == 0
+        || onchain_graph.provider_agreement_coverage_pct != Some(100.0)
         || onchain_graph.latest_event_age_ms.map(|age| age > 120_000).unwrap_or(true) {
         missing_evidence.push("fresh_evidence_backed_onchain_graph");
     }
@@ -163,7 +165,9 @@ mod tests {
             }),
             onchain_graph: Some(OnchainGraphEvidence {
                 edge_count: 2, connected_wallets: 2, event_count: 4,
-                evidence_count: 4, relation_types: 2, latest_event_age_ms: Some(120_001),
+                evidence_count: 4, provider_confirmed_evidence_count: 4,
+                provider_agreement_coverage_pct: Some(100.0),
+                relation_types: 2, latest_event_age_ms: Some(120_001),
             }),
             behaviour: Some(LaunchBehaviour {
                 age_seconds: 90, feed_gap_detected: false, creator_prior_launches_60m: None,
@@ -189,7 +193,7 @@ mod tests {
             }),
             strategy_cohort: None,
         };
-        let built = build_strategy_input(parts, 10_000).unwrap();
+        let built = build_strategy_input(parts.clone(), 10_000).unwrap();
         assert!(built.missing_evidence.contains(&"fresh_evidence_backed_onchain_graph"));
         assert!(built.missing_evidence.contains(&"complete_launch_behaviour_evidence"));
         assert!(built.missing_evidence.contains(&"complete_token_control_ownership_and_exit_risk"));
@@ -199,5 +203,13 @@ mod tests {
         assert_eq!(decision.action, EntryAction::Watch);
         assert_eq!(decision.estimated_position_sol, 0.0);
         assert_eq!(decision.stages_passed, 0);
+
+        let mut single_provider = parts;
+        let graph = single_provider.onchain_graph.as_mut().unwrap();
+        graph.provider_confirmed_evidence_count = 0;
+        graph.provider_agreement_coverage_pct = Some(0.0);
+        let single_provider = build_strategy_input(single_provider, 10_000).unwrap();
+        assert!(single_provider.missing_evidence.contains(&"fresh_evidence_backed_onchain_graph"));
+        assert_eq!(single_provider.evaluate().action, EntryAction::Watch);
     }
 }
