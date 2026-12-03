@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS collector_jupiter_route_quotes (
   sell_fee_bps NUMERIC(10,4),
   sell_fee_mint TEXT,
   sell_platform_fee JSONB,
-  round_trip_net_return_pct NUMERIC(20,10) NOT NULL,
+  round_trip_route_return_pct NUMERIC(20,10) NOT NULL,
   quote_only BOOLEAN NOT NULL DEFAULT TRUE CHECK (quote_only),
   transaction_built BOOLEAN NOT NULL DEFAULT FALSE CHECK (NOT transaction_built),
   simulated BOOLEAN NOT NULL DEFAULT FALSE CHECK (NOT simulated),
