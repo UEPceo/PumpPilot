@@ -657,6 +657,19 @@ async def consume_provider(
 
 
 
+async def drain_decode_queue(queue: asyncio.Queue, timeout_seconds: float) -> bool:
+    """Wait for already-persisted notifications to finish decoding before shutdown."""
+    if timeout_seconds <= 0:
+        return queue.empty()
+    try:
+        await asyncio.wait_for(queue.join(), timeout=timeout_seconds)
+    except asyncio.TimeoutError:
+        LOG.warning("decode queue drain timed out remaining=%s", queue.qsize())
+        return False
+    LOG.info("decode queue drained remaining=%s", queue.qsize())
+    return True
+
+
 async def decode_worker(
     pool: asyncpg.Pool, session: aiohttp.ClientSession,
     queue: asyncio.Queue, semaphore: asyncio.Semaphore, registry: dict,
@@ -699,8 +712,11 @@ async def main() -> None:
     decode_queue = asyncio.Queue(maxsize=MAX_PENDING_DECODE)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         provider_map = {p.provider_id: p for p in providers}
-        tasks = [asyncio.create_task(consume_provider(pool, p, registry, session, decode_queue))
-                 for p in providers]
+        consumer_tasks = [
+            asyncio.create_task(consume_provider(pool, p, registry, session, decode_queue))
+            for p in providers
+        ]
+        tasks = list(consumer_tasks)
         tasks.extend(
             asyncio.create_task(decode_worker(pool, session, decode_queue, semaphore, registry, provider_map))
             for _ in range(MAX_HTTP_CONCURRENCY)
@@ -733,8 +749,15 @@ async def main() -> None:
             else:
                 await asyncio.gather(*tasks)
         finally:
-            for task in tasks:
+            # Stop intake first. Keep decoder workers alive long enough to finish
+            # notifications already persisted and queued, bounded by the grace period.
+            for task in consumer_tasks:
                 task.cancel()
+            await asyncio.gather(*consumer_tasks, return_exceptions=True)
+            await drain_decode_queue(decode_queue, SHUTDOWN_GRACE_SECONDS)
+            for task in tasks:
+                if task not in consumer_tasks:
+                    task.cancel()
             done, pending = await asyncio.wait(tasks, timeout=SHUTDOWN_GRACE_SECONDS)
             if pending:
                 LOG.error("collector shutdown grace expired pending_tasks=%s; cancelling again",

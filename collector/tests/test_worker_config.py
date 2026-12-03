@@ -1,7 +1,8 @@
+import asyncio
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from collector.worker import is_slot_regression, load_providers, fetch_transaction, Provider
+from collector.worker import is_slot_regression, load_providers, fetch_transaction, Provider, drain_decode_queue
 
 
 class FakeResponse:
@@ -123,6 +124,29 @@ class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(result["slot"], 456)
         self.assertEqual(len(session.requests), 2)
+
+
+
+class DecodeQueueShutdownTests(unittest.IsolatedAsyncioTestCase):
+    async def test_drain_waits_for_queued_decode_work(self):
+        queue = asyncio.Queue()
+        queue.put_nowait("notification")
+
+        async def worker():
+            item = await queue.get()
+            queue.task_done()
+
+        task = asyncio.create_task(worker())
+        self.assertTrue(await drain_decode_queue(queue, 0.5))
+        await task
+        self.assertEqual(queue.qsize(), 0)
+
+    async def test_drain_is_bounded_and_reports_remaining_work(self):
+        queue = asyncio.Queue()
+        queue.put_nowait("notification")
+        from collector.worker import drain_decode_queue
+        self.assertFalse(await drain_decode_queue(queue, 0.01))
+        self.assertEqual(queue.qsize(), 1)
 
 
 if __name__ == "__main__":
