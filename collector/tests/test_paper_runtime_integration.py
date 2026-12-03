@@ -180,6 +180,32 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 "launch-signature-" + mint, b58encode(bytes([4] * 32)), mint, provider, now,
             )
             await conn.execute(
+                """INSERT INTO wallet_graph_nodes
+                   (entity_id,entity_kind,first_seen_at,last_seen_at)
+                   VALUES($1,'token',$2,$2),($3,'wallet',$2,$2)""",
+                mint, now, wallet,
+            )
+            edge_id = await conn.fetchval(
+                """INSERT INTO wallet_graph_edges
+                   (from_entity_id,to_entity_id,relation,first_seen_at,last_seen_at,event_count,confidence)
+                   VALUES($1,$2,'bought',$3,$3,1,0.9) RETURNING id""",
+                mint, wallet, now,
+            )
+            await conn.execute(
+                """INSERT INTO wallet_graph_evidence
+                   (edge_id,provider_id,signature,slot,event_index,observed_at,confidence)
+                   VALUES($1,$2,$3,100,0,$4,0.9)""",
+                edge_id, provider_a, signature, now,
+            )
+            await conn.executemany(
+                """INSERT INTO collector_decoded_event_sources
+                   (signature,slot,event_index,program_id,provider_id,instruction_name,
+                    relation,actor_wallet,mint,decoder_version,observed_at,account_map)
+                   VALUES($1,100,0,$2,$3,'buy','bought',$4,$5,'test-decoder',$6,'{}'::jsonb)""",
+                [(signature, program, provider_a, wallet, mint, now),
+                 (signature, program, provider_b, wallet, mint, now)],
+            )
+            await conn.execute(
                 """INSERT INTO collector_market_snapshots
                    (token_mint,pair_address,target_is_base,price_usd,liquidity_usd,
                     observed_at,raw_payload)
@@ -245,8 +271,20 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         mint = b58encode(uuid.uuid4().bytes * 2)
         creator = b58encode(uuid.uuid4().bytes * 2)
         pair = b58encode(uuid.uuid4().bytes * 2)
+        wallet = b58encode(uuid.uuid4().bytes * 2)
+        provider_a = f"strategy-evidence-a-{uuid.uuid4().hex}"
+        provider_b = f"strategy-evidence-b-{uuid.uuid4().hex}"
+        signature = f"strategy-evidence-sig-{uuid.uuid4().hex}"
+        program = "Pump111111111111111111111111111111111111"
         now = await self.pool.fetchval("SELECT now()")
         async with self.pool.acquire() as conn:
+            for provider in (provider_a, provider_b):
+                await conn.execute(
+                    """INSERT INTO collector_feeds
+                       (provider_id,endpoint_label,enabled,connected,integrity_blocked,last_heartbeat_at)
+                       VALUES($1,$2,TRUE,TRUE,FALSE,now())""",
+                    provider, provider,
+                )
             await conn.execute(
                 """INSERT INTO token_launches
                    (mint,creator,created_slot,created_at,program_id,decoder_version,completeness)
@@ -275,7 +313,10 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(snapshot["mint_authority_active"])
         self.assertIsNone(snapshot["freeze_authority_active"])
         self.assertEqual(snapshot["liquidity_semantics"], "displayed_market_liquidity_not_executable_depth")
-        self.assertEqual(payload["components"]["onchain_graph"]["status"], "missing")
+        self.assertEqual(payload["components"]["onchain_graph"]["status"], "partial")
+        graph = payload["components"]["onchain_graph"]["data"]
+        self.assertEqual(graph["provider_confirmed_evidence_count"], 1)
+        self.assertEqual(graph["provider_agreement_coverage_pct"], 100.0)
         self.assertEqual(payload["components"]["execution_readiness"]["status"], "missing")
         self.assertEqual(payload["components"]["account_risk_snapshot"]["status"], "missing")
         self.assertEqual(payload["decision"], "WATCH_ONLY_UNTIL_ALL_TYPED_COMPONENTS_AND_PROVENANCE_VALIDATE")
