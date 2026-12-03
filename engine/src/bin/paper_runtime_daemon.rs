@@ -138,6 +138,15 @@ fn candidate_objects(body: &str) -> Result<Vec<&str>, String> {
     Err("candidate_queue_unterminated_array".into())
 }
 
+fn incomplete_strategy_decision_json(missing: &[&'static str]) -> String {
+    let reasons = missing.iter().map(|name| format!("\"{}\"", name))
+        .collect::<Vec<_>>().join(",");
+    format!(
+        "{{\"action\":\"Watch\",\"score\":0,\"research_mode\":false,\"stages_passed\":0,\"stages_total\":7,\"reasons\":[{}]}}",
+        reasons
+    )
+}
+
 fn process_candidate_preselection(
     client: &PaperLedgerClient, account_id: &str, runtime: &AdaptiveNetEdgeRuntime,
 ) -> Result<usize, String> {
@@ -241,10 +250,7 @@ fn process_candidate_preselection(
                     .collect::<Vec<_>>().join(",");
                 (
                     format!("{{\"status\":\"incomplete\",\"missing_components\":[{}]}}", missing_json),
-                    format!(
-                        "{{\"action\":\"Watch\",\"score\":0,\"research_mode\":false,\"stages_passed\":0,\"stages_total\":7,\"reasons\":[{}]}}",
-                        missing_json
-                    ),
+                    incomplete_strategy_decision_json(&missing),
                 )
             }
             Err(error) => return Err(format!("strategy_input_adapter_rejected:{error:?}")),
@@ -457,6 +463,20 @@ fn persist_and_apply_market_directives(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn incomplete_strategy_decision_preserves_every_component_blocker() {
+        let json = incomplete_strategy_decision_json(&[
+            "account_risk_snapshot",
+            "incomplete_launch_behaviour_fields",
+            "incomplete_token_control_ownership_or_exit_risk_fields",
+        ]);
+        assert!(json.contains("\"account_risk_snapshot\""));
+        assert!(json.contains("\"incomplete_launch_behaviour_fields\""));
+        assert!(json.contains("\"incomplete_token_control_ownership_or_exit_risk_fields\""));
+        assert!(json.contains("\"action\":\"Watch\""));
+        assert!(json.contains("\"score\":0"));
+    }
 
     #[test]
     fn candidate_queue_parser_extracts_objects_with_nested_evidence() {
