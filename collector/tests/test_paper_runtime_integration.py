@@ -406,6 +406,21 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ohlcv["data"]["provider_consistent"])
         self.assertEqual(ohlcv["data"]["candles"][0]["provider"], provider_a)
         self.assertIsInstance(ohlcv["data"]["candles"][0]["fetched_at_ms"], int)
+
+        # Stale candle provenance must downgrade OHLCV to partial rather than
+        # make the whole StrategyInput evidence envelope undecodable in Rust.
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE collector_ohlcv_candles
+                   SET fetched_at=now()-interval '3 minutes'
+                   WHERE token_mint=$1 AND timeframe_seconds=60""",
+                mint,
+            )
+        stale_response = await self.client.get(path, headers=self.signed_headers("GET", path))
+        self.assertEqual(stale_response.status, 200)
+        stale_payload = await stale_response.json()
+        self.assertEqual(stale_payload["components"]["ohlcv_history"]["status"], "partial")
+        self.assertEqual(stale_payload["components"]["ohlcv_history"]["missing_reason"], "stale_candle_provider_provenance")
         self.assertEqual(payload["components"]["execution_readiness"]["status"], "missing")
         account_risk = payload["components"]["account_risk_snapshot"]
         self.assertEqual(account_risk["status"], "partial")
