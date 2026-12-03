@@ -2158,7 +2158,14 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         )
         feed_rows = await conn.fetch(
             """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
-               FROM collector_feeds WHERE enabled=TRUE ORDER BY provider_id"""
+               FROM collector_feeds
+               WHERE enabled=TRUE
+                 AND provider_id IN (
+                   SELECT DISTINCT provider_id FROM collector_decoded_event_sources
+                   WHERE mint=$1
+                 )
+               ORDER BY provider_id""",
+            mint,
         )
         launch_flow = await conn.fetchrow(
             """SELECT
