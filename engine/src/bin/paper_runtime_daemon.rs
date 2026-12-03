@@ -526,7 +526,7 @@ mod tests {
 
     #[test]
     fn candidate_queue_parser_extracts_objects_with_nested_evidence() {
-        let body = r#"{"entry_authorization_supported":false,"candidates":[{"mint":"11111111111111111111111111111111","state":"awaiting_engine_input","preselection_score":80,"readiness_evidence":{"nested":{"x":1}},"strategy_input_ready":false,"entry_authorized":false,"last_seen_at_ms":123},{"mint":"So11111111111111111111111111111111111111112","state":"blocked","preselection_score":10,"strategy_input_ready":false,"entry_authorized":false,"last_seen_at_ms":456}]}"#;
+        let body = r#"{"entry_gate_supported":false,"candidates":[{"mint":"11111111111111111111111111111111","state":"awaiting_engine_input","preselection_score":80,"readiness_evidence":{"nested":{"x":1}},"strategy_input_ready":false,"entry_authorized":false,"last_seen_at_ms":123},{"mint":"So11111111111111111111111111111111111111112","state":"blocked","preselection_score":10,"strategy_input_ready":false,"entry_authorized":false,"last_seen_at_ms":456}]}"#;
         let objects = candidate_objects(body).unwrap();
         assert_eq!(objects.len(), 2);
         assert_eq!(json_field(objects[0], "mint"), Some("11111111111111111111111111111111"));
