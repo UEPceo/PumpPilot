@@ -183,6 +183,11 @@ fn require_fresh_strategy_candles(history: &OhlcvHistory) -> Result<Vec<Candle>,
     if history.candles.len() < 35 {
         return Err("strategy_input_ohlcv_insufficient_closed_candles".into());
     }
+    if history.candles.windows(2).any(|pair| {
+        pair[1].0 <= pair[0].0 || pair[1].0 - pair[0].0 != 60_000
+    }) {
+        return Err("strategy_input_ohlcv_candle_gap_or_order_error".into());
+    }
     let candles: Vec<Candle> = history.candles.iter().map(|(_, candle)| *candle).collect();
     if candles.iter().any(|candle| !candle.is_valid()) {
         return Err("strategy_input_ohlcv_contains_invalid_candle".into());
@@ -1090,6 +1095,23 @@ mod tests {
             latest_age_seconds: Some(180.0), candles: fresh.candles.clone(),
         };
         assert!(require_fresh_strategy_candles(&stale).unwrap_err().contains("not_fresh"));
+    }
+
+    #[test] fn persisted_strategy_candles_reject_gaps_even_if_marked_fresh() {
+        let candles = (0..35).map(|i| (
+            i * 60_000,
+            Candle { open: 1.0, high: 1.1, low: 0.9, close: 1.0, volume: 10.0 }
+        )).collect::<Vec<_>>();
+        let mut candles = candles;
+        candles[18].0 += 60_000;
+        let history = OhlcvHistory {
+            pair_address: Some("pair".into()), fresh: true, reason: None,
+            latest_age_seconds: Some(20.0), candles,
+        };
+        assert_eq!(
+            require_fresh_strategy_candles(&history).unwrap_err(),
+            "strategy_input_ohlcv_candle_gap_or_order_error"
+        );
     }
 
     #[test] fn persisted_strategy_candles_reject_invalid_ohlcv() {
