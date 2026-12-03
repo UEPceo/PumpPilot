@@ -295,31 +295,57 @@ pub fn decode_collector_strategy_input_json(
     });
 
     let candles = if let Some(data) = component_data(components, "ohlcv_history")? {
-        if json_u64(data, "timeframe_seconds") != Some(60) {
-            return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history"));
-        }
-        let rows = data.get("candles").and_then(|v| v.as_array())
-            .ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?;
-        let mut decoded = Vec::with_capacity(rows.len());
-        let mut previous_opened_at_ms = None;
-        for row in rows {
-            let opened_at_ms = json_u64(row, "opened_at_ms")
-                .ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?;
-            if previous_opened_at_ms.is_some_and(|previous| opened_at_ms <= previous || opened_at_ms - previous != 60_000) {
+        let component_status = components.get("ohlcv_history")
+            .and_then(|v| v.get("status")).and_then(|v| v.as_str()).unwrap_or("");
+        if component_status != "available" {
+            None
+        } else {
+            if json_u64(data, "timeframe_seconds") != Some(60)
+                || data.get("provider_consistent").and_then(|v| v.as_bool()) != Some(true) {
                 return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history"));
             }
-            previous_opened_at_ms = Some(opened_at_ms);
-            let candle = crate::market::Candle {
-                open: json_f64(row, "open").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
-                high: json_f64(row, "high").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
-                low: json_f64(row, "low").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
-                close: json_f64(row, "close").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
-                volume: json_f64(row, "volume").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
-            };
-            if !candle.is_valid() { return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history")); }
-            decoded.push(candle);
+            let providers = data.get("provider_ids").and_then(|v| v.as_array())
+                .ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?;
+            if providers.len() != 1 {
+                return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history"));
+            }
+            let expected_provider = providers[0].as_str()
+                .filter(|value| !value.trim().is_empty() && value.len() <= 128)
+                .ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?;
+            let rows = data.get("candles").and_then(|v| v.as_array())
+                .ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?;
+            if rows.len() < 35 || rows.len() > 300 {
+                return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history"));
+            }
+            let mut decoded = Vec::with_capacity(rows.len());
+            let mut previous_opened_at_ms = None;
+            for row in rows {
+                if row.get("provider").and_then(|v| v.as_str()) != Some(expected_provider) {
+                    return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history"));
+                }
+                let fetched_at_ms = json_u64(row, "fetched_at_ms")
+                    .ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?;
+                if fetched_at_ms > generated_at_ms || generated_at_ms - fetched_at_ms > 120_000 {
+                    return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history"));
+                }
+                let opened_at_ms = json_u64(row, "opened_at_ms")
+                    .ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?;
+                if previous_opened_at_ms.is_some_and(|previous| opened_at_ms <= previous || opened_at_ms - previous != 60_000) {
+                    return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history"));
+                }
+                previous_opened_at_ms = Some(opened_at_ms);
+                let candle = crate::market::Candle {
+                    open: json_f64(row, "open").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
+                    high: json_f64(row, "high").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
+                    low: json_f64(row, "low").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
+                    close: json_f64(row, "close").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
+                    volume: json_f64(row, "volume").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
+                };
+                if !candle.is_valid() { return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history")); }
+                decoded.push(candle);
+            }
+            Some(decoded)
         }
-        Some(decoded)
     } else { None };
 
     let mut provenance = Vec::new();
