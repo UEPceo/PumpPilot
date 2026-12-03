@@ -564,8 +564,8 @@ mod tests {
             "token_snapshot":{"status":"partial","source":"dexscreener","observed_at_ms":9990,"field_path":"token_snapshot","data":{"age_seconds":30,"source_lag_ms":10,"liquidity_usd":"1000","volume_m5_usd":"20","mint_authority_active":null}},
             "onchain_graph":{"status":"partial","source":"wallet_graph","observed_at_ms":9990,"field_path":"onchain_graph","data":{"edge_count":3,"connected_wallets":2,"event_count":4,"evidence_count":4,"provider_confirmed_evidence_count":2,"provider_agreement_coverage_pct":50.0,"relation_types":2,"latest_event_age_ms":10}},
             "ohlcv_history":{"status":"partial","source":"collector_ohlcv_candles","observed_at_ms":9990,"field_path":"ohlcv_history","data":{"timeframe_seconds":60,"candles":[{"opened_at_ms":9990,"open":"1.0","high":"1.2","low":"0.9","close":"1.1","volume":"5"}]}},
-            "launch_behaviour":{"status":"partial","source":"launch","observed_at_ms":9990,"field_path":"launch_behaviour","data":{}},
-            "token_control_and_ownership_risk":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"token_control_and_ownership_risk","data":null},
+            "launch_behaviour":{"status":"partial","source":"launch","observed_at_ms":9990,"field_path":"launch_behaviour","data":{"created_at_ms":9000,"checkpoint":{"unique_buyers":14,"top10_holder_pct":"55","sell_depth_to_position_ratio":"2.2","sell_quote_available":true}}},
+            "token_control_and_ownership_risk":{"status":"partial","source":"mint_authority_quorum","observed_at_ms":9990,"field_path":"token_control_and_ownership_risk","data":{"mint_authority_active":false,"freeze_authority_active":false}},
             "execution_readiness":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"execution_readiness","data":null},
             "account_risk_snapshot":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"account_risk_snapshot","data":null}
           }
@@ -578,8 +578,18 @@ mod tests {
         assert!(decoded.parts.candles.is_none(), "partial OHLCV must not enter StrategyInput");
         let behaviour = decoded.parts.behaviour.expect("partial launch data is typed, not discarded");
         assert!(behaviour.feed_gap_detected, "unknown feed integrity must block review");
-        assert!(behaviour.unique_buyers_5m.is_none(), "absent buyer breadth is not defaulted");
-        assert!(decoded.parts.rugpull.is_none(), "missing control component remains absent");
+        assert_eq!(behaviour.age_seconds, 1);
+        assert_eq!(behaviour.unique_buyers_5m, Some(14));
+        assert_eq!(behaviour.top10_holder_pct, Some(55.0));
+        assert!(behaviour.organic_buyers_30s.is_none(), "absent buyer breadth is not defaulted");
+        let rugpull = decoded.parts.rugpull.expect("observed token controls are typed");
+        assert_eq!(rugpull.controls.mint_authority_active, Some(false));
+        assert_eq!(rugpull.controls.freeze_authority_active, Some(false));
+        assert!(rugpull.controls.permanent_delegate.is_none(), "unobserved Token-2022 controls remain unknown");
+        assert_eq!(rugpull.ownership.top10_holder_pct, Some(55.0));
+        assert!(rugpull.ownership.creator_sold_supply_pct_60s.is_none());
+        assert_eq!(rugpull.market.sell_quote_available, Some(true));
+        assert!(rugpull.market.liquidity_60s_ago_quote.is_none());
         assert!(decoded.parts.execution.is_none());
         assert!(decoded.parts.account.is_none());
     }
