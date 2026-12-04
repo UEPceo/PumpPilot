@@ -164,7 +164,7 @@ export function assertSimulationSlotAgreement(a, b) {
 }
 
 /**
- * Builds an unsigned exact-input WSOL buy plan only.
+ * Builds an unsigned exact-input WSOL buy or exact-raw-token sell plan.
  * Pool pair, mint program, vault mint/authority, liquidity and two-RPC state are checked.
  * It performs unsigned, signature-verification-disabled simulation on two RPCs only.
  * It does not sign, broadcast, or create a PAPER fill.
