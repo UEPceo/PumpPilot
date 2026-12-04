@@ -75,14 +75,14 @@ def _account_at(response: dict[str, Any], index: int) -> dict[str, Any]:
 
 def validate_simulated_token_deltas(*, before: dict[str, Any], simulated: dict[str, Any],
     mint: str, quote_mint: str, owner: str, leg: str, expected_input_raw: int,
-    minimum_output_raw: int) -> dict[str, int]:
+    minimum_output_raw: int, max_slot_gap: int = 2) -> dict[str, int]:
     if leg not in {"buy", "sell"} or expected_input_raw <= 0 or minimum_output_raw <= 0:
         raise LocalValidatorError("simulation_intent_invalid")
     pre_slot = before.get("context", {}).get("slot")
     post_slot = simulated.get("context", {}).get("slot")
     if (isinstance(pre_slot, bool) or not isinstance(pre_slot, int) or pre_slot <= 0
             or isinstance(post_slot, bool) or not isinstance(post_slot, int)
-            or post_slot < pre_slot or post_slot - pre_slot > 2):
+            or isinstance(max_slot_gap, bool) or not isinstance(max_slot_gap, int)\n            or max_slot_gap < 0 or post_slot < pre_slot or post_slot - pre_slot > max_slot_gap):
         raise LocalValidatorError("simulation_slot_stale")
     pre_token, token_decimals = _token_account(_account_at(before, 0), mint=mint, owner=owner)
     pre_quote, quote_decimals = _token_account(_account_at(before, 1), mint=quote_mint, owner=owner)
