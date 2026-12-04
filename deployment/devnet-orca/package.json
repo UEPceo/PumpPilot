@@ -1,0 +1,14 @@
+{
+  "name": "pumppilot-devnet-orca-planner",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node --test",
+    "plan": "node ./src/plan-swap.mjs"
+  },
+  "dependencies": {
+    "@orca-so/whirlpools": "8.0.1",
+    "@solana/kit": "5.0.0"
+  }
+}
