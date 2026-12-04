@@ -117,11 +117,21 @@ async def claim_tokens(pool: asyncpg.Pool) -> list[str]:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984209)
             rows = await conn.fetch(
-                """WITH candidates AS (
+                """WITH candidate_sources AS (
                      SELECT e.mint, max(COALESCE(e.observed_at,e.received_at)) AS last_seen
                      FROM collector_decoded_events e
                      WHERE e.relation IN ('created','bought','sold')
                      GROUP BY e.mint
+                     UNION ALL
+                     SELECT q.mint, max(q.last_seen_at) AS last_seen
+                     FROM paper_candidate_queue q
+                     WHERE q.candidate_state IN ('awaiting_evidence','awaiting_engine_input','blocked')
+                       AND q.readiness_evidence->>'reason' IS DISTINCT FROM 'quote_asset_not_candidate'
+                     GROUP BY q.mint
+                   ),
+                   candidates AS (
+                     SELECT mint,max(last_seen) AS last_seen
+                     FROM candidate_sources GROUP BY mint
                    )
                    SELECT c.mint FROM candidates c
                    LEFT JOIN collector_market_poll_state p ON p.token_mint=c.mint
