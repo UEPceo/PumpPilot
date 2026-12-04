@@ -127,11 +127,18 @@ class OrcaSwapV2GuardTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "orca_wsol_input_exceeds_devnet_cap"):
             validate_orca_swap_v2_transaction(encoded, **expected)
 
+    def test_rejects_unapproved_program_even_when_instruction_is_after_swap(self):
+        encoded, expected = _build_transaction(extra_instructions=[
+            Instruction(Pubkey.new_unique(), b"", [])
+        ])
+        with self.assertRaisesRegex(ValueError, "orca_unapproved_top_level_program"):
+            validate_orca_swap_v2_transaction(encoded, **expected)
+
     def test_rejects_additional_top_level_program(self):
         encoded, expected = _build_transaction(extra_instructions=[
             Instruction(Pubkey.from_string(SYSTEM_PROGRAM_ID), bytes(12), [])
         ])
-        with self.assertRaisesRegex(ValueError, "orca_system_instruction_not_allowed"):
+        with self.assertRaisesRegex(ValueError, "orca_system_transfer_order_or_duplicate_invalid"):
             validate_orca_swap_v2_transaction(encoded, **expected)
 
 
