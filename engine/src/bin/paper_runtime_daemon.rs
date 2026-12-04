@@ -173,6 +173,46 @@ fn incomplete_strategy_decision_json(missing: &[&'static str]) -> String {
     )
 }
 
+fn preflight_strategy_input(
+    client: &PaperLedgerClient,
+    account_id: &str,
+    book: &PaperBook,
+    runtime: &mut AdaptiveNetEdgeRuntime,
+    mint: &str,
+) -> Result<(), String> {
+    if book.risk_state().new_entries_frozen || book.risk_state().strategy_paused {
+        return Err("strategy_preflight_account_entries_frozen_or_paused".into());
+    }
+    let body = client.strategy_input_evidence(mint, account_id)
+        .map_err(|error| format!("strategy_preflight_fetch:{error}"))?;
+    let envelope = decode_collector_strategy_input_json(body.as_bytes(), mint)
+        .map_err(|error| format!("strategy_preflight_envelope:{error:?}"))?;
+    let build = adapt_collector_strategy_input(envelope, mint, now_ms())
+        .map_err(|error| format!("strategy_preflight_adapter:{error:?}"))?;
+    if !build.missing_evidence.is_empty() {
+        eprintln!(
+            "P0_STRATEGY_PREFLIGHT_REJECTED mint={} missing_evidence={:?}",
+            mint, build.missing_evidence,
+        );
+        return Err("strategy_preflight_missing_typed_evidence".into());
+    }
+    let analysis = analyze_indicators(&build.input.candles)
+        .map_err(|error| format!("strategy_preflight_indicators:{error:?}"))?;
+    let key = SetupKey { regime: analysis.regime as u8, setup: 0 };
+    let decision = runtime.evaluate_entry(&build.input, key);
+    println!(
+        "P0_STRATEGY_PREFLIGHT mint={} action={:?} estimated_position_sol={} research_mode={} decision={:?}",
+        mint, decision.action, decision.estimated_position_sol, decision.research_mode, decision,
+    );
+    if !matches!(decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch)
+        || !decision.estimated_position_sol.is_finite()
+        || decision.estimated_position_sol <= 0.0
+        || (decision.action == EntryAction::EnterPaperResearch) != decision.research_mode {
+        return Err("strategy_preflight_entry_gate_did_not_authorize".into());
+    }
+    Ok(())
+}
+
 fn process_local_validator_roundtrips(
     client: &PaperLedgerClient,
     account_id: &str,
@@ -922,6 +962,11 @@ fn run() -> Result<(), String> {
             return Err(format!("startup_edge_history_recovery_failed:{error}"));
         }
     };
+    if let Ok(mint) = env::var("PAPER_RUNTIME_PREFLIGHT_MINT") {
+        preflight_strategy_input(&client, &account_id, &book, &mut runtime, &mint)?;
+        println!("P0_STRATEGY_PREFLIGHT_APPROVED mint={}", mint);
+        return Ok(());
+    }
     println!(
         "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"ready\",\"mode\":\"paper_only\",\"restored_positions\":{},\"restored_closed_outcomes\":{},\"new_entries_frozen\":{},\"strategy_paused\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
         book.positions().len(), restored, book.risk_state().new_entries_frozen,
