@@ -6,6 +6,7 @@ quotes, net PnL, or inputs to the realized-trade learner.
 from __future__ import annotations
 
 import json
+import logging
 import math
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -16,6 +17,7 @@ ENTRY_LOOKAHEAD_SECONDS = 120
 ENDPOINT_GRACE_SECONDS = 120
 MAX_GAP_SECONDS = 120
 MIN_SAMPLES = 3
+LOG = logging.getLogger("pumppilot.shadow_outcomes")
 
 
 def _json_object(value: Any) -> dict:
@@ -107,6 +109,9 @@ async def label_matured_observations(pool, *, limit: int = 200) -> int:
     if not 1 <= limit <= 1000:
         raise ValueError("shadow_label_limit_out_of_range")
     inserted = 0
+    entry_missing = 0
+    label_attempts = 0
+    label_missing = 0
     now = datetime.now(timezone.utc)
     async with pool.acquire() as conn:
         async with conn.transaction():
@@ -166,6 +171,7 @@ async def label_matured_observations(pool, *, limit: int = 200) -> int:
                     observation["mint"], observed_at,
                 )
                 if entry is None:
+                    entry_missing += len(observation["missing_horizons"])
                     continue
                 rows = await conn.fetch(
                     """SELECT snapshot_id,pair_address,price_usd,observed_at
@@ -181,8 +187,10 @@ async def label_matured_observations(pool, *, limit: int = 200) -> int:
                 for horizon in observation["missing_horizons"]:
                     if horizon not in HORIZONS_SECONDS:
                         continue
+                    label_attempts += 1
                     label = build_shadow_label(dict(observation), snapshot_path, horizon)
                     if label is None:
+                        label_missing += 1
                         continue
                     await conn.execute(
                         """INSERT INTO paper_strategy_shadow_outcomes
@@ -207,4 +215,9 @@ async def label_matured_observations(pool, *, limit: int = 200) -> int:
                         label["decision_action"], label["decision_score"],
                     )
                     inserted += 1
+    LOG.info(
+        "shadow_labeler observations=%d entry_missing_horizons=%d label_attempts=%d "
+        "labels_rejected_for_sparse_or_invalid_path=%d inserted=%d",
+        len(observations), entry_missing, label_attempts, label_missing, inserted,
+    )
     return inserted
