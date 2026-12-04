@@ -212,8 +212,28 @@ mod tests {
 
     #[test]
     fn missing_closed_trade_cohort_is_a_missing_required_component() {
-        let missing = build_strategy_input(StrategyInputParts::default(), 10_000).unwrap_err();
-        assert_eq!(missing.last(), Some(&"strategy_cohort_evidence"));
+        let parts = StrategyInputParts {
+            snapshot: Some(crate::TokenSnapshot::default()),
+            onchain_graph: Some(OnchainGraphEvidence::default()),
+            behaviour: Some(LaunchBehaviour {
+                age_seconds: 1, feed_gap_detected: false, creator_prior_launches_60m: None,
+                creator_sold_within_60s: None, creator_bundle_supply_pct: None,
+                first_block_external_buyers: None, sniper_wallets_first_3_blocks: None,
+                organic_buyers_30s: None, unique_buyers_5m: None, top10_holder_pct: None,
+                sell_depth_to_position_ratio: None, wash_trade_suspected: None, metadata_host: None,
+            }),
+            rugpull: Some(RugpullSnapshot::default()),
+            candles: Some(Vec::new()),
+            execution: Some(valid_execution_readiness()),
+            account: Some(AccountRisk {
+                equity_sol: 10.0, risk_fraction: 0.005, stop_distance_fraction: 0.15,
+                max_position_sol: 0.25, current_exposure_sol: 0.0,
+                max_exposure_sol: 1.0, daily_loss_fraction: 0.0,
+            }),
+            strategy_cohort: None,
+        };
+        let missing = build_strategy_input(parts, 10_000).unwrap_err();
+        assert_eq!(missing, vec!["strategy_cohort_evidence"]);
     }
 
     #[test]
