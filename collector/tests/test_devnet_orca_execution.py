@@ -1,7 +1,16 @@
 import unittest
 
+from solders.hash import Hash
+from solders.instruction import Instruction
+from solders.keypair import Keypair
+from solders.message import MessageV0
+from solders.pubkey import Pubkey
+from solders.signature import Signature
+from solders.transaction import VersionedTransaction
+
 from collector.devnet_orca_execution import (
     DevnetOrcaExecutionError,
+    verify_signed_transaction_pair,
     reconcile_dual_finalized_swaps,
     reconcile_finalized_swap,
 )
@@ -21,6 +30,33 @@ def _tx(meta, signature="signature-1", slot=123):
         },
         "meta": meta,
     }
+
+
+class DevnetOrcaSignedTransactionTests(unittest.TestCase):
+    def _signed_pair(self, memo_data=b"devnet-orca-test"):
+        keypair = Keypair()
+        memo_program = Pubkey.from_string("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr")
+        message = MessageV0.try_compile(
+            keypair.pubkey(), [Instruction(memo_program, memo_data, [])], [], Hash.default()
+        )
+        unsigned = VersionedTransaction.populate(message, [Signature.default()])
+        signed = VersionedTransaction(message, [keypair])
+        return (
+            base64.b64encode(bytes(unsigned)).decode("ascii"),
+            base64.b64encode(bytes(signed)).decode("ascii"),
+            str(keypair.pubkey()),
+        )
+
+    def test_accepts_turnkey_signature_over_exact_unsigned_message(self):
+        unsigned, signed, wallet = self._signed_pair()
+        signature = verify_signed_transaction_pair(unsigned, signed, wallet)
+        self.assertTrue(signature)
+
+    def test_rejects_changed_message_after_signing(self):
+        unsigned, _signed, wallet = self._signed_pair()
+        _unsigned2, signed2, _wallet2 = self._signed_pair(b"changed")
+        with self.assertRaisesRegex(DevnetOrcaExecutionError, "signed_message_changed"):
+            verify_signed_transaction_pair(unsigned, signed2, wallet)
 
 
 class DevnetOrcaReconciliationTests(unittest.TestCase):
