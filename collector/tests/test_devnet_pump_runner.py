@@ -6,7 +6,7 @@ from uuid import uuid4
 from solders.pubkey import Pubkey
 
 from collector.devnet_pump_journal import validate_request
-from collector.devnet_pump_runner import _validate_plan
+from collector.devnet_pump_runner import _validate_plan, reconcile_dual_finalized_pump_swaps
 
 
 def key() -> str:
@@ -39,6 +39,64 @@ class DevnetPumpRunnerContractTests(unittest.TestCase):
                 "signature_verified": False,
             },
         }
+
+    def _finalized_tx(self, signature, pre_input, post_input, pre_output, post_output,
+                      input_mint, output_mint):
+        meta = {
+            "err": None, "fee": 5000, "preBalances": [1_000_000],
+            "postBalances": [995_000],
+            "preTokenBalances": [
+                {"owner": self.wallet, "mint": input_mint,
+                 "uiTokenAmount": {"amount": str(pre_input)}},
+                {"owner": self.wallet, "mint": output_mint,
+                 "uiTokenAmount": {"amount": str(pre_output)}},
+            ],
+            "postTokenBalances": [
+                {"owner": self.wallet, "mint": input_mint,
+                 "uiTokenAmount": {"amount": str(post_input)}},
+                {"owner": self.wallet, "mint": output_mint,
+                 "uiTokenAmount": {"amount": str(post_output)}},
+            ],
+        }
+        return {"slot": 100, "meta": meta,
+                "transaction": {"message": {"accountKeys": [self.wallet]},
+                               "signatures": [signature]}}
+
+    def test_buy_reconciliation_accepts_actual_spend_below_max_quote(self):
+        signature = "5" * 64
+        a = self._finalized_tx(signature, 1000, 500, 0, 100, self.quote, self.mint)
+        b = self._finalized_tx(signature, 1000, 500, 0, 100, self.quote, self.mint)
+        result = reconcile_dual_finalized_pump_swaps(
+            a, b, expected_signature=signature, expected_wallet=self.wallet,
+            leg="buy", input_mint=self.quote, output_mint=self.mint,
+            input_limit_raw=700, minimum_output_raw=100,
+        )
+        self.assertEqual(result["input_amount_raw"], 500)
+        self.assertEqual(result["input_limit_raw"], 700)
+        self.assertEqual(result["actual_output_amount_raw"], 100)
+
+    def test_sell_reconciliation_requires_exact_token_input_and_min_quote_output(self):
+        signature = "6" * 64
+        a = self._finalized_tx(signature, 200, 100, 500, 700, self.mint, self.quote)
+        b = self._finalized_tx(signature, 200, 100, 500, 700, self.mint, self.quote)
+        result = reconcile_dual_finalized_pump_swaps(
+            a, b, expected_signature=signature, expected_wallet=self.wallet,
+            leg="sell", input_mint=self.mint, output_mint=self.quote,
+            input_limit_raw=100, minimum_output_raw=150,
+        )
+        self.assertEqual(result["input_amount_raw"], 100)
+        self.assertEqual(result["actual_output_amount_raw"], 200)
+
+    def test_buy_reconciliation_rejects_spend_over_max_quote(self):
+        signature = "7" * 64
+        a = self._finalized_tx(signature, 1000, 200, 0, 100, self.quote, self.mint)
+        b = self._finalized_tx(signature, 1000, 200, 0, 100, self.quote, self.mint)
+        with self.assertRaisesRegex(RuntimeError, "buy_input_exceeds_max_quote"):
+            reconcile_dual_finalized_pump_swaps(
+                a, b, expected_signature=signature, expected_wallet=self.wallet,
+                leg="buy", input_mint=self.quote, output_mint=self.mint,
+                input_limit_raw=700, minimum_output_raw=100,
+            )
 
     def test_valid_devnet_buy_plan_binds_all_trade_fields(self):
         validate_request(self.request)
