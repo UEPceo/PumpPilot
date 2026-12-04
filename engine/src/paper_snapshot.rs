@@ -807,11 +807,14 @@ mod tests {
     fn quote_only_exit_never_qualifies_as_a_paper_execution() {
         let body = r#"{"mint":"So11111111111111111111111111111111111111112",
             "token_amount_raw":"2000000000","token_decimals":9,
-            "out_amount_lamports":"102000000","age_ms":100,
-            "price_impact_pct":0.2,"signature_fee_lamports":"5000",
-            "priority_fee_lamports":"1000","rent_fee_lamports":"0",
-            "network_fees_complete":true,"transfer_fee_complete":true,
-            "quote_only":true,"execution_ready":false}"#;
+            "token_decimals_verified":true,"transfer_fee_complete":true,
+            "age_ms":100,"network_fees_complete":true,"quote_only":true,
+            "transaction_built":false,"simulated":false,"execution_ready":false,
+            "indicative_only":true,
+            "sell":{"in_amount":"2000000000","out_amount":"102000000",
+                "router":"jupiter","price_impact_pct":0.2,
+                "signature_fee_lamports":5000,"priority_fee_lamports":1000,
+                "rent_fee_lamports":0}}"#;
         let quote = parse_jupiter_position_exit_quote(body).unwrap();
         assert!(!paper_exit_quote_execution_ready(&quote));
     }
