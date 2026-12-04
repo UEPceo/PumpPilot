@@ -15,6 +15,39 @@ class NetQuoteError(ValueError):
     pass
 
 
+@dataclass(frozen=True)
+class FeeTier:
+    market_cap_threshold: int
+    protocol_fee_bps: int
+    creator_fee_bps: int
+    lp_fee_bps: int
+
+
+def select_dynamic_fee_tier(tiers: tuple[FeeTier, ...], market_cap: int) -> FeeTier:
+    """Select the active tier from decoded on-chain fee-config evidence.
+
+    The caller must decode the correct Global/FeeConfig account for the venue,
+    quote asset and pool type. This helper never supplies default protocol rates.
+    """
+    if not tiers or isinstance(market_cap, bool) or not isinstance(market_cap, int) or market_cap < 0:
+        raise NetQuoteError("fee_tier_input_invalid")
+    previous = -1
+    for tier in tiers:
+        values = (tier.market_cap_threshold, tier.protocol_fee_bps,
+                  tier.creator_fee_bps, tier.lp_fee_bps)
+        if any(isinstance(v, bool) or not isinstance(v, int) for v in values):
+            raise NetQuoteError("fee_tier_value_invalid")
+        if tier.market_cap_threshold < 0 or tier.market_cap_threshold <= previous:
+            raise NetQuoteError("fee_tiers_not_strictly_increasing")
+        if any(v < 0 or v > 10_000 for v in values[1:]):
+            raise NetQuoteError("fee_tier_rate_invalid")
+        previous = tier.market_cap_threshold
+    eligible = [tier for tier in tiers if tier.market_cap_threshold <= market_cap]
+    if not eligible:
+        return tiers[0]
+    return eligible[-1]
+
+
 class TokenProgram(str, Enum):
     LEGACY = "spl_token"
     TOKEN_2022 = "token_2022"
