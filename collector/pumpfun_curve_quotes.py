@@ -287,6 +287,8 @@ async def persist_quote(pool: asyncpg.Pool, state: CurveState, quote_size_sol: D
                 fee_evidence_id = await persist_fee_schedule_evidence(
                     conn, mint=state.mint, schedule=schedule, rates=rates, provenance=provenance,
                 )
+            net_quote = (quote_curve_net_round_trip(state, quote_lamports, fee_evidence)
+                         if fee_evidence is not None and not state.complete else None)
             await conn.execute(
                 """INSERT INTO pumpfun_curve_quotes
                    (mint,curve_address,slot,virtual_token_reserves,virtual_quote_reserves,
@@ -294,9 +296,9 @@ async def persist_quote(pool: asyncpg.Pool, state: CurveState, quote_size_sol: D
                     creator,quote_mint,quote_size_lamports,buy_tokens_raw_gross,
                     sell_quote_lamports_gross,buy_impact_pct_gross,sell_impact_pct_gross,
                     round_trip_gross_return_pct,provider_quorum,fee_schedule_complete,
-                    execution_ready,fee_schedule_evidence_id,observed_at)
+                    execution_ready,fee_schedule_evidence_id,net_quote_payload,observed_at)
                    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,
-                          TRUE,$18,FALSE,$19,now())""",
+                          TRUE,$18,FALSE,$19,$20::jsonb,now())""",
                 state.mint, state.address, state.slot, state.virtual_token_reserves,
                 state.virtual_quote_reserves, state.real_token_reserves, state.real_quote_reserves,
                 state.token_total_supply, state.complete, state.creator, state.quote_mint,
@@ -304,6 +306,7 @@ async def persist_quote(pool: asyncpg.Pool, state: CurveState, quote_size_sol: D
                 quote["sell_quote_lamports_gross"], quote["buy_impact_pct_gross"],
                 quote["sell_impact_pct_gross"], quote["round_trip_gross_return_pct"],
                 fee_evidence is not None, fee_evidence_id,
+                json.dumps(net_quote, sort_keys=True, separators=(",", ":")) if net_quote else None,
             )
             now = datetime.now(timezone.utc)
             await conn.execute(
@@ -353,6 +356,36 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                     async with semaphore:
                         try:
                             state = await fetch_quorum_curve(session, mint)
+                            if state.complete:
+                                from .pumpswap_quotes import (
+                                    fetch_pumpswap_snapshot, quote_pumpswap_round_trip,
+                                    persist_pumpswap_quote,
+                                )
+                                rpc_a = os.getenv("SOLANA_PROVIDER_A_HTTP", "").strip()
+                                rpc_b = os.getenv("SOLANA_PROVIDER_B_HTTP", "").strip()
+                                bearer_a = os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip()
+                                bearer_b = os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip()
+                                snapshot = await fetch_pumpswap_snapshot(
+                                    session, mint=state.mint, creator=state.creator,
+                                    rpc_a=rpc_a, rpc_b=rpc_b,
+                                    bearer_a=bearer_a, bearer_b=bearer_b,
+                                )
+                                quote_lamports = int((QUOTE_SIZE_SOL * LAMPORTS_PER_SOL).to_integral_value(rounding=ROUND_CEILING))
+                                assume_zero_optional = os.getenv(
+                                    "PUMPPILOT_QUOTE_ASSUME_ZERO_PRIORITY_AND_TIP", "false"
+                                ).lower() == "true"
+                                quote = quote_pumpswap_round_trip(
+                                    snapshot, quote_lamports,
+                                    buy_network_fee_raw=5_000, sell_network_fee_raw=5_000,
+                                    buy_priority_fee_raw=0 if assume_zero_optional else None,
+                                    sell_priority_fee_raw=0 if assume_zero_optional else None,
+                                    buy_jito_tip_raw=0 if assume_zero_optional else None,
+                                    sell_jito_tip_raw=0 if assume_zero_optional else None,
+                                )
+                                async with pool.acquire() as conn:
+                                    async with conn.transaction():
+                                        await persist_pumpswap_quote(conn, snapshot, quote)
+                                return
                             fee_evidence = None
                             try:
                                 fee_evidence = await fetch_bonding_curve_fee_schedule(
