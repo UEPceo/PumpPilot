@@ -116,6 +116,15 @@ async def simulate_signed_on_two_rpcs(
     )
     if genesis_a != DEVNET_GENESIS_HASH or genesis_b != DEVNET_GENESIS_HASH:
         raise DevnetOrcaExecutionError("devnet_orca_genesis_mismatch")
+    try:
+        from solders.transaction import VersionedTransaction
+        signed_raw = base64.b64decode(signed_transaction_b64, validate=True)
+        signed_tx = VersionedTransaction.from_bytes(signed_raw)
+        if not signed_tx.signatures:
+            raise ValueError("signature_missing")
+        signature = str(signed_tx.signatures[0])
+    except Exception:
+        raise DevnetOrcaExecutionError("devnet_orca_signed_transaction_decode_failed") from None
     sim_a, sim_b = await asyncio.gather(
         _rpc(session, rpc_a, "simulateTransaction", [signed_transaction_b64, {
             "encoding": "base64", "commitment": "confirmed",
@@ -130,7 +139,8 @@ async def simulate_signed_on_two_rpcs(
     evidence_b = _simulation_evidence(sim_b)
     if abs(evidence_a["slot"] - evidence_b["slot"]) > 32:
         raise DevnetOrcaExecutionError("devnet_orca_signed_simulation_slot_spread")
-    return {"rpc_a": evidence_a, "rpc_b": evidence_b, "signature_verified": True}
+    return {"rpc_a": evidence_a, "rpc_b": evidence_b, "signature_verified": True,
+            "signature": signature}
 
 
 async def _signature_status(
@@ -144,6 +154,8 @@ async def _signature_status(
     if not isinstance(values, list) or not values:
         raise DevnetOrcaExecutionError("devnet_orca_signature_status_missing")
     status = values[0]
+    if status is not None and not isinstance(status, dict):
+        raise DevnetOrcaExecutionError("devnet_orca_signature_status_invalid")
     if status is not None and status.get("err") is not None:
         raise DevnetOrcaExecutionError("devnet_orca_transaction_failed_on_chain")
     return status
@@ -156,6 +168,7 @@ async def broadcast_idempotently(
     signed_transaction_b64: str,
     signature: str,
     *,
+    expected_wallet: str,
     simulation_evidence: dict[str, Any],
     execution_status: str,
     confirm_devnet_execution: bool = False,
@@ -166,6 +179,7 @@ async def broadcast_idempotently(
     if execution_status != "simulated":
         raise DevnetOrcaExecutionError("devnet_orca_execution_not_in_simulated_state")
     if (not isinstance(simulation_evidence, dict)
+            or simulation_evidence.get("signature") != signature
             or simulation_evidence.get("signature_verified") is not True
             or not isinstance(simulation_evidence.get("rpc_a"), dict)
             or not isinstance(simulation_evidence.get("rpc_b"), dict)):
@@ -181,7 +195,10 @@ async def broadcast_idempotently(
         tx = VersionedTransaction.from_bytes(raw)
     except Exception:
         raise DevnetOrcaExecutionError("devnet_orca_broadcast_transaction_decode_failed") from None
-    if not tx.signatures or str(tx.signatures[0]) != signature:
+    if (not tx.signatures or str(tx.signatures[0]) != signature
+            or not tx.message.account_keys
+            or str(tx.message.account_keys[0]) != expected_wallet
+            or tx.message.header.num_required_signatures != 1):
         raise DevnetOrcaExecutionError("devnet_orca_broadcast_signature_binding_mismatch")
     genesis_a, genesis_b = await asyncio.gather(
         _rpc(session, rpc_a, "getGenesisHash", []),
