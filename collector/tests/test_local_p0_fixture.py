@@ -62,7 +62,7 @@ class LocalP0FixtureTests(unittest.TestCase):
         self.assertEqual(accounts["program"], str(PUMPSWAP_PROGRAM_ID))
         self.assertIn(accounts["global_config"], clone_accounts)
         self.assertIn(accounts["fee_config"], clone_accounts)
-        self.assertIn(accounts["buyback_fee_recipient"], clone_accounts)
+        self.assertNotIn(accounts["buyback_fee_recipient"], clone_accounts)
 
     def test_pump_v3_manifest_derives_curve_and_keeps_unused_sol_quote_ata_uncloned(self):
         mint = Pubkey.new_unique()
@@ -76,6 +76,7 @@ class LocalP0FixtureTests(unittest.TestCase):
         self.assertEqual(accounts["system_program"], str(SYSTEM_PROGRAM_ID))
         self.assertNotIn(accounts["associated_quote_bonding_curve"], clone_accounts)
         self.assertIn(accounts["associated_base_bonding_curve"], clone_accounts)
+        self.assertIn(accounts["buyback_fee_recipient"], clone_accounts)
 
     def test_pinned_official_idl_account_sizes_match_rent_reconciliation(self):
         layouts_path = Path(__file__).parents[1] / "idl" / "p0_account_layouts.json"
