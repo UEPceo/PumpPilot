@@ -1120,7 +1120,10 @@ fn run() -> Result<(), String> {
 }
 
 fn candidate_observation_id_from_fingerprint(fingerprint: &str) -> String {
-    candidate_observation_id_from_fingerprint(&fingerprint)
+    let hash = fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ byte as u64).wrapping_mul(0x100000001b3)
+    });
+    format!("preselect-{:016x}", hash)
 }
 
 
@@ -1136,11 +1139,7 @@ fn preselection_observation_id(
         mint, state, score, flow, buyers, sellers, candles, age, last_seen_ms,
         readiness_evidence, missing_evidence, pumpfun_curve_quote, pumpfun_pumpswap_quote,
     );
-    let hash = fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
-        (hash ^ byte as u64).wrapping_mul(0x100000001b3)
-    });
-    format!("preselect-{:016x}", hash)
-}
+    candidate_observation_id_from_fingerprint(&fingerprint)
 
 
 fn main() -> ExitCode {
