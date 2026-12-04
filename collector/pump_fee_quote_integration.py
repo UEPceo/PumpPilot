@@ -35,10 +35,13 @@ class PumpFeeIntegrationError(ValueError):
 def _require_evidence(value: DualRpcFeeEvidence | None, kind: str) -> DualRpcFeeEvidence:
     if value is None or value.kind != kind:
         raise PumpFeeIntegrationError("required_" + kind + "_dual_rpc_evidence_missing")
-    if (value.provider_a_slot <= 0 or value.provider_b_slot <= 0
+    if (any(isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0
+            for slot in (value.provider_a_slot, value.provider_b_slot, value.conservative_slot))
             or value.conservative_slot != min(value.provider_a_slot, value.provider_b_slot)
             or abs(value.provider_a_slot - value.provider_b_slot) > 2
-            or len(value.account_digest) != 64):
+            or not isinstance(value.account_digest, str)
+            or len(value.account_digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in value.account_digest.lower())):
         raise PumpFeeIntegrationError("dual_rpc_fee_evidence_invalid")
     return value
 
@@ -101,8 +104,11 @@ def build_bonding_curve_fee_schedule_for_state(
         "token_total_supply", "virtual_quote_reserves", "virtual_token_reserves", "slot"
     )):
         raise PumpFeeIntegrationError("pump_curve_state_invalid")
-    if curve_state.slot <= 0:
+    if isinstance(curve_state.slot, bool) or not isinstance(curve_state.slot, int) or curve_state.slot <= 0:
         raise PumpFeeIntegrationError("pump_curve_slot_invalid")
+    block0_bps = global_ev.decoded.block0_tax_bps
+    if isinstance(block0_bps, bool) or not isinstance(block0_bps, int) or not 0 <= block0_bps <= 10_000:
+        raise PumpFeeIntegrationError("pump_block0_fee_rate_invalid")
 
     market_cap = bonding_curve_market_cap_lamports(
         curve_state.token_total_supply,
