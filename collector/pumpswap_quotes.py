@@ -30,6 +30,7 @@ from .pumpfun_net_quote import (
 )
 
 WSOL_MINT = "So11111111111111111111111111111111111111112"
+PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
 
 
 class PumpSwapQuoteError(ValueError):
@@ -113,6 +114,18 @@ async def _dual_account(session: aiohttp.ClientSession, address: str, rpc_a: str
     return a, b
 
 
+def derive_pump_pool_authority(mint: str) -> str:
+    """Derive Pump's migration pool-authority PDA from the canonical Pump IDL."""
+    from solders.pubkey import Pubkey
+    try:
+        return str(Pubkey.find_program_address(
+            [b"pool-authority", bytes(Pubkey.from_string(mint))],
+            Pubkey.from_string(PUMP_PROGRAM_ID),
+        )[0])
+    except Exception:
+        raise PumpSwapQuoteError("pumpswap_pool_authority_input_invalid") from None
+
+
 def derive_pumpswap_pool_address(*, index: int, creator: str, base_mint: str,
                                  quote_mint: str = WSOL_MINT) -> str:
     from solders.pubkey import Pubkey
@@ -129,14 +142,15 @@ def derive_pumpswap_pool_address(*, index: int, creator: str, base_mint: str,
 
 
 async def fetch_pumpswap_snapshot(
-    session: aiohttp.ClientSession, *, mint: str, creator: str,
+    session: aiohttp.ClientSession, *, mint: str,
     rpc_a: str, rpc_b: str, bearer_a: str = "", bearer_b: str = "",
     pool_index: int = 0, max_slot_age: int = 2,
 ) -> PumpSwapSnapshot:
     """Read pool, vaults, mint and fee accounts twice; require byte-identical state."""
     _validate_rpc_pair(rpc_a, rpc_b)
+    pool_authority = derive_pump_pool_authority(mint)
     pool_address = derive_pumpswap_pool_address(
-        index=pool_index, creator=creator, base_mint=mint, quote_mint=WSOL_MINT,
+        index=pool_index, creator=pool_authority, base_mint=mint, quote_mint=WSOL_MINT,
     )
     global_address = _pda([b"global_config"], PUMPSWAP_PROGRAM_ID)
     from solders.pubkey import Pubkey
@@ -163,7 +177,7 @@ async def fetch_pumpswap_snapshot(
         raise PumpSwapQuoteError("pumpswap_boost_pool_not_supported")
     if pool.is_mayhem_mode or pool.is_cashback_coin:
         raise PumpSwapQuoteError("pumpswap_special_fee_mode_not_supported")
-    if pool.index != pool_index or pool.creator != creator:
+    if pool.index != pool_index or pool.creator != pool_authority:
         raise PumpSwapQuoteError("pumpswap_pool_identity_mismatch")
     if global_a.owner != PUMPSWAP_PROGRAM_ID:
         raise PumpSwapQuoteError("pumpswap_global_config_owner_mismatch")
