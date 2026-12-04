@@ -92,6 +92,11 @@ pub fn build_strategy_input(parts: StrategyInputParts, now_ms: u64)
     let account = parts.account.expect("validated account component");
 
     let mut missing_evidence = Vec::new();
+    // Cohort evidence must come only from fully closed, reconciled, net-of-cost PAPER trades.
+    // Keep an absent cohort visible in the diagnostic build and force WATCH below.
+    if parts.strategy_cohort.is_none() {
+        missing_evidence.push("closed_trade_strategy_cohort");
+    }
     if snapshot.source_lag_ms > 75_000 { missing_evidence.push("fresh_token_snapshot"); }
     if snapshot.liquidity_sol.map(|v| !v.is_finite() || v <= 0.0).unwrap_or(true)
         || snapshot.market_cap_sol.map(|v| !v.is_finite() || v <= 0.0).unwrap_or(true)
@@ -210,6 +215,39 @@ mod tests {
     }
 
     #[test]
+    fn missing_closed_trade_cohort_is_explicitly_watch_only() {
+        let parts = StrategyInputParts {
+            snapshot: Some(crate::TokenSnapshot {
+                age_seconds: 1, liquidity_sol: None, market_cap_sol: None,
+                mint_authority_active: None, freeze_authority_active: None,
+                top10_holder_pct: None, creator_rug_rate: None, buy_sell_ratio: None,
+                volume_5m_sol: None, volume_1h_sol: None, source_lag_ms: 0,
+            }),
+            onchain_graph: Some(OnchainGraphEvidence::default()),
+            behaviour: Some(LaunchBehaviour {
+                age_seconds: 1, feed_gap_detected: false, creator_prior_launches_60m: None,
+                creator_sold_within_60s: None, creator_bundle_supply_pct: None,
+                first_block_external_buyers: None, sniper_wallets_first_3_blocks: None,
+                organic_buyers_30s: None, unique_buyers_5m: None, top10_holder_pct: None,
+                sell_depth_to_position_ratio: None, wash_trade_suspected: None, metadata_host: None,
+            }),
+            rugpull: Some(RugpullSnapshot::default()),
+            candles: Some(Vec::new()),
+            execution: Some(valid_execution_readiness()),
+            account: Some(AccountRisk {
+                equity_sol: 10.0, risk_fraction: 0.005, stop_distance_fraction: 0.15,
+                max_position_sol: 0.25, current_exposure_sol: 0.0,
+                max_exposure_sol: 1.0, daily_loss_fraction: 0.0,
+            }),
+            strategy_cohort: None,
+        };
+        let built = build_strategy_input(parts, 10_000).unwrap();
+        assert!(built.missing_evidence.contains(&"closed_trade_strategy_cohort"));
+        assert_eq!(built.evaluate().action, EntryAction::Watch);
+        assert_eq!(built.evaluate().estimated_position_sol, 0.0);
+    }
+
+    #[test]
     fn complete_components_with_stale_graph_remain_explicitly_blocked() {
         let parts = StrategyInputParts {
             snapshot: Some(crate::TokenSnapshot {
@@ -247,7 +285,7 @@ mod tests {
                 max_position_sol: 0.25, current_exposure_sol: 0.0,
                 max_exposure_sol: 1.0, daily_loss_fraction: 0.0,
             }),
-            strategy_cohort: None,
+            strategy_cohort: Some(TraderCohort::Unproven),
         };
         let built = build_strategy_input(parts.clone(), 10_000).unwrap();
         assert!(built.missing_evidence.contains(&"fresh_evidence_backed_onchain_graph"));

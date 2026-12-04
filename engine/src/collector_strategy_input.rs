@@ -801,6 +801,7 @@ mod tests {
     #[test]
     fn incomplete_observations_remain_watch_only() {
         let built = adapt_collector_strategy_input(envelope(), "11111111111111111111111111111111", 10_000).unwrap();
+        assert!(built.missing_evidence.contains(&"closed_trade_strategy_cohort"));
         let decision = built.evaluate();
         assert_eq!(decision.action, crate::strategy::EntryAction::Watch);
         assert_eq!(decision.estimated_position_sol, 0.0);
