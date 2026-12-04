@@ -10,7 +10,7 @@ from collector.devnet_pump_journal import validate_execution_request, validate_s
 from collector.devnet_pump_runner import (
     _account_evidence_entries, execute_devnet_pump_swap,
     verify_pump_devnet_accounts_on_two_rpcs, _require_pump_broadcast_approval,
-    recover_devnet_pump_execution,
+    recover_devnet_pump_execution, validate_devnet_pump_submission_receipt,
 )
 
 
@@ -211,4 +211,57 @@ class DevnetPumpBroadcastGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "not_observed_no_rebroadcast")
         self.assertFalse(result["rebroadcasted"])
 
+
+
+
+class DevnetPumpTypedReceiptConformanceTests(unittest.TestCase):
+    def setUp(self):
+        self.digest = "a" * 64
+        self.signature = "1" * 64
+        self.simulation = {
+            "signature": self.signature, "signature_verified": True,
+            "rpc_a": {"slot": 100}, "rpc_b": {"slot": 101},
+        }
+        self.receipt = {
+            "cluster": "devnet", "message_digest": self.digest,
+            "signature": self.signature, "accepted": True, "finalized": False,
+        }
+
+    def test_pump_runner_receipt_matches_rust_devnet_submission_contract(self):
+        validate_devnet_pump_submission_receipt(
+            self.receipt, expected_message_digest=self.digest,
+            expected_signature=self.signature, simulation=self.simulation,
+            devnet_permit_approved=True,
+        )
+
+    def test_rejects_digest_mismatch_and_premature_finality(self):
+        bad_digest = dict(self.receipt, message_digest="b" * 64)
+        with self.assertRaisesRegex(ValueError, "receipt_contract_invalid"):
+            validate_devnet_pump_submission_receipt(
+                bad_digest, expected_message_digest=self.digest,
+                expected_signature=self.signature, simulation=self.simulation,
+                devnet_permit_approved=True,
+            )
+        premature = dict(self.receipt, finalized=True)
+        with self.assertRaisesRegex(ValueError, "receipt_contract_invalid"):
+            validate_devnet_pump_submission_receipt(
+                premature, expected_message_digest=self.digest,
+                expected_signature=self.signature, simulation=self.simulation,
+                devnet_permit_approved=True,
+            )
+
+    def test_rejects_unapproved_or_unverified_simulation(self):
+        with self.assertRaisesRegex(ValueError, "receipt_contract_invalid"):
+            validate_devnet_pump_submission_receipt(
+                self.receipt, expected_message_digest=self.digest,
+                expected_signature=self.signature, simulation=self.simulation,
+                devnet_permit_approved=False,
+            )
+        invalid_simulation = dict(self.simulation, signature_verified=False)
+        with self.assertRaisesRegex(ValueError, "receipt_simulation_invalid"):
+            validate_devnet_pump_submission_receipt(
+                self.receipt, expected_message_digest=self.digest,
+                expected_signature=self.signature, simulation=invalid_simulation,
+                devnet_permit_approved=True,
+            )
 
