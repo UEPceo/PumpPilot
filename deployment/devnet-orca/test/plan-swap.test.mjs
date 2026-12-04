@@ -6,6 +6,7 @@ import {
   assertPoolOwner,
   assertPoolPair,
   assertSwapBounds,
+  assertTokenAmountBounds,
   assertUnsignedSimulationResult,
   assertSimulationSlotAgreement,
 } from "../src/plan-swap.mjs";
@@ -81,4 +82,12 @@ test("rejects dual-RPC simulation slot disagreement above 32 slots", () => {
   assert.doesNotThrow(() => assertSimulationSlotAgreement({ slot: 100 }, { slot: 132 }));
   assert.throws(() => assertSimulationSlotAgreement({ slot: 100 }, { slot: 133 }),
     /devnet_simulation_slot_spread_too_large/);
+});
+
+test("accepts exact raw token quantities for reverse sell and rejects invalid values", () => {
+  assert.doesNotThrow(() => assertTokenAmountBounds("123456789012345", 50));
+  assert.throws(() => assertTokenAmountBounds("0", 50), /devnet_exit_token_amount_out_of_bounds/);
+  assert.throws(() => assertTokenAmountBounds("18446744073709551616", 50),
+    /devnet_exit_token_amount_out_of_bounds/);
+  assert.throws(() => assertTokenAmountBounds("100", 101), /devnet_swap_slippage_out_of_bounds/);
 });
