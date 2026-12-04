@@ -196,6 +196,68 @@ async def _verify_existing_ledger(pool, account_id: UUID, round_trip_id: str) ->
     }
 
 
+async def _verify_buy_committed(pool, account_id: UUID, round_trip_id: str) -> dict:
+    buy_key, sell_key = f"{round_trip_id}:buy", f"{round_trip_id}:sell"
+    async with pool.acquire() as conn:
+        journal = await conn.fetch(
+            """SELECT leg,status,signature FROM paper_local_executions
+               WHERE request_evidence->>'paper_account_id'=$1::text
+                 AND idempotency_key IN ($2,$3) ORDER BY leg""",
+            str(account_id), buy_key, sell_key,
+        )
+        orders = await conn.fetch(
+            """SELECT idempotency_key,side,status FROM paper_order_requests
+               WHERE account_id=$1 AND idempotency_key IN ($2,$3)""",
+            account_id, buy_key, sell_key,
+        )
+        fills = await conn.fetch(
+            """SELECT f.side,f.token_quantity::text AS token_quantity
+               FROM paper_fills f
+               JOIN paper_order_requests r ON r.idempotency_key=f.idempotency_key
+               WHERE r.account_id=$1 AND f.position_id=$2""",
+            account_id, round_trip_id,
+        )
+        position = await conn.fetchrow(
+            """SELECT status,remaining_token_quantity::text AS remaining_token_quantity
+               FROM paper_positions WHERE account_id=$1 AND position_id=$2""",
+            account_id, round_trip_id,
+        )
+        outcome_count = await conn.fetchval(
+            "SELECT count(*) FROM paper_edge_outcomes WHERE account_id=$1 AND position_id=$2",
+            account_id, round_trip_id,
+        )
+        score_count = await conn.fetchval(
+            "SELECT count(*) FROM paper_trade_scores WHERE account_id=$1 AND position_id=$2",
+            account_id, round_trip_id,
+        )
+    valid = (
+        len(journal) == 2 and {row["leg"] for row in journal} == {"buy", "sell"}
+        and all(row["status"] == "reconciled" and row["signature"] for row in journal)
+        and len(orders) == 1 and orders[0]["idempotency_key"] == buy_key
+        and orders[0]["side"] == "buy" and orders[0]["status"] == "filled"
+        and len(fills) == 1 and fills[0]["side"] == "buy"
+        and position is not None and position["status"] == "open"
+        and Decimal(position["remaining_token_quantity"]) == Decimal(fills[0]["token_quantity"])
+        and outcome_count == 0 and score_count == 0
+    )
+    if not valid:
+        raise RuntimeError("p0_buy_commit_failpoint_not_verified:" + json.dumps({
+            "journal": [dict(row) for row in journal],
+            "orders": [dict(row) for row in orders],
+            "fills": [dict(row) for row in fills],
+            "position": dict(position) if position else None,
+            "closed_outcomes": outcome_count, "trade_scores": score_count,
+        }, default=str))
+    return {
+        "status": "P0_BUY_COMMIT_ONLY_VERIFIED",
+        "account_id": str(account_id), "round_trip_id": round_trip_id,
+        "journal_rows": len(journal), "filled_order_requests": 1,
+        "fills": [dict(row) for row in fills],
+        "open_position": dict(position),
+        "closed_outcomes": outcome_count, "trade_scores": score_count,
+    }
+
+
 async def _run(args) -> dict:
     database_url = os.environ.get("DATABASE_URL", "")
     account_value = args.paper_account_id or os.environ.get("PAPER_ACCOUNT_ID", "")
@@ -215,6 +277,10 @@ async def _run(args) -> dict:
             )
         if not exists:
             raise RuntimeError("PAPER_ACCOUNT_ID_not_found_in_PAPER_database")
+        if args.verify_buy_committed:
+            if not args.round_trip_id:
+                raise RuntimeError("--round-trip-id_required_with_--verify-buy-committed")
+            return await _verify_buy_committed(pool, account_id, args.round_trip_id)
         if args.verify_only:
             if not args.round_trip_id:
                 raise RuntimeError("--round-trip-id_required_with_--verify-only")
@@ -248,6 +314,19 @@ async def _run(args) -> dict:
             )
             if execution["sell"].get("input_amount_raw") != execution["buy"].get("output_amount_raw"):
                 raise RuntimeError("localnet_sell_input_does_not_equal_exact_buy_output")
+            if args.execute_only:
+                return {
+                    "status": "P0_LOCALNET_BUY_SELL_JOURNALED",
+                    "account_id": str(account_id), "round_trip_id": round_trip_id,
+                    "venue": venue, "mint": mint, "journal_status": "both_finalized_and_reconciled",
+                    "buy_signature": execution["buy"].get("signature"),
+                    "sell_signature": execution["sell"].get("signature"),
+                    "buy_input_raw": execution["buy"].get("input_amount_raw"),
+                    "buy_output_raw": execution["buy"].get("output_amount_raw"),
+                    "sell_input_raw": execution["sell"].get("input_amount_raw"),
+                    "sell_output_raw": execution["sell"].get("output_amount_raw"),
+                    "cluster": "localnet", "broadcast_target": "127.0.0.1",
+                }
             expected_token_quantity = (
                 Decimal(execution["buy"]["output_amount_raw"])
                 / (Decimal(10) ** int(execution["buy"]["token_decimals"]))
@@ -289,6 +368,10 @@ def main() -> None:
     parser.add_argument("--paper-account-id", default=None)
     parser.add_argument("--round-trip-id", default=None)
     parser.add_argument("--verify-only", action="store_true", help="Verify existing Neon evidence after daemon restart")
+    parser.add_argument("--verify-buy-committed", action="store_true",
+                        help="Verify the injected post-BUY/pre-SELL failure state")
+    parser.add_argument("--execute-only", action="store_true",
+                        help="Execute and journal both localnet legs without waiting for PAPER import")
     parser.add_argument("--quote-budget-lamports", type=int, default=10_000_000)
     parser.add_argument("--buy-token-amount-raw", type=int, default=1_000_000)
     parser.add_argument("--minimum-buy-token-raw", type=int, default=1)
