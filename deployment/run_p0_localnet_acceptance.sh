@@ -34,9 +34,23 @@ echo "Running isolated localnet BUY->SELL round trip: $ROUND_TRIP_ID"
 
 echo "Restarting PAPER runtime to verify durable learner recovery"
 "${COMPOSE[@]}" restart paper-runtime
-sleep 5
+
+RESTORED_CLOSED_OUTCOMES=""
+for _attempt in $(seq 1 30); do
+  RESTORED_CLOSED_OUTCOMES="$("${COMPOSE[@]}" logs --since=2m paper-runtime 2>/dev/null \
+    | grep -Eo '"restored_closed_outcomes":[0-9]+' | tail -n 1 | cut -d: -f2 || true)"
+  if [[ -n "$RESTORED_CLOSED_OUTCOMES" && "$RESTORED_CLOSED_OUTCOMES" -ge 1 ]]; then
+    break
+  fi
+  sleep 2
+done
+if [[ -z "$RESTORED_CLOSED_OUTCOMES" || "$RESTORED_CLOSED_OUTCOMES" -lt 1 ]]; then
+  echo "PAPER runtime did not confirm closed-outcome learner restoration after restart" >&2
+  "${COMPOSE[@]}" logs --tail=100 paper-runtime >&2 || true
+  exit 3
+fi
 
 "${COMPOSE[@]}" --profile localnet run --rm localnet-runner \
   --verify-only --round-trip-id "$ROUND_TRIP_ID"
 
-echo "P0 localnet ledger and restart acceptance passed: $ROUND_TRIP_ID"
+echo "P0 localnet ledger, learner restoration and restart idempotency passed: $ROUND_TRIP_ID"
