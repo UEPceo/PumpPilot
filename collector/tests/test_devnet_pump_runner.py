@@ -28,6 +28,41 @@ def _request():
     }
 
 
+def _pump_account_fixture():
+    from solders.pubkey import Pubkey
+    from collector.devnet_pump_signer_guard import (
+        BUYBACK_FEE_RECIPIENTS, PUMP_PROGRAM_ID, PUMP_FEE_PROGRAM_ID,
+        SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID, _ata,
+    )
+    mint = str(Pubkey.new_unique())
+    quote_mint = "So11111111111111111111111111111111111111112"
+    curve = str(Pubkey.new_unique())
+    wallet = str(Pubkey.new_unique())
+    global_address = str(Pubkey.new_unique())
+    fee_address = str(Pubkey.new_unique())
+    token_program = TOKEN_PROGRAM_ID
+    specs = sorted([
+        ("mint", mint, token_program, b"mint-bytes"),
+        ("quote_mint", quote_mint, token_program, b"quote-bytes"),
+        ("curve_or_pool", curve, PUMP_PROGRAM_ID, b"curve-bytes"),
+        ("global_or_global_config", global_address, PUMP_PROGRAM_ID, b"global-bytes"),
+        ("fee_config", fee_address, PUMP_FEE_PROGRAM_ID, b"fee-bytes"),
+        ("curve_base_vault", _ata(curve, mint, token_program), token_program, b"curve-vault"),
+        ("user_base_token_account", _ata(wallet, mint, token_program), token_program, b"user-vault"),
+        ("buyback_fee_recipient", BUYBACK_FEE_RECIPIENTS[0], SYSTEM_PROGRAM_ID, b"buyback-wallet"),
+    ], key=lambda item: item[0])
+    plan = {
+        "venue": "pump", "mint": mint, "quote_mint": quote_mint,
+        "curve_or_pool": curve, "wallet": wallet,
+        "base_token_program": token_program, "quote_token_program": token_program,
+        "account_evidence": {
+            role: {"address": address, "owner": owner, "sha256": hashlib.sha256(raw).hexdigest()}
+            for role, address, owner, raw in specs
+        },
+    }
+    return plan, specs
+
+
 class DevnetPumpJournalTests(unittest.TestCase):
     def test_journal_is_devnet_only_and_requires_exact_request_shape(self):
         request = _request()
@@ -50,34 +85,16 @@ class DevnetPumpJournalTests(unittest.TestCase):
 
 
 class DevnetPumpAccountEvidenceTests(unittest.TestCase):
-    def test_requires_curve_pool_mint_global_and_fee_accounts(self):
-        plan = {
-            "venue": "pump",
-            "mint": "So11111111111111111111111111111111111111112",
-            "curve_or_pool": "11111111111111111111111111111111",
-            "account_evidence": {
-                role: {
-                    "address": address,
-                    "owner": owner,
-                    "sha256": "a" * 64,
-                }
-                for role, address, owner in [
-                    ("mint", "So11111111111111111111111111111111111111112", "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
-                    ("curve_or_pool", "11111111111111111111111111111111", "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"),
-                    ("global_or_global_config", "SysvarRent111111111111111111111111111111111", "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"),
-                    ("fee_config", "SysvarC1ock11111111111111111111111111111111", "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojZV"),
-                ]
-            },
-        }
+    def test_requires_curve_pool_mint_global_fee_user_and_buyback_accounts(self):
+        plan, specs = _pump_account_fixture()
         entries = _account_evidence_entries(plan)
-        self.assertEqual({item["role"] for item in entries}, {
-            "mint", "curve_or_pool", "global_or_global_config", "fee_config",
-        })
+        self.assertEqual({item["role"] for item in entries}, {item[0] for item in specs})
 
-    def test_pumpswap_requires_both_vault_evidence_records(self):
+    def test_pumpswap_requires_both_vaults_and_user_accounts(self):
         plan = {
             "venue": "pumpswap",
             "mint": "So11111111111111111111111111111111111111112",
+            "quote_mint": "11111111111111111111111111111111",
             "curve_or_pool": "11111111111111111111111111111111",
             "account_evidence": {},
         }
@@ -87,52 +104,25 @@ class DevnetPumpAccountEvidenceTests(unittest.TestCase):
 
 class DevnetPumpAccountQuorumTests(unittest.IsolatedAsyncioTestCase):
     async def test_dual_rpc_quorum_requires_identical_owner_and_account_bytes(self):
-        plan = {
-            "venue": "pump",
-            "mint": "So11111111111111111111111111111111111111112",
-            "curve_or_pool": "11111111111111111111111111111111",
-        }
-        account_specs = sorted([
-            ("mint", plan["mint"], "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", b"mint-bytes"),
-            ("curve_or_pool", plan["curve_or_pool"], "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P", b"curve-bytes"),
-            ("global_or_global_config", "SysvarRent111111111111111111111111111111111", "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P", b"global-bytes"),
-            ("fee_config", "SysvarC1ock11111111111111111111111111111111", "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojZV", b"fee-bytes"),
-        ], key=lambda item: item[0])
-        plan["account_evidence"] = {
-            role: {"address": address, "owner": owner, "sha256": hashlib.sha256(raw).hexdigest()}
-            for role, address, owner, raw in account_specs
-        }
+        plan, specs = _pump_account_fixture()
         values = [
             {"owner": owner, "data": [base64.b64encode(raw).decode(), "base64"]}
-            for _, _, owner, raw in account_specs
+            for _, _, owner, raw in specs
         ]
         response = {"context": {"slot": 100}, "value": values}
         with patch("collector.devnet_pump_runner._rpc", new=AsyncMock(side_effect=[response, response])):
-            result = await verify_pump_devnet_accounts_on_two_rpcs(
-                object(), "https://a.example", "https://b.example", plan,
-            )
+            with patch("collector.pump_account_decoders.decode_pumpswap_vault"):
+                result = await verify_pump_devnet_accounts_on_two_rpcs(
+                    object(), "https://a.example", "https://b.example", plan,
+                )
         self.assertTrue(result["dual_rpc_account_quorum"])
-        self.assertEqual(len(result["accounts"]), 4)
+        self.assertEqual(len(result["accounts"]), len(specs))
 
     async def test_dual_rpc_quorum_rejects_different_account_bytes(self):
-        plan = {
-            "venue": "pump",
-            "mint": "So11111111111111111111111111111111111111112",
-            "curve_or_pool": "11111111111111111111111111111111",
-        }
-        account_specs = sorted([
-            ("mint", plan["mint"], "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", b"mint-bytes"),
-            ("curve_or_pool", plan["curve_or_pool"], "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P", b"curve-bytes"),
-            ("global_or_global_config", "SysvarRent111111111111111111111111111111111", "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P", b"global-bytes"),
-            ("fee_config", "SysvarC1ock11111111111111111111111111111111", "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojZV", b"fee-bytes"),
-        ]
-        plan["account_evidence"] = {
-            role: {"address": address, "owner": owner, "sha256": hashlib.sha256(raw).hexdigest()}
-            for role, address, owner, raw in account_specs
-        }
+        plan, specs = _pump_account_fixture()
         values_a = [
             {"owner": owner, "data": [base64.b64encode(raw).decode(), "base64"]}
-            for _, _, owner, raw in account_specs
+            for _, _, owner, raw in specs
         ]
         values_b = [dict(value) for value in values_a]
         values_b[0] = {"owner": values_b[0]["owner"], "data": [base64.b64encode(b"tampered").decode(), "base64"]}
