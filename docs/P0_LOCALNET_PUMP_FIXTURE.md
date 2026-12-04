@@ -131,8 +131,10 @@ the pool/mint placeholders with a current, verified pool. The script:
    both reconciled journal legs, and no SELL fill, closed outcome or score.
 4. Kills that one-off daemon, starts the normal PAPER daemon, and verifies it
    recovers the open BUY and commits the exact SELL.
-5. Checks the `restored_closed_outcomes` startup metric and verifies exactly
-   two fills, one closed outcome and one profit score after restart.
+5. Restarts the daemon a second time and checks the
+   `restored_closed_outcomes` startup metric.
+6. Verifies exactly two fills, one closed outcome and one profit score after
+   the second restart.
 
 The failpoint is only checked for sealed `LocalValidatorConfirmedExecution`
 evidence and is not set by the normal Compose service. It cannot affect Devnet
