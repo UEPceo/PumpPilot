@@ -163,6 +163,7 @@ impl ValidatedRoundTrip {
         fn lamport_fees(report: &ExecutionEvidenceReport) -> Result<u64, EvidenceError> {
             report.network_fees_lamports.checked_add(report.priority_fees_lamports)
                 .and_then(|v| v.checked_add(report.rent_lamports))
+                .and_then(|v| v.checked_add(report.jito_tip_lamports))
                 .and_then(|v| v.checked_add(report.protocol_fees_lamports))
                 .and_then(|v| v.checked_add(report.creator_fees_lamports))
                 .and_then(|v| v.checked_add(report.lp_fees_lamports))
