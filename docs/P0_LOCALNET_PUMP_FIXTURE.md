@@ -119,6 +119,14 @@ docker compose --env-file deployment/.env -f deployment/docker-compose.yml \
   --minimum-buy-token-raw 1 --minimum-sell-quote-raw 1
 ```
 
+For a single grouped run including the daemon restart and replay check, use
+`bash deployment/run_p0_localnet_acceptance.sh deployment/localnet-pumpswap-manifest.json`.
+Copy the matching `.example.json` template to that manifest path and replace
+the pool/mint placeholders with a current, verified pool. The script runs the
+localnet trade, waits for Neon closure and scoring, restarts `paper-runtime`,
+checks its `restored_closed_outcomes` startup metric, and verifies that the
+same round trip still has exactly two fills and one closed outcome/score.
+
 The example values are small localnet test bounds, not trading parameters.
 The source RPC is used only for cloning public state; the local executor
 rejects non-loopback RPCs and the one-shot container has no signer other than
