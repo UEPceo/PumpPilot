@@ -367,6 +367,10 @@ async def execute_local_pump_round_trip(
         expected_curve_or_pool=bound["bonding_curve"] if venue == "pump" else bound["pool"],
         expected_amount=buy_token_amount_raw, expected_limit_amount=quote_budget_lamports,
         venue=venue, leg="buy",
+        expected_pool_base_vault=bound.get("pool_base_token_account"),
+        expected_pool_quote_vault=bound.get("pool_quote_token_account"),
+        expected_base_token_program=bound["base_token_program"],
+        expected_quote_token_program=bound["quote_token_program"],
     )
     buy = await backend.execute(
         encoded_transaction=buy_tx, expected_program_ids={program_id},
@@ -394,6 +398,10 @@ async def execute_local_pump_round_trip(
         expected_curve_or_pool=bound["bonding_curve"] if venue == "pump" else bound["pool"],
         expected_amount=exact_bought_raw, expected_limit_amount=minimum_sell_quote_raw,
         venue=venue, leg="sell",
+        expected_pool_base_vault=bound.get("pool_base_token_account"),
+        expected_pool_quote_vault=bound.get("pool_quote_token_account"),
+        expected_base_token_program=bound["base_token_program"],
+        expected_quote_token_program=bound["quote_token_program"],
     )
     sell = await backend.execute(
         encoded_transaction=sell_tx, expected_program_ids={program_id},
