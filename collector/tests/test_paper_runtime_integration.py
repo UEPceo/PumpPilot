@@ -221,7 +221,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         denied = await self.client.get(path)
         self.assertEqual(denied.status, 401)
         response = await self.client.get(path, headers=self.signed_headers("GET", path.split("?")[0]))
-        self.assertEqual(response.status, 200)
+        self.assertEqual(response.status, 200, await response.text())
         payload = await response.json()
         self.assertEqual(payload["source"], "collector_ohlcv_candles")
         self.assertEqual(payload["provider_ids"], ["geckoterminal"])
@@ -364,9 +364,10 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
 
         path = f"/internal/v1/market/{mint}/strategy-input-evidence"
+        request_path = f"{path}?account_id={self.account_id}"
         denied = await self.client.get(path)
         self.assertEqual(denied.status, 401)
-        response = await self.client.get(path, headers=self.signed_headers("GET", path))
+        response = await self.client.get(request_path, headers=self.signed_headers("GET", path))
         self.assertEqual(response.status, 200)
         payload = await response.json()
         self.assertEqual(payload["schema_version"], 1)
@@ -416,7 +417,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                    WHERE token_mint=$1 AND timeframe_seconds=60""",
                 mint,
             )
-        stale_response = await self.client.get(path, headers=self.signed_headers("GET", path))
+        stale_response = await self.client.get(request_path, headers=self.signed_headers("GET", path))
         self.assertEqual(stale_response.status, 200)
         stale_payload = await stale_response.json()
         self.assertEqual(stale_payload["components"]["ohlcv_history"]["status"], "partial")
