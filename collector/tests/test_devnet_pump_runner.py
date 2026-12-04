@@ -10,7 +10,7 @@ from collector.devnet_pump_journal import validate_execution_request, validate_s
 from collector.devnet_pump_runner import (
     _account_evidence_entries, execute_devnet_pump_swap,
     verify_pump_devnet_accounts_on_two_rpcs, _require_pump_broadcast_approval,
-    recover_devnet_pump_execution,
+    recover_devnet_pump_execution, validate_devnet_pump_submission_receipt,
 )
 
 
