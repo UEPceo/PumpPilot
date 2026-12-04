@@ -34,3 +34,12 @@ export function assertSellReconciled(result) {
   if (output <= 0n) throw new Error("devnet_orca_sell_actual_output_missing");
   return output;
 }
+
+export function assertHttpsApiUrl(value) {
+  let parsed;
+  try { parsed = new URL(value); } catch { throw new Error("devnet_api_url_invalid"); }
+  if (parsed.protocol !== "https:" || !parsed.hostname || parsed.username || parsed.password) {
+    throw new Error("devnet_api_https_url_required");
+  }
+  return parsed;
+}
