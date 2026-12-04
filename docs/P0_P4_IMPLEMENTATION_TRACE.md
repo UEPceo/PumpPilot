@@ -1,16 +1,16 @@
 # PumpPilot P0–P4 implementation trace
 
 Date: 2026-12-04  
-Base: `main` at `711a73a1190a25228925c09ea1abcd3d0c4db922`  
+Base: `main` at `e8d9c42d77f50af4d2c00a3fbeaeec635265dcfa`  
 Scope: read-only architectural trace. This document does not enable execution or change runtime behavior.
 
 ## Executive result
 
-The production path currently stops at authenticated evidence ingestion and observation-only Rust evaluation. The repository has several useful building blocks, but there is no continuous production path from a validated candidate through an executable PAPER transaction to a PostgreSQL close and learner update.
+The ordinary market-candidate path remains observation-only by design. A separate localnet-only P0 path is now implemented end to end in code: Pump/PumpSwap instruction construction, loopback execution journal, finalized BUY/SELL evidence, Rust daemon import, transactional PAPER ledger writes, and a process-kill/restart acceptance script. P0 is not declared closed until that script has run against a fresh verified pool and the Neon rows have been inspected.
 
 | Phase | Existing components | Actual boundary / missing link | Status |
 |---|---|---|---|
-| P0 — validated PAPER E2E | Rust `PaperBook`, PostgreSQL `paper_ledger.py`, evidence contract, open PR #160 local AMM harness | Daemon explicitly does not submit candidate entries; exits remain pending. PR #160 harness is in-memory and not connected to daemon/PostgreSQL; it is not solana-test-validator. | BLOCKED |
+| P0 — validated PAPER E2E | Pump V3/PumpSwap V2 builders; loopback validator; durable journal; sealed Rust importer; daemon handoff; restart acceptance script | Code and CI integrated. Runtime acceptance still needs a fresh collector feed, a verified pool manifest, and one successful VPS localnet run with exact Neon evidence. Token-2022 remains fail-closed. | CODE INTEGRATED / ACCEPTANCE PENDING |
 | P1 — net quotes | dual-RPC Pump curve observer; Jupiter exact-notional unsigned preflight | Pump curve is gross-only; completed curves rejected; fee schedule/Token-2022/rent/priority/tip completeness missing. No PumpSwap observer/decoder found in production quote path. | BLOCKED |
 | P2 — canonical StrategyInput | collector HMAC evidence envelope; Rust adapter; shared builder and freshness checks | Candidate observer evaluates/audits but does not pass to execution. Candidate queue deliberately reports readiness/authorization false. Need one canonical production assembly/evaluation result consumed by PAPER and later LIVE. | PARTIAL |
 | P3 — execution backend | quote router; PAPER position book; separate Devnet Orca runner | No common `ExecutionBackend` trait. Quote routing is not transaction execution. Need separate typed backends and origin-bound evidence. | BLOCKED |
@@ -43,14 +43,16 @@ The production path currently stops at authenticated evidence ingestion and obse
 - Inject stale quote, blockhash expiry, provider disagreement, failed simulation, insufficient token balance, Token-2022 fee, partial SELL and DB retry. Each must fail closed or reconcile deterministically.
 - No signer, broadcast, Mainnet RPC transaction submission or funded wallet in P0.
 
-#### P0 update — local execution journal and validated ledger import (PR #172 / #173)
-- PR #172 is merged. The stateful loopback executor now requires the durable journal, reserves idempotently, persists the signed transaction signature/hash before simulation, records successful simulation before broadcast, records broadcast attempt before RPC submission, and only emits reconciled evidence after finalized confirmation and exact account-delta reconciliation. Ambiguous broadcast states are recovery-only; retries do not rebroadcast.
-- PR #173 adds a Rust import seam accepting only a sealed `ValidatedRoundTrip` whose origin is `LocalValidatorConfirmedExecution`. It re-runs the adaptive entry gate, checks fresh evidence, raw BUY output == raw SELL input, capacity/reserve bounds, and persists separate idempotent BUY and SELL records through the existing authenticated PAPER ledger client. Exact observed amounts and transaction/state digests are retained in evidence; price impact is not double-counted as a fee.
-- PR #173 CI is still running; Rust engine, PostgreSQL integration, collector tests, Devnet guard tests and VPS Compose validation have passed in the latest run. Android APK and 10k/50k/100k virtual lab jobs are still in progress.
-- This is not yet a closed P0 circuit. The importer is not yet called by the production PAPER daemon, and no end-to-end harness currently supplies the sealed round-trip from the local executor into the Rust importer and verifies Neon fills, closed outcomes, score creation and learner ingestion across restart.
-- The repo currently has pinned Pump/PumpSwap IDLs and a transaction signer guard, but no Pump/PumpSwap instruction builder or reproducible local-validator program fixtures. The existing in-memory AMM harness is not a Solana validator and cannot stand in for Pump execution.
-- Remaining P0 acceptance: (1) reproducible local-validator fixture with pinned program/instruction accounts; (2) build and execute sequential BUY then exact-quantity SELL using ephemeral local payer; (3) transform journal reconciliation records into sealed Rust evidence; (4) daemon/importer handoff and transactional Neon fills; (5) restart/failure-injection tests at every journal and ledger boundary; (6) verify closed outcome and score are created exactly once and only mature reconciled outcomes reach learner.
-- No VPS deployment or Mainnet operation is implied by these merges.
+#### P0 update — localnet BUY/SELL, daemon import and restart recovery (PR #172 / #173)
+
+- PR #172 supplies the stateful loopback executor and durable journal. It reserves idempotently, persists the signature/hash before simulation, records successful simulation before broadcast, records the broadcast attempt before RPC submission, and only emits reconciled evidence after finalized confirmation and exact account-delta reconciliation. Ambiguous broadcasts are recovery-only; retries do not rebroadcast.
+- PR #173 adds the Pump V3 bonding-curve and PumpSwap V2 instruction builders, using their separate account layouts and guards. The local validator bootstrap clones the deployed program IDs and selected public pool/curve accounts into an isolated Agave validator. The ephemeral payer signs and submits only to loopback; Token-2022 is rejected until exact transfer-fee evidence is wired.
+- The round-trip runner builds BUY, reconciles the actual received raw token amount, and builds SELL for that exact amount. It records both finalized legs, transaction hashes, pre/post account-state digests, fees, rent and the original StrategyInput envelope digest.
+- The API exposes account-scoped paired journal evidence. The PAPER daemon polls it, verifies both signatures, mint/origin, state digests and StrategyInput digest, converts the reports into sealed Rust evidence, and calls `PaperBook::persist_validated_round_trip`. The importer recovers an already committed BUY without repeating the strategy entry gate, writes the exact SELL, and relies on the durable ledger plus `refresh_learner_history` to recover an ambiguous close response without double scoring.
+- The acceptance script now injects a controlled failure immediately after the durable BUY commit, kills the one-off daemon, verifies one BUY fill and one open position with no SELL/outcome/score, restarts the normal daemon to complete the exact SELL, restarts it again, and verifies learner restoration plus exactly two fills, one closed outcome and one profit score.
+- CI run `47331336158` passed all 7 jobs: Rust engine, PostgreSQL API integration, collector tests, Devnet guard tests, VPS Compose validation, Android APK and the 10k/50k/100k virtual lab.
+- **Runtime acceptance is still pending.** A read-only Neon check on 2026-12-04 found 0 rows in `paper_local_executions`, `paper_local_execution_events`, `paper_order_requests`, `paper_fills`, `paper_edge_outcomes` and `paper_trade_scores`; 75 observations, 68 WATCH decisions and one 24-hour calibration session exist. The collector's latest market snapshot was `2026-12-04 10:52:07 UTC`, with 0 snapshots in the preceding 15 minutes; Helius/PublicNode heartbeats were around 10:50 UTC. The localnet acceptance run must wait until the collector is healthy and a fresh eligible pool is available.
+- P0 remains **acceptance pending**, not LIVE-ready. No Mainnet signing/broadcast, real wallet or funded wallet is used by this localnet path. No VPS deployment or localnet round trip is claimed until the acceptance script has actually run and its Neon evidence is verified.
 
 ## P1 — executable net quotes: Pump.fun and PumpSwap
 
