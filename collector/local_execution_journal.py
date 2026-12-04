@@ -154,6 +154,14 @@ async def load_recoverable_executions(conn, limit: int=100) -> list[dict[str,Any
     rows=await conn.fetch("""SELECT execution_id,idempotency_key,payer,mint,quote_mint,leg,
       input_amount_raw,minimum_output_raw,status,signature,unsigned_transaction_sha256,
       signed_transaction_sha256,updated_at FROM paper_local_executions
-      WHERE status IN ('broadcast_attempted','broadcast','finalized','unknown')
+      WHERE status IN ('planned','signed','simulated','broadcast_attempted','broadcast','finalized','unknown')
       ORDER BY updated_at ASC LIMIT $1""",limit)
-    return [dict(row) for row in rows]
+    result = []
+    for row in rows:
+        item = dict(row)
+        item["recovery_action"] = (
+            "safe_to_abandon_without_rpc" if item["status"] in {"planned", "signed", "simulated"}
+            else "query_signature_status_only"
+        )
+        result.append(item)
+    return result
