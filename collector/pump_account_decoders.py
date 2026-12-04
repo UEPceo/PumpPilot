@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
 PUMPSWAP_PROGRAM_ID = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+PUMP_FEES_PROGRAM_ID = "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"
 PUMP_GLOBAL_DISC = bytes((167, 232, 232, 177, 200, 108, 114, 127))
 PUMP_FEE_CONFIG_DISC = bytes((143, 52, 146, 187, 219, 123, 76, 155))
 PUMPSWAP_GLOBAL_CONFIG_DISC = bytes((149, 8, 156, 202, 160, 252, 176, 217))
@@ -47,6 +48,7 @@ class PumpFeeConfig:
 class PumpGlobalFees:
     fee_basis_points: int
     creator_fee_basis_points: int
+    block0_tax_bps: int
     enable_migrate: bool
     pool_migration_fee: int
 
@@ -134,7 +136,7 @@ def _tiers(data: bytes, offset: int, name: str) -> tuple[tuple[DecodedFeeTier, .
     return tuple(result), offset
 
 
-def decode_pump_fee_config(data: bytes, *, actual_owner: str, expected_owner: str) -> PumpFeeConfig:
+def decode_pump_fee_config(data: bytes, *, actual_owner: str, expected_owner: str = PUMP_FEES_PROGRAM_ID) -> PumpFeeConfig:
     """Decode the Anchor FeeConfig layout from pump.json, including both tier vectors."""
     _owner(data, actual_owner, expected_owner)
     _disc(data, PUMP_FEE_CONFIG_DISC, "pump_fee_config")
@@ -152,9 +154,11 @@ def decode_pump_fee_config(data: bytes, *, actual_owner: str, expected_owner: st
 
 
 def decode_pump_global_fees(data: bytes, *, actual_owner: str) -> PumpGlobalFees:
-    """Decode only stable fee fields from the current Pump Global prefix."""
+    """Decode Pump Global fee fields, including Block0 tax, from the current IDL."""
     _owner(data, actual_owner, PUMP_PROGRAM_ID)
     _disc(data, PUMP_GLOBAL_DISC, "pump_global")
+    if len(data) < 1104:
+        raise AccountDecodeError("pump_global_layout_truncated")
     enable_migrate = _bool(data, 145, "enable_migrate")
     fee_bps = _u(data, 105, 8, "fee_basis_points")
     creator_bps = _u(data, 154, 8, "creator_fee_basis_points")
@@ -163,6 +167,7 @@ def decode_pump_global_fees(data: bytes, *, actual_owner: str) -> PumpGlobalFees
     return PumpGlobalFees(
         fee_basis_points=fee_bps,
         creator_fee_basis_points=creator_bps,
+        block0_tax_bps=_u(data, 1096, 8, "block0_tax_bps"),
         enable_migrate=enable_migrate,
         pool_migration_fee=_u(data, 146, 8, "pool_migration_fee"),
     )
@@ -215,7 +220,7 @@ def decode_token2022_transfer_fee_config(
                 if bps > 10_000:
                     raise AccountDecodeError("token_2022_transfer_fee_bps_invalid")
                 return TransferFee(epoch, maximum, bps)
-            found = Token2022TransferFeeConfig(fee(80), fee(98))
+            found = Token2022TransferFeeConfig(fee(72), fee(90))
         offset += length
     if found is None:
         raise AccountDecodeError("token_2022_transfer_fee_extension_missing")
