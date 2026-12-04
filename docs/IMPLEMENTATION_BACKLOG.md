@@ -272,10 +272,13 @@ Esta sección prevalece sobre las notas históricas contradictorias anteriores. 
 ### Still required before claiming a demonstrated daemon-level PAPER loop
 - [ ] Run the Rust paper_runtime_daemon against a dedicated staging collector/PostgreSQL stack with two separately provisioned independent Solana providers.
 - [ ] Capture one candidate's complete field-level provenance from raw provider notifications through StrategyInput; assert the same mint, provider identities, slots, quote IDs and timestamps at each boundary.
-- [ ] Prove the daemon itself creates a quote-only simulated entry using the typed StrategyInput, on-chain quorum, learner and persisted ledger; the API tests above do not prove this worker path with live provider data.
+- [ ] Implement a separately validated PAPER fill model based on built and simulated transactions, with exact size, token extensions, fees, priority fees, transfer fees, minimum output, route validity and failure semantics. The current Jupiter route quote is indicative only and is deliberately blocked from creating positions.
+- [ ] Prove the daemon itself evaluates typed StrategyInput, on-chain quorum and learner against live independently sourced candidate data, then persists a simulated fill only through the validated fill model. The API tests above do not prove this worker path with live provider data.
 - [ ] Terminate the Rust daemon with an open/partially exited PAPER position, restart it, and verify exact position/fill/idempotency/learner restoration against PostgreSQL.
-- [ ] Implement and test quote-backed PAPER exit fills; current adaptive position management persists directives but does not execute simulated exits in the daemon.
+- [ ] Implement and test simulated PAPER entry and exit fills from validated transaction simulations; current adaptive position management persists directives but does not execute simulated exits in the daemon.
 - [ ] Inject provider 429/disconnect, slot gap, stale or conflicting evidence, quote expiry, API timeout, duplicate candidate, process crash and database restart. Every fault must freeze entries and preserve ledger invariants.
 - [ ] Export a reproducible staging trace and reconcile candidate -> decision -> quote -> simulated order/fill -> ledger -> closed outcome -> learner update -> next decision.
 
 **Safety boundary:** PAPER only. The Jupiter round-trip is quote evidence for a simulated fill, not a transaction execution guarantee. No signer, funded wallet, transaction submission or mainnet broadcast is permitted. No LIVE readiness claim until separately authorized, independently verified end-to-end testing exists.
+
+- [x] Fail closed on Jupiter quote-only/indicative routes: a route quote with complete fee metadata is not a fill model and cannot open a PAPER position; record `validated_paper_execution_model_unavailable` until a validated build/simulation adapter exists.
