@@ -35,7 +35,7 @@ def _token_account(account: dict[str, Any], *, mint: str, owner: str) -> tuple[i
         raise LocalValidatorError("token_account_amount_invalid")
     return int(raw), decimals
 
-def _transaction_programs(encoded: str, signer: str) -> tuple[bytes, tuple[str, ...]]:
+def _transaction_programs(encoded: str, signer: str) -> tuple[bytes, tuple[str, ...], tuple[str, ...]]:
     try:
         raw = base64.b64decode(encoded, validate=True)
         tx = VersionedTransaction.from_bytes(raw)
@@ -55,7 +55,7 @@ def _transaction_programs(encoded: str, signer: str) -> tuple[bytes, tuple[str, 
             raise LocalValidatorError("instruction_program_index_invalid") from exc
     if not programs:
         raise LocalValidatorError("transaction_has_no_instructions")
-    return raw, tuple(programs)
+    return raw, tuple(programs), keys
 
 def _account_at(response: dict[str, Any], index: int) -> dict[str, Any]:
     values = response.get("value") if isinstance(response, dict) else None
