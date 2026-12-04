@@ -143,7 +143,53 @@ pub struct ValidatedRoundTrip {
     sell: ValidatedExecutionEvidence,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaperRoundTripAmounts {
+    pub buy_input_sol: f64,
+    pub buy_fees_sol: f64,
+    pub bought_token_quantity: f64,
+    pub sell_proceeds_sol: f64,
+    pub sell_fees_sol: f64,
+    pub sold_token_quantity: f64,
+    pub net_pnl_sol: f64,
+}
+
 impl ValidatedRoundTrip {
+    /// Convert validated raw deltas to PAPER units. Token transfer fees remain in
+    /// token raw units and are not incorrectly added to lamport-denominated costs.
+    pub fn paper_amounts(&self) -> Result<PaperRoundTripAmounts, EvidenceError> {
+        fn lamport_fees(report: &ExecutionEvidenceReport) -> Result<u64, EvidenceError> {
+            report.network_fees_lamports.checked_add(report.priority_fees_lamports)
+                .and_then(|v| v.checked_add(report.rent_lamports))
+                .and_then(|v| v.checked_add(report.protocol_fees_lamports))
+                .and_then(|v| v.checked_add(report.creator_fees_lamports))
+                .and_then(|v| v.checked_add(report.lp_fees_lamports))
+                .and_then(|v| v.checked_add(report.block0_fees_lamports))
+                .ok_or(EvidenceError::FeeOverflow)
+        }
+        let buy = self.buy.report();
+        let sell = self.sell.report();
+        let token_scale = 10_f64.powi(buy.token_decimals as i32);
+        let buy_input_sol = buy.input_amount_raw as f64 / 1_000_000_000.0;
+        let buy_fees_sol = lamport_fees(buy)? as f64 / 1_000_000_000.0;
+        let bought_token_quantity = buy.output_amount_raw as f64 / token_scale;
+        let sell_proceeds_sol = sell.output_amount_raw as f64 / 1_000_000_000.0;
+        let sell_fees_sol = lamport_fees(sell)? as f64 / 1_000_000_000.0;
+        let sold_token_quantity = sell.input_amount_raw as f64 / token_scale;
+        let net_pnl_sol = sell_proceeds_sol - sell_fees_sol - buy_input_sol - buy_fees_sol;
+        let values = [buy_input_sol, buy_fees_sol, bought_token_quantity,
+                      sell_proceeds_sol, sell_fees_sol, sold_token_quantity, net_pnl_sol];
+        if values.iter().any(|value| !value.is_finite())
+            || buy_input_sol <= 0.0 || bought_token_quantity <= 0.0
+            || sell_proceeds_sol <= 0.0 || sold_token_quantity <= 0.0 {
+            return Err(EvidenceError::ZeroAmount);
+        }
+        Ok(PaperRoundTripAmounts {
+            buy_input_sol, buy_fees_sol, bought_token_quantity,
+            sell_proceeds_sol, sell_fees_sol, sold_token_quantity, net_pnl_sol,
+        })
+    }
+
     pub fn validate(
         buy: ValidatedExecutionEvidence,
         sell: ValidatedExecutionEvidence,
