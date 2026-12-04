@@ -148,12 +148,34 @@ async def append_event(conn, execution_id: UUID, event_type: str, provider: str,
             raise LocalExecutionJournalConflict("paper_local_journal_event_conflict")
     return True
 
+
+async def abandon_prebroadcast_execution(conn, execution_id: UUID, expected_status: str,
+    reason: str = "recovery_prebroadcast_abandoned") -> str:
+    """Close a journal attempt only when it is proven no send was attempted."""
+    if expected_status not in {"planned", "signed", "simulated"}:
+        raise ValueError("paper_local_journal_prebroadcast_state_required")
+    async with conn.transaction():
+        status = await transition_execution(conn, execution_id, expected_status, "failed",
+            failure_code=reason)
+        await append_event(conn, execution_id, "execution_failed", "localnet",
+            {"reason": reason, "broadcast_attempted": False})
+    return status
+
+
 async def load_recoverable_executions(conn, limit: int=100) -> list[dict[str,Any]]:
     if isinstance(limit,bool) or not isinstance(limit,int) or not 1<=limit<=1000:
         raise ValueError("paper_local_journal_recovery_limit_invalid")
     rows=await conn.fetch("""SELECT execution_id,idempotency_key,payer,mint,quote_mint,leg,
       input_amount_raw,minimum_output_raw,status,signature,unsigned_transaction_sha256,
       signed_transaction_sha256,updated_at FROM paper_local_executions
-      WHERE status IN ('broadcast_attempted','broadcast','finalized','unknown')
+      WHERE status IN ('planned','signed','simulated','broadcast_attempted','broadcast','finalized','unknown')
       ORDER BY updated_at ASC LIMIT $1""",limit)
-    return [dict(row) for row in rows]
+    result = []
+    for row in rows:
+        item = dict(row)
+        item["recovery_action"] = (
+            "safe_to_abandon_without_rpc" if item["status"] in {"planned", "signed", "simulated"}
+            else "query_signature_status_only"
+        )
+        result.append(item)
+    return result

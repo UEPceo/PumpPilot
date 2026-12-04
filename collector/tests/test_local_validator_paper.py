@@ -94,3 +94,51 @@ class LocalValidatorPaperTests(unittest.TestCase):
             _assert_associated_token_account(str(Pubkey.new_unique()), mint=str(mint), owner=str(owner), token_program=token_program)
         with self.assertRaisesRegex(LocalValidatorError, 'program_unverified'):
             _assert_associated_token_account(str(expected), mint=str(mint), owner=str(owner), token_program='BadProgram')
+
+    def test_journal_enabled_executor_requires_stable_idempotency_key(self):
+        import asyncio
+        import base64
+        from solders.hash import Hash
+        from solders.instruction import AccountMeta, Instruction
+        from solders.message import MessageV0
+        from solders.pubkey import Pubkey
+        from solders.signature import Signature
+        from solders.transaction import VersionedTransaction
+        from collector.local_validator_paper import LocalValidatorExecutionBackend
+
+        backend = LocalValidatorExecutionBackend("http://127.0.0.1:8899", journal_pool=object())
+        program = Pubkey.new_unique()
+        token_account = Pubkey.new_unique()
+        quote_account = Pubkey.new_unique()
+        message = MessageV0.try_compile(
+            backend.payer.pubkey(),
+            [Instruction(program, b"swap", [
+                AccountMeta(token_account, False, True),
+                AccountMeta(quote_account, False, True),
+            ])],
+            [], Hash.default(),
+        )
+        unsigned = VersionedTransaction.populate(message, [Signature.default()])
+        encoded = base64.b64encode(bytes(unsigned)).decode("ascii")
+        with self.assertRaisesRegex(LocalValidatorError, "journal_idempotency_key_required"):
+            asyncio.run(backend.execute(
+                encoded_transaction=encoded, expected_program_ids={str(program)},
+                mint=str(Pubkey.new_unique()), quote_mint=str(Pubkey.new_unique()),
+                token_account=str(token_account), quote_account=str(quote_account),
+                leg="buy", expected_input_raw=100, minimum_output_raw=90,
+            ))
+
+    def test_stateful_execution_is_disabled_without_journal_pool(self):
+        import asyncio
+        from collector.local_validator_paper import LocalValidatorExecutionBackend
+
+        backend = LocalValidatorExecutionBackend("http://127.0.0.1:8899")
+        with self.assertRaisesRegex(LocalValidatorError, "journal_required"):
+            asyncio.run(backend.execute(
+                encoded_transaction="", expected_program_ids={"Program1111111111111111111111111111111111"},
+                mint="Mint111111111111111111111111111111111111111",
+                quote_mint="Quote1111111111111111111111111111111111111",
+                token_account="TokenAccount111111111111111111111111111111",
+                quote_account="QuoteAccount11111111111111111111111111111",
+                leg="buy", expected_input_raw=100, minimum_output_raw=90,
+            ))

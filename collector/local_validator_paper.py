@@ -185,7 +185,8 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
     It is deliberately not a production or Devnet signer.
     """
     def __init__(self, rpc_url: str, *, timeout_seconds: float = 10.0,
-                 confirmation_polls: int = 20, poll_interval_seconds: float = 0.25):
+                 confirmation_polls: int = 20, poll_interval_seconds: float = 0.25,
+                 journal_pool=None):
         from solders.keypair import Keypair
         super().__init__(rpc_url, timeout_seconds=timeout_seconds)
         if (isinstance(confirmation_polls, bool) or not isinstance(confirmation_polls, int)
@@ -195,6 +196,21 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
         self._payer = Keypair()
         self.confirmation_polls = confirmation_polls
         self.poll_interval_seconds = poll_interval_seconds
+        self.journal_pool = journal_pool
+
+    async def _journal_transition(self, execution_id, expected_status, next_status, *,
+            event_type, payload, signature=None, signed_hash=None, final_evidence=None,
+            failure_code=None, slot=None):
+        if self.journal_pool is None:
+            return
+        from .local_execution_journal import transition_execution, append_event
+        async with self.journal_pool.acquire() as conn:
+            async with conn.transaction():
+                await transition_execution(conn, execution_id, expected_status, next_status,
+                    signature=signature, signed_hash=signed_hash,
+                    final_evidence=final_evidence, failure_code=failure_code)
+                await append_event(conn, execution_id, event_type, "localnet", payload,
+                    signature=signature, slot=slot)
 
     @property
     def payer(self):
@@ -207,11 +223,15 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
 
     async def execute(self, *, encoded_transaction: str, expected_program_ids: set[str],
         mint: str, quote_mint: str, token_account: str, quote_account: str,
-        leg: str, expected_input_raw: int, minimum_output_raw: int) -> dict[str, Any]:
+        leg: str, expected_input_raw: int, minimum_output_raw: int,
+        idempotency_key: str | None = None, decision_digest: str | None = None) -> dict[str, Any]:
         import asyncio
+        from uuid import NAMESPACE_URL, uuid5
         from solders.transaction import VersionedTransaction
         from solders.signature import Signature
 
+        if self.journal_pool is None:
+            raise LocalValidatorError("local_validator_journal_required")
         raw, invoked, account_keys = _transaction_programs(encoded_transaction, self.payer_pubkey)
         if not expected_program_ids:
             raise LocalValidatorError("transaction_program_allowlist_empty")
@@ -220,6 +240,31 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
         allowed = set(expected_program_ids) | {COMPUTE_BUDGET_PROGRAM}
         if set(invoked) - allowed or not set(expected_program_ids).issubset(set(invoked)):
             raise LocalValidatorError("transaction_program_allowlist_mismatch")
+
+        journal_execution_id = None
+        if self.journal_pool is not None:
+            if not isinstance(idempotency_key, str) or not 16 <= len(idempotency_key) <= 128:
+                raise LocalValidatorError("local_validator_journal_idempotency_key_required")
+            if decision_digest is not None and (not isinstance(decision_digest, str) or len(decision_digest) != 64 or any(ch not in "0123456789abcdef" for ch in decision_digest)):
+                raise LocalValidatorError("local_validator_decision_digest_invalid")
+            execution_id = uuid5(NAMESPACE_URL, f"pumppilot-localnet:{idempotency_key}")
+            from .local_execution_journal import reserve_execution, append_event
+            request = {
+                "execution_id": str(execution_id), "idempotency_key": idempotency_key,
+                "cluster": "localnet", "payer": self.payer_pubkey, "mint": mint,
+                "quote_mint": quote_mint, "leg": leg,
+                "input_amount_raw": str(expected_input_raw), "minimum_output_raw": str(minimum_output_raw),
+                "unsigned_transaction_sha256": hashlib.sha256(raw).hexdigest(),
+                "request_evidence": {"decision_digest": decision_digest or "", "program_ids": sorted(expected_program_ids)},
+            }
+            async with self.journal_pool.acquire() as conn:
+                async with conn.transaction():
+                    reservation = await reserve_execution(conn, request)
+                    if reservation["status"] != "planned":
+                        raise LocalValidatorError("local_validator_journal_recovery_required")
+                    await append_event(conn, execution_id, "execution_reserved", "localnet",
+                        {"unsigned_transaction_sha256": request["unsigned_transaction_sha256"]})
+            journal_execution_id = execution_id
 
         addresses = [token_account, quote_account]
         async with aiohttp.ClientSession(timeout=self.timeout) as session:
@@ -242,6 +287,12 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             if not all(signed.verify_with_results()):
                 raise LocalValidatorError("ephemeral_local_signature_invalid")
             encoded_signed = base64.b64encode(signed_raw).decode("ascii")
+            signature = str(signed.signatures[0])
+            signed_hash = hashlib.sha256(signed_raw).hexdigest()
+            if journal_execution_id is not None:
+                await self._journal_transition(journal_execution_id, "planned", "signed",
+                    event_type="transaction_signed", payload={"signed_transaction_sha256": signed_hash},
+                    signature=signature, signed_hash=signed_hash)
             sim = await self._rpc(session, "simulateTransaction", [
                 encoded_signed, {"encoding":"base64","commitment":"confirmed",
                     "sigVerify":True,"replaceRecentBlockhash":False,
@@ -253,17 +304,30 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             simulated_accounts = sim_value.get("accounts")
             if not isinstance(simulated_accounts, list) or len(simulated_accounts) != 2:
                 raise LocalValidatorError("local_validator_simulation_accounts_missing")
-            validate_simulated_token_deltas(
+            simulation_deltas = validate_simulated_token_deltas(
                 before=before, simulated={"context": sim.get("context"), "value": simulated_accounts},
                 mint=mint, quote_mint=quote_mint, owner=self.payer_pubkey, leg=leg,
                 expected_input_raw=expected_input_raw, minimum_output_raw=minimum_output_raw)
+            if journal_execution_id is not None:
+                await self._journal_transition(journal_execution_id, "signed", "simulated",
+                    event_type="simulation_passed",
+                    payload={"input_amount_raw": simulation_deltas["input_amount_raw"],
+                        "output_amount_raw": simulation_deltas["output_amount_raw"],
+                        "simulation_slot": simulation_deltas["simulation_slot"]},
+                    signature=signature, slot=simulation_deltas["simulation_slot"])
+                await self._journal_transition(journal_execution_id, "simulated", "broadcast_attempted",
+                    event_type="broadcast_attempted", payload={"signed_transaction_sha256": signed_hash},
+                    signature=signature)
             # A simulation is a preflight only. It never counts as a fill.
             sent = await self._rpc(session, "sendTransaction", [
                 encoded_signed, {"encoding":"base64","skipPreflight":False,
                     "preflightCommitment":"confirmed","maxRetries":0},
             ])
-            if not isinstance(sent, str) or sent != str(signed.signatures[0]):
+            if not isinstance(sent, str) or sent != signature:
                 raise LocalValidatorError("local_validator_signature_mismatch")
+            if journal_execution_id is not None:
+                await self._journal_transition(journal_execution_id, "broadcast_attempted", "broadcast",
+                    event_type="broadcast_accepted", payload={"rpc_accepted": True}, signature=signature)
             confirmed = False
             for _ in range(self.confirmation_polls):
                 status_result = await self._rpc(session, "getSignatureStatuses",
@@ -272,12 +336,20 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
                 status = statuses[0] if isinstance(statuses, list) and statuses else None
                 if isinstance(status, dict):
                     if status.get("err") is not None:
+                        if journal_execution_id is not None:
+                            await self._journal_transition(journal_execution_id, "broadcast", "failed",
+                                event_type="execution_failed", payload={"reason":"onchain_transaction_error"},
+                                signature=signature, failure_code="onchain_transaction_error")
                         raise LocalValidatorError("local_validator_transaction_failed")
                     if status.get("confirmationStatus") == "finalized":
                         confirmed = True
                         break
                 await asyncio.sleep(self.poll_interval_seconds)
             if not confirmed:
+                if journal_execution_id is not None:
+                    await self._journal_transition(journal_execution_id, "broadcast", "unknown",
+                        event_type="recovery_observed", payload={"reason":"confirmation_timeout"},
+                        signature=signature, failure_code="confirmation_timeout")
                 raise LocalValidatorError("local_validator_confirmation_timeout")
             tx_result = await self._rpc(session, "getTransaction", [
                 sent, {"encoding":"jsonParsed","commitment":"finalized",
@@ -287,7 +359,16 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
                 raise LocalValidatorError("local_validator_transaction_metadata_missing")
             meta = tx_result["meta"]
             if meta.get("err") is not None:
+                if journal_execution_id is not None:
+                    await self._journal_transition(journal_execution_id, "broadcast", "failed",
+                        event_type="execution_failed", payload={"reason":"finalized_transaction_error"},
+                        signature=signature, failure_code="finalized_transaction_error")
                 raise LocalValidatorError("local_validator_transaction_failed")
+            tx_slot_for_journal = tx_result.get("slot")
+            if journal_execution_id is not None:
+                await self._journal_transition(journal_execution_id, "broadcast", "finalized",
+                    event_type="provider_finalized", payload={"finalized": True},
+                    signature=signature, slot=tx_slot_for_journal)
             after = await self._rpc(session, "getMultipleAccounts",
                 [addresses, {"encoding":"jsonParsed","commitment":"finalized"}])
 
@@ -303,9 +384,16 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             before=before, simulated=after, mint=mint, quote_mint=quote_mint,
             owner=self.payer_pubkey, leg=leg, expected_input_raw=expected_input_raw,
             minimum_output_raw=minimum_output_raw, max_slot_gap=32)
+        final_evidence = {**deltas, "slot": tx_slot, "network_fee_lamports": meta.get("fee"),
+            "transaction_digest": hashlib.sha256(signed_raw).hexdigest()}
+        if journal_execution_id is not None:
+            await self._journal_transition(journal_execution_id, "finalized", "reconciled",
+                event_type="account_deltas_reconciled", payload=final_evidence,
+                signature=signature, final_evidence=final_evidence, slot=tx_slot)
         return {**deltas, "origin":"local_validator_confirmed_execution",
             "transaction_signature":sent,
             "transaction_digest":hashlib.sha256(signed_raw).hexdigest(),
             "slot":tx_slot, "network_fee_lamports":meta.get("fee"),
             "simulation_only":False, "signed":True, "broadcast":True,
-            "cluster":"localnet", "payer":self.payer_pubkey}
+            "cluster":"localnet", "payer":self.payer_pubkey,
+            "journal_execution_id":str(journal_execution_id), "journal_status":"reconciled"}
