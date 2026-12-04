@@ -11,6 +11,7 @@ import hashlib
 import os
 import secrets
 import time
+from uuid import UUID
 from typing import Any, Mapping
 
 import aiohttp
@@ -214,6 +215,7 @@ async def execute_local_pump_round_trip(
     minimum_sell_quote_raw: int,
     round_trip_id: str,
     strategy_input_envelope: str | None = None,
+    paper_account_id: str | None = None,
 ) -> dict[str, Any]:
     """Run a localnet BUY and an exact-quantity SELL, both journaled and finalized."""
     if not isinstance(backend, LocalValidatorExecutionBackend) or backend.journal_pool is None:
@@ -246,6 +248,10 @@ async def execute_local_pump_round_trip(
     if strategy_input_envelope is None:
         strategy_input_envelope = await fetch_strategy_input_envelope(mint, timeout=backend.timeout)
     decision_digest = hashlib.sha256(strategy_input_envelope.encode("utf-8")).hexdigest()
+    try:
+        paper_account_id = str(UUID(paper_account_id or os.environ.get("PAPER_ACCOUNT_ID", "")))
+    except (ValueError, TypeError, AttributeError):
+        raise LocalValidatorError("local_fixture_paper_account_id_required") from None
     bound = dict(accounts)
     if venue == "pump":
         bound["user"] = backend.payer_pubkey
@@ -294,7 +300,7 @@ async def execute_local_pump_round_trip(
         leg="buy", expected_input_raw=quote_budget_lamports,
         minimum_output_raw=minimum_buy_token_raw,
         idempotency_key=f"{round_trip_id}:buy", decision_digest=decision_digest,
-        strategy_input_envelope=strategy_input_envelope, rent_lamports=rent_lamports,
+        strategy_input_envelope=strategy_input_envelope, paper_account_id=paper_account_id, rent_lamports=rent_lamports,
         additional_network_fees_lamports=setup_network_fees, quote_mode=quote_mode,
         rent_in_execution_lamports=execution_rent_lamports,
     )
@@ -321,7 +327,7 @@ async def execute_local_pump_round_trip(
         leg="sell", expected_input_raw=exact_bought_raw,
         minimum_output_raw=minimum_sell_quote_raw,
         idempotency_key=f"{round_trip_id}:sell", decision_digest=decision_digest,
-        strategy_input_envelope=strategy_input_envelope, quote_mode=quote_mode,
+        strategy_input_envelope=strategy_input_envelope, paper_account_id=paper_account_id, quote_mode=quote_mode,
     )
     if int(sell["input_amount_raw"]) != exact_bought_raw:
         raise LocalValidatorError("local_fixture_sell_not_exact_buy_quantity")
