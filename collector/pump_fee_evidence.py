@@ -1,0 +1,145 @@
+"""Dual-RPC, same-slot-window retrieval for Pump fee and Token-2022 account evidence.
+
+Addresses must be derived by the caller from the pinned venue IDL/PDA rules.
+This module only retrieves and decodes accounts; it does not calculate quotes,
+claim execution readiness, sign, or submit transactions.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlparse
+
+import aiohttp
+
+from .pump_account_decoders import (
+    PUMP_FEES_PROGRAM_ID,
+    PUMP_PROGRAM_ID,
+    PUMPSWAP_PROGRAM_ID,
+    TOKEN_2022_PROGRAM_ID,
+    decode_pump_fee_config,
+    decode_pump_global_fees,
+    decode_pumpswap_global_config,
+    decode_token2022_transfer_fee_config,
+)
+
+
+class PumpFeeEvidenceError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class RpcAccountEvidence:
+    address: str
+    owner: str
+    data: bytes
+    slot: int
+
+
+@dataclass(frozen=True)
+class DualRpcFeeEvidence:
+    kind: str
+    address: str
+    provider_a_slot: int
+    provider_b_slot: int
+    conservative_slot: int
+    account_digest: str
+    decoded: Any
+
+
+def _validate_rpc_pair(rpc_a: str, rpc_b: str) -> None:
+    a, b = urlparse(rpc_a), urlparse(rpc_b)
+    if a.scheme != "https" or b.scheme != "https" or not a.hostname or not b.hostname:
+        raise PumpFeeEvidenceError("two_https_rpc_providers_required")
+    if a.hostname == b.hostname:
+        raise PumpFeeEvidenceError("independent_rpc_hosts_required")
+
+
+async def _rpc_account(
+    session: aiohttp.ClientSession, url: str, bearer: str, address: str
+) -> RpcAccountEvidence:
+    headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
+    try:
+        async with session.post(
+            url,
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo",
+                  "params": [address, {"encoding": "base64", "commitment": "confirmed"}]},
+        ) as response:
+            if response.status != 200:
+                raise PumpFeeEvidenceError(f"rpc_http_{response.status}")
+            payload = await response.json(content_type=None)
+    except PumpFeeEvidenceError:
+        raise
+    except Exception:
+        raise PumpFeeEvidenceError("rpc_account_transport_failed") from None
+    if not isinstance(payload, dict) or payload.get("error"):
+        raise PumpFeeEvidenceError("rpc_account_response_invalid")
+    result = payload.get("result")
+    context = result.get("context") if isinstance(result, dict) else None
+    value = result.get("value") if isinstance(result, dict) else None
+    slot = context.get("slot") if isinstance(context, dict) else None
+    if isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0:
+        raise PumpFeeEvidenceError("rpc_account_slot_invalid")
+    if not isinstance(value, dict):
+        raise PumpFeeEvidenceError("rpc_account_missing")
+    owner, data = value.get("owner"), value.get("data")
+    if not isinstance(owner, str) or not isinstance(data, list) or len(data) != 2 or data[1] != "base64":
+        raise PumpFeeEvidenceError("rpc_account_encoding_invalid")
+    try:
+        raw = base64.b64decode(data[0], validate=True)
+    except Exception:
+        raise PumpFeeEvidenceError("rpc_account_base64_invalid") from None
+    if not raw:
+        raise PumpFeeEvidenceError("rpc_account_empty")
+    return RpcAccountEvidence(address, owner, raw, slot)
+
+
+async def fetch_dual_rpc_fee_evidence(
+    session: aiohttp.ClientSession,
+    *,
+    kind: str,
+    address: str,
+    rpc_a: str,
+    rpc_b: str,
+    bearer_a: str = "",
+    bearer_b: str = "",
+    max_slot_gap: int = 2,
+) -> DualRpcFeeEvidence:
+    """Fetch one account independently twice, require byte-identical data and owners."""
+    _validate_rpc_pair(rpc_a, rpc_b)
+    if not isinstance(address, str) or not address or max_slot_gap < 0:
+        raise PumpFeeEvidenceError("fee_account_request_invalid")
+    a, b = await asyncio.gather(
+        _rpc_account(session, rpc_a, bearer_a, address),
+        _rpc_account(session, rpc_b, bearer_b, address),
+    )
+    if a.owner != b.owner or a.data != b.data:
+        raise PumpFeeEvidenceError("fee_account_provider_state_conflict")
+    if abs(a.slot - b.slot) > max_slot_gap:
+        raise PumpFeeEvidenceError("fee_account_provider_slot_gap")
+    expected = {
+        "pump_global": PUMP_PROGRAM_ID,
+        "pump_fee_config": PUMP_FEES_PROGRAM_ID,
+        "pumpswap_global_config": PUMPSWAP_PROGRAM_ID,
+        "token_2022_mint": TOKEN_2022_PROGRAM_ID,
+    }.get(kind)
+    if expected is None:
+        raise PumpFeeEvidenceError("fee_account_kind_unsupported")
+    if a.owner != expected:
+        raise PumpFeeEvidenceError("fee_account_owner_mismatch")
+    if kind == "pump_global":
+        decoded = decode_pump_global_fees(a.data, actual_owner=a.owner)
+    elif kind == "pump_fee_config":
+        decoded = decode_pump_fee_config(a.data, actual_owner=a.owner)
+    elif kind == "pumpswap_global_config":
+        decoded = decode_pumpswap_global_config(a.data, actual_owner=a.owner)
+    else:
+        decoded = decode_token2022_transfer_fee_config(a.data, actual_owner=a.owner)
+    import hashlib
+    digest = hashlib.sha256(a.owner.encode() + b"\\0" + a.data).hexdigest()
+    return DualRpcFeeEvidence(
+        kind, address, a.slot, b.slot, min(a.slot, b.slot), digest, decoded
+    )
