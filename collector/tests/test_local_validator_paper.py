@@ -31,17 +31,21 @@ class LocalValidatorPaperTests(unittest.TestCase):
             mint=self.mint,quote_mint=self.quote,owner=self.owner,leg=leg,
             expected_input_raw=amount,minimum_output_raw=minimum)
 
-    def test_buy_measures_net_token_credit_and_exact_quote_debit(self):
-        result=self.run_delta("buy",100,1000,150,900,100,40)
-        self.assertEqual(result["input_amount_raw"],100)
+    def test_buy_measures_net_token_credit_within_quote_budget_cap(self):
+        result=self.run_delta("buy",100,1000,150,925,100,40)
+        self.assertEqual(result["input_amount_raw"],75)
         self.assertEqual(result["output_amount_raw"],50)
+
+    def test_buy_rejects_quote_debit_above_budget_cap(self):
+        with self.assertRaisesRegex(LocalValidatorError,"input_debit_exceeds_budget"):
+            self.run_delta("buy",100,1000,150,899,100,40)
 
     def test_sell_requires_exact_owned_token_debit(self):
         result=self.run_delta("sell",150,900,100,1020,50,100)
         self.assertEqual(result["input_amount_raw"],50)
         self.assertEqual(result["output_amount_raw"],120)
 
-    def test_rejects_partial_sell(self):
+    def test_sell_requires_exact_owned_token_debit(self):
         with self.assertRaisesRegex(LocalValidatorError,"input_debit_not_exact"):
             self.run_delta("sell",150,900,101,1020,50,100)
 
