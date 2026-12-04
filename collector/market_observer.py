@@ -17,7 +17,7 @@ from typing import Any
 import aiohttp
 import asyncpg
 
-from .shadow_outcomes import label_matured_observations
+from .shadow_outcomes import label_matured_observations, label_matured_ohlcv_observations
 from .gecko_ohlcv import start_ohlcv_task
 
 LOG = logging.getLogger("pumppilot.market_observer")
@@ -367,8 +367,12 @@ async def run_with_pool(pool: asyncpg.Pool) -> None:
                 if loop_now >= next_shadow_label_at:
                     try:
                         labelled = await label_matured_observations(pool)
-                        if labelled:
-                            LOG.info("strategy shadow outcomes labelled=%d", labelled)
+                        ohlcv_labelled = await label_matured_ohlcv_observations(pool)
+                        if labelled or ohlcv_labelled:
+                            LOG.info(
+                                "strategy shadow outcomes labelled dexscreener=%d geckoterminal_1m=%d",
+                                labelled, ohlcv_labelled,
+                            )
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
