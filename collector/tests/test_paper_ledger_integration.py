@@ -825,7 +825,7 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             final_position = {
                 "remaining_token_quantity": "0",
                 "remaining_cost_basis_sol": "0",
-                "realized_net_pnl_sol": "0.001", "closed": True,
+                "realized_net_pnl_sol": total_pnl, "closed": True,
                 "requested_reduction_bps": 0, "exit_review_required": False,
             }
             final_kwargs = dict(
