@@ -726,17 +726,17 @@ mod tests {
             }
         }).collect::<Vec<_>>().join(",");
         let prefix = format!(
-            "\\"contract_id\\":\\"pumppilot.strategy-input.v1\\",\\"evidence_digest\\":\\"{digest}\\",\\"component_statuses\\":{{{statuses}}},\\"missing_components\\":[{missing}],"
+            r#""contract_id":"pumppilot.strategy-input.v1","evidence_digest":"{digest}","component_statuses":{{{statuses}}},"missing_components":[{missing}],"#
         );
         let source = std::str::from_utf8(raw).unwrap();
-        source.replacen("\\"components\\":", &format!("{prefix}\\"components\\":"), 1)
+        source.replacen(r#""components":"#, &format!("{prefix}\"components\":"), 1)
     }
 
     #[test]
     fn rejects_tampered_strategy_input_manifest_digest() {
         let raw = br#"{"schema_version":1,"mint":"11111111111111111111111111111111","generated_at_ms":10000,"components":{}}"#;
         let mut manifested = with_valid_manifest(raw);
-        manifested = manifested.replace("\\"generated_at_ms\\":10000", "\\"generated_at_ms\\":10001");
+        manifested = manifested.replace(r#""generated_at_ms":10000"#, r#""generated_at_ms":10001"#);
         assert_eq!(
             decode_collector_strategy_input_json(manifested.as_bytes(), "11111111111111111111111111111111").unwrap_err(),
             CollectorAdapterError::InvalidEvidenceManifest
