@@ -1,0 +1,196 @@
+"""One-shot, loopback-only P0 Pump/PumpSwap round-trip acceptance runner.
+
+The source RPC is used only to clone public program/pool accounts. The ephemeral
+payer sends all setup and trade transactions only to the loopback test validator.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import signal
+import time
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import asyncpg
+
+from .local_pump_roundtrip import execute_local_pump_round_trip
+from .local_validator_paper import LocalValidatorExecutionBackend
+from .localnet_pump_fixture import _load_manifest, launch_fixture
+
+
+async def _verify_ledger(pool, account_id: UUID, round_trip_id: str, mint: str,
+                         timeout_seconds: int) -> dict:
+    buy_key, sell_key = f"{round_trip_id}:buy", f"{round_trip_id}:sell"
+    deadline = time.monotonic() + timeout_seconds
+    last_state: dict = {}
+    while time.monotonic() < deadline:
+        async with pool.acquire() as conn:
+            journal = await conn.fetch(
+                """SELECT leg,status,signature,final_evidence
+                   FROM paper_local_executions
+                   WHERE request_evidence->>'paper_account_id'=$1::text
+                     AND idempotency_key IN ($2,$3)
+                   ORDER BY leg""",
+                str(account_id), buy_key, sell_key,
+            )
+            orders = await conn.fetch(
+                """SELECT idempotency_key,status
+                   FROM paper_order_requests
+                   WHERE account_id=$1 AND idempotency_key IN ($2,$3)
+                   ORDER BY idempotency_key""",
+                account_id, buy_key, sell_key,
+            )
+            fills = await conn.fetch(
+                """SELECT f.side,f.token_quantity::text AS token_quantity,
+                          f.fee_sol::text AS fee_sol,
+                          f.realized_net_pnl_sol::text AS realized_net_pnl_sol
+                   FROM paper_fills f
+                   JOIN paper_order_requests r ON r.idempotency_key=f.idempotency_key
+                   WHERE r.account_id=$1 AND f.position_id=$2
+                   ORDER BY f.side""",
+                account_id, round_trip_id,
+            )
+            outcome = await conn.fetchrow(
+                """SELECT net_return_fraction::text AS net_return_fraction,closed_at
+                   FROM paper_edge_outcomes WHERE account_id=$1 AND position_id=$2""",
+                account_id, round_trip_id,
+            )
+            score = await conn.fetchrow(
+                """SELECT profit_score,grade,net_pnl_sol::text AS net_pnl_sol
+                   FROM paper_trade_scores WHERE account_id=$1 AND position_id=$2""",
+                account_id, round_trip_id,
+            )
+            position = await conn.fetchrow(
+                """SELECT status,remaining_token_quantity::text AS remaining_token_quantity,
+                          realized_net_pnl_sol::text AS realized_net_pnl_sol
+                   FROM paper_positions WHERE account_id=$1 AND position_id=$2""",
+                account_id, round_trip_id,
+            )
+            decision = await conn.fetchrow(
+                """SELECT action,score,reasons
+                   FROM paper_decisions WHERE account_id=$1 AND mint=$2
+                   ORDER BY created_at DESC LIMIT 1""",
+                account_id, mint,
+            )
+        last_state = {
+            "journal_rows": len(journal),
+            "journal_statuses": [row["status"] for row in journal],
+            "filled_order_requests": len([row for row in orders if row["status"] == "filled"]),
+            "fills": [dict(row) for row in fills],
+            "closed_outcomes": 1 if outcome else 0,
+            "trade_scores": 1 if score else 0,
+            "position": dict(position) if position else None,
+            "latest_decision": dict(decision) if decision else None,
+        }
+        if (len(journal) == 2 and all(row["status"] == "reconciled" for row in journal)
+                and len(orders) == 2 and all(row["status"] == "filled" for row in orders)
+                and len(fills) == 2 and {row["side"] for row in fills} == {"buy", "sell"}
+                and fills[0]["token_quantity"] == fills[1]["token_quantity"]
+                and outcome is not None and score is not None
+                and position is not None and position["status"] == "closed"
+                and position["remaining_token_quantity"] == "0"):
+            return {
+                "status": "P0_LOCALNET_LEDGER_ACCEPTED",
+                "account_id": str(account_id),
+                "round_trip_id": round_trip_id,
+                **last_state,
+            }
+        await asyncio.sleep(2)
+    raise TimeoutError("p0_localnet_ledger_acceptance_timeout:" + json.dumps(last_state, default=str))
+
+
+async def _run(args) -> dict:
+    database_url = os.environ.get("DATABASE_URL", "")
+    account_value = args.paper_account_id or os.environ.get("PAPER_ACCOUNT_ID", "")
+    if not database_url:
+        raise RuntimeError("DATABASE_URL_required")
+    try:
+        account_id = UUID(account_value)
+    except (ValueError, TypeError):
+        raise RuntimeError("PAPER_ACCOUNT_ID_must_be_an_existing_UUID") from None
+
+    pool = await asyncpg.create_pool(database_url, min_size=1, max_size=4)
+    try:
+        async with pool.acquire() as conn:
+            exists = await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM paper_accounts WHERE account_id=$1)",
+                account_id,
+            )
+        if not exists:
+            raise RuntimeError("PAPER_ACCOUNT_ID_not_found_in_Neon")
+
+        venue, accounts, _clone_accounts = _load_manifest(Path(args.manifest))
+        mint = accounts["base_mint"]
+        round_trip_id = args.round_trip_id or f"p0-localnet-{uuid4().hex}"
+        if not 16 <= len(round_trip_id) <= 90:
+            raise ValueError("round_trip_id_length_invalid")
+
+        validator = launch_fixture(
+            Path(args.manifest), Path(args.ledger), rpc_port=args.rpc_port,
+            fresh=args.fresh, startup_timeout=args.startup_timeout,
+        )
+        try:
+            backend = LocalValidatorExecutionBackend(
+                f"http://127.0.0.1:{args.rpc_port}", journal_pool=pool,
+            )
+            execution = await execute_local_pump_round_trip(
+                backend, accounts, venue=venue, mint=mint,
+                token_program=accounts["base_token_program"],
+                quote_budget_lamports=args.quote_budget_lamports,
+                buy_token_amount_raw=args.buy_token_amount_raw,
+                minimum_buy_token_raw=args.minimum_buy_token_raw,
+                minimum_sell_quote_raw=args.minimum_sell_quote_raw,
+                round_trip_id=round_trip_id,
+                paper_account_id=str(account_id),
+            )
+            accepted = await _verify_ledger(
+                pool, account_id, round_trip_id, mint, args.verification_timeout,
+            )
+            return {
+                **accepted,
+                "venue": venue,
+                "mint": mint,
+                "buy_signature": execution["buy"].get("signature"),
+                "sell_signature": execution["sell"].get("signature"),
+                "buy_input_raw": execution["buy"].get("input_amount_raw"),
+                "buy_output_raw": execution["buy"].get("output_amount_raw"),
+                "sell_input_raw": execution["sell"].get("input_amount_raw"),
+                "sell_output_raw": execution["sell"].get("output_amount_raw"),
+                "cluster": "localnet",
+                "broadcast_target": "127.0.0.1",
+            }
+        finally:
+            validator.terminate()
+            try:
+                validator.wait(timeout=20)
+            except Exception:
+                validator.kill()
+                validator.wait(timeout=5)
+    finally:
+        await pool.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run one isolated Pump/PumpSwap localnet P0 round trip.")
+    parser.add_argument("--manifest", required=True, help="Pinned static pool/curve manifest JSON")
+    parser.add_argument("--ledger", default="/data/localnet", help="Local validator ledger directory")
+    parser.add_argument("--rpc-port", type=int, default=8899)
+    parser.add_argument("--fresh", action="store_true", help="Delete and recreate the local ledger")
+    parser.add_argument("--paper-account-id", default=None)
+    parser.add_argument("--round-trip-id", default=None)
+    parser.add_argument("--quote-budget-lamports", type=int, default=10_000_000)
+    parser.add_argument("--buy-token-amount-raw", type=int, default=1_000_000)
+    parser.add_argument("--minimum-buy-token-raw", type=int, default=1)
+    parser.add_argument("--minimum-sell-quote-raw", type=int, default=1)
+    parser.add_argument("--startup-timeout", type=int, default=90)
+    parser.add_argument("--verification-timeout", type=int, default=180)
+    args = parser.parse_args()
+    result = asyncio.run(_run(args))
+    print(json.dumps(result, sort_keys=True, default=str))
+
+
+if __name__ == "__main__":
+    main()
