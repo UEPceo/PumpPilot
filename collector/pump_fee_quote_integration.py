@@ -6,6 +6,7 @@ the exact schedule consumed by a quote assessment.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import asdict
 from typing import Any
@@ -46,7 +47,7 @@ async def fetch_bonding_curve_fee_schedule(session, *, curve_state: Any):
     bearer_a = os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip()
     bearer_b = os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip()
     addresses = derive_pump_fee_account_addresses(curve_state.mint)
-    global_ev, config_ev, mint_result = await __import__("asyncio").gather(
+    global_ev, config_ev, mint_result = await asyncio.gather(
         fetch_dual_rpc_fee_evidence(
             session, kind="pump_global", address=addresses["global"],
             rpc_a=rpc_a, rpc_b=rpc_b, bearer_a=bearer_a, bearer_b=bearer_b,
@@ -148,7 +149,7 @@ def build_bonding_curve_fee_schedule_for_state(
         global_ev.conservative_slot, config_ev.conservative_slot,
         token_2022_evidence.conservative_slot if token_2022_evidence else curve_state.slot,
     )
-    observed = max(curve_state.slot, observed_slot or curve_state.slot)
+    observed = max(\n        curve_state.slot, global_ev.conservative_slot, config_ev.conservative_slot,\n        token_2022_evidence.conservative_slot if token_2022_evidence else 0,\n        observed_slot or 0,\n    )
     if observed < source_slot or observed - source_slot > max_slot_age:
         raise PumpFeeIntegrationError("pump_fee_schedule_evidence_stale")
     schedule = FeeScheduleEvidence(
