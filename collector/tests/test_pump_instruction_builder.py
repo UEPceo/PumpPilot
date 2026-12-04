@@ -2,6 +2,7 @@ import unittest
 
 from solders.pubkey import Pubkey
 
+from collector.devnet_pump_runner import build_unsigned_devnet_pump_plan
 from collector.pump_instruction_builder import (
     PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID, PUMP_FEE_PROGRAM_ID,
     TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, ASSOCIATED_TOKEN_PROGRAM_ID,
@@ -99,9 +100,49 @@ class PumpInstructionBuilderTests(unittest.TestCase):
                 expected_curve_or_pool=accounts["bonding_curve"] if venue == "pump" else accounts["pool"],
                 expected_amount=123, expected_limit_amount=456,
                 venue=venue, leg="sell",
+                expected_pool_base_vault=accounts.get("pool_base_token_account"),
+                expected_pool_quote_vault=accounts.get("pool_quote_token_account"),
+                expected_base_token_program=accounts["base_token_program"],
+                expected_quote_token_program=accounts["quote_token_program"],
             )
             self.assertEqual(result["amount"], 123)
             self.assertEqual(result["cluster"], "devnet")
+
+    def test_devnet_plan_compiler_binds_buy_and_sell_amount_direction(self):
+        for leg in ("buy", "sell"):
+            accounts = self.account_map("pump")
+            mint = accounts["base_mint"]
+            quote_mint = accounts["quote_mint"]
+            wallet = accounts["user"]
+            curve = accounts["bonding_curve"]
+            token_program = accounts["base_token_program"]
+            account_evidence = {
+                "mint": {"address": mint, "owner": token_program, "sha256": "a" * 64},
+                "quote_mint": {"address": quote_mint, "owner": accounts["quote_token_program"], "sha256": "b" * 64},
+                "curve_or_pool": {"address": curve, "owner": accounts["program"], "sha256": "c" * 64},
+                "global_or_global_config": {"address": accounts["global"], "owner": accounts["program"], "sha256": "d" * 64},
+                "fee_config": {"address": accounts["fee_config"], "owner": str(PUMP_FEE_PROGRAM_ID), "sha256": "e" * 64},
+                "curve_base_vault": {"address": accounts["associated_base_bonding_curve"], "owner": token_program, "sha256": "f" * 64},
+                "user_base_token_account": {"address": accounts["associated_base_user"], "owner": token_program, "sha256": "1" * 64},
+                "buyback_fee_recipient": {"address": accounts["buyback_fee_recipient"], "owner": str(SYSTEM_PROGRAM_ID), "sha256": "2" * 64},
+            }
+            request = {
+                "cluster": "devnet", "wallet": wallet, "pool": curve,
+                "input_mint": quote_mint if leg == "buy" else mint,
+                "output_mint": mint if leg == "buy" else quote_mint,
+                "input_amount_raw": "1000", "minimum_output_raw": "900",
+                "request_evidence": {},
+            }
+            result = build_unsigned_devnet_pump_plan(
+                request=request, accounts=accounts, account_evidence=account_evidence,
+                venue="pump", leg=leg, recent_blockhash=str(Hash.default()),
+            )
+            plan = result["unsigned_plan"]
+            self.assertEqual(plan["status"], "unsigned_devnet_plan")
+            self.assertFalse(plan["simulated"])
+            self.assertEqual(plan["amount_raw"], "900" if leg == "buy" else "1000")
+            self.assertEqual(plan["limit_amount_raw"], "1000" if leg == "buy" else "900")
+            self.assertEqual(result["request"]["request_evidence"]["account_evidence"], account_evidence)
 
     def test_rejects_account_map_drift_and_bad_amounts(self):
         accounts = self.account_map("pumpswap")
