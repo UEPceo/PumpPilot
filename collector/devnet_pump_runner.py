@@ -20,7 +20,8 @@ from .devnet_orca_execution import (
     observe_signature_on_two_rpcs,
 )
 from .devnet_pump_journal import (
-    append_execution_event, load_execution, reserve_execution, transition_execution, validate_request,
+    append_execution_event, bind_unsigned_plan, load_execution, reserve_execution,
+    transition_execution, validate_request,
 )
 
 
@@ -329,6 +330,7 @@ async def execute_devnet_pump_swap(
             and stored["unsigned_transaction_sha256"] != unsigned_hash):
         raise RuntimeError("devnet_pump_unsigned_plan_changed_on_resume")
     if phase == "planned":
+        await bind_unsigned_plan(conn, execution_id, unsigned_hash)
         await append_execution_event(
             conn, execution_id, "plan_reserved", "runner",
             {"cluster": "devnet", "venue": unsigned_plan["venue"],
