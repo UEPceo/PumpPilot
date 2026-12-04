@@ -156,9 +156,13 @@ def decode_pump_global_fees(data: bytes, *, actual_owner: str) -> PumpGlobalFees
     _owner(data, actual_owner, PUMP_PROGRAM_ID)
     _disc(data, PUMP_GLOBAL_DISC, "pump_global")
     enable_migrate = _bool(data, 145, "enable_migrate")
+    fee_bps = _u(data, 105, 8, "fee_basis_points")
+    creator_bps = _u(data, 154, 8, "creator_fee_basis_points")
+    if fee_bps > 10_000 or creator_bps > 10_000:
+        raise AccountDecodeError("pump_global_fee_rate_out_of_range")
     return PumpGlobalFees(
-        fee_basis_points=_u(data, 105, 8, "fee_basis_points"),
-        creator_fee_basis_points=_u(data, 154, 8, "creator_fee_basis_points"),
+        fee_basis_points=fee_bps,
+        creator_fee_basis_points=creator_bps,
         enable_migrate=enable_migrate,
         pool_migration_fee=_u(data, 146, 8, "pool_migration_fee"),
     )
