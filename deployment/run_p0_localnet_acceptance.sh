@@ -33,11 +33,12 @@ echo "Running isolated localnet BUY->SELL round trip: $ROUND_TRIP_ID"
   --minimum-sell-quote-raw "$MIN_SELL"
 
 echo "Restarting PAPER runtime to verify durable learner recovery"
+RESTARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 "${COMPOSE[@]}" restart paper-runtime
 
 RESTORED_CLOSED_OUTCOMES=""
 for _attempt in $(seq 1 30); do
-  RESTORED_CLOSED_OUTCOMES="$("${COMPOSE[@]}" logs --since=2m paper-runtime 2>/dev/null \
+  RESTORED_CLOSED_OUTCOMES="$("${COMPOSE[@]}" logs --since="$RESTARTED_AT" paper-runtime 2>/dev/null \
     | grep -Eo '"restored_closed_outcomes":[0-9]+' | tail -n 1 | cut -d: -f2 || true)"
   if [[ -n "$RESTORED_CLOSED_OUTCOMES" && "$RESTORED_CLOSED_OUTCOMES" -ge 1 ]]; then
     break
