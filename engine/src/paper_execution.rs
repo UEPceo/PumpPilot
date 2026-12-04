@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::adaptive::{AdaptiveDecision, PositionAction};
 use crate::strategy::{EntryAction, OnchainGraphEvidence, StrategyDecision, StrategyInput};
 use crate::strategy_input_builder::{build_strategy_input, StrategyInputParts};
-use crate::edge_optimizer::SetupKey;
+use crate::edge_optimizer::{SetupKey, ClosedTradeOutcome};
 use crate::strategy_runtime::{apply_strategy_health_gate, AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
 use crate::indicator_intelligence::analyze as analyze_indicators;
 use crate::paper_ledger_client::PaperLedgerClient;
@@ -288,7 +288,7 @@ impl PaperBook {
     /// Raw open methods are crate-private so callers cannot bypass the edge gate.
     pub(crate) fn open_adaptive(
         &mut self,
-        runtime: &AdaptiveNetEdgeRuntime,
+        runtime: &mut AdaptiveNetEdgeRuntime,
         input: &StrategyInput,
         key: SetupKey,
         mut request: PaperOpenRequest,
@@ -476,6 +476,20 @@ impl PaperBook {
         // Recovery can replay this same exact SELL evidence with the same idempotency key.
         client.record_exit(account_id, &exit_request, &exit_fill, &closed_position)
             .map_err(|error| error.to_string())?;
+
+        // The outcome is now durably closed and reconciled. Feed the in-memory
+        // learner exactly once; a replay after process restart is reconstructed
+        // from the canonical PostgreSQL closed-outcome history during daemon boot.
+        let net_return_fraction = realized_net_pnl / (amounts.buy_input_sol + amounts.buy_fees_sol);
+        match runtime.learner.record_closed(ClosedTradeOutcome {
+            key,
+            position_id: idempotency_key.to_string(),
+            net_return_fraction,
+            closed_at_ms: now_ms(),
+        }) {
+            Ok(()) | Err("duplicate_closed_position") => {},
+            Err(error) => return Err(format!("closed_trade_learner_rejected:{error}")),
+        }
 
         self.open_requests.insert(entry_request.idempotency_key.clone(), (entry_request, entry_fill.clone()));
         self.close_requests.insert(exit_request.idempotency_key.clone(), (exit_request, exit_fill.clone()));
