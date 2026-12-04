@@ -13,6 +13,7 @@ import json
 import os
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 import aiohttp
 from solders.hash import Hash
@@ -24,7 +25,7 @@ from solders.transaction import VersionedTransaction
 
 from .turnkey_signer import sign_devnet_transaction
 
-DEVNET_RPC_URL = "https://api.devnet.solana.com"
+PUBLIC_DEVNET_RPC_URL = "https://api.devnet.solana.com"
 DEVNET_GENESIS_HASH = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
 MEMO_PROGRAM_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
 MAX_TX_BYTES = 1232
@@ -34,17 +35,33 @@ class DevnetSmokeError(RuntimeError):
     pass
 
 
+def configured_devnet_rpc_url() -> str:
+    """Use a Devnet RPC provider with faucet support; the public endpoint returns HTTP 410."""
+    url = os.getenv("DEVNET_RPC_URL", "").strip()
+    if not url:
+        raise DevnetSmokeError("devnet_faucet_provider_required_set_DEVNET_RPC_URL")
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise DevnetSmokeError("devnet_rpc_url_must_be_https")
+    if parsed.hostname in {"api.mainnet-beta.solana.com", "api.mainnet.solana.com"}:
+        raise DevnetSmokeError("mainnet_rpc_forbidden")
+    return url
+
+
 class SolanaDevnetRpc:
-    def __init__(self, session: aiohttp.ClientSession):
+    def __init__(self, session: aiohttp.ClientSession, url: str):
         self.session = session
+        self.url = url
         self.request_id = 0
 
     async def call(self, method: str, params: list[Any]) -> Any:
         self.request_id += 1
         async with self.session.post(
-            DEVNET_RPC_URL,
+            self.url,
             json={"jsonrpc": "2.0", "id": self.request_id, "method": method, "params": params},
         ) as response:
+            if response.status == 410 and method == "requestAirdrop":
+                raise DevnetSmokeError("devnet_faucet_provider_closed_http_410")
             if response.status != 200:
                 raise DevnetSmokeError(f"devnet_rpc_{method}_http_{response.status}")
             payload = await response.json(content_type=None)
@@ -185,9 +202,10 @@ async def run_turnkey_devnet_smoke(expected_account_id: str, expected_public_key
     if str(payer) != expected_public_key:
         raise DevnetSmokeError("turnkey_wallet_public_key_noncanonical")
 
+    rpc_url = configured_devnet_rpc_url()
     timeout = aiohttp.ClientTimeout(total=20)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        rpc = SolanaDevnetRpc(session)
+        rpc = SolanaDevnetRpc(session, rpc_url)
         genesis = await rpc.call("getGenesisHash", [])
         if genesis != DEVNET_GENESIS_HASH:
             raise DevnetSmokeError("devnet_genesis_hash_mismatch")
@@ -195,10 +213,26 @@ async def run_turnkey_devnet_smoke(expected_account_id: str, expected_public_key
         balance_before = int((await rpc.call(
             "getBalance", [expected_public_key, {"commitment": "confirmed"}],
         ))["value"])
+        # Estimate the fee to decide whether the disposable wallet needs a faucet top-up.
         latest = await rpc.call("getLatestBlockhash", [{"commitment": "confirmed"}])
         blockhash = latest["value"]["blockhash"]
         unsigned, unsigned_b64 = _build_unsigned_memo_transaction(expected_public_key, blockhash)
+        fee_response = await rpc.call(
+            "getFeeForMessage",
+            [base64.b64encode(to_bytes_versioned(unsigned.message)).decode("ascii"), {"commitment": "confirmed"}],
+        )
+        initial_fee_quote = (fee_response or {}).get("value")
+        if not isinstance(initial_fee_quote, int) or initial_fee_quote <= 0:
+            raise DevnetSmokeError("devnet_transaction_fee_unavailable")
+        balance_before = await _ensure_devnet_fee_balance(
+            rpc, expected_public_key, balance_before, initial_fee_quote + 10_000,
+        )
 
+        # Faucet finality can take minutes. Never sign a blockhash obtained before
+        # funding; refresh it and re-quote the exact message immediately before signing.
+        latest = await rpc.call("getLatestBlockhash", [{"commitment": "confirmed"}])
+        blockhash = latest["value"]["blockhash"]
+        unsigned, unsigned_b64 = _build_unsigned_memo_transaction(expected_public_key, blockhash)
         fee_response = await rpc.call(
             "getFeeForMessage",
             [base64.b64encode(to_bytes_versioned(unsigned.message)).decode("ascii"), {"commitment": "confirmed"}],
@@ -206,9 +240,8 @@ async def run_turnkey_devnet_smoke(expected_account_id: str, expected_public_key
         fee_quote = (fee_response or {}).get("value")
         if not isinstance(fee_quote, int) or fee_quote <= 0:
             raise DevnetSmokeError("devnet_transaction_fee_unavailable")
-        balance_before = await _ensure_devnet_fee_balance(
-            rpc, expected_public_key, balance_before, fee_quote + 10_000,
-        )
+        if balance_before < fee_quote + 10_000:
+            raise DevnetSmokeError("devnet_balance_below_fresh_fee_quote")
 
         signed_result = await sign_devnet_transaction(
             unsigned_b64,

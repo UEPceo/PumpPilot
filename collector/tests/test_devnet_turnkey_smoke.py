@@ -14,6 +14,7 @@ from collector.devnet_turnkey_smoke import (
     _decode_signed_transaction,
     _ensure_devnet_fee_balance,
     _validate_transaction_result,
+    configured_devnet_rpc_url,
 )
 
 
@@ -53,6 +54,21 @@ class DevnetTurnkeySmokeTests(unittest.TestCase):
     def setUp(self):
         self.wallet = "11111111111111111111111111111111"
         self.blockhash = str(Hash.default())
+
+    def test_requires_faucet_capable_devnet_rpc_provider(self):
+        with patch.dict(os.environ, {"DEVNET_RPC_URL": ""}):
+            with self.assertRaisesRegex(DevnetSmokeError, "devnet_faucet_provider_required"):
+                configured_devnet_rpc_url()
+
+    def test_rejects_mainnet_rpc_provider(self):
+        with patch.dict(os.environ, {"DEVNET_RPC_URL": "https://api.mainnet-beta.solana.com"}):
+            with self.assertRaisesRegex(DevnetSmokeError, "mainnet_rpc_forbidden"):
+                configured_devnet_rpc_url()
+
+    def test_accepts_https_devnet_provider(self):
+        url = "https://devnet.example-rpc.com/?api-key=redacted"
+        with patch.dict(os.environ, {"DEVNET_RPC_URL": url}):
+            self.assertEqual(configured_devnet_rpc_url(), url)
 
     def test_builds_bounded_memo_transaction_for_bound_wallet(self):
         unsigned, encoded = _build_unsigned_memo_transaction(self.wallet, self.blockhash)
