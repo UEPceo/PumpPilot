@@ -47,6 +47,8 @@ class CurveState:
     complete: bool
     creator: str
     quote_mint: str | None
+    created_at_slot: int | None = None
+    tax_exempt_creator: str | None = None
 
 
 def derive_bonding_curve(mint: str) -> str:
@@ -70,6 +72,8 @@ def decode_curve_account(mint: str, address: str, slot: int, owner: str, encoded
     # Current documented layout appends mayhem/cashback flags and quote mint.
     # Older 81-byte accounts predate quote_mint and are legacy SOL curves.
     quote_mint = None
+    created_at_slot = None
+    tax_exempt_creator = None
     if len(raw) >= 115:
         mayhem, cashback = raw[81], raw[82]
         if mayhem not in (0, 1) or cashback not in (0, 1):
@@ -78,12 +82,16 @@ def decode_curve_account(mint: str, address: str, slot: int, owner: str, encoded
         quote_mint = str(Pubkey.from_bytes(quote_bytes))
         if quote_mint == "11111111111111111111111111111111":
             quote_mint = None
+    if len(raw) >= 206:
+        created_at_slot = u64(166)
+        tax_exempt_creator = str(Pubkey.from_bytes(raw[174:206]))
     return CurveState(
         mint=mint, address=address, slot=slot,
         virtual_token_reserves=u64(8), virtual_quote_reserves=u64(16),
         real_token_reserves=u64(24), real_quote_reserves=u64(32),
         token_total_supply=u64(40), complete=bool(complete_byte),
         creator=creator, quote_mint=quote_mint,
+        created_at_slot=created_at_slot, tax_exempt_creator=tax_exempt_creator,
     )
 
 
@@ -143,11 +151,18 @@ def quote_curve_net_round_trip(state: CurveState, quote_lamports: int, fee_evide
         raise ValueError("pump_net_quote_curve_not_supported")
     if quote_lamports <= 0 or state.virtual_token_reserves <= 0 or state.virtual_quote_reserves <= 0:
         raise ValueError("pump_net_quote_reserves_invalid")
+    # Block0 tax is only due in the creation slot and excludes the exact
+    # tax_exempt_creator wallet. Without a trader wallet, assume non-exempt.
+    block0_bps = (
+        schedule.block0_fee_bps
+        if state.created_at_slot is not None and state.slot == state.created_at_slot
+        else 0
+    )
     buy_rates = {
         "protocol": rates.protocol_fee_bps,
         "creator": rates.creator_fee_bps,
         "lp": rates.lp_fee_bps,
-        "block0": schedule.block0_fee_bps,
+        "block0": block0_bps,
     }
     buy_fees = {name: _fee_raw(quote_lamports, bps) for name, bps in buy_rates.items()}
     buy_fee_total = sum(buy_fees.values())
@@ -268,6 +283,8 @@ async def fetch_quorum_curve(session: aiohttp.ClientSession, mint: str) -> Curve
         and a.token_total_supply == b.token_total_supply
         and a.complete == b.complete and a.creator == b.creator
         and a.quote_mint == b.quote_mint
+        and a.created_at_slot == b.created_at_slot
+        and a.tax_exempt_creator == b.tax_exempt_creator
     )
     if abs(a.slot - b.slot) > 2 or not same_state:
         raise RuntimeError("pump_curve_provider_quorum_conflict")
