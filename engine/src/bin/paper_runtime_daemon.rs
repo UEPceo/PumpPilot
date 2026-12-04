@@ -947,6 +947,8 @@ fn run() -> Result<(), String> {
     if !(1..=32).contains(&market_concurrency) { return Err("market_context_concurrency_must_be_1_to_32".into()); }
     let client = PaperLedgerClient::new(&base_url, &secret, Duration::from_secs(5))
         .map_err(|e| e.to_string())?;
+    let started_at_ms = now_ms();
+    let instance_id = format!("paper-runtime-{}", started_at_ms);
 
     // Both restores must succeed before the daemon announces readiness.
     let mut book = match PaperBook::restore_persisted(&client, &account_id) {
@@ -975,6 +977,12 @@ fn run() -> Result<(), String> {
         println!("P0_STRATEGY_PREFLIGHT_APPROVED mint={}", mint);
         return Ok(());
     }
+    client.record_runtime_heartbeat(
+        &account_id, &instance_id, "ready", started_at_ms, now_ms(), 0,
+        book.positions().len().min(u32::MAX as usize) as u32,
+        restored as u64, runtime.learner.recorded_count() as u64,
+        0, 0, 0, 0, None,
+    ).map_err(|error| format!("paper_runtime_startup_heartbeat_failed:{error}"))?;
     println!(
         "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"ready\",\"mode\":\"paper_only\",\"restored_positions\":{},\"restored_closed_outcomes\":{},\"new_entries_frozen\":{},\"strategy_paused\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
         book.positions().len(), restored, book.risk_state().new_entries_frozen,
@@ -1014,26 +1022,37 @@ fn run() -> Result<(), String> {
             );
         }
 
-        let candidate_observations = match process_candidate_preselection(&client, &account_id, &runtime) {
-            Ok(count) => count,
-            Err(error) => {
-                // Candidate ingestion is advisory only. Existing positions continue to be
-                // managed, but an unavailable queue can never be treated as entry evidence.
-                eprintln!("paper_runtime_candidate_observation_degraded={error}");
-                0
-            }
-        };
+        let (candidate_observations, candidate_error) =
+            match process_candidate_preselection(&client, &account_id, &runtime) {
+                Ok(count) => (count, None),
+                Err(error) => {
+                    // Candidate ingestion is advisory only. Existing positions continue to be
+                    // managed, but an unavailable queue can never be treated as entry evidence.
+                    eprintln!("paper_runtime_candidate_observation_degraded={error}");
+                    (0, Some(error))
+                }
+            };
         if candidate_observations > 0 {
             println!("{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"candidate_preselection_observed\",\"count\":{},\"entry_authorized\":false}}", candidate_observations);
         }
-        match process_local_validator_roundtrips(&client, &account_id, &mut book, &mut runtime) {
-            Ok(count) if count > 0 => println!(
-                "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"local_validator_roundtrips_imported\",\"count\":{},\"origin\":\"localnet_finalized_reconciled\"}}",
-                count
-            ),
-            Ok(_) => {},
-            Err(error) => eprintln!("paper_runtime_local_roundtrip_import_degraded={error}"),
-        }
+        let (local_roundtrips_imported, local_roundtrip_error) =
+            match process_local_validator_roundtrips(
+                &client, &account_id, &mut book, &mut runtime,
+            ) {
+                Ok(count) => {
+                    if count > 0 {
+                        println!(
+                            "{{\\"service\\":\\"pumppilot-paper-runtime\\",\\"event\\":\\"local_validator_roundtrips_imported\\",\\"count\\":{},\\"origin\\":\\"localnet_finalized_reconciled\\"}}",
+                            count
+                        );
+                    }
+                    (count, None)
+                }
+                Err(error) => {
+                    eprintln!("paper_runtime_local_roundtrip_import_degraded={error}");
+                    (0, Some(error))
+                }
+            };
         let (directives, market_fetch_ms, position_processing_ms) =
             match persist_and_apply_market_directives(&client, &account_id, &mut book, &mut runtime, market_concurrency) {
                 Ok(result) => result,
@@ -1045,12 +1064,28 @@ fn run() -> Result<(), String> {
             };
         // Append only newly committed outcomes after the full position snapshot reconciles.
         match runtime.refresh_learner_history(&client, &account_id) {
-            Ok(outcomes) => println!(
-                "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"healthy\",\"cycle\":{},\"positions\":{},\"new_closed_outcomes\":{},\"directives_persisted\":{},\"entries_frozen\":{},\"strategy_paused\":{},\"reconcile_ms\":{},\"market_context_fetch_ms\":{},\"position_processing_ms\":{},\"cycle_ms\":{},\"market_context_concurrency\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
-                cycles, book.positions().len(), outcomes, directives, book.risk_state().new_entries_frozen,
-                book.risk_state().strategy_paused, reconcile_ms, market_fetch_ms, position_processing_ms,
-                cycle_started.elapsed().as_millis(), market_concurrency
-            ),
+            Ok(outcomes) => {
+                let heartbeat_status = if candidate_error.is_some() || local_roundtrip_error.is_some() {
+                    "degraded"
+                } else {
+                    "healthy"
+                };
+                let heartbeat_error = candidate_error.as_deref().or(local_roundtrip_error.as_deref())
+                    .map(|value| value.chars().take(160).collect::<String>());
+                println!(
+                    "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"{}\",\"cycle\":{},\"positions\":{},\"new_closed_outcomes\":{},\"directives_persisted\":{},\"entries_frozen\":{},\"strategy_paused\":{},\"reconcile_ms\":{},\"market_context_fetch_ms\":{},\"position_processing_ms\":{},\"cycle_ms\":{},\"market_context_concurrency\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
+                    heartbeat_status, cycles, book.positions().len(), outcomes, directives, book.risk_state().new_entries_frozen,
+                    book.risk_state().strategy_paused, reconcile_ms, market_fetch_ms, position_processing_ms,
+                    cycle_started.elapsed().as_millis(), market_concurrency
+                );
+                client.record_runtime_heartbeat(
+                    &account_id, &instance_id, heartbeat_status, started_at_ms, now_ms(), cycles,
+                    book.positions().len().min(u32::MAX as usize) as u32,
+                    restored as u64, runtime.learner.recorded_count() as u64,
+                    candidate_observations as u64, local_roundtrips_imported as u64,
+                    outcomes as u64, directives as u64, heartbeat_error.as_deref(),
+                ).map_err(|error| format!("paper_runtime_cycle_heartbeat_failed:{error}"))?;
+            },
             Err(error) => {
                 let _ = client.freeze_account(&account_id, "periodic_edge_history_recovery_failed");
                 eprintln!("paper_runtime_edge_history_failure={error}");
