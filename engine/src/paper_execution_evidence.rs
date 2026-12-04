@@ -374,9 +374,14 @@ mod tests {
 
     #[test]
     fn paper_conversion_rejects_non_wsol_quote_units() {
-        let buy = report(ExecutionLeg::Buy).validate().unwrap();
+        let mut buy_report = report(ExecutionLeg::Buy);
         let mut sell_report = report(ExecutionLeg::Sell);
-        sell_report.quote_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".into();
+        let usdc = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+        buy_report.quote_mint = usdc.into();
+        sell_report.quote_mint = usdc.into();
+        buy_report.quote_decimals = 6;
+        sell_report.quote_decimals = 6;
+        let buy = buy_report.validate().unwrap();
         let sell = sell_report.validate().unwrap();
         let round_trip = ValidatedRoundTrip::validate(buy, sell).unwrap();
         assert_eq!(round_trip.paper_amounts(), Err(EvidenceError::UnsupportedQuoteAsset));
