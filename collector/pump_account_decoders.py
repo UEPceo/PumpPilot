@@ -150,8 +150,14 @@ def decode_pump_fee_config(data: bytes, *, actual_owner: str, expected_owner: st
     tiers, offset = _tiers(data, offset, "fee_tiers")
     stable, offset = _tiers(data, offset, "stable_fee_tiers")
     exotic, offset = _fees(data, offset)
-    if offset != len(data):
-        raise AccountDecodeError("pump_fee_config_trailing_bytes")
+    if offset > len(data):
+        raise AccountDecodeError("pump_fee_config_truncated")
+    # The on-chain FeeConfig account is deliberately over-allocated so the
+    # program can add fee tiers without reallocating the PDA. The published
+    # SDK ignores this reserved tail; accept zero padding only and fail closed
+    # if it contains non-zero, unparsed state.
+    if any(data[offset:]):
+        raise AccountDecodeError("pump_fee_config_nonzero_trailing_bytes")
     return PumpFeeConfig(bump, admin, flat, tiers, stable, exotic)
 
 
