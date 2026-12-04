@@ -11,7 +11,11 @@ pub enum ExecutionLeg { Buy, Sell }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimulationOrigin {
+    /// Deterministic in-memory simulator; useful for fixtures, never importable as a fill.
     LocalDeterministicValidator,
+    /// Stateful loopback solana-test-validator execution, signed by an ephemeral test payer,
+    /// submitted with preflight and reconciled after finalized confirmation.
+    LocalValidatorConfirmedExecution,
     IndependentRpc,
 }
 
@@ -221,7 +225,9 @@ impl ValidatedRoundTrip {
         if buy.report.origin != sell.report.origin {
             return Err(EvidenceError::AccountDeltaNotVerified);
         }
-        if buy.report.origin != SimulationOrigin::LocalDeterministicValidator {
+        if !matches!(buy.report.origin,
+            SimulationOrigin::LocalDeterministicValidator |
+            SimulationOrigin::LocalValidatorConfirmedExecution) {
             return Err(EvidenceError::UnsupportedOrigin);
         }
         Ok(Self { buy, sell })
