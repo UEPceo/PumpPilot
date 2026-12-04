@@ -228,7 +228,15 @@ async def fetch_dual_rpc_mint_fee_evidence(
         return a.owner, evidence
     if a.owner != TOKEN_2022_PROGRAM_ID:
         raise PumpFeeEvidenceError("mint_token_program_unknown")
-    decoded = decode_token2022_transfer_fee_config(a.data, actual_owner=a.owner)
+    if len(a.data) == 82 and a.data[45] == 1:
+        decoded = None  # base-length Token-2022 mint has no transfer-fee extension
+    else:
+        try:
+            decoded = decode_token2022_transfer_fee_config(a.data, actual_owner=a.owner)
+        except Exception as exc:
+            if "extension_missing" not in str(exc):
+                raise
+            decoded = None  # extension-bearing mint without TransferFeeConfig
     import hashlib
     digest = hashlib.sha256(a.owner.encode() + b"\\0" + a.data).hexdigest()
     evidence = DualRpcFeeEvidence(
