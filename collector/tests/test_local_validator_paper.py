@@ -1,5 +1,5 @@
 import unittest
-from collector.local_validator_paper import LocalValidatorError, validate_simulated_token_deltas
+from collector.local_validator_paper import LocalValidatorError, validate_simulated_token_deltas, _account_state_digest
 
 def account(mint, owner, amount, decimals=9):
     return {"owner":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
@@ -11,6 +11,18 @@ class LocalValidatorPaperTests(unittest.TestCase):
         self.mint="Mint111111111111111111111111111111111111111"
         self.quote="Quote1111111111111111111111111111111111111"
         self.owner="Owner1111111111111111111111111111111111111"
+
+    def test_account_state_digest_is_stable_and_binds_addresses_and_balances(self):
+        accounts = [account(self.mint, self.owner, 10), account(self.quote, self.owner, 20)]
+        addresses = ["token-ata", "quote-ata"]
+        digest = _account_state_digest(accounts, addresses)
+        self.assertEqual(len(digest), 64)
+        self.assertEqual(digest, _account_state_digest(accounts, addresses))
+        changed = [account(self.mint, self.owner, 11), accounts[1]]
+        self.assertNotEqual(digest, _account_state_digest(changed, addresses))
+        self.assertNotEqual(digest, _account_state_digest(accounts, list(reversed(addresses))))
+        with self.assertRaisesRegex(LocalValidatorError, "state_digest_accounts_invalid"):
+            _account_state_digest([], addresses)
 
     def run_delta(self, leg, pre_token, pre_quote, post_token, post_quote, amount, minimum):
         return validate_simulated_token_deltas(
