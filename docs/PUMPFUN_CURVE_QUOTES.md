@@ -14,7 +14,7 @@ PumpPilot does not call undocumented pump.fun website endpoints. The official Pu
 
 ## What is stored
 
-The collector polls recent Pump launches, derives the bonding-curve PDA, and stores reserve snapshots plus a configured SOL-size gross buy/sell estimate. The current default size is 0.1 SOL and can be changed with `PUMPFUN_CURVE_QUOTE_SIZE_SOL`. Poll interval and batch size are configurable with `PUMPFUN_CURVE_QUOTE_POLL_SECONDS` and `PUMPFUN_CURVE_QUOTE_BATCH`.
+The collector polls recent Pump launches, derives the bonding-curve PDA, and stores reserve snapshots plus a configured SOL-size gross buy/sell estimate. The current default size is 0.1 SOL and can be changed with `PUMPFUN_CURVE_QUOTE_SIZE_SOL`. Poll interval and batch size are configurable with `PUMPFUN_CURVE_QUOTE_POLL_SECONDS` and `PUMPFUN_CURVE_QUOTE_BATCH`; the default batch is two mints because each fee-aware quote fans out to multiple reads on both RPC providers.
 
 The quote is a constant-product reserve estimate with integer rounding. It is not a signed transaction, transaction simulation or executable fill. Fee-tier decoding is intentionally not approximated: dynamic protocol/creator fees, Token-2022 transfer fees, account initialization/rent, priority fees and tips are not included. Thus the schema hard-codes `fee_schedule_complete=false` and `execution_ready=false`.
 
