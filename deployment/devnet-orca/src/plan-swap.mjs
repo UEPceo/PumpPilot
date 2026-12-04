@@ -206,20 +206,26 @@ export async function planDevnetSwap({
   if (JSON.stringify(safeJson(stateA)) !== JSON.stringify(safeJson(stateB))) {
     throw new Error("devnet_decoded_pool_state_disagreement");
   }
-  const [mintA, mintB, vaultA, vaultB] = await Promise.all([
+  const [mintA, mintB, vaultA, vaultB, mintA2, mintB2] = await Promise.all([
     rpcCall(rpcA, "getAccountInfo", [inputMint, { encoding: "base64", commitment: "confirmed" }]),
     rpcCall(rpcA, "getAccountInfo", [outputMint, { encoding: "base64", commitment: "confirmed" }]),
     rpcCall(rpcA, "getAccountInfo", [stateA.tokenVaultA, { encoding: "base64", commitment: "confirmed" }]),
     rpcCall(rpcA, "getAccountInfo", [stateA.tokenVaultB, { encoding: "base64", commitment: "confirmed" }]),
+    rpcCall(rpcB, "getAccountInfo", [inputMint, { encoding: "base64", commitment: "confirmed" }]),
+    rpcCall(rpcB, "getAccountInfo", [outputMint, { encoding: "base64", commitment: "confirmed" }]),
   ]);
   const mintInput = verifyClassicMint(mintA.value, inputMint);
   const mintOutput = verifyClassicMint(mintB.value, outputMint);
-  const vaultAmountA = verifyVault(
-    vaultA.value, stateA.tokenMintA, pool,
-  );
-  const vaultAmountB = verifyVault(
-    vaultB.value, stateA.tokenMintB, pool,
-  );
+  verifyClassicMint(mintA2.value, inputMint);
+  verifyClassicMint(mintB2.value, outputMint);
+  if (createHash("sha256").update(mintA.value.data[0], "base64").digest("hex") !==
+      createHash("sha256").update(mintA2.value.data[0], "base64").digest("hex") ||
+      createHash("sha256").update(mintB.value.data[0], "base64").digest("hex") !==
+      createHash("sha256").update(mintB2.value.data[0], "base64").digest("hex")) {
+    throw new Error("devnet_mint_rpc_disagreement");
+  }
+  const vaultAmountA = verifyVault(vaultA.value, stateA.tokenMintA, pool);
+  const vaultAmountB = verifyVault(vaultB.value, stateA.tokenMintB, pool);
   if (stateA.tokenMintA !== inputMint && stateA.tokenMintB !== inputMint) {
     throw new Error("orca_input_mint_not_in_pool");
   }
