@@ -6,6 +6,7 @@ from solders.pubkey import Pubkey
 from collector.pumpfun_curve_quotes import (
     BONDING_CURVE_DISCRIMINATOR, PUMP_PROGRAM_ID,
     CurveState, decode_curve_account, derive_bonding_curve, quote_curve_round_trip,
+    _record_quote_poll_result,
 )
 
 MINT = "So11111111111111111111111111111111111111112"
@@ -67,6 +68,59 @@ class PumpFunCurveQuoteTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "layout"):
             decode_curve_account(MINT, "Curve111", 1, PUMP_PROGRAM_ID,
                                  base64.b64encode(b"bad").decode())
+
+
+class PumpQuotePollSchedulerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rate_limit_failure_uses_durable_backoff(self):
+        class Connection:
+            def __init__(self):
+                self.query = None
+                self.args = None
+            async def execute(self, query, *args):
+                self.query, self.args = query, args
+        class Acquire:
+            def __init__(self, conn):
+                self.conn = conn
+            async def __aenter__(self):
+                return self.conn
+            async def __aexit__(self, *args):
+                return False
+        class Pool:
+            def __init__(self):
+                self.conn = Connection()
+            def acquire(self):
+                return Acquire(self.conn)
+
+        pool = Pool()
+        await _record_quote_poll_result(pool, MINT, "rpc_http_429")
+        self.assertIn("pump_quote_poll_state", pool.conn.query)
+        self.assertIn("next_attempt_at", pool.conn.query)
+        self.assertEqual(pool.conn.args[0:2], (MINT, "rpc_http_429"))
+        self.assertEqual(pool.conn.args[3], 300)
+        self.assertEqual(pool.conn.args[4], 1800)
+
+    async def test_success_resets_failures_and_uses_refresh_interval(self):
+        class Connection:
+            async def execute(self, query, *args):
+                self.query, self.args = query, args
+        class Acquire:
+            def __init__(self, conn):
+                self.conn = conn
+            async def __aenter__(self):
+                return self.conn
+            async def __aexit__(self, *args):
+                return False
+        class Pool:
+            def __init__(self):
+                self.conn = Connection()
+            def acquire(self):
+                return Acquire(self.conn)
+
+        pool = Pool()
+        await _record_quote_poll_result(pool, MINT, "ok")
+        self.assertIn("consecutive_failures=0", pool.conn.query)
+        self.assertEqual(pool.conn.args[1], "ok")
+        self.assertEqual(pool.conn.args[2], 180)
 
 
 if __name__ == "__main__":
