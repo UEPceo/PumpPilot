@@ -413,19 +413,71 @@ async def execute_devnet_pump_swap(
 async def recover_devnet_pump_execution(
     conn, execution_id: UUID, *, rpc_a: str, rpc_b: str,
 ) -> dict[str, Any]:
-    """Read-only recovery: observe both RPCs; this function never signs or broadcasts."""
+    """Read-only dual-RPC recovery; it never signs, submits or rebroadcasts."""
     _validate_rpc_pair(rpc_a, rpc_b)
     stored = await load_execution(conn, execution_id)
     if stored is None:
         raise ValueError("devnet_pump_execution_not_found")
     signature = stored.get("signature")
+    phase = stored["status"]
     if not signature:
-        return {"status": stored["status"], "execution_id": str(execution_id),
+        return {"status": phase, "execution_id": str(execution_id),
                 "signature": None, "broadcasted": False, "recovery": "no_signature"}
-    timeout = aiohttp.ClientTimeout(total=15)
+    timeout = aiohttp.ClientTimeout(total=20)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         observed = await observe_signature_on_two_rpcs(session, rpc_a, rpc_b, signature)
-        return {"status": stored["status"], "execution_id": str(execution_id),
-                "signature": signature, "broadcasted": stored["status"] in {
-                    "broadcast", "finalized", "reconciled", "unknown"},
-                "rpc_observation": observed, "rebroadcasted": False}
+        statuses = (observed.get("rpc_a_status"), observed.get("rpc_b_status"))
+        finalized = all(
+            isinstance(item, dict) and item.get("confirmationStatus") == "finalized"
+            for item in statuses
+        )
+        if not finalized or phase not in {"broadcast", "unknown", "finalized"}:
+            return {"status": phase, "execution_id": str(execution_id),
+                    "signature": signature,
+                    "broadcasted": phase in {"broadcast", "finalized", "reconciled", "unknown"},
+                    "rpc_observation": observed, "rebroadcasted": False}
+        tx_a, tx_b = await fetch_finalized_transaction_pair(
+            session, rpc_a, rpc_b, signature,
+        )
+        reconciled = reconcile_dual_finalized_swaps(
+            tx_a, tx_b, expected_signature=signature,
+            expected_wallet=stored["wallet"],
+            input_mint=stored["quote_mint"] if stored["leg"] == "buy" else stored["mint"],
+            output_mint=stored["mint"] if stored["leg"] == "buy" else stored["quote_mint"],
+            input_amount_raw=stored["input_amount_raw"],
+            minimum_output_raw=stored["minimum_output_raw"],
+        )
+    final = {
+        "finalized_slot": reconciled["finalized_slot"],
+        "network_fee_lamports": reconciled["network_fee_lamports"],
+        "wallet_native_delta_lamports": reconciled["wallet_native_delta_lamports"],
+        "input_amount_raw": str(reconciled["input_amount_raw"]),
+        "actual_output_amount_raw": str(reconciled["actual_output_amount_raw"]),
+        "minimum_output_raw": str(reconciled["minimum_output_raw"]),
+        "dual_rpc_reconciled": True,
+    }
+    if phase != "finalized":
+        await append_execution_event(
+            conn, execution_id, "provider_finalized", "rpc_a",
+            {"slot": reconciled["finalized_slot"]}, signature=signature,
+            slot=reconciled["finalized_slot"],
+        )
+        await append_execution_event(
+            conn, execution_id, "provider_finalized", "rpc_b",
+            {"slot": reconciled["finalized_slot"]}, signature=signature,
+            slot=reconciled["finalized_slot"],
+        )
+        await transition_execution(
+            conn, execution_id, phase, "finalized", final_evidence=final,
+        )
+    await append_execution_event(
+        conn, execution_id, "balances_reconciled", "dual_rpc",
+        final, signature=signature, slot=reconciled["finalized_slot"],
+    )
+    await transition_execution(
+        conn, execution_id, "finalized", "reconciled", final_evidence=final,
+    )
+    return {"status": "reconciled", "execution_id": str(execution_id),
+            "signature": signature, "broadcasted": True,
+            "rebroadcasted": False, "paper_fill_created": False,
+            "live_enabled": False, **reconciled}
