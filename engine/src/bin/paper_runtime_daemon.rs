@@ -43,7 +43,23 @@ fn now_ms() -> u64 {
 }
 
 fn safe_heartbeat_error(value: &str) -> String {
-    let code = value.split(':').next().unwrap_or("runtime_degraded");
+    // Preserve only stable, non-sensitive failure classes from the internal API response.
+    // The full response can contain implementation details and must never enter telemetry.
+    let code = if value.contains("strategy_observation_idempotency_conflict") {
+        "candidate_watch_idempotency_conflict"
+    } else if value.contains("HTTP 400") {
+        "candidate_watch_http_400"
+    } else if value.contains("HTTP 404") {
+        "candidate_watch_http_404"
+    } else if value.contains("HTTP 409") {
+        "candidate_watch_http_409"
+    } else if value.contains("HTTP 429") {
+        "candidate_watch_http_429"
+    } else if value.contains("HTTP 500") || value.contains("HTTP 502") || value.contains("HTTP 503") {
+        "candidate_watch_api_unavailable"
+    } else {
+        value.split(':').next().unwrap_or("runtime_degraded")
+    };
     let sanitized = code.chars().take(96)
         .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
         .collect::<String>();
@@ -1192,6 +1208,18 @@ mod candidate_queue_json_tests {
             "null", "null",
         );
         assert_ne!(base, changed);
+    }
+
+    #[test]
+    fn heartbeat_error_classifies_safe_internal_api_failures() {
+        assert_eq!(
+            super::safe_heartbeat_error("candidate_watch_observation_persist:internal paper API returned HTTP 409: strategy_observation_idempotency_conflict"),
+            "candidate_watch_idempotency_conflict",
+        );
+        assert_eq!(
+            super::safe_heartbeat_error("candidate_watch_observation_persist:internal paper API returned HTTP 400: invalid_internal_strategy_observation"),
+            "candidate_watch_http_400",
+        );
     }
 
     #[test]
