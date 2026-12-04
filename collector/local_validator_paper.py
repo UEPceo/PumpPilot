@@ -230,6 +230,8 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
         from solders.transaction import VersionedTransaction
         from solders.signature import Signature
 
+        if self.journal_pool is None:
+            raise LocalValidatorError("local_validator_journal_required")
         raw, invoked, account_keys = _transaction_programs(encoded_transaction, self.payer_pubkey)
         if not expected_program_ids:
             raise LocalValidatorError("transaction_program_allowlist_empty")
