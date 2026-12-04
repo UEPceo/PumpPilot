@@ -1065,18 +1065,18 @@ fn run() -> Result<(), String> {
         // Append only newly committed outcomes after the full position snapshot reconciles.
         match runtime.refresh_learner_history(&client, &account_id) {
             Ok(outcomes) => {
-                println!(
-                    "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"healthy\",\"cycle\":{},\"positions\":{},\"new_closed_outcomes\":{},\"directives_persisted\":{},\"entries_frozen\":{},\"strategy_paused\":{},\"reconcile_ms\":{},\"market_context_fetch_ms\":{},\"position_processing_ms\":{},\"cycle_ms\":{},\"market_context_concurrency\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
-                    cycles, book.positions().len(), outcomes, directives, book.risk_state().new_entries_frozen,
-                    book.risk_state().strategy_paused, reconcile_ms, market_fetch_ms, position_processing_ms,
-                    cycle_started.elapsed().as_millis(), market_concurrency
-                );
                 let heartbeat_status = if candidate_error.is_some() || local_roundtrip_error.is_some() {
                     "degraded"
                 } else {
                     "healthy"
                 };
                 let heartbeat_error = candidate_error.as_deref().or(local_roundtrip_error.as_deref());
+                println!(
+                    "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"{}\",\"cycle\":{},\"positions\":{},\"new_closed_outcomes\":{},\"directives_persisted\":{},\"entries_frozen\":{},\"strategy_paused\":{},\"reconcile_ms\":{},\"market_context_fetch_ms\":{},\"position_processing_ms\":{},\"cycle_ms\":{},\"market_context_concurrency\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
+                    heartbeat_status, cycles, book.positions().len(), outcomes, directives, book.risk_state().new_entries_frozen,
+                    book.risk_state().strategy_paused, reconcile_ms, market_fetch_ms, position_processing_ms,
+                    cycle_started.elapsed().as_millis(), market_concurrency
+                );
                 client.record_runtime_heartbeat(
                     &account_id, &instance_id, heartbeat_status, started_at_ms, now_ms(), cycles,
                     book.positions().len().min(u32::MAX as usize) as u32,
