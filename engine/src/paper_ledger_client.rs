@@ -400,11 +400,16 @@ impl PaperLedgerClient {
 
     /// Fetch only finalized and reconciled loopback local-validator executions.
     /// The caller still validates the sealed execution evidence and original strategy envelope.
-    pub fn local_execution_evidence(&self, limit: usize) -> Result<String, PaperLedgerClientError> {
-        if !(1..=500).contains(&limit) {
-            return Err(PaperLedgerClientError("invalid local execution evidence limit".into()));
+    pub fn local_execution_evidence(&self, account_id: &str, limit: usize) -> Result<String, PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64
+            || !account_id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+            || !(1..=10).contains(&limit) {
+            return Err(PaperLedgerClientError("invalid local execution evidence account or limit".into()));
         }
-        let path = format!("/internal/v1/paper/local-executions/reconciled?limit={}", limit);
+        let path = format!(
+            "/internal/v1/paper/local-executions/reconciled?account_id={}&limit={}",
+            account_id, limit,
+        );
         self.send("GET", &path, b"")
     }
 
