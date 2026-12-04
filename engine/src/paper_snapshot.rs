@@ -287,7 +287,7 @@ pub fn assess_jupiter_round_trip_quote(
         let fee_lamports: u128 = fees.iter().map(|value| value.unwrap() as u128).sum();
         let fee_drag = fee_lamports as f64 / quote.buy_input_raw as f64 * 100.0;
         Some(route_return_pct - fee_drag - 1.0
-            - quote.buy_price_impact_pct - quote.sell_price_impact_pct)
+            - quote.buy_price_impact_pct.abs() - quote.sell_price_impact_pct.abs())
     } else { None };
     if stressed_net_return_pct.is_some_and(|value| value <= 0.0) {
         reasons.push("stressed_net_edge_non_positive");
@@ -1084,6 +1084,7 @@ mod tests {
         let quote = parse_jupiter_round_trip_quote(body).unwrap();
         let assessment = assess_jupiter_round_trip_quote(&quote).unwrap();
         assert!(!assessment.paper_simulation_eligible);
+        assert!(assessment.stressed_net_return_pct.is_some_and(|value| value < 0.0));
         assert!(assessment.reasons.contains(&"route_impact_exceeds_limit"));
     }
 
