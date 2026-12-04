@@ -1,181 +1,125 @@
-# PumpPilot P0–P4 implementation trace
+# PumpPilot P0–P4 closure status
 
 Date: 2026-12-04  
-Base: `main` at `e8d9c42d77f50af4d2c00a3fbeaeec635265dcfa`  
-Scope: read-only architectural trace. This document does not enable execution or change runtime behavior.
+Scope: repository implementation and latest available Neon evidence. A merged PR or green CI proves code-level behavior, not a successful VPS runtime or profitable strategy.
 
-## Executive result
+## Executive status
 
-The ordinary market-candidate path remains observation-only by design. A separate localnet-only P0 path is now implemented end to end in code: Pump/PumpSwap instruction construction, loopback execution journal, finalized BUY/SELL evidence, Rust daemon import, transactional PAPER ledger writes, and a process-kill/restart acceptance script. P0 is not declared closed until that script has run against a fresh verified pool and the Neon rows have been inspected.
+| Phase | Code status | Runtime acceptance |
+|---|---|---|
+| P0 — validated PAPER loop | Local-validator Pump/PumpSwap BUY→exact-quantity SELL, durable journal, sealed Rust importer, transactional ledger and restart acceptance harness are integrated. | **Pending.** No verified localnet round trip or imported Neon fills/outcome/score has been observed. |
+| P1 — Pump/PumpSwap net quotes | Dual-RPC account/fee decoding, fee-aware quotes, immutable evidence and durable per-mint retry scheduler are integrated. | **Pending.** Quotes remain non-executable. Current Neon snapshot still shows RPC throttling and no PumpSwap quote records; scheduler changes are not proven deployed. |
+| P2 — canonical StrategyInput | Collector HMAC envelope, canonical digest/status manifest, Rust verification and fee-aware Pump venue evidence in the WATCH audit trail are integrated. | **Pending.** Candidate evaluation is deliberately observation-only; runtime decisions have not been proven to come from the Rust daemon. |
+| P3 — typed execution contract | Rust execution backend, Devnet-only submission capability, exact transaction digest checks and validated submission receipts are integrated. | **Pending conformance against the concrete Devnet runner.** No Mainnet backend exists. |
+| P4 — Pump/PumpSwap Devnet | Dedicated Pump Devnet Turnkey account binding, pinned instruction guard, dual-RPC account verification/simulation/finality, append-only journal and recovery are integrated. | **Pending.** No actual Devnet transaction has been authorized or run. All Devnet flags default off. |
 
-| Phase | Existing components | Actual boundary / missing link | Status |
-|---|---|---|---|
-| P0 — validated PAPER E2E | Pump V3/PumpSwap V2 builders; loopback validator; durable journal; sealed Rust importer; daemon handoff; restart acceptance script | Code and CI integrated. Runtime acceptance still needs a fresh collector feed, a verified pool manifest, and one successful VPS localnet run with exact Neon evidence. Token-2022 remains fail-closed. | CODE INTEGRATED / ACCEPTANCE PENDING |
-| P1 — net quotes | dual-RPC Pump curve + PumpSwap pool/vault observers; dynamic fee tiers; Token-2022 transfer fees; net BUY/SELL estimates; immutable quote provenance; liquidity graph | Code now persists fee-aware round-trip estimates for supported SOL-quoted curve and PumpSwap pools. Wallet-specific rent and exact transaction network/priority/tip costs remain unknown until a concrete transaction/account context exists; quotes deliberately remain non-executable. | CODE INTEGRATED / RUNTIME ACCEPTANCE PENDING |
-| P2 — canonical StrategyInput | collector HMAC evidence envelope; Rust typed adapter; strict shared builder; learner-backed candidate evaluation; Pump curve/PumpSwap net quote evidence in WATCH audit trail | Candidate evaluation consumes the canonical envelope and persists fee-aware Pump venue evidence with its digest/fingerprint. Missing ownership census, complete account risk and exact transaction-level dual-provider execution evidence still force WATCH; the candidate queue cannot authorize entries. | EVIDENCE PIPE CONNECTED / READINESS GATES PENDING |
-| P3 — execution backend | quote router; PAPER position book; separate Devnet Orca runner | No common `ExecutionBackend` trait. Quote routing is not transaction execution. Need separate typed backends and origin-bound evidence. | BLOCKED |
-| P4 — Devnet lifecycle | Turnkey Devnet signer; Orca instruction guard; dual-RPC simulation, broadcast, finality and journal | This is Orca-only and separately gated. It is not Pump.fun/PumpSwap, is not wired to the PumpPilot strategy loop and does not establish LIVE readiness. | PARTIAL |
+**No phase is a permission to activate Mainnet LIVE.** Code/CI completion is distinct from operational acceptance, strategy validation and a separate explicit Mainnet release.
 
-## Trace by phase
+## P0 — validated PAPER execution and learning
 
-### P0 — PAPER execution, ledger and learning
+**Integrated code**
+- PRs #169–#175 and the earlier local execution/importer work provide a loopback Agave validator path, Pump V3/PumpSwap V2 instruction builders, durable idempotent journal, exact BUY balance reconciliation, SELL of the exact net token amount received, finalized evidence, and Rust daemon import through PaperBook::persist_validated_round_trip.
+- Importer evidence is bound to the StrategyInput digest, signatures, mint, origin and account-state digests. Restart recovery is designed not to duplicate fills or re-run a committed BUY.
+- PR #175 corrected the PAPER decision constraint: Watch must persist with research_mode=false; only EnterPaperResearch may set it true.
+- Token-2022 remains fail-closed in the localnet importer until exact transfer-fee evidence is bound to the local execution path.
 
-**Observed path**
-1. `collector/candidate_discovery.py` populates `paper_candidate_queue`. It explicitly writes `strategy_input_ready=FALSE` and `entry_authorized=FALSE`.
-2. `collector/api.py::internal_candidate_queue` returns the informational queue; the API contract sets `entry_gate_supported=false`.
-3. `engine/src/bin/paper_runtime_daemon.rs::process_candidate_preselection` fetches the candidate queue and HMAC StrategyInput envelope, calls `adapt_collector_strategy_input`, and persists observations/decisions. Its own comment states that candidate evaluation is observation-only and does not create an order.
-4. The same daemon refuses to turn Jupiter route quotes into synthetic fills. Its exit loop leaves reductions pending when `paper_exit_quote_execution_ready` is false.
-5. `engine/src/paper_execution.rs` has `PaperBook::open_persisted` / `close_persisted` and ledger client calls. These are position-book APIs, not evidence that the production candidate observer invokes them.
-6. `collector/paper_ledger.py` provides transactional PostgreSQL `record_entry` / `record_exit`, fill insertion, close outcome and score persistence. These APIs require a trusted caller with fill details; they do not themselves prove a Solana transaction was built/simulated.
-7. PR #160 adds `paper_local_harness.rs`: deterministic in-memory constant-product BUY/SELL intent and ledger fixture. The PR explicitly says it is not a Solana validator, not a Pump instruction builder, not RPC simulation, and not connected to production daemon/PostgreSQL.
+**Acceptance still missing**
+- A fresh eligible pool must be cloned into the isolated local validator and the acceptance script must complete its controlled BUY → process kill/restart → exact SELL → second restart sequence.
+- Neon must show exactly two localnet-origin fills, one closed outcome and one score, with no duplicates after replay. No such runtime evidence has been observed yet.
+- A recent read-only Neon snapshot showed 721 paper_strategy_observations, 700 paper_decisions, 1,198 candidates, but zero paper_strategy_shadow_outcomes, paper_fills, paper_edge_outcomes and paper_trade_scores. The decisions were all collector-bootstrap-v1; this does not prove that the Rust runtime daemon evaluated and persisted decisions.
+- The runtime heartbeat table was not present in that Neon schema snapshot. A running Compose definition is not proof that paper-runtime is healthy.
 
-**Required implementation seam**
-- Introduce a production PAPER execution adapter that accepts only a validated, origin-tagged BUY/SELL evidence object.
-- For chain-faithful tests, use `solana-test-validator` with deterministic fixtures/program deployment or a dedicated local-validator harness; construct real Solana messages/instructions and simulate them against validator state.
-- BUY must create/verify the test ATA and exact token delta. SELL must spend exactly the owned raw token amount against the post-BUY state. Validate decimals, token program/extensions, fees and slot/state continuity.
-- Only after validated evidence should one database transaction write fills, update position quantity/cost basis, idempotency key and close outcome. A restart test must restore identical balances, cost basis, PnL and idempotency state.
-- Keep the in-memory local AMM harness as fast unit testing only. Label its origin distinctly; never treat it as validator or RPC evidence.
+P0 remains **code integrated / runtime acceptance pending**. No VPS deployment or localnet round trip is claimed.
 
-**P0 acceptance**
-- End-to-end test: candidate/evidence → StrategyInput decision → real local-validator BUY simulation → PAPER fill in PostgreSQL → exact-quantity SELL simulation → closed position/outcome → learner history.
-- Repeat the same request key: no duplicate fill or ledger movement.
-- Kill/restart daemon between BUY and SELL: recovered state equals pre-restart state.
-- Inject stale quote, blockhash expiry, provider disagreement, failed simulation, insufficient token balance, Token-2022 fee, partial SELL and DB retry. Each must fail closed or reconcile deterministically.
-- No signer, broadcast, Mainnet RPC transaction submission or funded wallet in P0.
+## P1 — fee-aware Pump.fun and PumpSwap quotes
 
-#### P0 update — localnet BUY/SELL, daemon import and restart recovery (PR #172 / #173)
+**Integrated code**
+- PRs #176, #179, #185, #186, #189, #190 and #195 integrate independent RPC account evidence, strict Pump Global/FeeConfig and Token-2022 decoding, epoch-aware transfer fees, dynamic Pump fee tiers, PumpSwap pool/vault decoding and reserve math, net round-trip payloads and provenance.
+- PR #190 corrected a valid Pump FeeConfig layout: reserved zero-filled account capacity is accepted; non-zero unparsed trailing bytes, truncation, invalid owners and discriminators remain rejected.
+- PR #195 adds durable per-mint quote scheduling. It prevents the observer repeatedly selecting the newest launch batch, reduces the default batch to 8, increases the poll cadence to 15 seconds, refreshes successful quotes every 180 seconds and applies bounded exponential backoff to provider/epoch failures. It does not weaken dual-RPC quorum or invent missing fees.
+- Quotes deliberately remain execution_ready=false. Missing wallet-specific rent, transaction priority/tip or exact transaction simulation is not silently treated as zero.
 
-- PR #172 supplies the stateful loopback executor and durable journal. It reserves idempotently, persists the signature/hash before simulation, records successful simulation before broadcast, records the broadcast attempt before RPC submission, and only emits reconciled evidence after finalized confirmation and exact account-delta reconciliation. Ambiguous broadcasts are recovery-only; retries do not rebroadcast.
-- PR #173 adds the Pump V3 bonding-curve and PumpSwap V2 instruction builders, using their separate account layouts and guards. The local validator bootstrap clones the deployed program IDs and selected public pool/curve accounts into an isolated Agave validator. The ephemeral payer signs and submits only to loopback; Token-2022 is rejected until exact transfer-fee evidence is wired.
-- The round-trip runner builds BUY, reconciles the actual received raw token amount, and builds SELL for that exact amount. It records both finalized legs, transaction hashes, pre/post account-state digests, fees, rent and the original StrategyInput envelope digest.
-- The API exposes account-scoped paired journal evidence. The PAPER daemon polls it, verifies both signatures, mint/origin, state digests and StrategyInput digest, converts the reports into sealed Rust evidence, and calls `PaperBook::persist_validated_round_trip`. The importer recovers an already committed BUY without repeating the strategy entry gate, writes the exact SELL, and relies on the durable ledger plus `refresh_learner_history` to recover an ambiguous close response without double scoring.
-- The acceptance script now injects a controlled failure immediately after the durable BUY commit, kills the one-off daemon, verifies one BUY fill and one open position with no SELL/outcome/score, restarts the normal daemon to complete the exact SELL, restarts it again, and verifies learner restoration plus exactly two fills, one closed outcome and one profit score.
-- CI run `47331336158` passed all 7 jobs: Rust engine, PostgreSQL API integration, collector tests, Devnet guard tests, VPS Compose validation, Android APK and the 10k/50k/100k virtual lab.
-- **Runtime acceptance is still pending.** A read-only Neon check on 2026-12-04 found 0 rows in `paper_local_executions`, `paper_local_execution_events`, `paper_order_requests`, `paper_fills`, `paper_edge_outcomes` and `paper_trade_scores`; 75 observations, 68 WATCH decisions and one 24-hour calibration session exist. The collector's latest market snapshot was `2026-12-04 10:52:07 UTC`, with 0 snapshots in the preceding 15 minutes; Helius/PublicNode heartbeats were around 10:50 UTC. The localnet acceptance run must wait until the collector is healthy and a fresh eligible pool is available.
-- P0 remains **acceptance pending**, not LIVE-ready. No Mainnet signing/broadcast, real wallet or funded wallet is used by this localnet path. No VPS deployment or localnet round trip is claimed until the acceptance script has actually run and its Neon evidence is verified.
+**Runtime evidence and remaining gates**
+- The latest available pre-deployment Neon snapshot (30-minute window) showed 467 Pump curve quote attempts, 74 fee-complete net payloads, 249 rpc_http_429 errors and 84 epoch HTTP errors. There were no PumpSwap quote rows in that window.
+- These figures predate deployment of PR #195's scheduler and must be rechecked after the deployment bundle is applied.
+- Runtime acceptance requires fresh supported Pump curve and graduated PumpSwap samples, matching account digests/slots from both providers, correct fee epoch, and independent simulation comparisons. Unsupported pool modes, stale accounts, provider disagreement or incomplete cost evidence remain non-executable.
 
-## P1 — fee-aware net quotes: Pump.fun and PumpSwap
+## P2 — canonical StrategyInput and adaptive evaluation
 
-**Implemented path**
-- The Pump bonding-curve observer reads curve state from two independent HTTPS RPCs and validates owner, discriminator, reserves, mint, creator and the extended account fields. The extended layout records `created_at_slot` and `tax_exempt_creator`.
-- Fee evidence reads Pump Global, Pump FeeConfig and mint state from both providers. Owners and account bytes must match; slots must remain within the freshness window. Token-2022 transfer-fee extensions are decoded by epoch, while valid Token-2022 mints without that extension are treated as zero transfer tax.
-- Ungraduated SOL curves now persist a fee-aware round-trip payload. BUY and SELL use the post-trade virtual reserves, dynamic protocol/creator/LP fees, Token-2022 transfer fees on both token transfers and Block0 only when the observed slot equals the creation slot. The quote helper supports the creator exemption when the trader public key is supplied; the background observer assumes non-exempt for a conservative estimate.
-- Graduated SOL tokens now derive the canonical PumpSwap pool PDA, validate the exact Pool layout/PDA, bind both vaults to the pool authority and their expected mints/programs, and require matching dual-RPC pool/global-config/FeeConfig/mint/vault data plus a matching current epoch. Canonical pools use the dynamic fee tiers; noncanonical pools use explicit flat GlobalConfig rates and the pool's creator fee. SELL is calculated from post-BUY reserves.
-- Pump and PumpSwap net quote payloads persist in PostgreSQL with account digests and per-account source slots. PumpSwap observations also create a token-to-pool structural edge and are exposed in the graph neighborhood API.
-- Network fee, priority fee and Jito tip are separate per-leg fields. ATA/account rent is a deposit/cash requirement, with potential recovery separated from actual recovery; it is not double-counted as an economic fee. If wallet/account context or a configured execution-cost input is absent, all-in PnL and/or extra cash requirement are withheld rather than filled with zero.
-- Quotes always keep `execution_ready=false`. This path does not build, sign or broadcast transactions and does not create PAPER fills.
+**Integrated code**
+- PR #177 adds canonical evidence digest, component status map and missing-component list to the collector StrategyInput envelope.
+- PR #181 makes Rust recompute and verify the digest and validate the component-status/missing-component manifest before typed evidence is accepted.
+- PR #182 passes fee-aware Pump/PumpSwap quote evidence into the StrategyInput/WATCH audit trail. Missing evidence continues to force WATCH; the candidate queue does not authorize entries.
+- The Rust daemon restores learner history from closed, reconciled PAPER outcomes and refreshes it during its healthy cycle. It also evaluates candidate preselection using the canonical StrategyInput and on-chain flow gates.
+- PR #191 prioritizes mints with still-maturing 5m/15m/60m shadow horizons in the market observer and adds labeler coverage/rejection telemetry. It keeps the 3-sample minimum and 120-second maximum sample-gap requirement intact.
 
-**Fail-closed limits**
-- Non-SOL quote assets, PumpSwap boost pools, Mayhem/cashback pools and unknown fee/account layouts are not estimated.
-- PumpSwap is not charged Block0 tax. Pump documents Block0 as a same-creation-slot bonding-curve fee, exempting the designated creator; it does not apply to PumpSwap. See [Pump public documentation](https://github.com/pump-fun/pump-public-docs) and [Pump fees](https://pump.fun/docs/fees).
-- Price impact remains reserve math and a min-out/max-cost execution constraint, not a second fee line.
-- A quote is not executable evidence. Exact transaction simulation, account-existence/rent resolution and runtime comparison against fresh on-chain accounts remain acceptance gates.
+**Learning loop and current truth**
+1. Candidate and on-chain evidence → canonical StrategyInput envelope → Rust typed validation and WATCH evaluation.
+2. Same-pair market snapshots → matured counterfactual shadow labels at 5m/15m/60m. These are observational labels, not fills and not realized PnL.
+3. A validated localnet round trip imported into PAPER, or a separately validated PAPER lifecycle, produces fills and a closed outcome.
+4. Closed outcomes → paper_trade_scores / edge history → refresh_learner_history → adaptive learner used by subsequent evaluations.
+- The latest available Neon snapshot still had zero shadow outcomes, fills, closed outcomes and scores. Therefore the adaptive learner's persistence/restore code exists, but **there is no runtime evidence yet that the production learner has started learning from market outcomes**.
+- Bootstrap WATCH observations are not realized trade outcomes and must not be used to claim positive expectancy or train realized-profit scoring.
 
-**P1 acceptance**
-- CI: decoder/worker unit suite, PostgreSQL migration/API persistence and graph exposure, Android, Rust and virtual-lab checks must pass on the final PR head.
-- Runtime: observe at least one fresh ungraduated curve and one graduated canonical PumpSwap pool through both configured RPCs; verify persisted digests/slots, net BUY/SELL estimates and Token-2022 fee epoch; compare against an independently simulated transaction before considering execution readiness.
-- Unknown owner/layout, provider disagreement, stale account, missing fee tier, unsupported pool mode, insufficient reserves or incomplete transaction costs => no executable quote.
+P2 is **evidence contract integrated / runtime learning acceptance pending**.
 
-### P2 — one canonical StrategyInput path
+## P3 — typed execution backend contract
 
-**Observed path**
-- `collector/api.py::internal_strategy_input_evidence` produces a versioned HMAC-authenticated evidence envelope, with explicit component provenance/freshness and execution-readiness fields.
-- `collector/live_runtime_adapter.py` fetches that envelope and pipes it to `engine/src/bin/live_strategy_input_adapter.rs`.
-- `engine/src/collector_strategy_input.rs::adapt_collector_strategy_input` validates the envelope and builds an input; `engine/src/strategy_input_builder.rs::build_strategy_input` enforces required typed components and freshness.
-- `engine/src/bin/paper_runtime_daemon.rs` calls the adapter and the restored adaptive runtime for candidate evaluation, then persists an observation/decision. It does not hand an authorized decision to an execution adapter.
-- The candidate API/queue intentionally returns `entry_authorization_supported=false`, `strategy_input_ready=false`, and `entry_authorized=false`. Do not flip these booleans as a shortcut.
+**Integrated code**
+- PRs #178, #184, #188 and #197 add the Rust ExecutionBackend contract, cluster-bound typed intent/build/simulation/reconciliation receipts, serialized transaction digest verification, explicit DevnetSubmissionPermit, and the separate DevnetExecutionSubmitBackend capability.
+- PR #197 adds SubmissionReceipt::validate_for: the receipt must match the exact transaction digest and successful simulation, use an approved Devnet permit, report accepted submission and contain a valid Solana signature shape. It rejects premature finality; finality must be established through the separate reconciliation path.
+- The deterministic fixture backend cannot submit or broadcast. Mainnet is rejected by the contract.
 
-**Required implementation seam**
-- Define one versioned canonical StrategyInput envelope and one typed build/evaluate result containing: mint/program identity; pool/curve state and slot; dual-provider quorum; OHLCV/candles; liquidity/depth; buy and exit quotes; holder/creator/authority evidence; Token-2022 extensions; complete cost model; calibration/strategy-health state; risk budget; source timestamps and missing-evidence list.
-- Reuse the same Rust builder, strategy version and risk gates for virtual_lab, PAPER and future LIVE. Only the execution backend differs.
-- Evaluate immediately before order construction, bind decision to envelope digest/version and short expiry, then re-check state/quote freshness immediately before simulation.
-- Distinguish `observation`, `strategy_evaluated`, `paper_execution_validated`, `devnet_execution_validated` and `live_armed` states; never overload `strategy_input_ready` to mean execution authorization.
+**Remaining acceptance**
+- Run the shared typed contract tests against the concrete Devnet Pump runner and verify that no quote-only, deterministic-fixture or local-validator evidence can be represented as Devnet execution.
+- The production Pump Devnet runner is currently implemented in the Python collector layer; the Rust trait is the typed boundary, not a claim that the Rust daemon autonomously submits transactions.
 
-**P2 acceptance**
-- Contract tests prove byte-identical input normalization and same decision for identical evidence across virtual_lab and daemon.
-- Mutating any source slot/timestamp, mint, program owner, fee, route or evidence digest invalidates the decision binding.
-- Missing/stale evidence persists WATCH with explicit reasons and zero notional.
-- No candidate becomes entry-authorized merely because a quote or preselection score is present.
+P3 is **code integrated / concrete-backend conformance pending**.
 
-### P3 — execution backend abstraction
+## P4 — isolated Pump/PumpSwap Devnet lifecycle
 
-**Observed path**
-- `engine/src/execution_router.rs` selects among quote venues; it is not a transaction execution backend.
-- `engine/src/paper_execution.rs` owns the current deterministic PAPER position lifecycle.
-- Devnet Orca signing/execution is implemented in separate Python modules and is not a common engine trait.
-- `engine/src/paper_execution_evidence.rs` is an evidence validator, not a transaction builder or RPC simulator.
+**Integrated code**
+- PR #183 adds the Pump/PumpSwap-specific plan compiler, pinned instruction/account guards, dual-RPC account byte/owner verification, Turnkey signing wrapper, dual-RPC simulation, explicit confirmation and server-side approval gates, preflight-enabled single broadcast, finalized transaction reconciliation, append-only execution journal and read-only recovery.
+- PR #196 fixed a blocking account-isolation mismatch: Pump Devnet signing now binds to TURNKEY_DEVNET_PUMP_ACCOUNT_ID, separate from TURNKEY_PAPER_ACCOUNT_ID. The binding selector is restricted and included in the preflight cache key.
+- PR #196 also passes PUMPPILOT_DEVNET_PUMP_RUNNER_ENABLED, PUMPPILOT_DEVNET_PUMP_BROADCAST_APPROVED and the dedicated account ID through Docker Compose. All flags default to false and the example environment documents the separate disposable account.
+- Pump and PumpSwap Devnet execution remains WSOL-quoted and separate from PAPER, Orca and Mainnet. The runner does not create PAPER fills or train the learner. An ambiguous send is recovered by signature/finality checks and is never blindly rebroadcast.
 
-**Required implementation seam**
-- Introduce a Rust `ExecutionBackend` interface with typed methods such as `build_buy`, `simulate_buy`, `build_sell`, `simulate_sell`, `submit` (Devnet only initially), and `reconcile`. Separate planning, simulation and submission capabilities so a PAPER backend cannot accidentally broadcast.
-- Implement `SimulatedBackend` for deterministic virtual_lab/unit tests; `LocalValidatorBackend` for P0 chain-faithful PAPER tests; `DevnetBackend` for opt-in integration; reserve `SolanaLiveBackend` behind a compile/runtime feature and explicit approval after P0–P4 gates.
-- Make execution evidence sealed/opaque outside trusted adapters and bind it to cluster, origin, program IDs, transaction message hash, pre/post state, slot, exact token/SOL deltas, fee breakdown and request idempotency key.
-- Backend contract tests must be reused for all implementations. No quote provider should be able to fabricate a fill.
+**Remaining acceptance**
+- Configure a disposable Devnet-only Turnkey account and two independent HTTPS Devnet RPC providers; verify the exact test pool/account manifest.
+- Execute an explicitly approved Devnet test only after the owner authorizes that test. Confirm both RPCs agree on finalized transaction metadata and exact wallet token/SOL deltas, and that journal recovery after restart never rebroadcasts.
+- A single Devnet swap is not a round trip. A reverse SELL must be separately planned from the exact finalized BUY token balance and separately confirmed.
+- The Devnet runner is an integration harness, not a profitability test or permission to expose Mainnet funds.
 
-**P3 acceptance**
-- All backends satisfy identical typed contract tests for amount bounds, min-out/max-cost, quote freshness, state drift, fee accounting, partial fills, retries and recovery.
-- Simulated/local-validator evidence cannot be passed to Devnet reconciliation; Devnet evidence cannot be represented as Mainnet evidence.
-- PAPER backend has no signer/broadcast dependency. Devnet backend cannot access Mainnet RPC. LIVE backend remains unavailable until separate explicit release.
-
-### P4 — Devnet integration and readiness
-
-**Observed path**
-- `collector/turnkey_signer.py` has a Turnkey Devnet signing primitive and a guarded Orca-specific wrapper. Signing alone does not broadcast.
-- `collector/devnet_orca_signer_guard.py` validates a constrained Orca SwapV2 transaction.
-- `collector/devnet_orca_execution.py` provides dual-RPC simulation, idempotent broadcast, finality and transaction reconciliation helpers.
-- `collector/devnet_orca_runner.py` orchestrates the Orca lifecycle and recovery using the append-only journal from migration `039_devnet_orca_execution_journal.sql`.
-- These are Orca-specific, separately gated Devnet workflows. They are not Pump.fun/PumpSwap instructions and are not called by the production PAPER supervisor.
-- `docs/LIVE_EXECUTION_READINESS.md` correctly states there is no end-to-end LIVE builder/submission/confirmation/reconciliation path for Pump.fun/PumpSwap.
-
-**Required implementation seam**
-- First adapt the proven Devnet lifecycle to a disposable Pump.fun/PumpSwap token/pool fixture and wallet; do not reuse Orca instruction validation for another program.
-- Build exact Pump/PumpSwap instructions from pinned IDL/layouts, validate every account/program, ATA creation, compute budget, exact input and min output, and transaction lifetime.
-- Turnkey signs only a fully inspected Devnet transaction digest with immutable wallet/account binding. Simulate the signed transaction on two independent Devnet RPCs; broadcast only after explicit Devnet approval. Track signature to finalized; reconcile actual transaction metadata and wallet token/SOL deltas into an append-only Devnet journal. Restart recovery must never rebroadcast an ambiguous submission.
-- Keep Devnet ledger separate from PAPER and LIVE. Devnet success is an integration proof, not a profitability claim or permission to expose Mainnet funds.
-- After Devnet passes, run 24h Mainnet read-only shadow with complete source freshness, both quote legs, fee schedule and simulated transaction feasibility; no signing or broadcast.
-
-**P4 acceptance**
-- Disposable Devnet wallet and known Pump/PumpSwap test pool complete BUY→SELL; finalized signature and exact account deltas match the journal.
-- Failure injection: wrong cluster/genesis, signer mismatch, altered message, unknown instruction/program, simulation failure, RPC disagreement, expired blockhash, timeout after send, duplicate request and process restart.
-- Ambiguous send result is recovered by signature status and is never blindly re-broadcast.
-- Devnet/PAPER/Mainnet evidence origins and databases remain distinct.
-- No Mainnet key, signer, transaction or broadcast is enabled by P4.
+P4 is **code integrated / Devnet runtime acceptance pending**. All Devnet gates remain disabled by default.
 
 ## Cross-phase safety invariants
 
-1. Default mode is PAPER after every restart; no environment variable alone silently arms Mainnet signing.
-2. `WATCH` remains the only outcome when any mandatory evidence is missing, stale or conflicting.
-3. No quote-only or synthetic observation creates a fill.
-4. A close is recorded only from a validated exact-quantity SELL simulation/execution; lack of exit liquidity freezes new entries and raises a position-risk alert.
-5. Gross output, AMM fee, protocol/creator fee, Token-2022 transfer fee, base/signature fee, priority fee, rent and optional Jito tip remain separately auditable. Slippage is an execution bound, not an extra fee.
-6. Learning consumes only matured, reconciled closed outcomes with immutable provenance. Bootstrap WATCH observations may inform conservative risk monitoring but are not trade outcomes and cannot train realized expectancy.
-7. No LIVE activation until P0–P4 are complete, OOS evidence supports positive stressed net expectancy, operational kill-switches pass and the owner explicitly approves the separate Mainnet release.
+1. Default operation remains PAPER/WATCH; a restart or environment variable must not silently arm Mainnet.
+2. Missing, stale or conflicting evidence means WATCH or a rejected execution plan, never a guessed value.
+3. Quote-only and shadow observations never create fills.
+4. Shadow labels are counterfactual. Realized expectancy and adaptive profit scoring consume only validated, reconciled closed outcomes.
+5. Every execution binds cluster, origin, program IDs, exact transaction bytes/digest, account evidence, state/slot, amount deltas, fees and idempotency key.
+6. Network fee, priority fee, rent, Token-2022 transfer fee and optional Jito tip remain separately auditable. Slippage is an execution bound, not a second fee.
+7. No Mainnet signing, submission or broadcast is implemented or enabled by P0–P4. A separate owner-approved release and independent profitability evidence would be required.
 
-## Immediate implementation sequence
+## Main implementation references
 
-1. Finish/review PR #160 as a fast unit-test harness only; do not describe it as local-validator proof.
-2. Implement the LocalValidatorBackend and its real BUY/SELL instruction fixtures; connect its validated evidence to the PAPER daemon and PostgreSQL ledger (P0).
-3. Add Pump Global/fee and PumpSwap state decoders plus net quotes and tests (P1).
-4. Refactor the envelope/builder so PAPER and future Devnet consume the same canonical decision digest (P2).
-5. Add the typed backend contract and conformance suite; keep Mainnet implementation unavailable (P3).
-6. Add a Pump/PumpSwap-specific Devnet lifecycle using the existing Devnet journal/signer safeguards as patterns, not as reusable Orca instruction logic (P4).
-
-## Verified repository references
-
-- `engine/src/bin/paper_runtime_daemon.rs`
-- `engine/src/paper_execution.rs`
-- `engine/src/paper_execution_evidence.rs`
-- `engine/src/paper_ledger_client.rs`
-- `collector/paper_ledger.py`
-- `collector/candidate_discovery.py`
-- `collector/api.py`
-- `collector/pumpfun_curve_quotes.py`
-- `collector/live_order_preflight.py`
-- `engine/src/collector_strategy_input.rs`
-- `engine/src/strategy_input_builder.rs`
-- `engine/src/execution_router.rs`
-- `collector/turnkey_signer.py`
-- `collector/devnet_orca_execution.py`
-- `collector/devnet_orca_runner.py`
-- `collector/migrations/039_devnet_orca_execution_journal.sql`
-- `docs/LIVE_EXECUTION_READINESS.md`
-- PR #160: https://github.com/UEPceo/PumpPilot/pull/160
+- engine/src/bin/paper_runtime_daemon.rs
+- engine/src/paper_execution.rs
+- engine/src/paper_execution_evidence.rs
+- engine/src/paper_ledger_client.rs
+- engine/src/collector_strategy_input.rs
+- engine/src/strategy_input_builder.rs
+- engine/src/execution_backend.rs
+- collector/paper_ledger.py
+- collector/candidate_discovery.py
+- collector/market_observer.py
+- collector/shadow_outcomes.py
+- collector/pumpfun_curve_quotes.py
+- collector/pumpswap_quotes.py
+- collector/pump_fee_quote_integration.py
+- collector/devnet_pump_runner.py
+- collector/devnet_pump_journal.py
+- collector/devnet_pump_signer_guard.py
+- collector/turnkey_signer.py
+- deployment/docker-compose.yml
