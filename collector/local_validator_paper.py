@@ -149,29 +149,6 @@ class LocalValidatorSimulationBackend:
         allowed = set(expected_program_ids) | {COMPUTE_BUDGET_PROGRAM}
         if set(invoked) - allowed or not set(expected_program_ids).issubset(set(invoked)):
             raise LocalValidatorError("transaction_program_allowlist_mismatch")
-        journal_execution_id = None
-        if self.journal_pool is not None:
-            if not isinstance(idempotency_key, str) or not 16 <= len(idempotency_key) <= 128:
-                raise LocalValidatorError("local_validator_journal_idempotency_key_required")
-            execution_id = uuid5(NAMESPACE_URL, f"pumppilot-localnet:{idempotency_key}")
-            from .local_execution_journal import reserve_execution, append_event
-            request = {
-                "execution_id": str(execution_id), "idempotency_key": idempotency_key,
-                "cluster": "localnet", "payer": self.payer_pubkey, "mint": mint,
-                "quote_mint": quote_mint, "leg": leg,
-                "input_amount_raw": str(expected_input_raw), "minimum_output_raw": str(minimum_output_raw),
-                "unsigned_transaction_sha256": hashlib.sha256(raw).hexdigest(),
-                "request_evidence": {"decision_digest": decision_digest or "", "program_ids": sorted(expected_program_ids)},
-            }
-            async with self.journal_pool.acquire() as conn:
-                async with conn.transaction():
-                    reservation = await reserve_execution(conn, request)
-                    if reservation["status"] != "planned":
-                        raise LocalValidatorError("local_validator_journal_recovery_required")
-                    await append_event(conn, execution_id, "execution_reserved", "localnet",
-                        {"unsigned_transaction_sha256": request["unsigned_transaction_sha256"]})
-            journal_execution_id = execution_id
-
         addresses = [token_account, quote_account]
         async with aiohttp.ClientSession(timeout=self.timeout) as session:
             before = await self._rpc(session, "getMultipleAccounts",
@@ -261,6 +238,29 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
         allowed = set(expected_program_ids) | {COMPUTE_BUDGET_PROGRAM}
         if set(invoked) - allowed or not set(expected_program_ids).issubset(set(invoked)):
             raise LocalValidatorError("transaction_program_allowlist_mismatch")
+
+        journal_execution_id = None
+        if self.journal_pool is not None:
+            if not isinstance(idempotency_key, str) or not 16 <= len(idempotency_key) <= 128:
+                raise LocalValidatorError("local_validator_journal_idempotency_key_required")
+            execution_id = uuid5(NAMESPACE_URL, f"pumppilot-localnet:{idempotency_key}")
+            from .local_execution_journal import reserve_execution, append_event
+            request = {
+                "execution_id": str(execution_id), "idempotency_key": idempotency_key,
+                "cluster": "localnet", "payer": self.payer_pubkey, "mint": mint,
+                "quote_mint": quote_mint, "leg": leg,
+                "input_amount_raw": str(expected_input_raw), "minimum_output_raw": str(minimum_output_raw),
+                "unsigned_transaction_sha256": hashlib.sha256(raw).hexdigest(),
+                "request_evidence": {"decision_digest": decision_digest or "", "program_ids": sorted(expected_program_ids)},
+            }
+            async with self.journal_pool.acquire() as conn:
+                async with conn.transaction():
+                    reservation = await reserve_execution(conn, request)
+                    if reservation["status"] != "planned":
+                        raise LocalValidatorError("local_validator_journal_recovery_required")
+                    await append_event(conn, execution_id, "execution_reserved", "localnet",
+                        {"unsigned_transaction_sha256": request["unsigned_transaction_sha256"]})
+            journal_execution_id = execution_id
 
         addresses = [token_account, quote_account]
         async with aiohttp.ClientSession(timeout=self.timeout) as session:
