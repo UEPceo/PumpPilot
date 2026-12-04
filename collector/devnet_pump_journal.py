@@ -117,7 +117,8 @@ async def reserve_execution(conn, request: dict[str, Any]) -> dict[str, Any]:
 async def transition_execution(
     conn, execution_id: UUID, expected_status: str, next_status: str, *,
     signature: str | None = None, unsigned_hash: str | None = None,
-    signed_hash: str | None = None, final_evidence: dict[str, Any] | None = None,
+    signed_hash: str | None = None, signed_transaction_b64: str | None = None,
+    final_evidence: dict[str, Any] | None = None,
     failure_code: str | None = None,
 ) -> str:
     if next_status not in _ALLOWED_TRANSITIONS.get(expected_status, set()):
@@ -136,7 +137,7 @@ async def transition_execution(
     async with conn.transaction():
         row = await conn.fetchrow(
             """SELECT status,signature,unsigned_transaction_sha256,signed_transaction_sha256,
-                      final_evidence,failure_code FROM devnet_pump_executions
+                      signed_transaction_base64,final_evidence,failure_code FROM devnet_pump_executions
                WHERE execution_id=$1 FOR UPDATE""", execution_id,
         )
         if row is None:
@@ -148,6 +149,7 @@ async def transition_execution(
             if ((signature is not None and row["signature"] != signature)
                     or (unsigned_hash is not None and row["unsigned_transaction_sha256"] != unsigned_hash)
                     or (signed_hash is not None and row["signed_transaction_sha256"] != signed_hash)
+                    or (signed_transaction_b64 is not None and row["signed_transaction_base64"] != signed_transaction_b64)
                     or (evidence and stored != evidence)
                     or (failure_code is not None and row["failure_code"] != failure_code)):
                 raise DevnetPumpJournalConflict("devnet_pump_transition_idempotency_conflict")
@@ -158,12 +160,13 @@ async def transition_execution(
             """UPDATE devnet_pump_executions SET status=$2,signature=COALESCE($3,signature),
                  unsigned_transaction_sha256=COALESCE($4,unsigned_transaction_sha256),
                  signed_transaction_sha256=COALESCE($5,signed_transaction_sha256),
-                 final_evidence=CASE WHEN $6::jsonb='{}'::jsonb THEN final_evidence ELSE $6::jsonb END,
-                 failure_code=$7,updated_at=now(),
+                 signed_transaction_base64=COALESCE($6,signed_transaction_base64),
+                 final_evidence=CASE WHEN $7::jsonb='{}'::jsonb THEN final_evidence ELSE $7::jsonb END,
+                 failure_code=$8,updated_at=now(),
                  finalized_at=CASE WHEN $2='finalized' THEN now() ELSE finalized_at END,
                  reconciled_at=CASE WHEN $2='reconciled' THEN now() ELSE reconciled_at END
                WHERE execution_id=$1""",
-            execution_id, next_status, signature, unsigned_hash, signed_hash,
+            execution_id, next_status, signature, unsigned_hash, signed_hash, signed_transaction_b64,
             json.dumps(evidence, separators=(",", ":"), ensure_ascii=False), failure_code,
         )
     return next_status
@@ -211,7 +214,7 @@ async def load_execution(conn, execution_id: UUID) -> dict[str, Any] | None:
     row = await conn.fetchrow(
         """SELECT execution_id,idempotency_key,cluster,venue,leg,wallet,market_address,
                   mint,quote_mint,input_amount_raw,minimum_output_raw,status,signature,
-                  unsigned_transaction_sha256,signed_transaction_sha256,request_evidence,
+                  unsigned_transaction_sha256,signed_transaction_sha256,signed_transaction_base64,request_evidence,
                   final_evidence,failure_code FROM devnet_pump_executions
            WHERE execution_id=$1""", execution_id,
     )
