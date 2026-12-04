@@ -1742,7 +1742,7 @@ async def internal_strategy_observation(request: web.Request) -> web.Response:
 
 
 async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
-    """Return one fresh, exact-notional Jupiter quote pair to the private PAPER runtime."""
+    """Return one fresh exact-notional Jupiter quote and dual-provider mint metadata."""
     raw = await request.read()
     await authenticate_internal_paper(request, raw)
     mint = request.match_info.get("mint", "")
@@ -1767,7 +1767,6 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
                       sell_in_amount_raw::text,sell_out_amount_raw::text,sell_router,
                       sell_price_impact_pct::text,sell_network_fees,
                       network_fees_complete,transfer_fee_complete,
-                      token_decimals,token_decimals_verified,
                       quote_only,transaction_built,simulated,execution_ready,missing,
                       GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
                FROM collector_jupiter_route_quotes
@@ -1775,6 +1774,37 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
                ORDER BY observed_at DESC,quote_id DESC LIMIT 1""",
             mint, expected_size,
         )
+        decimals = await conn.fetchrow(
+            """SELECT COUNT(DISTINCT provider_id) AS provider_count,
+                      MIN(decimals) AS min_decimals, MAX(decimals) AS max_decimals,
+                      MIN(slot) AS min_slot, MAX(slot) AS max_slot,
+                      COUNT(DISTINCT (owner_program,mint_authority,freeze_authority,
+                                      supply_raw,decimals,initialized)) AS agreement_count,
+                      MIN(owner_program) AS owner_program,
+                      BOOL_OR(token_2022_extensions_present) AS token_2022_extensions_present
+               FROM collector_mint_authority_observations
+               WHERE mint=$1 AND observed_at<=now()
+                 AND observed_at>=now()-interval '120 seconds'""",
+            mint,
+        )
+    decimals_verified = bool(
+        decimals is not None
+        and int(decimals["provider_count"] or 0) >= 2
+        and decimals["min_decimals"] is not None
+        and decimals["min_decimals"] == decimals["max_decimals"]
+        and int(decimals["agreement_count"] or 0) == 1
+        and decimals["min_slot"] is not None and decimals["max_slot"] is not None
+        and int(decimals["max_slot"]) - int(decimals["min_slot"]) <= 32
+        and 0 <= int(decimals["min_decimals"]) <= 18
+    )
+    transfer_fee_verified = bool(
+        row is not None
+        and row["transfer_fee_complete"]
+        and decimals_verified
+        and decimals is not None
+        and decimals["owner_program"] == "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        and not decimals["token_2022_extensions_present"]
+    )
     if row is None:
         raise web.HTTPNotFound(text="exact_size_round_trip_quote_not_found")
     if row["age_ms"] > max_age * 1000:
@@ -1801,12 +1831,15 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
         "transaction_built": bool(row["transaction_built"]),
         "simulated": bool(row["simulated"]),
         "network_fees_complete": bool(row["network_fees_complete"]),
-        "transfer_fee_complete": bool(row["transfer_fee_complete"]),
-        "token_decimals": row["token_decimals"],
-        "token_decimals_verified": bool(row["token_decimals_verified"]),
+        "transfer_fee_complete": transfer_fee_verified,
         "execution_ready": bool(row["execution_ready"]),
         "missing": row["missing"],
         "indicative_only": True,
+        "token_decimals": int(decimals["min_decimals"]) if decimals_verified else None,
+        "token_decimals_verified": decimals_verified,
+        "token_2022_extensions_present": (
+            bool(decimals["token_2022_extensions_present"]) if decimals is not None else None
+        ),
     })
 
 
