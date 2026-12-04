@@ -127,3 +127,18 @@ class LocalValidatorPaperTests(unittest.TestCase):
                 token_account=str(token_account), quote_account=str(quote_account),
                 leg="buy", expected_input_raw=100, minimum_output_raw=90,
             ))
+
+    def test_stateful_execution_is_disabled_without_journal_pool(self):
+        import asyncio
+        from collector.local_validator_paper import LocalValidatorExecutionBackend
+
+        backend = LocalValidatorExecutionBackend("http://127.0.0.1:8899")
+        with self.assertRaisesRegex(LocalValidatorError, "journal_required"):
+            asyncio.run(backend.execute(
+                encoded_transaction="", expected_program_ids={"Program1111111111111111111111111111111111"},
+                mint="Mint111111111111111111111111111111111111111",
+                quote_mint="Quote1111111111111111111111111111111111111",
+                token_account="TokenAccount111111111111111111111111111111",
+                quote_account="QuoteAccount11111111111111111111111111111",
+                leg="buy", expected_input_raw=100, minimum_output_raw=90,
+            ))
