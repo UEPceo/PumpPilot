@@ -6,6 +6,7 @@ on-chain reserves, a size-specific sell quote, or execution-ready liquidity.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -219,6 +220,7 @@ async def persist_preselection_observations(pool: asyncpg.Pool, *, limit: int = 
                      ORDER BY observed_at DESC,snapshot_id DESC LIMIT 1
                    ) s ON TRUE
                    WHERE c.candidate_state IN ('awaiting_evidence','awaiting_engine_input','blocked')
+                     AND c.readiness_evidence->>'reason' IS DISTINCT FROM 'quote_asset_not_candidate'
                      AND NOT EXISTS (
                        SELECT 1 FROM paper_strategy_observations o
                        WHERE o.account_id=$1 AND o.mint=c.mint
@@ -232,7 +234,7 @@ async def persist_preselection_observations(pool: asyncpg.Pool, *, limit: int = 
             for row in rows:
                 observed_at_ms = int(row["observed_at"].timestamp() * 1000)
                 snapshot_id = int(row["snapshot_id"])
-                observation_id = "bootstrap-" + __import__("hashlib").sha256(
+                observation_id = "bootstrap-" + hashlib.sha256(
                     f"{account_id}:{row['mint']}:{snapshot_id}".encode()
                 ).hexdigest()[:48]
                 missing = row["missing_evidence"]
