@@ -64,6 +64,14 @@ async def _verify_ledger(pool, account_id: UUID, round_trip_id: str, mint: str,
                    FROM paper_trade_scores WHERE account_id=$1 AND position_id=$2""",
                 account_id, round_trip_id,
             )
+            outcome_count = await conn.fetchval(
+                "SELECT count(*) FROM paper_edge_outcomes WHERE account_id=$1 AND position_id=$2",
+                account_id, round_trip_id,
+            )
+            score_count = await conn.fetchval(
+                "SELECT count(*) FROM paper_trade_scores WHERE account_id=$1 AND position_id=$2",
+                account_id, round_trip_id,
+            )
             position = await conn.fetchrow(
                 """SELECT status,remaining_token_quantity::text AS remaining_token_quantity,
                           realized_net_pnl_sol::text AS realized_net_pnl_sol
@@ -81,8 +89,8 @@ async def _verify_ledger(pool, account_id: UUID, round_trip_id: str, mint: str,
             "journal_statuses": [row["status"] for row in journal],
             "filled_order_requests": len([row for row in orders if row["status"] == "filled"]),
             "fills": [dict(row) for row in fills],
-            "closed_outcomes": 1 if outcome else 0,
-            "trade_scores": 1 if score else 0,
+            "closed_outcomes": outcome_count,
+            "trade_scores": score_count,
             "position": dict(position) if position else None,
             "latest_decision": dict(decision) if decision else None,
         }
@@ -92,6 +100,7 @@ async def _verify_ledger(pool, account_id: UUID, round_trip_id: str, mint: str,
                 and abs(Decimal(fills[0]["token_quantity"]) - expected_token_quantity) <= Decimal("1e-12")
                 and abs(Decimal(fills[1]["token_quantity"]) - expected_token_quantity) <= Decimal("1e-12")
                 and outcome is not None and score is not None
+                and outcome_count == 1 and score_count == 1
                 and position is not None and position["status"] == "closed"
                 and Decimal(position["remaining_token_quantity"]) == 0
                 and Decimal(position["realized_net_pnl_sol"]) == Decimal(score["net_pnl_sol"])):
@@ -138,6 +147,14 @@ async def _verify_existing_ledger(pool, account_id: UUID, round_trip_id: str) ->
                FROM paper_trade_scores WHERE account_id=$1 AND position_id=$2""",
             account_id, round_trip_id,
         )
+        outcome_count = await conn.fetchval(
+            "SELECT count(*) FROM paper_edge_outcomes WHERE account_id=$1 AND position_id=$2",
+            account_id, round_trip_id,
+        )
+        score_count = await conn.fetchval(
+            "SELECT count(*) FROM paper_trade_scores WHERE account_id=$1 AND position_id=$2",
+            account_id, round_trip_id,
+        )
         position = await conn.fetchrow(
             """SELECT status,remaining_token_quantity::text AS remaining_token_quantity,
                       realized_net_pnl_sol::text AS realized_net_pnl_sol
@@ -151,6 +168,7 @@ async def _verify_existing_ledger(pool, account_id: UUID, round_trip_id: str) ->
         and len(fills) == 2 and {row["side"] for row in fills} == {"buy", "sell"}
         and Decimal(fills[0]["token_quantity"]) == Decimal(fills[1]["token_quantity"])
         and outcome is not None and score is not None
+        and outcome_count == 1 and score_count == 1
         and position is not None and position["status"] == "closed"
         and Decimal(position["remaining_token_quantity"]) == 0
         and Decimal(position["realized_net_pnl_sol"]) == Decimal(score["net_pnl_sol"])
@@ -171,8 +189,8 @@ async def _verify_existing_ledger(pool, account_id: UUID, round_trip_id: str) ->
         "journal_rows": len(journal),
         "filled_order_requests": len(orders),
         "fills": [dict(row) for row in fills],
-        "closed_outcomes": 1,
-        "trade_scores": 1,
+        "closed_outcomes": outcome_count,
+        "trade_scores": score_count,
         "position": dict(position),
         "score": dict(score),
     }
