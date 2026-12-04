@@ -191,6 +191,10 @@ class DecodeAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self):
                 self.sql = ""
                 self.args = ()
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
             async def fetchval(self, sql, *args):
                 self.sql = sql
                 self.args = args
@@ -199,7 +203,7 @@ class DecodeAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
         class FakePool:
             def __init__(self):
                 self.connection = FakeConnection()
-            async def acquire(self):
+            def acquire(self):
                 return self.connection
 
         pool = FakePool()
