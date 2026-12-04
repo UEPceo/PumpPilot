@@ -11,7 +11,7 @@ pub enum ExecutionLeg { Buy, Sell }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimulationOrigin {
-    LocalDeterministicValidator,
+    LocalDeterministicHarness,
     IndependentRpc,
 }
 
@@ -151,7 +151,7 @@ mod tests {
 
     fn report(leg: ExecutionLeg) -> ExecutionEvidenceReport {
         ExecutionEvidenceReport {
-            origin: SimulationOrigin::LocalDeterministicValidator,
+            origin: SimulationOrigin::LocalDeterministicHarness,
             leg,
             mint: "So11111111111111111111111111111111111111112".into(),
             transaction_digest: "a".repeat(64),
