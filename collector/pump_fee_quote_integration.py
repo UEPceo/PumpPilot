@@ -145,6 +145,7 @@ def build_bonding_curve_fee_schedule_for_state(
         transfer_complete = True
         fee_epoch = None
         token_digest = mint_ev.account_digest
+        token_config = None
     elif mint_owner == TOKEN_2022_PROGRAM_ID:
         token_ev = _require_evidence(token_2022_evidence, "token_2022_mint")
         if not isinstance(token_ev.decoded, Token2022TransferFeeConfig):
@@ -155,6 +156,7 @@ def build_bonding_curve_fee_schedule_for_state(
         transfer_complete = True
         fee_epoch = epoch
         token_digest = token_ev.account_digest
+        token_config = token_ev.decoded
     else:
         raise PumpFeeIntegrationError("mint_token_program_unknown")
 
@@ -192,6 +194,12 @@ def build_bonding_curve_fee_schedule_for_state(
         },
         "token_program": token_program.value,
         "token_2022_fee_epoch": fee_epoch,
+        "token_transfer_fee_config": (
+            {
+                "older": asdict(token_config.older),
+                "newer": asdict(token_config.newer),
+            } if token_config is not None else None
+        ),
         "account_digests": {
             "pump_global": global_ev.account_digest,
             "pump_fee_config": config_ev.account_digest,
