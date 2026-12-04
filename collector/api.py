@@ -3364,6 +3364,69 @@ async def list_lab_events(request: web.Request) -> web.Response:
     } for row in rows]})
 
 
+async def internal_devnet_pump_swap(request: web.Request) -> web.Response:
+    """HMAC-authenticated server-only Pump/PumpSwap Devnet runner."""
+    body = await _internal_json_body(request)
+    if set(body) != {"request", "unsigned_plan", "confirm_devnet_execution"}:
+        raise web.HTTPBadRequest(text="invalid_devnet_pump_request_shape")
+    if (not isinstance(body["request"], dict)
+            or not isinstance(body["unsigned_plan"], dict)
+            or not isinstance(body["confirm_devnet_execution"], bool)):
+        raise web.HTTPBadRequest(text="invalid_devnet_pump_request_types")
+    if os.getenv("PUMPPILOT_DEVNET_PUMP_RUNNER_ENABLED", "").strip().lower() != "true":
+        raise web.HTTPServiceUnavailable(text="devnet_pump_runner_disabled")
+    if (os.getenv("PUMPPILOT_EXECUTION_CLUSTER", "").strip().lower() != "devnet"
+            or os.getenv("PUMPPILOT_DEVNET_SIGNING_APPROVED", "").strip().lower() != "true"):
+        raise web.HTTPServiceUnavailable(text="devnet_pump_signing_not_approved")
+    rpc_a = os.getenv("PUMPPILOT_DEVNET_RPC_URL_A", "").strip()
+    rpc_b = os.getenv("PUMPPILOT_DEVNET_RPC_URL_B", "").strip()
+    account_id = os.getenv("TURNKEY_PAPER_ACCOUNT_ID", "").strip()
+    if not rpc_a or not rpc_b or not account_id:
+        raise web.HTTPServiceUnavailable(text="devnet_pump_runtime_configuration_missing")
+    from urllib.parse import urlparse
+    parsed_a, parsed_b = urlparse(rpc_a), urlparse(rpc_b)
+    if (parsed_a.scheme != "https" or parsed_b.scheme != "https"
+            or not parsed_a.hostname or not parsed_b.hostname
+            or parsed_a.hostname == parsed_b.hostname):
+        raise web.HTTPServiceUnavailable(text="devnet_pump_two_independent_https_rpcs_required")
+    from .devnet_pump_runner import execute_devnet_pump_swap
+    async with request.app[POOL_KEY].acquire() as conn:
+        result = await execute_devnet_pump_swap(
+            conn, request=body["request"], unsigned_plan=body["unsigned_plan"],
+            expected_account_id=account_id, rpc_a=rpc_a, rpc_b=rpc_b,
+            confirm_devnet_execution=body["confirm_devnet_execution"],
+        )
+    return web.json_response(result)
+
+
+async def internal_devnet_pump_recover(request: web.Request) -> web.Response:
+    """Read-only Pump Devnet journal/RPC recovery; it never signs or broadcasts."""
+    body = await _internal_json_body(request)
+    if body:
+        raise web.HTTPBadRequest(text="devnet_pump_recovery_body_must_be_empty")
+    if os.getenv("PUMPPILOT_DEVNET_PUMP_RUNNER_ENABLED", "").strip().lower() != "true":
+        raise web.HTTPServiceUnavailable(text="devnet_pump_runner_disabled")
+    rpc_a = os.getenv("PUMPPILOT_DEVNET_RPC_URL_A", "").strip()
+    rpc_b = os.getenv("PUMPPILOT_DEVNET_RPC_URL_B", "").strip()
+    if not rpc_a or not rpc_b:
+        raise web.HTTPServiceUnavailable(text="devnet_pump_runtime_configuration_missing")
+    from urllib.parse import urlparse
+    parsed_a, parsed_b = urlparse(rpc_a), urlparse(rpc_b)
+    if (parsed_a.scheme != "https" or parsed_b.scheme != "https"
+            or not parsed_a.hostname or not parsed_b.hostname
+            or parsed_a.hostname == parsed_b.hostname):
+        raise web.HTTPServiceUnavailable(text="devnet_pump_two_independent_https_rpcs_required")
+    try:
+        from uuid import UUID
+        execution_id = UUID(request.match_info["execution_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="devnet_pump_execution_id_invalid") from None
+    from .devnet_pump_runner import recover_devnet_pump_execution
+    async with request.app[POOL_KEY].acquire() as conn:
+        result = await recover_devnet_pump_execution(conn, execution_id, rpc_a=rpc_a, rpc_b=rpc_b)
+    return web.json_response(result)
+
+
 async def internal_devnet_orca_swap(request: web.Request) -> web.Response:
     """HMAC-authenticated server-only Devnet Orca runner; never callable by Android clients."""
     body = await _internal_json_body(request)
@@ -3466,6 +3529,8 @@ def create_app(
     app.router.add_get("/internal/v1/market/{mint}/paper-position-exit-quote", internal_paper_position_exit_quote)
     app.router.add_get("/v1/graph/stream", graph_stream)
     app.router.add_post("/internal/v1/devnet/orca/swap", internal_devnet_orca_swap)
+    app.router.add_post("/internal/v1/devnet/pump/swap", internal_devnet_pump_swap)
+    app.router.add_post("/internal/v1/devnet/pump/executions/{execution_id}/recover", internal_devnet_pump_recover)
     app.router.add_post("/internal/v1/devnet/orca/executions/{execution_id}/recover", internal_devnet_orca_recover)
     app.router.add_post("/internal/v1/paper/observation", internal_strategy_observation)
     app.router.add_post("/internal/v1/paper/entry", internal_paper_entry)
