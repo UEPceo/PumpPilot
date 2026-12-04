@@ -36,7 +36,7 @@ class PumpDevnetSignerGuardTests(unittest.TestCase):
                 data, venue="pump", leg="buy",
                 expected_amount=123, expected_limit_amount=456,
             )
-        buy_data = SWAPS[("pump", "buy")] + (123).to_bytes(8, "little") + (456).to_bytes(8, "little") + b"\\x00"
+        buy_data = SWAPS[("pump", "buy")] + (123).to_bytes(8, "little") + (456).to_bytes(8, "little") + b"\x00"
         with self.assertRaisesRegex(PumpDevnetGuardError, "pump_swap_amount_or_limit_mismatch"):
             validate_pump_swap_data(
                 buy_data, venue="pump", leg="buy",
