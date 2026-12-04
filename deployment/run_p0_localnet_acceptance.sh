@@ -30,7 +30,31 @@ fi
 
 COMPOSE=(docker compose --env-file "$ENV_FILE" -f deployment/docker-compose.yml)
 # Never leave the normal PAPER daemon stopped if a localnet check aborts.
-trap '"${COMPOSE[@]}" up -d paper-runtime >/dev/null 2>&1 || true' EXIT
+trap '"${COMPOSE[@]}" up -d paper-runtime >/dev/null 2>&1 || true; [[ -z "${CHECK_LOG:-}" ]] || rm -f "$CHECK_LOG"' EXIT
+
+echo "Building and refreshing the API, collector, PAPER daemon and isolated localnet runner"
+"${COMPOSE[@]}" --profile localnet build api collector paper-runtime localnet-runner
+"${COMPOSE[@]}" up -d api collector paper-runtime
+
+echo "Waiting for a fresh PumpSwap SOL pool and on-chain owner verification"
+CHECK_LOG="$(mktemp)"
+MANIFEST_READY=0
+for _attempt in $(seq 1 60); do
+  if "${COMPOSE[@]}" --profile localnet run --rm --no-deps localnet-runner \
+      "${MANIFEST_ARGS[@]}" --check-only >"$CHECK_LOG" 2>&1; then
+    cat "$CHECK_LOG"
+    MANIFEST_READY=1
+    break
+  fi
+  sleep 10
+done
+if [[ "$MANIFEST_READY" -ne 1 ]]; then
+  cat "$CHECK_LOG" >&2
+  echo "No fresh eligible pool was available after 10 minutes; no localnet trade was executed" >&2
+  exit 5
+fi
+rm -f "$CHECK_LOG"
+CHECK_LOG=""
 
 echo "Stopping the normal PAPER daemon so it cannot import the round trip before the failpoint"
 "${COMPOSE[@]}" stop paper-runtime
