@@ -99,6 +99,28 @@ def validate_orca_swap_v2_transaction(
     if not raw or len(raw) > MAX_TRANSACTION_BYTES:
         raise ValueError("orca_unsigned_transaction_size_invalid")
 
+    try:
+        from solders.pubkey import Pubkey
+        for public_key in (
+            expected_wallet, expected_pool, expected_input_mint, expected_output_mint,
+            expected_token_mint_a, expected_token_mint_b,
+            expected_token_vault_a, expected_token_vault_b,
+        ):
+            Pubkey.from_string(public_key)
+    except Exception:
+        raise ValueError("orca_expected_public_key_invalid") from None
+    input_amount = _safe_int(expected_input_amount, "orca_expected_input_amount_invalid")
+    minimum_output = _safe_int(expected_min_output, "orca_expected_min_output_invalid")
+    if input_amount <= 0 or minimum_output <= 0 or minimum_output > 18_446_744_073_709_551_615:
+        raise ValueError("orca_expected_amount_out_of_bounds")
+    if expected_input_mint == "So11111111111111111111111111111111111111112":
+        if input_amount > 5_000_000:
+            raise ValueError("orca_wsol_input_exceeds_devnet_cap")
+    elif input_amount > 18_446_744_073_709_551_615:
+        raise ValueError("orca_token_input_exceeds_u64")
+    if expected_input_mint == expected_output_mint:
+        raise ValueError("orca_expected_mints_must_differ")
+
     message = transaction.message
     header = message.header
     account_keys = [str(key) for key in message.account_keys]
