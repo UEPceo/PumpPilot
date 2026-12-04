@@ -187,6 +187,11 @@ fn optional_bool_json(value: Option<bool>) -> String {
     value.map(|v| v.to_string()).unwrap_or_else(|| "null".into())
 }
 
+fn is_json_object(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.starts_with('{') && trimmed.ends_with('}')
+}
+
 fn escape_evidence_json(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -352,7 +357,6 @@ impl PaperBook {
         let exit_price = amounts.sell_proceeds_sol / amounts.sold_token_quantity;
         let buy_fee_fraction = amounts.buy_fees_sol / amounts.buy_input_sol;
         let sell_fee_fraction = amounts.sell_fees_sol / amounts.sell_proceeds_sol;
-        let quote_age_ms = buy_report.quote_age_ms.max(sell_report.quote_age_ms);
         if [entry_price, exit_price, buy_fee_fraction, sell_fee_fraction].iter()
             .any(|value| !value.is_finite() || *value < 0.0)
             || entry_price <= 0.0 || exit_price <= 0.0
@@ -467,7 +471,6 @@ impl PaperBook {
         self.positions.insert(idempotency_key.to_string(), closed_position);
         self.recovered_idempotency_keys.remove(idempotency_key);
         self.recovered_idempotency_keys.remove(&format!("{idempotency_key}:sell"));
-        let _ = quote_age_ms;
         Ok((entry_fill, exit_fill))
     }
 
