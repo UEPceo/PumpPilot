@@ -318,6 +318,13 @@ fn process_candidate_preselection(
         let pumpfun_curve_quote = json_raw_value(object, "pumpfun_curve_quote")
             .filter(|value| value.starts_with('{') && value.ends_with('}'))
             .unwrap_or("null");
+        let pumpfun_pumpswap_quote = json_raw_value(object, "pumpfun_pumpswap_quote")
+            .filter(|value| value.starts_with('{') && value.ends_with('}'))
+            .unwrap_or("null");
+        let candidate_readiness_evidence = format!(
+            "{{\"base\":{},\"pumpfun_pumpswap_quote\":{}}}",
+            readiness_evidence, pumpfun_pumpswap_quote
+        );
         if json_field(object, "strategy_input_ready") != Some("false")
             || json_field(object, "entry_authorized") != Some("false") {
             return Err("candidate_authorization_invariant_violation".into());
@@ -325,14 +332,14 @@ fn process_candidate_preselection(
         // Persist a deterministic WATCH record before the typed StrategyInput fetch.
         // If that fetch is unavailable, the research history still records the candidate and
         // exact evidence gaps; this fallback can never authorize a PAPER entry.
-        let preselection_fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()), last_seen, missing_evidence);
+        let preselection_fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()), last_seen, missing_evidence, pumpfun_pumpswap_quote);
         let preselection_hash = preselection_fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
             (hash ^ byte as u64).wrapping_mul(0x100000001b3)
         });
         let preselection_id = format!("preselect-{:016x}", preselection_hash);
         client.record_candidate_preselection_watch(
             account_id, mint, &preselection_id, state, score, flow, buyers, sellers,
-            candles, age, readiness_evidence, missing_evidence, pumpfun_curve_quote, now_ms(),
+            candles, age, &candidate_readiness_evidence, missing_evidence, pumpfun_curve_quote, now_ms(),
         ).map_err(|e| format!("candidate_watch_observation_persist:{e}"))?;
         // Pull the versioned source envelope and decode it through the typed Rust boundary.
         // Missing behaviour/rug/authority/exit/account data is preserved as missing.
@@ -486,8 +493,8 @@ fn process_candidate_preselection(
             }
         };
         let readiness_evidence = format!(
-            "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{}}}",
-            readiness_evidence, adapter_status, source_envelope
+            "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"pumpfun_pumpswap_quote\":{}}}",
+            candidate_readiness_evidence, adapter_status, source_envelope, pumpfun_pumpswap_quote
         );
         let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote, decision_json);
         let fingerprint_hash = fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
@@ -497,11 +504,11 @@ fn process_candidate_preselection(
         // Candidate observations preserve the learner's actual decision and whether a
         // quote-only simulated entry was durably recorded. No live authorization is emitted.
         let evidence_json = format!(
-            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"entry_gate_supported\":false,\"paper_entry_submitted\":{}}}",
+            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"entry_gate_supported\":false,\"paper_entry_submitted\":{}}}",
             state, score, flow, buyers, sellers, candles,
             age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             readiness_evidence, adapter_status, source_envelope, missing_evidence, pumpfun_curve_quote,
-            quote_assessment_json, paper_entry_submitted
+            pumpfun_pumpswap_quote, quote_assessment_json, paper_entry_submitted
         );
         client.record_candidate_strategy_decision(
             account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
