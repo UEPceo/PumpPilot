@@ -53,6 +53,7 @@ pub enum HarnessError {
     InvalidAmount,
     StaleQuote,
     InvalidSlot,
+    StateChanged,
     WrongMint,
     WrongLeg,
     SlippageExceeded,
@@ -156,6 +157,7 @@ impl LocalAmmHarness {
             || simulated_slot - intent.built_at_slot > 2 { return Err(HarnessError::InvalidSlot); }
         if intent.quote_age_ms > self.config.max_quote_age_ms { return Err(HarnessError::StaleQuote); }
         let current_pre = digest(&state_bytes(self.sol_reserve_lamports, self.token_reserve_raw, simulated_slot));
+        if intent.pre_state_digest != current_pre { return Err(HarnessError::StateChanged); }
         let (leg, output, transfer_fee) = match intent.kind {
             LocalTransactionKind::Buy => {
                 let amm_fee = intent.input_amount_raw
@@ -370,6 +372,15 @@ mod tests {
         let mut amm = pool();
         let tx = amm.build_buy(100_000_000, u128::MAX, 10, 10).unwrap();
         assert_eq!(amm.simulate(tx, 10), Err(HarnessError::SlippageExceeded));
+    }
+
+    #[test]
+    fn stale_pool_state_blocks_execution() {
+        let mut amm = pool();
+        let tx = amm.build_buy(100_000_000, 1, 10, 10).unwrap();
+        let competing = amm.build_buy(50_000_000, 1, 10, 10).unwrap();
+        amm.simulate(competing, 10).unwrap();
+        assert_eq!(amm.simulate(tx, 10), Err(HarnessError::StateChanged));
     }
 
     #[test]
