@@ -322,7 +322,7 @@ mod tests {
     fn token_transfer_fee_uses_raw_token_units_not_lamports() {
         let mut r = report(ExecutionLeg::Buy);
         r.transfer_fee_raw = r.output_amount_raw - 1;
-        assert!(r.validate().is_ok());
+        assert!(r.clone().validate().is_ok());
         r.transfer_fee_raw = u128::MAX;
         assert_eq!(r.validate(), Err(EvidenceError::TransferFeeExceedsAmount));
     }
