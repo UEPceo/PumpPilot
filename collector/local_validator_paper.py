@@ -123,7 +123,14 @@ def validate_simulated_token_deltas(*, before: dict[str, Any], simulated: dict[s
         raise LocalValidatorError("token_decimals_changed_during_simulation")
     token_delta, quote_delta = post_token - pre_token, post_quote - pre_quote
     input_debit, output_credit = (-quote_delta, token_delta) if leg == "buy" else (-token_delta, quote_delta)
-    if input_debit != expected_input_raw:
+    # BUY's expected_input_raw is a hard quote-budget ceiling: Pump/PumpSwap
+    # buy instructions encode max quote input, while the program determines the
+    # exact debit from live pool state. SELL remains exact-quantity to prevent
+    # partial disposal or consuming tokens outside the reconciled BUY.
+    if leg == "buy":
+        if input_debit <= 0 or input_debit > expected_input_raw:
+            raise LocalValidatorError("simulation_input_debit_exceeds_budget")
+    elif input_debit != expected_input_raw:
         raise LocalValidatorError("simulation_input_debit_not_exact")
     if output_credit < minimum_output_raw or output_credit <= 0:
         raise LocalValidatorError("simulation_output_below_minimum")
