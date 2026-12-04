@@ -411,3 +411,30 @@ async def fetch_finalized_transaction_pair(
     if tx_a.get("meta") != tx_b.get("meta"):
         raise DevnetOrcaExecutionError("devnet_orca_finalized_provider_metadata_disagreement")
     return tx_a, tx_b
+
+
+async def observe_signature_on_two_rpcs(
+    session: aiohttp.ClientSession,
+    rpc_a: str,
+    rpc_b: str,
+    signature: str,
+) -> dict[str, Any]:
+    """Read-only recovery check; this helper never submits or rebroadcasts."""
+    _validate_rpc_pair(rpc_a, rpc_b)
+    genesis_a, genesis_b = await asyncio.gather(
+        _rpc(session, rpc_a, "getGenesisHash", []),
+        _rpc(session, rpc_b, "getGenesisHash", []),
+    )
+    if genesis_a != DEVNET_GENESIS_HASH or genesis_b != DEVNET_GENESIS_HASH:
+        raise DevnetOrcaExecutionError("devnet_orca_genesis_mismatch")
+    status_a, status_b = await asyncio.gather(
+        _signature_status(session, rpc_a, signature),
+        _signature_status(session, rpc_b, signature),
+    )
+    return {
+        "rpc_a_observed": status_a is not None,
+        "rpc_b_observed": status_b is not None,
+        "rpc_a_status": status_a,
+        "rpc_b_status": status_b,
+        "rebroadcasted": False,
+    }
