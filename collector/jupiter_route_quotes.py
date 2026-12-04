@@ -18,6 +18,8 @@ from urllib.parse import urlencode
 import aiohttp
 import asyncpg
 
+from .mint_authorities import TOKEN_PROGRAM, observe_mint_with_quorum
+
 LOG = logging.getLogger("pumppilot.jupiter_route_quotes")
 JUPITER_ORDER_URL = "https://api.jup.ag/swap/v2/order"
 SOL_MINT = "So11111111111111111111111111111111111111112"
@@ -152,6 +154,35 @@ async def fetch_order_quote(session: aiohttp.ClientSession, input_mint: str,
     return quote
 
 
+def apply_mint_authority_assessment(observation: dict, authority: dict) -> dict:
+    """Only classic SPL Token mints with fresh dual-provider agreement have known zero transfer tax."""
+    verified = (
+        authority.get("status") == "available"
+        and authority.get("provider_count") == 2
+        and authority.get("agreement") is True
+        and authority.get("initialized") is True
+        and isinstance(authority.get("decimals"), int)
+        and 0 <= authority["decimals"] <= 18
+    )
+    classic_spl_without_extensions = (
+        verified
+        and authority.get("owner_program") == TOKEN_PROGRAM
+        and authority.get("token_2022_extensions_present") is False
+    )
+    observation["token_decimals"] = authority.get("decimals") if verified else None
+    observation["token_decimals_verified"] = verified
+    observation["transfer_fee_complete"] = classic_spl_without_extensions
+    if classic_spl_without_extensions:
+        observation["missing"] = [
+            item for item in observation["missing"]
+            if item != "token_2022_transfer_fee_verification"
+        ]
+    else:
+        if "token_2022_transfer_fee_verification" not in observation["missing"]:
+            observation["missing"].append("token_2022_transfer_fee_verification")
+    return observation
+
+
 async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
                                  quote_size_lamports: int) -> dict:
     observed_at = datetime.now(timezone.utc)
@@ -205,7 +236,7 @@ async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> Non
                VALUES($1,$2,$3,$4,$5::numeric,$6::numeric,$7,$8::jsonb,
                       $9::numeric,$10,$11,$12::jsonb,$13::jsonb,
                       $14::numeric,$15::numeric,$16,$17::jsonb,$18::numeric,$19,$20,$21::jsonb,$22::jsonb,
-                      $23::numeric,TRUE,FALSE,FALSE,$24,$25,$26,$27,$28,FALSE,FALSE,$29::jsonb)""",
+                      $23::numeric,TRUE,FALSE,FALSE,$24,$25,$26,$27,$28,$29,FALSE,$30::jsonb)""",
             observation["mint"], observation["quote_provider"], observation["observed_at"],
             observation["quote_size_lamports"], buy["in_amount"], buy["out_amount"],
             buy["router"], json.dumps(buy["route_labels"]), buy["price_impact_pct"],
@@ -229,11 +260,11 @@ async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> Non
                 if observation["network_fees_complete"] else None
             ),
             observation["network_fee_total_lamports"], observation["network_fees_complete"],
-            json.dumps(observation["missing"]),
+            observation.get("transfer_fee_complete", False), json.dumps(observation["missing"]),
         )
 
 
-async def quote_loop(pool: asyncpg.Pool) -> None:
+async def quote_loop(pool: asyncpg.Pool, providers) -> None:
     if not QUOTE_SIZE_SOL.is_finite() or not Decimal("0.001") <= QUOTE_SIZE_SOL <= Decimal("5"):
         raise RuntimeError("JUPITER_QUOTE_SIZE_SOL_must_be_between_0.001_and_5")
     quote_lamports = int(QUOTE_SIZE_SOL * Decimal(1_000_000_000))
@@ -256,7 +287,9 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                     )
                 for row in rows:
                     try:
+                        authority = await observe_mint_with_quorum(pool, session, providers, row["mint"])
                         observation = await fetch_round_trip_quote(session, row["mint"], quote_lamports)
+                        apply_mint_authority_assessment(observation, authority)
                         await persist_round_trip_quote(pool, observation)
                     except asyncio.CancelledError:
                         raise
@@ -270,5 +303,5 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
             await asyncio.sleep(POLL_SECONDS)
 
 
-async def start_quote_task(pool: asyncpg.Pool) -> asyncio.Task:
-    return asyncio.create_task(quote_loop(pool), name="jupiter-route-quotes")
+async def start_quote_task(pool: asyncpg.Pool, providers) -> asyncio.Task:
+    return asyncio.create_task(quote_loop(pool, providers), name="jupiter-route-quotes")

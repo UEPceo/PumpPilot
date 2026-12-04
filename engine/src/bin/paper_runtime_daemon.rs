@@ -1,11 +1,11 @@
 //! Persistent paper supervisor. Startup is fail-closed: restore and learner history
 //! must reconcile with PostgreSQL before the service reports ready. Market observations
 //! can request durable review/reduction directives, but no quote-backed exit is executed.
-use pumppilot_engine::paper_execution::PaperBook;
+use pumppilot_engine::paper_execution::{PaperBook, PaperOpenRequest};
 use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
 use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, decode_collector_strategy_input_json, CollectorAdapterError};
 use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
-use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory};
+use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, JupiterRoundTripQuote, assess_jupiter_round_trip_quote};
 use pumppilot_engine::indicator_intelligence::{analyze as analyze_indicators, IndicatorAlignment};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,6 +19,22 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn required(name: &str) -> Result<String, String> {
     env::var(name).map_err(|_| format!("missing_required_env:{name}"))
+}
+
+fn exact_token_amount_raw(token_quantity: f64, decimals: u8) -> Result<u128, String> {
+    if !token_quantity.is_finite() || token_quantity <= 0.0 || decimals > 18 {
+        return Err("invalid_position_token_quantity".into());
+    }
+    let raw = token_quantity * 10_f64.powi(decimals as i32);
+    // f64 cannot represent every integer above 2^53. Refuse ambiguous raw quantities.
+    if !raw.is_finite() || raw <= 0.0 || raw > 9_007_199_254_740_991.0 {
+        return Err("position_token_quantity_exceeds_exact_float_range".into());
+    }
+    let rounded = raw.round();
+    if (raw - rounded).abs() > 0.25 {
+        return Err("position_token_quantity_not_exact_at_mint_decimals".into());
+    }
+    Ok(rounded as u128)
 }
 
 fn now_ms() -> u64 {
@@ -159,6 +175,7 @@ fn incomplete_strategy_decision_json(missing: &[&'static str]) -> String {
 
 fn process_candidate_preselection(
     client: &PaperLedgerClient, account_id: &str, runtime: &AdaptiveNetEdgeRuntime,
+    book: &mut PaperBook,
 ) -> Result<usize, String> {
     let candidate_batch_size: usize = env::var("PAPER_CANDIDATE_BATCH_SIZE")
         .unwrap_or_else(|_| "20".into()).parse()
@@ -172,6 +189,10 @@ fn process_candidate_preselection(
         return Err("candidate_queue_authorization_contract_violation".into());
     }
     let candidates = candidate_objects(&body)?;
+    let quote_size_lamports: u64 = env::var("PAPER_QUOTE_SIZE_LAMPORTS")
+        .unwrap_or_else(|_| "100000000".into()).parse()
+        .map_err(|_| "invalid_paper_quote_size_lamports")?;
+    if quote_size_lamports == 0 { return Err("paper_quote_size_must_be_positive".into()); }
     let mut persisted = 0usize;
     for object in candidates {
         let mint = json_field(object, "mint").ok_or("candidate_missing_mint")?;
@@ -212,8 +233,32 @@ fn process_candidate_preselection(
         // only and this candidate observer never creates an order.
         let source_envelope = client.strategy_input_evidence(mint)
             .map_err(|error| format!("strategy_input_evidence_fetch:{error}"))?;
+        // Attach the exact-notional Jupiter round-trip evidence to every candidate.
+        // This is an assessment only: quote_only observations can never authorize fills.
+        let mut quote_paper_simulation_eligible = false;
+        let mut quote_for_paper: Option<JupiterRoundTripQuote> = None;
+        let quote_assessment_json = match client.paper_round_trip_quote(mint, quote_size_lamports, 20) {
+            Ok(quote) => match assess_jupiter_round_trip_quote(&quote) {
+                Ok(assessment) => {
+                    quote_paper_simulation_eligible = assessment.paper_simulation_eligible;
+                    quote_for_paper = Some(quote.clone());
+                    let reasons = assessment.reasons.iter()
+                        .map(|reason| format!("\"{}\"", reason)).collect::<Vec<_>>().join(",");
+                    let stressed = assessment.stressed_net_return_pct
+                        .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
+                    format!(
+                        "{{\"status\":\"assessed\",\"quote_id\":{},\"age_ms\":{},\"route_return_pct\":{},\"stressed_net_return_pct\":{},\"paper_simulation_eligible\":{},\"reasons\":[{}]}}",
+                        quote.quote_id, quote.age_ms, assessment.route_return_pct,
+                        stressed, assessment.paper_simulation_eligible, reasons
+                    )
+                }
+                Err(_) => "{\"status\":\"invalid_quote_contract\",\"paper_simulation_eligible\":false}".into(),
+            },
+            Err(_) => "{\"status\":\"quote_unavailable\",\"entry_eligible\":false}".into(),
+        };
         let decoded = decode_collector_strategy_input_json(source_envelope.as_bytes(), mint)
             .map_err(|error| format!("strategy_input_evidence_decode:{error:?}"))?;
+        let mut paper_entry_submitted = false;
         let (adapter_status, decision_json) = match adapt_collector_strategy_input(decoded, mint, now_ms()) {
             Ok(build) => {
                 // Use the same restored, outcome-trained learner as the position supervisor.
@@ -271,7 +316,94 @@ fn process_candidate_preselection(
                 } else {
                     (base_decision, "null".to_string())
                 };
-                let (decision, flow_json) = decision;
+                let (mut decision, flow_json) = decision;
+                if matches!(
+                    decision.action,
+                    pumppilot_engine::strategy::EntryAction::EnterPaper
+                        | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
+                ) && !quote_paper_simulation_eligible {
+                    decision.action = pumppilot_engine::strategy::EntryAction::Watch;
+                    decision.estimated_position_sol = 0.0;
+                    decision.research_mode = false;
+                    decision.reasons.push("jupiter_round_trip_quote_not_paper_simulation_eligible");
+                }
+                if matches!(
+                    decision.action,
+                    pumppilot_engine::strategy::EntryAction::EnterPaper
+                        | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
+                ) && quote_paper_simulation_eligible {
+                    if let Some(quote) = quote_for_paper.as_ref() {
+                        if quote.age_ms <= 3_000 && quote.token_decimals_verified
+                            && quote.transfer_fee_complete {
+                            if let Some(decimals) = quote.token_decimals {
+                                let token_quantity = quote.buy_output_raw as f64
+                                    / 10_f64.powi(decimals as i32);
+                                let input_sol = quote.buy_input_raw as f64 / 1_000_000_000.0;
+                                let entry_price = input_sol / token_quantity;
+                                let buy_fees = quote.buy_signature_fee_lamports.unwrap_or(0) as u128
+                                    + quote.buy_priority_fee_lamports.unwrap_or(0) as u128
+                                    + quote.buy_rent_fee_lamports.unwrap_or(0) as u128;
+                                let fee_fraction = buy_fees as f64 / quote.buy_input_raw as f64;
+                                let slippage_fraction = quote.buy_price_impact_pct.abs() / 100.0 + 0.005;
+                                let quote_size_sol = quote.buy_input_raw as f64 / 1_000_000_000.0;
+                                let fill_fraction = (quote_size_sol / decision.estimated_position_sol).clamp(0.0, 1.0);
+                                if entry_price.is_finite() && entry_price > 0.0
+                                    && fee_fraction.is_finite() && (0.0..=0.10).contains(&fee_fraction)
+                                    && slippage_fraction.is_finite()
+                                    && (0.0..=0.25).contains(&slippage_fraction)
+                                    && fill_fraction.is_finite() && (0.0..=1.0).contains(&fill_fraction)
+                                    && fill_fraction > 0.0 {
+                                    let idempotency_key = format!("paper-jupiter-{}-{}", mint, quote.quote_id);
+                                    let request = PaperOpenRequest {
+                                        idempotency_key,
+                                        mint: mint.to_string(),
+                                        decision: decision.clone(),
+                                        entry_quote_price: entry_price,
+                                        quote_age_ms: quote.age_ms,
+                                        quote_fresh: true,
+                                        fill_fraction,
+                                        fee_fraction,
+                                        slippage_fraction,
+                                    };
+                                    let total_fees = [
+                                        quote.buy_signature_fee_lamports,
+                                        quote.buy_priority_fee_lamports,
+                                        quote.buy_rent_fee_lamports,
+                                        quote.sell_signature_fee_lamports,
+                                        quote.sell_priority_fee_lamports,
+                                        quote.sell_rent_fee_lamports,
+                                    ].iter().map(|fee| fee.unwrap_or(0) as u128).sum::<u128>();
+                                    let route_return_pct =
+                                        (quote.sell_output_lamports as f64 / quote.buy_input_raw as f64 - 1.0) * 100.0;
+                                    let fee_drag_pct = total_fees as f64 / quote.buy_input_raw as f64 * 100.0;
+                                    let stressed_net_return_pct = route_return_pct - fee_drag_pct - 1.0
+                                        - quote.buy_price_impact_pct.abs() - quote.sell_price_impact_pct.abs();
+                                    let quote_evidence = format!(
+                                        "{{\"jupiter_round_trip_quote\":{{\"quote_id\":{},\"age_ms\":{},\"route_return_pct\":{},\"stressed_net_return_pct\":{},\"paper_simulation_only\":true,\"indicative_only\":true}}}}",
+                                        quote.quote_id, quote.age_ms, route_return_pct, stressed_net_return_pct
+                                    );
+                                    match book.open_adaptive_persisted(
+                                        runtime, &build.input, SetupKey { regime, setup },
+                                        client, account_id, request, &quote_evidence,
+                                        "paper-runtime-jupiter-quote-v1",
+                                    ) {
+                                        Ok(fill) => {
+                                            paper_entry_submitted = true;
+                                            println!(
+                                                "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"paper_entry_simulated_quote_only\",\"position_id\":\"{}\",\"mint\":\"{}\",\"quote_age_ms\":{},\"filled_size_sol\":{},\"fee_sol\":{},\"mode\":\"paper_only\"}}",
+                                                fill.position_id, mint, quote.age_ms,
+                                                fill.filled_size_sol, fill.fee_sol
+                                            );
+                                        }
+                                        Err(error) => eprintln!(
+                                            "paper_entry_not_opened mint={} reason={}", mint, error
+                                        ),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let reasons = decision.reasons.iter().map(|reason| format!("\"{}\"", reason))
                     .collect::<Vec<_>>().join(",");
                 let decision_json = format!(
@@ -310,14 +442,14 @@ fn process_candidate_preselection(
             (hash ^ byte as u64).wrapping_mul(0x100000001b3)
         });
         let observation_id = format!("preselect-{:016x}", fingerprint_hash);
-        // Candidate observations preserve the learner's actual decision. Even an
-        // EnterPaper/EnterPaperResearch result is an audit intent only here: this worker
-        // never calls the paper-entry endpoint and never creates a fill or position.
+        // Candidate observations preserve the learner's actual decision and whether a
+        // quote-only simulated entry was durably recorded. No live authorization is emitted.
         let evidence_json = format!(
-            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"entry_authorization_supported\":false,\"paper_entry_submitted\":false}}",
+            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"entry_gate_supported\":false,\"paper_entry_submitted\":{}}}",
             state, score, flow, buyers, sellers, candles,
             age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-            readiness_evidence, adapter_status, source_envelope, missing_evidence, pumpfun_curve_quote
+            readiness_evidence, adapter_status, source_envelope, missing_evidence, pumpfun_curve_quote,
+            quote_assessment_json, paper_entry_submitted
         );
         client.record_candidate_strategy_decision(
             account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
@@ -486,6 +618,100 @@ fn persist_and_apply_market_directives(
             directives_written += 1;
         }
         book.apply_adaptive_decision_for_position(&position_id, &decision).map_err(str::to_string)?;
+
+        // An adaptive ReduceExposure directive is an explicit partial-exit intent.
+        // Execute it only after a fresh round-trip quote confirms decimals and a new
+        // Jupiter sell quote matches the exact remaining token quantity.
+        let reduction = book.position(&position_id).cloned()
+            .map(|position| (position, book.position(&position_id).map(|p| p.requested_reduction_bps).unwrap_or(0)));
+        if let Some((position, basis_points)) = reduction {
+            if basis_points > 0 && !position.closed {
+                let quote_size_lamports: u64 = match env::var("PAPER_QUOTE_SIZE_LAMPORTS")
+                    .unwrap_or_else(|_| "100000000".into()).parse() {
+                    Ok(value) if value > 0 => value,
+                    _ => {
+                        eprintln!("paper_partial_exit_blocked=invalid_paper_quote_size_lamports position_id={}", position_id);
+                        continue;
+                    }
+                };
+                let decimals_quote = match client.paper_round_trip_quote(&mint, quote_size_lamports, 20) {
+                    Ok(quote) => quote,
+                    Err(error) => {
+                        eprintln!("paper_partial_exit_waiting_for_verified_mint_metadata position_id={} error={}", position_id, error);
+                        continue;
+                    }
+                };
+                if !decimals_quote.token_decimals_verified || !decimals_quote.transfer_fee_complete
+                    || decimals_quote.age_ms > 20_000 {
+                    eprintln!("paper_partial_exit_blocked=unverified_mint_metadata position_id={}", position_id);
+                    continue;
+                }
+                let decimals = match decimals_quote.token_decimals {
+                    Some(value) => value,
+                    None => {
+                        eprintln!("paper_partial_exit_blocked=missing_mint_decimals position_id={}", position_id);
+                        continue;
+                    }
+                };
+                if !(1..=10_000).contains(&basis_points) {
+                    eprintln!("paper_partial_exit_blocked=invalid_reduction_basis_points position_id={}", position_id);
+                    continue;
+                }
+                // Quote the exact fraction that PaperBook::close will record, not the
+                // entire remaining position. This keeps route impact and proceeds aligned.
+                let requested_token_quantity = position.remaining_token_quantity
+                    * basis_points as f64 / 10_000.0;
+                let token_amount_raw = match exact_token_amount_raw(requested_token_quantity, decimals) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        eprintln!("paper_partial_exit_blocked={} position_id={}", error, position_id);
+                        continue;
+                    }
+                };
+                let exit_quote = match client.paper_position_exit_quote(&mint, token_amount_raw) {
+                    Ok(quote) => quote,
+                    Err(error) => {
+                        eprintln!("paper_partial_exit_waiting_for_exact_sell_quote position_id={} error={}", position_id, error);
+                        continue;
+                    }
+                };
+                if exit_quote.mint != mint || exit_quote.token_amount_raw != token_amount_raw
+                    || exit_quote.token_decimals != decimals || exit_quote.age_ms > 3_000
+                    || !exit_quote.transfer_fee_complete {
+                    eprintln!("paper_partial_exit_blocked=exit_quote_contract_mismatch position_id={}", position_id);
+                    continue;
+                }
+                let gross_proceeds_sol = exit_quote.out_amount_lamports as f64 / 1_000_000_000.0;
+                // The quote covers only the requested reduction, so derive unit price
+                // from that same partial quantity (not the whole remaining position).
+                let exit_price = gross_proceeds_sol / requested_token_quantity;
+                let network_fee_lamports = exit_quote.signature_fee_lamports as u128
+                    + exit_quote.priority_fee_lamports as u128
+                    + exit_quote.rent_fee_lamports as u128;
+                let fee_fraction = network_fee_lamports as f64
+                    / exit_quote.out_amount_lamports as f64;
+                let slippage_fraction = exit_quote.price_impact_pct / 100.0 + 0.005;
+                let idempotency_key = format!(
+                    "{}-reduce-{}-{}", position_id, basis_points, token_amount_raw
+                );
+                let fill = match book.execute_requested_reduction_persisted(
+                    client, account_id, idempotency_key, &position_id, exit_price,
+                    exit_quote.age_ms, fee_fraction, slippage_fraction,
+                ) {
+                    Ok(fill) => fill,
+                    Err(error) => {
+                        let _ = client.freeze_account(account_id, "paper_partial_exit_persistence_failed");
+                        eprintln!("paper_partial_exit_persistence_failed position_id={} error={}", position_id, error);
+                        continue;
+                    }
+                };
+                println!(
+                    "{{\\\"service\\\":\\\"pumppilot-paper-runtime\\\",\\\"event\\\":\\\"paper_partial_exit_reconciled\\\",\\\"position_id\\\":\\\"{}\\\",\\\"token_quantity\\\":{},\\\"realized_net_pnl_sol\\\":{},\\\"remaining_token_quantity\\\":{},\\\"quote_age_ms\\\":{},\\\"mode\\\":\\\"paper_simulated_quote_only\\\"}}",
+                    position_id, fill.token_quantity, fill.realized_net_pnl_sol,
+                    fill.remaining_token_quantity, exit_quote.age_ms
+                );
+            }
+        }
         println!(
             "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"market_position_observed\",\"position_id\":\"{}\",\"mint\":\"{}\",\"regime\":\"{:?}\",\"actions\":\"{:?}\",\"market_data_fresh\":{},\"feed_healthy\":{},\"onchain_evidence_fresh\":{},\"onchain_events_5m\":{},\"unique_buyers_30s\":{},\"unique_sellers_30s\":{},\"creator_sold_60s\":{:?},\"provider_agreement_pct\":{:?},\"net_quote_flow_ratio_pct\":{:?},\"top_wallet_flow_share_pct\":{:?},\"sell_quote_fresh\":false}}",
             position_id, mint, decision.regime, decision.actions, context.market_data_fresh,
@@ -509,6 +735,17 @@ fn persist_and_apply_market_directives(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn position_token_amount_conversion_requires_exact_representable_raw_quantity() {
+        assert_eq!(exact_token_amount_raw(1.25, 6).unwrap(), 1_250_000);
+        // A 25% adaptive reduction quotes the same 25% quantity that close() records.
+        assert_eq!(exact_token_amount_raw(1.25 * 2_500.0 / 10_000.0, 6).unwrap(), 312_500);
+        assert!(exact_token_amount_raw(0.0, 6).is_err());
+        assert!(exact_token_amount_raw(1.0, 19).is_err());
+        assert!(exact_token_amount_raw(1.0000004, 6).is_err());
+        assert!(exact_token_amount_raw(10_000_000_000.0, 9).is_err());
+    }
 
     #[test]
     fn incomplete_strategy_decision_preserves_every_component_blocker() {
@@ -705,7 +942,7 @@ fn run() -> Result<(), String> {
             );
         }
 
-        let candidate_observations = match process_candidate_preselection(&client, &account_id, &runtime) {
+        let candidate_observations = match process_candidate_preselection(&client, &account_id, &runtime, &mut book) {
             Ok(count) => count,
             Err(error) => {
                 // Candidate ingestion is advisory only. Existing positions continue to be
