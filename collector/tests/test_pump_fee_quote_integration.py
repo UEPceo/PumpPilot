@@ -66,6 +66,17 @@ class PumpFeeQuoteIntegrationTests(unittest.TestCase):
         self.assertEqual(schedule.fee_epoch, 10)
         self.assertEqual(token_2022_transfer_fee_raw(token_ev, amount_raw=1000, epoch=10), 20)
 
+    def test_token2022_without_transfer_fee_extension_is_zero_tax(self):
+        token_ev = ev("token_2022_mint", TOKEN_2022_PROGRAM_ID, None, 101, "c" * 64)
+        schedule, _, provenance = build_bonding_curve_fee_schedule_for_state(
+            curve_state=self.curve, global_evidence=self.global_ev,
+            fee_config_evidence=self.config_ev, mint_owner=TOKEN_2022_PROGRAM_ID,
+            token_2022_evidence=token_ev, epoch=10,
+        )
+        self.assertTrue(schedule.token_transfer_fee_complete)
+        self.assertIsNone(provenance["token_transfer_fee_config"])
+        self.assertEqual(token_2022_transfer_fee_raw(token_ev, amount_raw=1000, epoch=10), 0)
+
     def test_verified_schedule_flows_into_shared_net_cost_calculator(self):
         amounts = RoundTripAmounts(
             buy_input_lamports=1_000_000_000,
