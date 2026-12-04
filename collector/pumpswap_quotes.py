@@ -57,6 +57,7 @@ class PumpSwapSnapshot:
     quote_vault_digest: str
     mint_digest: str
     fee_epoch: int
+    source_slots: dict[str, dict[str, int]]
 
 
 @dataclass(frozen=True)
@@ -246,6 +247,14 @@ async def fetch_pumpswap_snapshot(
         _digest(pool_a.owner, pool_a.data), _digest(base_a.owner, base_a.data),
         _digest(quote_a.owner, quote_a.data), _digest(mint_a.owner, mint_a.data),
         fee_epoch,
+        {
+            "pool": {"provider_a": pool_a.slot, "provider_b": pool_b.slot},
+            "global_config": {"provider_a": global_a.slot, "provider_b": global_b.slot},
+            "fee_config": {"provider_a": fee_a.slot, "provider_b": fee_b.slot},
+            "mint": {"provider_a": mint_a.slot, "provider_b": mint_b.slot},
+            "base_vault": {"provider_a": base_a.slot, "provider_b": base_b.slot},
+            "quote_vault": {"provider_a": quote_a.slot, "provider_b": quote_b.slot},
+        },
     )
 
 
@@ -377,6 +386,7 @@ async def persist_pumpswap_quote(conn, snapshot: PumpSwapSnapshot, quote: PumpSw
             "mint_digest": snapshot.mint_digest,
             "provider_a_slot": snapshot.provider_a_slot,
             "provider_b_slot": snapshot.provider_b_slot,
+            "source_slots": snapshot.source_slots,
         }, sort_keys=True, separators=(",", ":")),
     )
     return int(row["quote_id"])
