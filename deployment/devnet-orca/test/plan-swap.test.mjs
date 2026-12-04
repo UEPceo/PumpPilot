@@ -6,6 +6,8 @@ import {
   assertPoolOwner,
   assertPoolPair,
   assertSwapBounds,
+  assertUnsignedSimulationResult,
+  assertSimulationSlotAgreement,
 } from "../src/plan-swap.mjs";
 
 const DEVNET_GENESIS = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
@@ -57,4 +59,26 @@ test("rejects uninitialized, mismatched and empty Orca pools", () => {
     base.tokenMintA, base.tokenMintB), /orca_pool_has_no_active_liquidity/);
   assert.throws(() => assertPoolPair(base, "different-pool",
     base.tokenMintA, base.tokenMintB), /orca_pool_address_mismatch/);
+});
+
+test("accepts only successful unsigned simulations with slot and compute evidence", () => {
+  assert.deepEqual(
+    assertUnsignedSimulationResult({ context: { slot: 100 }, value: { err: null, unitsConsumed: 50000 } }),
+    { slot: 100, unitsConsumed: 50000 },
+  );
+  assert.throws(() => assertUnsignedSimulationResult({
+    context: { slot: 100 }, value: { err: { InstructionError: [0, "Custom"] }, unitsConsumed: 50000 },
+  }), /devnet_unsigned_simulation_failed/);
+  assert.throws(() => assertUnsignedSimulationResult({
+    context: { slot: 0 }, value: { err: null, unitsConsumed: 50000 },
+  }), /devnet_unsigned_simulation_slot_missing/);
+  assert.throws(() => assertUnsignedSimulationResult({
+    context: { slot: 100 }, value: { err: null, unitsConsumed: 0 },
+  }), /devnet_unsigned_simulation_units_missing/);
+});
+
+test("rejects dual-RPC simulation slot disagreement above 32 slots", () => {
+  assert.doesNotThrow(() => assertSimulationSlotAgreement({ slot: 100 }, { slot: 132 }));
+  assert.throws(() => assertSimulationSlotAgreement({ slot: 100 }, { slot: 133 }),
+    /devnet_simulation_slot_spread_too_large/);
 });
