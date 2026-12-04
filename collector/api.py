@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -2847,11 +2848,31 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         "missing_reason": account_risk_missing_reason,
     }
 
+    # Content-address every component and its provenance. Downstream Rust
+    # decisions can persist this digest to bind outcomes to the exact evidence set.
+    canonical_components = _json_value(components)
+    canonical_bytes = json.dumps(
+        canonical_components, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+    evidence_digest = hashlib.sha256(canonical_bytes).hexdigest()
+    component_statuses = {
+        name: value.get("status", "missing")
+        for name, value in canonical_components.items()
+        if isinstance(value, dict)
+    }
+    missing_components = sorted(
+        name for name, status in component_statuses.items() if status != "available"
+    )
+
     return web.json_response({
         "schema_version": 1,
+        "contract_id": "pumppilot.strategy-input.v1",
         "mint": mint,
         "generated_at_ms": now_ms,
-        "components": components,
+        "evidence_digest": evidence_digest,
+        "component_statuses": component_statuses,
+        "missing_components": missing_components,
+        "components": canonical_components,
         "entry_authorization_supported": False,
         "decision": "WATCH_ONLY_UNTIL_ALL_TYPED_COMPONENTS_AND_PROVENANCE_VALIDATE",
         "limitations": {
