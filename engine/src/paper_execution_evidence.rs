@@ -172,14 +172,13 @@ impl ValidatedRoundTrip {
     /// Convert validated raw deltas to PAPER units. Token transfer fees remain in
     /// token raw units and are not incorrectly added to lamport-denominated costs.
     pub fn paper_amounts(&self) -> Result<PaperRoundTripAmounts, EvidenceError> {
-        fn lamport_fees(report: &ExecutionEvidenceReport) -> Result<u64, EvidenceError> {
+        // Account deltas are the actual quote debit/credit and therefore
+        // already include Pump protocol/creator/LP/Block0 fees. Deduct only
+        // costs charged outside those token-account deltas to avoid double counting.
+        fn external_lamport_costs(report: &ExecutionEvidenceReport) -> Result<u64, EvidenceError> {
             report.network_fees_lamports.checked_add(report.priority_fees_lamports)
                 .and_then(|v| v.checked_add(report.rent_lamports))
                 .and_then(|v| v.checked_add(report.jito_tip_lamports))
-                .and_then(|v| v.checked_add(report.protocol_fees_lamports))
-                .and_then(|v| v.checked_add(report.creator_fees_lamports))
-                .and_then(|v| v.checked_add(report.lp_fees_lamports))
-                .and_then(|v| v.checked_add(report.block0_fees_lamports))
                 .ok_or(EvidenceError::FeeOverflow)
         }
         let buy = self.buy.report();
@@ -191,10 +190,10 @@ impl ValidatedRoundTrip {
         }
         let token_scale = 10_f64.powi(buy.token_decimals as i32);
         let buy_input_sol = buy.input_amount_raw as f64 / 1_000_000_000.0;
-        let buy_fees_sol = lamport_fees(buy)? as f64 / 1_000_000_000.0;
+        let buy_fees_sol = external_lamport_costs(buy)? as f64 / 1_000_000_000.0;
         let bought_token_quantity = buy.output_amount_raw as f64 / token_scale;
         let sell_proceeds_sol = sell.output_amount_raw as f64 / 1_000_000_000.0;
-        let sell_fees_sol = lamport_fees(sell)? as f64 / 1_000_000_000.0;
+        let sell_fees_sol = external_lamport_costs(sell)? as f64 / 1_000_000_000.0;
         let sold_token_quantity = sell.input_amount_raw as f64 / token_scale;
         let net_pnl_sol = sell_proceeds_sol - sell_fees_sol - buy_input_sol - buy_fees_sol;
         let values = [buy_input_sol, buy_fees_sol, bought_token_quantity,
@@ -370,6 +369,26 @@ mod tests {
         r.protocol_fees_lamports = u64::MAX;
         r.creator_fees_lamports = 1;
         assert_eq!(r.validate(), Err(EvidenceError::FeeOverflow));
+    }
+
+    #[test]
+    fn program_fees_are_not_double_counted_when_account_deltas_are_net() {
+        let mut buy_report = report(ExecutionLeg::Buy);
+        let mut sell_report = report(ExecutionLeg::Sell);
+        buy_report.protocol_fees_lamports = 100_000;
+        buy_report.creator_fees_lamports = 50_000;
+        sell_report.lp_fees_lamports = 75_000;
+        sell_report.block0_fees_lamports = 25_000;
+        let round_trip = ValidatedRoundTrip::validate(
+            buy_report.validate().unwrap(),
+            sell_report.validate().unwrap(),
+        ).unwrap();
+        let amounts = round_trip.paper_amounts().unwrap();
+        // Only network/priority costs (6,000 lamports per leg) are external
+        // to the observed quote-account debit/credit.
+        assert!((amounts.buy_fees_sol - 0.000006).abs() < 1e-12);
+        assert!((amounts.sell_fees_sol - 0.000006).abs() < 1e-12);
+        assert!((amounts.net_pnl_sol + 0.000112).abs() < 1e-12);
     }
 
     #[test]
