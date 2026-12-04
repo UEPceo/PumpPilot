@@ -208,18 +208,22 @@ async def fetch_pumpswap_snapshot(
         decimals = mint_a.data[44]
         transfer_cfg = None
     else:
-        if len(mint_a.data) < 166 or mint_a.data[165] != 1:
-            raise PumpSwapQuoteError("pumpswap_token2022_mint_layout_invalid")
-        decimals = mint_a.data[44]
-        try:
-            transfer_cfg = decode_token2022_transfer_fee_config(
-                mint_a.data, actual_owner=mint_a.owner,
-            )
-        except Exception as exc:
-            # Missing transfer-fee extension means a valid zero-tax Token-2022 mint.
-            if "extension_missing" not in str(exc):
-                raise
+        if len(mint_a.data) == 82 and mint_a.data[45] == 1:
+            decimals = mint_a.data[44]
             transfer_cfg = None
+        else:
+            if len(mint_a.data) < 166 or mint_a.data[165] != 1:
+                raise PumpSwapQuoteError("pumpswap_token2022_mint_layout_invalid")
+            decimals = mint_a.data[44]
+            try:
+                transfer_cfg = decode_token2022_transfer_fee_config(
+                    mint_a.data, actual_owner=mint_a.owner,
+                )
+            except Exception as exc:
+                # Missing transfer-fee extension means a valid zero-tax Token-2022 mint.
+                if "extension_missing" not in str(exc):
+                    raise
+                transfer_cfg = None
     supply = int.from_bytes(mint_a.data[36:44], "little")
     if not 0 <= decimals <= 18 or supply <= 0:
         raise PumpSwapQuoteError("pumpswap_base_mint_supply_invalid")
