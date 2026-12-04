@@ -54,7 +54,7 @@ class PumpAccountDecoderTests(unittest.TestCase):
         self.assertTrue(result.enable_migrate)
 
     def test_pumpswap_global_fee_fields_and_ranges(self):
-        body = bytearray(697)
+        body = bytearray(907)
         body[:8] = PUMPSWAP_GLOBAL_CONFIG_DISC
         body[40:48] = u(20)
         body[48:56] = u(5)
@@ -70,8 +70,8 @@ class PumpAccountDecoderTests(unittest.TestCase):
         data[83:85] = u(1, 2)
         data[85:87] = u(108, 2)
         # 64 authority bytes + withheld amount, then older and newer fee structs.
-        data[83 + 4 + 80:83 + 4 + 98] = u(10) + u(100) + u(100, 2)
-        data[83 + 4 + 98:83 + 4 + 116] = u(20) + u(50) + u(250, 2)
+        data[166 + 4 + 80:166 + 4 + 98] = u(10) + u(100) + u(100, 2)
+        data[166 + 4 + 98:166 + 4 + 116] = u(20) + u(50) + u(250, 2)
         cfg = decode_token2022_transfer_fee_config(bytes(data), actual_owner=TOKEN_2022_PROGRAM_ID)
         self.assertEqual(cfg.for_epoch(15).basis_points, 100)
         self.assertEqual(cfg.for_epoch(20).basis_points, 250)
@@ -80,7 +80,7 @@ class PumpAccountDecoderTests(unittest.TestCase):
 
     def test_token2022_missing_or_malformed_extension_fails_closed(self):
         with self.assertRaisesRegex(AccountDecodeError, "missing"):
-            decode_token2022_transfer_fee_config(bytes(83), actual_owner=TOKEN_2022_PROGRAM_ID)
+            decode_token2022_transfer_fee_config(bytes(166), actual_owner=TOKEN_2022_PROGRAM_ID)
         malformed = bytearray(83 + 4 + 10)
         malformed[82] = 1
         malformed[83:85] = u(1, 2)
