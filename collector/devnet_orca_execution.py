@@ -9,6 +9,7 @@ import asyncio
 import base64
 import os
 from typing import Any
+from urllib.parse import urlparse
 
 import aiohttp
 
@@ -27,12 +28,12 @@ class DevnetOrcaExecutionError(RuntimeError):
 
 def _validate_rpc_pair(rpc_a: str, rpc_b: str) -> None:
     try:
-        a, b = aiohttp.client_reqrep.URL(rpc_a), aiohttp.client_reqrep.URL(rpc_b)
+        a, b = urlparse(rpc_a), urlparse(rpc_b)
     except Exception:
         raise DevnetOrcaExecutionError("devnet_orca_rpc_url_invalid") from None
-    if a.scheme != "https" or b.scheme != "https":
+    if a.scheme != "https" or b.scheme != "https" or not a.hostname or not b.hostname:
         raise DevnetOrcaExecutionError("devnet_orca_https_required")
-    if a.host == b.host:
+    if a.hostname == b.hostname:
         raise DevnetOrcaExecutionError("devnet_orca_two_independent_rpcs_required")
 
 
@@ -278,15 +279,20 @@ def reconcile_finalized_swap(
     if input_mint == WSOL_MINT:
         if output_after - output_before < minimum_output:
             raise DevnetOrcaExecutionError("devnet_orca_output_token_delta_below_minimum")
-        if -native_delta < expected_input + fee:
-            raise DevnetOrcaExecutionError("devnet_orca_native_input_and_fee_delta_mismatch")
+        token_input_delta = input_before - input_after
+        if token_input_delta != expected_input and -native_delta < expected_input + fee:
+            raise DevnetOrcaExecutionError("devnet_orca_input_and_fee_delta_mismatch")
         actual_output = output_after - output_before
     elif output_mint == WSOL_MINT:
         if input_before - input_after != expected_input:
             raise DevnetOrcaExecutionError("devnet_orca_exact_token_input_delta_mismatch")
-        if native_delta + fee < minimum_output:
-            raise DevnetOrcaExecutionError("devnet_orca_native_output_below_minimum")
-        actual_output = native_delta + fee
+        wrapped_sol_delta = output_after - output_before
+        if wrapped_sol_delta >= minimum_output:
+            actual_output = wrapped_sol_delta
+        elif native_delta + fee >= minimum_output:
+            actual_output = native_delta + fee
+        else:
+            raise DevnetOrcaExecutionError("devnet_orca_native_or_wrapped_output_below_minimum")
     else:
         raise DevnetOrcaExecutionError("devnet_orca_swap_pair_must_include_wsol")
 
@@ -301,3 +307,28 @@ def reconcile_finalized_swap(
         "paper_fill_created": False,
         "live_enabled": False,
     }
+
+
+def reconcile_dual_finalized_swaps(
+    transaction_a: dict[str, Any],
+    transaction_b: dict[str, Any],
+    **expected: Any,
+) -> dict[str, Any]:
+    """Require two finalized providers to agree before accepting wallet deltas."""
+    slot_a = transaction_a.get("slot") if isinstance(transaction_a, dict) else None
+    slot_b = transaction_b.get("slot") if isinstance(transaction_b, dict) else None
+    if (isinstance(slot_a, bool) or not isinstance(slot_a, int) or slot_a <= 0
+            or isinstance(slot_b, bool) or not isinstance(slot_b, int) or slot_b <= 0):
+        raise DevnetOrcaExecutionError("devnet_orca_finalized_slot_missing")
+    if slot_a != slot_b:
+        raise DevnetOrcaExecutionError("devnet_orca_finalized_slot_disagreement")
+    meta_a = transaction_a.get("meta") or {}
+    meta_b = transaction_b.get("meta") or {}
+    for key in ("fee", "preBalances", "postBalances", "preTokenBalances", "postTokenBalances", "err"):
+        if meta_a.get(key) != meta_b.get(key):
+            raise DevnetOrcaExecutionError("devnet_orca_finalized_provider_metadata_disagreement")
+    result_a = reconcile_finalized_swap(transaction_a, **expected)
+    result_b = reconcile_finalized_swap(transaction_b, **expected)
+    if result_a != result_b:
+        raise DevnetOrcaExecutionError("devnet_orca_reconciliation_provider_disagreement")
+    return {**result_a, "finalized_slot": slot_a, "dual_rpc_reconciled": True}
