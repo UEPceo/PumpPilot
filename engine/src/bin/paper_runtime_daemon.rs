@@ -1070,7 +1070,8 @@ fn run() -> Result<(), String> {
                 } else {
                     "healthy"
                 };
-                let heartbeat_error = candidate_error.as_deref().or(local_roundtrip_error.as_deref());
+                let heartbeat_error = candidate_error.as_deref().or(local_roundtrip_error.as_deref())
+                    .map(|value| value.chars().take(160).collect::<String>());
                 println!(
                     "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"{}\",\"cycle\":{},\"positions\":{},\"new_closed_outcomes\":{},\"directives_persisted\":{},\"entries_frozen\":{},\"strategy_paused\":{},\"reconcile_ms\":{},\"market_context_fetch_ms\":{},\"position_processing_ms\":{},\"cycle_ms\":{},\"market_context_concurrency\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
                     heartbeat_status, cycles, book.positions().len(), outcomes, directives, book.risk_state().new_entries_frozen,
@@ -1082,7 +1083,7 @@ fn run() -> Result<(), String> {
                     book.positions().len().min(u32::MAX as usize) as u32,
                     restored as u64, runtime.learner.recorded_count() as u64,
                     candidate_observations as u64, local_roundtrips_imported as u64,
-                    outcomes as u64, directives as u64, heartbeat_error,
+                    outcomes as u64, directives as u64, heartbeat_error.as_deref(),
                 ).map_err(|error| format!("paper_runtime_cycle_heartbeat_failed:{error}"))?;
             },
             Err(error) => {
