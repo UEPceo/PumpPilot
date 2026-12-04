@@ -95,6 +95,14 @@ def decode_curve_account(mint: str, address: str, slot: int, owner: str, encoded
     )
 
 
+def _safe_fee_error_code(exc: Exception) -> str:
+    import re
+    value = str(exc).strip().lower()
+    if 1 <= len(value) <= 96 and re.fullmatch(r"[a-z0-9_]+", value):
+        return value
+    return type(exc).__name__.lower()
+
+
 def quote_curve_round_trip(state: CurveState, quote_lamports: int) -> dict[str, Any]:
     if quote_lamports <= 0 or state.virtual_token_reserves <= 0 or state.virtual_quote_reserves <= 0:
         raise ValueError("pump_curve_reserves_invalid")
@@ -309,7 +317,7 @@ async def fetch_quorum_curve(session: aiohttp.ClientSession, mint: str) -> Curve
 
 
 async def persist_quote(pool: asyncpg.Pool, state: CurveState, quote_size_sol: Decimal,
-                       fee_evidence: tuple | None = None) -> None:
+                       fee_evidence: tuple | None = None, fee_evidence_error: str | None = None) -> None:
     quote_lamports = int((quote_size_sol * LAMPORTS_PER_SOL).to_integral_value(rounding=ROUND_CEILING))
     quote = quote_curve_round_trip(state, quote_lamports)
     async with pool.acquire() as conn:
@@ -334,9 +342,9 @@ async def persist_quote(pool: asyncpg.Pool, state: CurveState, quote_size_sol: D
                     creator,quote_mint,quote_size_lamports,buy_tokens_raw_gross,
                     sell_quote_lamports_gross,buy_impact_pct_gross,sell_impact_pct_gross,
                     round_trip_gross_return_pct,provider_quorum,fee_schedule_complete,
-                    execution_ready,fee_schedule_evidence_id,net_quote_payload,observed_at)
+                    execution_ready,fee_schedule_evidence_id,net_quote_payload,fee_evidence_error,observed_at)
                    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,
-                          TRUE,$18,FALSE,$19,$20::jsonb,now())""",
+                          TRUE,$18,FALSE,$19,$20::jsonb,$21,now())""",
                 state.mint, state.address, state.slot, state.virtual_token_reserves,
                 state.virtual_quote_reserves, state.real_token_reserves, state.real_quote_reserves,
                 state.token_total_supply, state.complete, state.creator, state.quote_mint,
@@ -345,6 +353,7 @@ async def persist_quote(pool: asyncpg.Pool, state: CurveState, quote_size_sol: D
                 quote["sell_impact_pct_gross"], quote["round_trip_gross_return_pct"],
                 fee_evidence is not None, fee_evidence_id,
                 json.dumps(net_quote, sort_keys=True, separators=(",", ":")) if net_quote else None,
+                fee_evidence_error,
             )
             now = datetime.now(timezone.utc)
             await conn.execute(
@@ -430,9 +439,13 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                                     session, curve_state=state,
                                 )
                             except Exception as fee_exc:
-                                LOG.debug("pump_fee_schedule_unavailable mint=%s error=%s",
-                                          mint[:10], type(fee_exc).__name__)
-                            await persist_quote(pool, state, QUOTE_SIZE_SOL, fee_evidence)
+                                fee_error = _safe_fee_error_code(fee_exc)
+                                LOG.warning("pump_fee_schedule_unavailable mint=%s reason=%s",
+                                            mint[:10], fee_error)
+                            await persist_quote(
+                                pool, state, QUOTE_SIZE_SOL, fee_evidence,
+                                fee_evidence_error=fee_error if fee_evidence is None else None,
+                            )
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
