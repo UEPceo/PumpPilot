@@ -190,6 +190,103 @@ impl ReconciliationReceipt {
     }
 }
 
+
+/// Deterministic virtual-lab backend. It is intentionally restricted to
+/// DeterministicFixture and cannot sign or broadcast any transaction.
+#[derive(Clone, Debug)]
+pub struct DeterministicFixtureBackend {
+    pub simulation_slot: u64,
+    pub network_fee_lamports: u64,
+    pub priority_fee_lamports: u64,
+    pub rent_lamports: u64,
+    pub transfer_fee_raw: u128,
+}
+
+impl DeterministicFixtureBackend {
+    pub fn new(simulation_slot: u64) -> Result<Self, BackendError> {
+        if simulation_slot == 0 { return Err(BackendError::InvalidIntent); }
+        Ok(Self {
+            simulation_slot,
+            network_fee_lamports: 5_000,
+            priority_fee_lamports: 0,
+            rent_lamports: 0,
+            transfer_fee_raw: 0,
+        })
+    }
+}
+
+impl ExecutionBackend for DeterministicFixtureBackend {
+    fn cluster(&self) -> ExecutionCluster { ExecutionCluster::DeterministicFixture }
+
+    fn build(&self, intent: &ExecutionIntent) -> Result<BuiltTransaction, BackendError> {
+        intent.validate()?;
+        if intent.cluster != ExecutionCluster::DeterministicFixture
+            || self.simulation_slot < intent.recent_state_slot
+            || self.simulation_slot > intent.expiry_slot {
+            return Err(BackendError::UnsupportedCluster);
+        }
+        let serialized_transaction = format!("fixture-v1:{intent:?}").into_bytes();
+        let message_digest = crate::paper_ledger_client::sha256_hex(&serialized_transaction);
+        Ok(BuiltTransaction {
+            cluster: ExecutionCluster::DeterministicFixture,
+            message_digest,
+            serialized_transaction,
+            required_signers: vec![intent.owner.clone()],
+            invoked_program_ids: intent.expected_program_ids.clone(),
+            last_valid_block_height: intent.expiry_slot,
+        })
+    }
+
+    fn simulate(
+        &self,
+        intent: &ExecutionIntent,
+        transaction: &BuiltTransaction,
+    ) -> Result<SimulationReceipt, BackendError> {
+        transaction.validate_for(intent)?;
+        if intent.cluster != ExecutionCluster::DeterministicFixture
+            || self.cluster() != transaction.cluster {
+            return Err(BackendError::UnsupportedCluster);
+        }
+        let receipt = SimulationReceipt {
+            cluster: ExecutionCluster::DeterministicFixture,
+            message_digest: transaction.message_digest.clone(),
+            simulation_slot: self.simulation_slot,
+            succeeded: true,
+            exact_account_deltas_verified: true,
+            input_amount_raw: intent.input_amount_raw,
+            output_amount_raw: intent.minimum_output_raw,
+            network_fee_lamports: self.network_fee_lamports,
+            priority_fee_lamports: self.priority_fee_lamports,
+            rent_lamports: self.rent_lamports,
+            transfer_fee_raw: self.transfer_fee_raw,
+        };
+        receipt.validate_for(intent, transaction)?;
+        Ok(receipt)
+    }
+
+    fn reconcile(
+        &self,
+        intent: &ExecutionIntent,
+        transaction: &BuiltTransaction,
+    ) -> Result<ReconciliationReceipt, BackendError> {
+        let simulation = self.simulate(intent, transaction)?;
+        let receipt = ReconciliationReceipt {
+            cluster: ExecutionCluster::DeterministicFixture,
+            message_digest: transaction.message_digest.clone(),
+            finalized: true,
+            idempotency_key: intent.idempotency_key.clone(),
+            input_debit_raw: simulation.input_amount_raw,
+            output_credit_raw: simulation.output_amount_raw,
+            network_fee_lamports: simulation.network_fee_lamports,
+            priority_fee_lamports: simulation.priority_fee_lamports,
+            rent_lamports: simulation.rent_lamports,
+            transfer_fee_raw: simulation.transfer_fee_raw,
+        };
+        receipt.validate_against(intent, &simulation, transaction)?;
+        Ok(receipt)
+    }
+}
+
 /// Backends implement construction, simulation and read-only reconciliation.
 /// Broadcasting is deliberately a separate, not-yet-implemented capability.
 pub trait ExecutionBackend: Send + Sync {
@@ -250,6 +347,32 @@ mod tests {
             priority_fee_lamports: 1_000,
             rent_lamports: 0,
             transfer_fee_raw: 10_000,
+        }
+    }
+
+
+    #[test]
+    fn deterministic_fixture_backend_completes_typed_build_simulate_reconcile() {
+        let mut value = intent();
+        value.cluster = ExecutionCluster::DeterministicFixture;
+        let backend = DeterministicFixtureBackend::new(11).unwrap();
+        let tx = backend.build(&value).unwrap();
+        let simulation = backend.simulate(&value, &tx).unwrap();
+        let reconciliation = backend.reconcile(&value, &tx).unwrap();
+        assert_eq!(simulation.output_amount_raw, value.minimum_output_raw);
+        assert!(simulation.exact_account_deltas_verified);
+        assert!(reconciliation.finalized);
+        assert_eq!(reconciliation.idempotency_key, value.idempotency_key);
+        assert_eq!(reconciliation.message_digest, tx.message_digest);
+    }
+
+    #[test]
+    fn deterministic_fixture_backend_rejects_localnet_devnet_and_mainnet_intents() {
+        let backend = DeterministicFixtureBackend::new(11).unwrap();
+        for cluster in [ExecutionCluster::LocalValidator, ExecutionCluster::Devnet, ExecutionCluster::MainnetBeta] {
+            let mut value = intent();
+            value.cluster = cluster;
+            assert_eq!(backend.build(&value), Err(BackendError::UnsupportedCluster));
         }
     }
 
