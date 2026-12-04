@@ -79,8 +79,10 @@ class PumpAccountDecoderTests(unittest.TestCase):
         self.assertEqual(calculate_transfer_fee(10_000, cfg.for_epoch(20)), 50)
 
     def test_token2022_missing_or_malformed_extension_fails_closed(self):
+        missing = bytearray(166)
+        missing[165] = 1
         with self.assertRaisesRegex(AccountDecodeError, "missing"):
-            decode_token2022_transfer_fee_config(bytes(166), actual_owner=TOKEN_2022_PROGRAM_ID)
+            decode_token2022_transfer_fee_config(bytes(missing), actual_owner=TOKEN_2022_PROGRAM_ID)
         malformed = bytearray(166 + 4 + 10)
         malformed[165] = 1
         malformed[166:168] = u(1, 2)
