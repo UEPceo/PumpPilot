@@ -1,7 +1,10 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { planDevnetSwap, planDevnetExitSwap } from "./plan-swap.mjs";
-
-const BUY_MAX_LAMPORTS = 5_000_000n;
+import {
+  validateRoundTripBuyAmount,
+  exactSellAmountFromBuy,
+  assertSellReconciled,
+} from "./round-trip-policy.mjs";
 const WSOL_MINT = "So11111111111111111111111111111111111111112";
 
 function parseArgs(argv) {
@@ -81,16 +84,6 @@ async function postInternalSwap(apiBase, secret, plan, tradeSide) {
   return result;
 }
 
-function assertReconciled(result, side) {
-  if (result?.status !== "reconciled" || result?.broadcasted !== true ||
-      result?.paper_fill_created !== false || result?.live_enabled !== false) {
-    throw new Error(`devnet_orca_${side}_not_reconciled`);
-  }
-  const output = BigInt(result.actual_output_amount_raw ?? 0);
-  if (output <= 0n) throw new Error(`devnet_orca_${side}_actual_output_missing`);
-  return output;
-}
-
 const args = parseArgs(process.argv.slice(2));
 if (args.confirm !== "DEVNET_ONLY") {
   throw new Error("explicit_confirmation_required_use_--confirm_DEVNET_ONLY");
@@ -103,10 +96,9 @@ const secret = requiredEnv("PUMPPILOT_INTERNAL_PAPER_SECRET");
 if (Buffer.byteLength(secret, "utf8") < 32) throw new Error("internal_hmac_secret_too_short");
 const outputMint = args["output-mint"];
 const pool = args.pool;
-const inputAmount = BigInt(args["input-lamports"] ?? "1000000");
+const inputAmount = validateRoundTripBuyAmount(args["input-lamports"] ?? "1000000");
 const slippageBps = Number(args["slippage-bps"] ?? "50");
 if (!outputMint || !pool) throw new Error("pool_and_output_mint_required");
-if (inputAmount <= 0n || inputAmount > BUY_MAX_LAMPORTS) throw new Error("roundtrip_buy_amount_out_of_bounds");
 if (outputMint === WSOL_MINT) throw new Error("roundtrip_output_mint_must_not_be_wsol");
 
 const shared = { rpcA, rpcB, wallet, pool, slippageBps };
@@ -124,7 +116,7 @@ const buyPlan = await planDevnetSwap({
   inputAmount: inputAmount.toString(),
 });
 const buyResult = await postInternalSwap(apiBase, secret, buyPlan, "buy");
-const exactTokenAmount = assertReconciled(buyResult, "buy");
+const exactTokenAmount = BigInt(exactSellAmountFromBuy(buyResult));
 
 process.stdout.write(JSON.stringify({
   status: "buy_reconciled",
@@ -140,7 +132,7 @@ const sellPlan = await planDevnetExitSwap({
   exactTokenAmount: exactTokenAmount.toString(),
 });
 const sellResult = await postInternalSwap(apiBase, secret, sellPlan, "sell");
-const actualSolOut = assertReconciled(sellResult, "sell");
+const actualSolOut = assertSellReconciled(sellResult);
 
 process.stdout.write(JSON.stringify({
   status: "roundtrip_reconciled",
