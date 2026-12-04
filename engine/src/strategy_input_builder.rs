@@ -213,7 +213,12 @@ mod tests {
     #[test]
     fn missing_closed_trade_cohort_is_a_missing_required_component() {
         let parts = StrategyInputParts {
-            snapshot: Some(crate::TokenSnapshot::default()),
+            snapshot: Some(crate::TokenSnapshot {
+                age_seconds: 1, liquidity_sol: None, market_cap_sol: None,
+                mint_authority_active: None, freeze_authority_active: None,
+                top10_holder_pct: None, creator_rug_rate: None, buy_sell_ratio: None,
+                volume_5m_sol: None, volume_1h_sol: None, source_lag_ms: 0,
+            }),
             onchain_graph: Some(OnchainGraphEvidence::default()),
             behaviour: Some(LaunchBehaviour {
                 age_seconds: 1, feed_gap_detected: false, creator_prior_launches_60m: None,
