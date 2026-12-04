@@ -17,7 +17,7 @@ from .devnet_orca_execution import (
     _rpc, _validate_rpc_pair, _signature_status,
     verify_signed_transaction_pair, simulate_signed_on_two_rpcs,
     wait_finalized_on_two_rpcs, fetch_finalized_transaction_pair,
-    reconcile_dual_finalized_swaps, observe_signature_on_two_rpcs,
+    observe_signature_on_two_rpcs,
 )
 from .devnet_pump_journal import (
     append_execution_event, load_execution, reserve_execution, transition_execution, validate_request,
