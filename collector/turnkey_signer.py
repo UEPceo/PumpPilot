@@ -283,10 +283,11 @@ async def sign_devnet_pump_transaction(
     }
 
 def reset_turnkey_status_cache_for_tests() -> None:
-    global _cache, _cache_at, _cache_account_id
+    global _cache, _cache_at, _cache_account_id, _cache_account_binding
     _cache = None
     _cache_at = 0.0
     _cache_account_id = None
+    _cache_account_binding = "paper_account_id"
 
 
 async def sign_devnet_orca_transaction(
