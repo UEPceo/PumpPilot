@@ -241,4 +241,4 @@ class DevnetPumpTypedReceiptConformanceTests(unittest.TestCase):
         bad=dict(self.simulation,signature_verified=False)
         with self.assertRaises(DevnetOrcaExecutionError):
             validate_devnet_pump_submission_receipt(self.receipt,expected_message_digest=self.digest,
-                expected_signature=self.signature,simulation=bad,devnet_permit_approved=True)
+                expected_signature=self.signature,simulation=bad)
