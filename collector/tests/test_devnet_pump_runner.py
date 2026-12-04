@@ -120,7 +120,7 @@ class DevnetPumpAccountQuorumTests(unittest.IsolatedAsyncioTestCase):
             "mint": "So11111111111111111111111111111111111111112",
             "curve_or_pool": "11111111111111111111111111111111",
         }
-        account_specs = [
+        account_specs = sorted([
             ("mint", plan["mint"], "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", b"mint-bytes"),
             ("curve_or_pool", plan["curve_or_pool"], "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P", b"curve-bytes"),
             ("global_or_global_config", "SysvarRent111111111111111111111111111111111", "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P", b"global-bytes"),
