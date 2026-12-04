@@ -656,6 +656,47 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     [provider_a, provider_b],
                 )
 
+    async def test_runtime_heartbeat_is_authenticated_and_idempotent_per_cycle(self):
+        path = "/internal/v1/paper/runtime-heartbeat"
+        now_ms = int(time.time() * 1000)
+        body = {
+            "account_id": str(self.account_id),
+            "instance_id": "paper-runtime-integration",
+            "status": "healthy",
+            "started_at_ms": now_ms - 1000,
+            "heartbeat_at_ms": now_ms,
+            "cycle": 1,
+            "restored_positions": 0,
+            "restored_closed_outcomes": 0,
+            "learner_samples": 0,
+            "candidate_observations": 2,
+            "local_roundtrips_imported": 1,
+            "new_closed_outcomes": 0,
+            "directives_persisted": 0,
+            "last_error": None,
+        }
+        first, _, _ = await self.post_signed_json(path, body)
+        self.assertEqual(first.status, 200)
+        replay, _, _ = await self.post_signed_json(path, body)
+        self.assertEqual(replay.status, 200)
+        body["cycle"] = 2
+        body["heartbeat_at_ms"] = now_ms + 1000
+        body["candidate_observations"] = 3
+        body["local_roundtrips_imported"] = 0
+        second, _, _ = await self.post_signed_json(path, body)
+        self.assertEqual(second.status, 200)
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT status,cycle,candidate_observations,local_roundtrips_imported
+                   FROM paper_runtime_heartbeats
+                   WHERE account_id=$1 AND instance_id=$2""",
+                self.account_id, "paper-runtime-integration",
+            )
+        self.assertEqual(row["status"], "healthy")
+        self.assertEqual(row["cycle"], 2)
+        self.assertEqual(row["candidate_observations"], 5)
+        self.assertEqual(row["local_roundtrips_imported"], 1)
+
     async def test_internal_endpoint_is_disabled_without_server_secret(self):
         disabled = TestClient(TestServer(create_app(self.pool, JWT_SECRET)))
         await disabled.start_server()
