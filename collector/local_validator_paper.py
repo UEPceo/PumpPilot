@@ -293,9 +293,9 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
         idempotency_key: str | None = None, decision_digest: str | None = None,
         strategy_input_envelope: str | None = None, rent_lamports: int = 0,
         additional_network_fees_lamports: int = 0, quote_mode: str = "token",
-        rent_in_execution_lamports: int = 0) -> dict[str, Any]:
+        rent_in_execution_lamports: int = 0, paper_account_id: str | None = None) -> dict[str, Any]:
         import asyncio
-        from uuid import NAMESPACE_URL, uuid5
+        from uuid import NAMESPACE_URL, UUID, uuid5
         from solders.transaction import VersionedTransaction
         from solders.signature import Signature
 
@@ -321,6 +321,10 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             envelope_digest = hashlib.sha256(strategy_input_envelope.encode("utf-8")).hexdigest()
             if decision_digest != envelope_digest:
                 raise LocalValidatorError("local_validator_strategy_input_digest_mismatch")
+            try:
+                paper_account_id = str(UUID(paper_account_id or ""))
+            except (ValueError, TypeError, AttributeError):
+                raise LocalValidatorError("local_validator_paper_account_id_required") from None
             for name, value in (("rent_lamports", rent_lamports),
                                 ("additional_network_fees_lamports", additional_network_fees_lamports),
                                 ("rent_in_execution_lamports", rent_in_execution_lamports)):
@@ -336,7 +340,7 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
                 "quote_mint": quote_mint, "leg": leg,
                 "input_amount_raw": str(expected_input_raw), "minimum_output_raw": str(minimum_output_raw),
                 "unsigned_transaction_sha256": hashlib.sha256(raw).hexdigest(),
-                "request_evidence": {"decision_digest": decision_digest, "program_ids": sorted(expected_program_ids),
+                "request_evidence": {"paper_account_id": paper_account_id, "decision_digest": decision_digest, "program_ids": sorted(expected_program_ids),
                     "strategy_input_envelope": strategy_input_envelope, "rent_lamports": rent_lamports,
                     "additional_network_fees_lamports": additional_network_fees_lamports,
                     "quote_mode": quote_mode, "rent_in_execution_lamports": rent_in_execution_lamports},
