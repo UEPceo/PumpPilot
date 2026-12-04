@@ -1,0 +1,52 @@
+import unittest
+from collector.local_validator_paper import LocalValidatorError, validate_simulated_token_deltas
+
+def account(mint, owner, amount, decimals=9):
+    return {"owner":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "data":{"parsed":{"info":{"mint":mint,"owner":owner,
+        "tokenAmount":{"amount":str(amount),"decimals":decimals}}}}}
+
+class LocalValidatorPaperTests(unittest.TestCase):
+    def setUp(self):
+        self.mint="Mint111111111111111111111111111111111111111"
+        self.quote="Quote1111111111111111111111111111111111111"
+        self.owner="Owner1111111111111111111111111111111111111"
+
+    def run_delta(self, leg, pre_token, pre_quote, post_token, post_quote, amount, minimum):
+        return validate_simulated_token_deltas(
+            before={"context":{"slot":100},"value":[account(self.mint,self.owner,pre_token),account(self.quote,self.owner,pre_quote)]},
+            simulated={"context":{"slot":101},"value":[account(self.mint,self.owner,post_token),account(self.quote,self.owner,post_quote)]},
+            mint=self.mint,quote_mint=self.quote,owner=self.owner,leg=leg,
+            expected_input_raw=amount,minimum_output_raw=minimum)
+
+    def test_buy_measures_net_token_credit_and_exact_quote_debit(self):
+        result=self.run_delta("buy",100,1000,150,900,100,40)
+        self.assertEqual(result["input_amount_raw"],100)
+        self.assertEqual(result["output_amount_raw"],50)
+
+    def test_sell_requires_exact_owned_token_debit(self):
+        result=self.run_delta("sell",150,900,100,1020,50,100)
+        self.assertEqual(result["input_amount_raw"],50)
+        self.assertEqual(result["output_amount_raw"],120)
+
+    def test_rejects_partial_sell(self):
+        with self.assertRaisesRegex(LocalValidatorError,"input_debit_not_exact"):
+            self.run_delta("sell",150,900,101,1020,50,100)
+
+    def test_rejects_output_below_minimum(self):
+        with self.assertRaisesRegex(LocalValidatorError,"output_below_minimum"):
+            self.run_delta("buy",100,1000,120,900,100,30)
+
+    def test_rejects_stale_slot(self):
+        before={"context":{"slot":100},"value":[account(self.mint,self.owner,100),account(self.quote,self.owner,1000)]}
+        simulated={"context":{"slot":99},"value":[account(self.mint,self.owner,150),account(self.quote,self.owner,900)]}
+        with self.assertRaisesRegex(LocalValidatorError,"slot_stale"):
+            validate_simulated_token_deltas(before=before,simulated=simulated,mint=self.mint,
+                quote_mint=self.quote,owner=self.owner,leg="buy",expected_input_raw=100,minimum_output_raw=40)
+
+    def test_rejects_wrong_token_owner(self):
+        before={"context":{"slot":100},"value":[account(self.mint,self.owner,100),account(self.quote,self.owner,1000)]}
+        simulated={"context":{"slot":101},"value":[account(self.mint,"OtherOwner",150),account(self.quote,self.owner,900)]}
+        with self.assertRaisesRegex(LocalValidatorError,"identity_mismatch"):
+            validate_simulated_token_deltas(before=before,simulated=simulated,mint=self.mint,
+                quote_mint=self.quote,owner=self.owner,leg="buy",expected_input_raw=100,minimum_output_raw=40)
