@@ -313,8 +313,13 @@ async def persist_quote(pool: asyncpg.Pool, state: CurveState, quote_size_sol: D
                 fee_evidence_id = await persist_fee_schedule_evidence(
                     conn, mint=state.mint, schedule=schedule, rates=rates, provenance=provenance,
                 )
-            net_quote = (quote_curve_net_round_trip(state, quote_lamports, fee_evidence)
-                         if fee_evidence is not None and not state.complete else None)
+            net_quote = None
+            if fee_evidence is not None and not state.complete:
+                try:
+                    net_quote = quote_curve_net_round_trip(state, quote_lamports, fee_evidence)
+                except Exception as net_exc:
+                    LOG.warning("pump_curve_net_quote_rejected mint=%s error=%s",
+                                state.mint[:10], type(net_exc).__name__)
             await conn.execute(
                 """INSERT INTO pumpfun_curve_quotes
                    (mint,curve_address,slot,virtual_token_reserves,virtual_quote_reserves,
