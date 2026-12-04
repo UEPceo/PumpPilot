@@ -226,7 +226,7 @@ class DevnetPumpTypedReceiptConformanceTests(unittest.TestCase):
 
     def test_receipt_conforms_to_devnet_submission_contract(self):
         validate_devnet_pump_submission_receipt(self.receipt,expected_message_digest=self.digest,
-            expected_signature=self.signature,simulation=self.simulation,devnet_permit_approved=True)
+            expected_signature=self.signature,simulation=self.simulation)
 
     def test_rejects_digest_mismatch_and_premature_finality(self):
         from collector.devnet_orca_execution import DevnetOrcaExecutionError
@@ -239,7 +239,7 @@ class DevnetPumpTypedReceiptConformanceTests(unittest.TestCase):
         from collector.devnet_orca_execution import DevnetOrcaExecutionError
         with self.assertRaises(DevnetOrcaExecutionError):
             validate_devnet_pump_submission_receipt(self.receipt,expected_message_digest=self.digest,
-                expected_signature=self.signature,simulation=self.simulation,devnet_permit_approved=False)
+                expected_signature=self.signature,simulation=self.simulation)
         bad=dict(self.simulation,signature_verified=False)
         with self.assertRaises(DevnetOrcaExecutionError):
             validate_devnet_pump_submission_receipt(self.receipt,expected_message_digest=self.digest,
