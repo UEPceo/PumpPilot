@@ -197,3 +197,22 @@ jobs:
         run: python -m collector.migrate
       - name: Run PostgreSQL-backed API, graph stream and lab relay tests
         run: python -m unittest discover -s collector/tests -p 'test_*_integration.py' -v
+
+  devnet-orca-planner:
+    name: Devnet Orca planner safety tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: deployment/devnet-orca
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install pinned Orca and Solana Kit dependencies
+        run: npm install --no-audit --no-fund
+      - name: Run offline planner and round-trip policy tests
+        run: npm test
+      - name: Verify round-trip policy suite explicitly
+        run: node --test test/round-trip-policy.test.mjs

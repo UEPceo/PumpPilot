@@ -37,6 +37,24 @@ docker compose --env-file deployment/.env -f deployment/docker-compose.yml logs 
 
 The first start applies ordered SQL migrations. API and collector wait for migration completion. The Rust paper runtime waits for API health and refuses readiness if account/ledger/learner recovery fails. A failed runtime must be investigated; do not bypass reconciliation.
 
+## Devnet Orca runner (opt-in, disabled by default)
+
+The API now has HMAC-authenticated internal endpoints for the Orca Devnet runner and restart recovery. They are not Android/public routes and are disabled unless all server-side gates are configured.
+
+- `PUMPPILOT_DEVNET_ORCA_RUNNER_ENABLED=true`
+- `PUMPPILOT_EXECUTION_CLUSTER=devnet`
+- `PUMPPILOT_DEVNET_SIGNING_APPROVED=true`
+- Two independent HTTPS endpoints in `PUMPPILOT_DEVNET_RPC_URL_A` and `PUMPPILOT_DEVNET_RPC_URL_B`
+- Dedicated disposable Devnet Turnkey wallet credentials injected through the VPS secret manager: `TURNKEY_API_PUBLIC_KEY`, `TURNKEY_API_PRIVATE_KEY`, `TURNKEY_ORGANIZATION_ID`, `TURNKEY_PRIVATE_KEY_ID`, `TURNKEY_SOLANA_PUBLIC_KEY`, `TURNKEY_PAPER_ACCOUNT_ID`
+
+Broadcast has a separate gate: `PUMPPILOT_DEVNET_ORCA_BROADCAST_APPROVED=true`, plus an explicit `confirm_devnet_execution=true` on the HMAC-authenticated server request. Leave this false until the unsigned plan, pool, vaults, token mints and signed simulation have been independently reviewed. A request without both broadcast gates can sign and simulate but will not submit a transaction.
+
+Internal routes:
+- `POST /internal/v1/devnet/orca/swap` — HMAC-authenticated plan execution.
+- `POST /internal/v1/devnet/orca/executions/{execution_id}/recover` — read-only restart recovery; never broadcasts.
+
+The execution journal is stored in PostgreSQL migration 039, separate from PAPER and LIVE. Devnet swaps do not create PAPER fills or learner outcomes. Do not use Mainnet RPCs or a wallet holding real funds. Mainnet signing/broadcast remains disabled.
+
 ## Network and persistence
 
 - PostgreSQL has no published host port.
