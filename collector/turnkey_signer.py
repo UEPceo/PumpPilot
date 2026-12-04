@@ -226,6 +226,8 @@ async def sign_devnet_pump_transaction(
     expected_limit_amount: int | str,
     venue: str,
     leg: str,
+    expected_pool_base_vault: str | None = None,
+    expected_pool_quote_vault: str | None = None,
 ) -> dict[str, Any]:
     """Validate one exact Pump/PumpSwap swap before Devnet-only Turnkey signing.
 
@@ -246,6 +248,8 @@ async def sign_devnet_pump_transaction(
         expected_limit_amount=expected_limit_amount,
         venue=venue,
         leg=leg,
+        expected_pool_base_vault=expected_pool_base_vault,
+        expected_pool_quote_vault=expected_pool_quote_vault,
     )
     signed = await sign_devnet_transaction(
         unsigned_transaction_b64,
