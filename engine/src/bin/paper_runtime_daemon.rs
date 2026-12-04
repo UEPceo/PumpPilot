@@ -653,7 +653,15 @@ fn persist_and_apply_market_directives(
                         continue;
                     }
                 };
-                let token_amount_raw = match exact_token_amount_raw(position.remaining_token_quantity, decimals) {
+                if !(1..=10_000).contains(&basis_points) {
+                    eprintln!("paper_partial_exit_blocked=invalid_reduction_basis_points position_id={}", position_id);
+                    continue;
+                }
+                // Quote the exact fraction that PaperBook::close will record, not the
+                // entire remaining position. This keeps route impact and proceeds aligned.
+                let requested_token_quantity = position.remaining_token_quantity
+                    * basis_points as f64 / 10_000.0;
+                let token_amount_raw = match exact_token_amount_raw(requested_token_quantity, decimals) {
                     Ok(value) => value,
                     Err(error) => {
                         eprintln!("paper_partial_exit_blocked={} position_id={}", error, position_id);
@@ -729,6 +737,8 @@ mod tests {
     #[test]
     fn position_token_amount_conversion_requires_exact_representable_raw_quantity() {
         assert_eq!(exact_token_amount_raw(1.25, 6).unwrap(), 1_250_000);
+        // A 25% adaptive reduction quotes the same 25% quantity that close() records.
+        assert_eq!(exact_token_amount_raw(1.25 * 2_500.0 / 10_000.0, 6).unwrap(), 312_500);
         assert!(exact_token_amount_raw(0.0, 6).is_err());
         assert!(exact_token_amount_raw(1.0, 19).is_err());
         assert!(exact_token_amount_raw(1.0000004, 6).is_err());
