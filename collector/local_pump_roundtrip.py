@@ -181,11 +181,12 @@ async def _ensure_user_accounts(backend: LocalValidatorExecutionBackend, mint: s
 PUMP_USER_VOLUME_ACCOUNT_SIZE = 106
 PUMPSWAP_USER_VOLUME_ACCOUNT_SIZE = 90
 PUMP_BONDING_CURVE_V3_ACCOUNT_SIZE = 206
+PUMPSWAP_POOL_ACCOUNT_SIZE = 287
 
 
 async def _execution_rent_requirements(
     backend: LocalValidatorExecutionBackend, *, venue: str, user_volume_accumulator: str,
-    bonding_curve: str | None = None,
+    bonding_curve: str | None = None, pool: str | None = None,
 ) -> int:
     async with aiohttp.ClientSession(timeout=backend.timeout) as session:
         rent_total = 0
@@ -210,6 +211,22 @@ async def _execution_rent_requirements(
                     session, backend.rpc_url, "getMinimumBalanceForRentExemption", [volume_size],
                 ))
                 rent_total += max(0, minimum - int(value.get("lamports", 0)))
+        if venue == "pumpswap" and pool:
+            pool_info = await _rpc(session, backend.rpc_url, "getAccountInfo", [
+                pool, {"encoding": "base64", "commitment": "confirmed"},
+            ])
+            pool_value = pool_info.get("value")
+            if not isinstance(pool_value, dict) or pool_value.get("owner") != str(PUMPSWAP_PROGRAM_ID):
+                raise LocalValidatorError("local_fixture_pumpswap_pool_owner_mismatch")
+            pool_data = pool_value.get("data")
+            pool_encoded = pool_data[0] if isinstance(pool_data, list) and pool_data else ""
+            pool_data_len = len(base64.b64decode(pool_encoded)) if pool_encoded else 0
+            if pool_data_len < PUMPSWAP_POOL_ACCOUNT_SIZE:
+                minimum = int(await _rpc(
+                    session, backend.rpc_url, "getMinimumBalanceForRentExemption",
+                    [PUMPSWAP_POOL_ACCOUNT_SIZE],
+                ))
+                rent_total += max(0, minimum - int(pool_value.get("lamports", 0)))
         if venue == "pump" and bonding_curve:
             curve_info = await _rpc(session, backend.rpc_url, "getAccountInfo", [
                 bonding_curve, {"encoding": "base64", "commitment": "confirmed"},
@@ -300,7 +317,7 @@ async def execute_local_pump_round_trip(
 
     execution_rent_lamports = await _execution_rent_requirements(
         backend, venue=venue, user_volume_accumulator=bound["user_volume_accumulator"],
-        bonding_curve=bound.get("bonding_curve"),
+        bonding_curve=bound.get("bonding_curve"), pool=bound.get("pool"),
     )
     rent_lamports += execution_rent_lamports
     quote_mode = "lamports" if venue == "pump" else "token"
