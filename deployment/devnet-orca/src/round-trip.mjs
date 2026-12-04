@@ -4,6 +4,7 @@ import {
   validateRoundTripBuyAmount,
   exactSellAmountFromBuy,
   assertSellReconciled,
+  assertHttpsApiUrl,
 } from "./round-trip-policy.mjs";
 const WSOL_MINT = "So11111111111111111111111111111111111111112";
 
@@ -92,10 +93,7 @@ const wallet = requiredEnv("PUMPPILOT_DEVNET_WALLET");
 const rpcA = requiredEnv("PUMPPILOT_DEVNET_RPC_URL_A");
 const rpcB = requiredEnv("PUMPPILOT_DEVNET_RPC_URL_B");
 const apiBase = requiredEnv("PUMPPILOT_DEVNET_API_URL");
-const apiUrl = new URL(apiBase);
-if (apiUrl.protocol !== "https:" || !apiUrl.hostname || apiUrl.username || apiUrl.password) {
-  throw new Error("devnet_api_https_url_required");
-}
+assertHttpsApiUrl(apiBase);
 const secret = requiredEnv("PUMPPILOT_INTERNAL_PAPER_SECRET");
 if (Buffer.byteLength(secret, "utf8") < 32) throw new Error("internal_hmac_secret_too_short");
 const outputMint = args["output-mint"];
