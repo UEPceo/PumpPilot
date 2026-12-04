@@ -88,6 +88,7 @@ async def verify_pump_devnet_accounts_on_two_rpcs(session, rpc_a: str, rpc_b: st
     if not isinstance(values_a, list) or not isinstance(values_b, list) or len(values_a) != len(entries) or len(values_b) != len(entries):
         raise DevnetOrcaExecutionError("devnet_pump_account_response_shape_invalid")
     verified = []
+    raw_by_role: dict[str, bytes] = {}
     for expected, account_a, account_b in zip(entries, values_a, values_b):
         if not isinstance(account_a, dict) or not isinstance(account_b, dict):
             raise DevnetOrcaExecutionError("devnet_pump_account_missing_on_provider")
@@ -106,8 +107,30 @@ async def verify_pump_devnet_accounts_on_two_rpcs(session, rpc_a: str, rpc_b: st
         digest_a, digest_b = hashlib.sha256(raw_a).hexdigest(), hashlib.sha256(raw_b).hexdigest()
         if digest_a != expected["sha256"] or digest_b != expected["sha256"] or raw_a != raw_b:
             raise DevnetOrcaExecutionError("devnet_pump_account_data_disagreement")
+        raw_by_role[expected["role"]] = raw_a
         verified.append({"role": expected["role"], "address": expected["address"],
                          "owner": expected["owner"], "sha256": digest_a})
+    if plan.get("venue") == "pumpswap":
+        from .pump_account_decoders import decode_pumpswap_pool, decode_pumpswap_vault
+        pool_evidence = next(item for item in entries if item["role"] == "curve_or_pool")
+        pool_state = decode_pumpswap_pool(
+            raw_by_role["curve_or_pool"], actual_owner=pool_evidence["owner"],
+            address=pool_evidence["address"], expected_base_mint=plan["mint"],
+            expected_quote_mint=plan["quote_mint"],
+        )
+        if (pool_state.base_vault != next(item["address"] for item in entries if item["role"] == "base_vault")
+            or pool_state.quote_vault != next(item["address"] for item in entries if item["role"] == "quote_vault")):
+            raise DevnetOrcaExecutionError("devnet_pump_pool_vault_address_mismatch")
+        base_vault = next(item for item in entries if item["role"] == "base_vault")
+        quote_vault = next(item for item in entries if item["role"] == "quote_vault")
+        decode_pumpswap_vault(
+            raw_by_role["base_vault"], actual_owner=base_vault["owner"],
+            expected_mint=plan["mint"], expected_authority=pool_state.address,
+        )
+        decode_pumpswap_vault(
+            raw_by_role["quote_vault"], actual_owner=quote_vault["owner"],
+            expected_mint=plan["quote_mint"], expected_authority=pool_state.address,
+        )
     return {"rpc_a_slot": slot_a, "rpc_b_slot": slot_b, "accounts": verified,
             "dual_rpc_account_quorum": True}
 
