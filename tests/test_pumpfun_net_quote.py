@@ -106,7 +106,7 @@ def test_transfer_fee_cannot_consume_entire_buy_or_sell_amount():
 
 
 def test_invalid_fee_values_and_negative_costs_are_rejected():
-    bad = FeeScheduleEvidence(10_001, 50, TokenProgram.LEGACY, True, None, 100, 100)
+    bad = FeeScheduleEvidence(10_001, 50, 0, 0, TokenProgram.LEGACY, True, None, 100, 100)
     with pytest.raises(NetQuoteError, match="protocol_fee_bps_invalid"):
         calculate_net_round_trip(bad, amounts())
     with pytest.raises(NetQuoteError, match="sell_network_fee_lamports_invalid"):
