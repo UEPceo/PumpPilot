@@ -236,6 +236,8 @@ def quote_curve_net_round_trip(
             "sell_priority_fee_lamports": None,
             "buy_ata_rent_deposit_lamports": None,
             "sell_ata_rent_deposit_lamports": None,
+            "rent_recoverable_if_closed_lamports": None,
+            "rent_recovered_actual_lamports": None,
             "buy_jito_tip_lamports": None,
             "sell_jito_tip_lamports": None,
             "rent_recoverable_lamports": None,
