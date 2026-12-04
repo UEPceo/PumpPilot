@@ -176,6 +176,8 @@ async def fetch_pumpswap_snapshot(
         raise PumpSwapQuoteError("pumpswap_mint_provider_conflict")
     if mint_a.owner not in (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID):
         raise PumpSwapQuoteError("pumpswap_base_mint_program_unknown")
+    if base_vault.token_program != mint_a.owner:
+        raise PumpSwapQuoteError("pumpswap_base_vault_token_program_mismatch")
     epoch_a, epoch_b = await asyncio.gather(
         _read_epoch(session, rpc_a, bearer_a), _read_epoch(session, rpc_b, bearer_b),
     )
@@ -312,7 +314,13 @@ def quote_pumpswap_round_trip(
     pool_base_in = base_received - sell_transfer
     if pool_base_in <= 0 or pool_base_in >= base_reserve:
         raise PumpSwapQuoteError("pumpswap_sell_input_invalid")
-    sell_quote_gross = (quote_reserve * pool_base_in) // (base_reserve + pool_base_in)
+    post_buy_base_reserve = base_reserve - buy_base_gross
+    post_buy_quote_reserve = quote_reserve + pool_quote_in
+    if post_buy_base_reserve <= 0:
+        raise PumpSwapQuoteError("pumpswap_post_buy_base_reserve_invalid")
+    sell_quote_gross = (
+        post_buy_quote_reserve * pool_base_in
+    ) // (post_buy_base_reserve + pool_base_in)
     sell_protocol = _fee(sell_quote_gross, rates.protocol_fee_bps)
     sell_lp = _fee(sell_quote_gross, rates.lp_fee_bps)
     sell_creator = _fee(sell_quote_gross, rates.creator_fee_bps)
