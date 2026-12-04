@@ -123,7 +123,7 @@ For a single grouped run including the daemon restart and replay check, use
 `bash deployment/run_p0_localnet_acceptance.sh deployment/localnet-pumpswap-manifest.json`.
 Copy the matching `.example.json` template to that manifest path and replace
 the pool/mint placeholders with a current, verified pool. The script runs the
-localnet trade, waits for Neon closure and scoring, restarts `paper-runtime`,
+localnet trade, waits for PostgreSQL closure and scoring, restarts `paper-runtime`,
 checks its `restored_closed_outcomes` startup metric, and verifies that the
 same round trip still has exactly two fills and one closed outcome/score.
 
@@ -146,5 +146,5 @@ closed-outcome history.
 This is now wired end to end in code, but P0 is not yet declared closed. It
 still requires a successful local-validator run against cloned Pump/PumpSwap
 program and pool state, plus restart/failure-injection evidence showing exactly
-one BUY fill, one exact SELL fill, one closed outcome and one score in Neon.
+one BUY fill, one exact SELL fill, one closed outcome and one score in PostgreSQL.
 The fixture is not a Mainnet or Devnet execution path.
