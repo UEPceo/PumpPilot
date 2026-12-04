@@ -310,6 +310,9 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
                 raise LocalValidatorError("local_validator_prestate_accounts_missing")
             _token_account(before_values[0], mint=mint, owner=self.payer_pubkey)
             _token_account(before_values[1], mint=quote_mint, owner=self.payer_pubkey)
+            legacy_token_program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+            if before_values[0].get("owner") != legacy_token_program or before_values[1].get("owner") != legacy_token_program:
+                raise LocalValidatorError("local_validator_token2022_fee_evidence_not_wired")
             _assert_associated_token_account(token_account, mint=mint, owner=self.payer_pubkey, token_program=before_values[0].get("owner", ""))
             _assert_associated_token_account(quote_account, mint=quote_mint, owner=self.payer_pubkey, token_program=before_values[1].get("owner", ""))
             # Sign only after the unsigned message and both account identities pass.
