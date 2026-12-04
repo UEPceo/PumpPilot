@@ -258,8 +258,8 @@ async def execute_devnet_pump_swap(conn, *, request:dict[str,Any], unsigned_plan
       "amount_raw","limit_amount_raw","input_mint","output_mint","input_amount_raw","minimum_output_raw","account_evidence","base_token_program","quote_token_program"}
     if not isinstance(unsigned_plan,dict) or not required.issubset(unsigned_plan):
         raise ValueError("devnet_pump_unsigned_plan_incomplete")
-    if (unsigned_plan["cluster"]!="devnet" or unsigned_plan["status"]!="unsigned_dual_rpc_simulated_plan"
-      or unsigned_plan["signed"] is not False or unsigned_plan["simulated"] is not True
+    if (unsigned_plan["cluster"]!="devnet" or unsigned_plan["status"]!="unsigned_devnet_plan"
+      or unsigned_plan["signed"] is not False or unsigned_plan["simulated"] is not False
       or unsigned_plan["broadcast"] is not False or unsigned_plan["execution_ready"] is not False
       or unsigned_plan["paper_fill_created"] is not False):
         raise ValueError("devnet_pump_plan_state_invalid")
@@ -276,15 +276,20 @@ async def execute_devnet_pump_swap(conn, *, request:dict[str,Any], unsigned_plan
         raise ValueError("devnet_pump_venue_or_leg_invalid")
     if unsigned_plan["quote_mint"] != "So11111111111111111111111111111111111111112":
         raise ValueError("devnet_pump_quote_mint_not_supported_yet")
-    if str(unsigned_plan["amount_raw"]) != str(unsigned_plan["input_amount_raw"]):
-        raise ValueError("devnet_pump_input_amount_binding_mismatch")
-    if str(unsigned_plan["limit_amount_raw"]) != str(unsigned_plan["minimum_output_raw"]):
-        raise ValueError("devnet_pump_minimum_output_binding_mismatch")
-    expected_pair = (
-        (unsigned_plan["quote_mint"], unsigned_plan["mint"])
-        if unsigned_plan["leg"] == "buy"
-        else (unsigned_plan["mint"], unsigned_plan["quote_mint"])
-    )
+    if unsigned_plan["leg"] == "buy":
+        amount_bindings_match = (
+            str(unsigned_plan["limit_amount_raw"]) == str(unsigned_plan["input_amount_raw"])
+            and str(unsigned_plan["amount_raw"]) == str(unsigned_plan["minimum_output_raw"])
+        )
+        expected_pair = (unsigned_plan["quote_mint"], unsigned_plan["mint"])
+    else:
+        amount_bindings_match = (
+            str(unsigned_plan["amount_raw"]) == str(unsigned_plan["input_amount_raw"])
+            and str(unsigned_plan["limit_amount_raw"]) == str(unsigned_plan["minimum_output_raw"])
+        )
+        expected_pair = (unsigned_plan["mint"], unsigned_plan["quote_mint"])
+    if not amount_bindings_match:
+        raise ValueError("devnet_pump_amount_direction_binding_mismatch")
     if (unsigned_plan["input_mint"], unsigned_plan["output_mint"]) != expected_pair:
         raise ValueError("devnet_pump_leg_mint_direction_mismatch")
     reservation=await reserve_execution(conn,request); eid=UUID(str(request["execution_id"])); phase=reservation["status"]
