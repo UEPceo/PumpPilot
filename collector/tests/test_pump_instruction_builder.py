@@ -4,7 +4,7 @@ from solders.pubkey import Pubkey
 
 from collector.pump_instruction_builder import (
     PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID, PUMP_FEE_PROGRAM_ID,
-    TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID,
+    TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, ASSOCIATED_TOKEN_PROGRAM_ID,
     PUMP_ACCOUNTS, PUMPSWAP_ACCOUNTS,
     build_swap_instruction, build_unsigned_swap_transaction, PumpInstructionBuildError,
 )
@@ -22,8 +22,17 @@ class PumpInstructionBuilderTests(unittest.TestCase):
         values = {name: str(Pubkey.new_unique()) for name in names}
         if venue == "pump":
             mint = Pubkey.from_string(values["base_mint"])
+            quote = Pubkey.from_string(values["quote_mint"])
+            user = Pubkey.from_string(values["user"])
+            creator = Pubkey.from_string(values["creator_vault"])
+            curve = Pubkey.from_string(pda([b"bonding-curve", bytes(mint)], PUMP_PROGRAM_ID))
             values["global"] = pda([b"global"], PUMP_PROGRAM_ID)
-            values["bonding_curve"] = pda([b"bonding-curve", bytes(mint)], PUMP_PROGRAM_ID)
+            values["bonding_curve"] = str(curve)
+            values["associated_base_bonding_curve"] = pda([bytes(curve), bytes(TOKEN_PROGRAM_ID), bytes(mint)], Pubkey.from_string(ASSOCIATED_TOKEN_PROGRAM_ID))
+            values["associated_quote_bonding_curve"] = pda([bytes(curve), bytes(TOKEN_PROGRAM_ID), bytes(quote)], Pubkey.from_string(ASSOCIATED_TOKEN_PROGRAM_ID))
+            values["associated_base_user"] = pda([bytes(user), bytes(TOKEN_PROGRAM_ID), bytes(mint)], Pubkey.from_string(ASSOCIATED_TOKEN_PROGRAM_ID))
+            values["associated_quote_user"] = pda([bytes(user), bytes(TOKEN_PROGRAM_ID), bytes(quote)], Pubkey.from_string(ASSOCIATED_TOKEN_PROGRAM_ID))
+            values["associated_creator_vault"] = pda([bytes(creator), bytes(TOKEN_PROGRAM_ID), bytes(quote)], Pubkey.from_string(ASSOCIATED_TOKEN_PROGRAM_ID))
             values["fee_config"] = pda([b"fee_config", bytes(PUMP_PROGRAM_ID)], PUMP_FEE_PROGRAM_ID)
             values["event_authority"] = pda([b"__event_authority"], PUMP_PROGRAM_ID)
             values["program"] = str(PUMP_PROGRAM_ID)
@@ -31,6 +40,10 @@ class PumpInstructionBuilderTests(unittest.TestCase):
             values["base_token_program"] = str(TOKEN_PROGRAM_ID)
             values["quote_token_program"] = str(TOKEN_PROGRAM_ID)
         else:
+            pool = Pubkey.from_string(values["pool"])
+            user = Pubkey.from_string(values["user"])
+            base = Pubkey.from_string(values["base_mint"])
+            quote = Pubkey.from_string(values["quote_mint"])
             values["global_config"] = pda([b"global_config"], PUMPSWAP_PROGRAM_ID)
             values["fee_config"] = pda([b"fee_config", bytes(PUMPSWAP_PROGRAM_ID)], PUMP_FEE_PROGRAM_ID)
             values["event_authority"] = pda([b"__event_authority"], PUMPSWAP_PROGRAM_ID)
@@ -38,6 +51,11 @@ class PumpInstructionBuilderTests(unittest.TestCase):
             values["system_program"] = str(SYSTEM_PROGRAM_ID)
             values["base_token_program"] = str(TOKEN_PROGRAM_ID)
             values["quote_token_program"] = str(TOKEN_PROGRAM_ID)
+            values["user_base_token_account"] = pda([bytes(user), bytes(TOKEN_PROGRAM_ID), bytes(base)], Pubkey.from_string(ASSOCIATED_TOKEN_PROGRAM_ID))
+            values["user_quote_token_account"] = pda([bytes(user), bytes(TOKEN_PROGRAM_ID), bytes(quote)], Pubkey.from_string(ASSOCIATED_TOKEN_PROGRAM_ID))
+            values["pool_base_token_account"] = pda([bytes(pool), bytes(TOKEN_PROGRAM_ID), bytes(base)], Pubkey.from_string(ASSOCIATED_TOKEN_PROGRAM_ID))
+            values["pool_quote_token_account"] = pda([bytes(pool), bytes(TOKEN_PROGRAM_ID), bytes(quote)], Pubkey.from_string(ASSOCIATED_TOKEN_PROGRAM_ID))
+            values["user_volume_accumulator"] = pda([b"user_volume_accumulator", bytes(user)], PUMPSWAP_PROGRAM_ID)
         return values
 
     def test_builds_pump_v3_buy_and_sell_with_guard_compatible_data(self):
