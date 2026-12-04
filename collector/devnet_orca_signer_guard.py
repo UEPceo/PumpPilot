@@ -146,6 +146,11 @@ def validate_orca_swap_v2_transaction(
     swap_instructions = []
     compute_limit_seen = False
     compute_price_seen = False
+    swap_seen = False
+    system_transfer_seen = False
+    sync_native_seen = False
+    close_native_seen = False
+    non_compute_seen = False
 
     for instruction in instructions:
         program_id = key_at(instruction.program_id_index)
@@ -154,10 +159,16 @@ def validate_orca_swap_v2_transaction(
         accounts = [key_at(index) for index in account_indexes]
 
         if program_id == ORCA_PROGRAM_ID:
+            if swap_seen:
+                raise ValueError("orca_multiple_swap_instructions_not_allowed")
+            swap_seen = True
+            non_compute_seen = True
             swap_instructions.append((data, accounts))
             continue
 
         if program_id == COMPUTE_BUDGET_PROGRAM_ID:
+            if non_compute_seen:
+                raise ValueError("orca_compute_budget_must_precede_swap_setup")
             if not data:
                 raise ValueError("orca_compute_budget_instruction_empty")
             if data[0] == 2 and len(data) == 5 and not compute_limit_seen:
@@ -189,6 +200,10 @@ def validate_orca_swap_v2_transaction(
             continue
 
         if program_id == SYSTEM_PROGRAM_ID:
+            if swap_seen or system_transfer_seen:
+                raise ValueError("orca_system_transfer_order_or_duplicate_invalid")
+            non_compute_seen = True
+            system_transfer_seen = True
             if expected_input_mint != "So11111111111111111111111111111111111111112":
                 raise ValueError("orca_system_transfer_not_allowed_for_token_input")
             if len(data) != 12 or int.from_bytes(data[:4], "little") != 2 or len(accounts) != 2:
