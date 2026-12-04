@@ -701,6 +701,48 @@ mod tests {
     }
 
 
+
+    fn with_valid_manifest(raw: &[u8]) -> String {
+        let root = JsonParser::new(raw).parse().unwrap();
+        let components = root.get("components").unwrap();
+        let mut canonical = String::new();
+        canonical_json(components, &mut canonical);
+        let digest = crate::paper_ledger_client::sha256_hex(canonical.as_bytes());
+        let component_map = components.as_object().unwrap();
+        let statuses = component_map.iter().map(|(name, component)| {
+            let status = component.get("status").and_then(JsonValue::as_str).unwrap_or("missing");
+            let mut key = String::new();
+            canonical_json(&JsonValue::String(name.clone()), &mut key);
+            let mut value = String::new();
+            canonical_json(&JsonValue::String(status.to_owned()), &mut value);
+            format!("{key}:{value}")
+        }).collect::<Vec<_>>().join(",");
+        let missing = component_map.iter().filter_map(|(name, component)| {
+            let status = component.get("status").and_then(JsonValue::as_str).unwrap_or("missing");
+            if status == "available" { None } else {
+                let mut value = String::new();
+                canonical_json(&JsonValue::String(name.clone()), &mut value);
+                Some(value)
+            }
+        }).collect::<Vec<_>>().join(",");
+        let prefix = format!(
+            "\\"contract_id\\":\\"pumppilot.strategy-input.v1\\",\\"evidence_digest\\":\\"{digest}\\",\\"component_statuses\\":{{{statuses}}},\\"missing_components\\":[{missing}],"
+        );
+        let source = std::str::from_utf8(raw).unwrap();
+        source.replacen("\\"components\\":", &format!("{prefix}\\"components\\":"), 1)
+    }
+
+    #[test]
+    fn rejects_tampered_strategy_input_manifest_digest() {
+        let raw = br#"{"schema_version":1,"mint":"11111111111111111111111111111111","generated_at_ms":10000,"components":{}}"#;
+        let mut manifested = with_valid_manifest(raw);
+        manifested = manifested.replace("\\"generated_at_ms\\":10000", "\\"generated_at_ms\\":10001");
+        assert_eq!(
+            decode_collector_strategy_input_json(manifested.as_bytes(), "11111111111111111111111111111111").unwrap_err(),
+            CollectorAdapterError::InvalidEvidenceManifest
+        );
+    }
+
     #[test]
     fn json_decoder_preserves_missing_components_and_maps_only_safe_units() {
         let json = br#"{
@@ -717,7 +759,8 @@ mod tests {
             "account_risk_snapshot":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"account_risk_snapshot","data":null}
           }
         }"#;
-        let decoded = decode_collector_strategy_input_json(json, "11111111111111111111111111111111").unwrap();
+        let manifested = with_valid_manifest(json);
+        let decoded = decode_collector_strategy_input_json(manifested.as_bytes(), "11111111111111111111111111111111").unwrap();
         let snapshot = decoded.parts.snapshot.unwrap();
         assert_eq!(snapshot.liquidity_sol, Some(12.5));
         assert_eq!(snapshot.market_cap_sol, Some(340.0));
@@ -770,7 +813,8 @@ mod tests {
             "account_risk_snapshot":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"account_risk_snapshot","data":null}}
           }}
         }}"#, candles);
-        let decoded = decode_collector_strategy_input_json(json.as_bytes(), "11111111111111111111111111111111").unwrap();
+        let manifested = with_valid_manifest(json.as_bytes());
+        let decoded = decode_collector_strategy_input_json(manifested.as_bytes(), "11111111111111111111111111111111").unwrap();
         assert_eq!(decoded.parts.candles.unwrap().len(), 35);
     }
 
@@ -794,7 +838,7 @@ mod tests {
           }}
         }}"#, candles);
         assert_eq!(
-            decode_collector_strategy_input_json(json.as_bytes(), "11111111111111111111111111111111").unwrap_err(),
+            decode_collector_strategy_input_json(with_valid_manifest(json.as_bytes()).as_bytes(), "11111111111111111111111111111111").unwrap_err(),
             CollectorAdapterError::InvalidComponentData("ohlcv_history")
         );
     }
@@ -817,7 +861,7 @@ mod tests {
           }
         }"#;
         assert_eq!(
-            decode_collector_strategy_input_json(json, "11111111111111111111111111111111").unwrap_err(),
+            decode_collector_strategy_input_json(with_valid_manifest(json).as_bytes(), "11111111111111111111111111111111").unwrap_err(),
             CollectorAdapterError::InvalidComponentData("ohlcv_history")
         );
     }
