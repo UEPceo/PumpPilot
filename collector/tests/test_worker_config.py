@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 from collector.worker import (
     is_slot_regression, load_providers, fetch_transaction, Provider,
     process_pending_retry_batch, drain_decode_queue,
-    persist_token_launch_record,
+    persist_token_launch_record, mark_decode_attempt_started,
 )
 
 
@@ -108,6 +108,18 @@ class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
             session.requests[-1]["params"][1]["maxSupportedTransactionVersion"], 1,
         )
 
+    async def test_rate_limit_retry_budget_is_bounded(self):
+        provider = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
+        session = FakeSession([
+            FakeResponse(429),
+            FakeResponse(429),
+            FakeResponse(200, {"result": {"slot": 999}}),
+        ])
+        with patch("collector.worker.asyncio.sleep", new=AsyncMock()):
+            result = await fetch_transaction(session, provider, "signature")
+        self.assertIsNone(result)
+        self.assertEqual(len(session.requests), 2)
+
     async def test_null_result_is_reported_as_unindexed_and_returns_none(self):
         provider = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
         session = FakeSession([FakeResponse(200, {"result": None})])
@@ -171,6 +183,35 @@ class TokenLaunchTrackingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(connection.args[1], "Creator")
         self.assertEqual(connection.args[2], 456)
         self.assertEqual(connection.args[3], observed_at)
+
+
+class DecodeAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_attempt_is_counted_before_slow_rpc_work(self):
+        class FakeConnection:
+            def __init__(self):
+                self.sql = ""
+                self.args = ()
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+            async def fetchval(self, sql, *args):
+                self.sql = sql
+                self.args = args
+                return 1
+
+        class FakePool:
+            def __init__(self):
+                self.connection = FakeConnection()
+            def acquire(self):
+                return self.connection
+
+        pool = FakePool()
+        attempt = await mark_decode_attempt_started(pool, 42)
+        self.assertEqual(attempt, 1)
+        self.assertIn("decode_attempts=decode_attempts+1", pool.connection.sql)
+        self.assertIn("retry_exhausted=(decode_attempts+1 >= 20)", pool.connection.sql)
+        self.assertEqual(pool.connection.args, (42,))
 
 
 class PendingRetryBatchTests(unittest.IsolatedAsyncioTestCase):
