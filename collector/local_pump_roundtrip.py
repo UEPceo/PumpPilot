@@ -223,6 +223,10 @@ async def execute_local_pump_round_trip(
         bound["user"] = backend.payer_pubkey
         bound["associated_base_user"] = base_ata
         bound["associated_quote_user"] = quote_ata
+        bound["user_volume_accumulator"] = str(Pubkey.find_program_address(
+            [b"user_volume_accumulator", bytes(backend.payer.pubkey())],
+            PUMP_PROGRAM_ID,
+        )[0])
         program_id = str(PUMP_PROGRAM_ID)
     else:
         bound["user"] = backend.payer_pubkey
