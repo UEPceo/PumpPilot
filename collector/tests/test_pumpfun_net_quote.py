@@ -119,10 +119,11 @@ class PumpNetQuoteTests(unittest.TestCase):
         with self.assertRaisesRegex(NetQuoteError, "pool_base_reserves_zero"):
             pump_swap_pool_market_cap_quote_raw(1, 1, 0)
 
-    def test_bonding_curve_fee_rates_use_dynamic_config_or_global_fallback(self):
+    def test_bonding_curve_fee_rates_require_dynamic_config(self):
         tiers = (FeeTier(0, 95, 30, 0), FeeTier(100, 5, 95, 20))
         self.assertEqual(bonding_curve_fee_rates(100, 50, tiers, 100), PumpFeeRates(5, 95, 20))
-        self.assertEqual(bonding_curve_fee_rates(100, 50, None, 100), PumpFeeRates(100, 50, 0))
+        with self.assertRaisesRegex(NetQuoteError, "pump_fee_config_tiers_missing"):
+            bonding_curve_fee_rates(100, 50, None, 100)
 
     def test_pumpswap_canonical_uses_tiers_and_noncanonical_uses_flat_schedule(self):
         tiers = (FeeTier(0, 5, 30, 20), FeeTier(100, 5, 95, 20))
@@ -131,7 +132,10 @@ class PumpNetQuoteTests(unittest.TestCase):
         self.assertEqual(pump_swap_fee_rates(5, 30, 20, tiers, flat, False, 100), flat)
         with self.assertRaisesRegex(NetQuoteError, "noncanonical_pool_flat_fees_missing"):
             pump_swap_fee_rates(5, 30, 20, tiers, None, False, 100)
-        self.assertEqual(pump_swap_fee_rates(5, 30, 20, None, None, False, 100), PumpFeeRates(5, 30, 20))
+        with self.assertRaisesRegex(NetQuoteError, "pumpswap_canonical_fee_tiers_missing"):
+            pump_swap_fee_rates(5, 30, 20, None, flat, True, 100)
+        with self.assertRaisesRegex(NetQuoteError, "noncanonical_pool_flat_fees_missing"):
+            pump_swap_fee_rates(5, 30, 20, None, None, False, 100)
 
 
 if __name__ == "__main__":
