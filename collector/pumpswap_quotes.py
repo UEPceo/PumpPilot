@@ -1,8 +1,9 @@
 """Read-only, dual-RPC PumpSwap pool snapshot and fee-aware round-trip quotes.
 
-Only canonical SOL-quoted PumpSwap pools are accepted here. Boost pools with
-virtual quote reserves, non-SOL quote assets, unknown fee schedules and stale
-provider state fail closed. Quotes never authorize execution.
+Only canonical SOL-quoted PumpSwap pools are accepted here. Boost pools,
+non-SOL quote assets, unknown fee schedules and stale provider state fail
+closed. Plain pools use signed effective quote reserves so accrued v2 fees
+are not misclassified as liquidity. Quotes never authorize execution.
 """
 from __future__ import annotations
 
@@ -173,7 +174,12 @@ async def fetch_pumpswap_snapshot(
         pool_a.data, actual_owner=pool_a.owner, address=pool_address,
         expected_base_mint=mint, expected_quote_mint=WSOL_MINT,
     )
-    if pool.virtual_quote_reserves != 0:
+    # Plain pools can have negative virtual reserves after v2 fee accrual.
+    # A boosted pool is identified by virtual reserves + accrued protocol/creator
+    # fees being non-zero; do not reject a plain pool merely because its virtual
+    # reserve is negative.
+    boost_reserves = pool.virtual_quote_reserves + pool.protocol_fees + pool.creator_fees
+    if boost_reserves != 0:
         raise PumpSwapQuoteError("pumpswap_boost_pool_not_supported")
     if pool.is_mayhem_mode or pool.is_cashback_coin:
         raise PumpSwapQuoteError("pumpswap_special_fee_mode_not_supported")
@@ -248,7 +254,10 @@ async def fetch_pumpswap_snapshot(
 
     # Pool index zero is the canonical Pump migration pool and uses Pump's
     # dynamic FeeConfig tiers. Other pools use explicit GlobalConfig flat fees.
-    market_cap = (quote_vault.amount_raw * supply) // base_vault.amount_raw if base_vault.amount_raw else 0
+    effective_quote_reserves = quote_vault.amount_raw + pool.virtual_quote_reserves
+    if effective_quote_reserves <= 0:
+        raise PumpSwapQuoteError("pumpswap_effective_quote_reserves_invalid")
+    market_cap = (effective_quote_reserves * supply) // base_vault.amount_raw if base_vault.amount_raw else 0
     tiers = tuple(FeeTier(
         market_cap_threshold=t.market_cap_lamports_threshold,
         protocol_fee_bps=t.fees.protocol_fee_bps,
@@ -336,17 +345,31 @@ def quote_pumpswap_round_trip(
     """
     if isinstance(quote_input_raw, bool) or not isinstance(quote_input_raw, int) or quote_input_raw <= 0:
         raise PumpSwapQuoteError("pumpswap_quote_input_invalid")
-    base_reserve, quote_reserve = snapshot.base_vault.amount_raw, snapshot.quote_vault.amount_raw
+    base_reserve = snapshot.base_vault.amount_raw
+    quote_reserve = snapshot.quote_vault.amount_raw + snapshot.pool.virtual_quote_reserves
     if base_reserve <= 0 or quote_reserve <= 0:
-        raise PumpSwapQuoteError("pumpswap_pool_reserves_zero")
+        raise PumpSwapQuoteError("pumpswap_pool_effective_reserves_zero")
+    if (getattr(snapshot.pool, "is_mayhem_mode", False)
+            or getattr(snapshot.pool, "is_cashback_coin", False)):
+        raise PumpSwapQuoteError("pumpswap_special_fee_mode_not_supported")
+    boost_reserves = (
+        snapshot.pool.virtual_quote_reserves
+        + getattr(snapshot.pool, "protocol_fees", 0)
+        + getattr(snapshot.pool, "creator_fees", 0)
+    )
+    if boost_reserves != 0:
+        raise PumpSwapQuoteError("pumpswap_boost_pool_not_supported")
     rates = snapshot.fee_rates
     buy_protocol = _fee(quote_input_raw, rates.protocol_fee_bps)
     buy_lp = _fee(quote_input_raw, rates.lp_fee_bps)
     buy_creator = _fee(quote_input_raw, rates.creator_fee_bps)
     buy_total = buy_protocol + buy_lp + buy_creator
-    if buy_total >= quote_input_raw:
+    # The LP fee remains in the pool reserves. Only protocol and creator fees
+    # are excluded from effective reserves (v2 keeps them in the vault and
+    # offsets them with negative virtual_quote_reserves).
+    pool_quote_in = quote_input_raw - buy_protocol - buy_creator
+    if pool_quote_in <= 0 or buy_total >= quote_input_raw:
         raise PumpSwapQuoteError("pumpswap_buy_fees_exceed_input")
-    pool_quote_in = quote_input_raw - buy_total
     buy_base_gross = (base_reserve * pool_quote_in) // (quote_reserve + pool_quote_in)
     if buy_base_gross <= 0 or buy_base_gross >= base_reserve:
         raise PumpSwapQuoteError("pumpswap_buy_output_invalid")
