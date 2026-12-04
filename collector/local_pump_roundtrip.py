@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import os
+import secrets
 import time
 from typing import Any, Mapping
 
@@ -18,6 +20,7 @@ from solders.message import Message
 from solders.pubkey import Pubkey
 from solders.transaction import VersionedTransaction
 
+from .auth import internal_request_signature
 from .local_validator_paper import LocalValidatorError, LocalValidatorExecutionBackend
 from .pump_instruction_builder import (
     ASSOCIATED_TOKEN_PROGRAM_ID, PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID,
@@ -49,6 +52,36 @@ def _signed_transaction(instructions: list[Instruction], payer: Pubkey, keypair,
     message = Message.new_with_blockhash(instructions, payer, Hash.from_string(blockhash))
     transaction = VersionedTransaction(message, [keypair])
     return base64.b64encode(bytes(transaction)).decode("ascii")
+
+
+async def fetch_strategy_input_envelope(
+    mint: str, *, api_base_url: str | None = None, internal_secret: str | None = None,
+    timeout: aiohttp.ClientTimeout | None = None,
+) -> str:
+    """Fetch the exact HMAC-authenticated StrategyInput envelope for this local round trip."""
+    base_url = (api_base_url or os.environ.get("PUMPPILOT_INTERNAL_API_URL", "http://api:8080")).rstrip("/")
+    secret = internal_secret or os.environ.get("PUMPPILOT_INTERNAL_PAPER_SECRET", "")
+    if len(secret.encode("utf-8")) < 32:
+        raise LocalValidatorError("local_fixture_internal_paper_secret_missing")
+    path = f"/internal/v1/market/{mint}/strategy-input-evidence"
+    timestamp = str(int(time.time()))
+    nonce = secrets.token_urlsafe(24)
+    signature = internal_request_signature(secret, timestamp, nonce, "GET", path, b"")
+    headers = {
+        "X-PumpPilot-Timestamp": timestamp,
+        "X-PumpPilot-Nonce": nonce,
+        "X-PumpPilot-Signature": signature,
+    }
+    async with aiohttp.ClientSession(timeout=timeout or aiohttp.ClientTimeout(total=15)) as session:
+        async with session.get(base_url + path, headers=headers) as response:
+            if response.status != 200:
+                raise LocalValidatorError(f"local_fixture_strategy_input_http_{response.status}")
+            envelope = await response.text()
+    if not envelope.lstrip().startswith("{") or not envelope.rstrip().endswith("}"):
+        raise LocalValidatorError("local_fixture_strategy_input_response_invalid")
+    if len(envelope) > 28_000:
+        raise LocalValidatorError("local_fixture_strategy_input_response_too_large")
+    return envelope
 
 
 async def _latest_blockhash(session: aiohttp.ClientSession, url: str) -> str:
@@ -152,7 +185,7 @@ async def execute_local_pump_round_trip(
     minimum_buy_token_raw: int,
     minimum_sell_quote_raw: int,
     round_trip_id: str,
-    strategy_input_envelope: str,
+    strategy_input_envelope: str | None = None,
 ) -> dict[str, Any]:
     """Run a localnet BUY and an exact-quantity SELL, both journaled and finalized."""
     if not isinstance(backend, LocalValidatorExecutionBackend) or backend.journal_pool is None:
@@ -161,11 +194,11 @@ async def execute_local_pump_round_trip(
         raise LocalValidatorError("local_fixture_venue_or_mint_invalid")
     if not 16 <= len(round_trip_id) <= 90:
         raise LocalValidatorError("local_fixture_round_trip_id_invalid")
-    if not isinstance(strategy_input_envelope, str) or not 2 <= len(strategy_input_envelope) <= 28_000:
-        raise LocalValidatorError("local_fixture_strategy_input_envelope_required")
-    if not strategy_input_envelope.lstrip().startswith("{") or not strategy_input_envelope.rstrip().endswith("}"):
+    if strategy_input_envelope is not None and (
+        not isinstance(strategy_input_envelope, str) or not 2 <= len(strategy_input_envelope) <= 28_000
+        or not strategy_input_envelope.lstrip().startswith("{") or not strategy_input_envelope.rstrip().endswith("}")
+    ):
         raise LocalValidatorError("local_fixture_strategy_input_envelope_invalid")
-    decision_digest = hashlib.sha256(strategy_input_envelope.encode("utf-8")).hexdigest()
     if accounts.get("base_mint") != mint or accounts.get("quote_mint") != WSOL_MINT:
         raise LocalValidatorError("local_fixture_account_mint_binding_mismatch")
     if accounts.get("quote_token_program") != str(TOKEN_PROGRAM_ID):
@@ -182,6 +215,9 @@ async def execute_local_pump_round_trip(
     base_ata, quote_ata, rent_lamports, setup_network_fees = await _ensure_user_accounts(
         backend, mint, token_program, quote_budget_lamports,
     )
+    if strategy_input_envelope is None:
+        strategy_input_envelope = await fetch_strategy_input_envelope(mint, timeout=backend.timeout)
+    decision_digest = hashlib.sha256(strategy_input_envelope.encode("utf-8")).hexdigest()
     bound = dict(accounts)
     if venue == "pump":
         bound["user"] = backend.payer_pubkey
