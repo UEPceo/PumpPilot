@@ -337,11 +337,7 @@ async def recover_devnet_orca_execution(
         "dual_rpc_reconciled": True,
         "recovered_after_restart": True,
     }
-    if status in {"broadcast", "unknown"}:
-        await transition_execution(
-            conn, execution_id, status, "finalized", final_evidence=final_evidence,
-        )
-    elif status != "finalized":
+    if status not in {"broadcast", "unknown", "finalized"}:
         return {"status": "recovery_state_not_supported",
                 "execution_id": str(execution_id), "stored_status": status,
                 "rebroadcasted": False}
@@ -350,13 +346,27 @@ async def recover_devnet_orca_execution(
         {"status": "finalized_and_reconciled", "slot": reconciled["finalized_slot"]},
         signature=signature, slot=reconciled["finalized_slot"],
     )
-    await transition_execution(
-        conn, execution_id, "finalized", "reconciled",
-        final_evidence=final_evidence,
+    await append_execution_event(
+        conn, execution_id, "provider_finalized", "rpc_a",
+        {"slot": reconciled["finalized_slot"]}, signature=signature,
+        slot=reconciled["finalized_slot"],
     )
+    await append_execution_event(
+        conn, execution_id, "provider_finalized", "rpc_b",
+        {"slot": reconciled["finalized_slot"]}, signature=signature,
+        slot=reconciled["finalized_slot"],
+    )
+    if status in {"broadcast", "unknown"}:
+        await transition_execution(
+            conn, execution_id, status, "finalized", final_evidence=final_evidence,
+        )
     await append_execution_event(
         conn, execution_id, "balances_reconciled", "dual_rpc",
         final_evidence, signature=signature, slot=reconciled["finalized_slot"],
+    )
+    await transition_execution(
+        conn, execution_id, "finalized", "reconciled",
+        final_evidence=final_evidence,
     )
     return {
         "status": "reconciled",
