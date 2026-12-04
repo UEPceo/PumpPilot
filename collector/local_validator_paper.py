@@ -1,9 +1,11 @@
-"""Read-only local-validator transaction simulation for PAPER evidence.
-This module never signs, sends, or confirms transactions.
+"""Loopback-only local-validator PAPER simulation and ephemeral execution evidence.
+The simulation backend is read-only. The execution backend signs only with a
+disposable in-memory payer and submits only to a loopback test validator.
 """
 from __future__ import annotations
 import base64
 import hashlib
+import json
 from typing import Any
 import aiohttp
 from solders.transaction import VersionedTransaction
@@ -18,6 +20,16 @@ ASSOCIATED_TOKEN_PROGRAM_ID = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
 
 class LocalValidatorError(ValueError):
     pass
+
+def _account_state_digest(accounts: list[dict[str, Any]], addresses: list[str]) -> str:
+    if len(accounts) != len(addresses) or not accounts:
+        raise LocalValidatorError("local_validator_state_digest_accounts_invalid")
+    canonical = json.dumps(
+        {"addresses": addresses, "accounts": accounts},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+    ).encode("ascii")
+    return hashlib.sha256(canonical).hexdigest()
+
 
 def _token_account(account: dict[str, Any], *, mint: str, owner: str) -> tuple[int, int]:
     if not isinstance(account, dict) or account.get("owner") not in TOKEN_PROGRAM_IDS:
@@ -384,8 +396,19 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             before=before, simulated=after, mint=mint, quote_mint=quote_mint,
             owner=self.payer_pubkey, leg=leg, expected_input_raw=expected_input_raw,
             minimum_output_raw=minimum_output_raw, max_slot_gap=32)
-        final_evidence = {**deltas, "slot": tx_slot, "network_fee_lamports": meta.get("fee"),
-            "transaction_digest": hashlib.sha256(signed_raw).hexdigest()}
+        before_values = before.get("value", [])
+        after_values = after.get("value", [])
+        final_evidence = {**deltas, "origin": "local_validator_confirmed_execution",
+            "cluster": "localnet", "payer": self.payer_pubkey,
+            "mint": mint, "quote_mint": quote_mint, "leg": leg,
+            "slot": tx_slot, "network_fee_lamports": meta.get("fee"),
+            "transaction_signature": signature,
+            "transaction_digest": hashlib.sha256(signed_raw).hexdigest(),
+            "pre_state_digest": _account_state_digest(before_values, addresses),
+            "post_state_digest": _account_state_digest(after_values, addresses),
+            "transaction_built": True, "simulation_succeeded": True,
+            "blockhash_valid": True, "exact_account_delta_verified": True,
+            "token_program_verified": True}
         if journal_execution_id is not None:
             await self._journal_transition(journal_execution_id, "finalized", "reconciled",
                 event_type="account_deltas_reconciled", payload=final_evidence,
