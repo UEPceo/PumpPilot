@@ -218,3 +218,56 @@ def reset_turnkey_status_cache_for_tests() -> None:
     _cache = None
     _cache_at = 0.0
     _cache_account_id = None
+
+
+async def sign_devnet_orca_transaction(
+    unsigned_transaction_b64: str,
+    *,
+    expected_account_id: str,
+    expected_public_key: str,
+    expected_pool: str,
+    expected_input_mint: str,
+    expected_output_mint: str,
+    expected_input_amount: int | str,
+    expected_min_output: int | str,
+    expected_token_mint_a: str,
+    expected_token_mint_b: str,
+    expected_token_vault_a: str,
+    expected_token_vault_b: str,
+) -> dict[str, Any]:
+    """Validate one exact Orca SwapV2 Devnet transaction, then sign via Turnkey.
+
+    This wrapper is the only supported Turnkey entry point for Orca swap plans.
+    The compiled transaction is inspected before the existing Devnet-only signer
+    is invoked. It never broadcasts.
+    """
+    if expected_public_key != _configuration()["public_key"]:
+        raise RuntimeError("turnkey_public_key_binding_mismatch")
+    from .devnet_orca_signer_guard import validate_orca_swap_v2_transaction
+
+    policy = validate_orca_swap_v2_transaction(
+        unsigned_transaction_b64,
+        expected_wallet=expected_public_key,
+        expected_pool=expected_pool,
+        expected_input_mint=expected_input_mint,
+        expected_output_mint=expected_output_mint,
+        expected_input_amount=expected_input_amount,
+        expected_min_output=expected_min_output,
+        expected_token_mint_a=expected_token_mint_a,
+        expected_token_mint_b=expected_token_mint_b,
+        expected_token_vault_a=expected_token_vault_a,
+        expected_token_vault_b=expected_token_vault_b,
+    )
+    signed = await sign_devnet_transaction(
+        unsigned_transaction_b64,
+        expected_account_id=expected_account_id,
+        expected_public_key=expected_public_key,
+    )
+    if signed.get("cluster") != "devnet" or signed.get("broadcasted") is not False:
+        raise RuntimeError("turnkey_devnet_signer_response_contract_violation")
+    return {
+        **signed,
+        "transaction_policy": policy,
+        "broadcasted": False,
+        "execution_enabled": False,
+    }
