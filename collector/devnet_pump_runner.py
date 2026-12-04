@@ -78,7 +78,21 @@ async def execute_devnet_pump_swap(conn, *, request:dict[str,Any], unsigned_plan
       or str(unsigned_plan["input_amount_raw"])!=str(request.get("input_amount_raw"))
       or str(unsigned_plan["minimum_output_raw"])!=str(request.get("minimum_output_raw"))):
         raise ValueError("devnet_pump_plan_request_mismatch")
-    if request.get("cluster")!="devnet": raise ValueError("devnet_pump_cluster_must_be_devnet")
+    if request.get("cluster") != "devnet":
+        raise ValueError("devnet_pump_cluster_must_be_devnet")
+    if unsigned_plan["venue"] not in {"pump", "pumpswap"} or unsigned_plan["leg"] not in {"buy", "sell"}:
+        raise ValueError("devnet_pump_venue_or_leg_invalid")
+    if str(unsigned_plan["amount_raw"]) != str(unsigned_plan["input_amount_raw"]):
+        raise ValueError("devnet_pump_input_amount_binding_mismatch")
+    if str(unsigned_plan["limit_amount_raw"]) != str(unsigned_plan["minimum_output_raw"]):
+        raise ValueError("devnet_pump_minimum_output_binding_mismatch")
+    expected_pair = (
+        (unsigned_plan["quote_mint"], unsigned_plan["mint"])
+        if unsigned_plan["leg"] == "buy"
+        else (unsigned_plan["mint"], unsigned_plan["quote_mint"])
+    )
+    if (unsigned_plan["input_mint"], unsigned_plan["output_mint"]) != expected_pair:
+        raise ValueError("devnet_pump_leg_mint_direction_mismatch")
     reservation=await reserve_execution(conn,request); eid=UUID(str(request["execution_id"])); phase=reservation["status"]
     if phase not in {"planned","signed","simulated"}:
         return {"status":"existing_execution_requires_recovery","execution_id":reservation["execution_id"],"stored_status":phase,"broadcasted":False}
@@ -115,6 +129,7 @@ async def execute_devnet_pump_swap(conn, *, request:dict[str,Any], unsigned_plan
                     await append_execution_event(conn,eid,"recovery_observed","dual_rpc",{"status":"submission_unknown","retry_forbidden":True},signature=signature)
                     return {"status":"unknown","execution_id":str(eid),"signature":signature,"broadcasted":"unknown"}
                 raise
+            phase = "broadcast"
             await append_execution_event(conn,eid,"broadcast_accepted","rpc_a",{"status":result["status"],"broadcasted_now":result["broadcasted_now"]},signature=signature)
             await transition_execution(conn,eid,"simulated","broadcast")
             await wait_finalized_on_two_rpcs(session,rpc_a,rpc_b,signature)
