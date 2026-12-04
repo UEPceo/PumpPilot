@@ -225,7 +225,15 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
         async with aiohttp.ClientSession(timeout=self.timeout) as session:
             before = await self._rpc(session, "getMultipleAccounts",
                 [addresses, {"encoding":"jsonParsed","commitment":"confirmed"}])
-            # Sign only after the unsigned message has passed all local guards.
+            # Verify account ownership and canonical ATAs before signing or submission.
+            before_values = before.get("value") if isinstance(before, dict) else None
+            if not isinstance(before_values, list) or len(before_values) != 2:
+                raise LocalValidatorError("local_validator_prestate_accounts_missing")
+            _token_account(before_values[0], mint=mint, owner=self.payer_pubkey)
+            _token_account(before_values[1], mint=quote_mint, owner=self.payer_pubkey)
+            _assert_associated_token_account(token_account, mint=mint, owner=self.payer_pubkey, token_program=before_values[0].get("owner", ""))
+            _assert_associated_token_account(quote_account, mint=quote_mint, owner=self.payer_pubkey, token_program=before_values[1].get("owner", ""))
+            # Sign only after the unsigned message and both account identities pass.
             unsigned = VersionedTransaction.from_bytes(raw)
             signed = VersionedTransaction(unsigned.message, [self._payer])
             signed_raw = bytes(signed)
@@ -242,14 +250,13 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             sim_value = sim.get("value", {}) if isinstance(sim, dict) else {}
             if sim_value.get("err") is not None:
                 raise LocalValidatorError("local_validator_signed_simulation_failed")
-            # Bind both accounts to the disposable payer before any local submission.
-            before_values = before.get("value") if isinstance(before, dict) else None
-            if not isinstance(before_values, list) or len(before_values) != 2:
-                raise LocalValidatorError("local_validator_prestate_accounts_missing")
-            _token_account(before_values[0], mint=mint, owner=self.payer_pubkey)
-            _token_account(before_values[1], mint=quote_mint, owner=self.payer_pubkey)
-            _assert_associated_token_account(token_account, mint=mint, owner=self.payer_pubkey, token_program=before_values[0].get("owner", ""))
-            _assert_associated_token_account(quote_account, mint=quote_mint, owner=self.payer_pubkey, token_program=before_values[1].get("owner", ""))
+            simulated_accounts = sim_value.get("accounts")
+            if not isinstance(simulated_accounts, list) or len(simulated_accounts) != 2:
+                raise LocalValidatorError("local_validator_simulation_accounts_missing")
+            validate_simulated_token_deltas(
+                before=before, simulated={"context": sim.get("context"), "value": simulated_accounts},
+                mint=mint, quote_mint=quote_mint, owner=self.payer_pubkey, leg=leg,
+                expected_input_raw=expected_input_raw, minimum_output_raw=minimum_output_raw)
             # A simulation is a preflight only. It never counts as a fill.
             sent = await self._rpc(session, "sendTransaction", [
                 encoded_signed, {"encoding":"base64","skipPreflight":False,
