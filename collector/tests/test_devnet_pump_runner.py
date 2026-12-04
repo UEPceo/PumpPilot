@@ -212,3 +212,35 @@ class DevnetPumpBroadcastGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["rebroadcasted"])
 
 
+
+
+
+class DevnetPumpTypedReceiptConformanceTests(unittest.TestCase):
+    def setUp(self):
+        self.digest="a"*64
+        self.signature="1"*64
+        self.simulation={"signature":self.signature,"signature_verified":True,
+                         "rpc_a":{"slot":100},"rpc_b":{"slot":101}}
+        self.receipt={"cluster":"devnet","message_digest":self.digest,
+                      "signature":self.signature,"accepted":True,"finalized":False}
+
+    def test_receipt_conforms_to_devnet_submission_contract(self):
+        validate_devnet_pump_submission_receipt(self.receipt,expected_message_digest=self.digest,
+            expected_signature=self.signature,simulation=self.simulation,devnet_permit_approved=True)
+
+    def test_rejects_digest_mismatch_and_premature_finality(self):
+        from collector.devnet_orca_execution import DevnetOrcaExecutionError
+        for receipt in (dict(self.receipt,message_digest="b"*64),dict(self.receipt,finalized=True)):
+            with self.assertRaises(DevnetOrcaExecutionError):
+                validate_devnet_pump_submission_receipt(receipt,expected_message_digest=self.digest,
+                    expected_signature=self.signature,simulation=self.simulation,devnet_permit_approved=True)
+
+    def test_rejects_unapproved_or_unverified_simulation(self):
+        from collector.devnet_orca_execution import DevnetOrcaExecutionError
+        with self.assertRaises(DevnetOrcaExecutionError):
+            validate_devnet_pump_submission_receipt(self.receipt,expected_message_digest=self.digest,
+                expected_signature=self.signature,simulation=self.simulation,devnet_permit_approved=False)
+        bad=dict(self.simulation,signature_verified=False)
+        with self.assertRaises(DevnetOrcaExecutionError):
+            validate_devnet_pump_submission_receipt(self.receipt,expected_message_digest=self.digest,
+                expected_signature=self.signature,simulation=bad,devnet_permit_approved=True)
