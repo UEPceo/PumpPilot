@@ -509,6 +509,14 @@ impl PaperBook {
             decision.research_mode
         };
 
+        // Controlled failure injection for the localnet acceptance script.
+        // This is inert for every other execution origin and is never enabled
+        // by the normal Compose PAPER runtime.
+        if buy_report.origin == crate::paper_execution_evidence::SimulationOrigin::LocalValidatorConfirmedExecution
+            && std::env::var("PAPER_P0_TEST_FAIL_AFTER_BUY_COMMIT").as_deref() == Ok("1") {
+            return Err("paper_p0_test_failpoint_after_buy_commit".into());
+        }
+
         let exit_request = PaperCloseRequest {
             idempotency_key: exit_key.clone(),
             position_id: idempotency_key.to_string(),
