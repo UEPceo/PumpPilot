@@ -1,0 +1,13 @@
+{
+  "venue": "pumpswap",
+  "buyback_fee_recipient_wallet": "5YxQFdt3Tr9zJLvkFccqXVUwhdTWJQc1fFg2YPbxvxeD",
+  "accounts": {
+    "pool": "GseMAnNDvntR5uFePZ51yZBXzNSn7GdFPkfHwfr6d77J",
+    "base_mint": "7LSsEoJGhLeZzGvDofTdNg7M3JttxQqGWNLo6vWMpump",
+    "quote_mint": "So11111111111111111111111111111111111111112",
+    "pool_base_token_account": "5jMpkf8N8L1T8Y9xvJg2jK7X7YV5o4Z7m7h7w4V8o9a",
+    "pool_quote_token_account": "43DV9b4yQ6Y8nJ2v5X3s7Q8t1K9m4P6w2R5c8D1e7F3",
+    "base_token_program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+    "quote_token_program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+  }
+}
