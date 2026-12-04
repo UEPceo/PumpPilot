@@ -20,7 +20,7 @@ from .devnet_orca_execution import (
     reconcile_dual_finalized_swaps, observe_signature_on_two_rpcs,
 )
 from .devnet_pump_journal import (
-    append_execution_event, load_execution, reserve_execution, transition_execution,
+    append_execution_event, load_execution, reserve_execution, transition_execution, validate_request,
 )
 
 
@@ -133,6 +133,7 @@ async def execute_devnet_pump_swap(
     confirm_devnet_execution: bool = False,
 ) -> dict[str, Any]:
     """Sign, dual-simulate, submit once only after two explicit gates, and reconcile."""
+    validate_request(request)
     _validate_plan(request, unsigned_plan)
     _validate_rpc_pair(rpc_a, rpc_b)
     reservation = await reserve_execution(conn, request)
