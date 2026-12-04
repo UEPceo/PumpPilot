@@ -173,6 +173,61 @@ fn incomplete_strategy_decision_json(missing: &[&'static str]) -> String {
     )
 }
 
+fn process_local_validator_roundtrips(
+    client: &PaperLedgerClient,
+    account_id: &str,
+    book: &mut PaperBook,
+    runtime: &mut AdaptiveNetEdgeRuntime,
+) -> Result<usize, String> {
+    let body = client.local_execution_evidence(200)
+        .map_err(|error| format!("local_execution_evidence_fetch:{error}"))?;
+    let round_trips = pumppilot_engine::paper_snapshot::parse_local_execution_evidence_page(&body)?;
+    let mut imported = 0usize;
+    for pair in round_trips {
+        let envelope = match decode_collector_strategy_input_json(
+            pair.strategy_input_envelope.as_bytes(), &pair.mint,
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("paper_runtime_local_roundtrip_strategy_envelope_rejected mint={} error={error:?}", pair.mint);
+                continue;
+            }
+        };
+        let build = match adapt_collector_strategy_input(envelope, &pair.mint, now_ms()) {
+            Ok(value) if value.missing_evidence.is_empty() => value,
+            Ok(value) => {
+                eprintln!("paper_runtime_local_roundtrip_missing_strategy_evidence mint={} missing={:?}",
+                    pair.mint, value.missing_evidence);
+                continue;
+            }
+            Err(error) => {
+                eprintln!("paper_runtime_local_roundtrip_strategy_input_rejected mint={} error={error:?}", pair.mint);
+                continue;
+            }
+        };
+        let regime = analyze_indicators(&build.input.candles)
+            .map(|analysis| analysis.regime as u8).unwrap_or(0);
+        let key = SetupKey { regime, setup: 0 };
+        let strategy_evidence = format!(
+            "{{\"decision_digest\":\"{}\",\"strategy_input_envelope\":{},\"buy_signature\":\"{}\",\"sell_signature\":\"{}\"}}",
+            pair.decision_digest, pair.strategy_input_envelope,
+            pair.buy_signature, pair.sell_signature,
+        );
+        match book.persist_validated_round_trip(
+            runtime, &build.input, key, client, account_id,
+            &pair.idempotency_key, &strategy_evidence, env!("CARGO_PKG_VERSION"),
+            &pair.round_trip,
+        ) {
+            Ok(_) => imported += 1,
+            Err(error) => {
+                eprintln!("paper_runtime_local_roundtrip_import_deferred mint={} id={} error={error}",
+                    pair.mint, pair.idempotency_key);
+            }
+        }
+    }
+    Ok(imported)
+}
+
 fn process_candidate_preselection(
     client: &PaperLedgerClient, account_id: &str, runtime: &AdaptiveNetEdgeRuntime,
 ) -> Result<usize, String> {
@@ -917,6 +972,14 @@ fn run() -> Result<(), String> {
         };
         if candidate_observations > 0 {
             println!("{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"candidate_preselection_observed\",\"count\":{},\"entry_authorized\":false}}", candidate_observations);
+        }
+        match process_local_validator_roundtrips(&client, &account_id, &mut book, &mut runtime) {
+            Ok(count) if count > 0 => println!(
+                "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"local_validator_roundtrips_imported\",\"count\":{},\"origin\":\"localnet_finalized_reconciled\"}}",
+                count
+            ),
+            Ok(_) => {},
+            Err(error) => eprintln!("paper_runtime_local_roundtrip_import_degraded={error}"),
         }
         let (directives, market_fetch_ms, position_processing_ms) =
             match persist_and_apply_market_directives(&client, &account_id, &mut book, &mut runtime, market_concurrency) {
