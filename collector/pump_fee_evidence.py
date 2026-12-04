@@ -137,7 +137,12 @@ async def fetch_dual_rpc_fee_evidence(
     elif kind == "pumpswap_global_config":
         decoded = decode_pumpswap_global_config(a.data, actual_owner=a.owner)
     else:
+        try:
         decoded = decode_token2022_transfer_fee_config(a.data, actual_owner=a.owner)
+    except Exception as exc:
+        if "extension_missing" not in str(exc):
+            raise
+        decoded = None  # valid Token-2022 mint without TransferFeeConfig: zero transfer tax
     import hashlib
     digest = hashlib.sha256(a.owner.encode() + b"\\0" + a.data).hexdigest()
     return DualRpcFeeEvidence(
