@@ -57,20 +57,44 @@ def _validate_rpc_pair(rpc_a: str, rpc_b: str) -> None:
         raise PumpFeeEvidenceError("independent_rpc_hosts_required")
 
 
+async def _post_rpc_json(session, url: str, headers: dict, body: dict, error_prefix: str):
+    """Bounded retry for transient provider throttling; never relax dual-RPC quorum."""
+    last_status = None
+    for attempt in range(3):
+        try:
+            async with session.post(url, headers=headers, json=body) as response:
+                if response.status == 200:
+                    return await response.json(content_type=None)
+                last_status = response.status
+                if response.status not in {429, 500, 502, 503, 504}:
+                    raise PumpFeeEvidenceError(f"{error_prefix}_http_{response.status}")
+                retry_after = response.headers.get("Retry-After", "")
+                try:
+                    delay = min(1.5, max(0.0, float(retry_after)))
+                except (TypeError, ValueError):
+                    delay = 0.25 * (attempt + 1)
+        except PumpFeeEvidenceError:
+            raise
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            if attempt == 2:
+                raise PumpFeeEvidenceError(f"{error_prefix}_transport_failed") from None
+            delay = 0.25 * (attempt + 1)
+        if attempt < 2:
+            await asyncio.sleep(delay)
+    raise PumpFeeEvidenceError(f"{error_prefix}_http_{last_status or 503}")
+
+
 async def _rpc_account(
     session: aiohttp.ClientSession, url: str, bearer: str, address: str
 ) -> RpcAccountEvidence:
     headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
     try:
-        async with session.post(
-            url,
-            headers=headers,
-            json={"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo",
-                  "params": [address, {"encoding": "base64", "commitment": "confirmed"}]},
-        ) as response:
-            if response.status != 200:
-                raise PumpFeeEvidenceError(f"rpc_http_{response.status}")
-            payload = await response.json(content_type=None)
+        payload = await _post_rpc_json(
+            session, url, headers,
+            {"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo",
+             "params": [address, {"encoding": "base64", "commitment": "confirmed"}]},
+            "rpc",
+        )
     except PumpFeeEvidenceError:
         raise
     except Exception:
@@ -177,13 +201,11 @@ async def fetch_dual_rpc_epoch(
     async def read(url: str, bearer: str) -> int:
         headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
         try:
-            async with session.post(
-                url, headers=headers,
-                json={"jsonrpc": "2.0", "id": 1, "method": "getEpochInfo", "params": []},
-            ) as response:
-                if response.status != 200:
-                    raise PumpFeeEvidenceError("rpc_epoch_http_error")
-                payload = await response.json(content_type=None)
+            payload = await _post_rpc_json(
+                session, url, headers,
+                {"jsonrpc": "2.0", "id": 1, "method": "getEpochInfo", "params": []},
+                "rpc_epoch",
+            )
         except PumpFeeEvidenceError:
             raise
         except Exception:
