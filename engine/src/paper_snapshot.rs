@@ -149,6 +149,157 @@ fn number(map: &HashMap<String, Value>, key: &str) -> Result<f64, String> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct LocalExecutionRoundTrip {
+    pub idempotency_key: String,
+    pub mint: String,
+    pub decision_digest: String,
+    pub strategy_input_envelope: String,
+    pub round_trip: crate::paper_execution_evidence::ValidatedRoundTrip,
+}
+
+fn exact_unsigned<T: std::str::FromStr>(map: &HashMap<String, Value>, key: &str) -> Result<T, String> {
+    let raw = match field(map, key)? {
+        Value::String(value) | Value::Number(value) => value,
+        _ => return Err(format!("local_execution_invalid_integer:{key}")),
+    };
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("local_execution_invalid_integer:{key}"));
+    }
+    raw.parse::<T>().map_err(|_| format!("local_execution_integer_out_of_range:{key}"))
+}
+
+fn local_execution_report(
+    wrapper: &HashMap<String, Value>,
+) -> Result<crate::paper_execution_evidence::ValidatedExecutionEvidence, String> {
+    use crate::paper_execution_evidence::{ExecutionEvidenceReport, ExecutionLeg, SimulationOrigin};
+    let evidence = object(field(wrapper, "final_evidence")?)?;
+    if string(wrapper, "status")? != "reconciled" {
+        return Err("local_execution_not_reconciled".into());
+    }
+    if string(wrapper, "signature")? != string(evidence, "transaction_signature")? {
+        return Err("local_execution_signature_mismatch".into());
+    }
+    if string(wrapper, "mint")? != string(evidence, "mint")?
+        || string(wrapper, "quote_mint")? != string(evidence, "quote_mint")?
+        || string(wrapper, "leg")? != string(evidence, "leg")? {
+        return Err("local_execution_identity_mismatch".into());
+    }
+    if string(evidence, "origin")? != "local_validator_confirmed_execution"
+        || string(evidence, "cluster")? != "localnet" {
+        return Err("local_execution_origin_not_localnet".into());
+    }
+    let leg = match string(evidence, "leg")?.as_str() {
+        "buy" => ExecutionLeg::Buy,
+        "sell" => ExecutionLeg::Sell,
+        _ => return Err("local_execution_leg_invalid".into()),
+    };
+    let report = ExecutionEvidenceReport {
+        origin: SimulationOrigin::LocalValidatorConfirmedExecution,
+        leg,
+        mint: string(evidence, "mint")?,
+        quote_mint: string(evidence, "quote_mint")?,
+        quote_decimals: exact_unsigned(evidence, "quote_decimals")?,
+        transaction_digest: string(evidence, "transaction_digest")?,
+        pre_state_digest: string(evidence, "pre_state_digest")?,
+        post_state_digest: string(evidence, "post_state_digest")?,
+        observed_slot: exact_unsigned(evidence, "slot")?,
+        simulated_slot: exact_unsigned(evidence, "simulation_slot")?,
+        blockhash_valid: boolean(evidence, "blockhash_valid")?,
+        transaction_built: boolean(evidence, "transaction_built")?,
+        simulation_succeeded: boolean(evidence, "simulation_succeeded")?,
+        exact_account_delta_verified: boolean(evidence, "exact_account_delta_verified")?,
+        input_amount_raw: exact_unsigned(evidence, "input_amount_raw")?,
+        output_amount_raw: exact_unsigned(evidence, "output_amount_raw")?,
+        token_decimals: exact_unsigned(evidence, "token_decimals")?,
+        token_program_verified: boolean(evidence, "token_program_verified")?,
+        network_fees_lamports: exact_unsigned(evidence, "network_fee_lamports")?,
+        priority_fees_lamports: exact_unsigned(evidence, "priority_fees_lamports")?,
+        rent_lamports: exact_unsigned(evidence, "rent_lamports")?,
+        jito_tip_lamports: exact_unsigned(evidence, "jito_tip_lamports")?,
+        protocol_fees_lamports: exact_unsigned(evidence, "protocol_fees_lamports")?,
+        creator_fees_lamports: exact_unsigned(evidence, "creator_fees_lamports")?,
+        lp_fees_lamports: exact_unsigned(evidence, "lp_fees_lamports")?,
+        block0_fees_lamports: exact_unsigned(evidence, "block0_fees_lamports")?,
+        transfer_fee_raw: exact_unsigned(evidence, "transfer_fee_raw")?,
+        quote_age_ms: exact_unsigned(evidence, "quote_age_ms")?,
+        max_quote_age_ms: exact_unsigned(evidence, "max_quote_age_ms")?,
+    };
+    report.validate().map_err(|error| format!("local_execution_evidence_invalid:{error}"))
+}
+
+pub fn parse_local_execution_evidence_page(input: &str) -> Result<Vec<LocalExecutionRoundTrip>, String> {
+    use crate::paper_execution_evidence::ValidatedRoundTrip;
+    let root = Parser::new(input).finish()?;
+    let root = object(&root)?;
+    if string(root, "source")? != "postgresql_reconciled_localnet_execution_journal"
+        || string(root, "cluster")? != "localnet" {
+        return Err("local_execution_journal_source_invalid".into());
+    }
+    #[derive(Default)]
+    struct Pair {
+        mint: Option<String>,
+        decision_digest: Option<String>,
+        strategy_input_envelope: Option<String>,
+        buy: Option<crate::paper_execution_evidence::ValidatedExecutionEvidence>,
+        sell: Option<crate::paper_execution_evidence::ValidatedExecutionEvidence>,
+    }
+    let mut pairs: HashMap<String, Pair> = HashMap::new();
+    for value in array(field(root, "items")?)? {
+        let row = object(value)?;
+        let key = string(row, "idempotency_key")?;
+        let (round_trip_id, leg) = if let Some(value) = key.strip_suffix(":buy") {
+            (value.to_string(), "buy")
+        } else if let Some(value) = key.strip_suffix(":sell") {
+            (value.to_string(), "sell")
+        } else {
+            return Err("local_execution_idempotency_key_suffix_invalid".into());
+        };
+        if round_trip_id.len() < 16 || round_trip_id.len() > 123 {
+            return Err("local_execution_round_trip_id_invalid".into());
+        }
+        let mint = string(row, "mint")?;
+        let digest = string(row, "decision_digest")?;
+        let strategy_input_envelope = string(row, "strategy_input_envelope")?;
+        if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || crate::paper_ledger_client::sha256_hex(strategy_input_envelope.as_bytes()) != digest {
+            return Err("local_execution_decision_digest_invalid".into());
+        }
+        let report = local_execution_report(row)?;
+        let pair = pairs.entry(round_trip_id).or_default();
+        if pair.mint.as_ref().map(|value| value != &mint).unwrap_or(false)
+            || pair.decision_digest.as_ref().map(|value| value != &digest).unwrap_or(false)
+            || pair.strategy_input_envelope.as_ref().map(|value| value != &strategy_input_envelope).unwrap_or(false) {
+            return Err("local_execution_round_trip_identity_conflict".into());
+        }
+        pair.mint = Some(mint);
+        pair.decision_digest = Some(digest);
+        pair.strategy_input_envelope = Some(strategy_input_envelope);
+        let target = if leg == "buy" { &mut pair.buy } else { &mut pair.sell };
+        if target.replace(report).is_some() {
+            return Err("local_execution_duplicate_round_trip_leg".into());
+        }
+    }
+    let mut result = Vec::new();
+    for (idempotency_key, pair) in pairs {
+        let (Some(buy), Some(sell), Some(mint), Some(decision_digest), Some(strategy_input_envelope)) =
+            (pair.buy, pair.sell, pair.mint, pair.decision_digest, pair.strategy_input_envelope) else {
+                continue;
+            };
+        if buy.report().mint != mint || sell.report().mint != mint
+            || buy.report().quote_mint != sell.report().quote_mint {
+            return Err("local_execution_round_trip_mint_or_quote_mismatch".into());
+        }
+        let round_trip = ValidatedRoundTrip::validate(buy, sell)
+            .map_err(|error| format!("local_execution_round_trip_invalid:{error}"))?;
+        result.push(LocalExecutionRoundTrip {
+            idempotency_key, mint, decision_digest, strategy_input_envelope, round_trip,
+        });
+    }
+    result.sort_by(|a,b| a.idempotency_key.cmp(&b.idempotency_key));
+    Ok(result)
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct PaperEdgeHistoryPage {
     pub outcomes: Vec<crate::edge_optimizer::ClosedTradeOutcome>,
     pub indicator_samples: Vec<crate::indicator_intelligence::IndicatorTrainingSample>,
