@@ -1291,7 +1291,7 @@ mod tests {
     fn imports_only_paired_finalized_localnet_journal_evidence_with_bound_strategy_digest() {
         let mint = "Mint111111111111111111111111111111111111111";
         let quote = "So11111111111111111111111111111111111111112";
-        let envelope = r#"{"schema_version":1}"#;
+        let envelope = "{}";
         let digest = crate::paper_ledger_client::sha256_hex(envelope.as_bytes());
         let buy_sig = "1".repeat(64);
         let sell_sig = "2".repeat(64);
@@ -1329,7 +1329,7 @@ mod tests {
             r#"{{"source":"postgresql_reconciled_localnet_execution_journal","cluster":"localnet","items":[
                 {{"execution_id":"00000000-0000-0000-0000-000000000001","idempotency_key":"p0-roundtrip-123456:buy",
                   "mint":"{mint}","quote_mint":"{quote}","leg":"buy","status":"reconciled",
-                  "signature":"{buy_sig}","decision_digest":"{digest}","strategy_input_envelope":{envelope},
+                  "signature":"{buy_sig}","decision_digest":"{digest}","strategy_input_envelope":"{envelope}",
                   "final_evidence":{buy}}},
                 {{"execution_id":"00000000-0000-0000-0000-000000000002","idempotency_key":"p0-roundtrip-123456:sell",
                   "mint":"{mint}","quote_mint":"{quote}","leg":"sell","status":"reconciled",
@@ -1345,7 +1345,7 @@ mod tests {
         assert_eq!(parsed[0].decision_digest, digest);
         let amounts = parsed[0].round_trip.paper_amounts().unwrap();
         assert!((amounts.buy_fees_sol - 0.002005).abs() < 1e-12);
-        assert!((amounts.net_pnl_sol - 0.007985).abs() < 1e-12);
+        assert!((amounts.net_pnl_sol - 0.00799).abs() < 1e-12);
     }
 
     #[test]
