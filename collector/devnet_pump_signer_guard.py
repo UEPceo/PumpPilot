@@ -109,6 +109,8 @@ def validate_pump_devnet_transaction(
     leg: str,
     expected_pool_base_vault: str | None = None,
     expected_pool_quote_vault: str | None = None,
+    expected_base_token_program: str | None = None,
+    expected_quote_token_program: str | None = None,
 ) -> dict[str, Any]:
     """Validate one unsigned transaction with exactly one top-level swap instruction."""
     from solders.pubkey import Pubkey
@@ -172,8 +174,8 @@ def validate_pump_devnet_transaction(
             0: str(Pubkey.find_program_address([b"global"], Pubkey.from_string(PUMP_PROGRAM_ID))[0]),
             1: expected_mint, 2: expected_quote_mint,
             5: expected_curve_or_pool, 8: expected_wallet,
-            3: (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID),
-            4: (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID),
+            3: expected_base_token_program,
+            4: expected_quote_token_program,
             6: _ata(expected_curve_or_pool, expected_mint, keys[3]),
             7: _ata(expected_curve_or_pool, expected_quote_mint, keys[4]),
             9: _ata(expected_wallet, expected_mint, keys[3]),
@@ -205,8 +207,8 @@ def validate_pump_devnet_transaction(
             6: _ata(expected_wallet, expected_quote_mint, keys[10]),
             7: expected_pool_base_vault,
             8: expected_pool_quote_vault,
-            9: (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID),
-            10: (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID),
+            9: expected_base_token_program,
+            10: expected_quote_token_program,
             11: SYSTEM_PROGRAM_ID,
             12: _pda([b"user_volume_accumulator", bytes(Pubkey.from_string(expected_wallet))], PUMPSWAP_PROGRAM_ID),
             13: str(Pubkey.find_program_address(
@@ -221,6 +223,10 @@ def validate_pump_devnet_transaction(
         }
     if venue == "pumpswap" and (not expected_pool_base_vault or not expected_pool_quote_vault):
         raise PumpDevnetGuardError("pump_pool_vault_bindings_required")
+    if not expected_base_token_program or not expected_quote_token_program:
+        raise PumpDevnetGuardError("pump_token_program_bindings_required")
+    if expected_base_token_program not in (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID) or expected_quote_token_program not in (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID):
+        raise PumpDevnetGuardError("pump_token_program_bindings_invalid")
     if venue == "pump" and (expected_pool_base_vault is not None or expected_pool_quote_vault is not None):
         raise PumpDevnetGuardError("pump_curve_must_not_include_pool_vault_bindings")
     for index, value in expected.items():
