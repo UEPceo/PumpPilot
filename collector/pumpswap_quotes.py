@@ -56,6 +56,7 @@ class PumpSwapSnapshot:
     base_vault_digest: str
     quote_vault_digest: str
     mint_digest: str
+    fee_epoch: int
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,8 @@ class PumpSwapRoundTripQuote:
     fee_rates: PumpFeeRates
     costs_complete: bool
     all_in_net_pnl_raw: int | None
+    rent_deposit_raw: int | None
+    cash_required_extra_raw: int | None
 
 
 def _digest(owner: str, data: bytes) -> str:
@@ -173,6 +176,12 @@ async def fetch_pumpswap_snapshot(
         raise PumpSwapQuoteError("pumpswap_mint_provider_conflict")
     if mint_a.owner not in (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID):
         raise PumpSwapQuoteError("pumpswap_base_mint_program_unknown")
+    epoch_a, epoch_b = await asyncio.gather(
+        _read_epoch(session, rpc_a, bearer_a), _read_epoch(session, rpc_b, bearer_b),
+    )
+    if epoch_a != epoch_b:
+        raise PumpSwapQuoteError("pumpswap_epoch_provider_disagreement")
+    fee_epoch = epoch_a
     if mint_a.owner == TOKEN_PROGRAM_ID:
         if len(mint_a.data) != 82 or mint_a.data[45] != 1:
             raise PumpSwapQuoteError("pumpswap_spl_mint_layout_invalid")
@@ -228,7 +237,24 @@ async def fetch_pumpswap_snapshot(
         rates, _digest(fee_a.owner, fee_a.data), _digest(global_a.owner, global_a.data),
         _digest(pool_a.owner, pool_a.data), _digest(base_a.owner, base_a.data),
         _digest(quote_a.owner, quote_a.data), _digest(mint_a.owner, mint_a.data),
+        fee_epoch,
     )
+
+
+async def _read_epoch(session: aiohttp.ClientSession, url: str, bearer: str) -> int:
+    headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
+    async with session.post(
+        url, headers=headers,
+        json={"jsonrpc": "2.0", "id": 1, "method": "getEpochInfo", "params": []},
+    ) as response:
+        if response.status != 200:
+            raise PumpSwapQuoteError("pumpswap_epoch_rpc_http_error")
+        body = await response.json(content_type=None)
+    epoch = ((body.get("result") or {}).get("epoch")
+             if isinstance(body, dict) else None)
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+        raise PumpSwapQuoteError("pumpswap_epoch_rpc_response_invalid")
+    return epoch
 
 
 def _pda(seeds: list[bytes], program_id: str) -> str:
@@ -275,13 +301,13 @@ def quote_pumpswap_round_trip(
     buy_transfer = 0
     if snapshot.base_transfer_fee is not None:
         buy_transfer = calculate_transfer_fee(
-            buy_base_gross, snapshot.base_transfer_fee.for_epoch(0),
+            buy_base_gross, snapshot.base_transfer_fee.for_epoch(snapshot.fee_epoch),
         )
     base_received = buy_base_gross - buy_transfer
     sell_transfer = 0
     if snapshot.base_transfer_fee is not None:
         sell_transfer = calculate_transfer_fee(
-            base_received, snapshot.base_transfer_fee.for_epoch(0),
+            base_received, snapshot.base_transfer_fee.for_epoch(snapshot.fee_epoch),
         )
     pool_base_in = base_received - sell_transfer
     if pool_base_in <= 0 or pool_base_in >= base_reserve:
@@ -296,22 +322,27 @@ def quote_pumpswap_round_trip(
     sell_quote_net = sell_quote_gross - sell_total
     pnl = sell_quote_net - quote_input_raw
     trading_return = (pnl * 10_000) // quote_input_raw
-    costs = (buy_network_fee_raw, sell_network_fee_raw, buy_priority_fee_raw,
-             sell_priority_fee_raw, buy_rent_raw, sell_rent_raw,
-             buy_jito_tip_raw, sell_jito_tip_raw)
-    costs_complete = all(v is not None for v in costs)
-    if costs_complete:
-        if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in costs):
-            raise PumpSwapQuoteError("pumpswap_execution_cost_invalid")
-        all_in_pnl = pnl - sum(costs)
-    else:
-        all_in_pnl = None
+    execution_costs = (buy_network_fee_raw, sell_network_fee_raw, buy_priority_fee_raw,
+                       sell_priority_fee_raw, buy_jito_tip_raw, sell_jito_tip_raw)
+    rent_values = (buy_rent_raw, sell_rent_raw)
+    costs_complete = all(v is not None for v in execution_costs)
+    if costs_complete and any(isinstance(v, bool) or not isinstance(v, int) or v < 0
+                              for v in execution_costs):
+        raise PumpSwapQuoteError("pumpswap_execution_cost_invalid")
+    if any(v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < 0)
+           for v in rent_values):
+        raise PumpSwapQuoteError("pumpswap_rent_deposit_invalid")
+    all_in_pnl = pnl - sum(execution_costs) if costs_complete else None
+    rent_deposit = sum(v for v in rent_values if v is not None) if all(
+        v is not None for v in rent_values) else None
+    cash_required = (sum(execution_costs) + rent_deposit
+                     if costs_complete and rent_deposit is not None else None)
     return PumpSwapRoundTripQuote(
         quote_input_raw, buy_base_gross, buy_transfer, base_received,
         sell_transfer, pool_base_in, sell_quote_gross,
         buy_protocol, buy_lp, buy_creator, sell_protocol, sell_lp,
         sell_creator, sell_quote_net, pnl, trading_return, rates,
-        costs_complete, all_in_pnl,
+        costs_complete, all_in_pnl, rent_deposit, cash_required,
     )
 
 
