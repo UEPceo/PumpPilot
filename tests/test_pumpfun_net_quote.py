@@ -107,3 +107,23 @@ def test_price_impact_is_not_added_as_a_fee():
     # No extra cost is charged for price impact here: the gross output must already
     # reflect the route's reserve-based price impact and min-out bound.
     assert result.net_exit_proceeds_lamports == 118_185_000
+
+
+def test_dynamic_fee_tier_selection_uses_decoded_thresholds():
+    tiers = (
+        FeeTier(0, 95, 30, 0),
+        FeeTier(420_000_000_000, 5, 95, 20),
+        FeeTier(1_470_000_000_000, 5, 90, 20),
+    )
+    assert select_dynamic_fee_tier(tiers, 419_999_999_999) == tiers[0]
+    assert select_dynamic_fee_tier(tiers, 420_000_000_000) == tiers[1]
+    assert select_dynamic_fee_tier(tiers, 2_000_000_000_000) == tiers[2]
+
+
+def test_dynamic_fee_tier_rejects_bad_or_missing_account_schedule():
+    with pytest.raises(NetQuoteError, match="fee_tier_input_invalid"):
+        select_dynamic_fee_tier((), 100)
+    with pytest.raises(NetQuoteError, match="fee_tiers_not_strictly_increasing"):
+        select_dynamic_fee_tier((FeeTier(10, 1, 1, 1), FeeTier(10, 2, 2, 2)), 100)
+    with pytest.raises(NetQuoteError, match="fee_tier_rate_invalid"):
+        select_dynamic_fee_tier((FeeTier(0, 10_001, 0, 0),), 100)
