@@ -182,6 +182,136 @@ pub struct MarketContextSnapshot {
     pub graph_latest_event_age_ms: Option<u64>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct JupiterRoundTripQuote {
+    pub quote_id: u64,
+    pub mint: String,
+    pub age_ms: u64,
+    pub quote_size_lamports: u64,
+    pub buy_input_raw: u64,
+    pub buy_output_raw: u128,
+    pub sell_input_raw: u128,
+    pub sell_output_lamports: u64,
+    pub buy_router: String,
+    pub sell_router: String,
+    pub buy_price_impact_pct: f64,
+    pub sell_price_impact_pct: f64,
+    pub network_fees_complete: bool,
+    pub transfer_fee_complete: bool,
+    pub quote_only: bool,
+    pub transaction_built: bool,
+    pub simulated: bool,
+    pub execution_ready: bool,
+    pub indicative_only: bool,
+    pub token_decimals: Option<u8>,
+    pub token_decimals_verified: bool,
+    pub buy_signature_fee_lamports: Option<u64>,
+    pub buy_priority_fee_lamports: Option<u64>,
+    pub buy_rent_fee_lamports: Option<u64>,
+    pub sell_signature_fee_lamports: Option<u64>,
+    pub sell_priority_fee_lamports: Option<u64>,
+    pub sell_rent_fee_lamports: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JupiterPositionExitQuote {
+    pub mint: String,
+    pub token_amount_raw: u128,
+    pub token_decimals: u8,
+    pub out_amount_lamports: u64,
+    pub age_ms: u64,
+    pub price_impact_pct: f64,
+    pub signature_fee_lamports: u64,
+    pub priority_fee_lamports: u64,
+    pub rent_fee_lamports: u64,
+    pub network_fees_complete: bool,
+    pub transfer_fee_complete: bool,
+    pub quote_only: bool,
+    pub execution_ready: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JupiterRoundTripAssessment {
+    pub route_return_pct: f64,
+    pub stressed_net_return_pct: Option<f64>,
+    /// Live/executable entry readiness. Quote-only observations never satisfy this.
+    pub entry_eligible: bool,
+    /// Separate permission to model a PAPER fill from a fresh, cost-complete quote.
+    /// This does not claim a guaranteed fill or authorize signing/broadcast.
+    pub paper_simulation_eligible: bool,
+    pub reasons: Vec<&'static str>,
+}
+
+pub fn assess_jupiter_round_trip_quote(
+    quote: &JupiterRoundTripQuote,
+) -> Result<JupiterRoundTripAssessment, String> {
+    if quote.mint.len() < 32 || quote.mint.len() > 44
+        || quote.quote_size_lamports == 0
+        || quote.buy_input_raw != quote.quote_size_lamports
+        || quote.buy_output_raw == 0
+        || quote.sell_input_raw != quote.buy_output_raw
+        || quote.sell_output_lamports == 0
+        || quote.buy_router.trim().is_empty() || quote.sell_router.trim().is_empty()
+        || !quote.buy_price_impact_pct.is_finite()
+        || !quote.sell_price_impact_pct.is_finite()
+        || quote.buy_price_impact_pct.abs() > 100.0
+        || quote.sell_price_impact_pct.abs() > 100.0 {
+        return Err("invalid_jupiter_round_trip_quote".into());
+    }
+    let route_return_pct =
+        (quote.sell_output_lamports as f64 / quote.buy_input_raw as f64 - 1.0) * 100.0;
+    if !route_return_pct.is_finite() {
+        return Err("invalid_jupiter_round_trip_return".into());
+    }
+    let fees = [
+        quote.buy_signature_fee_lamports, quote.buy_priority_fee_lamports,
+        quote.buy_rent_fee_lamports, quote.sell_signature_fee_lamports,
+        quote.sell_priority_fee_lamports, quote.sell_rent_fee_lamports,
+    ];
+    let fees_complete = fees.iter().all(Option::is_some) && quote.network_fees_complete;
+    let mut reasons = Vec::new();
+    if quote.age_ms > 20_000 { reasons.push("quote_stale"); }
+    if !quote.token_decimals_verified || quote.token_decimals.is_none() {
+        reasons.push("token_decimals_unverified");
+    }
+    if !fees_complete { reasons.push("network_fees_incomplete"); }
+    if !quote.transfer_fee_complete { reasons.push("transfer_fee_incomplete"); }
+    if quote.quote_only { reasons.push("quote_is_indicative_only"); }
+    if !quote.transaction_built { reasons.push("transaction_not_built"); }
+    if !quote.simulated { reasons.push("transaction_not_simulated"); }
+    if !quote.execution_ready { reasons.push("execution_readiness_not_proven"); }
+    if quote.buy_price_impact_pct.abs() > 2.0 || quote.sell_price_impact_pct.abs() > 2.0 {
+        reasons.push("route_impact_exceeds_limit");
+    }
+    let stressed_net_return_pct = if fees_complete {
+        let fee_lamports: u128 = fees.iter().map(|value| value.unwrap() as u128).sum();
+        let fee_drag = fee_lamports as f64 / quote.buy_input_raw as f64 * 100.0;
+        Some(route_return_pct - fee_drag - 1.0
+            - quote.buy_price_impact_pct - quote.sell_price_impact_pct)
+    } else { None };
+    if stressed_net_return_pct.is_some_and(|value| value <= 0.0) {
+        reasons.push("stressed_net_edge_non_positive");
+    }
+    // This quote contract is observational. A separate, validated execution model
+    // is required before any quote may authorize a PAPER fill.
+    let paper_simulation_eligible =
+        quote.age_ms <= 20_000
+        && quote.token_decimals_verified
+        && quote.token_decimals.is_some()
+        && fees_complete
+        && quote.transfer_fee_complete
+        && quote.buy_price_impact_pct.abs() <= 2.0
+        && quote.sell_price_impact_pct.abs() <= 2.0
+        && stressed_net_return_pct.is_some_and(|value| value > 0.0);
+    // This quote contract is observational. A separate validated transaction model
+    // remains required before an executable entry may be authorized.
+    let entry_eligible = false;
+    Ok(JupiterRoundTripAssessment {
+        route_return_pct, stressed_net_return_pct, entry_eligible,
+        paper_simulation_eligible, reasons,
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct OhlcvHistory {
     pub pair_address: Option<String>,
@@ -308,6 +438,102 @@ fn required_u32(map: &HashMap<String, Value>, key: &str) -> Result<u32, String> 
         return Err(format!("invalid_market_context_integer:{key}"));
     }
     Ok(value as u32)
+}
+
+fn optional_u64(map: &HashMap<String, Value>, key: &str) -> Result<Option<u64>, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) | Some(Value::Number(raw)) =>
+            Ok(Some(raw.parse::<u64>().map_err(|_| format!("invalid_quote_integer:{key}"))?)),
+        _ => Err(format!("invalid_quote_integer_type:{key}")),
+    }
+}
+
+fn quote_leg<'a>(map: &'a HashMap<String, Value>, key: &str) -> Result<&'a HashMap<String, Value>, String> {
+    object(field(map, key)?)
+}
+
+pub fn parse_jupiter_round_trip_quote(input: &str) -> Result<JupiterRoundTripQuote, String> {
+    let root = Parser::new(input).finish()?;
+    let root = object(&root)?;
+    let buy = quote_leg(root, "buy")?;
+    let sell = quote_leg(root, "sell")?;
+    let decimals = optional_u64(root, "token_decimals")?
+        .map(|value| u8::try_from(value).map_err(|_| "invalid_token_decimals"))
+        .transpose()?;
+    let fees = |leg: &HashMap<String, Value>, key: &str| optional_u64(leg, key);
+    Ok(JupiterRoundTripQuote {
+        quote_id: number(root, "quote_id")? as u64,
+        mint: string(root, "mint")?,
+        age_ms: number(root, "age_ms")? as u64,
+        quote_size_lamports: optional_u64(root, "quote_size_lamports")?.ok_or("quote_size_missing")?,
+        buy_input_raw: optional_u64(buy, "in_amount")?.ok_or("buy_input_missing")?,
+        buy_output_raw: optional_u64(buy, "out_amount")?.map(u128::from).ok_or("buy_output_missing")?,
+        sell_input_raw: optional_u64(sell, "in_amount")?.map(u128::from).ok_or("sell_input_missing")?,
+        sell_output_lamports: optional_u64(sell, "out_amount")?.ok_or("sell_output_missing")?,
+        buy_router: string(buy, "router")?,
+        sell_router: string(sell, "router")?,
+        buy_price_impact_pct: number(buy, "price_impact_pct")?,
+        sell_price_impact_pct: number(sell, "price_impact_pct")?,
+        network_fees_complete: boolean(root, "network_fees_complete")?,
+        transfer_fee_complete: boolean(root, "transfer_fee_complete")?,
+        quote_only: boolean(root, "quote_only")?,
+        transaction_built: boolean(root, "transaction_built")?,
+        simulated: boolean(root, "simulated")?,
+        execution_ready: boolean(root, "execution_ready")?,
+        indicative_only: boolean(root, "indicative_only")?,
+        token_decimals: decimals,
+        token_decimals_verified: boolean(root, "token_decimals_verified")?,
+        buy_signature_fee_lamports: fees(buy, "signature_fee_lamports")?,
+        buy_priority_fee_lamports: fees(buy, "priority_fee_lamports")?,
+        buy_rent_fee_lamports: fees(buy, "rent_fee_lamports")?,
+        sell_signature_fee_lamports: fees(sell, "signature_fee_lamports")?,
+        sell_priority_fee_lamports: fees(sell, "priority_fee_lamports")?,
+        sell_rent_fee_lamports: fees(sell, "rent_fee_lamports")?,
+    })
+}
+
+pub fn parse_jupiter_position_exit_quote(input: &str) -> Result<JupiterPositionExitQuote, String> {
+    let root = Parser::new(input).finish()?;
+    let root = object(&root)?;
+    let sell = object(field(root, "sell")?)?;
+    let token_amount_raw = string(root, "token_amount_raw")?
+        .parse::<u128>().map_err(|_| "invalid_exit_token_amount")?;
+    let sell_input = string(sell, "in_amount")?
+        .parse::<u128>().map_err(|_| "invalid_exit_sell_input")?;
+    if token_amount_raw == 0 || sell_input != token_amount_raw {
+        return Err("exit_quote_quantity_mismatch".into());
+    }
+    let quote = JupiterPositionExitQuote {
+        mint: string(root, "mint")?,
+        token_amount_raw,
+        token_decimals: u8::try_from(number(root, "token_decimals")? as u64)
+            .map_err(|_| "invalid_exit_token_decimals")?,
+        out_amount_lamports: string(sell, "out_amount")?.parse::<u64>()
+            .map_err(|_| "invalid_exit_sell_output")?,
+        age_ms: number(root, "age_ms")? as u64,
+        price_impact_pct: number(sell, "price_impact_pct")?,
+        signature_fee_lamports: optional_u64(sell, "signature_fee_lamports")?
+            .ok_or("exit_signature_fee_missing")?,
+        priority_fee_lamports: optional_u64(sell, "priority_fee_lamports")?
+            .ok_or("exit_priority_fee_missing")?,
+        rent_fee_lamports: optional_u64(sell, "rent_fee_lamports")?
+            .ok_or("exit_rent_fee_missing")?,
+        network_fees_complete: boolean(root, "network_fees_complete")?,
+        transfer_fee_complete: boolean(root, "transfer_fee_complete")?,
+        quote_only: boolean(root, "quote_only")?,
+        execution_ready: boolean(root, "execution_ready")?,
+    };
+    if quote.mint.len() < 32 || quote.mint.len() > 44
+        || quote.out_amount_lamports == 0 || quote.age_ms > 3_000
+        || !quote.price_impact_pct.is_finite()
+        || quote.price_impact_pct < 0.0 || quote.price_impact_pct > 2.0
+        || !quote.network_fees_complete || !quote.transfer_fee_complete
+        || !quote.quote_only || quote.execution_ready
+        || quote.token_decimals > 18 {
+        return Err("position_exit_quote_not_eligible_for_paper_model".into());
+    }
+    Ok(quote)
 }
 
 pub fn parse_market_context(input: &str) -> Result<MarketContextSnapshot, String> {
@@ -566,6 +792,28 @@ mod tests {
     use super::*;
     const SNAPSHOT: &str = r#"{"account":{"account_mode":"validated","paused":false,"entries_frozen":true},"positions":[{"position_id":"p-1","mint":"mint-1","position_mode":"validated","status":"open","remaining_token_quantity":"1.25","remaining_cost_basis_sol":"0.2","realized_net_pnl_sol":"-0.01","requested_reduction_bps":2500,"exit_review_required":true}],"seen_idempotency_keys":["entry-1","exit-1"],"reconciliation":"passed","source":"postgresql_fill_ledger"}"#;
 
+    #[test]
+    fn parses_fresh_exact_quantity_paper_exit_quote_and_rejects_mismatch() {
+        let body = r#"{"mint":"So11111111111111111111111111111111111111112",
+            "token_amount_raw":"2000000000","token_decimals":9,
+            "token_decimals_verified":true,"transfer_fee_complete":true,
+            "age_ms":100,"network_fees_complete":true,"quote_only":true,
+            "transaction_built":false,"simulated":false,"execution_ready":false,
+            "indicative_only":true,
+            "sell":{"in_amount":"2000000000","out_amount":"102000000",
+                "router":"jupiter","price_impact_pct":0.2,
+                "signature_fee_lamports":5000,"priority_fee_lamports":1000,
+                "rent_fee_lamports":0}}"#;
+        let quote = parse_jupiter_position_exit_quote(body).unwrap();
+        assert_eq!(quote.token_amount_raw, 2_000_000_000);
+        assert_eq!(quote.out_amount_lamports, 102_000_000);
+        assert!(quote.transfer_fee_complete);
+        let mismatch = body.replace("\"in_amount\":\"2000000000\"", "\"in_amount\":\"1000000000\"");
+        assert!(parse_jupiter_position_exit_quote(&mismatch).is_err());
+        let incomplete_fees = body.replace("\"network_fees_complete\":true", "\"network_fees_complete\":false");
+        assert!(parse_jupiter_position_exit_quote(&incomplete_fees).is_err());
+    }
+
     #[test] fn parses_reconciled_snapshot_and_negative_pnl() {
         let s = parse_recovery_snapshot(SNAPSHOT).unwrap();
         assert_eq!(s.positions.len(), 1);
@@ -739,4 +987,84 @@ mod tests {
         assert!(parse_edge_history_page(&invalid).is_err());
     }
 
+
+    #[test]
+    fn parses_quote_only_round_trip_and_keeps_entry_gate_closed() {
+        let body = r#"{"quote_id":7,"mint":"So11111111111111111111111111111111111111112",
+            "age_ms":1000,"quote_size_lamports":"100000000",
+            "buy":{"in_amount":"100000000","out_amount":"2000000000","router":"jupiter",
+                "price_impact_pct":"0.2","signature_fee_lamports":5000,
+                "priority_fee_lamports":1000,"rent_fee_lamports":0},
+            "sell":{"in_amount":"2000000000","out_amount":"102000000","router":"jupiter",
+                "price_impact_pct":"0.3","signature_fee_lamports":5000,
+                "priority_fee_lamports":1000,"rent_fee_lamports":0},
+            "quote_only":true,"transaction_built":false,"simulated":false,
+            "network_fees_complete":true,"transfer_fee_complete":false,
+            "execution_ready":false,"indicative_only":true,
+            "token_decimals":9,"token_decimals_verified":true}"#;
+        let quote = parse_jupiter_round_trip_quote(body).unwrap();
+        assert_eq!(quote.buy_output_raw, 2_000_000_000);
+        assert_eq!(quote.sell_input_raw, 2_000_000_000);
+        let assessment = assess_jupiter_round_trip_quote(&quote).unwrap();
+        assert!((assessment.route_return_pct - 2.0).abs() < 1e-9);
+        assert!(assessment.stressed_net_return_pct.is_some_and(|value| value > 0.0));
+        assert!(!assessment.entry_eligible);
+        assert!(!assessment.paper_simulation_eligible);
+        assert!(assessment.reasons.contains(&"quote_is_indicative_only"));
+        assert!(assessment.reasons.contains(&"transfer_fee_incomplete"));
+    }
+
+    #[test]
+    fn complete_quote_only_evidence_can_support_paper_simulation_but_not_live_entry() {
+        let body = r#"{"quote_id":8,"mint":"So11111111111111111111111111111111111111112",
+            "age_ms":1000,"quote_size_lamports":"100000000",
+            "buy":{"in_amount":"100000000","out_amount":"2000000000","router":"jupiter",
+                "price_impact_pct":"0.2","signature_fee_lamports":5000,
+                "priority_fee_lamports":1000,"rent_fee_lamports":0},
+            "sell":{"in_amount":"2000000000","out_amount":"102000000","router":"jupiter",
+                "price_impact_pct":"0.3","signature_fee_lamports":5000,
+                "priority_fee_lamports":1000,"rent_fee_lamports":0},
+            "quote_only":true,"transaction_built":false,"simulated":false,
+            "network_fees_complete":true,"transfer_fee_complete":true,
+            "execution_ready":false,"indicative_only":true,
+            "token_decimals":9,"token_decimals_verified":true}"#;
+        let quote = parse_jupiter_round_trip_quote(body).unwrap();
+        let assessment = assess_jupiter_round_trip_quote(&quote).unwrap();
+        assert!(assessment.paper_simulation_eligible);
+        assert!(!assessment.entry_eligible);
+    }
+
+    #[test]
+    fn rejects_large_negative_price_impact_for_paper_simulation() {
+        let body = r#"{"quote_id":8,"mint":"So11111111111111111111111111111111111111112",
+            "age_ms":1000,"quote_size_lamports":"100000000",
+            "buy":{"in_amount":"100000000","out_amount":"2000000000","router":"jupiter",
+                "price_impact_pct":"-2.5","signature_fee_lamports":5000,
+                "priority_fee_lamports":1000,"rent_fee_lamports":0},
+            "sell":{"in_amount":"2000000000","out_amount":"102000000","router":"jupiter",
+                "price_impact_pct":"0.3","signature_fee_lamports":5000,
+                "priority_fee_lamports":1000,"rent_fee_lamports":0},
+            "quote_only":true,"transaction_built":false,"simulated":false,
+            "network_fees_complete":true,"transfer_fee_complete":true,
+            "execution_ready":false,"indicative_only":true,
+            "token_decimals":9,"token_decimals_verified":true}"#;
+        let quote = parse_jupiter_round_trip_quote(body).unwrap();
+        let assessment = assess_jupiter_round_trip_quote(&quote).unwrap();
+        assert!(!assessment.paper_simulation_eligible);
+        assert!(assessment.reasons.contains(&"route_impact_exceeds_limit"));
+    }
+
+    #[test]
+    fn rejects_quote_round_trip_quantity_mismatch_and_unverified_decimals() {
+        let body = r#"{"quote_id":7,"mint":"So11111111111111111111111111111111111111112",
+            "age_ms":1000,"quote_size_lamports":"100000000",
+            "buy":{"in_amount":"100000000","out_amount":"2000000000","router":"jupiter","price_impact_pct":"0.2"},
+            "sell":{"in_amount":"1999999999","out_amount":"102000000","router":"jupiter","price_impact_pct":"0.3"},
+            "quote_only":true,"transaction_built":false,"simulated":false,
+            "network_fees_complete":false,"transfer_fee_complete":false,
+            "execution_ready":false,"indicative_only":true,
+            "token_decimals":null,"token_decimals_verified":false}"#;
+        let quote = parse_jupiter_round_trip_quote(body).unwrap();
+        assert!(assess_jupiter_round_trip_quote(&quote).is_err());
+    }
 }

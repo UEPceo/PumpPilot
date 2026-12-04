@@ -729,6 +729,53 @@ impl PaperBook {
         Ok(fill)
     }
 
+    /// Persist an adaptive partial reduction before publishing the new local position.
+    /// The caller must supply a fresh exact-quantity sell quote and explicit modeled costs.
+    pub fn execute_requested_reduction_persisted(
+        &mut self,
+        client: &PaperLedgerClient,
+        account_id: &str,
+        idempotency_key: String,
+        position_id: &str,
+        exit_quote_price: f64,
+        quote_age_ms: u64,
+        fee_fraction: f64,
+        slippage_fraction: f64,
+    ) -> Result<PaperFill, String> {
+        if let Some((prior_position, fill)) = self.adaptive_reductions.get(&idempotency_key) {
+            return if prior_position == position_id {
+                Ok(fill.clone())
+            } else {
+                Err("idempotency_key_conflict".into())
+            };
+        }
+        let basis_points = self.positions.get(position_id)
+            .ok_or("position_not_found")?.requested_reduction_bps;
+        if basis_points == 0 { return Err("no_reduction_requested".into()); }
+        let request = PaperCloseRequest {
+            idempotency_key: idempotency_key.clone(),
+            position_id: position_id.to_string(),
+            exit_reason: Some(PaperExitReason::RiskLimit),
+            exit_quote_price, quote_age_ms, quote_fresh: true,
+            close_fraction: basis_points as f64 / 10_000.0,
+            fee_fraction, slippage_fraction,
+        };
+        let mut candidate = self.clone();
+        let fill = candidate.close(request.clone()).map_err(str::to_string)?;
+        if let Some(position) = candidate.positions.get_mut(position_id) {
+            position.requested_reduction_bps = 0;
+        }
+        let position = candidate.positions.get(position_id)
+            .cloned().ok_or("paper_position_missing")?;
+        client.record_exit(account_id, &request, &fill, &position)
+            .map_err(|error| error.to_string())?;
+        candidate.adaptive_reductions.insert(
+            idempotency_key, (position_id.to_string(), fill.clone())
+        );
+        *self = candidate;
+        Ok(fill)
+    }
+
     pub fn close(&mut self, request: PaperCloseRequest) -> Result<PaperFill, &'static str> {
         if self.recovered_idempotency_keys.contains(&request.idempotency_key) {
             return Err("recovered_idempotency_key_requires_ledger_replay");
