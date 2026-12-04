@@ -332,6 +332,13 @@ impl PaperBook {
         if let Some(position) = remote_book.positions.get(idempotency_key) {
             self.positions.insert(idempotency_key.to_string(), position.clone());
         }
+        if let Some(request) = remote_book.open_requests.get(idempotency_key) {
+            self.open_requests.insert(idempotency_key.to_string(), request.clone());
+        }
+        let exit_key = format!("{idempotency_key}:sell");
+        if let Some(request) = remote_book.close_requests.get(&exit_key) {
+            self.close_requests.insert(exit_key.clone(), request.clone());
+        }
 
         let amounts = round_trip.paper_amounts().map_err(|error| error.to_string())?;
         let buy_report = round_trip.buy().report();
@@ -349,7 +356,6 @@ impl PaperBook {
             return Err("validated_round_trip_amount_or_freshness_mismatch".into());
         }
 
-        let exit_key = format!("{idempotency_key}:sell");
         let entry_already_persisted = self.recovered_idempotency_keys.contains(idempotency_key)
             || self.positions.contains_key(idempotency_key);
         let exit_already_persisted = self.recovered_idempotency_keys.contains(&exit_key);
