@@ -242,6 +242,10 @@ def token_2022_transfer_fee_raw(
     evidence: DualRpcFeeEvidence, *, amount_raw: int, epoch: int
 ) -> int:
     token_ev = _require_evidence(evidence, "token_2022_mint")
+    if isinstance(amount_raw, bool) or not isinstance(amount_raw, int) or amount_raw < 0:
+        raise PumpFeeIntegrationError("transfer_amount_invalid")
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+        raise PumpFeeIntegrationError("token_2022_epoch_invalid")
     if token_ev.decoded is None:
         return 0
     if not isinstance(token_ev.decoded, Token2022TransferFeeConfig):
