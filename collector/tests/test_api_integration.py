@@ -110,7 +110,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "idempotency_key": "devnet-pump-journal-test-0001",
             "cluster": "devnet", "venue": "pump", "leg": "buy",
             "wallet": WALLET,
-            "market_address": "33333333333333333333333333333333",
+            "market_address": PROGRAM,
             "mint": MINT,
             "quote_mint": "So11111111111111111111111111111111111111112",
             "input_amount_raw": "1000000", "minimum_output_raw": "900000",
