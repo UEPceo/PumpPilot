@@ -226,3 +226,24 @@ async def append_execution_event(
         if row["signature"] != signature or row["slot"] != slot or stored_payload != payload:
             raise DevnetOrcaJournalConflict("devnet_orca_event_idempotency_conflict")
         return True
+
+
+async def load_execution(conn, execution_id: UUID) -> dict[str, Any] | None:
+    row = await conn.fetchrow(
+        """SELECT execution_id,idempotency_key,cluster,wallet,pool,input_mint,output_mint,
+                  input_amount_raw,minimum_output_raw,status,signature,
+                  unsigned_transaction_sha256,signed_transaction_sha256,
+                  request_evidence,final_evidence,failure_code
+           FROM devnet_orca_executions WHERE execution_id=$1""",
+        execution_id,
+    )
+    if row is None:
+        return None
+    result = dict(row)
+    for key in ("request_evidence", "final_evidence"):
+        if isinstance(result.get(key), str):
+            result[key] = json.loads(result[key])
+    result["execution_id"] = str(result["execution_id"])
+    result["input_amount_raw"] = str(result["input_amount_raw"])
+    result["minimum_output_raw"] = str(result["minimum_output_raw"])
+    return result
