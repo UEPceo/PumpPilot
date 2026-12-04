@@ -19,7 +19,8 @@ from collector.worker import persist_decoded_event
 from collector.pumpswap_quotes import persist_pumpswap_quote, quote_pumpswap_round_trip
 from collector.pumpfun_net_quote import PumpFeeRates
 from collector.devnet_pump_journal import (
-    append_execution_event, load_execution, reserve_execution, transition_execution,
+    append_execution_event, bind_unsigned_plan, load_execution, reserve_execution,
+    transition_execution,
 )
 
 
@@ -118,6 +119,10 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         async with self.pool.acquire() as conn:
             reserved = await reserve_execution(conn, request)
             self.assertEqual(reserved["status"], "planned")
+            await bind_unsigned_plan(conn, execution_id, "a" * 64)
+            await bind_unsigned_plan(conn, execution_id, "a" * 64)
+            with self.assertRaises(Exception):
+                await bind_unsigned_plan(conn, execution_id, "c" * 64)
             await transition_execution(
                 conn, execution_id, "planned", "signed",
                 signature="devnet-pump-signature-test",
