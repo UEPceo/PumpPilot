@@ -37,6 +37,8 @@ pub struct ExecutionEvidenceReport {
     pub priority_fees_lamports: u64,
     pub rent_lamports: u64,
     pub transfer_fees_lamports: u64,
+    /// Token-denominated transfer fee; kept separate from lamport network fees.
+    pub transfer_fee_amount_raw: u128,
     pub quote_age_ms: u64,
     pub max_quote_age_ms: u64,
 }
@@ -169,6 +171,7 @@ mod tests {
             priority_fees_lamports: 1_000,
             rent_lamports: 0,
             transfer_fees_lamports: 0,
+            transfer_fee_amount_raw: 0,
             quote_age_ms: 100,
             max_quote_age_ms: 2_000,
         }
