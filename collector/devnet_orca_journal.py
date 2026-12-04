@@ -5,6 +5,7 @@ It stores public transaction evidence only; never credentials or private key mat
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from typing import Any
@@ -186,19 +187,25 @@ async def append_execution_event(
     validate_event(event_type, provider, payload)
     if slot is not None and (isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0):
         raise ValueError("devnet_orca_event_slot_invalid")
-    serialized = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    serialized = json.dumps(payload, separators=(",", ":"), ensure_ascii=False, sort_keys=True)
+    identity = json.dumps(
+        {"event_type": event_type, "provider": provider, "signature": signature,
+         "slot": slot, "payload": payload},
+        separators=(",", ":"), ensure_ascii=False, sort_keys=True,
+    )
+    event_hash = hashlib.sha256(identity.encode("utf-8")).hexdigest()
     async with conn.transaction():
         await conn.execute(
             """INSERT INTO devnet_orca_execution_events
-               (execution_id,event_type,provider,signature,slot,payload)
-               VALUES($1,$2,$3,$4,$5,$6::jsonb)
-               ON CONFLICT (execution_id,event_type,provider) DO NOTHING""",
-            execution_id, event_type, provider, signature, slot, serialized,
+               (execution_id,event_hash,event_type,provider,signature,slot,payload)
+               VALUES($1,$2,$3,$4,$5,$6,$7::jsonb)
+               ON CONFLICT (execution_id,event_hash) DO NOTHING""",
+            execution_id, event_hash, event_type, provider, signature, slot, serialized,
         )
         row = await conn.fetchrow(
             """SELECT signature,slot,payload FROM devnet_orca_execution_events
-               WHERE execution_id=$1 AND event_type=$2 AND provider=$3""",
-            execution_id, event_type, provider,
+               WHERE execution_id=$1 AND event_hash=$2""",
+            execution_id, event_hash,
         )
         if row is None:
             raise DevnetOrcaJournalConflict("devnet_orca_event_append_missing")
