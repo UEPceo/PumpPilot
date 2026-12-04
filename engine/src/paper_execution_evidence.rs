@@ -36,6 +36,7 @@ pub struct ExecutionEvidenceReport {
     pub network_fees_lamports: u64,
     pub priority_fees_lamports: u64,
     pub rent_lamports: u64,
+    pub jito_tip_lamports: u64,
     pub protocol_fees_lamports: u64,
     pub creator_fees_lamports: u64,
     pub lp_fees_lamports: u64,
@@ -126,6 +127,7 @@ impl ExecutionEvidenceReport {
         }
         self.network_fees_lamports.checked_add(self.priority_fees_lamports)
             .and_then(|v| v.checked_add(self.rent_lamports))
+            .and_then(|v| v.checked_add(self.jito_tip_lamports))
             .and_then(|v| v.checked_add(self.protocol_fees_lamports))
             .and_then(|v| v.checked_add(self.creator_fees_lamports))
             .and_then(|v| v.checked_add(self.lp_fees_lamports))
@@ -237,6 +239,7 @@ mod tests {
             network_fees_lamports: 5_000,
             priority_fees_lamports: 1_000,
             rent_lamports: 0,
+            jito_tip_lamports: 0,
             protocol_fees_lamports: 0,
             creator_fees_lamports: 0,
             lp_fees_lamports: 0,
