@@ -18,6 +18,9 @@ from collector.auth import hash_secret, internal_request_signature
 from collector.worker import persist_decoded_event
 from collector.pumpswap_quotes import persist_pumpswap_quote, quote_pumpswap_round_trip
 from collector.pumpfun_net_quote import PumpFeeRates
+from collector.devnet_pump_journal import (
+    append_execution_event, load_execution, reserve_execution, transition_execution,
+)
 
 
 DATABASE_URL = os.getenv("DATABASE_URL")
@@ -98,6 +101,53 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(candidate["pumpfun_pumpswap_quote"]["quote"]["trading_net_pnl_raw"], "-4000000")
         self.assertFalse(candidate["pumpfun_pumpswap_quote"]["execution_ready"])
         self.assertFalse(candidate["entry_authorized"])
+
+    async def test_devnet_pump_journal_resumes_signed_plan_and_never_mutates_events(self):
+        execution_id = uuid.uuid4()
+        request = {
+            "execution_id": str(execution_id),
+            "idempotency_key": "devnet-pump-journal-test-0001",
+            "cluster": "devnet", "venue": "pump", "leg": "buy",
+            "wallet": WALLET,
+            "market_address": "33333333333333333333333333333333",
+            "mint": MINT,
+            "quote_mint": "So11111111111111111111111111111111111111112",
+            "input_amount_raw": "1000000", "minimum_output_raw": "900000",
+            "request_evidence": {"source": "integration-test"},
+        }
+        async with self.pool.acquire() as conn:
+            reserved = await reserve_execution(conn, request)
+            self.assertEqual(reserved["status"], "planned")
+            await transition_execution(
+                conn, execution_id, "planned", "signed",
+                signature="devnet-pump-signature-test",
+                unsigned_hash="a" * 64, signed_hash="b" * 64,
+                signed_transaction_b64="AA==",
+            )
+            await append_execution_event(
+                conn, execution_id, "turnkey_signed", "turnkey",
+                {"signed_hash": "b" * 64, "broadcasted": False},
+                signature="devnet-pump-signature-test",
+            )
+            await transition_execution(conn, execution_id, "signed", "simulated")
+            await transition_execution(conn, execution_id, "simulated", "broadcast")
+            await append_execution_event(
+                conn, execution_id, "broadcast_attempted", "runner",
+                {"retry_forbidden": True}, signature="devnet-pump-signature-test",
+            )
+            stored = await load_execution(conn, execution_id)
+            self.assertEqual(stored["status"], "broadcast")
+            self.assertEqual(stored["signed_transaction_base64"], "AA==")
+            replay = await reserve_execution(conn, request)
+            self.assertEqual(replay["status"], "broadcast")
+            self.assertTrue(replay["idempotent_replay"])
+            with self.assertRaises(ValueError):
+                await transition_execution(conn, execution_id, "broadcast", "simulated")
+            with self.assertRaises(asyncpg.PostgresError):
+                await conn.execute(
+                    "UPDATE devnet_pump_execution_events SET payload='{}'::jsonb WHERE execution_id=$1",
+                    execution_id,
+                )
 
     async def test_devnet_pump_plan_route_is_disabled_by_default(self):
         path = "/internal/v1/devnet/pump/plan"
