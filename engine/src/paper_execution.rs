@@ -326,16 +326,17 @@ impl PaperBook {
         // Reconcile the durable ledger before any strategy gate. This is what
         // distinguishes a new BUY from a retry after a committed BUY/SELL whose
         // HTTP response or process-local state was lost.
+        let buy_key = format!("{idempotency_key}:buy");
+        let exit_key = format!("{idempotency_key}:sell");
         let remote_snapshot = client.recovery_snapshot(account_id).map_err(|error| error.to_string())?;
         let remote_book = Self::from_recovery(remote_snapshot).map_err(str::to_string)?;
         self.recovered_idempotency_keys.extend(remote_book.recovered_idempotency_keys.iter().cloned());
         if let Some(position) = remote_book.positions.get(idempotency_key) {
             self.positions.insert(idempotency_key.to_string(), position.clone());
         }
-        if let Some(request) = remote_book.open_requests.get(idempotency_key) {
-            self.open_requests.insert(idempotency_key.to_string(), request.clone());
+        if let Some(request) = remote_book.open_requests.get(&buy_key) {
+            self.open_requests.insert(buy_key.clone(), request.clone());
         }
-        let exit_key = format!("{idempotency_key}:sell");
         if let Some(request) = remote_book.close_requests.get(&exit_key) {
             self.close_requests.insert(exit_key.clone(), request.clone());
         }
@@ -356,7 +357,7 @@ impl PaperBook {
             return Err("validated_round_trip_amount_or_freshness_mismatch".into());
         }
 
-        let entry_already_persisted = self.recovered_idempotency_keys.contains(idempotency_key)
+        let entry_already_persisted = self.recovered_idempotency_keys.contains(&buy_key)
             || self.positions.contains_key(idempotency_key);
         let exit_already_persisted = self.recovered_idempotency_keys.contains(&exit_key);
         if exit_already_persisted && !entry_already_persisted {
@@ -375,7 +376,7 @@ impl PaperBook {
         }
 
         let entry_fill = PaperFill {
-            idempotency_key: idempotency_key.to_string(),
+            idempotency_key: buy_key.clone(),
             position_id: idempotency_key.to_string(),
             side: PaperSide::Buy,
             filled_size_sol: amounts.buy_input_sol,
