@@ -257,3 +257,25 @@ Esta sección prevalece sobre las notas históricas contradictorias anteriores. 
 5. P2 — Android control plane y operación VPS tras completar autenticación, alertas, observabilidad y runbooks.
 
 **Gate vigente:** PAPER solo para investigación y pruebas fail-closed. No declarar PAPER autónomo end-to-end ni LIVE operativo. No firmar, financiar, construir ni difundir transacciones mainnet.
+
+
+## End-to-end proof status — 4 December 2026
+
+### Proven in CI
+- [x] StrategyInput builder and collector adapter fail closed when the closed-trade strategy cohort is absent; the regression asserts WATCH and zero position size.
+- [x] Authenticated collector PAPER API entry, same-key idempotent retry, reconciled snapshot, exit, closed-position scoring and final snapshot.
+- [x] PostgreSQL ledger recovery after a fresh connection pool: partial fill/exit quantities, cost basis, realized PnL and idempotency keys survive; subsequent exit closes the recovered position.
+- [x] Recovery rejects a position snapshot that diverges from immutable fill history.
+- [x] Closed-trade net outcome is derived from reconciled ledger fills, deduplicated by position ID, and exposed through authenticated adaptive edge history.
+- [x] Runtime integration regression checks the entry -> idempotent retry -> exit -> closed trade score -> adaptive edge-history round trip.
+
+### Still required before claiming a demonstrated daemon-level PAPER loop
+- [ ] Run the Rust paper_runtime_daemon against a dedicated staging collector/PostgreSQL stack with two separately provisioned independent Solana providers.
+- [ ] Capture one candidate's complete field-level provenance from raw provider notifications through StrategyInput; assert the same mint, provider identities, slots, quote IDs and timestamps at each boundary.
+- [ ] Prove the daemon itself creates a quote-only simulated entry using the typed StrategyInput, on-chain quorum, learner and persisted ledger; the API tests above do not prove this worker path with live provider data.
+- [ ] Terminate the Rust daemon with an open/partially exited PAPER position, restart it, and verify exact position/fill/idempotency/learner restoration against PostgreSQL.
+- [ ] Implement and test quote-backed PAPER exit fills; current adaptive position management persists directives but does not execute simulated exits in the daemon.
+- [ ] Inject provider 429/disconnect, slot gap, stale or conflicting evidence, quote expiry, API timeout, duplicate candidate, process crash and database restart. Every fault must freeze entries and preserve ledger invariants.
+- [ ] Export a reproducible staging trace and reconcile candidate -> decision -> quote -> simulated order/fill -> ledger -> closed outcome -> learner update -> next decision.
+
+**Safety boundary:** PAPER only. The Jupiter round-trip is quote evidence for a simulated fill, not a transaction execution guarantee. No signer, funded wallet, transaction submission or mainnet broadcast is permitted. No LIVE readiness claim until separately authorized, independently verified end-to-end testing exists.
