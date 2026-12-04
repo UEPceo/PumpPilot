@@ -100,7 +100,7 @@ class DevnetOrcaReconciliationTests(unittest.TestCase):
             }],
         }
         tx_a = _tx(meta, slot=123)
-        tx_b = _tx(meta, slot=123)
+        tx_b = _tx({**meta}, slot=123)
         result = reconcile_dual_finalized_swaps(
             tx_a, tx_b, expected_signature="signature-1", expected_wallet=WALLET,
             input_mint=WSOL, output_mint=TOKEN,
