@@ -4,10 +4,12 @@ import pytest
 
 from collector.pumpfun_net_quote import (
     FeeScheduleEvidence,
+    FeeTier,
     NetQuoteError,
     RoundTripAmounts,
     TokenProgram,
     calculate_net_round_trip,
+    select_dynamic_fee_tier,
 )
 
 
@@ -15,6 +17,8 @@ def fee_evidence(*, token_program=TokenProgram.LEGACY, complete=True, epoch=None
     return FeeScheduleEvidence(
         protocol_fee_bps=100,
         creator_fee_bps=50,
+        lp_fee_bps=0,
+        block0_fee_bps=0,
         token_program=token_program,
         token_transfer_fee_complete=complete,
         fee_epoch=epoch,
@@ -33,8 +37,12 @@ def amounts(**overrides):
         sell_token_input_raw=990_000,
         buy_protocol_fee_lamports=1_000_000,
         buy_creator_fee_lamports=500_000,
+        buy_lp_fee_lamports=0,
+        buy_block0_fee_lamports=0,
         sell_protocol_fee_lamports=1_200_000,
         sell_creator_fee_lamports=600_000,
+        sell_lp_fee_lamports=0,
+        sell_block0_fee_lamports=0,
         buy_network_fee_lamports=5_000,
         sell_network_fee_lamports=5_000,
         buy_priority_fee_lamports=10_000,
