@@ -33,8 +33,7 @@ ASSOCIATED_TOKEN_PROGRAM_ID = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
 PUMP_STATIC = {
     "global", "base_mint", "quote_mint", "base_token_program", "quote_token_program",
     "bonding_curve", "associated_base_bonding_curve", "associated_quote_bonding_curve",
-    "creator_vault", "fee_config", "associated_creator_vault", "system_program",
-    "event_authority", "program",
+    "fee_config", "buyback_fee_recipient", "system_program", "event_authority", "program",
 }
 PUMPSWAP_STATIC = {
     "pool", "global_config", "base_mint", "quote_mint", "pool_base_token_account",
