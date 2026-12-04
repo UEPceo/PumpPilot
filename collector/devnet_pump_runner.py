@@ -225,7 +225,9 @@ async def execute_devnet_pump_swap(conn, *, request:dict[str,Any], unsigned_plan
           expected_account_id=expected_account_id,expected_public_key=unsigned_plan["wallet"],
           expected_mint=unsigned_plan["mint"],expected_quote_mint=unsigned_plan["quote_mint"],
           expected_curve_or_pool=unsigned_plan["curve_or_pool"],expected_amount=unsigned_plan["amount_raw"],
-          expected_limit_amount=unsigned_plan["limit_amount_raw"],venue=unsigned_plan["venue"],leg=unsigned_plan["leg"])
+          expected_limit_amount=unsigned_plan["limit_amount_raw"],venue=unsigned_plan["venue"],leg=unsigned_plan["leg"],
+          expected_pool_base_vault=unsigned_plan.get("pool_base_vault"),
+          expected_pool_quote_vault=unsigned_plan.get("pool_quote_vault"))
         signed_b64=signed["signed_transaction"]
         signature=verify_signed_transaction_pair(unsigned_plan["unsigned_transaction_base64"],signed_b64,unsigned_plan["wallet"])
         unsigned_hash=_sha(unsigned_plan["unsigned_transaction_base64"]); signed_hash=_sha(signed_b64)
