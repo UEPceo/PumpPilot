@@ -126,6 +126,9 @@ impl BuiltTransaction {
             || self.last_valid_block_height == 0 {
             return Err(BackendError::TransactionNotBuilt);
         }
+        if crate::paper_ledger_client::sha256_hex(&self.serialized_transaction) != self.message_digest {
+            return Err(BackendError::DigestMismatch);
+        }
         if !self.required_signers.iter().any(|signer| signer == &intent.owner)
             || self.invoked_program_ids.iter().any(|program| !intent.expected_program_ids.contains(program))
             || intent.expected_program_ids.iter().any(|program| !self.invoked_program_ids.contains(program)) {
@@ -397,6 +400,9 @@ mod tests {
         let mut tx = transaction(&value);
         tx.invoked_program_ids = vec!["So11111111111111111111111111111111111111112".into()];
         assert_eq!(tx.validate_for(&value), Err(BackendError::InvalidIntent));
+        let mut tx = transaction(&value);
+        tx.serialized_transaction.push(0xff);
+        assert_eq!(tx.validate_for(&value), Err(BackendError::DigestMismatch));
     }
 
     #[test]
