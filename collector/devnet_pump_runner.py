@@ -43,6 +43,21 @@ def _account_evidence_entries(plan: dict[str, Any]) -> list[dict[str, str]]:
             or not isinstance(owner, str) or not 32 <= len(owner) <= 64
             or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
             raise ValueError("devnet_pump_account_evidence_invalid")
+        pump_program = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+        pumpswap_program = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+        fee_program = "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojZV"
+        token_programs = {"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                         "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"}
+        expected_owner = {
+            "mint": token_programs,
+            "curve_or_pool": {pump_program if plan.get("venue") == "pump" else pumpswap_program},
+            "global_or_global_config": {pump_program if plan.get("venue") == "pump" else pumpswap_program},
+            "fee_config": {fee_program},
+            "base_vault": token_programs,
+            "quote_vault": token_programs,
+        }[role]
+        if owner not in expected_owner:
+            raise ValueError("devnet_pump_account_expected_owner_invalid")
         entries.append({"role": role, "address": address, "owner": owner, "sha256": digest})
     by_role = {item["role"]: item["address"] for item in entries}
     if by_role["mint"] != plan.get("mint") or by_role["curve_or_pool"] != plan.get("curve_or_pool"):
@@ -156,6 +171,8 @@ async def execute_devnet_pump_swap(conn, *, request:dict[str,Any], unsigned_plan
         raise ValueError("devnet_pump_plan_request_mismatch")
     if request.get("cluster") != "devnet":
         raise ValueError("devnet_pump_cluster_must_be_devnet")
+    if not isinstance(request.get("request_evidence"), dict) or request["request_evidence"].get("account_evidence") != unsigned_plan["account_evidence"]:
+        raise ValueError("devnet_pump_journal_evidence_binding_mismatch")
     if unsigned_plan["venue"] not in {"pump", "pumpswap"} or unsigned_plan["leg"] not in {"buy", "sell"}:
         raise ValueError("devnet_pump_venue_or_leg_invalid")
     if str(unsigned_plan["amount_raw"]) != str(unsigned_plan["input_amount_raw"]):
