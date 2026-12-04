@@ -209,6 +209,10 @@ def launch_fixture(manifest_path: Path, ledger_path: Path, *, rpc_port: int = 88
     # A persistent ledger makes subsequent starts use the same cloned account snapshot.
     # --reset is opt-in and should only be used to create a fresh initial snapshot.
     source_proxy, source_thread, source_url = _start_source_proxy(source_rpc)
+    clone_accounts = list(accounts)
+    # Pump v3 graduation can CPI into PumpSwap to create the migrated pool.
+    if venue == "pump" and PUMPSWAP_GLOBAL_CONFIG not in clone_accounts:
+        clone_accounts.append(PUMPSWAP_GLOBAL_CONFIG)
     command = [
         binary, "--ledger", str(ledger_path), "--bind-address", "127.0.0.1",
         "--rpc-port", str(rpc_port), "--url", source_url,
@@ -216,7 +220,7 @@ def launch_fixture(manifest_path: Path, ledger_path: Path, *, rpc_port: int = 88
         "--clone-upgradeable-program", PUMPSWAP_PROGRAM_ID,
         "--clone-upgradeable-program", PUMP_FEE_PROGRAM_ID,
     ]
-    for address in accounts:
+    for address in clone_accounts:
         command.extend(["--clone", address])
     if fresh:
         command.append("--reset")
@@ -231,14 +235,14 @@ def launch_fixture(manifest_path: Path, ledger_path: Path, *, rpc_port: int = 88
                 raise RuntimeError(f"solana_test_validator_exited:{process.returncode}; inspect {log_path}")
             try:
                 _rpc(local_url, "getHealth")
-                for address in [PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID, PUMP_FEE_PROGRAM_ID, *accounts]:
+                for address in [PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID, PUMP_FEE_PROGRAM_ID, *clone_accounts]:
                     result = _rpc(local_url, "getAccountInfo", [address, {"encoding": "base64"}])
                     if result.get("value") is None:
                         raise RuntimeError(f"cloned_account_missing:{address}")
                 print(json.dumps({
                     "status": "ready", "cluster": "localnet", "venue": venue,
                     "rpc_url": local_url, "pid": process.pid,
-                    "cloned_account_count": len(accounts), "ledger_path": str(ledger_path),
+                    "cloned_account_count": len(clone_accounts), "ledger_path": str(ledger_path),
                     "source_rpc_used_for_clone_only": True,
                     "source_rpc_url_hidden_from_validator_process_args": True,
                 }, sort_keys=True))
