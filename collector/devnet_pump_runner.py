@@ -1,0 +1,179 @@
+"""Pump/PumpSwap Devnet-only execution runner.
+
+Accepts a single exact unsigned swap plan. It validates the Pump IDL/account
+allowlist before Turnkey signing, dual-simulates, broadcasts at most once only
+after explicit operator confirmation plus server-side approval, then reconciles
+finalized metadata from two independent Devnet RPCs. It never writes PAPER fills.
+"""
+from __future__ import annotations
+import base64, hashlib, os, re
+from typing import Any
+from uuid import UUID
+import aiohttp
+from .devnet_orca_execution import (
+    DevnetOrcaExecutionError, _rpc, _validate_rpc_pair, _signature_status,
+    simulate_signed_on_two_rpcs, verify_signed_transaction_pair,
+    wait_finalized_on_two_rpcs, fetch_finalized_transaction_pair,
+    reconcile_dual_finalized_swaps, observe_signature_on_two_rpcs,
+)
+from .devnet_pump_journal import (
+    append_execution_event, reserve_execution, transition_execution, load_execution,
+)
+from .devnet_orca_execution import DEVNET_GENESIS_HASH
+
+def _sha(value: str) -> str:
+    return hashlib.sha256(base64.b64decode(value,validate=True)).hexdigest()
+
+def _failure(exc: Exception) -> str:
+    value=str(exc)
+    return value if 1 <= len(value) <= 96 and re.fullmatch(r"[a-z0-9_]+",value) else type(exc).__name__.lower()
+
+async def _broadcast_pump(session,rpc_a,rpc_b,signed_b64,signature,*,wallet,simulation,confirm):
+    from solders.transaction import VersionedTransaction
+    _validate_rpc_pair(rpc_a,rpc_b)
+    if simulation.get("signature") != signature or simulation.get("signature_verified") is not True:
+        raise DevnetOrcaExecutionError("devnet_pump_dual_simulation_required")
+    raw=base64.b64decode(signed_b64,validate=True); tx=VersionedTransaction.from_bytes(raw)
+    if str(tx.signatures[0]) != signature or str(tx.message.account_keys[0]) != wallet:
+        raise DevnetOrcaExecutionError("devnet_pump_signed_transaction_binding_mismatch")
+    blockhash=str(tx.message.recent_blockhash)
+    valid=await __import__("asyncio").gather(
+        _rpc(session,rpc_a,"isBlockhashValid",[blockhash,{"commitment":"confirmed"}]),
+        _rpc(session,rpc_b,"isBlockhashValid",[blockhash,{"commitment":"confirmed"}]))
+    if any(x.get("value") is not True for x in valid):
+        raise DevnetOrcaExecutionError("devnet_pump_blockhash_not_valid")
+    genesis=await __import__("asyncio").gather(_rpc(session,rpc_a,"getGenesisHash",[]),_rpc(session,rpc_b,"getGenesisHash",[]))
+    if genesis != [DEVNET_GENESIS_HASH,DEVNET_GENESIS_HASH]:
+        raise DevnetOrcaExecutionError("devnet_pump_genesis_mismatch")
+    if confirm is not True: raise DevnetOrcaExecutionError("devnet_pump_explicit_confirmation_required")
+    if os.getenv("PUMPPILOT_DEVNET_PUMP_BROADCAST_APPROVED","").strip().lower()!="true":
+        raise DevnetOrcaExecutionError("devnet_pump_broadcast_not_approved")
+    statuses=await __import__("asyncio").gather(_signature_status(session,rpc_a,signature),_signature_status(session,rpc_b,signature))
+    if any(x is not None for x in statuses):
+        return {"status":"already_submitted","signature":signature,"broadcasted_now":False}
+    try:
+        returned=await _rpc(session,rpc_a,"sendTransaction",[signed_b64,{"encoding":"base64","skipPreflight":False,"preflightCommitment":"confirmed","maxRetries":0}])
+    except Exception:
+        observed=await __import__("asyncio").gather(_signature_status(session,rpc_a,signature),_signature_status(session,rpc_b,signature))
+        if any(x is not None for x in observed):
+            return {"status":"submission_observed_after_transport_error","signature":signature,"broadcasted_now":False}
+        raise DevnetOrcaExecutionError("devnet_pump_broadcast_unknown_do_not_retry") from None
+    if returned != signature: raise DevnetOrcaExecutionError("devnet_pump_signature_mismatch")
+    return {"status":"broadcast_accepted","signature":signature,"broadcasted_now":True}
+
+async def execute_devnet_pump_swap(conn, *, request:dict[str,Any], unsigned_plan:dict[str,Any],
+    expected_account_id:str, rpc_a:str, rpc_b:str, confirm_devnet_execution:bool=False) -> dict[str,Any]:
+    required={"status","cluster","signed","simulated","broadcast","execution_ready","paper_fill_created",
+      "unsigned_transaction_base64","wallet","mint","quote_mint","curve_or_pool","venue","leg",
+      "amount_raw","limit_amount_raw","input_mint","output_mint","input_amount_raw","minimum_output_raw"}
+    if not isinstance(unsigned_plan,dict) or not required.issubset(unsigned_plan):
+        raise ValueError("devnet_pump_unsigned_plan_incomplete")
+    if (unsigned_plan["cluster"]!="devnet" or unsigned_plan["status"]!="unsigned_dual_rpc_simulated_plan"
+      or unsigned_plan["signed"] is not False or unsigned_plan["simulated"] is not True
+      or unsigned_plan["broadcast"] is not False or unsigned_plan["execution_ready"] is not False
+      or unsigned_plan["paper_fill_created"] is not False):
+        raise ValueError("devnet_pump_plan_state_invalid")
+    if (unsigned_plan["wallet"]!=request.get("wallet") or unsigned_plan["curve_or_pool"]!=request.get("pool")
+      or unsigned_plan["input_mint"]!=request.get("input_mint") or unsigned_plan["output_mint"]!=request.get("output_mint")
+      or str(unsigned_plan["input_amount_raw"])!=str(request.get("input_amount_raw"))
+      or str(unsigned_plan["minimum_output_raw"])!=str(request.get("minimum_output_raw"))):
+        raise ValueError("devnet_pump_plan_request_mismatch")
+    if request.get("cluster")!="devnet": raise ValueError("devnet_pump_cluster_must_be_devnet")
+    reservation=await reserve_execution(conn,request); eid=UUID(str(request["execution_id"])); phase=reservation["status"]
+    if phase not in {"planned","signed","simulated"}:
+        return {"status":"existing_execution_requires_recovery","execution_id":reservation["execution_id"],"stored_status":phase,"broadcasted":False}
+    stored=await load_execution(conn,eid)
+    if stored is None: raise RuntimeError("devnet_pump_journal_record_missing")
+    signature=None
+    try:
+        from .turnkey_signer import sign_devnet_pump_transaction
+        signed=await sign_devnet_pump_transaction(unsigned_plan["unsigned_transaction_base64"],
+          expected_account_id=expected_account_id,expected_public_key=unsigned_plan["wallet"],
+          expected_mint=unsigned_plan["mint"],expected_quote_mint=unsigned_plan["quote_mint"],
+          expected_curve_or_pool=unsigned_plan["curve_or_pool"],expected_amount=unsigned_plan["amount_raw"],
+          expected_limit_amount=unsigned_plan["limit_amount_raw"],venue=unsigned_plan["venue"],leg=unsigned_plan["leg"])
+        signed_b64=signed["signed_transaction"]
+        signature=verify_signed_transaction_pair(unsigned_plan["unsigned_transaction_base64"],signed_b64,unsigned_plan["wallet"])
+        unsigned_hash=_sha(unsigned_plan["unsigned_transaction_base64"]); signed_hash=_sha(signed_b64)
+        if phase=="planned":
+            await transition_execution(conn,eid,"planned","signed",signature=signature,unsigned_hash=unsigned_hash,signed_hash=signed_hash); phase="signed"
+        elif stored.get("signature")!=signature or stored.get("unsigned_transaction_sha256")!=unsigned_hash or stored.get("signed_transaction_sha256")!=signed_hash:
+            raise RuntimeError("devnet_pump_resumed_signature_conflict")
+        await append_execution_event(conn,eid,"turnkey_signed","turnkey",{"cluster":"devnet","signed_hash":signed_hash,"broadcasted":False},signature=signature)
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
+            simulation=await simulate_signed_on_two_rpcs(session,rpc_a,rpc_b,signed_b64)
+            if phase=="signed": await transition_execution(conn,eid,"signed","simulated"); phase="simulated"
+            await append_execution_event(conn,eid,"dual_simulation_passed","dual_rpc",{"rpc_a":simulation["rpc_a"],"rpc_b":simulation["rpc_b"],"signature_verified":True},signature=signature)
+            try:
+                result=await _broadcast_pump(session,rpc_a,rpc_b,signed_b64,signature,wallet=unsigned_plan["wallet"],simulation=simulation,confirm=confirm_devnet_execution)
+            except DevnetOrcaExecutionError as exc:
+                code=_failure(exc)
+                if code in {"devnet_pump_explicit_confirmation_required","devnet_pump_broadcast_not_approved"}:
+                    return {"status":"awaiting_manual_devnet_approval","execution_id":str(eid),"signature":signature,"broadcasted":False,"required_gate":code}
+                if code=="devnet_pump_broadcast_unknown_do_not_retry":
+                    await transition_execution(conn,eid,"simulated","unknown",failure_code=code)
+                    await append_execution_event(conn,eid,"recovery_observed","dual_rpc",{"status":"submission_unknown","retry_forbidden":True},signature=signature)
+                    return {"status":"unknown","execution_id":str(eid),"signature":signature,"broadcasted":"unknown"}
+                raise
+            await append_execution_event(conn,eid,"broadcast_accepted","rpc_a",{"status":result["status"],"broadcasted_now":result["broadcasted_now"]},signature=signature)
+            await transition_execution(conn,eid,"simulated","broadcast")
+            await wait_finalized_on_two_rpcs(session,rpc_a,rpc_b,signature)
+            tx_a,tx_b=await fetch_finalized_transaction_pair(session,rpc_a,rpc_b,signature)
+            reconciled=reconcile_dual_finalized_swaps(tx_a,tx_b,expected_signature=signature,expected_wallet=unsigned_plan["wallet"],
+              input_mint=unsigned_plan["input_mint"],output_mint=unsigned_plan["output_mint"],
+              input_amount_raw=unsigned_plan["input_amount_raw"],minimum_output_raw=unsigned_plan["minimum_output_raw"])
+        evidence={"finalized_slot":reconciled["finalized_slot"],"network_fee_lamports":reconciled["network_fee_lamports"],
+          "wallet_native_delta_lamports":reconciled["wallet_native_delta_lamports"],"input_amount_raw":str(reconciled["input_amount_raw"]),
+          "actual_output_amount_raw":str(reconciled["actual_output_amount_raw"]),"minimum_output_raw":str(reconciled["minimum_output_raw"]),
+          "dual_rpc_reconciled":True,"venue":unsigned_plan["venue"],"leg":unsigned_plan["leg"]}
+        await append_execution_event(conn,eid,"provider_finalized","rpc_a",{"slot":reconciled["finalized_slot"]},signature=signature,slot=reconciled["finalized_slot"])
+        await append_execution_event(conn,eid,"provider_finalized","rpc_b",{"slot":reconciled["finalized_slot"]},signature=signature,slot=reconciled["finalized_slot"])
+        await transition_execution(conn,eid,"broadcast","finalized",final_evidence=evidence)
+        await append_execution_event(conn,eid,"balances_reconciled","dual_rpc",evidence,signature=signature,slot=reconciled["finalized_slot"])
+        await transition_execution(conn,eid,"finalized","reconciled",final_evidence=evidence)
+        return {"status":"reconciled","execution_id":str(eid),"signature":signature,"broadcasted":True,**reconciled,"paper_fill_created":False,"live_enabled":False}
+    except Exception as exc:
+        code=_failure(exc)
+        if phase in {"planned","signed","simulated"}:
+            try:
+                await transition_execution(conn,eid,phase,"failed",failure_code=code)
+                await append_execution_event(conn,eid,"execution_failed","runner",{"failure_code":code,"broadcasted":False})
+            except Exception: pass
+            return {"status":"failed_before_broadcast","execution_id":str(eid),"failure_code":code,"broadcasted":False}
+        if phase in {"broadcast","finalized"}:
+            try:
+                stored=await load_execution(conn,eid); current=stored["status"] if stored else phase
+                await append_execution_event(conn,eid,"recovery_observed","runner",{"failure_code":code,"manual_recovery_required":True},signature=signature)
+                if current in {"simulated","broadcast","finalized"}: await transition_execution(conn,eid,current,"unknown",failure_code=code)
+            except Exception: pass
+            return {"status":"unknown_requires_recovery","execution_id":str(eid),"signature":signature,"failure_code":code,"broadcasted":"possibly"}
+        raise
+
+async def recover_devnet_pump_execution(conn, execution_id:UUID, *, rpc_a:str, rpc_b:str, timeout_seconds:int=180):
+    execution=await load_execution(conn,execution_id)
+    if execution is None: raise ValueError("devnet_pump_execution_not_found")
+    status=execution["status"]; signature=execution.get("signature")
+    if status=="reconciled": return {"status":"reconciled","execution_id":str(execution_id),"signature":signature,"recovered":True,"rebroadcasted":False}
+    if not signature or status in {"planned","signed","simulated","failed"}:
+        return {"status":"not_submitted_or_not_recoverable","execution_id":str(execution_id),"stored_status":status,"rebroadcasted":False}
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
+        observed=await observe_signature_on_two_rpcs(session,rpc_a,rpc_b,signature)
+        if not observed["rpc_a_observed"] and not observed["rpc_b_observed"]:
+            return {"status":"not_observed_no_rebroadcast","execution_id":str(execution_id),"signature":signature,"rebroadcasted":False}
+        await wait_finalized_on_two_rpcs(session,rpc_a,rpc_b,signature,timeout_seconds=timeout_seconds)
+        tx_a,tx_b=await fetch_finalized_transaction_pair(session,rpc_a,rpc_b,signature)
+        reconciled=reconcile_dual_finalized_swaps(tx_a,tx_b,expected_signature=signature,expected_wallet=execution["wallet"],
+          input_mint=execution["input_mint"],output_mint=execution["output_mint"],input_amount_raw=execution["input_amount_raw"],
+          minimum_output_raw=execution["minimum_output_raw"])
+    evidence={"finalized_slot":reconciled["finalized_slot"],"network_fee_lamports":reconciled["network_fee_lamports"],
+      "wallet_native_delta_lamports":reconciled["wallet_native_delta_lamports"],"input_amount_raw":str(reconciled["input_amount_raw"]),
+      "actual_output_amount_raw":str(reconciled["actual_output_amount_raw"]),"minimum_output_raw":str(reconciled["minimum_output_raw"]),
+      "dual_rpc_reconciled":True,"recovered_after_restart":True}
+    if status not in {"broadcast","unknown","finalized"}: return {"status":"recovery_state_not_supported","stored_status":status,"rebroadcasted":False}
+    await append_execution_event(conn,execution_id,"recovery_observed","dual_rpc",{"status":"finalized_and_reconciled","slot":reconciled["finalized_slot"]},signature=signature,slot=reconciled["finalized_slot"])
+    await append_execution_event(conn,execution_id,"provider_finalized","rpc_a",{"slot":reconciled["finalized_slot"]},signature=signature,slot=reconciled["finalized_slot"])
+    await append_execution_event(conn,execution_id,"provider_finalized","rpc_b",{"slot":reconciled["finalized_slot"]},signature=signature,slot=reconciled["finalized_slot"])
+    if status in {"broadcast","unknown"}: await transition_execution(conn,execution_id,status,"finalized",final_evidence=evidence)
+    await append_execution_event(conn,execution_id,"balances_reconciled","dual_rpc",evidence,signature=signature,slot=reconciled["finalized_slot"])
+    await transition_execution(conn,execution_id,"finalized","reconciled",final_evidence=evidence)
+    return {"status":"reconciled","execution_id":str(execution_id),"signature":signature,"recovered":True,"rebroadcasted":False,**reconciled,"paper_fill_created":False,"live_enabled":False}
