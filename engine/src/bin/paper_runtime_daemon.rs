@@ -179,7 +179,7 @@ fn process_local_validator_roundtrips(
     book: &mut PaperBook,
     runtime: &mut AdaptiveNetEdgeRuntime,
 ) -> Result<usize, String> {
-    let body = client.local_execution_evidence(200)
+    let body = client.local_execution_evidence(account_id, 10)
         .map_err(|error| format!("local_execution_evidence_fetch:{error}"))?;
     let round_trips = pumppilot_engine::paper_snapshot::parse_local_execution_evidence_page(&body)?;
     let mut imported = 0usize;
