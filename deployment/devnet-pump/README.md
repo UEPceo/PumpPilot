@@ -1,0 +1,27 @@
+# Pump/PumpSwap Devnet execution
+
+This is an opt-in, server-side Devnet-only integration path. It is separate from the Orca runner, PAPER ledger and any Mainnet execution. All flags remain disabled by default.
+
+## Required server configuration
+
+- `PUMPPILOT_DEVNET_PUMP_RUNNER_ENABLED=true`
+- `PUMPPILOT_EXECUTION_CLUSTER=devnet`
+- `PUMPPILOT_DEVNET_SIGNING_APPROVED=true`
+- `PUMPPILOT_DEVNET_PUMP_BROADCAST_APPROVED=true` only for an explicitly approved Devnet test
+- `PUMPPILOT_DEVNET_RPC_URL_A` and `PUMPPILOT_DEVNET_RPC_URL_B`: independent HTTPS Devnet RPC providers
+- Dedicated disposable Devnet Turnkey wallet configuration; never reuse a Mainnet wallet or account
+
+The API routes are HMAC-authenticated internal endpoints, not Android/public routes:
+
+- `POST /internal/v1/devnet/pump/swap`
+- `POST /internal/v1/devnet/pump/executions/{execution_id}/recover`
+
+The swap request must include a single exact unsigned Pump/PumpSwap plan, its matching journal request and the boolean `confirm_devnet_execution`. The plan must include the expected account addresses, owners and SHA-256 digests for the mint, curve/pool, global config and fee config. PumpSwap additionally requires both vaults. The runner fetches all listed accounts independently from both RPCs and requires identical bytes, expected owners and a bounded slot spread before Turnkey signing. PumpSwap pool/vault layouts are decoded and bound to the exact mints and pool authority.
+
+The runner then validates the unsigned transaction against the pinned Pump/PumpSwap instruction guard, signs through the Devnet-only Turnkey wrapper, verifies the signed message is unchanged, simulates on both RPCs, and only broadcasts after both explicit request confirmation and the server-side approval flag. Preflight is enabled and RPC retries are disabled. An ambiguous send is journaled as unknown and recovery only checks signature status/finality; it never blindly rebroadcasts.
+
+Every execution is written to the append-only `devnet_pump_executions` and `devnet_pump_execution_events` tables. Devnet receipts never create PAPER fills or train the PAPER learner. A successful one-leg swap is not a round trip; run the reverse SELL only from the exact finalized token balance delta and persist it as a separate idempotent execution.
+
+## Safety boundary
+
+Do not enable these flags until a disposable Devnet wallet, known test pool, exact account evidence, two independent RPCs and explicit operator approval are available. Never set the cluster to Mainnet. The runner has no Mainnet path and must not be used as evidence of strategy profitability or LIVE readiness.
