@@ -371,6 +371,16 @@ mod tests {
     }
 
     #[test]
+    fn paper_conversion_rejects_non_wsol_quote_units() {
+        let buy = report(ExecutionLeg::Buy).validate().unwrap();
+        let mut sell_report = report(ExecutionLeg::Sell);
+        sell_report.quote_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".into();
+        let sell = sell_report.validate().unwrap();
+        let round_trip = ValidatedRoundTrip::validate(buy, sell).unwrap();
+        assert_eq!(round_trip.paper_amounts(), Err(EvidenceError::UnsupportedQuoteAsset));
+    }
+
+    #[test]
     fn rejects_fee_overflow() {
         let mut r = report(ExecutionLeg::Buy);
         r.network_fees_lamports = u64::MAX;
