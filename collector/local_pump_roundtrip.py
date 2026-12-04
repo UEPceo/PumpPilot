@@ -176,31 +176,57 @@ async def _ensure_user_accounts(backend: LocalValidatorExecutionBackend, mint: s
     return str(base_ata), str(quote_ata), rent_lamports, setup_network_fees
 
 
+# Account sizes include the Anchor 8-byte discriminator and are derived from
+# the pinned official Pump/PumpSwap IDL struct field layouts.
+PUMP_USER_VOLUME_ACCOUNT_SIZE = 106
+PUMPSWAP_USER_VOLUME_ACCOUNT_SIZE = 90
+PUMP_BONDING_CURVE_V3_ACCOUNT_SIZE = 206
+
+
 async def _execution_rent_requirements(
     backend: LocalValidatorExecutionBackend, *, venue: str, user_volume_accumulator: str,
     bonding_curve: str | None = None,
 ) -> int:
     async with aiohttp.ClientSession(timeout=backend.timeout) as session:
         rent_total = 0
+        volume_size = PUMP_USER_VOLUME_ACCOUNT_SIZE if venue == "pump" else PUMPSWAP_USER_VOLUME_ACCOUNT_SIZE
+        volume_owner = str(PUMP_PROGRAM_ID) if venue == "pump" else str(PUMPSWAP_PROGRAM_ID)
         volume_info = await _rpc(session, backend.rpc_url, "getAccountInfo", [
             user_volume_accumulator, {"encoding": "base64", "commitment": "confirmed"},
         ])
-        if volume_info.get("value") is None:
-            rent_total += int(await _rpc(session, backend.rpc_url, "getMinimumBalanceForRentExemption", [137]))
+        value = volume_info.get("value")
+        if value is None:
+            rent_total += int(await _rpc(
+                session, backend.rpc_url, "getMinimumBalanceForRentExemption", [volume_size],
+            ))
+        else:
+            if value.get("owner") != volume_owner:
+                raise LocalValidatorError("local_fixture_user_volume_accumulator_owner_mismatch")
+            data = value.get("data")
+            encoded = data[0] if isinstance(data, list) and data else ""
+            data_len = len(base64.b64decode(encoded)) if encoded else 0
+            if data_len < volume_size:
+                minimum = int(await _rpc(
+                    session, backend.rpc_url, "getMinimumBalanceForRentExemption", [volume_size],
+                ))
+                rent_total += max(0, minimum - int(value.get("lamports", 0)))
         if venue == "pump" and bonding_curve:
             curve_info = await _rpc(session, backend.rpc_url, "getAccountInfo", [
                 bonding_curve, {"encoding": "base64", "commitment": "confirmed"},
             ])
-            value = curve_info.get("value")
-            if isinstance(value, dict):
-                data = value.get("data")
-                encoded = data[0] if isinstance(data, list) and data else ""
-                data_len = len(base64.b64decode(encoded)) if encoded else 0
-                if data_len < 115:
-                    minimum = int(await _rpc(session, backend.rpc_url, "getMinimumBalanceForRentExemption", [115]))
-                    rent_total += max(0, minimum - int(value.get("lamports", 0)))
+            curve = curve_info.get("value")
+            if not isinstance(curve, dict) or curve.get("owner") != str(PUMP_PROGRAM_ID):
+                raise LocalValidatorError("local_fixture_bonding_curve_owner_mismatch")
+            data = curve.get("data")
+            encoded = data[0] if isinstance(data, list) and data else ""
+            data_len = len(base64.b64decode(encoded)) if encoded else 0
+            if data_len < PUMP_BONDING_CURVE_V3_ACCOUNT_SIZE:
+                minimum = int(await _rpc(
+                    session, backend.rpc_url, "getMinimumBalanceForRentExemption",
+                    [PUMP_BONDING_CURVE_V3_ACCOUNT_SIZE],
+                ))
+                rent_total += max(0, minimum - int(curve.get("lamports", 0)))
         return rent_total
-
 
 async def execute_local_pump_round_trip(
     backend: LocalValidatorExecutionBackend,
