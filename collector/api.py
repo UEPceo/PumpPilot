@@ -3364,6 +3364,33 @@ async def list_lab_events(request: web.Request) -> web.Response:
     } for row in rows]})
 
 
+async def internal_devnet_pump_plan(request: web.Request) -> web.Response:
+    """HMAC-authenticated unsigned-only Pump/PumpSwap Devnet plan compiler."""
+    body = await _internal_json_body(request)
+    required = {"request", "accounts", "account_evidence", "venue", "leg", "recent_blockhash"}
+    if set(body) != required:
+        raise web.HTTPBadRequest(text="invalid_devnet_pump_plan_request_shape")
+    if (not isinstance(body["request"], dict) or not isinstance(body["accounts"], dict)
+            or not isinstance(body["account_evidence"], dict)
+            or not isinstance(body["venue"], str) or not isinstance(body["leg"], str)
+            or not isinstance(body["recent_blockhash"], str)):
+        raise web.HTTPBadRequest(text="invalid_devnet_pump_plan_request_types")
+    if os.getenv("PUMPPILOT_DEVNET_PUMP_RUNNER_ENABLED", "").strip().lower() != "true":
+        raise web.HTTPServiceUnavailable(text="devnet_pump_runner_disabled")
+    if os.getenv("PUMPPILOT_EXECUTION_CLUSTER", "").strip().lower() != "devnet":
+        raise web.HTTPServiceUnavailable(text="devnet_pump_cluster_not_approved")
+    from .devnet_pump_runner import build_unsigned_devnet_pump_plan
+    try:
+        result = build_unsigned_devnet_pump_plan(
+            request=body["request"], accounts=body["accounts"],
+            account_evidence=body["account_evidence"], venue=body["venue"],
+            leg=body["leg"], recent_blockhash=body["recent_blockhash"],
+        )
+    except (ValueError, KeyError) as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from None
+    return web.json_response(result)
+
+
 async def internal_devnet_pump_swap(request: web.Request) -> web.Response:
     """HMAC-authenticated server-only Pump/PumpSwap Devnet runner."""
     body = await _internal_json_body(request)
@@ -3529,6 +3556,7 @@ def create_app(
     app.router.add_get("/internal/v1/market/{mint}/paper-position-exit-quote", internal_paper_position_exit_quote)
     app.router.add_get("/v1/graph/stream", graph_stream)
     app.router.add_post("/internal/v1/devnet/orca/swap", internal_devnet_orca_swap)
+    app.router.add_post("/internal/v1/devnet/pump/plan", internal_devnet_pump_plan)
     app.router.add_post("/internal/v1/devnet/pump/swap", internal_devnet_pump_swap)
     app.router.add_post("/internal/v1/devnet/pump/executions/{execution_id}/recover", internal_devnet_pump_recover)
     app.router.add_post("/internal/v1/devnet/orca/executions/{execution_id}/recover", internal_devnet_orca_recover)
