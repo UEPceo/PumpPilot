@@ -25,7 +25,7 @@ services:
     command: ["python", "-m", "collector.migrate"]
     restart: "no"
     environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER:-pumppilot}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pumppilot}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-pumppilot}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pumppilot}}
     depends_on:
       postgres:
         condition: service_healthy
@@ -39,7 +39,7 @@ services:
     command: ["python", "-m", "collector.api"]
     restart: unless-stopped
     environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER:-pumppilot}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pumppilot}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-pumppilot}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pumppilot}}
       PUMPPILOT_JWT_SECRET: ${PUMPPILOT_JWT_SECRET:?Set PUMPPILOT_JWT_SECRET}
       PUMPPILOT_INTERNAL_PAPER_SECRET: ${PUMPPILOT_INTERNAL_PAPER_SECRET:?Set PUMPPILOT_INTERNAL_PAPER_SECRET}
       # Devnet Orca runner is disabled unless explicitly enabled. Never set these to Mainnet.
@@ -78,7 +78,7 @@ services:
     command: ["python", "-m", "collector.worker"]
     restart: unless-stopped
     environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER:-pumppilot}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pumppilot}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-pumppilot}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pumppilot}}
       SOLANA_PROVIDER_A_ID: ${SOLANA_PROVIDER_A_ID:-provider-a}
       SOLANA_PROVIDER_A_WS: ${SOLANA_PROVIDER_A_WS:?Set independent provider A WSS}
       SOLANA_PROVIDER_A_HTTP: ${SOLANA_PROVIDER_A_HTTP:?Set independent provider A HTTPS}
@@ -127,7 +127,7 @@ services:
     image: pumppilot-localnet-runner:latest
     restart: "no"
     environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER:-pumppilot}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pumppilot}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-pumppilot}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pumppilot}}
       PUMPPILOT_INTERNAL_API_URL: http://api:8080
       PUMPPILOT_INTERNAL_PAPER_SECRET: ${PUMPPILOT_INTERNAL_PAPER_SECRET:?Set PUMPPILOT_INTERNAL_PAPER_SECRET}
       PAPER_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:?Set an existing PAPER_ACCOUNT_ID}
