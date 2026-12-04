@@ -41,7 +41,7 @@ def build_swap_transaction(venue, leg, *, amount=123_456, limit=789_012, extra_i
         keys[14] = Pubkey.from_string(SYSTEM_PROGRAM_ID)
         keys[15] = event_authority
         keys[16] = program
-        tail = b"\x00"
+        tail = b"\x00" if leg == "buy" else b""
     else:
         keys[0] = curve_or_pool
         keys[1] = wallet
