@@ -3439,6 +3439,7 @@ if __name__ == "__main__":
                         MIN(reconciled_at) AS ready_at
                  FROM paper_local_executions
                  WHERE cluster='localnet' AND status='reconciled'
+                   AND request_evidence->>'paper_account_id'=$1::text
                    AND signature IS NOT NULL AND reconciled_at IS NOT NULL
                  GROUP BY regexp_replace(idempotency_key, ':(buy|sell)
     items = []
@@ -4401,6 +4402,7 @@ if __name__ == "__main__":
     asyncio.run(main())
 , '')=p.round_trip_id
                WHERE e.cluster='localnet' AND e.status='reconciled'
+                 AND e.request_evidence->>'paper_account_id'=$1::text
                  AND e.signature IS NOT NULL AND e.reconciled_at IS NOT NULL
                ORDER BY p.ready_at,e.leg""",
             account_id, limit,
