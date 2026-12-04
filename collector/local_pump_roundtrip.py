@@ -41,7 +41,7 @@ async def _rpc(session: aiohttp.ClientSession, url: str, method: str, params: li
 def _ata(owner: Pubkey, mint: Pubkey, token_program: Pubkey) -> Pubkey:
     return Pubkey.find_program_address(
         [bytes(owner), bytes(token_program), bytes(mint)],
-        Pubkey.from_string(ASSOCIATED_TOKEN_PROGRAM_ID),
+        ASSOCIATED_TOKEN_PROGRAM_ID,
     )[0]
 
 
@@ -96,7 +96,7 @@ async def _ensure_user_accounts(backend: LocalValidatorExecutionBackend, mint: s
     base_mint = Pubkey.from_string(mint)
     quote_mint = Pubkey.from_string(WSOL_MINT)
     base_program = Pubkey.from_string(token_program)
-    quote_program = Pubkey.from_string(TOKEN_PROGRAM_ID)
+    quote_program = TOKEN_PROGRAM_ID
     base_ata = _ata(owner, base_mint, base_program)
     quote_ata = _ata(owner, quote_mint, quote_program)
     async with aiohttp.ClientSession(timeout=backend.timeout) as session:
@@ -116,7 +116,7 @@ async def _ensure_user_accounts(backend: LocalValidatorExecutionBackend, mint: s
         ):
             if info is None:
                 setup.append(Instruction(
-                    Pubkey.from_string(ASSOCIATED_TOKEN_PROGRAM_ID), b"",
+                    ASSOCIATED_TOKEN_PROGRAM_ID, b"",
                     [
                         AccountMeta(owner, True, True), AccountMeta(address, False, True),
                         AccountMeta(owner, False, False), AccountMeta(mint_key, False, False),
