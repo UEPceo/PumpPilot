@@ -50,6 +50,10 @@ class PumpCurveNetQuoteTests(unittest.TestCase):
         created = replace(self.state, created_at_slot=100, tax_exempt_creator="creator")
         same_slot = quote_curve_net_round_trip(created, 100_000_000, (schedule, rates, {}))
         self.assertGreater(same_slot["buy_fees_lamports"]["block0"], 0)
+        creator_quote = quote_curve_net_round_trip(
+            created, 100_000_000, (schedule, rates, {}), trader_pubkey="creator",
+        )
+        self.assertEqual(creator_quote["buy_fees_lamports"]["block0"], 0)
         later = replace(created, slot=101)
         next_slot = quote_curve_net_round_trip(later, 100_000_000, (schedule, rates, {}))
         self.assertEqual(next_slot["buy_fees_lamports"]["block0"], 0)
