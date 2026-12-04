@@ -19,6 +19,7 @@ from .devnet_orca_execution import (
     wait_finalized_on_two_rpcs, fetch_finalized_transaction_pair,
     observe_signature_on_two_rpcs,
 )
+from .auth import contains_sensitive_key
 from .devnet_pump_journal import (
     append_execution_event, bind_unsigned_plan, load_execution, reserve_execution,
     transition_execution, validate_request,
@@ -44,6 +45,8 @@ def _validate_plan(request: dict[str, Any], plan: dict[str, Any]) -> None:
     }
     if not isinstance(plan, dict) or not required.issubset(plan):
         raise ValueError("devnet_pump_unsigned_plan_incomplete")
+    if contains_sensitive_key(plan):
+        raise ValueError("devnet_pump_sensitive_plan_fields_rejected")
     if (plan["cluster"] != "devnet" or plan["status"] != "unsigned_dual_rpc_simulated_plan"
             or plan["signed"] is not False or plan["simulated"] is not True
             or plan["broadcast"] is not False or plan["execution_ready"] is not False
@@ -162,8 +165,9 @@ async def build_and_simulate_devnet_pump_plan(
         raise ValueError("devnet_pump_venue_or_leg_invalid")
     if quote_mint != "So11111111111111111111111111111111111111112":
         raise ValueError("devnet_pump_quote_mint_must_be_wsol")
-    if not isinstance(accounts, dict) or accounts.get("user") is None:
-        raise ValueError("devnet_pump_account_map_invalid")
+    if (not isinstance(accounts, dict) or accounts.get("user") is None
+            or contains_sensitive_key(accounts)):
+        raise ValueError("devnet_pump_account_map_invalid_or_sensitive")
     from .pump_instruction_builder import build_unsigned_swap_transaction
     from .devnet_pump_signer_guard import validate_pump_devnet_transaction
     unsigned_b64 = build_unsigned_swap_transaction(
