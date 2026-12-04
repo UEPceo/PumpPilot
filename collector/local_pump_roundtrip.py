@@ -154,9 +154,9 @@ async def execute_local_pump_round_trip(
         raise LocalValidatorError("local_fixture_decision_digest_invalid")
     if accounts.get("base_mint") != mint or accounts.get("quote_mint") != WSOL_MINT:
         raise LocalValidatorError("local_fixture_account_mint_binding_mismatch")
-    if accounts.get("quote_token_program") != TOKEN_PROGRAM_ID:
+    if accounts.get("quote_token_program") != str(TOKEN_PROGRAM_ID):
         raise LocalValidatorError("local_fixture_wsol_token_program_mismatch")
-    if token_program != TOKEN_PROGRAM_ID or accounts.get("base_token_program") != token_program:
+    if token_program != str(TOKEN_PROGRAM_ID) or accounts.get("base_token_program") != token_program:
         # Token-2022 transfer-fee extensions must be decoded and bound before
         # exact raw-quantity ledger import is enabled for this fixture.
         raise LocalValidatorError("local_fixture_token2022_fee_evidence_not_wired")
