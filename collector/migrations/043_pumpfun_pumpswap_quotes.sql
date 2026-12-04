@@ -11,3 +11,14 @@ CREATE TABLE IF NOT EXISTS pumpfun_pumpswap_quotes (
 );
 CREATE INDEX IF NOT EXISTS pumpfun_pumpswap_quotes_latest_idx
   ON pumpfun_pumpswap_quotes(mint,observed_at DESC,quote_id DESC);
+
+CREATE OR REPLACE FUNCTION reject_pumpswap_quote_mutation()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'pumpfun_pumpswap_quotes_are_append_only';
+END;
+$$;
+DROP TRIGGER IF EXISTS pumpfun_pumpswap_quotes_immutable ON pumpfun_pumpswap_quotes;
+CREATE TRIGGER pumpfun_pumpswap_quotes_immutable
+  BEFORE UPDATE OR DELETE ON pumpfun_pumpswap_quotes
+  FOR EACH ROW EXECUTE FUNCTION reject_pumpswap_quote_mutation();
