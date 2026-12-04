@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   assertDevnetGenesis,
+  assertIndependentHttpsRpcUrls,
   assertPoolOwner,
   assertSwapBounds,
 } from "../src/plan-swap.mjs";
