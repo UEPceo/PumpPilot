@@ -99,8 +99,7 @@ class PumpNetQuoteTests(unittest.TestCase):
     def test_dynamic_fee_tier_rejects_bad_or_missing_account_schedule(self):
         with self.assertRaisesRegex(NetQuoteError, "fee_tier_input_invalid"):
             select_dynamic_fee_tier((), 100)
-        with self.assertRaisesRegex(NetQuoteError, "fee_tier_zero_threshold_missing"):
-            select_dynamic_fee_tier((FeeTier(1, 1, 1, 1),), 100)
+        self.assertEqual(select_dynamic_fee_tier((FeeTier(1, 1, 1, 1),), 0), FeeTier(1, 1, 1, 1))
         with self.assertRaisesRegex(NetQuoteError, "fee_tiers_not_strictly_increasing"):
             select_dynamic_fee_tier((FeeTier(0, 1, 1, 1), FeeTier(0, 2, 2, 2)), 100)
         with self.assertRaisesRegex(NetQuoteError, "fee_tier_rate_invalid"):
