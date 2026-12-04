@@ -4,6 +4,7 @@ import {
   assertDevnetGenesis,
   assertIndependentHttpsRpcUrls,
   assertPoolOwner,
+  assertPoolPair,
   assertSwapBounds,
 } from "../src/plan-swap.mjs";
 
@@ -31,4 +32,29 @@ test("requires two HTTPS RPC hosts", () => {
   assert.doesNotThrow(() => assertIndependentHttpsRpcUrls("https://rpc-a.example", "https://rpc-b.example"));
   assert.throws(() => assertIndependentHttpsRpcUrls("http://rpc-a.example", "https://rpc-b.example"), /devnet_rpc_https_required/);
   assert.throws(() => assertIndependentHttpsRpcUrls("https://same.example/a", "https://same.example/b"), /two_independent_devnet_rpcs_required/);
+});
+
+test("rejects uninitialized, mismatched and empty Orca pools", () => {
+  const base = {
+    initialized: true,
+    address: "pool-address",
+    tokenMintA: "So11111111111111111111111111111111111111112",
+    tokenMintB: "BRjpCHtyQLNCo8gqRUr8jtdAj5AjPYQaoqbvcZiHok1k",
+    tokenVaultA: "vault-a",
+    tokenVaultB: "vault-b",
+    liquidity: 10n,
+    sqrtPrice: 20n,
+    whirlpoolsConfig: "FcrweFY1G9HJAHG5inkGB6pKg1HZ6x9UC2WioAfWrGkR",
+    tickSpacing: 64,
+  };
+  assert.doesNotThrow(() => assertPoolPair(base, "pool-address",
+    base.tokenMintA, base.tokenMintB));
+  assert.throws(() => assertPoolPair({ ...base, initialized: false }, "pool-address",
+    base.tokenMintA, base.tokenMintB), /orca_pool_not_initialized/);
+  assert.throws(() => assertPoolPair({ ...base, tokenMintB: "wrong-mint" }, "pool-address",
+    base.tokenMintA, base.tokenMintB), /orca_pool_mint_pair_mismatch/);
+  assert.throws(() => assertPoolPair({ ...base, liquidity: 0n }, "pool-address",
+    base.tokenMintA, base.tokenMintB), /orca_pool_has_no_active_liquidity/);
+  assert.throws(() => assertPoolPair(base, "different-pool",
+    base.tokenMintA, base.tokenMintB), /orca_pool_address_mismatch/);
 });
