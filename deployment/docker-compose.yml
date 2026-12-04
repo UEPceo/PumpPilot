@@ -115,5 +115,33 @@ services:
     security_opt:
       - no-new-privileges:true
 
+  # Explicitly opt-in, one-shot local validator. It is never part of normal
+  # production startup and has no path to a remote transaction RPC.
+  localnet-runner:
+    profiles: ["localnet"]
+    build:
+      context: ..
+      dockerfile: deployment/Dockerfile.localnet
+      args:
+        AGAVE_VERSION: ${AGAVE_VERSION:-v4.4.2}
+    image: pumppilot-localnet-runner:latest
+    restart: "no"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-pumppilot}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pumppilot}
+      PUMPPILOT_INTERNAL_API_URL: http://api:8080
+      PUMPPILOT_INTERNAL_PAPER_SECRET: ${PUMPPILOT_INTERNAL_PAPER_SECRET:?Set PUMPPILOT_INTERNAL_PAPER_SECRET}
+      PAPER_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:?Set an existing PAPER_ACCOUNT_ID}
+      PUMP_LOCALNET_SOURCE_RPC: ${PUMP_LOCALNET_SOURCE_RPC:-https://api.mainnet-beta.solana.com}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      api:
+        condition: service_healthy
+    volumes:
+      - pumppilot-localnet:/data/localnet
+    security_opt:
+      - no-new-privileges:true
+
 volumes:
   pumppilot-postgres:
+  pumppilot-localnet:

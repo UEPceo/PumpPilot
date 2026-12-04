@@ -398,6 +398,21 @@ impl PaperLedgerClient {
         parse_jupiter_position_exit_quote(&body).map_err(PaperLedgerClientError)
     }
 
+    /// Fetch only finalized and reconciled loopback local-validator executions.
+    /// The caller still validates the sealed execution evidence and original strategy envelope.
+    pub fn local_execution_evidence(&self, account_id: &str, limit: usize) -> Result<String, PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64
+            || !account_id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+            || !(1..=10).contains(&limit) {
+            return Err(PaperLedgerClientError("invalid local execution evidence account or limit".into()));
+        }
+        let path = format!(
+            "/internal/v1/paper/local-executions/reconciled?account_id={}&limit={}",
+            account_id, limit,
+        );
+        self.send("GET", &path, b"")
+    }
+
     pub fn candidate_queue(&self, limit: usize) -> Result<String, PaperLedgerClientError> {
         if !(1..=200).contains(&limit) {
             return Err(PaperLedgerClientError("invalid candidate queue limit".into()));
@@ -642,7 +657,7 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn sha256_hex(input: &[u8]) -> String { hex(&sha256(input)) }
+pub fn sha256_hex(input: &[u8]) -> String { hex(&sha256(input)) }
 
 fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
     let mut normalized = [0u8; 64];

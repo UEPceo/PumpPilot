@@ -4,10 +4,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::adaptive::{AdaptiveDecision, PositionAction};
 use crate::strategy::{EntryAction, OnchainGraphEvidence, StrategyDecision, StrategyInput};
 use crate::strategy_input_builder::{build_strategy_input, StrategyInputParts};
-use crate::edge_optimizer::SetupKey;
+use crate::edge_optimizer::{SetupKey, ClosedTradeOutcome};
 use crate::strategy_runtime::{apply_strategy_health_gate, AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
 use crate::indicator_intelligence::analyze as analyze_indicators;
 use crate::paper_ledger_client::PaperLedgerClient;
+use crate::paper_execution_evidence::ValidatedRoundTrip;
 use crate::paper_snapshot::OhlcvHistory;
 use crate::market::Candle;
 
@@ -186,6 +187,18 @@ fn optional_bool_json(value: Option<bool>) -> String {
     value.map(|v| v.to_string()).unwrap_or_else(|| "null".into())
 }
 
+fn is_json_object(value: &str) -> bool {
+    crate::paper_snapshot::json_object_is_valid(value)
+}
+
+fn p0_failpoint_after_buy_commit_enabled(
+    origin: crate::paper_execution_evidence::SimulationOrigin,
+    setting: Option<&str>,
+) -> bool {
+    origin == crate::paper_execution_evidence::SimulationOrigin::LocalValidatorConfirmedExecution
+        && setting == Some("1")
+}
+
 fn escape_evidence_json(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -289,6 +302,272 @@ impl PaperBook {
     ) -> Result<PaperFill, &'static str> {
         request.decision = runtime.evaluate_entry(input, key);
         self.open(request)
+    }
+
+    /// Import a fully reconciled local-validator BUY→SELL round trip into the
+    /// canonical PAPER ledger. Unlike simulated PaperBook fills, quantities and
+    /// proceeds are taken from the sealed, exact account-delta evidence.
+    ///
+    /// The adaptive gate runs before persistence. Entry and exit use stable,
+    /// separate idempotency keys so a crash between the two API calls can be
+    /// replayed safely after recovery without rebroadcasting either transaction.
+    pub fn persist_validated_round_trip(
+        &mut self,
+        runtime: &mut AdaptiveNetEdgeRuntime,
+        input: &StrategyInput,
+        key: SetupKey,
+        client: &PaperLedgerClient,
+        account_id: &str,
+        idempotency_key: &str,
+        strategy_evidence_json: &str,
+        engine_version: &str,
+        round_trip: &ValidatedRoundTrip,
+    ) -> Result<(PaperFill, PaperFill), String> {
+        if idempotency_key.is_empty() || idempotency_key.len() > 123
+            || !is_json_object(strategy_evidence_json)
+            || engine_version.is_empty() || engine_version.len() > 64
+            || account_id.is_empty() {
+            return Err("validated_round_trip_import_invalid_identity_or_evidence".into());
+        }
+
+        // Reconcile the durable ledger before any strategy gate. This is what
+        // distinguishes a new BUY from a retry after a committed BUY/SELL whose
+        // HTTP response or process-local state was lost.
+        let buy_key = format!("{idempotency_key}:buy");
+        let exit_key = format!("{idempotency_key}:sell");
+        let remote_snapshot = client.recovery_snapshot(account_id).map_err(|error| error.to_string())?;
+        let remote_book = Self::from_recovery(remote_snapshot).map_err(str::to_string)?;
+        self.recovered_idempotency_keys.extend(remote_book.recovered_idempotency_keys.iter().cloned());
+        if let Some(position) = remote_book.positions.get(idempotency_key) {
+            self.positions.insert(idempotency_key.to_string(), position.clone());
+        }
+        if let Some(request) = remote_book.open_requests.get(&buy_key) {
+            self.open_requests.insert(buy_key.clone(), request.clone());
+        }
+        if let Some(request) = remote_book.close_requests.get(&exit_key) {
+            self.close_requests.insert(exit_key.clone(), request.clone());
+        }
+
+        let amounts = round_trip.paper_amounts().map_err(|error| error.to_string())?;
+        let buy_report = round_trip.buy().report();
+        let sell_report = round_trip.sell().report();
+        if buy_report.origin != crate::paper_execution_evidence::SimulationOrigin::LocalValidatorConfirmedExecution
+            || sell_report.origin != crate::paper_execution_evidence::SimulationOrigin::LocalValidatorConfirmedExecution {
+            return Err("paper_import_requires_confirmed_local_validator_execution".into());
+        }
+        if buy_report.mint.is_empty() || buy_report.mint.len() > 64
+            || buy_report.quote_age_ms > buy_report.max_quote_age_ms
+            || sell_report.quote_age_ms > sell_report.max_quote_age_ms
+            || buy_report.quote_age_ms > 3_000
+            || sell_report.quote_age_ms > 3_000
+            || amounts.sold_token_quantity != amounts.bought_token_quantity {
+            return Err("validated_round_trip_amount_or_freshness_mismatch".into());
+        }
+
+        let entry_already_persisted = self.recovered_idempotency_keys.contains(&buy_key)
+            || self.positions.contains_key(idempotency_key);
+        let exit_already_persisted = self.recovered_idempotency_keys.contains(&exit_key);
+        if exit_already_persisted && !entry_already_persisted {
+            return Err("paper_round_trip_exit_without_persisted_entry".into());
+        }
+
+        let entry_price = amounts.buy_input_sol / amounts.bought_token_quantity;
+        let exit_price = amounts.sell_proceeds_sol / amounts.sold_token_quantity;
+        let buy_fee_fraction = amounts.buy_fees_sol / amounts.buy_input_sol;
+        let sell_fee_fraction = amounts.sell_fees_sol / amounts.sell_proceeds_sol;
+        if [entry_price, exit_price, buy_fee_fraction, sell_fee_fraction].iter()
+            .any(|value| !value.is_finite() || *value < 0.0)
+            || entry_price <= 0.0 || exit_price <= 0.0
+            || buy_fee_fraction > 0.10 || sell_fee_fraction > 0.10 {
+            return Err("validated_round_trip_costs_out_of_bounds".into());
+        }
+
+        let entry_fill = PaperFill {
+            idempotency_key: buy_key.clone(),
+            position_id: idempotency_key.to_string(),
+            side: PaperSide::Buy,
+            filled_size_sol: amounts.buy_input_sol,
+            token_quantity: amounts.bought_token_quantity,
+            effective_price: entry_price,
+            fee_sol: amounts.buy_fees_sol,
+            realized_net_pnl_sol: 0.0,
+            remaining_token_quantity: amounts.bought_token_quantity,
+            partial: false,
+        };
+        let exit_fill = PaperFill {
+            idempotency_key: exit_key.clone(),
+            position_id: idempotency_key.to_string(),
+            side: PaperSide::Sell,
+            filled_size_sol: amounts.sell_proceeds_sol,
+            token_quantity: amounts.sold_token_quantity,
+            effective_price: exit_price,
+            fee_sol: amounts.sell_fees_sol,
+            realized_net_pnl_sol: amounts.net_pnl_sol,
+            remaining_token_quantity: 0.0,
+            partial: false,
+        };
+
+        // Both ledger legs already exist. Startup restores the closed outcome
+        // into the learner, so replay is a true no-op and cannot double-score it.
+        if exit_already_persisted {
+            if let Some(position) = remote_book.positions.get(idempotency_key) {
+                self.positions.insert(idempotency_key.to_string(), position.clone());
+            } else {
+                self.positions.remove(idempotency_key);
+            }
+            // The SELL transaction may have committed while its HTTP response
+            // was lost. Re-apply the closed outcome to the in-memory learner;
+            // record_closed is idempotent by position_id, so this also safely
+            // covers a restart that already restored the same outcome.
+            let net_return_fraction = amounts.net_pnl_sol
+                / (amounts.buy_input_sol + amounts.buy_fees_sol);
+            match runtime.learner.record_closed(ClosedTradeOutcome {
+                key,
+                position_id: idempotency_key.to_string(),
+                net_return_fraction,
+                closed_at_ms: SystemTime::now().duration_since(UNIX_EPOCH)
+                    .unwrap_or_default().as_millis() as u64,
+            }) {
+                Ok(()) | Err("duplicate_closed_position") => {},
+                Err(error) => return Err(format!("closed_trade_learner_recovery_failed:{error}")),
+            }
+            return Ok((entry_fill, exit_fill));
+        }
+
+        let evidence = format!(
+            "{},\"execution_round_trip\":{{\"origin\":\"local_validator_confirmed_execution\",\"mint\":\"{}\",\"buy_digest\":\"{}\",\"sell_digest\":\"{}\",\"buy_pre_state_digest\":\"{}\",\"buy_post_state_digest\":\"{}\",\"sell_pre_state_digest\":\"{}\",\"sell_post_state_digest\":\"{}\",\"buy_slot\":{},\"sell_slot\":{},\"buy_input_raw\":\"{}\",\"buy_output_raw\":\"{}\",\"sell_input_raw\":\"{}\",\"sell_output_raw\":\"{}\",\"buy_transfer_fee_raw\":\"{}\",\"sell_transfer_fee_raw\":\"{}\",\"buy_network_fees_lamports\":\"{}\",\"sell_network_fees_lamports\":\"{}\",\"buy_rent_lamports\":\"{}\",\"sell_rent_lamports\":\"{}\"}}}}",
+            strategy_evidence_json.trim_end().strip_suffix('}').ok_or("strategy_evidence_json_invalid")?,
+            escape_evidence_json(&buy_report.mint),
+            buy_report.transaction_digest, sell_report.transaction_digest,
+            buy_report.pre_state_digest, buy_report.post_state_digest,
+            sell_report.pre_state_digest, sell_report.post_state_digest,
+            buy_report.observed_slot, sell_report.observed_slot,
+            buy_report.input_amount_raw, buy_report.output_amount_raw,
+            sell_report.input_amount_raw, sell_report.output_amount_raw,
+            buy_report.transfer_fee_raw, sell_report.transfer_fee_raw,
+            buy_report.network_fees_lamports, sell_report.network_fees_lamports,
+            buy_report.rent_lamports, sell_report.rent_lamports,
+        );
+        if !is_json_object(&evidence) {
+            return Err("validated_round_trip_evidence_serialization_failed".into());
+        }
+
+        let research_mode = if entry_already_persisted {
+            let existing = self.positions.get(idempotency_key)
+                .filter(|position| !position.closed && position.mint == buy_report.mint)
+                .ok_or("recovered_paper_entry_missing_open_position")?;
+            if (existing.remaining_token_quantity - amounts.bought_token_quantity).abs() > 1e-10
+                || (existing.remaining_cost_basis_sol - amounts.buy_input_sol - amounts.buy_fees_sol).abs() > 1e-9 {
+                return Err("recovered_paper_entry_quantity_or_cost_mismatch".into());
+            }
+            existing.research_mode
+        } else {
+            if self.risk_state.new_entries_frozen || self.risk_state.strategy_paused {
+                return Err("new_entries_disabled".into());
+            }
+            let decision = runtime.evaluate_entry(input, key);
+            if !matches!(decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch)
+                || !decision.estimated_position_sol.is_finite()
+                || decision.estimated_position_sol <= 0.0
+                || (decision.action == EntryAction::EnterPaperResearch) != decision.research_mode
+                || amounts.buy_input_sol + amounts.buy_fees_sol > decision.estimated_position_sol + 1e-9 {
+                return Err("adaptive_strategy_did_not_authorize_validated_round_trip".into());
+            }
+            if self.positions.values().any(|position|
+                !position.closed && position.mint == buy_report.mint && position.position_id != idempotency_key) {
+                return Err("portfolio_max_positions_per_mint_reached".into());
+            }
+            let portfolio = self.portfolio_risk_snapshot().map_err(str::to_string)?;
+            if portfolio.open_positions >= portfolio.max_open_positions
+                || amounts.buy_input_sol + amounts.buy_fees_sol > portfolio.available_after_reserve_sol {
+                return Err("portfolio_capacity_or_reserve_gate_rejected".into());
+            }
+            let entry_request = PaperOpenRequest {
+                idempotency_key: buy_key.clone(),
+                mint: buy_report.mint.clone(),
+                decision: decision.clone(),
+                entry_quote_price: entry_price,
+                quote_age_ms: buy_report.quote_age_ms,
+                quote_fresh: true,
+                fill_fraction: amounts.buy_input_sol / decision.estimated_position_sol,
+                fee_fraction: buy_fee_fraction,
+                slippage_fraction: 0.0,
+            };
+            if !(0.0..=1.0).contains(&entry_request.fill_fraction) || entry_request.fill_fraction <= 0.0 {
+                return Err("validated_buy_exceeds_strategy_position_budget".into());
+            }
+            let open_position = PaperPosition {
+                position_id: idempotency_key.to_string(),
+                mint: buy_report.mint.clone(),
+                remaining_token_quantity: amounts.bought_token_quantity,
+                remaining_cost_basis_sol: amounts.buy_input_sol + amounts.buy_fees_sol,
+                realized_net_pnl_sol: 0.0,
+                closed: false,
+                research_mode: decision.research_mode,
+                exit_review_required: false,
+                requested_reduction_bps: 0,
+            };
+            client.record_entry(account_id, &entry_request, &entry_fill, &open_position, &evidence, engine_version)
+                .map_err(|error| error.to_string())?;
+            // Record the durable BUY in memory immediately. A later SELL API
+            // failure can now be replayed without requiring a second entry gate.
+            self.open_requests.insert(idempotency_key.to_string(), (entry_request, entry_fill.clone()));
+            self.positions.insert(idempotency_key.to_string(), open_position);
+            self.recovered_idempotency_keys.insert(idempotency_key.to_string());
+            decision.research_mode
+        };
+
+        // Controlled failure injection for the localnet acceptance script.
+        // This is inert for every other execution origin and is never enabled
+        // by the normal Compose PAPER runtime.
+        if p0_failpoint_after_buy_commit_enabled(
+            buy_report.origin,
+            std::env::var("PAPER_P0_TEST_FAIL_AFTER_BUY_COMMIT").ok().as_deref(),
+        ) {
+            return Err("paper_p0_test_failpoint_after_buy_commit".into());
+        }
+
+        let exit_request = PaperCloseRequest {
+            idempotency_key: exit_key.clone(),
+            position_id: idempotency_key.to_string(),
+            exit_reason: Some(PaperExitReason::Manual),
+            exit_quote_price: exit_price,
+            quote_age_ms: sell_report.quote_age_ms,
+            quote_fresh: true,
+            close_fraction: 1.0,
+            fee_fraction: sell_fee_fraction,
+            slippage_fraction: 0.0,
+        };
+        let closed_position = PaperPosition {
+            position_id: idempotency_key.to_string(),
+            mint: buy_report.mint.clone(),
+            remaining_token_quantity: 0.0,
+            remaining_cost_basis_sol: 0.0,
+            realized_net_pnl_sol: amounts.net_pnl_sol,
+            closed: true,
+            research_mode,
+            exit_review_required: false,
+            requested_reduction_bps: 0,
+        };
+        client.record_exit(account_id, &exit_request, &exit_fill, &closed_position)
+            .map_err(|error| error.to_string())?;
+
+        let net_return_fraction = amounts.net_pnl_sol / (amounts.buy_input_sol + amounts.buy_fees_sol);
+        match runtime.learner.record_closed(ClosedTradeOutcome {
+            key,
+            position_id: idempotency_key.to_string(),
+            net_return_fraction,
+            closed_at_ms: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
+        }) {
+            Ok(()) | Err("duplicate_closed_position") => {},
+            Err(error) => return Err(format!("closed_trade_learner_rejected:{error}")),
+        }
+
+        self.close_requests.insert(exit_key.clone(), (exit_request, exit_fill.clone()));
+        self.positions.insert(idempotency_key.to_string(), closed_position);
+        self.recovered_idempotency_keys.insert(idempotency_key.to_string());
+        self.recovered_idempotency_keys.insert(exit_key);
+        Ok((entry_fill, exit_fill))
     }
 
     /// Persisted variant. The strategy and edge gates run before any ledger write.
@@ -921,6 +1200,19 @@ pub fn run_lab_smoke() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p0_buy_commit_failpoint_is_localnet_origin_only() {
+        use crate::paper_execution_evidence::SimulationOrigin;
+        assert!(p0_failpoint_after_buy_commit_enabled(
+            SimulationOrigin::LocalValidatorConfirmedExecution, Some("1")));
+        assert!(!p0_failpoint_after_buy_commit_enabled(
+            SimulationOrigin::LocalDeterministicValidator, Some("1")));
+        assert!(!p0_failpoint_after_buy_commit_enabled(
+            SimulationOrigin::LocalValidatorConfirmedExecution, Some("0")));
+        assert!(!p0_failpoint_after_buy_commit_enabled(
+            SimulationOrigin::LocalValidatorConfirmedExecution, None));
+    }
     use crate::adaptive::{AdaptiveDecision, MarketRegime, PositionAction};
     use crate::strategy::{EntryAction, StrategyDecision};
     fn decision()->StrategyDecision {

@@ -2955,6 +2955,79 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
     })
 
 
+async def internal_local_execution_evidence(request: web.Request) -> web.Response:
+    """Return only complete, reconciled localnet BUY/SELL pairs for one PAPER account."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.query.get("account_id", ""))
+        limit = max(1, min(int(request.query.get("limit", "10")), 10))
+    except (ValueError, TypeError, AttributeError):
+        raise web.HTTPBadRequest(text="invalid_local_execution_evidence_account_or_limit")
+    async with request.app[POOL_KEY].acquire() as conn:
+        rows = await conn.fetch(
+            """WITH paired AS (
+                 SELECT regexp_replace(idempotency_key, ':(buy|sell)$', '') AS round_trip_id,
+                        count(*) FILTER (WHERE leg='buy') AS buy_count,
+                        count(*) FILTER (WHERE leg='sell') AS sell_count,
+                        max(reconciled_at) AS reconciled_at
+                 FROM paper_local_executions
+                 WHERE cluster='localnet' AND status='reconciled'
+                   AND signature IS NOT NULL AND reconciled_at IS NOT NULL
+                   AND request_evidence->>'paper_account_id'=$1
+                 GROUP BY regexp_replace(idempotency_key, ':(buy|sell)$', '')
+                 HAVING count(*) FILTER (WHERE leg='buy')=1
+                    AND count(*) FILTER (WHERE leg='sell')=1
+                 ORDER BY max(reconciled_at) DESC
+                 LIMIT $2
+               )
+               SELECT e.execution_id::text AS execution_id,e.idempotency_key,
+                      e.mint,e.quote_mint,e.leg,e.status,e.signature,
+                      e.final_evidence,e.request_evidence
+               FROM paper_local_executions e
+               JOIN paired p
+                 ON regexp_replace(e.idempotency_key, ':(buy|sell)$', '')=p.round_trip_id
+               WHERE e.cluster='localnet' AND e.status='reconciled'
+                 AND e.request_evidence->>'paper_account_id'=$1
+                 AND NOT (
+                   EXISTS (SELECT 1 FROM paper_order_requests b
+                           WHERE b.account_id=$1::uuid
+                             AND b.idempotency_key=p.round_trip_id || ':buy'
+                             AND b.status='filled')
+                   AND
+                   EXISTS (SELECT 1 FROM paper_order_requests x
+                           WHERE x.account_id=$1::uuid
+                             AND x.idempotency_key=p.round_trip_id || ':sell'
+                             AND x.status='filled')
+                 )
+               ORDER BY p.reconciled_at,e.leg""",
+            str(account_id), limit,
+        )
+    items = []
+    for row in rows:
+        final_evidence = _json_value(row["final_evidence"])
+        request_evidence = _json_value(row["request_evidence"])
+        if not isinstance(final_evidence, dict) or not isinstance(request_evidence, dict):
+            continue
+        envelope = request_evidence.get("strategy_input_envelope")
+        digest = request_evidence.get("decision_digest")
+        if not isinstance(envelope, str) or not isinstance(digest, str):
+            continue
+        items.append({
+            "execution_id": row["execution_id"],
+            "idempotency_key": row["idempotency_key"],
+            "mint": row["mint"], "quote_mint": row["quote_mint"],
+            "leg": row["leg"], "status": row["status"],
+            "signature": row["signature"], "decision_digest": digest,
+            "strategy_input_envelope": envelope,
+            "final_evidence": final_evidence,
+        })
+    return web.json_response({
+        "source": "postgresql_reconciled_localnet_execution_journal",
+        "cluster": "localnet", "items": items,
+    })
+
+
 async def internal_strategy_health(request: web.Request) -> web.Response:
     raw = await request.read()
     await authenticate_internal_paper(request, raw)
@@ -3353,6 +3426,7 @@ def create_app(
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/trade-scores", internal_paper_trade_scores)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/strategy-health", internal_strategy_health)
     app.router.add_get("/internal/v1/candidates/queue", internal_candidate_queue)
+    app.router.add_get("/internal/v1/paper/local-executions/reconciled", internal_local_execution_evidence)
     app.router.add_post("/internal/v1/paper/position-directive", internal_paper_position_directive)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/controller-state", internal_paper_controller_state)
     app.router.add_post("/internal/v1/paper/controller-state", internal_paper_controller_state_update)

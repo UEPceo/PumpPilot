@@ -1,0 +1,406 @@
+"""Sequential localnet Pump/PumpSwap BUY→SELL fixture runner.
+
+This is a test harness only. It funds a disposable in-memory payer, creates
+canonical user ATAs, wraps local SOL as WSOL, then executes a guarded BUY and
+an exact-quantity SELL through the journaled loopback-only backend.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import os
+import secrets
+import time
+from uuid import UUID
+from typing import Any, Mapping
+
+import aiohttp
+from solders.hash import Hash
+from solders.instruction import AccountMeta, Instruction
+from solders.message import Message
+from solders.pubkey import Pubkey
+from solders.transaction import VersionedTransaction
+
+from .auth import internal_request_signature
+from .local_validator_paper import LocalValidatorError, LocalValidatorExecutionBackend
+from .pump_instruction_builder import (
+    ASSOCIATED_TOKEN_PROGRAM_ID, BUYBACK_FEE_RECIPIENT_WALLETS,
+    PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID,
+    SYSTEM_PROGRAM_ID as BUILDER_SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID,
+    build_unsigned_swap_transaction,
+)
+from .devnet_pump_signer_guard import validate_pump_devnet_transaction
+
+WSOL_MINT = "So11111111111111111111111111111111111111112"
+
+
+async def _rpc(session: aiohttp.ClientSession, url: str, method: str, params: list[Any]) -> Any:
+    async with session.post(url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}) as response:
+        response.raise_for_status()
+        body = await response.json()
+    if not isinstance(body, dict) or body.get("error") or "result" not in body:
+        raise LocalValidatorError(f"local_fixture_rpc_{method}_failed")
+    return body["result"]
+
+
+def _ata(owner: Pubkey, mint: Pubkey, token_program: Pubkey) -> Pubkey:
+    return Pubkey.find_program_address(
+        [bytes(owner), bytes(token_program), bytes(mint)],
+        ASSOCIATED_TOKEN_PROGRAM_ID,
+    )[0]
+
+
+def _signed_transaction(instructions: list[Instruction], payer: Pubkey, keypair, blockhash: str) -> str:
+    message = Message.new_with_blockhash(instructions, payer, Hash.from_string(blockhash))
+    transaction = VersionedTransaction(message, [keypair])
+    return base64.b64encode(bytes(transaction)).decode("ascii")
+
+
+async def fetch_strategy_input_envelope(
+    mint: str, *, api_base_url: str | None = None, internal_secret: str | None = None,
+    timeout: aiohttp.ClientTimeout | None = None,
+) -> str:
+    """Fetch the exact HMAC-authenticated StrategyInput envelope for this local round trip."""
+    base_url = (api_base_url or os.environ.get("PUMPPILOT_INTERNAL_API_URL", "http://api:8080")).rstrip("/")
+    secret = internal_secret or os.environ.get("PUMPPILOT_INTERNAL_PAPER_SECRET", "")
+    if len(secret.encode("utf-8")) < 32:
+        raise LocalValidatorError("local_fixture_internal_paper_secret_missing")
+    path = f"/internal/v1/market/{mint}/strategy-input-evidence"
+    timestamp = str(int(time.time()))
+    nonce = secrets.token_urlsafe(24)
+    signature = internal_request_signature(secret, timestamp, nonce, "GET", path, b"")
+    headers = {
+        "X-PumpPilot-Timestamp": timestamp,
+        "X-PumpPilot-Nonce": nonce,
+        "X-PumpPilot-Signature": signature,
+    }
+    async with aiohttp.ClientSession(timeout=timeout or aiohttp.ClientTimeout(total=15)) as session:
+        async with session.get(base_url + path, headers=headers) as response:
+            if response.status != 200:
+                raise LocalValidatorError(f"local_fixture_strategy_input_http_{response.status}")
+            envelope = await response.text()
+    if not envelope.lstrip().startswith("{") or not envelope.rstrip().endswith("}"):
+        raise LocalValidatorError("local_fixture_strategy_input_response_invalid")
+    if len(envelope) > 28_000:
+        raise LocalValidatorError("local_fixture_strategy_input_response_too_large")
+    return envelope
+
+
+async def _latest_blockhash(session: aiohttp.ClientSession, url: str) -> str:
+    result = await _rpc(session, url, "getLatestBlockhash", [{"commitment": "confirmed"}])
+    return result["value"]["blockhash"]
+
+
+async def _confirm(session: aiohttp.ClientSession, url: str, signature: str, polls: int = 40) -> None:
+    for _ in range(polls):
+        result = await _rpc(session, url, "getSignatureStatuses", [[signature], {"searchTransactionHistory": True}])
+        statuses = result.get("value", [])
+        status = statuses[0] if statuses else None
+        if isinstance(status, dict):
+            if status.get("err") is not None:
+                raise LocalValidatorError("local_fixture_setup_transaction_failed")
+            if status.get("confirmationStatus") == "finalized":
+                return
+        await __import__("asyncio").sleep(0.25)
+    raise LocalValidatorError("local_fixture_setup_confirmation_timeout")
+
+
+async def _send_setup(session: aiohttp.ClientSession, url: str, backend: LocalValidatorExecutionBackend,
+                      instructions: list[Instruction]) -> int:
+    blockhash = await _latest_blockhash(session, url)
+    encoded = _signed_transaction(instructions, backend.payer.pubkey(), backend.payer, blockhash)
+    signature = await _rpc(session, url, "sendTransaction", [
+        encoded, {"encoding": "base64", "skipPreflight": False, "preflightCommitment": "confirmed", "maxRetries": 0},
+    ])
+    await _confirm(session, url, signature)
+    tx_result = await _rpc(session, url, "getTransaction", [
+        signature, {"encoding": "jsonParsed", "commitment": "finalized", "maxSupportedTransactionVersion": 0},
+    ])
+    fee = tx_result.get("meta", {}).get("fee") if isinstance(tx_result, dict) else None
+    if isinstance(fee, bool) or not isinstance(fee, int) or fee < 0:
+        raise LocalValidatorError("local_fixture_setup_fee_missing")
+    return fee
+
+
+async def _ensure_user_accounts(backend: LocalValidatorExecutionBackend, mint: str, token_program: str,
+                                quote_budget_lamports: int, venue: str,
+                                buyback_fee_recipient: str) -> tuple[str, str, int, int]:
+    from solders.pubkey import Pubkey
+
+    url = backend.rpc_url
+    owner = backend.payer.pubkey()
+    base_mint = Pubkey.from_string(mint)
+    quote_mint = Pubkey.from_string(WSOL_MINT)
+    base_program = Pubkey.from_string(token_program)
+    quote_program = TOKEN_PROGRAM_ID
+    base_ata = _ata(owner, base_mint, base_program)
+    quote_ata = _ata(owner, quote_mint, quote_program)
+    async with aiohttp.ClientSession(timeout=backend.timeout) as session:
+        airdrop = await _rpc(session, url, "requestAirdrop", [str(owner), max(1_000_000_000, quote_budget_lamports + 50_000_000)])
+        await _confirm(session, url, airdrop)
+        buyback_ata = Pubkey.from_string(buyback_fee_recipient)
+        buyback_wallet = None
+        if venue == "pumpswap":
+            buyback_wallet = next((
+                wallet for wallet in BUYBACK_FEE_RECIPIENT_WALLETS
+                if _ata(wallet, quote_mint, quote_program) == buyback_ata
+            ), None)
+            if buyback_wallet is None:
+                raise LocalValidatorError("local_fixture_buyback_ata_not_in_pinned_allowlist")
+            lookup_addresses = [str(base_ata), str(quote_ata), str(buyback_ata)]
+        else:
+            lookup_addresses = [str(base_ata), str(quote_ata)]
+        account_result = await _rpc(session, url, "getMultipleAccounts", [
+            lookup_addresses, {"encoding": "base64", "commitment": "confirmed"},
+        ])
+        values = account_result.get("value") if isinstance(account_result, dict) else None
+        if not isinstance(values, list) or len(values) != len(lookup_addresses):
+            raise LocalValidatorError("local_fixture_user_account_lookup_failed")
+        base_info, quote_info = values[:2]
+        buyback_info = values[2] if venue == "pumpswap" else None
+        setup: list[Instruction] = []
+        account_specs = [(base_ata, base_info, base_mint, base_program, owner)]
+        if venue == "pumpswap":
+            account_specs.extend([
+                (quote_ata, quote_info, quote_mint, quote_program, owner),
+                (buyback_ata, buyback_info, quote_mint, quote_program, buyback_wallet),
+            ])
+        for address, info, mint_key, program, token_owner in account_specs:
+            if info is None:
+                setup.append(Instruction(
+                    ASSOCIATED_TOKEN_PROGRAM_ID, b"",
+                    [
+                        AccountMeta(owner, True, True), AccountMeta(address, False, True),
+                        AccountMeta(token_owner, False, False), AccountMeta(mint_key, False, False),
+                        AccountMeta(BUILDER_SYSTEM_PROGRAM_ID, False, False),
+                        AccountMeta(program, False, False),
+                    ],
+                ))
+        rent_per_account = await _rpc(session, url, "getMinimumBalanceForRentExemption", [165])
+        rent_lamports = int(rent_per_account) * len(setup)
+        setup_network_fees = 0
+        if setup:
+            setup_network_fees += await _send_setup(session, url, backend, setup)
+        # Pump v3 SOL-paired trades debit payer lamports directly. PumpSwap
+        # trades debit the wrapped-SOL ATA, so only that venue wraps local SOL.
+        if venue == "pumpswap":
+            transfer_data = (2).to_bytes(4, "little") + int(quote_budget_lamports).to_bytes(8, "little")
+            transfer = Instruction(
+                BUILDER_SYSTEM_PROGRAM_ID, transfer_data,
+                [AccountMeta(owner, True, True), AccountMeta(quote_ata, False, True)],
+            )
+            sync_native = Instruction(quote_program, bytes((17,)), [AccountMeta(quote_ata, False, True)])
+            setup_network_fees += await _send_setup(session, url, backend, [transfer, sync_native])
+    return str(base_ata), str(quote_ata), rent_lamports, setup_network_fees
+
+
+# Account sizes include the Anchor 8-byte discriminator and are derived from
+# the pinned official Pump/PumpSwap IDL struct field layouts.
+PUMP_USER_VOLUME_ACCOUNT_SIZE = 106
+PUMPSWAP_USER_VOLUME_ACCOUNT_SIZE = 90
+PUMP_BONDING_CURVE_V3_ACCOUNT_SIZE = 206
+PUMPSWAP_POOL_ACCOUNT_SIZE = 287
+
+
+async def _execution_rent_requirements(
+    backend: LocalValidatorExecutionBackend, *, venue: str, user_volume_accumulator: str,
+    bonding_curve: str | None = None, pool: str | None = None,
+) -> int:
+    async with aiohttp.ClientSession(timeout=backend.timeout) as session:
+        rent_total = 0
+        volume_size = PUMP_USER_VOLUME_ACCOUNT_SIZE if venue == "pump" else PUMPSWAP_USER_VOLUME_ACCOUNT_SIZE
+        volume_owner = str(PUMP_PROGRAM_ID) if venue == "pump" else str(PUMPSWAP_PROGRAM_ID)
+        volume_info = await _rpc(session, backend.rpc_url, "getAccountInfo", [
+            user_volume_accumulator, {"encoding": "base64", "commitment": "confirmed"},
+        ])
+        value = volume_info.get("value")
+        if value is None:
+            rent_total += int(await _rpc(
+                session, backend.rpc_url, "getMinimumBalanceForRentExemption", [volume_size],
+            ))
+        else:
+            if value.get("owner") != volume_owner:
+                raise LocalValidatorError("local_fixture_user_volume_accumulator_owner_mismatch")
+            data = value.get("data")
+            encoded = data[0] if isinstance(data, list) and data else ""
+            data_len = len(base64.b64decode(encoded)) if encoded else 0
+            if data_len < volume_size:
+                minimum = int(await _rpc(
+                    session, backend.rpc_url, "getMinimumBalanceForRentExemption", [volume_size],
+                ))
+                rent_total += max(0, minimum - int(value.get("lamports", 0)))
+        if venue == "pumpswap" and pool:
+            pool_info = await _rpc(session, backend.rpc_url, "getAccountInfo", [
+                pool, {"encoding": "base64", "commitment": "confirmed"},
+            ])
+            pool_value = pool_info.get("value")
+            if not isinstance(pool_value, dict) or pool_value.get("owner") != str(PUMPSWAP_PROGRAM_ID):
+                raise LocalValidatorError("local_fixture_pumpswap_pool_owner_mismatch")
+            pool_data = pool_value.get("data")
+            pool_encoded = pool_data[0] if isinstance(pool_data, list) and pool_data else ""
+            pool_data_len = len(base64.b64decode(pool_encoded)) if pool_encoded else 0
+            if pool_data_len < PUMPSWAP_POOL_ACCOUNT_SIZE:
+                minimum = int(await _rpc(
+                    session, backend.rpc_url, "getMinimumBalanceForRentExemption",
+                    [PUMPSWAP_POOL_ACCOUNT_SIZE],
+                ))
+                rent_total += max(0, minimum - int(pool_value.get("lamports", 0)))
+        if venue == "pump" and bonding_curve:
+            curve_info = await _rpc(session, backend.rpc_url, "getAccountInfo", [
+                bonding_curve, {"encoding": "base64", "commitment": "confirmed"},
+            ])
+            curve = curve_info.get("value")
+            if not isinstance(curve, dict) or curve.get("owner") != str(PUMP_PROGRAM_ID):
+                raise LocalValidatorError("local_fixture_bonding_curve_owner_mismatch")
+            data = curve.get("data")
+            encoded = data[0] if isinstance(data, list) and data else ""
+            data_len = len(base64.b64decode(encoded)) if encoded else 0
+            if data_len < PUMP_BONDING_CURVE_V3_ACCOUNT_SIZE:
+                minimum = int(await _rpc(
+                    session, backend.rpc_url, "getMinimumBalanceForRentExemption",
+                    [PUMP_BONDING_CURVE_V3_ACCOUNT_SIZE],
+                ))
+                rent_total += max(0, minimum - int(curve.get("lamports", 0)))
+        return rent_total
+
+async def execute_local_pump_round_trip(
+    backend: LocalValidatorExecutionBackend,
+    *,
+    venue: str,
+    accounts: Mapping[str, str],
+    mint: str,
+    token_program: str,
+    quote_budget_lamports: int,
+    buy_token_amount_raw: int,
+    minimum_buy_token_raw: int,
+    minimum_sell_quote_raw: int,
+    round_trip_id: str,
+    strategy_input_envelope: str | None = None,
+    paper_account_id: str | None = None,
+) -> dict[str, Any]:
+    """Run a localnet BUY and an exact-quantity SELL, both journaled and finalized."""
+    if not isinstance(backend, LocalValidatorExecutionBackend) or backend.journal_pool is None:
+        raise LocalValidatorError("local_fixture_requires_journaled_localnet_backend")
+    if venue not in ("pump", "pumpswap") or mint == WSOL_MINT:
+        raise LocalValidatorError("local_fixture_venue_or_mint_invalid")
+    if not 16 <= len(round_trip_id) <= 90:
+        raise LocalValidatorError("local_fixture_round_trip_id_invalid")
+    if not isinstance(paper_account_id, str):
+        raise LocalValidatorError("local_fixture_paper_account_id_required")
+    try:
+        if str(UUID(paper_account_id)) != paper_account_id.lower():
+            raise ValueError()
+    except (ValueError, TypeError, AttributeError):
+        raise LocalValidatorError("local_fixture_paper_account_id_invalid") from None
+    if strategy_input_envelope is not None and (
+        not isinstance(strategy_input_envelope, str) or not 2 <= len(strategy_input_envelope) <= 28_000
+        or not strategy_input_envelope.lstrip().startswith("{") or not strategy_input_envelope.rstrip().endswith("}")
+    ):
+        raise LocalValidatorError("local_fixture_strategy_input_envelope_invalid")
+    if accounts.get("base_mint") != mint or accounts.get("quote_mint") != WSOL_MINT:
+        raise LocalValidatorError("local_fixture_account_mint_binding_mismatch")
+    if accounts.get("quote_token_program") != str(TOKEN_PROGRAM_ID):
+        raise LocalValidatorError("local_fixture_wsol_token_program_mismatch")
+    if token_program != str(TOKEN_PROGRAM_ID) or accounts.get("base_token_program") != token_program:
+        # Token-2022 transfer-fee extensions must be decoded and bound before
+        # exact raw-quantity ledger import is enabled for this fixture.
+        raise LocalValidatorError("local_fixture_token2022_fee_evidence_not_wired")
+    if quote_budget_lamports <= 0 or buy_token_amount_raw <= 0 or minimum_buy_token_raw <= 0 or minimum_sell_quote_raw <= 0:
+        raise LocalValidatorError("local_fixture_amounts_invalid")
+    if minimum_buy_token_raw > buy_token_amount_raw:
+        raise LocalValidatorError("local_fixture_buy_minimum_exceeds_target")
+
+    base_ata, quote_ata, rent_lamports, setup_network_fees = await _ensure_user_accounts(
+        backend, mint, token_program, quote_budget_lamports, venue,
+        accounts["buyback_fee_recipient"],
+    )
+    if strategy_input_envelope is None:
+        strategy_input_envelope = await fetch_strategy_input_envelope(mint, timeout=backend.timeout)
+    decision_digest = hashlib.sha256(strategy_input_envelope.encode("utf-8")).hexdigest()
+    try:
+        paper_account_id = str(UUID(paper_account_id or os.environ.get("PAPER_ACCOUNT_ID", "")))
+    except (ValueError, TypeError, AttributeError):
+        raise LocalValidatorError("local_fixture_paper_account_id_required") from None
+    bound = dict(accounts)
+    if venue == "pump":
+        bound["user"] = backend.payer_pubkey
+        bound["associated_base_user"] = base_ata
+        bound["associated_quote_user"] = quote_ata
+        bound["user_volume_accumulator"] = str(Pubkey.find_program_address(
+            [b"user_volume_accumulator", bytes(backend.payer.pubkey())],
+            PUMP_PROGRAM_ID,
+        )[0])
+        program_id = str(PUMP_PROGRAM_ID)
+    else:
+        bound["user"] = backend.payer_pubkey
+        bound["user_base_token_account"] = base_ata
+        bound["user_quote_token_account"] = quote_ata
+        bound["user_volume_accumulator"] = str(Pubkey.find_program_address(
+            [b"user_volume_accumulator", bytes(backend.payer.pubkey())],
+            Pubkey.from_string(PUMPSWAP_PROGRAM_ID),
+        )[0])
+        program_id = str(PUMPSWAP_PROGRAM_ID)
+
+    execution_rent_lamports = await _execution_rent_requirements(
+        backend, venue=venue, user_volume_accumulator=bound["user_volume_accumulator"],
+        bonding_curve=bound.get("bonding_curve"), pool=bound.get("pool"),
+    )
+    rent_lamports += execution_rent_lamports
+    quote_mode = "lamports" if venue == "pump" else "token"
+    quote_account = backend.payer_pubkey if quote_mode == "lamports" else quote_ata
+
+    async with aiohttp.ClientSession(timeout=backend.timeout) as session:
+        buy_blockhash = await _latest_blockhash(session, backend.rpc_url)
+    buy_tx = build_unsigned_swap_transaction(
+        venue=venue, leg="buy", accounts=bound,
+        amount_raw=buy_token_amount_raw, limit_amount_raw=quote_budget_lamports,
+        recent_blockhash=buy_blockhash,
+    )
+    validate_pump_devnet_transaction(
+        buy_tx, expected_wallet=backend.payer_pubkey, expected_mint=mint,
+        expected_quote_mint=WSOL_MINT,
+        expected_curve_or_pool=bound["bonding_curve"] if venue == "pump" else bound["pool"],
+        expected_amount=buy_token_amount_raw, expected_limit_amount=quote_budget_lamports,
+        venue=venue, leg="buy",
+    )
+    buy = await backend.execute(
+        encoded_transaction=buy_tx, expected_program_ids={program_id},
+        mint=mint, quote_mint=WSOL_MINT, token_account=base_ata, quote_account=quote_account,
+        leg="buy", expected_input_raw=quote_budget_lamports,
+        minimum_output_raw=minimum_buy_token_raw,
+        idempotency_key=f"{round_trip_id}:buy", decision_digest=decision_digest,
+        strategy_input_envelope=strategy_input_envelope, paper_account_id=paper_account_id, rent_lamports=rent_lamports,
+        additional_network_fees_lamports=setup_network_fees, quote_mode=quote_mode,
+        rent_in_execution_lamports=execution_rent_lamports,
+    )
+    exact_bought_raw = int(buy["output_amount_raw"])
+    if exact_bought_raw <= 0:
+        raise LocalValidatorError("local_fixture_buy_output_invalid")
+    async with aiohttp.ClientSession(timeout=backend.timeout) as session:
+        sell_blockhash = await _latest_blockhash(session, backend.rpc_url)
+    sell_tx = build_unsigned_swap_transaction(
+        venue=venue, leg="sell", accounts=bound,
+        amount_raw=exact_bought_raw, limit_amount_raw=minimum_sell_quote_raw,
+        recent_blockhash=sell_blockhash,
+    )
+    validate_pump_devnet_transaction(
+        sell_tx, expected_wallet=backend.payer_pubkey, expected_mint=mint,
+        expected_quote_mint=WSOL_MINT,
+        expected_curve_or_pool=bound["bonding_curve"] if venue == "pump" else bound["pool"],
+        expected_amount=exact_bought_raw, expected_limit_amount=minimum_sell_quote_raw,
+        venue=venue, leg="sell",
+    )
+    sell = await backend.execute(
+        encoded_transaction=sell_tx, expected_program_ids={program_id},
+        mint=mint, quote_mint=WSOL_MINT, token_account=base_ata, quote_account=quote_account,
+        leg="sell", expected_input_raw=exact_bought_raw,
+        minimum_output_raw=minimum_sell_quote_raw,
+        idempotency_key=f"{round_trip_id}:sell", decision_digest=decision_digest,
+        strategy_input_envelope=strategy_input_envelope, paper_account_id=paper_account_id, quote_mode=quote_mode,
+    )
+    if int(sell["input_amount_raw"]) != exact_bought_raw:
+        raise LocalValidatorError("local_fixture_sell_not_exact_buy_quantity")
+    return {"origin": "local_validator_confirmed_execution", "cluster": "localnet",
+            "round_trip_id": round_trip_id, "mint": mint,
+            "buy": buy, "sell": sell, "signed": True, "broadcast": True,
+            "both_finalized_and_reconciled": True}

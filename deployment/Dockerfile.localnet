@@ -1,0 +1,31 @@
+FROM python:3.12-slim
+
+ARG AGAVE_VERSION=v4.4.2
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /app
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl gcc libpq-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY collector/requirements.txt /app/collector/requirements.txt
+RUN pip install --no-cache-dir -r /app/collector/requirements.txt
+
+RUN useradd --create-home --uid 10001 --shell /bin/bash pumppilot \
+    && mkdir -p /data/localnet \
+    && chown -R 10001:10001 /data/localnet /app
+
+COPY --chown=10001:10001 collector /app/collector
+COPY --chown=10001:10001 deployment /app/deployment
+
+USER 10001:10001
+ENV HOME=/home/pumppilot \
+    PATH=/home/pumppilot/.local/share/solana/install/active_release/bin:$PATH
+
+RUN sh -c "$(curl -sSfL https://release.anza.xyz/${AGAVE_VERSION}/install)" \
+    && command -v solana-test-validator
+
+ENTRYPOINT ["python", "-m", "collector.local_p0_roundtrip"]

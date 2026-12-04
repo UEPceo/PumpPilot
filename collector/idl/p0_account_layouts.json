@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "sources": {
+    "pump": {
+      "repository": "pump-fun/pump-public-docs",
+      "path": "idl/pump.json",
+      "commit": "e244b35ba70864c029411e81ed1bbd4dee4d2926"
+    },
+    "pumpswap": {
+      "repository": "pump-fun/pump-public-docs",
+      "path": "idl/pump_amm.json",
+      "commit": "8cda1fa30ea658b20909d8aedf002047119388d2"
+    }
+  },
+  "pump": {
+    "BondingCurve": {
+      "discriminator": [23, 183, 248, 55, 96, 216, 172, 96],
+      "size": 206
+    },
+    "UserVolumeAccumulator": {
+      "discriminator": [86, 255, 112, 14, 102, 53, 154, 250],
+      "size": 106
+    }
+  },
+  "pumpswap": {
+    "Pool": {
+      "discriminator": [241, 154, 109, 4, 17, 177, 109, 188],
+      "size": 287
+    },
+    "UserVolumeAccumulator": {
+      "discriminator": [86, 255, 112, 14, 102, 53, 154, 250],
+      "size": 90
+    }
+  }
+}

@@ -25,6 +25,7 @@ class AuthTests(unittest.TestCase):
         self.assertIn("/internal/v1/paper/observation", paths)
         self.assertIn("/internal/v1/paper/entry", paths)
         self.assertIn("/internal/v1/paper/exit", paths)
+        self.assertIn("/internal/v1/paper/local-executions/reconciled", paths)
         self.assertIn("/internal/v1/paper/accounts/{account_id}/edge-history", paths)
         self.assertIn("/internal/v1/paper/freeze", paths)
         self.assertIn("/internal/v1/paper/position-directive", paths)

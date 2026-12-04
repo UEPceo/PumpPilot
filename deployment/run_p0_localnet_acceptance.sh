@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+ENV_FILE="deployment/.env"
+MANIFEST_HOST="${1:-deployment/localnet-pumpswap-manifest.json}"
+MANIFEST_CONTAINER="/app/${MANIFEST_HOST}"
+ROUND_TRIP_ID="${ROUND_TRIP_ID:-p0-localnet-$(date -u +%Y%m%dT%H%M%S)-$$}"
+QUOTE_BUDGET="${P0_QUOTE_BUDGET_LAMPORTS:-10000000}"
+BUY_AMOUNT="${P0_BUY_TOKEN_AMOUNT_RAW:-1000000}"
+MIN_BUY="${P0_MIN_BUY_TOKEN_RAW:-1}"
+MIN_SELL="${P0_MIN_SELL_QUOTE_RAW:-1}"
+
+if [[ ! -f "$ENV_FILE" ]]; then
+  echo "missing deployment/.env; copy deployment/.env.example and configure the existing PAPER account first" >&2
+  exit 2
+fi
+if [[ ! -f "$MANIFEST_HOST" ]]; then
+  echo "missing localnet manifest: $MANIFEST_HOST; copy and fill the matching .example.json template" >&2
+  exit 2
+fi
+
+COMPOSE=(docker compose --env-file "$ENV_FILE" -f deployment/docker-compose.yml)
+
+echo "Running isolated localnet BUY->SELL round trip: $ROUND_TRIP_ID"
+"${COMPOSE[@]}" --profile localnet run --build --rm localnet-runner \
+  --manifest "$MANIFEST_CONTAINER" --fresh --round-trip-id "$ROUND_TRIP_ID" \
+  --quote-budget-lamports "$QUOTE_BUDGET" \
+  --buy-token-amount-raw "$BUY_AMOUNT" \
+  --minimum-buy-token-raw "$MIN_BUY" \
+  --minimum-sell-quote-raw "$MIN_SELL" --execute-only
+
+echo "Stopping the normal PAPER daemon and injecting a crash boundary after the durable BUY commit"
+"${COMPOSE[@]}" stop paper-runtime
+set +e
+timeout 35s "${COMPOSE[@]}" run --build --rm --no-deps \
+  -e PAPER_P0_TEST_FAIL_AFTER_BUY_COMMIT=1 \
+  -e PAPER_RECONCILE_INTERVAL_SECONDS=5 \
+  -e PAPER_OBSERVATION_MINUTES=1 \
+  paper-runtime
+FAILPOINT_STATUS=$?
+set -e
+if [[ "$FAILPOINT_STATUS" -ne 124 ]]; then
+  echo "P0 BUY-commit failure-injection daemon exited unexpectedly: $FAILPOINT_STATUS" >&2
+  exit 4
+fi
+
+"${COMPOSE[@]}" --profile localnet run --rm localnet-runner \
+  --verify-buy-committed --round-trip-id "$ROUND_TRIP_ID"
+
+echo "Restarting the normal PAPER runtime; it must recover the open BUY and commit the exact SELL"
+"${COMPOSE[@]}" up -d --build paper-runtime
+"${COMPOSE[@]}" --profile localnet run --rm localnet-runner \
+  --wait-verify-only --round-trip-id "$ROUND_TRIP_ID"
+
+echo "Restarting once more to verify the closed outcome is restored into the learner"
+RESTARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+"${COMPOSE[@]}" restart paper-runtime
+
+RESTORED_CLOSED_OUTCOMES=""
+for _attempt in $(seq 1 30); do
+  RESTORED_CLOSED_OUTCOMES="$("${COMPOSE[@]}" logs --since="$RESTARTED_AT" paper-runtime 2>/dev/null \
+    | grep -Eo '"restored_closed_outcomes":[0-9]+' | tail -n 1 | cut -d: -f2 || true)"
+  if [[ -n "$RESTORED_CLOSED_OUTCOMES" && "$RESTORED_CLOSED_OUTCOMES" -ge 1 ]]; then
+    break
+  fi
+  sleep 2
+done
+if [[ -z "$RESTORED_CLOSED_OUTCOMES" || "$RESTORED_CLOSED_OUTCOMES" -lt 1 ]]; then
+  echo "PAPER runtime did not confirm closed-outcome learner restoration after restart" >&2
+  "${COMPOSE[@]}" logs --tail=100 paper-runtime >&2 || true
+  exit 3
+fi
+
+"${COMPOSE[@]}" --profile localnet run --rm localnet-runner \
+  --verify-only --round-trip-id "$ROUND_TRIP_ID"
+
+echo "P0 localnet ledger, BUY recovery, SELL close, learner restoration and idempotency passed: $ROUND_TRIP_ID"
