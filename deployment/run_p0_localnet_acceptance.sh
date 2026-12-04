@@ -35,7 +35,7 @@ echo "Running isolated localnet BUY->SELL round trip: $ROUND_TRIP_ID"
 echo "Stopping the normal PAPER daemon and injecting a crash boundary after the durable BUY commit"
 "${COMPOSE[@]}" stop paper-runtime
 set +e
-timeout 35s "${COMPOSE[@]}" run --rm --no-deps \
+timeout 35s "${COMPOSE[@]}" run --build --rm --no-deps \
   -e PAPER_P0_TEST_FAIL_AFTER_BUY_COMMIT=1 \
   -e PAPER_RECONCILE_INTERVAL_SECONDS=5 \
   -e PAPER_OBSERVATION_MINUTES=1 \
@@ -52,7 +52,7 @@ fi
 
 echo "Restarting the normal PAPER runtime; it must recover the open BUY and commit the exact SELL"
 RESTARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-"${COMPOSE[@]}" up -d paper-runtime
+"${COMPOSE[@]}" up -d --build paper-runtime
 
 RESTORED_CLOSED_OUTCOMES=""
 for _attempt in $(seq 1 30); do
