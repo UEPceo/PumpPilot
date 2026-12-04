@@ -167,6 +167,8 @@ class DevnetPumpRunnerTests(unittest.IsolatedAsyncioTestCase):
             "input_amount_raw": "1000",
             "minimum_output_raw": "900",
             "account_evidence": {},
+            "base_token_program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+            "quote_token_program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
         }
         with self.assertRaisesRegex(ValueError, "plan_state_invalid"):
             await execute_devnet_pump_swap(
