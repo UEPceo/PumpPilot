@@ -388,7 +388,11 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
         raise RuntimeError("PUMPFUN_CURVE_QUOTE_SIZE_SOL_must_be_between_0.001_and_5")
     timeout = aiohttp.ClientTimeout(total=8)
     connector = aiohttp.TCPConnector(limit=16, ttl_dns_cache=300)
-    semaphore = asyncio.Semaphore(8)
+    # Each bonding-curve fee schedule requires several dual-RPC account reads.
+    # Eight concurrent mints multiplied that fan-out into provider HTTP 429s,
+    # leaving every quote gross-only. Serialize the bounded quote batch so both
+    # independent providers can serve each evidence set without weakening quorum.
+    semaphore = asyncio.Semaphore(1)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         while True:
             try:
