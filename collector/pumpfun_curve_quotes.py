@@ -404,7 +404,7 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                                 bearer_a = os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip()
                                 bearer_b = os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip()
                                 snapshot = await fetch_pumpswap_snapshot(
-                                    session, mint=state.mint, creator=state.creator,
+                                    session, mint=state.mint,
                                     rpc_a=rpc_a, rpc_b=rpc_b,
                                     bearer_a=bearer_a, bearer_b=bearer_b,
                                 )
