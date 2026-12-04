@@ -18,6 +18,8 @@ TOKEN_PROGRAM_IDS = frozenset({
 })
 COMPUTE_BUDGET_PROGRAM = "ComputeBudget111111111111111111111111111111"
 ASSOCIATED_TOKEN_PROGRAM_ID = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+SYSTEM_PROGRAM_ID = "11111111111111111111111111111111"
+WSOL_MINT = "So11111111111111111111111111111111111111112"
 
 class LocalValidatorError(ValueError):
     pass
@@ -139,6 +141,49 @@ def validate_simulated_token_deltas(*, before: dict[str, Any], simulated: dict[s
         "token_decimals": token_decimals, "quote_decimals": quote_decimals,
         "pre_slot": pre_slot, "simulation_slot": post_slot}
 
+def validate_simulated_lamport_quote_deltas(*, before: dict[str, Any], simulated: dict[str, Any],
+    mint: str, owner: str, leg: str, expected_input_raw: int, minimum_output_raw: int,
+    network_fee_lamports: int, rent_in_execution_lamports: int = 0,
+    max_slot_gap: int = 2) -> dict[str, int]:
+    if leg not in {"buy", "sell"} or expected_input_raw <= 0 or minimum_output_raw <= 0:
+        raise LocalValidatorError("simulation_intent_invalid")
+    pre_slot = before.get("context", {}).get("slot")
+    post_slot = simulated.get("context", {}).get("slot")
+    if (isinstance(pre_slot, bool) or not isinstance(pre_slot, int) or pre_slot <= 0
+            or isinstance(post_slot, bool) or not isinstance(post_slot, int)
+            or isinstance(max_slot_gap, bool) or not isinstance(max_slot_gap, int)
+            or max_slot_gap < 0 or post_slot < pre_slot or post_slot - pre_slot > max_slot_gap):
+        raise LocalValidatorError("simulation_slot_stale")
+    pre_token, token_decimals = _token_account(_account_at(before, 0), mint=mint, owner=owner)
+    post_token, post_decimals = _token_account(_account_at(simulated, 0), mint=mint, owner=owner)
+    payer_before = _account_at(before, 1)
+    payer_after = _account_at(simulated, 1)
+    if payer_before.get("owner") != SYSTEM_PROGRAM_ID or payer_after.get("owner") != SYSTEM_PROGRAM_ID:
+        raise LocalValidatorError("quote_payer_system_account_unverified")
+    pre_lamports, post_lamports = payer_before.get("lamports"), payer_after.get("lamports")
+    for value in (pre_lamports, post_lamports, network_fee_lamports, rent_in_execution_lamports):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise LocalValidatorError("quote_payer_lamport_delta_invalid")
+    if token_decimals != post_decimals:
+        raise LocalValidatorError("token_decimals_changed_during_simulation")
+    token_delta = post_token - pre_token
+    if leg == "buy":
+        input_debit = pre_lamports - post_lamports - network_fee_lamports - rent_in_execution_lamports
+        output_credit = token_delta
+        if input_debit <= 0 or input_debit > expected_input_raw:
+            raise LocalValidatorError("simulation_input_debit_exceeds_budget")
+    else:
+        input_debit = -token_delta
+        output_credit = post_lamports - pre_lamports + network_fee_lamports
+        if input_debit != expected_input_raw:
+            raise LocalValidatorError("simulation_input_debit_not_exact")
+    if output_credit < minimum_output_raw or output_credit <= 0:
+        raise LocalValidatorError("simulation_output_below_minimum")
+    return {"input_amount_raw": input_debit, "output_amount_raw": output_credit,
+        "token_decimals": token_decimals, "quote_decimals": 9,
+        "pre_slot": pre_slot, "simulation_slot": post_slot}
+
+
 class LocalValidatorSimulationBackend:
     """Simulate a pre-built unsigned transaction against a loopback validator."""
     def __init__(self, rpc_url: str, *, timeout_seconds: float = 10.0):
@@ -247,7 +292,8 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
         leg: str, expected_input_raw: int, minimum_output_raw: int,
         idempotency_key: str | None = None, decision_digest: str | None = None,
         strategy_input_envelope: str | None = None, rent_lamports: int = 0,
-        additional_network_fees_lamports: int = 0) -> dict[str, Any]:
+        additional_network_fees_lamports: int = 0, quote_mode: str = "token",
+        rent_in_execution_lamports: int = 0) -> dict[str, Any]:
         import asyncio
         from uuid import NAMESPACE_URL, uuid5
         from solders.transaction import VersionedTransaction
@@ -276,9 +322,12 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             if decision_digest != envelope_digest:
                 raise LocalValidatorError("local_validator_strategy_input_digest_mismatch")
             for name, value in (("rent_lamports", rent_lamports),
-                                ("additional_network_fees_lamports", additional_network_fees_lamports)):
+                                ("additional_network_fees_lamports", additional_network_fees_lamports),
+                                ("rent_in_execution_lamports", rent_in_execution_lamports)):
                 if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 0xFFFFFFFFFFFFFFFF:
                     raise LocalValidatorError(f"local_validator_{name}_invalid")
+            if quote_mode not in {"token", "lamports"} or (quote_mode == "lamports" and quote_mint != WSOL_MINT):
+                raise LocalValidatorError("local_validator_quote_mode_invalid")
             execution_id = uuid5(NAMESPACE_URL, f"pumppilot-localnet:{idempotency_key}")
             from .local_execution_journal import reserve_execution, append_event
             request = {
@@ -289,7 +338,8 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
                 "unsigned_transaction_sha256": hashlib.sha256(raw).hexdigest(),
                 "request_evidence": {"decision_digest": decision_digest, "program_ids": sorted(expected_program_ids),
                     "strategy_input_envelope": strategy_input_envelope, "rent_lamports": rent_lamports,
-                    "additional_network_fees_lamports": additional_network_fees_lamports},
+                    "additional_network_fees_lamports": additional_network_fees_lamports,
+                    "quote_mode": quote_mode, "rent_in_execution_lamports": rent_in_execution_lamports},
             }
             async with self.journal_pool.acquire() as conn:
                 async with conn.transaction():
@@ -309,12 +359,17 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             if not isinstance(before_values, list) or len(before_values) != 2:
                 raise LocalValidatorError("local_validator_prestate_accounts_missing")
             _token_account(before_values[0], mint=mint, owner=self.payer_pubkey)
-            _token_account(before_values[1], mint=quote_mint, owner=self.payer_pubkey)
             legacy_token_program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
-            if before_values[0].get("owner") != legacy_token_program or before_values[1].get("owner") != legacy_token_program:
+            if before_values[0].get("owner") != legacy_token_program:
                 raise LocalValidatorError("local_validator_token2022_fee_evidence_not_wired")
             _assert_associated_token_account(token_account, mint=mint, owner=self.payer_pubkey, token_program=before_values[0].get("owner", ""))
-            _assert_associated_token_account(quote_account, mint=quote_mint, owner=self.payer_pubkey, token_program=before_values[1].get("owner", ""))
+            if quote_mode == "token":
+                _token_account(before_values[1], mint=quote_mint, owner=self.payer_pubkey)
+                if before_values[1].get("owner") != legacy_token_program:
+                    raise LocalValidatorError("local_validator_token2022_fee_evidence_not_wired")
+                _assert_associated_token_account(quote_account, mint=quote_mint, owner=self.payer_pubkey, token_program=before_values[1].get("owner", ""))
+            elif quote_account != self.payer_pubkey or before_values[1].get("owner") != SYSTEM_PROGRAM_ID:
+                raise LocalValidatorError("local_validator_lamport_quote_payer_binding_invalid")
             # Sign only after the unsigned message and both account identities pass.
             unsigned = VersionedTransaction.from_bytes(raw)
             signed = VersionedTransaction(unsigned.message, [self._payer])
@@ -341,10 +396,20 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             simulated_accounts = sim_value.get("accounts")
             if not isinstance(simulated_accounts, list) or len(simulated_accounts) != 2:
                 raise LocalValidatorError("local_validator_simulation_accounts_missing")
-            simulation_deltas = validate_simulated_token_deltas(
-                before=before, simulated={"context": sim.get("context"), "value": simulated_accounts},
-                mint=mint, quote_mint=quote_mint, owner=self.payer_pubkey, leg=leg,
-                expected_input_raw=expected_input_raw, minimum_output_raw=minimum_output_raw)
+            simulated_state = {"context": sim.get("context"), "value": simulated_accounts}
+            simulation_fee = sim_value.get("meta", {}).get("fee")
+            if isinstance(simulation_fee, bool) or not isinstance(simulation_fee, int) or simulation_fee < 0:
+                raise LocalValidatorError("local_validator_simulation_fee_missing")
+            if quote_mode == "token":
+                simulation_deltas = validate_simulated_token_deltas(
+                    before=before, simulated=simulated_state,
+                    mint=mint, quote_mint=quote_mint, owner=self.payer_pubkey, leg=leg,
+                    expected_input_raw=expected_input_raw, minimum_output_raw=minimum_output_raw)
+            else:
+                simulation_deltas = validate_simulated_lamport_quote_deltas(
+                    before=before, simulated=simulated_state, mint=mint, owner=self.payer_pubkey,
+                    leg=leg, expected_input_raw=expected_input_raw, minimum_output_raw=minimum_output_raw,
+                    network_fee_lamports=simulation_fee, rent_in_execution_lamports=rent_in_execution_lamports)
             if journal_execution_id is not None:
                 await self._journal_transition(journal_execution_id, "signed", "simulated",
                     event_type="simulation_passed",
@@ -417,10 +482,17 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
                 or isinstance(tx_slot, bool) or not isinstance(tx_slot, int)
                 or tx_slot < before_slot or after_slot < tx_slot or after_slot - tx_slot > 32):
             raise LocalValidatorError("local_validator_reconciliation_slot_invalid")
-        deltas = validate_simulated_token_deltas(
-            before=before, simulated=after, mint=mint, quote_mint=quote_mint,
-            owner=self.payer_pubkey, leg=leg, expected_input_raw=expected_input_raw,
-            minimum_output_raw=minimum_output_raw, max_slot_gap=32)
+        if quote_mode == "token":
+            deltas = validate_simulated_token_deltas(
+                before=before, simulated=after, mint=mint, quote_mint=quote_mint,
+                owner=self.payer_pubkey, leg=leg, expected_input_raw=expected_input_raw,
+                minimum_output_raw=minimum_output_raw, max_slot_gap=32)
+        else:
+            deltas = validate_simulated_lamport_quote_deltas(
+                before=before, simulated=after, mint=mint, owner=self.payer_pubkey,
+                leg=leg, expected_input_raw=expected_input_raw, minimum_output_raw=minimum_output_raw,
+                network_fee_lamports=meta.get("fee"), rent_in_execution_lamports=rent_in_execution_lamports,
+                max_slot_gap=32)
         before_values = before.get("value", [])
         after_values = after.get("value", [])
         network_fee = meta.get("fee")
