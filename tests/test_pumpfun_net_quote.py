@@ -59,7 +59,7 @@ def test_net_round_trip_accounts_for_each_cost_separately():
 
 
 def test_unknown_fee_schedule_fails_closed():
-    evidence = FeeScheduleEvidence(None, 50, TokenProgram.LEGACY, True, None, 100, 100)
+    evidence = FeeScheduleEvidence(None, 50, 0, 0, TokenProgram.LEGACY, True, None, 100, 100)
     with pytest.raises(NetQuoteError, match="fee_schedule_incomplete"):
         calculate_net_round_trip(evidence, amounts())
 
