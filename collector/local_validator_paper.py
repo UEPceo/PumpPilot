@@ -397,6 +397,7 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             sim_value = sim.get("value", {}) if isinstance(sim, dict) else {}
             if sim_value.get("err") is not None:
                 raise LocalValidatorError("local_validator_signed_simulation_failed")
+            simulation_completed_monotonic = time.monotonic()
             simulated_accounts = sim_value.get("accounts")
             if not isinstance(simulated_accounts, list) or len(simulated_accounts) != 2:
                 raise LocalValidatorError("local_validator_simulation_accounts_missing")
@@ -502,11 +503,18 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
         network_fee = meta.get("fee")
         if isinstance(network_fee, bool) or not isinstance(network_fee, int) or network_fee < 0:
             raise LocalValidatorError("local_validator_network_fee_missing")
-        quote_age_ms = int((time.monotonic() - execution_started) * 1000)
+        # The age is measured from the successful preflight simulation, not
+        # from transaction setup or wallet funding. The finalized account-state
+        # observation is separately bound to its own slot below.
+        quote_age_ms = int((time.monotonic() - simulation_completed_monotonic) * 1000)
+        if quote_age_ms > 3_000:
+            raise LocalValidatorError("local_validator_preflight_evidence_stale")
         final_evidence = {**deltas, "origin": "local_validator_confirmed_execution",
             "cluster": "localnet", "payer": self.payer_pubkey,
             "mint": mint, "quote_mint": quote_mint, "leg": leg,
-            "slot": tx_slot, "network_fee_lamports": network_fee + additional_network_fees_lamports,
+            "slot": after_slot, "transaction_slot": tx_slot,
+            "simulation_slot": simulation_deltas["simulation_slot"],
+            "network_fee_lamports": network_fee + additional_network_fees_lamports,
             "priority_fees_lamports": 0, "rent_lamports": rent_lamports,
             "jito_tip_lamports": 0, "protocol_fees_lamports": 0,
             "creator_fees_lamports": 0, "lp_fees_lamports": 0, "block0_fees_lamports": 0,
