@@ -768,5 +768,122 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["version"], 1)
         self.assertEqual(count, 0)
 
+
+    async def test_closed_trade_battery_partial_exit_replay_scoring_and_learning(self):
+        """Ten deterministic PAPER cycles: entry -> partial -> final close -> learner."""
+        position_ids = []
+        for index in range(10):
+            key = f"paper-e2e-battery-{self.account_id.hex}-{index:02d}"
+            payload = self.entry_payload(key)
+            payload["request"]["mint"] = f"synthetic-battery-mint-{index:02d}"
+            payload["evidence"]["adaptive_edge"] = {"regime": index % 3, "setup": 20 + index}
+            payload["fill"]["token_quantity"] = "0.04"
+            payload["position"]["remaining_token_quantity"] = "0.04"
+            await self.persist_entry(payload)
+            position_id = payload["position"]["position_id"]
+            position_ids.append(position_id)
+
+            partial_pnl = "0.0004" if index % 2 == 0 else "-0.0004"
+            final_pnl = "0.0006" if index % 2 == 0 else "-0.0006"
+            total_pnl = "0.001" if index % 2 == 0 else "-0.001"
+            partial_request = {
+                "idempotency_key": key + ":partial-1",
+                "exit_reason": "signal_reversal",
+                "exit_context": {"battery_case": index, "phase": "partial"},
+            }
+            partial_fill = {
+                "filled_size_sol": "0.013", "token_quantity": "0.01",
+                "effective_price": "1.3", "fee_sol": "0.000013",
+                "slippage_fraction": "0.002", "realized_net_pnl_sol": partial_pnl,
+            }
+            partial_position = {
+                "remaining_token_quantity": "0.03",
+                "remaining_cost_basis_sol": "0.0375375",
+                "realized_net_pnl_sol": partial_pnl, "closed": False,
+                "requested_reduction_bps": 0, "exit_review_required": False,
+            }
+            partial_kwargs = dict(
+                account_id=self.account_id, position_id=position_id,
+                request=partial_request, fill=partial_fill, position=partial_position,
+            )
+            first_partial, replay_partial = await asyncio.gather(
+                record_exit(self.pool, **partial_kwargs),
+                record_exit(self.pool, **partial_kwargs),
+            )
+            self.assertEqual({first_partial["replayed"], replay_partial["replayed"]}, {False, True})
+
+            final_request = {
+                "idempotency_key": key + ":final",
+                "exit_reason": "take_profit",
+                "exit_context": {"battery_case": index, "phase": "final"},
+            }
+            final_fill = {
+                "filled_size_sol": "0.042", "token_quantity": "0.03",
+                "effective_price": "1.4", "fee_sol": "0.000042",
+                "slippage_fraction": "0.002", "realized_net_pnl_sol": final_pnl,
+            }
+            final_position = {
+                "remaining_token_quantity": "0",
+                "remaining_cost_basis_sol": "0",
+                "realized_net_pnl_sol": total_pnl, "closed": True,
+                "requested_reduction_bps": 0, "exit_review_required": False,
+            }
+            final_kwargs = dict(
+                account_id=self.account_id, position_id=position_id,
+                request=final_request, fill=final_fill, position=final_position,
+            )
+            first_final = await record_exit(self.pool, **final_kwargs)
+            replay_final = await record_exit(self.pool, **final_kwargs)
+            self.assertFalse(first_final["replayed"])
+            self.assertTrue(replay_final["replayed"])
+
+        async with self.pool.acquire() as conn:
+            positions = await conn.fetch(
+                """SELECT position_id,status,remaining_token_quantity,
+                          remaining_cost_basis_sol,realized_net_pnl_sol,version
+                   FROM paper_positions WHERE position_id=ANY($1::text[])""",
+                position_ids,
+            )
+            fill_counts = await conn.fetch(
+                """SELECT position_id,side,count(*) AS fills
+                   FROM paper_fills WHERE position_id=ANY($1::text[])
+                   GROUP BY position_id,side""",
+                position_ids,
+            )
+            score_count = await conn.fetchval(
+                "SELECT count(*) FROM paper_trade_scores WHERE position_id=ANY($1::text[])",
+                position_ids,
+            )
+            edge_count = await conn.fetchval(
+                "SELECT count(*) FROM paper_edge_outcomes WHERE position_id=ANY($1::text[])",
+                position_ids,
+            )
+            learner_rows = await conn.fetch(
+                """SELECT position_id,regime,setup,net_return_fraction,source
+                   FROM paper_edge_outcomes WHERE position_id=ANY($1::text[])
+                   ORDER BY position_id""",
+                position_ids,
+            )
+        self.assertEqual(len(positions), 10)
+        self.assertTrue(all(row["status"] == "closed" for row in positions))
+        self.assertTrue(all(Decimal(row["remaining_token_quantity"]) == 0 for row in positions))
+        self.assertTrue(all(Decimal(row["remaining_cost_basis_sol"]) == 0 for row in positions))
+        self.assertEqual(
+            sorted(Decimal(row["realized_net_pnl_sol"]) for row in positions),
+            [Decimal("-0.001")] * 5 + [Decimal("0.001")] * 5,
+        )
+        self.assertTrue(all(row["version"] == 3 for row in positions))
+        self.assertEqual(sum(row["fills"] for row in fill_counts if row["side"] == "sell"), 20)
+        self.assertEqual(score_count, 10)
+        self.assertEqual(edge_count, 10)
+        self.assertEqual(len(learner_rows), 10)
+        self.assertTrue(all(row["source"] == "reconciled_paper_fill_ledger" for row in learner_rows))
+        self.assertEqual(
+            sum(Decimal(row["net_return_fraction"]) > 0 for row in learner_rows), 5
+        )
+        self.assertEqual(
+            sum(Decimal(row["net_return_fraction"]) < 0 for row in learner_rows), 5
+        )
+
 if __name__ == "__main__":
     unittest.main()

@@ -257,3 +257,38 @@ Esta sección prevalece sobre las notas históricas contradictorias anteriores. 
 5. P2 — Android control plane y operación VPS tras completar autenticación, alertas, observabilidad y runbooks.
 
 **Gate vigente:** PAPER solo para investigación y pruebas fail-closed. No declarar PAPER autónomo end-to-end ni LIVE operativo. No firmar, financiar, construir ni difundir transacciones mainnet.
+
+
+## End-to-end proof status — 4 December 2026
+
+### Proven in CI
+- [x] StrategyInput builder and collector adapter fail closed when the closed-trade strategy cohort is absent; the regression asserts WATCH and zero position size.
+- [x] Authenticated collector PAPER API entry, same-key idempotent retry, reconciled snapshot, exit, closed-position scoring and final snapshot.
+- [x] PostgreSQL ledger recovery after a fresh connection pool: partial fill/exit quantities, cost basis, realized PnL and idempotency keys survive; subsequent exit closes the recovered position.
+- [x] Recovery rejects a position snapshot that diverges from immutable fill history.
+- [x] Closed-trade net outcome is derived from reconciled ledger fills, deduplicated by position ID, and exposed through authenticated adaptive edge history.
+- [x] Runtime integration regression checks the entry -> idempotent retry -> exit -> closed trade score -> adaptive edge-history round trip.
+
+### Still required before claiming a demonstrated daemon-level PAPER loop
+- [ ] Run the Rust paper_runtime_daemon against a dedicated staging collector/PostgreSQL stack with two separately provisioned independent Solana providers.
+- [ ] Capture one candidate's complete field-level provenance from raw provider notifications through StrategyInput; assert the same mint, provider identities, slots, quote IDs and timestamps at each boundary.
+- [ ] Implement a separately validated PAPER fill model based on built and simulated transactions, with exact size, token extensions, fees, priority fees, transfer fees, minimum output, route validity and failure semantics. The current Jupiter route quote is indicative only and is deliberately blocked from creating positions.
+- [ ] Prove the daemon itself evaluates typed StrategyInput, on-chain quorum and learner against live independently sourced candidate data, then persists a simulated fill only through the validated fill model. The API tests above do not prove this worker path with live provider data.
+- [ ] Terminate the Rust daemon with an open/partially exited PAPER position, restart it, and verify exact position/fill/idempotency/learner restoration against PostgreSQL.
+- [ ] Implement and test simulated PAPER entry and exit fills from validated transaction simulations; current adaptive position management persists directives but does not execute simulated exits in the daemon.
+- [ ] Inject provider 429/disconnect, slot gap, stale or conflicting evidence, quote expiry, API timeout, duplicate candidate, process crash and database restart. Every fault must freeze entries and preserve ledger invariants.
+- [ ] Export a reproducible staging trace and reconcile candidate -> decision -> quote -> simulated order/fill -> ledger -> closed outcome -> learner update -> next decision.
+
+**Safety boundary:** PAPER only. The Jupiter round-trip is quote evidence for a simulated fill, not a transaction execution guarantee. No signer, funded wallet, transaction submission or mainnet broadcast is permitted. No LIVE readiness claim until separately authorized, independently verified end-to-end testing exists.
+
+- [x] Fail closed on Jupiter quote-only/indicative routes: a route quote with complete fee metadata is not a fill model and cannot open a PAPER position; record `validated_paper_execution_model_unavailable` until a validated build/simulation adapter exists.
+
+
+## Virtual-lab profitability interpretation — 4 December 2026
+
+The latest CI run (head `73ad43d`, run `47286645290`) completed the synthetic 10k/50k/100k PAPER soak with execution-integrity checks passing, but the PAPER profitability gate failed at every scale:
+- 10k: net PnL `-0.5562 SOL`, profit factor `0.6831`, win rate `45.49%`.
+- 50k: net PnL `-2.9205 SOL`, profit factor `0.6712`, win rate `45.06%`.
+- 100k: net PnL `-5.8862 SOL`, profit factor `0.6695`, win rate `45.00%`.
+
+The separate adaptive soak reports positive OOS results, but its own mode is `synthetic_delayed_regime_signal_not_market_data`; the regime signal is deliberately correlated with a synthetic latent winner/loser switch. Those results validate only that the filter reacts to this constructed scenario. They are **not** evidence of a tradable edge, real-market OOS performance, or expected LIVE profitability. Do not use the adaptive synthetic win rate or profit factor to authorize capital. A real historical replay with point-in-time market/on-chain data, realistic fees/priority fees/transfer fees/slippage and leakage-safe chronological splits remains mandatory.

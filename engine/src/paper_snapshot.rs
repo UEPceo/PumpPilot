@@ -230,14 +230,20 @@ pub struct JupiterPositionExitQuote {
     pub execution_ready: bool,
 }
 
+/// A route quote is not an executable PAPER exit. This stays false for the
+/// current quote-only adapter and becomes true only for a built, simulated route.
+pub fn paper_exit_quote_execution_ready(quote: &JupiterPositionExitQuote) -> bool {
+    !quote.quote_only && quote.execution_ready
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct JupiterRoundTripAssessment {
     pub route_return_pct: f64,
     pub stressed_net_return_pct: Option<f64>,
     /// Live/executable entry readiness. Quote-only observations never satisfy this.
     pub entry_eligible: bool,
-    /// Separate permission to model a PAPER fill from a fresh, cost-complete quote.
-    /// This does not claim a guaranteed fill or authorize signing/broadcast.
+    /// Separate permission to model a PAPER fill from a validated execution simulation.
+    /// Indicative route quotes alone never satisfy this gate.
     pub paper_simulation_eligible: bool,
     pub reasons: Vec<&'static str>,
 }
@@ -294,20 +300,11 @@ pub fn assess_jupiter_round_trip_quote(
     }
     // This quote contract is observational. A separate, validated execution model
     // is required before any quote may authorize a PAPER fill.
-    let paper_simulation_eligible =
-        quote.age_ms <= 20_000
-        && quote.quote_only
-        && quote.indicative_only
-        && !quote.transaction_built
-        && !quote.simulated
-        && !quote.execution_ready
-        && quote.token_decimals_verified
-        && quote.token_decimals.is_some()
-        && fees_complete
-        && quote.transfer_fee_complete
-        && quote.buy_price_impact_pct.abs() <= 2.0
-        && quote.sell_price_impact_pct.abs() <= 2.0
-        && stressed_net_return_pct.is_some_and(|value| value > 0.0);
+    // A route quote, even with complete fee metadata, is not a fill model.
+    // Until a separately validated transaction-build + simulation adapter exists,
+    // do not let indicative Jupiter quotes create PAPER positions.
+    let paper_simulation_eligible = false;
+    reasons.push("validated_paper_execution_model_unavailable");
     // This quote contract is observational. A separate validated transaction model
     // remains required before an executable entry may be authorized.
     let entry_eligible = false;
@@ -807,6 +804,22 @@ mod tests {
     const SNAPSHOT: &str = r#"{"account":{"account_mode":"validated","paused":false,"entries_frozen":true},"positions":[{"position_id":"p-1","mint":"mint-1","position_mode":"validated","status":"open","remaining_token_quantity":"1.25","remaining_cost_basis_sol":"0.2","realized_net_pnl_sol":"-0.01","requested_reduction_bps":2500,"exit_review_required":true}],"seen_idempotency_keys":["entry-1","exit-1"],"reconciliation":"passed","source":"postgresql_fill_ledger"}"#;
 
     #[test]
+    fn quote_only_exit_never_qualifies_as_a_paper_execution() {
+        let body = r#"{"mint":"So11111111111111111111111111111111111111112",
+            "token_amount_raw":"2000000000","token_decimals":9,
+            "token_decimals_verified":true,"transfer_fee_complete":true,
+            "age_ms":100,"network_fees_complete":true,"quote_only":true,
+            "transaction_built":false,"simulated":false,"execution_ready":false,
+            "indicative_only":true,
+            "sell":{"in_amount":"2000000000","out_amount":"102000000",
+                "router":"jupiter","price_impact_pct":0.2,
+                "signature_fee_lamports":5000,"priority_fee_lamports":1000,
+                "rent_fee_lamports":0}}"#;
+        let quote = parse_jupiter_position_exit_quote(body).unwrap();
+        assert!(!paper_exit_quote_execution_ready(&quote));
+    }
+
+    #[test]
     fn parses_fresh_exact_quantity_paper_exit_quote_and_rejects_mismatch() {
         let body = r#"{"mint":"So11111111111111111111111111111111111111112",
             "token_amount_raw":"2000000000","token_decimals":9,
@@ -1029,7 +1042,7 @@ mod tests {
     }
 
     #[test]
-    fn complete_quote_only_evidence_can_support_paper_simulation_but_not_live_entry() {
+    fn complete_quote_only_evidence_remains_observational_until_execution_model_exists() {
         let body = r#"{"quote_id":8,"mint":"So11111111111111111111111111111111111111112",
             "age_ms":1000,"quote_size_lamports":"100000000",
             "buy":{"in_amount":"100000000","out_amount":"2000000000","router":"jupiter",
@@ -1044,8 +1057,9 @@ mod tests {
             "token_decimals":9,"token_decimals_verified":true}"#;
         let quote = parse_jupiter_round_trip_quote(body).unwrap();
         let assessment = assess_jupiter_round_trip_quote(&quote).unwrap();
-        assert!(assessment.paper_simulation_eligible);
+        assert!(!assessment.paper_simulation_eligible);
         assert!(!assessment.entry_eligible);
+        assert!(assessment.reasons.contains(&"validated_paper_execution_model_unavailable"));
     }
 
     #[test]
