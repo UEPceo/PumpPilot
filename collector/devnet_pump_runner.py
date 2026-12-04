@@ -261,6 +261,88 @@ async def _broadcast_pump(session,rpc_a,rpc_b,signed_b64,signature,*,wallet,simu
     if returned != signature: raise DevnetOrcaExecutionError("devnet_pump_signature_mismatch")
     return {"status":"broadcast_accepted","signature":signature,"broadcasted_now":True}
 
+async def fetch_devnet_pump_account_evidence(session, rpc_a: str, rpc_b: str,
+                                                    venue: str, accounts: dict[str, str]) -> dict[str, Any]:
+    """Fetch the exact account manifest from both Devnet RPCs and hash matching bytes."""
+    from .devnet_pump_signer_guard import (
+        PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID, PUMP_FEE_PROGRAM_ID,
+        SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
+    )
+    if venue not in {"pump", "pumpswap"}:
+        raise ValueError("devnet_pump_venue_invalid")
+    if accounts.get("quote_mint") != "So11111111111111111111111111111111111111112":
+        raise ValueError("devnet_pump_quote_mint_not_supported_yet")
+    base_program, quote_program = accounts.get("base_token_program"), accounts.get("quote_token_program")
+    if base_program not in {TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID} or quote_program not in {TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID}:
+        raise ValueError("devnet_pump_token_program_invalid")
+    if venue == "pump":
+        roles = {
+            "mint": (accounts["base_mint"], base_program),
+            "quote_mint": (accounts["quote_mint"], quote_program),
+            "curve_or_pool": (accounts["bonding_curve"], PUMP_PROGRAM_ID),
+            "global_or_global_config": (accounts["global"], PUMP_PROGRAM_ID),
+            "fee_config": (accounts["fee_config"], PUMP_FEE_PROGRAM_ID),
+            "curve_base_vault": (accounts["associated_base_bonding_curve"], base_program),
+            "user_base_token_account": (accounts["associated_base_user"], base_program),
+            "buyback_fee_recipient": (accounts["buyback_fee_recipient"], SYSTEM_PROGRAM_ID),
+        }
+    else:
+        roles = {
+            "mint": (accounts["base_mint"], base_program),
+            "quote_mint": (accounts["quote_mint"], quote_program),
+            "curve_or_pool": (accounts["pool"], PUMPSWAP_PROGRAM_ID),
+            "global_or_global_config": (accounts["global_config"], PUMPSWAP_PROGRAM_ID),
+            "fee_config": (accounts["fee_config"], PUMP_FEE_PROGRAM_ID),
+            "base_vault": (accounts["pool_base_token_account"], base_program),
+            "quote_vault": (accounts["pool_quote_token_account"], quote_program),
+            "user_base_token_account": (accounts["user_base_token_account"], base_program),
+            "user_quote_token_account": (accounts["user_quote_token_account"], quote_program),
+            "buyback_fee_recipient": (accounts["buyback_fee_recipient"], quote_program),
+        }
+    entries = sorted(
+        [{"role": role, "address": address, "owner": owner} for role, (address, owner) in roles.items()],
+        key=lambda item: item["role"],
+    )
+    addresses = [item["address"] for item in entries]
+    options = {"encoding": "base64", "commitment": "confirmed"}
+    result_a, result_b = await __import__("asyncio").gather(
+        _rpc(session, rpc_a, "getMultipleAccounts", [addresses, options]),
+        _rpc(session, rpc_b, "getMultipleAccounts", [addresses, options]),
+    )
+    slot_a = result_a.get("context", {}).get("slot") if isinstance(result_a, dict) else None
+    slot_b = result_b.get("context", {}).get("slot") if isinstance(result_b, dict) else None
+    if (isinstance(slot_a, bool) or not isinstance(slot_a, int) or slot_a <= 0
+        or isinstance(slot_b, bool) or not isinstance(slot_b, int) or slot_b <= 0
+        or abs(slot_a - slot_b) > 32):
+        raise DevnetOrcaExecutionError("devnet_pump_account_slot_quorum_invalid")
+    values_a, values_b = result_a.get("value"), result_b.get("value")
+    if (not isinstance(values_a, list) or not isinstance(values_b, list)
+        or len(values_a) != len(entries) or len(values_b) != len(entries)):
+        raise DevnetOrcaExecutionError("devnet_pump_account_response_shape_invalid")
+    evidence = {}
+    for expected, account_a, account_b in zip(entries, values_a, values_b):
+        if not isinstance(account_a, dict) or not isinstance(account_b, dict):
+            raise DevnetOrcaExecutionError("devnet_pump_account_missing_on_provider")
+        if account_a.get("owner") != expected["owner"] or account_b.get("owner") != expected["owner"]:
+            raise DevnetOrcaExecutionError("devnet_pump_account_owner_mismatch")
+        data_a, data_b = account_a.get("data"), account_b.get("data")
+        if (not isinstance(data_a, list) or len(data_a) < 2 or data_a[1] != "base64"
+            or not isinstance(data_a[0], str) or not isinstance(data_b, list)
+            or len(data_b) < 2 or data_b[1] != "base64" or not isinstance(data_b[0], str)):
+            raise DevnetOrcaExecutionError("devnet_pump_account_data_encoding_invalid")
+        try:
+            raw_a, raw_b = base64.b64decode(data_a[0], validate=True), base64.b64decode(data_b[0], validate=True)
+        except Exception:
+            raise DevnetOrcaExecutionError("devnet_pump_account_data_decode_failed") from None
+        if not raw_a or raw_a != raw_b:
+            raise DevnetOrcaExecutionError("devnet_pump_account_data_disagreement")
+        evidence[expected["role"]] = {
+            "address": expected["address"], "owner": expected["owner"],
+            "sha256": hashlib.sha256(raw_a).hexdigest(),
+        }
+    return {"account_evidence": evidence, "rpc_a_slot": slot_a, "rpc_b_slot": slot_b}
+
+
 def build_unsigned_devnet_pump_plan(*, request: dict[str, Any], accounts: dict[str, str],
                                          account_evidence: dict[str, Any], venue: str, leg: str,
                                          recent_blockhash: str) -> dict[str, Any]:
