@@ -367,6 +367,7 @@ fn process_candidate_preselection(
             account_id, mint, &preselection_id, state, score, flow, buyers, sellers,
             candles, age, &candidate_readiness_evidence, missing_evidence, pumpfun_curve_quote, now_ms(),
         ).map_err(|e| format!("candidate_watch_observation_persist:{e}"))?;
+        persisted += 1;
         // Pull the versioned source envelope and decode it through the typed Rust boundary.
         // Missing behaviour/rug/authority/exit/account data is preserved as missing.
         // Complete inputs are evaluated by the restored learner; decisions are audited
@@ -539,11 +540,11 @@ fn process_candidate_preselection(
         Ok(())
         })();
         match candidate_result {
-            Ok(()) => persisted += 1,
+            Ok(()) => {},
             Err(error) => {
                 eprintln!(
                     "paper_runtime_candidate_persist_failed mint={} error={}",
-                    &mint_hint[..mint_hint.len().min(10)], error,
+                    &mint_hint[..mint_hint.len().min(10)], safe_heartbeat_error(&error),
                 );
                 if first_error.is_none() {
                     first_error = Some(error);
@@ -1064,7 +1065,7 @@ fn run() -> Result<(), String> {
                 Err(error) => {
                     // Candidate ingestion is advisory only. Existing positions continue to be
                     // managed, but an unavailable queue can never be treated as entry evidence.
-                    eprintln!("paper_runtime_candidate_observation_degraded={error}");
+                    eprintln!("paper_runtime_candidate_observation_degraded={}", safe_heartbeat_error(&error));
                     (0, Some(error))
                 }
             };
