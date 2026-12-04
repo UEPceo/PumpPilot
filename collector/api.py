@@ -1770,7 +1770,7 @@ async def internal_paper_position_exit_quote(request: web.Request) -> web.Respon
                       BOOL_AND(initialized) AS initialized
                FROM collector_mint_authority_observations
                WHERE mint=$1 AND observed_at<=now()
-                 AND observed_at>=now()-interval '120 seconds'""",
+                 AND observed_at>=now()-interval '45 seconds'""",
             mint,
         )
     verified = bool(
@@ -1876,7 +1876,7 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
                       BOOL_AND(initialized) AS initialized
                FROM collector_mint_authority_observations
                WHERE mint=$1 AND observed_at<=now()
-                 AND observed_at>=now()-interval '120 seconds'""",
+                 AND observed_at>=now()-interval '45 seconds'""",
             mint,
         )
     decimals_verified = bool(
