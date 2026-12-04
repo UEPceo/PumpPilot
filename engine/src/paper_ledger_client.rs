@@ -351,14 +351,22 @@ impl PaperLedgerClient {
 
     /// Read the collector's informational candidate queue. This endpoint cannot authorize entries.
     /// Fetch the HMAC-authenticated, versioned collector evidence envelope for one mint.
-    pub fn strategy_input_evidence(&self, mint: &str) -> Result<String, PaperLedgerClientError> {
+    pub fn strategy_input_evidence(
+        &self, mint: &str, account_id: &str,
+    ) -> Result<String, PaperLedgerClientError> {
         let valid_mint = (32..=44).contains(&mint.len()) && mint.bytes().all(
             |b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'I' | b'O' | b'l')
         );
-        if !valid_mint {
-            return Err(PaperLedgerClientError("invalid strategy input mint".into()));
+        let valid_account_id = account_id.len() == 36 && account_id.bytes().all(
+            |b| b.is_ascii_hexdigit() || b == b'-'
+        );
+        if !valid_mint || !valid_account_id {
+            return Err(PaperLedgerClientError("invalid strategy input mint or account id".into()));
         }
-        let path = format!("/internal/v1/market/{}/strategy-input-evidence", mint);
+        let path = format!(
+            "/internal/v1/market/{}/strategy-input-evidence?account_id={}",
+            mint, account_id,
+        );
         self.send("GET", &path, b"")
     }
 
