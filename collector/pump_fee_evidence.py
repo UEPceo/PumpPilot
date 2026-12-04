@@ -190,3 +190,32 @@ async def fetch_dual_rpc_epoch(
     if epoch_a != epoch_b:
         raise PumpFeeEvidenceError("rpc_epoch_provider_disagreement")
     return epoch_a
+
+
+async def fetch_dual_rpc_mint_fee_evidence(
+    session: aiohttp.ClientSession, *, mint: str, rpc_a: str, rpc_b: str,
+    bearer_a: str = "", bearer_b: str = "", max_slot_gap: int = 2,
+) -> tuple[str, DualRpcFeeEvidence | None]:
+    """Verify mint owner/data on both RPCs; decode Token-2022 transfer fees when present."""
+    _validate_rpc_pair(rpc_a, rpc_b)
+    a, b = await asyncio.gather(
+        _rpc_account(session, rpc_a, bearer_a, mint),
+        _rpc_account(session, rpc_b, bearer_b, mint),
+    )
+    if a.owner != b.owner or a.data != b.data:
+        raise PumpFeeEvidenceError("mint_provider_state_conflict")
+    if abs(a.slot - b.slot) > max_slot_gap:
+        raise PumpFeeEvidenceError("mint_provider_slot_gap")
+    if a.owner == "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA":
+        if len(a.data) != 82 or a.data[45] != 1:
+            raise PumpFeeEvidenceError("spl_mint_layout_invalid")
+        return a.owner, None
+    if a.owner != TOKEN_2022_PROGRAM_ID:
+        raise PumpFeeEvidenceError("mint_token_program_unknown")
+    decoded = decode_token2022_transfer_fee_config(a.data, actual_owner=a.owner)
+    import hashlib
+    digest = hashlib.sha256(a.owner.encode() + b"\\0" + a.data).hexdigest()
+    evidence = DualRpcFeeEvidence(
+        "token_2022_mint", mint, a.slot, b.slot, min(a.slot, b.slot), digest, decoded
+    )
+    return a.owner, evidence
