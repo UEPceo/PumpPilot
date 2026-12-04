@@ -21,9 +21,11 @@ def build_swap_transaction(venue, leg, *, amount=123_456, limit=789_012, extra_i
     quote_mint = Pubkey.new_unique()
     program = Pubkey.from_string(PUMP_PROGRAM_ID if venue == "pump" else PUMPSWAP_PROGRAM_ID)
     if venue == "pump":
+        writable_positions = {5, 6, 7, 8, 9, 10, 11, 13}
         curve_or_pool = Pubkey.find_program_address([b"bonding-curve", bytes(mint)], program)[0]
     else:
         curve_or_pool = Pubkey.new_unique()
+        writable_positions = {0, 1, 5, 6, 7, 8, 12, 14}
     fee_program = Pubkey.from_string(PUMP_FEE_PROGRAM_ID)
     fee_config = Pubkey.find_program_address([b"fee_config", bytes(program)], fee_program)[0]
     event_authority = Pubkey.find_program_address([b"__event_authority"], program)[0]
@@ -64,7 +66,7 @@ def build_swap_transaction(venue, leg, *, amount=123_456, limit=789_012, extra_i
     instruction = Instruction(
         program,
         data,
-        [AccountMeta(key, key == wallet, False) for key in keys],
+        [AccountMeta(key, key == wallet, index in writable_positions) for index, key in enumerate(keys)],
     )
     instructions = [instruction]
     if extra_instruction:
