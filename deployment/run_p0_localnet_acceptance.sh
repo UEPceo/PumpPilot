@@ -5,8 +5,14 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 ENV_FILE="deployment/.env"
-MANIFEST_HOST="${1:-deployment/localnet-pumpswap-manifest.json}"
-MANIFEST_CONTAINER="/app/${MANIFEST_HOST}"
+MANIFEST_HOST="${1:-}"
+MANIFEST_ARGS=()
+if [[ -n "$MANIFEST_HOST" ]]; then
+  MANIFEST_CONTAINER="/app/${MANIFEST_HOST}"
+  MANIFEST_ARGS=(--manifest "$MANIFEST_CONTAINER")
+else
+  MANIFEST_ARGS=(--auto-manifest)
+fi
 ROUND_TRIP_ID="${ROUND_TRIP_ID:-p0-localnet-$(date -u +%Y%m%dT%H%M%S)-$$}"
 QUOTE_BUDGET="${P0_QUOTE_BUDGET_LAMPORTS:-10000000}"
 BUY_AMOUNT="${P0_BUY_TOKEN_AMOUNT_RAW:-1000000}"
@@ -17,8 +23,8 @@ if [[ ! -f "$ENV_FILE" ]]; then
   echo "missing deployment/.env; copy deployment/.env.example and configure the existing PAPER account first" >&2
   exit 2
 fi
-if [[ ! -f "$MANIFEST_HOST" ]]; then
-  echo "missing localnet manifest: $MANIFEST_HOST; copy and fill the matching .example.json template" >&2
+if [[ -n "$MANIFEST_HOST" && ! -f "$MANIFEST_HOST" ]]; then
+  echo "missing localnet manifest: $MANIFEST_HOST" >&2
   exit 2
 fi
 
@@ -26,7 +32,7 @@ COMPOSE=(docker compose --env-file "$ENV_FILE" -f deployment/docker-compose.yml)
 
 echo "Running isolated localnet BUY->SELL round trip: $ROUND_TRIP_ID"
 "${COMPOSE[@]}" --profile localnet run --build --rm localnet-runner \
-  --manifest "$MANIFEST_CONTAINER" --fresh --round-trip-id "$ROUND_TRIP_ID" \
+  "${MANIFEST_ARGS[@]}" --fresh --round-trip-id "$ROUND_TRIP_ID" \
   --quote-budget-lamports "$QUOTE_BUDGET" \
   --buy-token-amount-raw "$BUY_AMOUNT" \
   --minimum-buy-token-raw "$MIN_BUY" \
