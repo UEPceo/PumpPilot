@@ -53,11 +53,14 @@ if [[ "$MANIFEST_READY" -ne 1 ]]; then
   echo "No fresh eligible pool was available after 10 minutes; no localnet trade was executed" >&2
   exit 5
 fi
+MINT="$(python3 -c 'import json,sys; print(json.loads([line for line in open(sys.argv[1]) if line.strip()][-1])["mint"])' "$CHECK_LOG")"
 rm -f "$CHECK_LOG"
 CHECK_LOG=""
 
-echo "Stopping the normal PAPER daemon so it cannot import the round trip before the failpoint"
+echo "Stopping the normal PAPER daemon so the read-only strategy preflight and failpoint run are isolated"
 "${COMPOSE[@]}" stop paper-runtime
+echo "Checking that the exact StrategyInput for $MINT passes the real Rust entry gate before localnet execution"
+"${COMPOSE[@]}" run --rm --no-deps -e PAPER_RUNTIME_PREFLIGHT_MINT="$MINT" paper-runtime
 
 echo "Running isolated localnet BUY->SELL round trip: $ROUND_TRIP_ID"
 "${COMPOSE[@]}" --profile localnet run --build --rm localnet-runner \
