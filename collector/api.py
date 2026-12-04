@@ -578,7 +578,7 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
                LEFT JOIN LATERAL (
                  SELECT * FROM pumpfun_pumpswap_quotes
                  WHERE mint=CASE
-                   WHEN g.from_entity_id=$1 THEN g.to_entity_id ELSE g.from_entity_id END
+                   WHEN g.from_entity_id=$1 THEN g.from_entity_id ELSE g.to_entity_id END
                  ORDER BY observed_at DESC,quote_id DESC LIMIT 1
                ) ps ON TRUE
                WHERE g.from_entity_id=$1 OR g.to_entity_id=$1
