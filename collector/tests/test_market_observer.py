@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from unittest.mock import AsyncMock, patch
 
-from collector.market_observer import decimal_or_none, int_or_none, parse_pair, run_with_pool
+from collector.market_observer import claim_tokens, decimal_or_none, int_or_none, parse_pair, run_with_pool
 
 TOKEN = "TokenMint111111111111111111111111111111111"
 QUOTE = "So11111111111111111111111111111111111111112"
@@ -60,6 +60,35 @@ class MarketObserverTests(unittest.TestCase):
         self.assertIsNone(int_or_none(2.5))
         self.assertIsNone(int_or_none(True))
         self.assertEqual(int_or_none(2), 2)
+
+
+class MarketObserverShadowPriorityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unlabelled_shadow_cohorts_are_prioritized_and_round_robin_polled(self):
+        class Conn:
+            def __init__(self):
+                self.query = ""
+                self.params = None
+                self.executed = []
+            async def execute(self, query, *args):
+                self.executed.append((query, args))
+            async def fetch(self, query, *args):
+                self.query, self.params = query, args
+                return [{"mint": TOKEN}]
+            def transaction(self):
+                return FakeSessionContext(self)
+        class Pool:
+            def __init__(self):
+                self.conn = Conn()
+            def acquire(self):
+                return FakeSessionContext(self.conn)
+        pool = Pool()
+        self.assertEqual(await claim_tokens(pool), [TOKEN])
+        query = pool.conn.query
+        self.assertIn("paper_strategy_observations", query)
+        self.assertIn("paper_strategy_shadow_outcomes", query)
+        self.assertIn("c.priority ASC,p.last_polled_at ASC NULLS FIRST", query)
+        self.assertEqual(pool.conn.params[1], 30)
+        self.assertTrue(any("collector_market_poll_state" in q for q, _ in pool.conn.executed))
 
 
 class FakeSessionContext:
