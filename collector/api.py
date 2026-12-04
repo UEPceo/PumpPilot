@@ -562,7 +562,12 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
                       q.sell_impact_pct_gross::text AS sell_impact_pct_gross,
                       q.provider_quorum AS liquidity_provider_quorum,
                       q.fee_schedule_complete AS liquidity_fee_schedule_complete,
-                      q.execution_ready AS liquidity_execution_ready,q.observed_at AS liquidity_observed_at
+                      q.execution_ready AS liquidity_execution_ready,q.net_quote_payload AS liquidity_net_quote,
+                      q.observed_at AS liquidity_observed_at,
+                      ps.pool_address AS pumpswap_pool_address,ps.slot AS pumpswap_slot,
+                      ps.quote_payload AS pumpswap_quote_payload,
+                      ps.fee_provenance AS pumpswap_fee_provenance,
+                      ps.observed_at AS pumpswap_observed_at
                FROM wallet_graph_edges g
                LEFT JOIN LATERAL (
                  SELECT * FROM pumpfun_curve_quotes
@@ -570,6 +575,12 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
                    WHEN g.from_entity_id=$1 THEN g.to_entity_id ELSE g.from_entity_id END
                  ORDER BY observed_at DESC,quote_id DESC LIMIT 1
                ) q ON TRUE
+               LEFT JOIN LATERAL (
+                 SELECT * FROM pumpfun_pumpswap_quotes
+                 WHERE mint=CASE
+                   WHEN g.from_entity_id=$1 THEN g.to_entity_id ELSE g.from_entity_id END
+                 ORDER BY observed_at DESC,quote_id DESC LIMIT 1
+               ) ps ON TRUE
                WHERE g.from_entity_id=$1 OR g.to_entity_id=$1
                ORDER BY g.last_seen_at DESC LIMIT $2""",
             entity_id, limit,
@@ -633,8 +644,18 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
                 "provider_quorum": e["liquidity_provider_quorum"],
                 "fee_schedule_complete": e["liquidity_fee_schedule_complete"],
                 "execution_ready": e["liquidity_execution_ready"],
+                "net_quote": e["liquidity_net_quote"],
                 "observed_at": _json_time(e["liquidity_observed_at"]),
             } if e["curve_address"] else None),
+            "pumpswap_quote": ({
+                "venue": "pump_swap",
+                "pool_address": e["pumpswap_pool_address"],
+                "slot": e["pumpswap_slot"],
+                "quote": e["pumpswap_quote_payload"],
+                "fee_provenance": e["pumpswap_fee_provenance"],
+                "observed_at": _json_time(e["pumpswap_observed_at"]),
+                "execution_ready": False,
+            } if e["pumpswap_pool_address"] else None),
             "evidence": evidence_by_edge.get(int(e["id"]), []),
         } for e in edges],
         "stream_cursor": int(stream_cursor or 0),
