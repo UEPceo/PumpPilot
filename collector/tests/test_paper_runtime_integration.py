@@ -417,7 +417,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                    WHERE token_mint=$1 AND timeframe_seconds=60""",
                 mint,
             )
-        stale_response = await self.client.get(path, headers=self.signed_headers("GET", path))
+        stale_response = await self.client.get(request_path, headers=self.signed_headers("GET", path))
         self.assertEqual(stale_response.status, 200)
         stale_payload = await stale_response.json()
         self.assertEqual(stale_payload["components"]["ohlcv_history"]["status"], "partial")
