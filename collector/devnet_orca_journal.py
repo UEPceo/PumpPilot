@@ -21,7 +21,7 @@ _ALLOWED_TRANSITIONS = {
     "finalized": {"reconciled", "unknown"},
     "reconciled": set(),
     "failed": set(),
-    "unknown": {"broadcast", "finalized", "failed"},
+    "unknown": {"finalized", "failed"},
 }
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 
