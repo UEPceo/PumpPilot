@@ -36,7 +36,12 @@ pub struct ExecutionEvidenceReport {
     pub network_fees_lamports: u64,
     pub priority_fees_lamports: u64,
     pub rent_lamports: u64,
-    pub transfer_fees_lamports: u64,
+    pub protocol_fees_lamports: u64,
+    pub creator_fees_lamports: u64,
+    pub lp_fees_lamports: u64,
+    pub block0_fees_lamports: u64,
+    /// Token-2022 transfer fee in the token's raw units, not lamports.
+    pub transfer_fee_raw: u128,
     pub quote_age_ms: u64,
     pub max_quote_age_ms: u64,
 }
@@ -110,7 +115,10 @@ impl ExecutionEvidenceReport {
         }
         self.network_fees_lamports.checked_add(self.priority_fees_lamports)
             .and_then(|v| v.checked_add(self.rent_lamports))
-            .and_then(|v| v.checked_add(self.transfer_fees_lamports))
+            .and_then(|v| v.checked_add(self.protocol_fees_lamports))
+            .and_then(|v| v.checked_add(self.creator_fees_lamports))
+            .and_then(|v| v.checked_add(self.lp_fees_lamports))
+            .and_then(|v| v.checked_add(self.block0_fees_lamports))
             .ok_or(EvidenceError::FeeOverflow)?;
         Ok(ValidatedExecutionEvidence { report: self })
     }
@@ -131,7 +139,8 @@ impl ValidatedRoundTrip {
     ) -> Result<Self, EvidenceError> {
         if buy.leg() != ExecutionLeg::Buy || sell.leg() != ExecutionLeg::Sell
             || buy.report.mint != sell.report.mint
-            || sell.input_amount_raw() != buy.output_amount_raw() {
+            || sell.input_amount_raw() != buy.output_amount_raw()
+            || buy.report.token_decimals != sell.report.token_decimals {
             return Err(EvidenceError::AccountDeltaNotVerified);
         }
         if buy.report.origin != sell.report.origin {
@@ -168,7 +177,11 @@ mod tests {
             network_fees_lamports: 5_000,
             priority_fees_lamports: 1_000,
             rent_lamports: 0,
-            transfer_fees_lamports: 0,
+            protocol_fees_lamports: 0,
+            creator_fees_lamports: 0,
+            lp_fees_lamports: 0,
+            block0_fees_lamports: 0,
+            transfer_fee_raw: 0,
             quote_age_ms: 100,
             max_quote_age_ms: 2_000,
         }
