@@ -80,6 +80,14 @@ class PumpSwapRoundTripQuote:
     trading_net_pnl_raw: int
     trading_net_return_bps: int
     fee_rates: PumpFeeRates
+    buy_network_fee_raw: int | None
+    sell_network_fee_raw: int | None
+    buy_priority_fee_raw: int | None
+    sell_priority_fee_raw: int | None
+    buy_jito_tip_raw: int | None
+    sell_jito_tip_raw: int | None
+    buy_rent_deposit_raw: int | None
+    sell_rent_deposit_raw: int | None
     costs_complete: bool
     all_in_net_pnl_raw: int | None
     rent_deposit_raw: int | None
@@ -366,6 +374,10 @@ def quote_pumpswap_round_trip(
         sell_transfer, pool_base_in, sell_quote_gross,
         buy_protocol, buy_lp, buy_creator, sell_protocol, sell_lp,
         sell_creator, sell_quote_net, pnl, trading_return, rates,
+        buy_network_fee_raw, sell_network_fee_raw,
+        buy_priority_fee_raw, sell_priority_fee_raw,
+        buy_jito_tip_raw, sell_jito_tip_raw,
+        buy_rent_raw, sell_rent_raw,
         costs_complete, all_in_pnl, rent_deposit, cash_required,
     )
 
