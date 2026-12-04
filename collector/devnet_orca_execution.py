@@ -200,6 +200,13 @@ async def broadcast_idempotently(
             or str(tx.message.account_keys[0]) != expected_wallet
             or tx.message.header.num_required_signatures != 1):
         raise DevnetOrcaExecutionError("devnet_orca_broadcast_signature_binding_mismatch")
+    blockhash = str(tx.message.recent_blockhash)
+    valid_a, valid_b = await asyncio.gather(
+        _rpc(session, rpc_a, "isBlockhashValid", [blockhash, {"commitment": "confirmed"}]),
+        _rpc(session, rpc_b, "isBlockhashValid", [blockhash, {"commitment": "confirmed"}]),
+    )
+    if valid_a.get("value") is not True or valid_b.get("value") is not True:
+        raise DevnetOrcaExecutionError("devnet_orca_blockhash_not_valid_before_broadcast")
     genesis_a, genesis_b = await asyncio.gather(
         _rpc(session, rpc_a, "getGenesisHash", []),
         _rpc(session, rpc_b, "getGenesisHash", []),
