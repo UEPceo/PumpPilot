@@ -50,6 +50,85 @@ def select_dynamic_fee_tier(tiers: tuple[FeeTier, ...], market_cap: int) -> FeeT
     return eligible[-1]
 
 
+@dataclass(frozen=True)
+class PumpFeeRates:
+    protocol_fee_bps: int
+    creator_fee_bps: int
+    lp_fee_bps: int
+
+
+def _validate_fee_rates(rates: PumpFeeRates) -> PumpFeeRates:
+    values = (rates.protocol_fee_bps, rates.creator_fee_bps, rates.lp_fee_bps)
+    if any(isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 10_000 for v in values):
+        raise NetQuoteError("fee_rate_invalid")
+    return rates
+
+
+def bonding_curve_market_cap_lamports(
+    mint_supply_raw: int, virtual_sol_reserves_lamports: int, virtual_token_reserves_raw: int
+) -> int:
+    """Pump's bonding-curve market cap formula, using integer raw units."""
+    values = (mint_supply_raw, virtual_sol_reserves_lamports, virtual_token_reserves_raw)
+    if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in values):
+        raise NetQuoteError("curve_market_cap_input_invalid")
+    if virtual_token_reserves_raw == 0:
+        raise NetQuoteError("curve_virtual_token_reserves_zero")
+    return virtual_sol_reserves_lamports * mint_supply_raw // virtual_token_reserves_raw
+
+
+def pump_swap_pool_market_cap_quote_raw(
+    base_mint_supply_raw: int, quote_reserves_raw: int, base_reserves_raw: int
+) -> int:
+    """PumpSwap pool market cap formula; result is in the quote asset's raw units."""
+    values = (base_mint_supply_raw, quote_reserves_raw, base_reserves_raw)
+    if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in values):
+        raise NetQuoteError("pool_market_cap_input_invalid")
+    if base_reserves_raw == 0:
+        raise NetQuoteError("pool_base_reserves_zero")
+    return quote_reserves_raw * base_mint_supply_raw // base_reserves_raw
+
+
+def bonding_curve_fee_rates(
+    global_protocol_fee_bps: int,
+    global_creator_fee_bps: int,
+    fee_tiers: tuple[FeeTier, ...] | None,
+    market_cap_lamports: int,
+) -> PumpFeeRates:
+    """Use decoded dynamic tiers when present, otherwise decoded Global rates."""
+    if fee_tiers is not None:
+        tier = select_dynamic_fee_tier(fee_tiers, market_cap_lamports)
+        return _validate_fee_rates(PumpFeeRates(
+            tier.protocol_fee_bps, tier.creator_fee_bps, tier.lp_fee_bps
+        ))
+    return _validate_fee_rates(PumpFeeRates(
+        global_protocol_fee_bps, global_creator_fee_bps, 0
+    ))
+
+
+def pump_swap_fee_rates(
+    global_protocol_fee_bps: int,
+    global_creator_fee_bps: int,
+    global_lp_fee_bps: int,
+    fee_tiers: tuple[FeeTier, ...] | None,
+    flat_fees: PumpFeeRates | None,
+    is_pump_canonical_pool: bool,
+    market_cap_quote_raw: int,
+) -> PumpFeeRates:
+    """Mirror Pump's canonical-pool tier selection and noncanonical flat fees."""
+    if fee_tiers is not None:
+        if is_pump_canonical_pool:
+            tier = select_dynamic_fee_tier(fee_tiers, market_cap_quote_raw)
+            return _validate_fee_rates(PumpFeeRates(
+                tier.protocol_fee_bps, tier.creator_fee_bps, tier.lp_fee_bps
+            ))
+        if flat_fees is None:
+            raise NetQuoteError("noncanonical_pool_flat_fees_missing")
+        return _validate_fee_rates(flat_fees)
+    return _validate_fee_rates(PumpFeeRates(
+        global_protocol_fee_bps, global_creator_fee_bps, global_lp_fee_bps
+    ))
+
+
 class TokenProgram(str, Enum):
     LEGACY = "spl_token"
     TOKEN_2022 = "token_2022"
