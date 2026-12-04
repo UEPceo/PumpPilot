@@ -14,7 +14,7 @@ from .pump_account_decoders import (
     PUMP_FEES_PROGRAM_ID, PUMP_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, Token2022TransferFeeConfig,
     calculate_transfer_fee,
 )
-from .pump_fee_evidence import DualRpcFeeEvidence
+from .pump_fee_evidence import (\n    DualRpcFeeEvidence, derive_pump_fee_account_addresses,\n    fetch_dual_rpc_epoch, fetch_dual_rpc_fee_evidence,\n    fetch_dual_rpc_mint_fee_evidence,\n)
 from .pumpfun_net_quote import (
     FeeScheduleEvidence, FeeTier, NetQuoteError, PumpFeeRates, TokenProgram,
     bonding_curve_fee_rates, bonding_curve_market_cap_lamports,
@@ -36,6 +36,43 @@ def _require_evidence(value: DualRpcFeeEvidence | None, kind: str) -> DualRpcFee
             or len(value.account_digest) != 64):
         raise PumpFeeIntegrationError("dual_rpc_fee_evidence_invalid")
     return value
+
+
+async def fetch_bonding_curve_fee_schedule(session, *, curve_state: Any):
+    """Fetch fee, mint-program and epoch evidence from the configured independent RPCs."""
+    import os
+    rpc_a = os.getenv("SOLANA_PROVIDER_A_HTTP", "").strip()
+    rpc_b = os.getenv("SOLANA_PROVIDER_B_HTTP", "").strip()
+    bearer_a = os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip()
+    bearer_b = os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip()
+    addresses = derive_pump_fee_account_addresses(curve_state.mint)
+    global_ev, config_ev, mint_result = await __import__("asyncio").gather(
+        fetch_dual_rpc_fee_evidence(
+            session, kind="pump_global", address=addresses["global"],
+            rpc_a=rpc_a, rpc_b=rpc_b, bearer_a=bearer_a, bearer_b=bearer_b,
+        ),
+        fetch_dual_rpc_fee_evidence(
+            session, kind="pump_fee_config", address=addresses["fee_config"],
+            rpc_a=rpc_a, rpc_b=rpc_b, bearer_a=bearer_a, bearer_b=bearer_b,
+        ),
+        fetch_dual_rpc_mint_fee_evidence(
+            session, mint=curve_state.mint, rpc_a=rpc_a, rpc_b=rpc_b,
+            bearer_a=bearer_a, bearer_b=bearer_b,
+        ),
+    )
+    mint_owner, token_evidence = mint_result
+    epoch = None
+    if token_evidence is not None:
+        epoch = await fetch_dual_rpc_epoch(
+            session, rpc_a=rpc_a, rpc_b=rpc_b,
+            bearer_a=bearer_a, bearer_b=bearer_b,
+        )
+    return build_bonding_curve_fee_schedule_for_state(
+        curve_state=curve_state, global_evidence=global_ev,
+        fee_config_evidence=config_ev, mint_owner=mint_owner,
+        token_2022_evidence=token_evidence, epoch=epoch,
+        observed_slot=curve_state.slot,
+    )
 
 
 def build_bonding_curve_fee_schedule_for_state(
