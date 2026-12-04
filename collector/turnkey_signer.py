@@ -1,7 +1,7 @@
-"""Turnkey connection preflight for the dedicated PumpPilot execution wallet.
+"""Turnkey preflight and explicitly gated Devnet-only signing wrappers.
 
-This module deliberately exposes availability checks only. It does not expose a
-transaction-signing or broadcasting operation; live execution remains disabled.
+Pump/PumpSwap Devnet uses a dedicated account binding, separate from the PAPER
+wallet. Signing never broadcasts; Mainnet execution remains unavailable.
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ _CACHE_TTL_SECONDS = 30.0
 _cache: dict[str, Any] | None = None
 _cache_at = 0.0
 _cache_account_id: str | None = None
+_cache_account_binding = "paper_account_id"
 _cache_lock = asyncio.Lock()
 
 
@@ -27,27 +28,33 @@ def _configuration() -> dict[str, str]:
         "public_key": os.getenv("TURNKEY_SOLANA_PUBLIC_KEY", "").strip(),
         "api_base_url": os.getenv("TURNKEY_API_BASE_URL", "https://api.turnkey.com").strip(),
         "paper_account_id": os.getenv("TURNKEY_PAPER_ACCOUNT_ID", "").strip(),
+        "devnet_pump_account_id": os.getenv("TURNKEY_DEVNET_PUMP_ACCOUNT_ID", "").strip(),
     }
 
 
 async def turnkey_connection_status(
-    expected_account_id: str | None = None, force_refresh: bool = False
+    expected_account_id: str | None = None, force_refresh: bool = False,
+    account_binding: str = "paper_account_id",
 ) -> dict[str, Any]:
     """Return redacted Turnkey connectivity and key-match status; never signs."""
-    global _cache, _cache_at, _cache_account_id
+    global _cache, _cache_at, _cache_account_id, _cache_account_binding
+    if account_binding not in {"paper_account_id", "devnet_pump_account_id"}:
+        raise ValueError("turnkey_account_binding_field_invalid")
     async with _cache_lock:
         now = time.monotonic()
         if (not force_refresh and _cache is not None
                 and _cache_account_id == expected_account_id
+                and _cache_account_binding == account_binding
                 and now - _cache_at < _CACHE_TTL_SECONDS):
             return dict(_cache)
 
         config = _configuration()
         required = ("api_public_key", "api_private_key", "organization_id",
-                    "private_key_id", "public_key", "paper_account_id")
+                    "private_key_id", "public_key", account_binding)
+        bound_account_id = config[account_binding]
         missing = [key for key in required if not config[key]]
         base_url = config["api_base_url"]
-        if expected_account_id and config["paper_account_id"] and config["paper_account_id"] != expected_account_id:
+        if expected_account_id and bound_account_id and bound_account_id != expected_account_id:
             result = {
                 "provider": "turnkey", "status": "account_binding_mismatch",
                 "configured": False, "available": False, "missing_fields": [],
@@ -125,6 +132,7 @@ async def turnkey_connection_status(
 
         _cache = result
         _cache_account_id = expected_account_id
+        _cache_account_binding = account_binding
         _cache_at = time.monotonic()
         return dict(result)
 
@@ -150,6 +158,7 @@ async def sign_devnet_transaction(
     *,
     expected_account_id: str,
     expected_public_key: str,
+    account_binding: str = "paper_account_id",
 ) -> dict[str, Any]:
     """Sign one Devnet transaction with Turnkey; never broadcasts or submits it.
 
@@ -171,14 +180,17 @@ async def sign_devnet_transaction(
     if not raw or len(raw) > 1232:
         raise RuntimeError("unsigned_transaction_size_invalid")
 
+    if account_binding not in {"paper_account_id", "devnet_pump_account_id"}:
+        raise RuntimeError("turnkey_account_binding_field_invalid")
     config = _configuration()
     if config["public_key"] != expected_public_key:
         raise RuntimeError("turnkey_public_key_binding_mismatch")
-    if config["paper_account_id"] != expected_account_id:
+    if config[account_binding] != expected_account_id:
         raise RuntimeError("turnkey_account_binding_mismatch")
 
     status = await turnkey_connection_status(
-        expected_account_id=expected_account_id, force_refresh=True
+        expected_account_id=expected_account_id, force_refresh=True,
+        account_binding=account_binding,
     )
     if not status.get("available") or status.get("wallet_public_key") != expected_public_key:
         raise RuntimeError("turnkey_signer_preflight_not_available")
@@ -259,6 +271,7 @@ async def sign_devnet_pump_transaction(
         unsigned_transaction_b64,
         expected_account_id=expected_account_id,
         expected_public_key=expected_public_key,
+        account_binding="devnet_pump_account_id",
     )
     if signed.get("cluster") != "devnet" or signed.get("broadcasted") is not False:
         raise RuntimeError("turnkey_devnet_signer_response_contract_violation")
