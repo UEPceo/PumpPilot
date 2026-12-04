@@ -20,7 +20,7 @@ _ALLOWED_TRANSITIONS = {
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 _EVENT_TYPES = {
     "plan_reserved", "turnkey_signed", "dual_simulation_passed",
-    "broadcast_accepted", "provider_finalized", "balances_reconciled",
+    "broadcast_attempted", "broadcast_accepted", "provider_finalized", "balances_reconciled",
     "execution_failed", "recovery_observed",
 }
 
