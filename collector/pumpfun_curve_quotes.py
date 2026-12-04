@@ -141,23 +141,32 @@ def _fee_raw(amount: int, bps: int) -> int:
     return (amount * bps + 9_999) // 10_000 if amount and bps else 0
 
 
-def quote_curve_net_round_trip(state: CurveState, quote_lamports: int, fee_evidence: tuple) -> dict[str, Any]:
+def quote_curve_net_round_trip(
+    state: CurveState, quote_lamports: int, fee_evidence: tuple, *,
+    trader_pubkey: str | None = None,
+) -> dict[str, Any]:
     """Fee-aware exact-input round trip; network/rent costs remain explicitly unknown."""
     from .pump_account_decoders import TransferFee, calculate_transfer_fee
     schedule, rates, provenance = fee_evidence
     if not schedule.token_transfer_fee_complete:
         raise ValueError("pump_net_quote_transfer_fee_incomplete")
+    if (schedule.source_slot <= 0 or schedule.observed_slot < schedule.source_slot
+            or max(state.slot, schedule.observed_slot) - schedule.source_slot > schedule.max_slot_age):
+        raise ValueError("pump_net_quote_fee_evidence_stale")
+    if schedule.block0_fee_bps and state.created_at_slot is None:
+        raise ValueError("pump_net_quote_block0_context_missing")
     if state.complete or state.quote_mint is not None:
         raise ValueError("pump_net_quote_curve_not_supported")
     if quote_lamports <= 0 or state.virtual_token_reserves <= 0 or state.virtual_quote_reserves <= 0:
         raise ValueError("pump_net_quote_reserves_invalid")
     # Block0 tax is only due in the creation slot and excludes the exact
     # tax_exempt_creator wallet. Without a trader wallet, assume non-exempt.
-    block0_bps = (
-        schedule.block0_fee_bps
-        if state.created_at_slot is not None and state.slot == state.created_at_slot
-        else 0
+    block0_due = (
+        state.created_at_slot is not None
+        and state.slot == state.created_at_slot
+        and trader_pubkey != state.tax_exempt_creator
     )
+    block0_bps = schedule.block0_fee_bps if block0_due else 0
     buy_rates = {
         "protocol": rates.protocol_fee_bps,
         "creator": rates.creator_fee_bps,
