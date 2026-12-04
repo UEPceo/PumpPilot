@@ -1,0 +1,10 @@
+{
+  "venue": "pump",
+  "buyback_fee_recipient_wallet": "5YxQFdt3Tr9zJLvkFccqXVUwhdTWJQc1fFg2YPbxvxeD",
+  "accounts": {
+    "base_mint": "REPLACE_WITH_ACTIVE_PUMP_MINT_PUBKEY",
+    "quote_mint": "So11111111111111111111111111111111111111112",
+    "base_token_program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+    "quote_token_program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+  }
+}
