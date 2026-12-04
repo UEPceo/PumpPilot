@@ -32,6 +32,8 @@ def _account_evidence_entries(plan: dict[str, Any]) -> list[dict[str, str]]:
                 "user_base_token_account", "buyback_fee_recipient"}
     if plan.get("venue") == "pumpswap":
         required |= {"base_vault", "quote_vault", "user_quote_token_account"}
+        if not plan.get("pool_base_vault") or not plan.get("pool_quote_vault"):
+            raise ValueError("devnet_pump_pool_vault_bindings_missing")
     elif plan.get("venue") == "pump":
         required |= {"curve_base_vault"}
     if not required.issubset(evidence):
@@ -53,6 +55,7 @@ def _account_evidence_entries(plan: dict[str, Any]) -> list[dict[str, str]]:
                          "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"}
         expected_owner = {
             "mint": token_programs,
+            "quote_mint": token_programs,
             "curve_or_pool": {pump_program if plan.get("venue") == "pump" else pumpswap_program},
             "global_or_global_config": {pump_program if plan.get("venue") == "pump" else pumpswap_program},
             "fee_config": {fee_program},
@@ -220,7 +223,7 @@ async def execute_devnet_pump_swap(conn, *, request:dict[str,Any], unsigned_plan
     expected_account_id:str, rpc_a:str, rpc_b:str, confirm_devnet_execution:bool=False) -> dict[str,Any]:
     required={"status","cluster","signed","simulated","broadcast","execution_ready","paper_fill_created",
       "unsigned_transaction_base64","wallet","mint","quote_mint","curve_or_pool","venue","leg",
-      "amount_raw","limit_amount_raw","input_mint","output_mint","input_amount_raw","minimum_output_raw","account_evidence"}
+      "amount_raw","limit_amount_raw","input_mint","output_mint","input_amount_raw","minimum_output_raw","account_evidence","base_token_program","quote_token_program"}
     if not isinstance(unsigned_plan,dict) or not required.issubset(unsigned_plan):
         raise ValueError("devnet_pump_unsigned_plan_incomplete")
     if (unsigned_plan["cluster"]!="devnet" or unsigned_plan["status"]!="unsigned_dual_rpc_simulated_plan"
