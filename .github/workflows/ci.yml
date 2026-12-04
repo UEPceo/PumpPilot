@@ -212,5 +212,7 @@ jobs:
           node-version: "22"
       - name: Install pinned Orca and Solana Kit dependencies
         run: npm install --no-audit --no-fund
-      - name: Run offline planner tests
+      - name: Run offline planner and round-trip policy tests
         run: npm test
+      - name: Verify round-trip policy suite explicitly
+        run: node --test test/round-trip-policy.test.mjs
