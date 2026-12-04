@@ -113,9 +113,13 @@ impl ExecutionEvidenceReport {
             || !self.post_state_digest.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(EvidenceError::MissingStateDigest);
         }
+        let max_slot_gap = match self.origin {
+            SimulationOrigin::LocalValidatorConfirmedExecution => 32,
+            _ => 2,
+        };
         if self.observed_slot == 0 || self.simulated_slot == 0
             || self.simulated_slot > self.observed_slot
-            || self.observed_slot - self.simulated_slot > 2 {
+            || self.observed_slot - self.simulated_slot > max_slot_gap {
             return Err(EvidenceError::SlotMismatch);
         }
         if !self.transaction_built { return Err(EvidenceError::TransactionNotBuilt); }
