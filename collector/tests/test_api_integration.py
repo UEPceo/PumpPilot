@@ -3,6 +3,7 @@ import os
 import secrets
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 import uuid
 from datetime import datetime, timezone
@@ -14,6 +15,8 @@ from collector import migrate
 from collector.api import create_app
 from collector.auth import hash_secret, internal_request_signature
 from collector.worker import persist_decoded_event
+from collector.pumpswap_quotes import persist_pumpswap_quote, quote_pumpswap_round_trip
+from collector.pumpfun_net_quote import PumpFeeRates
 
 
 DATABASE_URL = os.getenv("DATABASE_URL")
@@ -744,6 +747,62 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(after_revoke.status, 401)
 
+
+    async def test_pumpswap_quote_persists_and_is_exposed_on_graph(self):
+        pool_address = "33333333333333333333333333333333"
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO token_launches
+                   (mint,creator,created_slot,program_id,decoder_version,completeness)
+                   VALUES($1,$2,100,$3,'pumpswap-integration-test','complete')
+                   ON CONFLICT(mint) DO NOTHING""",
+                MINT, WALLET, PROGRAM,
+            )
+        snapshot = SimpleNamespace(
+            mint=MINT, pool_address=pool_address, slot=101,
+            provider_a_slot=100, provider_b_slot=101,
+            pool=SimpleNamespace(index=0),
+            base_vault=SimpleNamespace(amount_raw=1_000_000),
+            quote_vault=SimpleNamespace(amount_raw=10_000_000),
+            base_mint_owner="Tokenkeg",
+            base_mint_supply_raw=1_000_000_000, base_mint_decimals=6,
+            base_transfer_fee=None, fee_rates=PumpFeeRates(100, 50, 30),
+            fee_config_digest="a"*64, global_config_digest="b"*64,
+            pool_digest="c"*64, base_vault_digest="d"*64,
+            quote_vault_digest="e"*64, mint_digest="f"*64,
+            fee_epoch=20,
+            source_slots={"pool": {"provider_a": 100, "provider_b": 101}},
+        )
+        quote = quote_pumpswap_round_trip(
+            snapshot, 1_000_000,
+            buy_network_fee_raw=0, sell_network_fee_raw=0,
+            buy_priority_fee_raw=0, sell_priority_fee_raw=0,
+            buy_jito_tip_raw=0, sell_jito_tip_raw=0,
+            buy_rent_raw=0, sell_rent_raw=0,
+        )
+        async with self.pool.acquire() as conn:
+            quote_id = await persist_pumpswap_quote(conn, snapshot, quote)
+            stored = await conn.fetchrow(
+                "SELECT quote_payload,fee_provenance FROM pumpfun_pumpswap_quotes WHERE quote_id=$1",
+                quote_id,
+            )
+            self.assertIsNotNone(stored)
+            self.assertIsNotNone(await conn.fetchrow(
+                "SELECT id FROM wallet_graph_edges WHERE from_entity_id=$1 AND to_entity_id=$2 AND relation='trades_in'",
+                MINT, pool_address,
+            ))
+        _, paired = await self.pair_device()
+        response = await self.client.get(
+            "/v1/graph/neighborhood?entity_id=" + MINT,
+            headers={"Authorization": "Bearer " + paired["access_token"]},
+        )
+        self.assertEqual(response.status, 200)
+        graph = await response.json()
+        self.assertTrue(any(
+            edge["pumpswap_quote"] is not None
+            and edge["pumpswap_quote"]["pool_address"] == pool_address
+            for edge in graph["edges"]
+        ))
 
 if __name__ == "__main__":
     unittest.main()
