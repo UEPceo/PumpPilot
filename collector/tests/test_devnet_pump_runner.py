@@ -110,6 +110,7 @@ class DevnetPumpRunnerTests(unittest.IsolatedAsyncioTestCase):
             "output_mint": "So11111111111111111111111111111111111111112",
             "input_amount_raw": "1000",
             "minimum_output_raw": "900",
+            "account_evidence": {},
         }
         with self.assertRaisesRegex(ValueError, "plan_state_invalid"):
             await execute_devnet_pump_swap(
