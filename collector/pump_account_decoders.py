@@ -296,7 +296,9 @@ def decode_pumpswap_pool(
     holder_reward = _bool(data, 270, "pool_is_holder_reward")
     protocol_fees = _u(data, 271, 8, "pool_protocol_fees")
     creator_fees = _u(data, 279, 8, "pool_creator_fees")
-    if virtual_quote < 0 or creator_fee > 10_000:
+    # virtual_quote_reserves is signed i128 and is expected to go negative
+    # when v2 protocol/creator fees are held in the quote vault.
+    if creator_fee > 10_000:
         raise AccountDecodeError("pumpswap_pool_fee_or_virtual_reserve_invalid")
     if expected_base_mint is not None and base_mint != expected_base_mint:
         raise AccountDecodeError("pumpswap_pool_base_mint_mismatch")
