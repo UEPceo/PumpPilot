@@ -77,6 +77,47 @@ impl PaperLedgerClient {
     /// If the response is lost after the database commit, retrying the same
     /// idempotency key replays the original fill and remains safe.
     /// Persist every evaluated candidate, including Watch and Reject, before any paper action.
+    /// Persist authenticated runtime liveness and per-cycle PAPER progress counters.
+    /// Counters for candidate observations, imports, closes and directives are deltas for
+    /// this cycle; the API accumulates them while keeping learner/restore counts monotonic.
+    pub fn record_runtime_heartbeat(
+        &self,
+        account_id: &str,
+        instance_id: &str,
+        status: &str,
+        started_at_ms: u64,
+        heartbeat_at_ms: u64,
+        cycle: u64,
+        restored_positions: u32,
+        restored_closed_outcomes: u64,
+        learner_samples: u64,
+        candidate_observations: u64,
+        local_roundtrips_imported: u64,
+        new_closed_outcomes: u64,
+        directives_persisted: u64,
+        last_error: Option<&str>,
+    ) -> Result<(), PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64
+            || instance_id.is_empty() || instance_id.len() > 64
+            || !matches!(status, "ready" | "healthy" | "degraded")
+            || started_at_ms == 0 || heartbeat_at_ms < started_at_ms
+            || last_error.map(|value| value.len() > 160).unwrap_or(false) {
+            return Err(PaperLedgerClientError("invalid paper runtime heartbeat".into()));
+        }
+        let error_json = last_error
+            .map(|value| format!("\"{}\"", escape_json(value)))
+            .unwrap_or_else(|| "null".into());
+        let body = format!(
+            "{{\"account_id\":\"{}\",\"instance_id\":\"{}\",\"status\":\"{}\",\"started_at_ms\":{},\"heartbeat_at_ms\":{},\"cycle\":{},\"restored_positions\":{},\"restored_closed_outcomes\":{},\"learner_samples\":{},\"candidate_observations\":{},\"local_roundtrips_imported\":{},\"new_closed_outcomes\":{},\"directives_persisted\":{},\"last_error\":{}}}",
+            escape_json(account_id), escape_json(instance_id), status, started_at_ms,
+            heartbeat_at_ms, cycle, restored_positions, restored_closed_outcomes,
+            learner_samples, candidate_observations, local_roundtrips_imported,
+            new_closed_outcomes, directives_persisted, error_json
+        );
+        self.send("POST", "/internal/v1/paper/runtime-heartbeat", body.as_bytes())?;
+        Ok(())
+    }
+
     pub fn record_strategy_observation(
         &self,
         account_id: &str,
