@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use pumppilot_engine::strategy_runtime::{AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
 use pumppilot_engine::edge_optimizer::SetupKey;
+use pumppilot_engine::strategy::EntryAction;
 use std::env;
 use std::process::ExitCode;
 use std::thread;
@@ -197,7 +198,7 @@ fn preflight_strategy_input(
         return Err("strategy_preflight_missing_typed_evidence".into());
     }
     let analysis = analyze_indicators(&build.input.candles)
-        .map_err(|error| format!("strategy_preflight_indicators:{error:?}"))?;
+        .ok_or_else(|| "strategy_preflight_indicators_unavailable".to_string())?;
     let key = SetupKey { regime: analysis.regime as u8, setup: 0 };
     let decision = runtime.evaluate_entry(&build.input, key);
     println!(
