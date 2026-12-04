@@ -11,9 +11,9 @@ from collector.pump_account_decoders import (
 from collector.pump_fee_evidence import DualRpcFeeEvidence
 from collector.pump_fee_quote_integration import (
     PumpFeeIntegrationError, build_bonding_curve_fee_schedule_for_state,
-    token_2022_transfer_fee_raw,
+    token_2022_transfer_fee_raw, calculate_pump_net_round_trip,
 )
-from collector.pumpfun_net_quote import TokenProgram
+from collector.pumpfun_net_quote import TokenProgram, RoundTripAmounts
 
 SPL_TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 
@@ -62,6 +62,35 @@ class PumpFeeQuoteIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(schedule.fee_epoch, 10)
         self.assertEqual(token_2022_transfer_fee_raw(token_ev, amount_raw=1000, epoch=10), 20)
+
+    def test_verified_schedule_flows_into_shared_net_cost_calculator(self):
+        amounts = RoundTripAmounts(
+            buy_input_lamports=1_000_000_000,
+            gross_buy_tokens_raw=10_000,
+            buy_transfer_fee_tokens_raw=0,
+            gross_sell_output_lamports=1_050_000_000,
+            sell_transfer_fee_tokens_raw=0,
+            sell_token_input_raw=10_000,
+            buy_protocol_fee_lamports=1_000_000,
+            buy_creator_fee_lamports=500_000,
+            buy_lp_fee_lamports=250_000,
+            buy_block0_fee_lamports=0,
+            sell_protocol_fee_lamports=1_000_000,
+            sell_creator_fee_lamports=500_000,
+            sell_lp_fee_lamports=250_000,
+            sell_block0_fee_lamports=0,
+            buy_network_fee_lamports=5_000,
+            sell_network_fee_lamports=5_000,
+        )
+        result, rates, provenance = calculate_pump_net_round_trip(
+            curve_state=self.curve, global_evidence=self.global_ev,
+            fee_config_evidence=self.config_ev, mint_owner=SPL_TOKEN,
+            amounts=amounts,
+        )
+        self.assertGreater(result.net_pnl_lamports, 0)
+        self.assertEqual(result.received_tokens_raw, 10_000)
+        self.assertEqual(rates.protocol_fee_bps, 100)
+        self.assertEqual(provenance["venue"], "pump_bonding_curve")
 
     def test_unknown_token_program_fails_closed(self):
         with self.assertRaisesRegex(PumpFeeIntegrationError, "token_program_unknown"):
