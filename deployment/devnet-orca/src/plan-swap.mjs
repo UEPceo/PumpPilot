@@ -207,13 +207,11 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       inputAmount: args["input-amount"],
       slippageBps: Number(args["slippage-bps"] ?? 50),
     });
-    process.stdout.write(JSON.stringify(result) + "
-");
+    process.stdout.write(JSON.stringify(result) + "\n");
   } catch (error) {
     const message = String(error?.message ?? "devnet_orca_planner_failed");
     const safe = /^[a-z0-9_]+$/.test(message) ? message : "devnet_orca_planner_failed";
-    process.stderr.write(JSON.stringify({ status: "failed", error: safe }) + "
-");
+    process.stderr.write(JSON.stringify({ status: "failed", error: safe }) + "\n");
     process.exitCode = 1;
   }
 }
