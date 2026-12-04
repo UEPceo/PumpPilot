@@ -1,6 +1,7 @@
 import asyncio
 import os
 import secrets
+import time
 import unittest
 from unittest.mock import patch
 import uuid
@@ -11,7 +12,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from collector import migrate
 from collector.api import create_app
-from collector.auth import hash_secret
+from collector.auth import hash_secret, internal_request_signature
 from collector.worker import persist_decoded_event
 
 
@@ -30,12 +31,84 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await migrate.main()
         self.pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
         await self.seed_graph()
-        self.client = TestClient(TestServer(create_app(self.pool, JWT_SECRET)))
+        self.internal_secret = "internal-paper-integration-secret-" + ("p" * 40)
+        self.client = TestClient(TestServer(create_app(self.pool, JWT_SECRET, self.internal_secret)))
         await self.client.start_server()
 
     async def asyncTearDown(self):
         await self.client.close()
         await self.pool.close()
+
+    async def test_internal_local_execution_evidence_pages_pending_roundtrips_and_skips_filled_pairs(self):
+        now = datetime.now(timezone.utc)
+        async with self.pool.acquire() as conn:
+            account_id = await conn.fetchval(
+                """INSERT INTO paper_accounts(account_mode,label)
+                   VALUES('research','local evidence paging test') RETURNING account_id"""
+            )
+            round_trip_id = "p0-evidence-" + uuid.uuid4().hex
+            envelope = "{}"
+            digest = __import__("hashlib").sha256(envelope.encode()).hexdigest()
+            for leg, signature in (("buy", "3" * 64), ("sell", "4" * 64)):
+                await conn.execute(
+                    """INSERT INTO paper_local_executions(
+                         execution_id,idempotency_key,cluster,payer,mint,quote_mint,leg,
+                         input_amount_raw,minimum_output_raw,status,unsigned_transaction_sha256,
+                         signed_transaction_sha256,signature,request_evidence,final_evidence,
+                         finalized_at,reconciled_at)
+                       VALUES($1,$2,'localnet',$3,$4,$5,$6,1,1,'reconciled',$7,$8,$9,$10::jsonb,$11::jsonb,$12,$12)""",
+                    uuid.uuid4(), f"{round_trip_id}:{leg}", WALLET, MINT,
+                    "So11111111111111111111111111111111111111112", leg,
+                    "a" * 64, "b" * 64, signature,
+                    __import__("json").dumps({
+                        "decision_digest": digest, "strategy_input_envelope": envelope,
+                    }),
+                    __import__("json").dumps({"transaction_signature": signature}), now,
+                )
+
+        path = "/internal/v1/paper/local-executions/reconciled"
+        async def signed_get():
+            timestamp = str(int(time.time()))
+            nonce = secrets.token_urlsafe(24)
+            signature = internal_request_signature(
+                self.internal_secret, timestamp, nonce, "GET", path, b"",
+            )
+            return await self.client.get(
+                path + f"?account_id={account_id}&limit=10",
+                headers={
+                    "X-PumpPilot-Timestamp": timestamp,
+                    "X-PumpPilot-Nonce": nonce,
+                    "X-PumpPilot-Signature": signature,
+                },
+            )
+
+        pending = await signed_get()
+        self.assertEqual(pending.status, 200)
+        items = (await pending.json())["items"]
+        self.assertEqual(len(items), 2)
+        self.assertEqual({item["leg"] for item in items}, {"buy", "sell"})
+        self.assertEqual({item["strategy_input_envelope"] for item in items}, {envelope})
+
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO paper_order_requests(
+                     idempotency_key,account_id,side,request_fingerprint,request_payload,status)
+                   VALUES($1,$2,'buy',$3,'{}'::jsonb,'filled')""",
+                f"{round_trip_id}:buy", account_id, "c" * 64,
+            )
+        still_pending = await signed_get()
+        self.assertEqual(len((await still_pending.json())["items"]), 2)
+
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO paper_order_requests(
+                     idempotency_key,account_id,side,request_fingerprint,request_payload,status)
+                   VALUES($1,$2,'sell',$3,'{}'::jsonb,'filled')""",
+                f"{round_trip_id}:sell", account_id, "d" * 64,
+            )
+        completed = await signed_get()
+        self.assertEqual(completed.status, 200)
+        self.assertEqual((await completed.json())["items"], [])
 
     async def seed_graph(self):
         now = datetime.now(timezone.utc)
