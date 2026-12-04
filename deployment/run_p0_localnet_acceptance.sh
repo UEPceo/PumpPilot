@@ -53,7 +53,7 @@ if [[ "$MANIFEST_READY" -ne 1 ]]; then
   echo "No fresh eligible pool was available after 10 minutes; no localnet trade was executed" >&2
   exit 5
 fi
-MINT="$(python3 -c 'import json,sys; print(json.loads([line for line in open(sys.argv[1]) if line.strip()][-1])["mint"])' "$CHECK_LOG")"
+MINT="$(python3 -c 'import json,sys; lines=open(sys.argv[1]).read().splitlines(); values=[json.loads(line) for line in lines if line.lstrip().startswith("{")]; print(next(item["mint"] for item in reversed(values) if item.get("status")=="P0_LOCALNET_MANIFEST_READY"))' "$CHECK_LOG")"
 rm -f "$CHECK_LOG"
 CHECK_LOG=""
 
