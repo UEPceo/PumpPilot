@@ -681,6 +681,14 @@ fn persist_and_apply_market_directives(
                     eprintln!("paper_partial_exit_blocked=exit_quote_contract_mismatch position_id={}", position_id);
                     continue;
                 }
+                // A fresh Jupiter sell quote is still only indicative. It is not a
+                // simulated transaction result and must never be persisted as a fill.
+                // Keep the reduction directive pending until an exact-quantity,
+                // transaction-built and RPC-simulated sell adapter is available.
+                if exit_quote.quote_only || !exit_quote.execution_ready {
+                    eprintln!("paper_partial_exit_blocked=validated_paper_execution_model_unavailable position_id={}", position_id);
+                    continue;
+                }
                 let gross_proceeds_sol = exit_quote.out_amount_lamports as f64 / 1_000_000_000.0;
                 // The quote covers only the requested reduction, so derive unit price
                 // from that same partial quantity (not the whole remaining position).
