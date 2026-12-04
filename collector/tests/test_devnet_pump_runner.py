@@ -15,7 +15,8 @@ def key() -> str:
 
 class DevnetPumpRunnerContractTests(unittest.TestCase):
     def setUp(self):
-        self.wallet, self.pool, self.mint, self.quote = key(), key(), key(), key()
+        self.wallet, self.pool, self.mint = key(), key(), key()
+        self.quote = "So11111111111111111111111111111111111111112"
         self.request = {
             "execution_id": str(uuid4()), "idempotency_key": "pump-test-idempotency-0001",
             "cluster": "devnet", "venue": "pumpswap", "leg": "buy",
