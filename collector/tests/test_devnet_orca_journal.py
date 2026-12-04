@@ -53,6 +53,8 @@ class DevnetOrcaJournalValidationTests(unittest.TestCase):
             validate_status_transition("planned", "broadcast")
         with self.assertRaisesRegex(ValueError, "status_transition_not_allowed"):
             validate_status_transition("reconciled", "broadcast")
+        with self.assertRaisesRegex(ValueError, "status_transition_not_allowed"):
+            validate_status_transition("unknown", "reconciled")
 
     def test_rejects_unknown_events_and_sensitive_payloads(self):
         validate_event("provider_finalized", "rpc-a", {"slot": 100})
