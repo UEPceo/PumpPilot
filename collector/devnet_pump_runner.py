@@ -175,6 +175,38 @@ async def verify_pump_devnet_accounts_on_two_rpcs(session, rpc_a: str, rpc_b: st
             raw_by_role["quote_vault"], actual_owner=quote_vault["owner"],
             expected_mint=plan["quote_mint"], expected_authority=pool_state.address,
         )
+        user_base = next(item for item in entries if item["role"] == "user_base_token_account")
+        user_quote = next(item for item in entries if item["role"] == "user_quote_token_account")
+        buyback = next(item for item in entries if item["role"] == "buyback_fee_recipient")
+        decode_pumpswap_vault(
+            raw_by_role["user_base_token_account"], actual_owner=user_base["owner"],
+            expected_mint=plan["mint"], expected_authority=plan["wallet"],
+        )
+        decode_pumpswap_vault(
+            raw_by_role["user_quote_token_account"], actual_owner=user_quote["owner"],
+            expected_mint=plan["quote_mint"], expected_authority=plan["wallet"],
+        )
+        from .devnet_pump_signer_guard import BUYBACK_FEE_RECIPIENTS, _ata
+        recipient = next((wallet for wallet in BUYBACK_FEE_RECIPIENTS
+                          if _ata(wallet, plan["quote_mint"], buyback["owner"]) == buyback["address"]), None)
+        if recipient is None:
+            raise DevnetOrcaExecutionError("devnet_pump_buyback_recipient_not_allowed")
+        decode_pumpswap_vault(
+            raw_by_role["buyback_fee_recipient"], actual_owner=buyback["owner"],
+            expected_mint=plan["quote_mint"], expected_authority=recipient,
+        )
+    else:
+        from .pump_account_decoders import decode_pumpswap_vault
+        curve_base = next(item for item in entries if item["role"] == "curve_base_vault")
+        user_base = next(item for item in entries if item["role"] == "user_base_token_account")
+        decode_pumpswap_vault(
+            raw_by_role["curve_base_vault"], actual_owner=curve_base["owner"],
+            expected_mint=plan["mint"], expected_authority=plan["curve_or_pool"],
+        )
+        decode_pumpswap_vault(
+            raw_by_role["user_base_token_account"], actual_owner=user_base["owner"],
+            expected_mint=plan["mint"], expected_authority=plan["wallet"],
+        )
     return {"rpc_a_slot": slot_a, "rpc_b_slot": slot_b, "accounts": verified,
             "dual_rpc_account_quorum": True}
 
