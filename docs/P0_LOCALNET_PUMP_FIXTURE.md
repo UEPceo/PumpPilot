@@ -120,9 +120,12 @@ docker compose --env-file deployment/.env -f deployment/docker-compose.yml \
 ```
 
 For a single grouped run including failure injection and restart recovery, use
-`bash deployment/run_p0_localnet_acceptance.sh deployment/localnet-pumpswap-manifest.json`.
-Copy the matching `.example.json` template to that manifest path and replace
-the pool/mint placeholders with a current, verified pool. The script:
+`bash deployment/run_p0_localnet_acceptance.sh`. With no argument, the runner
+selects the freshest eligible SOL-quoted PumpSwap pool from Neon (last 120
+seconds), then verifies the pool owner and both legacy SPL Token mint owners
+against the read-only source RPC before creating a temporary manifest. If you
+want to pin a specific pool, pass a completed manifest path instead. The run
+fails closed when no fresh eligible pool is available. The script:
 
 1. Executes and journals a finalized localnet BUY→SELL round trip.
 2. Stops the normal PAPER daemon and runs a one-off daemon with the
