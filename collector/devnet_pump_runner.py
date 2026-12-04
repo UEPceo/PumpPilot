@@ -39,7 +39,7 @@ def _validate_plan(request: dict[str, Any], plan: dict[str, Any]) -> None:
         "paper_fill_created", "unsigned_transaction_base64", "wallet", "market_address",
         "mint", "quote_mint", "venue", "leg", "instruction_amount_raw",
         "instruction_limit_raw", "input_mint", "output_mint", "input_amount_raw",
-        "minimum_output_raw",
+        "minimum_output_raw", "unsigned_simulation",
     }
     if not isinstance(plan, dict) or not required.issubset(plan):
         raise ValueError("devnet_pump_unsigned_plan_incomplete")
@@ -76,6 +76,19 @@ def _validate_plan(request: dict[str, Any], plan: dict[str, Any]) -> None:
             raise ValueError("devnet_pump_plan_amount_invalid")
     if not isinstance(plan["unsigned_transaction_base64"], str) or not plan["unsigned_transaction_base64"]:
         raise ValueError("devnet_pump_unsigned_transaction_missing")
+    sim = plan["unsigned_simulation"]
+    if (not isinstance(sim, dict) or sim.get("signature_verified") is not False
+            or not isinstance(sim.get("rpc_a"), dict) or not isinstance(sim.get("rpc_b"), dict)):
+        raise ValueError("devnet_pump_unsigned_simulation_evidence_missing")
+    for provider in ("rpc_a", "rpc_b"):
+        evidence = sim[provider]
+        if (isinstance(evidence.get("slot"), bool) or not isinstance(evidence.get("slot"), int)
+                or evidence["slot"] <= 0 or isinstance(evidence.get("units_consumed"), bool)
+                or not isinstance(evidence.get("units_consumed"), int)
+                or evidence["units_consumed"] <= 0 or evidence.get("err") is not None):
+            raise ValueError("devnet_pump_unsigned_simulation_evidence_invalid")
+    if abs(sim["rpc_a"]["slot"] - sim["rpc_b"]["slot"]) > 32:
+        raise ValueError("devnet_pump_unsigned_simulation_slot_spread")
 
 
 async def _broadcast_once(
