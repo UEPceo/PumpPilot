@@ -185,7 +185,7 @@ def decode_token2022_transfer_fee_config(
     _owner(data, actual_owner, TOKEN_2022_PROGRAM_ID)
     if len(data) < 166 or data[165] != 1:
         raise AccountDecodeError("token_2022_mint_base_or_account_type_invalid")
-    offset = 83
+    offset = 166
     found = None
     while offset < len(data):
         if offset + 4 > len(data):
@@ -193,6 +193,10 @@ def decode_token2022_transfer_fee_config(
         extension_type = _u(data, offset, 2, "tlv_type")
         length = _u(data, offset + 2, 2, "tlv_length")
         offset += 4
+        if extension_type == 0 and length == 0:
+            if any(data[offset:]):
+                raise AccountDecodeError("token_2022_tlv_nonzero_after_sentinel")
+            break
         if length == 0 or offset + length > len(data):
             raise AccountDecodeError("token_2022_tlv_length_invalid")
         if extension_type == 1:
