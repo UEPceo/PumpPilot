@@ -132,5 +132,48 @@ class TurnkeyPreflightTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["broadcasted"])
         self.assertFalse(result["execution_enabled"])
 
+
+    async def test_pump_devnet_uses_dedicated_account_binding_not_paper_wallet(self):
+        class FakeSigned:
+            encoded_transaction = base64.b64encode(b"signed-transaction").decode()
+            signature = "devnet-signature"
+            is_complete = True
+        class FakeSigner:
+            pubkey = "wallet"
+            async def is_available(self):
+                return True
+            async def sign_transaction(self, transaction):
+                return FakeSigned()
+        with patch.dict(os.environ, {
+            "PUMPPILOT_DEVNET_SIGNING_APPROVED": "true",
+            "PUMPPILOT_EXECUTION_CLUSTER": "devnet",
+            "TURNKEY_API_PUBLIC_KEY": "api-public",
+            "TURNKEY_API_PRIVATE_KEY": "api-private",
+            "TURNKEY_ORGANIZATION_ID": "org",
+            "TURNKEY_PRIVATE_KEY_ID": "key",
+            "TURNKEY_SOLANA_PUBLIC_KEY": "wallet",
+            "TURNKEY_PAPER_ACCOUNT_ID": "paper-account",
+            "TURNKEY_DEVNET_PUMP_ACCOUNT_ID": "pump-devnet-account",
+            "TURNKEY_API_BASE_URL": "https://api.turnkey.com",
+        }, clear=False):
+            with patch("collector.turnkey_signer.turnkey_connection_status", new=AsyncMock(return_value={
+                "available": True, "wallet_public_key": "wallet"
+            })) as status, patch("collector.turnkey_signer._decode_versioned_transaction", return_value="decoded-tx"), patch(
+                "collector.turnkey_signer._create_turnkey_signer", return_value=FakeSigner()
+            ):
+                result = await sign_devnet_transaction(
+                    base64.b64encode(b"unsigned-transaction").decode(),
+                    expected_account_id="pump-devnet-account",
+                    expected_public_key="wallet",
+                    account_binding="devnet_pump_account_id",
+                )
+        status.assert_awaited_once_with(
+            expected_account_id="pump-devnet-account",
+            force_refresh=True,
+            account_binding="devnet_pump_account_id",
+        )
+        self.assertEqual(result["cluster"], "devnet")
+        self.assertFalse(result["broadcasted"])
+
 if __name__ == "__main__":
     unittest.main()
