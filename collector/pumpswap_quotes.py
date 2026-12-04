@@ -15,14 +15,14 @@ from typing import Any
 import aiohttp
 
 from .pump_account_decoders import (
-    PUMP_PROGRAM_ID, PUMP_FEES_PROGRAM_ID, PUMPSWAP_PROGRAM_ID,
+    PUMP_FEES_PROGRAM_ID, PUMPSWAP_PROGRAM_ID,
     TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, Token2022TransferFeeConfig,
     calculate_transfer_fee, decode_pumpswap_pool, decode_pumpswap_vault,
     decode_pumpswap_global_config, decode_pump_fee_config,
     decode_token2022_transfer_fee_config,
 )
 from .pump_fee_evidence import (
-    PumpFeeEvidenceError, RpcAccountEvidence, _rpc_account, _validate_rpc_pair,
+    _rpc_account, _validate_rpc_pair,
 )
 from .pumpfun_net_quote import (
     FeeTier, PumpFeeRates, pump_swap_fee_rates,
@@ -127,7 +127,11 @@ async def fetch_pumpswap_snapshot(
         index=pool_index, creator=creator, base_mint=mint, quote_mint=WSOL_MINT,
     )
     global_address = _pda([b"global_config"], PUMPSWAP_PROGRAM_ID)
-    fee_address = _pda([b"fee_config", bytes.fromhex("0c14defc825ec67694250818bb654065f4298d3156d571b4d4f8090c18e9a863")], PUMP_FEES_PROGRAM_ID)
+    from solders.pubkey import Pubkey
+    fee_address = _pda(
+        [b"fee_config", bytes(Pubkey.from_string(PUMPSWAP_PROGRAM_ID))],
+        PUMP_FEES_PROGRAM_ID,
+    )
     addresses = (pool_address, global_address, fee_address, mint)
     pairs = await asyncio.gather(*(
         _dual_account(session, address, rpc_a, rpc_b, bearer_a, bearer_b)
@@ -145,6 +149,8 @@ async def fetch_pumpswap_snapshot(
     )
     if pool.virtual_quote_reserves != 0:
         raise PumpSwapQuoteError("pumpswap_boost_pool_not_supported")
+    if pool.is_mayhem_mode or pool.is_cashback_coin:
+        raise PumpSwapQuoteError("pumpswap_special_fee_mode_not_supported")
     if pool.index != pool_index or pool.creator != creator:
         raise PumpSwapQuoteError("pumpswap_pool_identity_mismatch")
     if global_a.owner != PUMPSWAP_PROGRAM_ID:
