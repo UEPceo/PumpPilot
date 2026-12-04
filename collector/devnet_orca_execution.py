@@ -1,0 +1,447 @@
+"""Devnet-only Orca signed transaction lifecycle primitives.
+
+These helpers are deliberately separate from PAPER and LIVE. Broadcasting requires
+both an explicit caller confirmation and a dedicated environment approval flag.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import os
+from typing import Any
+from urllib.parse import urlparse
+
+import aiohttp
+
+from .devnet_orca_signer_guard import (
+    MAX_TRANSACTION_BYTES,
+    validate_orca_swap_v2_transaction,
+)
+
+DEVNET_GENESIS_HASH = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
+WSOL_MINT = "So11111111111111111111111111111111111111112"
+
+
+class DevnetOrcaExecutionError(RuntimeError):
+    pass
+
+
+def _validate_rpc_pair(rpc_a: str, rpc_b: str) -> None:
+    try:
+        a, b = urlparse(rpc_a), urlparse(rpc_b)
+    except Exception:
+        raise DevnetOrcaExecutionError("devnet_orca_rpc_url_invalid") from None
+    if a.scheme != "https" or b.scheme != "https" or not a.hostname or not b.hostname:
+        raise DevnetOrcaExecutionError("devnet_orca_https_required")
+    if a.hostname == b.hostname:
+        raise DevnetOrcaExecutionError("devnet_orca_two_independent_rpcs_required")
+
+
+def verify_signed_transaction_pair(
+    unsigned_transaction_b64: str,
+    signed_transaction_b64: str,
+    expected_wallet: str,
+) -> str:
+    """Ensure Turnkey signed the exact inspected message and expected payer."""
+    from solders.signature import Signature
+    from solders.transaction import VersionedTransaction
+
+    try:
+        unsigned_raw = base64.b64decode(unsigned_transaction_b64, validate=True)
+        signed_raw = base64.b64decode(signed_transaction_b64, validate=True)
+        unsigned = VersionedTransaction.from_bytes(unsigned_raw)
+        signed = VersionedTransaction.from_bytes(signed_raw)
+    except Exception:
+        raise DevnetOrcaExecutionError("devnet_orca_signed_transaction_decode_failed") from None
+    if not unsigned_raw or not signed_raw or max(len(unsigned_raw), len(signed_raw)) > MAX_TRANSACTION_BYTES:
+        raise DevnetOrcaExecutionError("devnet_orca_transaction_size_invalid")
+    if bytes(unsigned.message) != bytes(signed.message):
+        raise DevnetOrcaExecutionError("devnet_orca_signed_message_changed")
+    if not signed.message.account_keys or str(signed.message.account_keys[0]) != expected_wallet:
+        raise DevnetOrcaExecutionError("devnet_orca_signed_payer_mismatch")
+    if signed.message.header.num_required_signatures != 1 or len(signed.signatures) != 1:
+        raise DevnetOrcaExecutionError("devnet_orca_signed_signer_count_invalid")
+    if signed.signatures[0] == Signature.default():
+        raise DevnetOrcaExecutionError("devnet_orca_signature_missing")
+    return str(signed.signatures[0])
+
+
+async def _rpc(
+    session: aiohttp.ClientSession,
+    url: str,
+    method: str,
+    params: list[Any],
+) -> Any:
+    try:
+        async with session.post(
+            url,
+            json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+        ) as response:
+            if response.status != 200:
+                raise DevnetOrcaExecutionError(f"devnet_orca_rpc_http_{response.status}")
+            payload = await response.json(content_type=None)
+    except DevnetOrcaExecutionError:
+        raise
+    except Exception:
+        raise DevnetOrcaExecutionError(f"devnet_orca_rpc_{method}_transport_failed") from None
+    if not isinstance(payload, dict) or payload.get("error") or "result" not in payload:
+        raise DevnetOrcaExecutionError(f"devnet_orca_rpc_{method}_failed")
+    return payload["result"]
+
+
+def _simulation_evidence(result: dict[str, Any]) -> dict[str, int]:
+    value = result.get("value") if isinstance(result, dict) else None
+    context = result.get("context") if isinstance(result, dict) else None
+    slot = context.get("slot") if isinstance(context, dict) else None
+    units = value.get("unitsConsumed") if isinstance(value, dict) else None
+    if not isinstance(value, dict) or value.get("err") is not None:
+        raise DevnetOrcaExecutionError("devnet_orca_signed_simulation_failed")
+    if isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0:
+        raise DevnetOrcaExecutionError("devnet_orca_signed_simulation_slot_missing")
+    if isinstance(units, bool) or not isinstance(units, int) or units <= 0:
+        raise DevnetOrcaExecutionError("devnet_orca_signed_simulation_units_missing")
+    return {"slot": slot, "units_consumed": units}
+
+
+async def simulate_signed_on_two_rpcs(
+    session: aiohttp.ClientSession,
+    rpc_a: str,
+    rpc_b: str,
+    signed_transaction_b64: str,
+) -> dict[str, Any]:
+    _validate_rpc_pair(rpc_a, rpc_b)
+    genesis_a, genesis_b = await asyncio.gather(
+        _rpc(session, rpc_a, "getGenesisHash", []),
+        _rpc(session, rpc_b, "getGenesisHash", []),
+    )
+    if genesis_a != DEVNET_GENESIS_HASH or genesis_b != DEVNET_GENESIS_HASH:
+        raise DevnetOrcaExecutionError("devnet_orca_genesis_mismatch")
+    try:
+        from solders.transaction import VersionedTransaction
+        signed_raw = base64.b64decode(signed_transaction_b64, validate=True)
+        signed_tx = VersionedTransaction.from_bytes(signed_raw)
+        if not signed_tx.signatures:
+            raise ValueError("signature_missing")
+        signature = str(signed_tx.signatures[0])
+    except Exception:
+        raise DevnetOrcaExecutionError("devnet_orca_signed_transaction_decode_failed") from None
+    sim_a, sim_b = await asyncio.gather(
+        _rpc(session, rpc_a, "simulateTransaction", [signed_transaction_b64, {
+            "encoding": "base64", "commitment": "confirmed",
+            "sigVerify": True, "replaceRecentBlockhash": False,
+        }]),
+        _rpc(session, rpc_b, "simulateTransaction", [signed_transaction_b64, {
+            "encoding": "base64", "commitment": "confirmed",
+            "sigVerify": True, "replaceRecentBlockhash": False,
+        }]),
+    )
+    evidence_a = _simulation_evidence(sim_a)
+    evidence_b = _simulation_evidence(sim_b)
+    if abs(evidence_a["slot"] - evidence_b["slot"]) > 32:
+        raise DevnetOrcaExecutionError("devnet_orca_signed_simulation_slot_spread")
+    return {"rpc_a": evidence_a, "rpc_b": evidence_b, "signature_verified": True,
+            "signature": signature}
+
+
+async def _signature_status(
+    session: aiohttp.ClientSession, rpc: str, signature: str,
+) -> dict[str, Any] | None:
+    result = await _rpc(
+        session, rpc, "getSignatureStatuses",
+        [[signature], {"searchTransactionHistory": True}],
+    )
+    values = result.get("value") if isinstance(result, dict) else None
+    if not isinstance(values, list) or not values:
+        raise DevnetOrcaExecutionError("devnet_orca_signature_status_missing")
+    status = values[0]
+    if status is not None and not isinstance(status, dict):
+        raise DevnetOrcaExecutionError("devnet_orca_signature_status_invalid")
+    if status is not None and status.get("err") is not None:
+        raise DevnetOrcaExecutionError("devnet_orca_transaction_failed_on_chain")
+    return status
+
+
+async def broadcast_idempotently(
+    session: aiohttp.ClientSession,
+    rpc_a: str,
+    rpc_b: str,
+    signed_transaction_b64: str,
+    signature: str,
+    *,
+    expected_wallet: str,
+    simulation_evidence: dict[str, Any],
+    execution_status: str,
+    confirm_devnet_execution: bool = False,
+) -> dict[str, Any]:
+    """Broadcast once only. Ambiguous transport results become unknown, never retried."""
+    from solders.transaction import VersionedTransaction
+    _validate_rpc_pair(rpc_a, rpc_b)
+    if execution_status != "simulated":
+        raise DevnetOrcaExecutionError("devnet_orca_execution_not_in_simulated_state")
+    if (not isinstance(simulation_evidence, dict)
+            or simulation_evidence.get("signature") != signature
+            or simulation_evidence.get("signature_verified") is not True
+            or not isinstance(simulation_evidence.get("rpc_a"), dict)
+            or not isinstance(simulation_evidence.get("rpc_b"), dict)):
+        raise DevnetOrcaExecutionError("devnet_orca_dual_signed_simulation_required")
+    slot_a = simulation_evidence["rpc_a"].get("slot")
+    slot_b = simulation_evidence["rpc_b"].get("slot")
+    if (isinstance(slot_a, bool) or not isinstance(slot_a, int)
+            or isinstance(slot_b, bool) or not isinstance(slot_b, int)
+            or slot_a <= 0 or slot_b <= 0 or abs(slot_a - slot_b) > 32):
+        raise DevnetOrcaExecutionError("devnet_orca_dual_signed_simulation_invalid")
+    try:
+        raw = base64.b64decode(signed_transaction_b64, validate=True)
+        tx = VersionedTransaction.from_bytes(raw)
+    except Exception:
+        raise DevnetOrcaExecutionError("devnet_orca_broadcast_transaction_decode_failed") from None
+    if (not tx.signatures or str(tx.signatures[0]) != signature
+            or not tx.message.account_keys
+            or str(tx.message.account_keys[0]) != expected_wallet
+            or tx.message.header.num_required_signatures != 1):
+        raise DevnetOrcaExecutionError("devnet_orca_broadcast_signature_binding_mismatch")
+    blockhash = str(tx.message.recent_blockhash)
+    valid_a, valid_b = await asyncio.gather(
+        _rpc(session, rpc_a, "isBlockhashValid", [blockhash, {"commitment": "confirmed"}]),
+        _rpc(session, rpc_b, "isBlockhashValid", [blockhash, {"commitment": "confirmed"}]),
+    )
+    if valid_a.get("value") is not True or valid_b.get("value") is not True:
+        raise DevnetOrcaExecutionError("devnet_orca_blockhash_not_valid_before_broadcast")
+    genesis_a, genesis_b = await asyncio.gather(
+        _rpc(session, rpc_a, "getGenesisHash", []),
+        _rpc(session, rpc_b, "getGenesisHash", []),
+    )
+    if genesis_a != DEVNET_GENESIS_HASH or genesis_b != DEVNET_GENESIS_HASH:
+        raise DevnetOrcaExecutionError("devnet_orca_genesis_mismatch")
+    if confirm_devnet_execution is not True:
+        raise DevnetOrcaExecutionError("devnet_orca_explicit_execution_confirmation_required")
+    if os.getenv("PUMPPILOT_DEVNET_ORCA_BROADCAST_APPROVED", "").strip().lower() != "true":
+        raise DevnetOrcaExecutionError("devnet_orca_broadcast_not_approved")
+    statuses = await asyncio.gather(
+        _signature_status(session, rpc_a, signature),
+        _signature_status(session, rpc_b, signature),
+    )
+    if any(status is not None for status in statuses):
+        return {"status": "already_submitted", "signature": signature, "broadcasted_now": False}
+    try:
+        returned = await _rpc(
+            session, rpc_a, "sendTransaction",
+            [signed_transaction_b64, {
+                "encoding": "base64", "skipPreflight": False,
+                "preflightCommitment": "confirmed", "maxRetries": 0,
+            }],
+        )
+    except DevnetOrcaExecutionError:
+        # The request may have reached the cluster despite a transport failure.
+        observed = await asyncio.gather(
+            _signature_status(session, rpc_a, signature),
+            _signature_status(session, rpc_b, signature),
+        )
+        if any(status is not None for status in observed):
+            return {"status": "submission_observed_after_transport_error",
+                    "signature": signature, "broadcasted_now": False}
+        raise DevnetOrcaExecutionError("devnet_orca_broadcast_unknown_do_not_retry") from None
+    if returned != signature:
+        raise DevnetOrcaExecutionError("devnet_orca_broadcast_signature_mismatch")
+    return {"status": "broadcast_accepted", "signature": signature, "broadcasted_now": True}
+
+
+async def wait_finalized_on_two_rpcs(
+    session: aiohttp.ClientSession,
+    rpc_a: str,
+    rpc_b: str,
+    signature: str,
+    *,
+    timeout_seconds: int = 180,
+    poll_seconds: float = 2.0,
+) -> dict[str, Any]:
+    _validate_rpc_pair(rpc_a, rpc_b)
+    genesis_a, genesis_b = await asyncio.gather(
+        _rpc(session, rpc_a, "getGenesisHash", []),
+        _rpc(session, rpc_b, "getGenesisHash", []),
+    )
+    if genesis_a != DEVNET_GENESIS_HASH or genesis_b != DEVNET_GENESIS_HASH:
+        raise DevnetOrcaExecutionError("devnet_orca_genesis_mismatch")
+    deadline = asyncio.get_running_loop().time() + timeout_seconds
+    last = [None, None]
+    while asyncio.get_running_loop().time() < deadline:
+        last = await asyncio.gather(
+            _signature_status(session, rpc_a, signature),
+            _signature_status(session, rpc_b, signature),
+        )
+        if all(status is not None and status.get("confirmationStatus") == "finalized"
+               for status in last):
+            slots = [status.get("slot") for status in last]
+            if any(isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0 for slot in slots):
+                raise DevnetOrcaExecutionError("devnet_orca_finalized_slot_missing")
+            if abs(slots[0] - slots[1]) > 32:
+                raise DevnetOrcaExecutionError("devnet_orca_finality_slot_disagreement")
+            return {"status": "finalized_on_both_rpcs", "slot_a": slots[0], "slot_b": slots[1]}
+        await asyncio.sleep(poll_seconds)
+    raise DevnetOrcaExecutionError("devnet_orca_dual_finality_timeout")
+
+
+def _token_amount_for_owner_mint(balances: list[dict[str, Any]], owner: str, mint: str) -> int:
+    total = 0
+    for item in balances or []:
+        if item.get("owner") != owner or item.get("mint") != mint:
+            continue
+        amount = (item.get("uiTokenAmount") or {}).get("amount")
+        if not isinstance(amount, str) or not amount.isdigit():
+            raise DevnetOrcaExecutionError("devnet_orca_token_balance_raw_invalid")
+        total += int(amount)
+    return total
+
+
+def reconcile_finalized_swap(
+    transaction: dict[str, Any],
+    *,
+    expected_signature: str,
+    expected_wallet: str,
+    input_mint: str,
+    output_mint: str,
+    input_amount_raw: int | str,
+    minimum_output_raw: int | str,
+) -> dict[str, Any]:
+    """Reconcile the finalized transaction metadata against exact raw input/minimum output."""
+    meta = transaction.get("meta") if isinstance(transaction, dict) else None
+    tx = transaction.get("transaction") if isinstance(transaction, dict) else None
+    if not isinstance(meta, dict) or not isinstance(tx, dict) or meta.get("err") is not None:
+        raise DevnetOrcaExecutionError("devnet_orca_finalized_transaction_metadata_invalid")
+    message = tx.get("message") or {}
+    account_keys = message.get("accountKeys")
+    signatures = tx.get("signatures")
+    if not isinstance(account_keys, list) or not account_keys:
+        raise DevnetOrcaExecutionError("devnet_orca_finalized_account_keys_missing")
+    payer = account_keys[0].get("pubkey") if isinstance(account_keys[0], dict) else account_keys[0]
+    if payer != expected_wallet or not isinstance(signatures, list) or not signatures or signatures[0] != expected_signature:
+        raise DevnetOrcaExecutionError("devnet_orca_finalized_signature_binding_mismatch")
+    fee = meta.get("fee")
+    pre_lamports = meta.get("preBalances")
+    post_lamports = meta.get("postBalances")
+    if isinstance(fee, bool) or not isinstance(fee, int) or fee <= 0:
+        raise DevnetOrcaExecutionError("devnet_orca_network_fee_missing")
+    if not isinstance(pre_lamports, list) or not isinstance(post_lamports, list) or not pre_lamports or len(pre_lamports) != len(post_lamports):
+        raise DevnetOrcaExecutionError("devnet_orca_lamport_balances_missing")
+    if any(isinstance(x, bool) or not isinstance(x, int) or x < 0 for x in pre_lamports + post_lamports):
+        raise DevnetOrcaExecutionError("devnet_orca_lamport_balance_invalid")
+    native_delta = post_lamports[0] - pre_lamports[0]
+    pre_tokens = meta.get("preTokenBalances") or []
+    post_tokens = meta.get("postTokenBalances") or []
+    input_before = _token_amount_for_owner_mint(pre_tokens, expected_wallet, input_mint)
+    input_after = _token_amount_for_owner_mint(post_tokens, expected_wallet, input_mint)
+    output_before = _token_amount_for_owner_mint(pre_tokens, expected_wallet, output_mint)
+    output_after = _token_amount_for_owner_mint(post_tokens, expected_wallet, output_mint)
+    expected_input = int(input_amount_raw)
+    minimum_output = int(minimum_output_raw)
+
+    if input_mint == WSOL_MINT:
+        if output_after - output_before < minimum_output:
+            raise DevnetOrcaExecutionError("devnet_orca_output_token_delta_below_minimum")
+        token_input_delta = input_before - input_after
+        if token_input_delta != expected_input and -native_delta < expected_input + fee:
+            raise DevnetOrcaExecutionError("devnet_orca_input_and_fee_delta_mismatch")
+        actual_output = output_after - output_before
+    elif output_mint == WSOL_MINT:
+        if input_before - input_after != expected_input:
+            raise DevnetOrcaExecutionError("devnet_orca_exact_token_input_delta_mismatch")
+        wrapped_sol_delta = output_after - output_before
+        if wrapped_sol_delta >= minimum_output:
+            actual_output = wrapped_sol_delta
+        elif native_delta + fee >= minimum_output:
+            actual_output = native_delta + fee
+        else:
+            raise DevnetOrcaExecutionError("devnet_orca_native_or_wrapped_output_below_minimum")
+    else:
+        raise DevnetOrcaExecutionError("devnet_orca_swap_pair_must_include_wsol")
+
+    return {
+        "reconciled": True,
+        "signature": expected_signature,
+        "network_fee_lamports": fee,
+        "wallet_native_delta_lamports": native_delta,
+        "input_amount_raw": expected_input,
+        "actual_output_amount_raw": actual_output,
+        "minimum_output_raw": minimum_output,
+        "paper_fill_created": False,
+        "live_enabled": False,
+    }
+
+
+def reconcile_dual_finalized_swaps(
+    transaction_a: dict[str, Any],
+    transaction_b: dict[str, Any],
+    **expected: Any,
+) -> dict[str, Any]:
+    """Require two finalized providers to agree before accepting wallet deltas."""
+    slot_a = transaction_a.get("slot") if isinstance(transaction_a, dict) else None
+    slot_b = transaction_b.get("slot") if isinstance(transaction_b, dict) else None
+    if (isinstance(slot_a, bool) or not isinstance(slot_a, int) or slot_a <= 0
+            or isinstance(slot_b, bool) or not isinstance(slot_b, int) or slot_b <= 0):
+        raise DevnetOrcaExecutionError("devnet_orca_finalized_slot_missing")
+    if slot_a != slot_b:
+        raise DevnetOrcaExecutionError("devnet_orca_finalized_slot_disagreement")
+    meta_a = transaction_a.get("meta") or {}
+    meta_b = transaction_b.get("meta") or {}
+    for key in ("fee", "preBalances", "postBalances", "preTokenBalances", "postTokenBalances", "err"):
+        if meta_a.get(key) != meta_b.get(key):
+            raise DevnetOrcaExecutionError("devnet_orca_finalized_provider_metadata_disagreement")
+    result_a = reconcile_finalized_swap(transaction_a, **expected)
+    result_b = reconcile_finalized_swap(transaction_b, **expected)
+    if result_a != result_b:
+        raise DevnetOrcaExecutionError("devnet_orca_reconciliation_provider_disagreement")
+    return {**result_a, "finalized_slot": slot_a, "dual_rpc_reconciled": True}
+
+
+async def fetch_finalized_transaction_pair(
+    session: aiohttp.ClientSession,
+    rpc_a: str,
+    rpc_b: str,
+    signature: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Fetch finalized transaction metadata from both providers after dual finality."""
+    _validate_rpc_pair(rpc_a, rpc_b)
+    tx_a, tx_b = await asyncio.gather(
+        _rpc(session, rpc_a, "getTransaction", [signature, {
+            "encoding": "json", "commitment": "finalized",
+            "maxSupportedTransactionVersion": 0,
+        }]),
+        _rpc(session, rpc_b, "getTransaction", [signature, {
+            "encoding": "json", "commitment": "finalized",
+            "maxSupportedTransactionVersion": 0,
+        }]),
+    )
+    if not isinstance(tx_a, dict) or not isinstance(tx_b, dict):
+        raise DevnetOrcaExecutionError("devnet_orca_finalized_transaction_missing")
+    if tx_a.get("slot") != tx_b.get("slot"):
+        raise DevnetOrcaExecutionError("devnet_orca_finalized_slot_disagreement")
+    if tx_a.get("meta") != tx_b.get("meta"):
+        raise DevnetOrcaExecutionError("devnet_orca_finalized_provider_metadata_disagreement")
+    return tx_a, tx_b
+
+
+async def observe_signature_on_two_rpcs(
+    session: aiohttp.ClientSession,
+    rpc_a: str,
+    rpc_b: str,
+    signature: str,
+) -> dict[str, Any]:
+    """Read-only recovery check; this helper never submits or rebroadcasts."""
+    _validate_rpc_pair(rpc_a, rpc_b)
+    genesis_a, genesis_b = await asyncio.gather(
+        _rpc(session, rpc_a, "getGenesisHash", []),
+        _rpc(session, rpc_b, "getGenesisHash", []),
+    )
+    if genesis_a != DEVNET_GENESIS_HASH or genesis_b != DEVNET_GENESIS_HASH:
+        raise DevnetOrcaExecutionError("devnet_orca_genesis_mismatch")
+    status_a, status_b = await asyncio.gather(
+        _signature_status(session, rpc_a, signature),
+        _signature_status(session, rpc_b, signature),
+    )
+    return {
+        "rpc_a_observed": status_a is not None,
+        "rpc_b_observed": status_b is not None,
+        "rpc_a_status": status_a,
+        "rpc_b_status": status_b,
+        "rebroadcasted": False,
+    }

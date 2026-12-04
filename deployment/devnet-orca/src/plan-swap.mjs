@@ -1,0 +1,446 @@
+import {
+  address,
+  appendTransactionMessageInstructions,
+  compileTransaction,
+  createNoopSigner,
+  createSolanaRpc,
+  createTransactionMessage,
+  devnet,
+  getAddressEncoder,
+  getBase64EncodedWireTransaction,
+  setTransactionMessageFeePayer,
+  setTransactionMessageLifetimeUsingBlockhash,
+} from "@solana/kit";
+import {
+  fetchConcentratedLiquidityPool,
+  setNativeMintWrappingStrategy,
+  swapInstructions,
+  WhirlpoolDeployment,
+} from "@orca-so/whirlpools";
+import { createHash } from "node:crypto";
+
+const DEVNET_GENESIS = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+const ORCA_PROGRAM = "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc";
+const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const MAX_INPUT_LAMPORTS = 5_000_000n;
+const MAX_SLIPPAGE_BPS = 100;
+const MAX_TX_BYTES = 1232;
+const WRAPPED_SOL_MINT = "So11111111111111111111111111111111111111112";
+const ADDRESS_ENCODER = getAddressEncoder();
+
+export function assertDevnetGenesis(genesis) {
+  if (genesis !== DEVNET_GENESIS) throw new Error("devnet_genesis_hash_mismatch");
+}
+
+export function assertPoolOwner(owner) {
+  if (owner !== ORCA_PROGRAM) throw new Error("orca_pool_program_owner_mismatch");
+}
+
+export function assertIndependentHttpsRpcUrls(rpcA, rpcB) {
+  let a;
+  let b;
+  try { a = new URL(rpcA); b = new URL(rpcB); } catch { throw new Error("devnet_rpc_url_invalid"); }
+  if (a.protocol !== "https:" || b.protocol !== "https:") throw new Error("devnet_rpc_https_required");
+  if (a.hostname === b.hostname) throw new Error("two_independent_devnet_rpcs_required");
+}
+
+export function assertSwapBounds(inputAmount, slippageBps) {
+  const amount = BigInt(inputAmount);
+  if (amount <= 0n || amount > MAX_INPUT_LAMPORTS) throw new Error("devnet_swap_input_out_of_bounds");
+  if (!Number.isInteger(slippageBps) || slippageBps < 1 || slippageBps > MAX_SLIPPAGE_BPS) {
+    throw new Error("devnet_swap_slippage_out_of_bounds");
+  }
+}
+
+export function assertTokenAmountBounds(inputAmount, slippageBps) {
+  const amount = BigInt(inputAmount);
+  if (amount <= 0n || amount > 18_446_744_073_709_551_615n) {
+    throw new Error("devnet_exit_token_amount_out_of_bounds");
+  }
+  if (!Number.isInteger(slippageBps) || slippageBps < 1 || slippageBps > MAX_SLIPPAGE_BPS) {
+    throw new Error("devnet_swap_slippage_out_of_bounds");
+  }
+}
+
+export function assertPoolPair(poolInfo, requestedPool, inputMint, outputMint) {
+  if (!poolInfo || poolInfo.initialized !== true) throw new Error("orca_pool_not_initialized");
+  if (poolInfo.address !== requestedPool) throw new Error("orca_pool_address_mismatch");
+  const actual = [poolInfo.tokenMintA, poolInfo.tokenMintB].sort();
+  const expected = [inputMint, outputMint].sort();
+  if (actual[0] !== expected[0] || actual[1] !== expected[1]) {
+    throw new Error("orca_pool_mint_pair_mismatch");
+  }
+  if (BigInt(poolInfo.liquidity ?? 0) <= 0n || BigInt(poolInfo.sqrtPrice ?? 0) <= 0n) {
+    throw new Error("orca_pool_has_no_active_liquidity");
+  }
+  if (poolInfo.whirlpoolsConfig !== WhirlpoolDeployment.devnet.configAddress) {
+    throw new Error("orca_pool_config_mismatch");
+  }
+  if (!poolInfo.tokenVaultA || !poolInfo.tokenVaultB) {
+    throw new Error("orca_pool_vaults_missing");
+  }
+  return {
+    tokenMintA: poolInfo.tokenMintA,
+    tokenMintB: poolInfo.tokenMintB,
+    tokenVaultA: poolInfo.tokenVaultA,
+    tokenVaultB: poolInfo.tokenVaultB,
+    liquidity: BigInt(poolInfo.liquidity),
+    sqrtPrice: BigInt(poolInfo.sqrtPrice),
+    tickSpacing: poolInfo.tickSpacing,
+  };
+}
+
+async function rpcCall(url, method, params = []) {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!response.ok) throw new Error(`devnet_rpc_http_${response.status}`);
+  const payload = await response.json();
+  if (payload.error || !("result" in payload)) throw new Error(`devnet_rpc_${method}_failed`);
+  return payload.result;
+}
+
+function accountDigest(account) {
+  if (!account || typeof account.owner !== "string" || !Array.isArray(account.data)) {
+    throw new Error("orca_pool_account_missing_or_malformed");
+  }
+  assertPoolOwner(account.owner);
+  if (account.executable === true || typeof account.data[0] !== "string") {
+    throw new Error("orca_pool_account_not_data_account");
+  }
+  return createHash("sha256").update(account.data[0], "base64").digest("hex");
+}
+
+function rawAccountBytes(account, expectedOwner, code) {
+  if (!account || account.owner !== expectedOwner || !Array.isArray(account.data) ||
+      typeof account.data[0] !== "string" || account.executable === true) {
+    throw new Error(code);
+  }
+  return Buffer.from(account.data[0], "base64");
+}
+
+function verifyClassicMint(account, expectedMint) {
+  const bytes = rawAccountBytes(account, TOKEN_PROGRAM, "orca_mint_not_classic_spl");
+  if (bytes.length < 82 || bytes[45] !== 1 || bytes[44] > 9) {
+    throw new Error("orca_mint_uninitialized_or_invalid");
+  }
+  return { mint: expectedMint, decimals: bytes[44] };
+}
+
+function verifyVault(account, expectedMint, expectedAuthority) {
+  const bytes = rawAccountBytes(account, TOKEN_PROGRAM, "orca_vault_not_classic_spl");
+  if (bytes.length < 165) throw new Error("orca_vault_data_truncated");
+  const mintBytes = Buffer.from(ADDRESS_ENCODER.encode(address(expectedMint)));
+  const authorityBytes = Buffer.from(ADDRESS_ENCODER.encode(address(expectedAuthority)));
+  if (!bytes.subarray(0, 32).equals(mintBytes)) throw new Error("orca_vault_mint_mismatch");
+  if (!bytes.subarray(32, 64).equals(authorityBytes)) throw new Error("orca_vault_authority_mismatch");
+  const amount = bytes.readBigUInt64LE(64);
+  if (bytes[108] !== 1 || amount <= 0n) throw new Error("orca_vault_uninitialized_or_empty");
+  return amount;
+}
+
+function safeJson(value) {
+  return JSON.parse(JSON.stringify(value, (_key, item) =>
+    typeof item === "bigint" ? item.toString() : item
+  ));
+}
+
+export function assertUnsignedSimulationResult(result) {
+  const value = result?.value;
+  const slot = result?.context?.slot;
+  if (!value || value.err !== null) throw new Error("devnet_unsigned_simulation_failed");
+  if (!Number.isSafeInteger(slot) || slot < 1) throw new Error("devnet_unsigned_simulation_slot_missing");
+  if (!Number.isSafeInteger(value.unitsConsumed) || value.unitsConsumed < 1) {
+    throw new Error("devnet_unsigned_simulation_units_missing");
+  }
+  return { slot, unitsConsumed: value.unitsConsumed };
+}
+
+export function assertSimulationSlotAgreement(a, b) {
+  if (Math.abs(a.slot - b.slot) > 32) throw new Error("devnet_simulation_slot_spread_too_large");
+}
+
+/**
+ * Builds an unsigned exact-input WSOL buy or exact-raw-token sell plan.
+ * Pool pair, mint program, vault mint/authority, liquidity and two-RPC state are checked.
+ * It performs unsigned, signature-verification-disabled simulation on two RPCs only.
+ * It does not sign, broadcast, or create a PAPER fill.
+ */
+async function planDevnetExactInputSwap({
+  rpcA,
+  rpcB,
+  wallet,
+  pool,
+  inputMint,
+  outputMint,
+  inputAmount,
+  tickSpacing = 64,
+  slippageBps = 50,
+}, tradeSide = "buy") {
+  if (!wallet || !pool || !inputMint || !outputMint) {
+    throw new Error("wallet_pool_and_both_mints_required");
+  }
+  assertIndependentHttpsRpcUrls(rpcA, rpcB);
+  if (tradeSide === "buy") {
+    if (inputMint !== WRAPPED_SOL_MINT) throw new Error("devnet_buy_input_must_be_wrapped_sol");
+    if (outputMint === WRAPPED_SOL_MINT || outputMint === inputMint) {
+      throw new Error("devnet_buy_output_mint_invalid");
+    }
+    assertSwapBounds(inputAmount, slippageBps);
+  } else if (tradeSide === "sell") {
+    if (outputMint !== WRAPPED_SOL_MINT || inputMint === WRAPPED_SOL_MINT) {
+      throw new Error("devnet_exit_mints_invalid");
+    }
+    assertTokenAmountBounds(inputAmount, slippageBps);
+  } else {
+    throw new Error("devnet_trade_side_invalid");
+  }
+  if (!Number.isInteger(tickSpacing) || tickSpacing < 1 || tickSpacing > 65535) {
+    throw new Error("orca_tick_spacing_invalid");
+  }
+
+  const [genesisA, genesisB] = await Promise.all([
+    rpcCall(rpcA, "getGenesisHash"),
+    rpcCall(rpcB, "getGenesisHash"),
+  ]);
+  assertDevnetGenesis(genesisA);
+  assertDevnetGenesis(genesisB);
+
+  const poolAddress = address(pool);
+  const configAddress = WhirlpoolDeployment.devnet.configAddress;
+  const [poolA, poolB, configA, configB] = await Promise.all([
+    rpcCall(rpcA, "getAccountInfo", [pool, { encoding: "base64", commitment: "confirmed" }]),
+    rpcCall(rpcB, "getAccountInfo", [pool, { encoding: "base64", commitment: "confirmed" }]),
+    rpcCall(rpcA, "getAccountInfo", [configAddress, { encoding: "base64", commitment: "confirmed" }]),
+    rpcCall(rpcB, "getAccountInfo", [configAddress, { encoding: "base64", commitment: "confirmed" }]),
+  ]);
+  const poolHashA = accountDigest(poolA.value);
+  const poolHashB = accountDigest(poolB.value);
+  if (poolHashA !== poolHashB) throw new Error("devnet_pool_rpc_disagreement");
+  assertPoolOwner(configA.value?.owner);
+  assertPoolOwner(configB.value?.owner);
+  if (accountDigest(configA.value) !== accountDigest(configB.value)) {
+    throw new Error("devnet_orca_config_rpc_disagreement");
+  }
+
+  const rpcClientA = createSolanaRpc(devnet(rpcA));
+  const rpcClientB = createSolanaRpc(devnet(rpcB));
+  const [poolInfoA, poolInfoB] = await Promise.all([
+    fetchConcentratedLiquidityPool(
+      rpcClientA, address(inputMint), address(outputMint), tickSpacing, WhirlpoolDeployment.devnet,
+    ),
+    fetchConcentratedLiquidityPool(
+      rpcClientB, address(inputMint), address(outputMint), tickSpacing, WhirlpoolDeployment.devnet,
+    ),
+  ]);
+  const stateA = assertPoolPair(poolInfoA, poolAddress, inputMint, outputMint);
+  const stateB = assertPoolPair(poolInfoB, poolAddress, inputMint, outputMint);
+  if (JSON.stringify(safeJson(stateA)) !== JSON.stringify(safeJson(stateB))) {
+    throw new Error("devnet_decoded_pool_state_disagreement");
+  }
+  const [mintA, mintB, vaultA, vaultB, mintA2, mintB2] = await Promise.all([
+    rpcCall(rpcA, "getAccountInfo", [inputMint, { encoding: "base64", commitment: "confirmed" }]),
+    rpcCall(rpcA, "getAccountInfo", [outputMint, { encoding: "base64", commitment: "confirmed" }]),
+    rpcCall(rpcA, "getAccountInfo", [stateA.tokenVaultA, { encoding: "base64", commitment: "confirmed" }]),
+    rpcCall(rpcA, "getAccountInfo", [stateA.tokenVaultB, { encoding: "base64", commitment: "confirmed" }]),
+    rpcCall(rpcB, "getAccountInfo", [inputMint, { encoding: "base64", commitment: "confirmed" }]),
+    rpcCall(rpcB, "getAccountInfo", [outputMint, { encoding: "base64", commitment: "confirmed" }]),
+  ]);
+  const mintInput = verifyClassicMint(mintA.value, inputMint);
+  const mintOutput = verifyClassicMint(mintB.value, outputMint);
+  verifyClassicMint(mintA2.value, inputMint);
+  verifyClassicMint(mintB2.value, outputMint);
+  if (createHash("sha256").update(mintA.value.data[0], "base64").digest("hex") !==
+      createHash("sha256").update(mintA2.value.data[0], "base64").digest("hex") ||
+      createHash("sha256").update(mintB.value.data[0], "base64").digest("hex") !==
+      createHash("sha256").update(mintB2.value.data[0], "base64").digest("hex")) {
+    throw new Error("devnet_mint_rpc_disagreement");
+  }
+  const vaultAmountA = verifyVault(vaultA.value, stateA.tokenMintA, pool);
+  const vaultAmountB = verifyVault(vaultB.value, stateA.tokenMintB, pool);
+  if (stateA.tokenMintA !== inputMint && stateA.tokenMintB !== inputMint) {
+    throw new Error("orca_input_mint_not_in_pool");
+  }
+  if (stateA.tokenMintA !== outputMint && stateA.tokenMintB !== outputMint) {
+    throw new Error("orca_output_mint_not_in_pool");
+  }
+  const rpcBVaults = await Promise.all([
+    rpcCall(rpcB, "getAccountInfo", [stateB.tokenVaultA, { encoding: "base64", commitment: "confirmed" }]),
+    rpcCall(rpcB, "getAccountInfo", [stateB.tokenVaultB, { encoding: "base64", commitment: "confirmed" }]),
+  ]);
+  verifyVault(rpcBVaults[0].value, stateB.tokenMintA, pool);
+  verifyVault(rpcBVaults[1].value, stateB.tokenMintB, pool);
+  if (createHash("sha256").update(vaultA.value.data[0], "base64").digest("hex") !==
+      createHash("sha256").update(rpcBVaults[0].value.data[0], "base64").digest("hex") ||
+      createHash("sha256").update(vaultB.value.data[0], "base64").digest("hex") !==
+      createHash("sha256").update(rpcBVaults[1].value.data[0], "base64").digest("hex")) {
+    throw new Error("devnet_vault_rpc_disagreement");
+  }
+
+  setNativeMintWrappingStrategy("ata");
+  const payer = createNoopSigner(address(wallet));
+  const { instructions, quote, additionalSigners = [] } = await swapInstructions(
+    rpcClientA,
+    { inputAmount: BigInt(inputAmount), mint: address(inputMint) },
+    poolAddress,
+    {
+      slippageToleranceBps: slippageBps,
+      signer: payer,
+      whirlpoolDeployment: WhirlpoolDeployment.devnet,
+    },
+  );
+
+  if (additionalSigners.length !== 0) {
+    throw new Error("orca_swap_requires_unsupported_additional_signer");
+  }
+  const estimatedOut = quote?.tokenEstOut;
+  const minimumOut = quote?.tokenMinOut;
+  if (estimatedOut === undefined || BigInt(estimatedOut) <= 0n ||
+      minimumOut === undefined || BigInt(minimumOut) <= 0n) {
+    throw new Error("orca_quote_output_or_minimum_missing");
+  }
+  if (BigInt(quote.tokenIn ?? inputAmount) !== BigInt(inputAmount)) {
+    throw new Error("orca_quote_input_amount_mismatch");
+  }
+  if (!Array.isArray(instructions) || instructions.length === 0) {
+    throw new Error("orca_swap_instructions_missing");
+  }
+
+  const lifetime = await rpcClientA.getLatestBlockhash({ commitment: "confirmed" }).send();
+  const txMessage = appendTransactionMessageInstructions(
+    instructions,
+    setTransactionMessageLifetimeUsingBlockhash(
+      lifetime.value,
+      setTransactionMessageFeePayer(address(wallet), createTransactionMessage({ version: 0 })),
+    ),
+  );
+  const transaction = compileTransaction(txMessage);
+  const unsignedTransaction = getBase64EncodedWireTransaction(transaction);
+  const decodedSize = Buffer.from(unsignedTransaction, "base64").length;
+  if (decodedSize === 0 || decodedSize > MAX_TX_BYTES) {
+    throw new Error("devnet_unsigned_transaction_size_invalid");
+  }
+
+  const [blockhashValid, simulationA, simulationB] = await Promise.all([
+    rpcCall(rpcB, "isBlockhashValid", [lifetime.value.blockhash, { commitment: "confirmed" }]),
+    rpcCall(rpcA, "simulateTransaction", [unsignedTransaction, {
+      encoding: "base64", commitment: "confirmed", sigVerify: false, replaceRecentBlockhash: false,
+    }]),
+    rpcCall(rpcB, "simulateTransaction", [unsignedTransaction, {
+      encoding: "base64", commitment: "confirmed", sigVerify: false, replaceRecentBlockhash: false,
+    }]),
+  ]);
+  if (blockhashValid?.value !== true) throw new Error("devnet_blockhash_not_valid_on_second_rpc");
+  const simA = assertUnsignedSimulationResult(simulationA);
+  const simB = assertUnsignedSimulationResult(simulationB);
+  assertSimulationSlotAgreement(simA, simB);
+
+  return {
+    status: "unsigned_dual_rpc_simulated_plan",
+    trade_side: tradeSide,
+    cluster: "devnet",
+    deployment: {
+      program_id: WhirlpoolDeployment.devnet.programId,
+      config_address: configAddress,
+    },
+    wallet,
+    pool,
+    input_mint: inputMint,
+    output_mint: outputMint,
+    token_mint_a: stateA.tokenMintA,
+    token_mint_b: stateA.tokenMintB,
+    token_vault_a: stateA.tokenVaultA,
+    token_vault_b: stateA.tokenVaultB,
+    pool_liquidity_raw: stateA.liquidity.toString(),
+    pool_sqrt_price_x64: stateA.sqrtPrice.toString(),
+    input_amount_raw: BigInt(inputAmount).toString(),
+    estimated_output_raw: BigInt(estimatedOut).toString(),
+    minimum_output_raw: BigInt(minimumOut).toString(),
+    input_decimals: mintInput.decimals,
+    output_decimals: mintOutput.decimals,
+    tick_spacing: tickSpacing,
+    vault_amount_a_raw: vaultAmountA.toString(),
+    vault_amount_b_raw: vaultAmountB.toString(),
+    slippage_bps: slippageBps,
+    pool_account_sha256: poolHashA,
+    pool_slot_a: poolA.context?.slot ?? null,
+    pool_slot_b: poolB.context?.slot ?? null,
+    latest_blockhash: lifetime.value.blockhash,
+    last_valid_block_height: lifetime.value.lastValidBlockHeight.toString(),
+    instruction_count: instructions.length,
+    unsigned_transaction_base64: unsignedTransaction,
+    unsigned_transaction_bytes: decodedSize,
+    simulation_a: simA,
+    simulation_b: simB,
+    simulation_signature_verification: false,
+    quote: safeJson(quote),
+    signed: false,
+    simulated: true,
+    broadcast: false,
+    execution_ready: false,
+    paper_fill_created: false,
+  };
+}
+
+export function planDevnetSwap(args) {
+  return planDevnetExactInputSwap(args, "buy");
+}
+
+/**
+ * Builds the reverse exact-input sell plan using the precise raw token quantity
+ * returned by the finalized buy. No floating-point conversion is accepted.
+ */
+export function planDevnetExitSwap({
+  tokenMint,
+  exactTokenAmount,
+  ...rest
+}) {
+  if (!tokenMint || exactTokenAmount === undefined || exactTokenAmount === null) {
+    throw new Error("devnet_exit_exact_raw_amount_required");
+  }
+  return planDevnetExactInputSwap({
+    ...rest,
+    inputMint: tokenMint,
+    outputMint: WRAPPED_SOL_MINT,
+    inputAmount: exactTokenAmount,
+  }, "sell");
+}
+
+function parseArgs(argv) {
+  const values = {};
+  for (let i = 0; i < argv.length; i += 2) {
+    const key = argv[i];
+    const value = argv[i + 1];
+    if (!key?.startsWith("--") || value === undefined) throw new Error("invalid_cli_arguments");
+    values[key.slice(2)] = value;
+  }
+  const required = ["rpc-a", "rpc-b", "wallet", "pool", "input-mint", "output-mint", "input-amount"];
+  for (const key of required) if (!values[key]) throw new Error(`missing_${key.replaceAll("-", "_")}`);
+  return values;
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  try {
+    const args = parseArgs(process.argv.slice(2));
+    const result = await planDevnetSwap({
+      rpcA: args["rpc-a"],
+      rpcB: args["rpc-b"],
+      wallet: args.wallet,
+      pool: args.pool,
+      inputMint: args["input-mint"],
+      outputMint: args["output-mint"],
+      inputAmount: args["input-amount"],
+      tickSpacing: Number(args["tick-spacing"] ?? 64),
+      slippageBps: Number(args["slippage-bps"] ?? 50),
+    });
+    process.stdout.write(JSON.stringify(result) + "\n");
+  } catch (error) {
+    const message = String(error?.message ?? "devnet_orca_planner_failed");
+    const safe = /^[a-z0-9_]+$/.test(message) ? message : "devnet_orca_planner_failed";
+    process.stderr.write(JSON.stringify({ status: "failed", error: safe }) + "\n");
+    process.exitCode = 1;
+  }
+}
