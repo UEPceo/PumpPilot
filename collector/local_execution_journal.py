@@ -148,6 +148,20 @@ async def append_event(conn, execution_id: UUID, event_type: str, provider: str,
             raise LocalExecutionJournalConflict("paper_local_journal_event_conflict")
     return True
 
+
+async def abandon_prebroadcast_execution(conn, execution_id: UUID, expected_status: str,
+    reason: str = "recovery_prebroadcast_abandoned") -> str:
+    """Close a journal attempt only when it is proven no send was attempted."""
+    if expected_status not in {"planned", "signed", "simulated"}:
+        raise ValueError("paper_local_journal_prebroadcast_state_required")
+    async with conn.transaction():
+        status = await transition_execution(conn, execution_id, expected_status, "failed",
+            failure_code=reason)
+        await append_event(conn, execution_id, "execution_failed", "localnet",
+            {"reason": reason, "broadcast_attempted": False})
+    return status
+
+
 async def load_recoverable_executions(conn, limit: int=100) -> list[dict[str,Any]]:
     if isinstance(limit,bool) or not isinstance(limit,int) or not 1<=limit<=1000:
         raise ValueError("paper_local_journal_recovery_limit_invalid")
