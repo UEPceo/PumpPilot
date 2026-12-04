@@ -119,13 +119,24 @@ docker compose --env-file deployment/.env -f deployment/docker-compose.yml \
   --minimum-buy-token-raw 1 --minimum-sell-quote-raw 1
 ```
 
-For a single grouped run including the daemon restart and replay check, use
+For a single grouped run including failure injection and restart recovery, use
 `bash deployment/run_p0_localnet_acceptance.sh deployment/localnet-pumpswap-manifest.json`.
 Copy the matching `.example.json` template to that manifest path and replace
-the pool/mint placeholders with a current, verified pool. The script runs the
-localnet trade, waits for PostgreSQL closure and scoring, restarts `paper-runtime`,
-checks its `restored_closed_outcomes` startup metric, and verifies that the
-same round trip still has exactly two fills and one closed outcome/score.
+the pool/mint placeholders with a current, verified pool. The script:
+
+1. Executes and journals a finalized localnet BUY→SELL round trip.
+2. Stops the normal PAPER daemon and runs a one-off daemon with the
+   localnet-only `PAPER_P0_TEST_FAIL_AFTER_BUY_COMMIT=1` failpoint.
+3. Verifies that PostgreSQL contains exactly one filled BUY, one open position,
+   both reconciled journal legs, and no SELL fill, closed outcome or score.
+4. Kills that one-off daemon, starts the normal PAPER daemon, and verifies it
+   recovers the open BUY and commits the exact SELL.
+5. Checks the `restored_closed_outcomes` startup metric and verifies exactly
+   two fills, one closed outcome and one profit score after restart.
+
+The failpoint is only checked for sealed `LocalValidatorConfirmedExecution`
+evidence and is not set by the normal Compose service. It cannot affect Devnet
+or Mainnet execution.
 
 The example values are small localnet test bounds, not trading parameters.
 The source RPC is used only for cloning public state; the local executor
