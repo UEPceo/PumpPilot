@@ -61,3 +61,20 @@ Cada decisión registra versión de estrategia, parámetros, datos de entrada, t
 - Medir latencia p50/p95/p99 desde evento de origen hasta decisión, quote, envío y confirmación.
 - No afirmar rentabilidad, baja latencia ni cobertura de datos sin mediciones.
 - Secretos solo en secret manager/entorno protegido del VPS; nunca en Git, APK o logs.
+
+
+## Auditoría de estado — 4 diciembre 2026
+
+El workflow CI de main (run 1023, commit base de los PR recientes) y el head del PR #76 (run 1045) terminaron con los seis jobs verdes. Esto acredita compilación y suites automatizadas, no ejecución de mercado end-to-end.
+
+El collector dispone de ingestión dual-RPC, persistencia raw-first, decodificación conservadora Pump/PumpSwap, procedencia por proveedor, grafo y stream autenticado. La cobertura completa de cadena, fork/reorg reconciliation y la independencia/garantías operativas de dos proveedores siguen pendientes de staging. El contexto DEX y el flujo observado no sustituyen reservas on-chain ni profundidad de salida.
+
+El contrato StrategyInput debe tratar cada componente como evidencia tipada con `status`, `source`, `observed_at`, datos y motivo de ausencia. Snapshot, grafo/quorum, launch/creator, holders/autoridades/rugpull, OHLCV, quote/costes, riesgo de cuenta y cohorte no se pueden completar por inferencia ni defaults. Si cualquier gate crítico está ausente, stale, mezclado o en desacuerdo, la entrada queda bloqueada.
+
+La integración Jupiter del PR #76 produce actualmente quotes de ruta sin taker. Son cotizaciones informativas, no transacciones construidas, simuladas ni fills. Fees de red, transfer fees, rent/ATA y landing pueden seguir incompletos; `execution_ready=false` debe permanecer así. La quote de bonding curve es también estimación bruta, no profundidad ejecutable.
+
+PAPER recovery/reconciliation tiene primitives y pruebas de API/DB: restauración estricta, reconstrucción contra fills, idempotency keys, learner history y freeze ante divergencia. CI no demuestra todavía crash/restart del proceso completo bajo concurrencia y pérdida de respuesta. El daemon VPS aún depende de API interna para contexto/ledger y no es una ingestión Rust autónoma del stream. La ejecución de exits/partial fills y la reconciliación de posiciones deben validarse como ciclo persistente real.
+
+Los soak 10k/50k/100k y el virtual lab son sintéticos. Miden determinismo y lifecycle in-memory, no edge ni rendimiento de mercado. La promoción requiere replay histórico temporal, costes completos, tokens fallidos/no vendibles y métricas netas fuera de muestra.
+
+**Modo permitido:** PAPER/dry-run. No firmantes, fondos, transacciones ni broadcast mainnet. LIVE permanece bloqueado hasta prueba independiente de compra/venta, simulación, confirmación, reconciliación on-chain, auditoría de seguridad y autorización manual explícita.
