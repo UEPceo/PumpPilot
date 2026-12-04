@@ -9,7 +9,7 @@ class PumpDevnetSignerGuardTests(unittest.TestCase):
     def test_pump_and_pumpswap_data_binds_exact_amount_and_limit(self):
         for venue, leg, tail in (
             ("pump", "buy", b"\x00"),
-            ("pump", "sell", b"\x01"),
+            ("pump", "sell", b""),
             ("pumpswap", "buy", b""),
             ("pumpswap", "sell", b""),
         ):
