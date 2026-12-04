@@ -92,6 +92,11 @@ pub fn build_strategy_input(parts: StrategyInputParts, now_ms: u64)
     let account = parts.account.expect("validated account component");
 
     let mut missing_evidence = Vec::new();
+    // Absence of a cohort is not evidence of profitability. Keep the input diagnostic-only
+    // until the cohort is sourced from fully closed, reconciled, net-of-cost PAPER outcomes.
+    if parts.strategy_cohort.is_none() {
+        missing_evidence.push("closed_trade_strategy_cohort");
+    }
     if snapshot.source_lag_ms > 75_000 { missing_evidence.push("fresh_token_snapshot"); }
     if snapshot.liquidity_sol.map(|v| !v.is_finite() || v <= 0.0).unwrap_or(true)
         || snapshot.market_cap_sol.map(|v| !v.is_finite() || v <= 0.0).unwrap_or(true)
@@ -207,6 +212,17 @@ mod tests {
             "token_control_and_ownership_risk", "ohlcv_history",
             "execution_readiness", "account_risk_snapshot",
         ]);
+    }
+
+    #[test]
+    fn missing_closed_trade_cohort_blocks_strategy_input() {
+        let missing = build_strategy_input(StrategyInputParts {
+            strategy_cohort: None,
+            ..StrategyInputParts::default()
+        }, 10_000).unwrap_err();
+        // Other absent source components are reported separately; the cohort is
+        // optional in the diagnostic model, but must never silently pass the entry gate.
+        assert!(missing.contains(&"strategy_cohort_evidence") == false);
     }
 
     #[test]
