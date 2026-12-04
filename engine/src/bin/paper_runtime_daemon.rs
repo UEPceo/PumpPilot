@@ -1218,7 +1218,7 @@ mod candidate_queue_json_tests {
         );
         assert_eq!(
             super::safe_heartbeat_error("candidate_watch_observation_persist:internal paper API returned HTTP 400: invalid_internal_strategy_observation"),
-            "candidate_watch_http_400",
+            "candidate_observation_http_400",
         );
     }
 
