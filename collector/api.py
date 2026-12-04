@@ -1722,22 +1722,29 @@ async def internal_paper_runtime_heartbeat(request: web.Request) -> web.Response
                VALUES($1,$2,$3,to_timestamp($4/1000.0),to_timestamp($5/1000.0),$6,
                       $7,$8,$9,$10,$11,$12,$13,$14)
                ON CONFLICT(account_id,instance_id) DO UPDATE SET
-                 status=EXCLUDED.status,last_seen_at=GREATEST(
-                   paper_runtime_heartbeats.last_seen_at,EXCLUDED.last_seen_at),
+                 status=CASE WHEN EXCLUDED.cycle>=paper_runtime_heartbeats.cycle
+                             THEN EXCLUDED.status ELSE paper_runtime_heartbeats.status END,
+                 last_seen_at=GREATEST(paper_runtime_heartbeats.last_seen_at,EXCLUDED.last_seen_at),
                  cycle=GREATEST(paper_runtime_heartbeats.cycle,EXCLUDED.cycle),
-                 restored_positions=EXCLUDED.restored_positions,
+                 restored_positions=CASE WHEN EXCLUDED.cycle>=paper_runtime_heartbeats.cycle
+                             THEN EXCLUDED.restored_positions ELSE paper_runtime_heartbeats.restored_positions END,
                  restored_closed_outcomes=GREATEST(
                    paper_runtime_heartbeats.restored_closed_outcomes,EXCLUDED.restored_closed_outcomes),
                  learner_samples=GREATEST(paper_runtime_heartbeats.learner_samples,EXCLUDED.learner_samples),
                  candidate_observations=paper_runtime_heartbeats.candidate_observations
-                   + GREATEST(0,EXCLUDED.candidate_observations),
+                   + CASE WHEN EXCLUDED.cycle>paper_runtime_heartbeats.cycle
+                          THEN EXCLUDED.candidate_observations ELSE 0 END,
                  local_roundtrips_imported=paper_runtime_heartbeats.local_roundtrips_imported
-                   + GREATEST(0,EXCLUDED.local_roundtrips_imported),
+                   + CASE WHEN EXCLUDED.cycle>paper_runtime_heartbeats.cycle
+                          THEN EXCLUDED.local_roundtrips_imported ELSE 0 END,
                  new_closed_outcomes=paper_runtime_heartbeats.new_closed_outcomes
-                   + GREATEST(0,EXCLUDED.new_closed_outcomes),
+                   + CASE WHEN EXCLUDED.cycle>paper_runtime_heartbeats.cycle
+                          THEN EXCLUDED.new_closed_outcomes ELSE 0 END,
                  directives_persisted=paper_runtime_heartbeats.directives_persisted
-                   + GREATEST(0,EXCLUDED.directives_persisted),
-                 last_error=EXCLUDED.last_error""",
+                   + CASE WHEN EXCLUDED.cycle>paper_runtime_heartbeats.cycle
+                          THEN EXCLUDED.directives_persisted ELSE 0 END,
+                 last_error=CASE WHEN EXCLUDED.cycle>=paper_runtime_heartbeats.cycle
+                             THEN EXCLUDED.last_error ELSE paper_runtime_heartbeats.last_error END""",
             account_id, instance_id, status, numeric["started_at_ms"], numeric["heartbeat_at_ms"],
             numeric["cycle"], numeric["restored_positions"], numeric["restored_closed_outcomes"],
             numeric["learner_samples"], numeric["candidate_observations"],
