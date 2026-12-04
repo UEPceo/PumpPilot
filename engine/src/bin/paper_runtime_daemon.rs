@@ -1,11 +1,11 @@
 //! Persistent paper supervisor. Startup is fail-closed: restore and learner history
 //! must reconcile with PostgreSQL before the service reports ready. Market observations
 //! can request durable review/reduction directives, but no quote-backed exit is executed.
-use pumppilot_engine::paper_execution::PaperBook;
+use pumppilot_engine::paper_execution::{PaperBook, PaperOpenRequest};
 use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
 use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, decode_collector_strategy_input_json, CollectorAdapterError};
 use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
-use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, assess_jupiter_round_trip_quote};
+use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, JupiterRoundTripQuote, assess_jupiter_round_trip_quote};
 use pumppilot_engine::indicator_intelligence::{analyze as analyze_indicators, IndicatorAlignment};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -175,6 +175,7 @@ fn incomplete_strategy_decision_json(missing: &[&'static str]) -> String {
 
 fn process_candidate_preselection(
     client: &PaperLedgerClient, account_id: &str, runtime: &AdaptiveNetEdgeRuntime,
+    book: &mut PaperBook,
 ) -> Result<usize, String> {
     let candidate_batch_size: usize = env::var("PAPER_CANDIDATE_BATCH_SIZE")
         .unwrap_or_else(|_| "20".into()).parse()
@@ -235,10 +236,12 @@ fn process_candidate_preselection(
         // Attach the exact-notional Jupiter round-trip evidence to every candidate.
         // This is an assessment only: quote_only observations can never authorize fills.
         let mut quote_paper_simulation_eligible = false;
+        let mut quote_for_paper: Option<JupiterRoundTripQuote> = None;
         let quote_assessment_json = match client.paper_round_trip_quote(mint, quote_size_lamports, 20) {
             Ok(quote) => match assess_jupiter_round_trip_quote(&quote) {
                 Ok(assessment) => {
                     quote_paper_simulation_eligible = assessment.paper_simulation_eligible;
+                    quote_for_paper = Some(quote.clone());
                     let reasons = assessment.reasons.iter()
                         .map(|reason| format!("\"{}\"", reason)).collect::<Vec<_>>().join(",");
                     let stressed = assessment.stressed_net_return_pct
@@ -255,6 +258,7 @@ fn process_candidate_preselection(
         };
         let decoded = decode_collector_strategy_input_json(source_envelope.as_bytes(), mint)
             .map_err(|error| format!("strategy_input_evidence_decode:{error:?}"))?;
+        let mut paper_entry_submitted = false;
         let (adapter_status, decision_json) = match adapt_collector_strategy_input(decoded, mint, now_ms()) {
             Ok(build) => {
                 // Use the same restored, outcome-trained learner as the position supervisor.
@@ -323,6 +327,68 @@ fn process_candidate_preselection(
                     decision.research_mode = false;
                     decision.reasons.push("jupiter_round_trip_quote_not_paper_simulation_eligible");
                 }
+                if matches!(
+                    decision.action,
+                    pumppilot_engine::strategy::EntryAction::EnterPaper
+                        | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
+                ) && quote_paper_simulation_eligible {
+                    if let Some(quote) = quote_for_paper.as_ref() {
+                        if quote.age_ms <= 3_000 && quote.token_decimals_verified
+                            && quote.transfer_fee_complete {
+                            if let Some(decimals) = quote.token_decimals {
+                                let token_quantity = quote.buy_output_raw as f64
+                                    / 10_f64.powi(decimals as i32);
+                                let input_sol = quote.buy_input_raw as f64 / 1_000_000_000.0;
+                                let entry_price = input_sol / token_quantity;
+                                let buy_fees = quote.buy_signature_fee_lamports.unwrap_or(0) as u128
+                                    + quote.buy_priority_fee_lamports.unwrap_or(0) as u128
+                                    + quote.buy_rent_fee_lamports.unwrap_or(0) as u128;
+                                let fee_fraction = buy_fees as f64 / quote.buy_input_raw as f64;
+                                let slippage_fraction = quote.buy_price_impact_pct.abs() / 100.0 + 0.005;
+                                if entry_price.is_finite() && entry_price > 0.0
+                                    && fee_fraction.is_finite() && (0.0..=0.10).contains(&fee_fraction)
+                                    && slippage_fraction.is_finite()
+                                    && (0.0..=0.25).contains(&slippage_fraction) {
+                                    let idempotency_key = format!("paper-jupiter-{}-{}", mint, quote.quote_id);
+                                    let request = PaperOpenRequest {
+                                        idempotency_key,
+                                        mint: mint.to_string(),
+                                        decision: decision.clone(),
+                                        entry_quote_price: entry_price,
+                                        quote_age_ms: quote.age_ms,
+                                        quote_fresh: true,
+                                        fill_fraction: 1.0,
+                                        fee_fraction,
+                                        slippage_fraction,
+                                    };
+                                    let quote_evidence = format!(
+                                        "{{\"jupiter_round_trip_quote\":{{\"quote_id\":{},\"age_ms\":{},\"route_return_pct\":{},\"stressed_net_return_pct\":{},\"paper_simulation_only\":true,\"indicative_only\":true}}}}",
+                                        quote.quote_id, quote.age_ms,
+                                        (quote.sell_output_lamports as f64 / quote.buy_input_raw as f64 - 1.0) * 100.0,
+                                        quote.buy_price_impact_pct + quote.sell_price_impact_pct
+                                    );
+                                    match book.open_adaptive_persisted(
+                                        runtime, &build.input, SetupKey { regime, setup },
+                                        client, account_id, request, &quote_evidence,
+                                        "paper-runtime-jupiter-quote-v1",
+                                    ) {
+                                        Ok(fill) => {
+                                            paper_entry_submitted = true;
+                                            println!(
+                                                "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"paper_entry_simulated_quote_only\",\"position_id\":\"{}\",\"mint\":\"{}\",\"quote_age_ms\":{},\"filled_size_sol\":{},\"fee_sol\":{},\"mode\":\"paper_only\"}}",
+                                                fill.position_id, mint, quote.age_ms,
+                                                fill.filled_size_sol, fill.fee_sol
+                                            );
+                                        }
+                                        Err(error) => eprintln!(
+                                            "paper_entry_not_opened mint={} reason={}", mint, error
+                                        ),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let reasons = decision.reasons.iter().map(|reason| format!("\"{}\"", reason))
                     .collect::<Vec<_>>().join(",");
                 let decision_json = format!(
@@ -365,11 +431,11 @@ fn process_candidate_preselection(
         // EnterPaper/EnterPaperResearch result is an audit intent only here: this worker
         // never calls the paper-entry endpoint and never creates a fill or position.
         let evidence_json = format!(
-            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"entry_authorization_supported\":false,\"paper_entry_submitted\":false}}",
+            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"entry_authorization_supported\":false,\"paper_entry_submitted\":{}}",
             state, score, flow, buyers, sellers, candles,
             age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             readiness_evidence, adapter_status, source_envelope, missing_evidence, pumpfun_curve_quote,
-            quote_assessment_json
+            quote_assessment_json, paper_entry_submitted
         );
         client.record_candidate_strategy_decision(
             account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
@@ -850,7 +916,7 @@ fn run() -> Result<(), String> {
             );
         }
 
-        let candidate_observations = match process_candidate_preselection(&client, &account_id, &runtime) {
+        let candidate_observations = match process_candidate_preselection(&client, &account_id, &runtime, &mut book) {
             Ok(count) => count,
             Err(error) => {
                 // Candidate ingestion is advisory only. Existing positions continue to be
