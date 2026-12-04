@@ -188,9 +188,7 @@ fn optional_bool_json(value: Option<bool>) -> String {
 }
 
 fn is_json_object(value: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(value)
-        .map(|parsed| parsed.is_object())
-        .unwrap_or(false)
+    crate::paper_snapshot::json_object_is_valid(value)
 }
 
 fn escape_evidence_json(value: &str) -> String {
