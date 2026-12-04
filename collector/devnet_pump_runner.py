@@ -154,6 +154,16 @@ async def verify_pump_devnet_accounts_on_two_rpcs(session, rpc_a: str, rpc_b: st
         raw_by_role[expected["role"]] = raw_a
         verified.append({"role": expected["role"], "address": expected["address"],
                          "owner": expected["owner"], "sha256": digest_a})
+    from .pump_account_decoders import (
+        decode_pump_fee_config, decode_pump_global_fees, decode_pumpswap_global_config,
+    )
+    fee_evidence = next(item for item in entries if item["role"] == "fee_config")
+    global_evidence = next(item for item in entries if item["role"] == "global_or_global_config")
+    decode_pump_fee_config(raw_by_role["fee_config"], actual_owner=fee_evidence["owner"])
+    if plan.get("venue") == "pump":
+        decode_pump_global_fees(raw_by_role["global_or_global_config"], actual_owner=global_evidence["owner"])
+    else:
+        decode_pumpswap_global_config(raw_by_role["global_or_global_config"], actual_owner=global_evidence["owner"])
     if plan.get("venue") == "pumpswap":
         from .pump_account_decoders import decode_pumpswap_pool, decode_pumpswap_vault
         pool_evidence = next(item for item in entries if item["role"] == "curve_or_pool")
