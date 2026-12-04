@@ -231,6 +231,12 @@ pub struct JupiterPositionExitQuote {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+/// A route quote is not an executable PAPER exit. This stays false for the
+/// current quote-only adapter and becomes true only for a built, simulated route.
+pub fn paper_exit_quote_execution_ready(quote: &JupiterPositionExitQuote) -> bool {
+    !quote.quote_only && quote.execution_ready
+}
+
 pub struct JupiterRoundTripAssessment {
     pub route_return_pct: f64,
     pub stressed_net_return_pct: Option<f64>,
@@ -796,6 +802,19 @@ pub fn parse_recovery_snapshot(input: &str) -> Result<PaperRecoverySnapshot, Str
 mod tests {
     use super::*;
     const SNAPSHOT: &str = r#"{"account":{"account_mode":"validated","paused":false,"entries_frozen":true},"positions":[{"position_id":"p-1","mint":"mint-1","position_mode":"validated","status":"open","remaining_token_quantity":"1.25","remaining_cost_basis_sol":"0.2","realized_net_pnl_sol":"-0.01","requested_reduction_bps":2500,"exit_review_required":true}],"seen_idempotency_keys":["entry-1","exit-1"],"reconciliation":"passed","source":"postgresql_fill_ledger"}"#;
+
+    #[test]
+    fn quote_only_exit_never_qualifies_as_a_paper_execution() {
+        let body = r#"{"mint":"So11111111111111111111111111111111111111112",
+            "token_amount_raw":"2000000000","token_decimals":9,
+            "out_amount_lamports":"102000000","age_ms":100,
+            "price_impact_pct":0.2,"signature_fee_lamports":"5000",
+            "priority_fee_lamports":"1000","rent_fee_lamports":"0",
+            "network_fees_complete":true,"transfer_fee_complete":true,
+            "quote_only":true,"execution_ready":false}"#;
+        let quote = parse_jupiter_position_exit_quote(body).unwrap();
+        assert!(!paper_exit_quote_execution_ready(&quote));
+    }
 
     #[test]
     fn parses_fresh_exact_quantity_paper_exit_quote_and_rejects_mismatch() {
