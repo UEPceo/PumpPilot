@@ -216,12 +216,35 @@ mod tests {
 
     #[test]
     fn missing_closed_trade_cohort_is_explicitly_watch_only() {
-        let mut parts = StrategyInputParts::default();
-        parts.strategy_cohort = None;
-        // Missing source components are reported separately; the cohort itself is
-        // represented as a blocker in the diagnostic build rather than fabricated.
-        let missing = build_strategy_input(parts, 10_000).unwrap_err();
-        assert!(missing.is_empty() == false);
+        let parts = StrategyInputParts {
+            snapshot: Some(crate::TokenSnapshot {
+                age_seconds: 1, liquidity_sol: None, market_cap_sol: None,
+                mint_authority_active: None, freeze_authority_active: None,
+                top10_holder_pct: None, creator_rug_rate: None, buy_sell_ratio: None,
+                volume_5m_sol: None, volume_1h_sol: None, source_lag_ms: 0,
+            }),
+            onchain_graph: Some(OnchainGraphEvidence::default()),
+            behaviour: Some(LaunchBehaviour {
+                age_seconds: 1, feed_gap_detected: false, creator_prior_launches_60m: None,
+                creator_sold_within_60s: None, creator_bundle_supply_pct: None,
+                first_block_external_buyers: None, sniper_wallets_first_3_blocks: None,
+                organic_buyers_30s: None, unique_buyers_5m: None, top10_holder_pct: None,
+                sell_depth_to_position_ratio: None, wash_trade_suspected: None, metadata_host: None,
+            }),
+            rugpull: Some(RugpullSnapshot::default()),
+            candles: Some(Vec::new()),
+            execution: Some(valid_execution_readiness()),
+            account: Some(AccountRisk {
+                equity_sol: 10.0, risk_fraction: 0.005, stop_distance_fraction: 0.15,
+                max_position_sol: 0.25, current_exposure_sol: 0.0,
+                max_exposure_sol: 1.0, daily_loss_fraction: 0.0,
+            }),
+            strategy_cohort: None,
+        };
+        let built = build_strategy_input(parts, 10_000).unwrap();
+        assert!(built.missing_evidence.contains(&"closed_trade_strategy_cohort"));
+        assert_eq!(built.evaluate().action, EntryAction::Watch);
+        assert_eq!(built.evaluate().estimated_position_sol, 0.0);
     }
 
     #[test]
