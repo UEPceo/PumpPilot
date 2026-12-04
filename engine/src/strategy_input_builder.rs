@@ -206,7 +206,7 @@ mod tests {
         assert_eq!(missing, vec![
             "token_snapshot", "onchain_graph", "launch_behaviour",
             "token_control_and_ownership_risk", "ohlcv_history",
-            "execution_readiness", "account_risk_snapshot",
+            "execution_readiness", "account_risk_snapshot", "strategy_cohort_evidence",
         ]);
     }
 
