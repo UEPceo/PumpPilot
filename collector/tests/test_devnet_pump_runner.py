@@ -30,9 +30,14 @@ class DevnetPumpRunnerContractTests(unittest.TestCase):
             "unsigned_transaction_base64": "AA==", "wallet": self.wallet,
             "market_address": self.pool, "mint": self.mint, "quote_mint": self.quote,
             "venue": "pumpswap", "leg": "buy",
-            "instruction_amount_raw": "950000", "instruction_limit_raw": "1000000",
+            "instruction_amount_raw": "900000", "instruction_limit_raw": "1000000",
             "input_mint": self.quote, "output_mint": self.mint,
             "input_amount_raw": "1000000", "minimum_output_raw": "900000",
+            "unsigned_simulation": {
+                "rpc_a": {"slot": 100, "units_consumed": 120000, "err": None},
+                "rpc_b": {"slot": 101, "units_consumed": 120000, "err": None},
+                "signature_verified": False,
+            },
         }
 
     def test_valid_devnet_buy_plan_binds_all_trade_fields(self):
