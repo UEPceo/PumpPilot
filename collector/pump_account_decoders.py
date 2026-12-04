@@ -171,8 +171,8 @@ def decode_pumpswap_global_config(data: bytes, *, actual_owner: str) -> PumpSwap
     lp = _u(data, 40, 8, "lp_fee_basis_points")
     protocol = _u(data, 48, 8, "protocol_fee_basis_points")
     disable_flags = _u(data, 56, 1, "disable_flags")
-    creator = _u(data, 321, 8, "coin_creator_fee_basis_points")
-    buyback = _u(data, 689, 8, "buyback_basis_points")
+    creator = _u(data, 313, 8, "coin_creator_fee_basis_points")
+    buyback = _u(data, 899, 8, "buyback_basis_points")
     if any(v > 10_000 for v in (lp, protocol, creator, buyback)):
         raise AccountDecodeError("pumpswap_fee_rate_out_of_range")
     return PumpSwapGlobalFees(lp, protocol, creator, disable_flags, buyback)
@@ -183,7 +183,7 @@ def decode_token2022_transfer_fee_config(
 ) -> Token2022TransferFeeConfig:
     """Decode Token-2022 mint TLV TransferFeeConfig (extension type 1, length 108)."""
     _owner(data, actual_owner, TOKEN_2022_PROGRAM_ID)
-    if len(data) < 83 or data[82] != 1:
+    if len(data) < 166 or data[165] != 1:
         raise AccountDecodeError("token_2022_mint_base_or_account_type_invalid")
     offset = 83
     found = None
