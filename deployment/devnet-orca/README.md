@@ -1,10 +1,10 @@
 # PumpPilot Devnet Orca planner
 
-This package is the first isolated Devnet DEX integration tranche. It uses the official Orca high-level TypeScript SDK and the explicit `WhirlpoolDeployment.devnet` deployment.
+This package is the isolated Devnet DEX planning tranche. It uses Orca's official high-level TypeScript SDK and the explicit `WhirlpoolDeployment.devnet` deployment.
 
-The planner requires two independently configured HTTPS Devnet RPC URLs, verifies the canonical Devnet genesis hash on both, checks that the pool and deployment config are owned by the official Whirlpool program on both providers, and compares their account data hashes before requesting a quote.
+The planner requires two independently configured HTTPS RPC hosts and verifies the canonical Solana Devnet genesis hash on both. It checks the pool and Orca deployment config owners, compares pool/config account data, then asks the SDK to derive the pool from the requested WSOL/output-mint pair and tick spacing on both providers. It rejects a supplied pool address that does not match that derived pair, an uninitialized pool, mismatched mints/config, zero liquidity, and disagreement in decoded pool state.
 
-It currently plans the SOL-to-token buy leg only: input must be wrapped SOL, capped at 0.005 SOL (5,000,000 lamports), with a maximum 1% slippage bound. Output is a JSON plan containing the unsigned base64 transaction and the SDK quote.
+It independently checks both mint accounts are initialized classic SPL Token mints (Token-2022 is deliberately rejected for this first test tranche). It checks both pool vaults are classic SPL token accounts controlled by the pool PDA, have the expected mints, are initialized and non-empty, and agree across both RPCs. The SDK quote must include positive estimated and minimum output and exact requested input. Native SOL wrapping is explicitly set to the wallet ATA strategy to avoid additional ephemeral keypair signers.
 
 ## Run
 
@@ -13,13 +13,13 @@ From this directory:
 ```sh
 npm install --no-audit --no-fund
 npm test
-npm run plan -- --rpc-a https://DEVNET-RPC-A --rpc-b https://DEVNET-RPC-B --wallet TURNKEY_DEVNET_PUBLIC_KEY --pool VERIFIED_DEVNET_POOL --input-mint So11111111111111111111111111111111111111112 --input-amount 1000000 --slippage-bps 50
+npm run plan -- --rpc-a https://DEVNET-RPC-A --rpc-b https://DEVNET-RPC-B --wallet TURNKEY_DEVNET_PUBLIC_KEY --pool VERIFIED_DEVNET_POOL --input-mint So11111111111111111111111111111111111111112 --output-mint BRjpCHtyQLNCo8gqRUr8jtdAj5AjPYQaoqbvcZiHok1k --input-amount 1000000 --tick-spacing 64 --slippage-bps 50
 ```
 
-Use a dedicated disposable Devnet wallet. Do not use a Mainnet URL, Mainnet wallet, or production funds.
+The documented Orca Devnet sample pair uses WSOL mint `So11111111111111111111111111111111111111112` and devUSDC mint `BRjpCHtyQLNCo8gqRUr8jtdAj5AjPYQaoqbvcZiHok1k`; pool address must be independently derived/verified by the SDK, not copied from an unrelated field. Use a dedicated disposable Devnet wallet.
 
 ## Deliberate limitations
 
-This tranche is **planner-only**. It does not sign, simulate, broadcast, confirm finality, reconcile balances, or create a PAPER fill. The no-op signer exists only to let the Orca SDK derive the required instruction set. The next tranche must add a strict instruction/account allowlist before passing the unsigned transaction to the Devnet-only Turnkey signer, then dual-RPC simulation, idempotent broadcast, finality recovery, exact reverse-sell planning, and on-chain balance/fee reconciliation.
+This tranche is **planner-only**. It does not sign, simulate, broadcast, confirm finality, reconcile balances, or create a PAPER fill. The no-op signer exists only to let the Orca SDK derive the required instruction set. The next tranche must inspect the compiled transaction with a strict instruction/account allowlist before Turnkey can receive it, then perform dual-RPC simulation, idempotent broadcast, finality recovery, exact raw-quantity reverse sell, and finalized balance/fee reconciliation.
 
-The pool address and mint are operator-supplied and must be checked against trusted pool metadata before running. The planner verifies program ownership and provider agreement, but the full pool-state/mint/vault semantic verification is not yet complete.
+Do not use a Mainnet URL, Mainnet wallet, production funds, or any secret key material. Never paste Turnkey credentials or wallet recovery phrases into the repository or chat.
