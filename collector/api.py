@@ -2960,18 +2960,1450 @@ async def internal_local_execution_evidence(request: web.Request) -> web.Respons
     raw = await request.read()
     await authenticate_internal_paper(request, raw)
     try:
-        limit = max(1, min(int(request.query.get("limit", "200")), 500))
-    except (ValueError, TypeError):
-        raise web.HTTPBadRequest(text="invalid_local_execution_evidence_limit")
+        account_id = UUID(request.query.get("account_id", ""))
+        limit = max(1, min(int(request.query.get("limit", "10")), 10))
+    except (ValueError, TypeError, AttributeError):
+        raise web.HTTPBadRequest(text="invalid_local_execution_evidence_account_or_limit")
     async with request.app[POOL_KEY].acquire() as conn:
         rows = await conn.fetch(
-            """SELECT execution_id::text AS execution_id,idempotency_key,mint,quote_mint,
-                      leg,status,signature,final_evidence,request_evidence
-               FROM paper_local_executions
-               WHERE cluster='localnet' AND status='reconciled'
-                 AND signature IS NOT NULL AND reconciled_at IS NOT NULL
-               ORDER BY reconciled_at ASC LIMIT $1""",
-            limit,
+            """WITH ready AS (
+                 SELECT regexp_replace(idempotency_key, ':(buy|sell)
+    items = []
+    for row in rows:
+        final_evidence = row["final_evidence"]
+        request_evidence = row["request_evidence"]
+        if isinstance(final_evidence, str):
+            final_evidence = json.loads(final_evidence)
+        if isinstance(request_evidence, str):
+            request_evidence = json.loads(request_evidence)
+        if not isinstance(final_evidence, dict) or not isinstance(request_evidence, dict):
+            continue
+        envelope = request_evidence.get("strategy_input_envelope")
+        digest = request_evidence.get("decision_digest")
+        if not isinstance(envelope, str) or not isinstance(digest, str):
+            continue
+        items.append({
+            "execution_id": row["execution_id"],
+            "idempotency_key": row["idempotency_key"],
+            "mint": row["mint"], "quote_mint": row["quote_mint"],
+            "leg": row["leg"], "status": row["status"],
+            "signature": row["signature"], "decision_digest": digest,
+            "strategy_input_envelope": envelope,
+            "final_evidence": final_evidence,
+        })
+    return web.json_response({
+        "source": "postgresql_reconciled_localnet_execution_journal",
+        "cluster": "localnet", "items": items,
+    })
+
+
+async def internal_strategy_health(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_strategy_health_account")
+    async with request.app[POOL_KEY].acquire() as conn:
+        account = await conn.fetchrow(
+            """SELECT CASE WHEN strategy_health_updated_at IS NULL
+                                  OR strategy_health_updated_at < now()-interval '120 seconds'
+                             THEN 'degraded' ELSE strategy_health_status END AS strategy_health_status,
+                      strategy_health_updated_at,
+                      CASE WHEN strategy_health_updated_at IS NULL
+                                  OR strategy_health_updated_at < now()-interval '120 seconds'
+                             THEN 'strategy_health_monitor_stale' ELSE strategy_health_reason END AS strategy_health_reason,
+                      entries_frozen
+               FROM paper_accounts WHERE account_id=$1""",
+            account_id,
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        report = await conn.fetchrow(
+            """SELECT status,recent_trade_count,baseline_trade_count,
+                      recent_mean_return::text,baseline_mean_return::text,
+                      recent_profit_factor::text,baseline_profit_factor::text,
+                      recent_win_rate::text,recent_mean_profit_score::text,
+                      recent_max_drawdown::text,shadow_5m_count,shadow_5m_mean_return::text,
+                      shadow_15m_count,shadow_15m_mean_return::text,recommended_action,reasons,
+                      (EXTRACT(EPOCH FROM evaluated_at)*1000)::BIGINT AS evaluated_at_ms
+               FROM paper_strategy_health_reports
+               WHERE account_id=$1 ORDER BY evaluated_at DESC,report_id DESC LIMIT 1""",
+            account_id,
+        )
+    return web.json_response({
+        "account_id": str(account_id),
+        "status": account["strategy_health_status"],
+        "entries_frozen": account["entries_frozen"],
+        "updated_at": _json_time(account["strategy_health_updated_at"]),
+        "reason": account["strategy_health_reason"],
+        "report": dict(report) if report else None,
+    })
+
+
+async def internal_paper_trade_scores(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+        offset = int(request.query.get("offset", "0"))
+        limit = int(request.query.get("limit", "500"))
+        if offset < 0 or not 1 <= limit <= 1000:
+            raise ValueError()
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_trade_score_pagination")
+    async with request.app[POOL_KEY].acquire() as conn:
+        account = await conn.fetchval(
+            "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        rows = await conn.fetch(
+            """SELECT position_id,net_pnl_sol::text,entry_notional_sol::text,
+                      net_return_fraction::text,profit_score,grade,scoring_version,
+                      onchain_evidence,(EXTRACT(EPOCH FROM closed_at)*1000)::BIGINT AS closed_at_ms
+               FROM paper_trade_scores WHERE account_id=$1
+               ORDER BY closed_at,position_id OFFSET $2 LIMIT $3""",
+            account_id, offset, limit,
+        )
+        total = await conn.fetchval(
+            "SELECT count(*) FROM paper_trade_scores WHERE account_id=$1", account_id
+        )
+    return web.json_response({
+        "reconciliation": "passed",
+        "source": "postgresql_reconciled_paper_trade_scores",
+        "scoring_version": "profit-score-v1",
+        "offset": offset, "limit": limit, "total": total,
+        "has_more": offset + len(rows) < total,
+        "scores": [{
+            "position_id": row["position_id"],
+            "net_pnl_sol": row["net_pnl_sol"],
+            "entry_notional_sol": row["entry_notional_sol"],
+            "net_return_fraction": row["net_return_fraction"],
+            "profit_score": row["profit_score"],
+            "grade": row["grade"],
+            "scoring_version": row["scoring_version"],
+            "onchain_evidence": row["onchain_evidence"],
+            "closed_at_ms": row["closed_at_ms"],
+        } for row in rows],
+    })
+
+
+async def create_lab_session(request: web.Request) -> web.Response:
+    claims = await authenticate(request, "lab:write")
+    body = await _body(request)
+    mode = body.get("mode")
+    build_version = body.get("build_version", "unknown")
+    if not isinstance(mode, str) or mode not in {"synthetic", "paper_replay", "live_observation"}:
+        raise web.HTTPBadRequest(text="invalid lab mode")
+    if not isinstance(build_version, str) or not 1 <= len(build_version) <= 64:
+        raise web.HTTPBadRequest(text="invalid build_version")
+    if body.get("consented_to_share") is not True:
+        raise web.HTTPForbidden(text="explicit telemetry consent is required")
+    session_id = uuid.uuid4()
+    async with request.app[POOL_KEY].acquire() as conn:
+        await conn.execute(
+            """INSERT INTO lab_sessions
+               (session_id,app_instance_id,started_at,mode,build_version,consented_to_share)
+               VALUES($1,$2,now(),$3,$4,TRUE)""",
+            session_id, claims["sub"], mode, build_version,
+        )
+    return web.json_response({
+        "session_id": str(session_id),
+        "websocket_path": f"/v1/lab/sessions/{session_id}/ws",
+        "consented_to_share": True,
+    }, status=201)
+
+
+async def _owned_lab_session(pool, session_id: uuid.UUID, device_id: str):
+    async with pool.acquire() as conn:
+        return await conn.fetchrow(
+            """SELECT session_id,app_instance_id,consented_to_share,ended_at
+               FROM lab_sessions WHERE session_id=$1""", session_id
+        )
+
+
+
+async def _close_lab_session(pool, session_id: uuid.UUID, device_id: str) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """UPDATE lab_sessions SET ended_at=COALESCE(ended_at,now())
+               WHERE session_id=$1 AND app_instance_id=$2""",
+            session_id, device_id,
+        )
+
+
+async def lab_events_socket(request: web.Request) -> web.StreamResponse:
+    claims = await authenticate(request, "lab:write")
+    try:
+        session_id = uuid.UUID(request.match_info["session_id"])
+    except ValueError:
+        raise web.HTTPBadRequest(text="invalid session_id")
+    session = await _owned_lab_session(request.app[POOL_KEY], session_id, claims["sub"])
+    if (session is None or session["app_instance_id"] != claims["sub"]
+            or not session["consented_to_share"] or session["ended_at"] is not None):
+        raise web.HTTPForbidden(text="session unavailable or consent not active")
+    ws = web.WebSocketResponse(heartbeat=20, max_msg_size=64 * 1024, autoping=True)
+    await ws.prepare(request)
+    try:
+        while not ws.closed:
+            try:
+                message = await asyncio.wait_for(
+                    ws.receive(), timeout=LAB_AUTH_RECHECK_SECONDS
+                )
+            except asyncio.TimeoutError:
+                try:
+                    await authenticate(request, "lab:write")
+                except web.HTTPException:
+                    await ws.send_json({"type": "error", "error": "session_auth_expired"})
+                    await ws.close(code=1008, message=b"session authentication expired")
+                    break
+                continue
+            if message.type in {WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.CLOSING}:
+                break
+            if message.type == WSMsgType.TEXT:
+                try:
+                    try:
+                        await authenticate(request, "lab:write")
+                    except web.HTTPException:
+                        await ws.send_json({"type": "error", "error": "session_auth_expired"})
+                        await ws.close(code=1008, message=b"session authentication expired")
+                        break
+                    raw = json.loads(message.data)
+                    if not isinstance(raw, dict):
+                        raise ValueError("event message must be a JSON object")
+                    event = validate_lab_event(raw)
+                    async with request.app[POOL_KEY].acquire() as conn:
+                        async with conn.transaction():
+                            locked = await conn.fetchrow(
+                                """SELECT ended_at,consented_to_share FROM lab_sessions
+                                   WHERE session_id=$1 FOR UPDATE""", session_id
+                            )
+                            if locked is None or locked["ended_at"] is not None or not locked["consented_to_share"]:
+                                await ws.send_json({"type": "error", "error": "session_closed"})
+                                await ws.close()
+                                break
+                            last_sequence = await conn.fetchval(
+                                "SELECT COALESCE(MAX(sequence_no),-1) FROM lab_events WHERE session_id=$1",
+                                session_id,
+                            )
+                            sequence = event["sequence_no"]
+                            if sequence <= last_sequence:
+                                exists = await conn.fetchval(
+                                    "SELECT EXISTS(SELECT 1 FROM lab_events WHERE session_id=$1 AND sequence_no=$2)",
+                                    session_id, sequence,
+                                )
+                                if exists:
+                                    await ws.send_json({"type": "ack", "sequence_no": sequence, "status": "duplicate"})
+                                    continue
+                                await ws.send_json({"type": "error", "error": "sequence_conflict"})
+                                continue
+                            if sequence != last_sequence + 1:
+                                await ws.send_json({
+                                    "type": "error", "error": "sequence_gap",
+                                    "expected_sequence_no": last_sequence + 1,
+                                })
+                                continue
+                            await conn.execute(
+                                """INSERT INTO lab_events
+                                   (session_id,sequence_no,event_type,occurred_at,scenario,payload)
+                                   VALUES($1,$2,$3,$4,$5,$6::jsonb)""",
+                                session_id, sequence, event["event_type"],
+                                event["occurred_at"], event["scenario"],
+                                json.dumps(event["payload"]),
+                            )
+                            if event["event_type"] == "session_ended":
+                                await conn.execute(
+                                    "UPDATE lab_sessions SET ended_at=now() WHERE session_id=$1",
+                                    session_id,
+                                )
+                    await ws.send_json({"type": "ack", "sequence_no": event["sequence_no"], "status": "stored"})
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    await ws.send_json({"type": "error", "error": str(exc)[:160]})
+            elif message.type == WSMsgType.ERROR:
+                break
+    finally:
+        # The HTTP server may cancel this handler as the peer disconnects. Run
+        # cleanup in its own task and shield it so cancellation cannot interrupt
+        # the database update halfway through.
+        cleanup_task = asyncio.create_task(
+            _close_lab_session(request.app[POOL_KEY], session_id, claims["sub"])
+        )
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            try:
+                await cleanup_task
+            finally:
+                raise
+    return ws
+
+
+
+async def end_lab_session(request: web.Request) -> web.Response:
+    claims = await authenticate(request, "lab:write")
+    try:
+        session_id = uuid.UUID(request.match_info["session_id"])
+    except ValueError:
+        raise web.HTTPBadRequest(text="invalid session_id")
+    async with request.app[POOL_KEY].acquire() as conn:
+        result = await conn.execute(
+            """UPDATE lab_sessions SET ended_at=COALESCE(ended_at,now())
+               WHERE session_id=$1 AND app_instance_id=$2 AND consented_to_share=TRUE""",
+            session_id, claims["sub"],
+        )
+    return web.json_response({"ended": result.endswith(" 1")})
+
+
+async def list_lab_events(request: web.Request) -> web.Response:
+    claims = await authenticate(request, "lab:read")
+    try:
+        session_id = uuid.UUID(request.match_info["session_id"])
+        after = int(request.query.get("after_sequence", "-1"))
+        limit = max(1, min(int(request.query.get("limit", "200")), MAX_LAB_PAGE))
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid session or pagination")
+    async with request.app[POOL_KEY].acquire() as conn:
+        session = await conn.fetchrow(
+            "SELECT app_instance_id,consented_to_share FROM lab_sessions WHERE session_id=$1",
+            session_id,
+        )
+        if session is None or session["app_instance_id"] != claims["sub"] or not session["consented_to_share"]:
+            raise web.HTTPNotFound(text="lab session not found")
+        rows = await conn.fetch(
+            """SELECT sequence_no,event_type,occurred_at,received_at,scenario,payload
+               FROM lab_events WHERE session_id=$1 AND sequence_no>$2
+               ORDER BY sequence_no LIMIT $3""",
+            session_id, after, limit,
+        )
+    return web.json_response({"events": [{
+        "sequence_no": row["sequence_no"], "event_type": row["event_type"],
+        "occurred_at": _json_time(row["occurred_at"]),
+        "received_at": _json_time(row["received_at"]),
+        "scenario": row["scenario"], "payload": (json.loads(row["payload"]) if isinstance(row["payload"], str) else row["payload"]),
+    } for row in rows]})
+
+
+async def internal_devnet_orca_swap(request: web.Request) -> web.Response:
+    """HMAC-authenticated server-only Devnet Orca runner; never callable by Android clients."""
+    body = await _internal_json_body(request)
+    if set(body) != {"request", "unsigned_plan", "confirm_devnet_execution"}:
+        raise web.HTTPBadRequest(text="invalid_devnet_orca_request_shape")
+    if (not isinstance(body["request"], dict)
+            or not isinstance(body["unsigned_plan"], dict)
+            or not isinstance(body["confirm_devnet_execution"], bool)):
+        raise web.HTTPBadRequest(text="invalid_devnet_orca_request_types")
+    if os.getenv("PUMPPILOT_DEVNET_ORCA_RUNNER_ENABLED", "").strip().lower() != "true":
+        raise web.HTTPServiceUnavailable(text="devnet_orca_runner_disabled")
+    if (os.getenv("PUMPPILOT_EXECUTION_CLUSTER", "").strip().lower() != "devnet"
+            or os.getenv("PUMPPILOT_DEVNET_SIGNING_APPROVED", "").strip().lower() != "true"):
+        raise web.HTTPServiceUnavailable(text="devnet_orca_signing_not_approved")
+    rpc_a = os.getenv("PUMPPILOT_DEVNET_RPC_URL_A", "").strip()
+    rpc_b = os.getenv("PUMPPILOT_DEVNET_RPC_URL_B", "").strip()
+    account_id = os.getenv("TURNKEY_PAPER_ACCOUNT_ID", "").strip()
+    if not rpc_a or not rpc_b or not account_id:
+        raise web.HTTPServiceUnavailable(text="devnet_orca_runtime_configuration_missing")
+    from urllib.parse import urlparse
+    parsed_a, parsed_b = urlparse(rpc_a), urlparse(rpc_b)
+    if (parsed_a.scheme != "https" or parsed_b.scheme != "https"
+            or not parsed_a.hostname or not parsed_b.hostname
+            or parsed_a.hostname == parsed_b.hostname):
+        raise web.HTTPServiceUnavailable(text="devnet_orca_two_independent_https_rpcs_required")
+    from .devnet_orca_runner import execute_devnet_orca_swap
+    async with request.app[POOL_KEY].acquire() as conn:
+        result = await execute_devnet_orca_swap(
+            conn,
+            request=body["request"],
+            unsigned_plan=body["unsigned_plan"],
+            expected_account_id=account_id,
+            rpc_a=rpc_a,
+            rpc_b=rpc_b,
+            confirm_devnet_execution=body["confirm_devnet_execution"],
+        )
+    return web.json_response(result)
+
+
+async def internal_devnet_orca_recover(request: web.Request) -> web.Response:
+    """Read-only journal/RPC recovery; it never broadcasts or signs."""
+    body = await _internal_json_body(request)
+    if body:
+        raise web.HTTPBadRequest(text="devnet_orca_recovery_body_must_be_empty")
+    if os.getenv("PUMPPILOT_DEVNET_ORCA_RUNNER_ENABLED", "").strip().lower() != "true":
+        raise web.HTTPServiceUnavailable(text="devnet_orca_runner_disabled")
+    rpc_a = os.getenv("PUMPPILOT_DEVNET_RPC_URL_A", "").strip()
+    rpc_b = os.getenv("PUMPPILOT_DEVNET_RPC_URL_B", "").strip()
+    if not rpc_a or not rpc_b:
+        raise web.HTTPServiceUnavailable(text="devnet_orca_runtime_configuration_missing")
+    from urllib.parse import urlparse
+    parsed_a, parsed_b = urlparse(rpc_a), urlparse(rpc_b)
+    if (parsed_a.scheme != "https" or parsed_b.scheme != "https"
+            or not parsed_a.hostname or not parsed_b.hostname
+            or parsed_a.hostname == parsed_b.hostname):
+        raise web.HTTPServiceUnavailable(text="devnet_orca_two_independent_https_rpcs_required")
+    try:
+        from uuid import UUID
+        execution_id = UUID(request.match_info["execution_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="devnet_orca_execution_id_invalid") from None
+    from .devnet_orca_runner import recover_devnet_orca_execution
+    async with request.app[POOL_KEY].acquire() as conn:
+        result = await recover_devnet_orca_execution(
+            conn, execution_id, rpc_a=rpc_a, rpc_b=rpc_b,
+        )
+    return web.json_response(result)
+
+
+def create_app(
+    pool: asyncpg.Pool, jwt_secret: str, internal_paper_secret: str = "",
+) -> web.Application:
+    if len(jwt_secret.encode("utf-8")) < 32:
+        raise ValueError("PUMPPILOT_JWT_SECRET must contain at least 32 bytes")
+    app = web.Application(client_max_size=64 * 1024)
+    app[POOL_KEY] = pool
+    app[JWT_SECRET_KEY] = jwt_secret
+    app[INTERNAL_PAPER_SECRET_KEY] = internal_paper_secret
+    app[GRAPH_STREAM_SLOTS_KEY] = asyncio.Semaphore(50)
+    app.router.add_get("/health", health)
+    app.router.add_get("/v1/strategy/telemetry", strategy_telemetry)
+    app.router.add_post("/v1/runtime/first-open", runtime_first_open)
+    app.router.add_get("/internal/v1/runtime/calibration", internal_runtime_calibration_status)
+    app.router.add_get("/v1/wallet/turnkey/status", turnkey_wallet_status)
+    app.router.add_post("/v1/assistant/chat", assistant_chat)
+    app.router.add_post("/v1/device/pair", pair_device)
+    app.router.add_post("/v1/device/refresh", refresh_device)
+    app.router.add_post("/v1/device/revoke", revoke_device)
+    app.router.add_get("/v1/graph/cursor", graph_cursor)
+    app.router.add_get("/v1/graph/neighborhood", graph_neighborhood)
+    app.router.add_get("/v1/wallet/balance-ledger", wallet_balance_ledger)
+    app.router.add_get("/v1/wallet/funding-paths", wallet_funding_paths)
+    app.router.add_get("/v1/market/flow", market_flow_observation)
+    app.router.add_get("/internal/v1/market/{mint}/context", internal_market_context)
+    app.router.add_get("/internal/v1/market/{mint}/capital-flows", internal_capital_flows)
+    app.router.add_get("/internal/v1/wallet/{wallet}/capital-rotation", internal_wallet_capital_rotation)
+    app.router.add_get("/internal/v1/market/{mint}/ohlcv", internal_ohlcv_candles)
+    app.router.add_get("/internal/v1/market/{mint}/strategy-input-evidence", internal_strategy_input_evidence)
+    app.router.add_get("/internal/v1/market/{mint}/paper-round-trip-quote", internal_paper_round_trip_quote)
+    app.router.add_get("/internal/v1/market/{mint}/paper-position-exit-quote", internal_paper_position_exit_quote)
+    app.router.add_get("/v1/graph/stream", graph_stream)
+    app.router.add_post("/internal/v1/devnet/orca/swap", internal_devnet_orca_swap)
+    app.router.add_post("/internal/v1/devnet/orca/executions/{execution_id}/recover", internal_devnet_orca_recover)
+    app.router.add_post("/internal/v1/paper/observation", internal_strategy_observation)
+    app.router.add_post("/internal/v1/paper/entry", internal_paper_entry)
+    app.router.add_post("/internal/v1/paper/exit", internal_paper_exit)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/snapshot", internal_paper_account_snapshot)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/edge-history", internal_paper_edge_history)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/trade-scores", internal_paper_trade_scores)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/strategy-health", internal_strategy_health)
+    app.router.add_get("/internal/v1/candidates/queue", internal_candidate_queue)
+    app.router.add_get("/internal/v1/paper/local-executions/reconciled", internal_local_execution_evidence)
+    app.router.add_post("/internal/v1/paper/position-directive", internal_paper_position_directive)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/controller-state", internal_paper_controller_state)
+    app.router.add_post("/internal/v1/paper/controller-state", internal_paper_controller_state_update)
+    app.router.add_post("/internal/v1/paper/freeze", internal_paper_freeze)
+    app.router.add_post("/v1/lab/sessions", create_lab_session)
+    app.router.add_get("/v1/lab/sessions/{session_id}/events", list_lab_events)
+    app.router.add_post("/v1/lab/sessions/{session_id}/end", end_lab_session)
+    app.router.add_get("/v1/lab/sessions/{session_id}/ws", lab_events_socket)
+    return app
+
+
+async def main() -> None:
+    database_url = os.getenv("DATABASE_URL", "").strip()
+    jwt_secret = os.getenv("PUMPPILOT_JWT_SECRET", "")
+    internal_paper_secret = os.getenv("PUMPPILOT_INTERNAL_PAPER_SECRET", "")
+    if not database_url:
+        raise RuntimeError("DATABASE_URL is required")
+    pool = await asyncpg.create_pool(database_url, min_size=2, max_size=12, command_timeout=15)
+    app = create_app(pool, jwt_secret, internal_paper_secret)
+
+    async def close_pool(_app):
+        await pool.close()
+
+    app.on_cleanup.append(close_pool)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    site = web.TCPSite(
+        runner, host=os.getenv("COLLECTOR_API_HOST", "0.0.0.0"),
+        port=int(os.getenv("COLLECTOR_API_PORT", "8080")),
+    )
+    await site.start()
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await runner.cleanup()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+, '') AS round_trip_id,
+                        MIN(reconciled_at) AS ready_at
+                 FROM paper_local_executions
+                 WHERE cluster='localnet' AND status='reconciled'
+                   AND signature IS NOT NULL AND reconciled_at IS NOT NULL
+                 GROUP BY regexp_replace(idempotency_key, ':(buy|sell)
+    items = []
+    for row in rows:
+        final_evidence = row["final_evidence"]
+        request_evidence = row["request_evidence"]
+        if isinstance(final_evidence, str):
+            final_evidence = json.loads(final_evidence)
+        if isinstance(request_evidence, str):
+            request_evidence = json.loads(request_evidence)
+        if not isinstance(final_evidence, dict) or not isinstance(request_evidence, dict):
+            continue
+        envelope = request_evidence.get("strategy_input_envelope")
+        digest = request_evidence.get("decision_digest")
+        if not isinstance(envelope, str) or not isinstance(digest, str):
+            continue
+        items.append({
+            "execution_id": row["execution_id"],
+            "idempotency_key": row["idempotency_key"],
+            "mint": row["mint"], "quote_mint": row["quote_mint"],
+            "leg": row["leg"], "status": row["status"],
+            "signature": row["signature"], "decision_digest": digest,
+            "strategy_input_envelope": envelope,
+            "final_evidence": final_evidence,
+        })
+    return web.json_response({
+        "source": "postgresql_reconciled_localnet_execution_journal",
+        "cluster": "localnet", "items": items,
+    })
+
+
+async def internal_strategy_health(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_strategy_health_account")
+    async with request.app[POOL_KEY].acquire() as conn:
+        account = await conn.fetchrow(
+            """SELECT CASE WHEN strategy_health_updated_at IS NULL
+                                  OR strategy_health_updated_at < now()-interval '120 seconds'
+                             THEN 'degraded' ELSE strategy_health_status END AS strategy_health_status,
+                      strategy_health_updated_at,
+                      CASE WHEN strategy_health_updated_at IS NULL
+                                  OR strategy_health_updated_at < now()-interval '120 seconds'
+                             THEN 'strategy_health_monitor_stale' ELSE strategy_health_reason END AS strategy_health_reason,
+                      entries_frozen
+               FROM paper_accounts WHERE account_id=$1""",
+            account_id,
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        report = await conn.fetchrow(
+            """SELECT status,recent_trade_count,baseline_trade_count,
+                      recent_mean_return::text,baseline_mean_return::text,
+                      recent_profit_factor::text,baseline_profit_factor::text,
+                      recent_win_rate::text,recent_mean_profit_score::text,
+                      recent_max_drawdown::text,shadow_5m_count,shadow_5m_mean_return::text,
+                      shadow_15m_count,shadow_15m_mean_return::text,recommended_action,reasons,
+                      (EXTRACT(EPOCH FROM evaluated_at)*1000)::BIGINT AS evaluated_at_ms
+               FROM paper_strategy_health_reports
+               WHERE account_id=$1 ORDER BY evaluated_at DESC,report_id DESC LIMIT 1""",
+            account_id,
+        )
+    return web.json_response({
+        "account_id": str(account_id),
+        "status": account["strategy_health_status"],
+        "entries_frozen": account["entries_frozen"],
+        "updated_at": _json_time(account["strategy_health_updated_at"]),
+        "reason": account["strategy_health_reason"],
+        "report": dict(report) if report else None,
+    })
+
+
+async def internal_paper_trade_scores(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+        offset = int(request.query.get("offset", "0"))
+        limit = int(request.query.get("limit", "500"))
+        if offset < 0 or not 1 <= limit <= 1000:
+            raise ValueError()
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_trade_score_pagination")
+    async with request.app[POOL_KEY].acquire() as conn:
+        account = await conn.fetchval(
+            "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        rows = await conn.fetch(
+            """SELECT position_id,net_pnl_sol::text,entry_notional_sol::text,
+                      net_return_fraction::text,profit_score,grade,scoring_version,
+                      onchain_evidence,(EXTRACT(EPOCH FROM closed_at)*1000)::BIGINT AS closed_at_ms
+               FROM paper_trade_scores WHERE account_id=$1
+               ORDER BY closed_at,position_id OFFSET $2 LIMIT $3""",
+            account_id, offset, limit,
+        )
+        total = await conn.fetchval(
+            "SELECT count(*) FROM paper_trade_scores WHERE account_id=$1", account_id
+        )
+    return web.json_response({
+        "reconciliation": "passed",
+        "source": "postgresql_reconciled_paper_trade_scores",
+        "scoring_version": "profit-score-v1",
+        "offset": offset, "limit": limit, "total": total,
+        "has_more": offset + len(rows) < total,
+        "scores": [{
+            "position_id": row["position_id"],
+            "net_pnl_sol": row["net_pnl_sol"],
+            "entry_notional_sol": row["entry_notional_sol"],
+            "net_return_fraction": row["net_return_fraction"],
+            "profit_score": row["profit_score"],
+            "grade": row["grade"],
+            "scoring_version": row["scoring_version"],
+            "onchain_evidence": row["onchain_evidence"],
+            "closed_at_ms": row["closed_at_ms"],
+        } for row in rows],
+    })
+
+
+async def create_lab_session(request: web.Request) -> web.Response:
+    claims = await authenticate(request, "lab:write")
+    body = await _body(request)
+    mode = body.get("mode")
+    build_version = body.get("build_version", "unknown")
+    if not isinstance(mode, str) or mode not in {"synthetic", "paper_replay", "live_observation"}:
+        raise web.HTTPBadRequest(text="invalid lab mode")
+    if not isinstance(build_version, str) or not 1 <= len(build_version) <= 64:
+        raise web.HTTPBadRequest(text="invalid build_version")
+    if body.get("consented_to_share") is not True:
+        raise web.HTTPForbidden(text="explicit telemetry consent is required")
+    session_id = uuid.uuid4()
+    async with request.app[POOL_KEY].acquire() as conn:
+        await conn.execute(
+            """INSERT INTO lab_sessions
+               (session_id,app_instance_id,started_at,mode,build_version,consented_to_share)
+               VALUES($1,$2,now(),$3,$4,TRUE)""",
+            session_id, claims["sub"], mode, build_version,
+        )
+    return web.json_response({
+        "session_id": str(session_id),
+        "websocket_path": f"/v1/lab/sessions/{session_id}/ws",
+        "consented_to_share": True,
+    }, status=201)
+
+
+async def _owned_lab_session(pool, session_id: uuid.UUID, device_id: str):
+    async with pool.acquire() as conn:
+        return await conn.fetchrow(
+            """SELECT session_id,app_instance_id,consented_to_share,ended_at
+               FROM lab_sessions WHERE session_id=$1""", session_id
+        )
+
+
+
+async def _close_lab_session(pool, session_id: uuid.UUID, device_id: str) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """UPDATE lab_sessions SET ended_at=COALESCE(ended_at,now())
+               WHERE session_id=$1 AND app_instance_id=$2""",
+            session_id, device_id,
+        )
+
+
+async def lab_events_socket(request: web.Request) -> web.StreamResponse:
+    claims = await authenticate(request, "lab:write")
+    try:
+        session_id = uuid.UUID(request.match_info["session_id"])
+    except ValueError:
+        raise web.HTTPBadRequest(text="invalid session_id")
+    session = await _owned_lab_session(request.app[POOL_KEY], session_id, claims["sub"])
+    if (session is None or session["app_instance_id"] != claims["sub"]
+            or not session["consented_to_share"] or session["ended_at"] is not None):
+        raise web.HTTPForbidden(text="session unavailable or consent not active")
+    ws = web.WebSocketResponse(heartbeat=20, max_msg_size=64 * 1024, autoping=True)
+    await ws.prepare(request)
+    try:
+        while not ws.closed:
+            try:
+                message = await asyncio.wait_for(
+                    ws.receive(), timeout=LAB_AUTH_RECHECK_SECONDS
+                )
+            except asyncio.TimeoutError:
+                try:
+                    await authenticate(request, "lab:write")
+                except web.HTTPException:
+                    await ws.send_json({"type": "error", "error": "session_auth_expired"})
+                    await ws.close(code=1008, message=b"session authentication expired")
+                    break
+                continue
+            if message.type in {WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.CLOSING}:
+                break
+            if message.type == WSMsgType.TEXT:
+                try:
+                    try:
+                        await authenticate(request, "lab:write")
+                    except web.HTTPException:
+                        await ws.send_json({"type": "error", "error": "session_auth_expired"})
+                        await ws.close(code=1008, message=b"session authentication expired")
+                        break
+                    raw = json.loads(message.data)
+                    if not isinstance(raw, dict):
+                        raise ValueError("event message must be a JSON object")
+                    event = validate_lab_event(raw)
+                    async with request.app[POOL_KEY].acquire() as conn:
+                        async with conn.transaction():
+                            locked = await conn.fetchrow(
+                                """SELECT ended_at,consented_to_share FROM lab_sessions
+                                   WHERE session_id=$1 FOR UPDATE""", session_id
+                            )
+                            if locked is None or locked["ended_at"] is not None or not locked["consented_to_share"]:
+                                await ws.send_json({"type": "error", "error": "session_closed"})
+                                await ws.close()
+                                break
+                            last_sequence = await conn.fetchval(
+                                "SELECT COALESCE(MAX(sequence_no),-1) FROM lab_events WHERE session_id=$1",
+                                session_id,
+                            )
+                            sequence = event["sequence_no"]
+                            if sequence <= last_sequence:
+                                exists = await conn.fetchval(
+                                    "SELECT EXISTS(SELECT 1 FROM lab_events WHERE session_id=$1 AND sequence_no=$2)",
+                                    session_id, sequence,
+                                )
+                                if exists:
+                                    await ws.send_json({"type": "ack", "sequence_no": sequence, "status": "duplicate"})
+                                    continue
+                                await ws.send_json({"type": "error", "error": "sequence_conflict"})
+                                continue
+                            if sequence != last_sequence + 1:
+                                await ws.send_json({
+                                    "type": "error", "error": "sequence_gap",
+                                    "expected_sequence_no": last_sequence + 1,
+                                })
+                                continue
+                            await conn.execute(
+                                """INSERT INTO lab_events
+                                   (session_id,sequence_no,event_type,occurred_at,scenario,payload)
+                                   VALUES($1,$2,$3,$4,$5,$6::jsonb)""",
+                                session_id, sequence, event["event_type"],
+                                event["occurred_at"], event["scenario"],
+                                json.dumps(event["payload"]),
+                            )
+                            if event["event_type"] == "session_ended":
+                                await conn.execute(
+                                    "UPDATE lab_sessions SET ended_at=now() WHERE session_id=$1",
+                                    session_id,
+                                )
+                    await ws.send_json({"type": "ack", "sequence_no": event["sequence_no"], "status": "stored"})
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    await ws.send_json({"type": "error", "error": str(exc)[:160]})
+            elif message.type == WSMsgType.ERROR:
+                break
+    finally:
+        # The HTTP server may cancel this handler as the peer disconnects. Run
+        # cleanup in its own task and shield it so cancellation cannot interrupt
+        # the database update halfway through.
+        cleanup_task = asyncio.create_task(
+            _close_lab_session(request.app[POOL_KEY], session_id, claims["sub"])
+        )
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            try:
+                await cleanup_task
+            finally:
+                raise
+    return ws
+
+
+
+async def end_lab_session(request: web.Request) -> web.Response:
+    claims = await authenticate(request, "lab:write")
+    try:
+        session_id = uuid.UUID(request.match_info["session_id"])
+    except ValueError:
+        raise web.HTTPBadRequest(text="invalid session_id")
+    async with request.app[POOL_KEY].acquire() as conn:
+        result = await conn.execute(
+            """UPDATE lab_sessions SET ended_at=COALESCE(ended_at,now())
+               WHERE session_id=$1 AND app_instance_id=$2 AND consented_to_share=TRUE""",
+            session_id, claims["sub"],
+        )
+    return web.json_response({"ended": result.endswith(" 1")})
+
+
+async def list_lab_events(request: web.Request) -> web.Response:
+    claims = await authenticate(request, "lab:read")
+    try:
+        session_id = uuid.UUID(request.match_info["session_id"])
+        after = int(request.query.get("after_sequence", "-1"))
+        limit = max(1, min(int(request.query.get("limit", "200")), MAX_LAB_PAGE))
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid session or pagination")
+    async with request.app[POOL_KEY].acquire() as conn:
+        session = await conn.fetchrow(
+            "SELECT app_instance_id,consented_to_share FROM lab_sessions WHERE session_id=$1",
+            session_id,
+        )
+        if session is None or session["app_instance_id"] != claims["sub"] or not session["consented_to_share"]:
+            raise web.HTTPNotFound(text="lab session not found")
+        rows = await conn.fetch(
+            """SELECT sequence_no,event_type,occurred_at,received_at,scenario,payload
+               FROM lab_events WHERE session_id=$1 AND sequence_no>$2
+               ORDER BY sequence_no LIMIT $3""",
+            session_id, after, limit,
+        )
+    return web.json_response({"events": [{
+        "sequence_no": row["sequence_no"], "event_type": row["event_type"],
+        "occurred_at": _json_time(row["occurred_at"]),
+        "received_at": _json_time(row["received_at"]),
+        "scenario": row["scenario"], "payload": (json.loads(row["payload"]) if isinstance(row["payload"], str) else row["payload"]),
+    } for row in rows]})
+
+
+async def internal_devnet_orca_swap(request: web.Request) -> web.Response:
+    """HMAC-authenticated server-only Devnet Orca runner; never callable by Android clients."""
+    body = await _internal_json_body(request)
+    if set(body) != {"request", "unsigned_plan", "confirm_devnet_execution"}:
+        raise web.HTTPBadRequest(text="invalid_devnet_orca_request_shape")
+    if (not isinstance(body["request"], dict)
+            or not isinstance(body["unsigned_plan"], dict)
+            or not isinstance(body["confirm_devnet_execution"], bool)):
+        raise web.HTTPBadRequest(text="invalid_devnet_orca_request_types")
+    if os.getenv("PUMPPILOT_DEVNET_ORCA_RUNNER_ENABLED", "").strip().lower() != "true":
+        raise web.HTTPServiceUnavailable(text="devnet_orca_runner_disabled")
+    if (os.getenv("PUMPPILOT_EXECUTION_CLUSTER", "").strip().lower() != "devnet"
+            or os.getenv("PUMPPILOT_DEVNET_SIGNING_APPROVED", "").strip().lower() != "true"):
+        raise web.HTTPServiceUnavailable(text="devnet_orca_signing_not_approved")
+    rpc_a = os.getenv("PUMPPILOT_DEVNET_RPC_URL_A", "").strip()
+    rpc_b = os.getenv("PUMPPILOT_DEVNET_RPC_URL_B", "").strip()
+    account_id = os.getenv("TURNKEY_PAPER_ACCOUNT_ID", "").strip()
+    if not rpc_a or not rpc_b or not account_id:
+        raise web.HTTPServiceUnavailable(text="devnet_orca_runtime_configuration_missing")
+    from urllib.parse import urlparse
+    parsed_a, parsed_b = urlparse(rpc_a), urlparse(rpc_b)
+    if (parsed_a.scheme != "https" or parsed_b.scheme != "https"
+            or not parsed_a.hostname or not parsed_b.hostname
+            or parsed_a.hostname == parsed_b.hostname):
+        raise web.HTTPServiceUnavailable(text="devnet_orca_two_independent_https_rpcs_required")
+    from .devnet_orca_runner import execute_devnet_orca_swap
+    async with request.app[POOL_KEY].acquire() as conn:
+        result = await execute_devnet_orca_swap(
+            conn,
+            request=body["request"],
+            unsigned_plan=body["unsigned_plan"],
+            expected_account_id=account_id,
+            rpc_a=rpc_a,
+            rpc_b=rpc_b,
+            confirm_devnet_execution=body["confirm_devnet_execution"],
+        )
+    return web.json_response(result)
+
+
+async def internal_devnet_orca_recover(request: web.Request) -> web.Response:
+    """Read-only journal/RPC recovery; it never broadcasts or signs."""
+    body = await _internal_json_body(request)
+    if body:
+        raise web.HTTPBadRequest(text="devnet_orca_recovery_body_must_be_empty")
+    if os.getenv("PUMPPILOT_DEVNET_ORCA_RUNNER_ENABLED", "").strip().lower() != "true":
+        raise web.HTTPServiceUnavailable(text="devnet_orca_runner_disabled")
+    rpc_a = os.getenv("PUMPPILOT_DEVNET_RPC_URL_A", "").strip()
+    rpc_b = os.getenv("PUMPPILOT_DEVNET_RPC_URL_B", "").strip()
+    if not rpc_a or not rpc_b:
+        raise web.HTTPServiceUnavailable(text="devnet_orca_runtime_configuration_missing")
+    from urllib.parse import urlparse
+    parsed_a, parsed_b = urlparse(rpc_a), urlparse(rpc_b)
+    if (parsed_a.scheme != "https" or parsed_b.scheme != "https"
+            or not parsed_a.hostname or not parsed_b.hostname
+            or parsed_a.hostname == parsed_b.hostname):
+        raise web.HTTPServiceUnavailable(text="devnet_orca_two_independent_https_rpcs_required")
+    try:
+        from uuid import UUID
+        execution_id = UUID(request.match_info["execution_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="devnet_orca_execution_id_invalid") from None
+    from .devnet_orca_runner import recover_devnet_orca_execution
+    async with request.app[POOL_KEY].acquire() as conn:
+        result = await recover_devnet_orca_execution(
+            conn, execution_id, rpc_a=rpc_a, rpc_b=rpc_b,
+        )
+    return web.json_response(result)
+
+
+def create_app(
+    pool: asyncpg.Pool, jwt_secret: str, internal_paper_secret: str = "",
+) -> web.Application:
+    if len(jwt_secret.encode("utf-8")) < 32:
+        raise ValueError("PUMPPILOT_JWT_SECRET must contain at least 32 bytes")
+    app = web.Application(client_max_size=64 * 1024)
+    app[POOL_KEY] = pool
+    app[JWT_SECRET_KEY] = jwt_secret
+    app[INTERNAL_PAPER_SECRET_KEY] = internal_paper_secret
+    app[GRAPH_STREAM_SLOTS_KEY] = asyncio.Semaphore(50)
+    app.router.add_get("/health", health)
+    app.router.add_get("/v1/strategy/telemetry", strategy_telemetry)
+    app.router.add_post("/v1/runtime/first-open", runtime_first_open)
+    app.router.add_get("/internal/v1/runtime/calibration", internal_runtime_calibration_status)
+    app.router.add_get("/v1/wallet/turnkey/status", turnkey_wallet_status)
+    app.router.add_post("/v1/assistant/chat", assistant_chat)
+    app.router.add_post("/v1/device/pair", pair_device)
+    app.router.add_post("/v1/device/refresh", refresh_device)
+    app.router.add_post("/v1/device/revoke", revoke_device)
+    app.router.add_get("/v1/graph/cursor", graph_cursor)
+    app.router.add_get("/v1/graph/neighborhood", graph_neighborhood)
+    app.router.add_get("/v1/wallet/balance-ledger", wallet_balance_ledger)
+    app.router.add_get("/v1/wallet/funding-paths", wallet_funding_paths)
+    app.router.add_get("/v1/market/flow", market_flow_observation)
+    app.router.add_get("/internal/v1/market/{mint}/context", internal_market_context)
+    app.router.add_get("/internal/v1/market/{mint}/capital-flows", internal_capital_flows)
+    app.router.add_get("/internal/v1/wallet/{wallet}/capital-rotation", internal_wallet_capital_rotation)
+    app.router.add_get("/internal/v1/market/{mint}/ohlcv", internal_ohlcv_candles)
+    app.router.add_get("/internal/v1/market/{mint}/strategy-input-evidence", internal_strategy_input_evidence)
+    app.router.add_get("/internal/v1/market/{mint}/paper-round-trip-quote", internal_paper_round_trip_quote)
+    app.router.add_get("/internal/v1/market/{mint}/paper-position-exit-quote", internal_paper_position_exit_quote)
+    app.router.add_get("/v1/graph/stream", graph_stream)
+    app.router.add_post("/internal/v1/devnet/orca/swap", internal_devnet_orca_swap)
+    app.router.add_post("/internal/v1/devnet/orca/executions/{execution_id}/recover", internal_devnet_orca_recover)
+    app.router.add_post("/internal/v1/paper/observation", internal_strategy_observation)
+    app.router.add_post("/internal/v1/paper/entry", internal_paper_entry)
+    app.router.add_post("/internal/v1/paper/exit", internal_paper_exit)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/snapshot", internal_paper_account_snapshot)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/edge-history", internal_paper_edge_history)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/trade-scores", internal_paper_trade_scores)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/strategy-health", internal_strategy_health)
+    app.router.add_get("/internal/v1/candidates/queue", internal_candidate_queue)
+    app.router.add_get("/internal/v1/paper/local-executions/reconciled", internal_local_execution_evidence)
+    app.router.add_post("/internal/v1/paper/position-directive", internal_paper_position_directive)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/controller-state", internal_paper_controller_state)
+    app.router.add_post("/internal/v1/paper/controller-state", internal_paper_controller_state_update)
+    app.router.add_post("/internal/v1/paper/freeze", internal_paper_freeze)
+    app.router.add_post("/v1/lab/sessions", create_lab_session)
+    app.router.add_get("/v1/lab/sessions/{session_id}/events", list_lab_events)
+    app.router.add_post("/v1/lab/sessions/{session_id}/end", end_lab_session)
+    app.router.add_get("/v1/lab/sessions/{session_id}/ws", lab_events_socket)
+    return app
+
+
+async def main() -> None:
+    database_url = os.getenv("DATABASE_URL", "").strip()
+    jwt_secret = os.getenv("PUMPPILOT_JWT_SECRET", "")
+    internal_paper_secret = os.getenv("PUMPPILOT_INTERNAL_PAPER_SECRET", "")
+    if not database_url:
+        raise RuntimeError("DATABASE_URL is required")
+    pool = await asyncpg.create_pool(database_url, min_size=2, max_size=12, command_timeout=15)
+    app = create_app(pool, jwt_secret, internal_paper_secret)
+
+    async def close_pool(_app):
+        await pool.close()
+
+    app.on_cleanup.append(close_pool)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    site = web.TCPSite(
+        runner, host=os.getenv("COLLECTOR_API_HOST", "0.0.0.0"),
+        port=int(os.getenv("COLLECTOR_API_PORT", "8080")),
+    )
+    await site.start()
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await runner.cleanup()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+, '')
+                 HAVING COUNT(*) FILTER (WHERE leg='buy')=1
+                    AND COUNT(*) FILTER (WHERE leg='sell')=1
+               ), pending AS (
+                 SELECT ready.round_trip_id, ready.ready_at
+                 FROM ready
+                 WHERE NOT EXISTS (
+                   SELECT 1
+                   FROM paper_order_requests buy_request
+                   JOIN paper_order_requests sell_request
+                     ON sell_request.account_id=buy_request.account_id
+                   WHERE buy_request.account_id=$1
+                     AND buy_request.idempotency_key=ready.round_trip_id || ':buy'
+                     AND sell_request.idempotency_key=ready.round_trip_id || ':sell'
+                     AND buy_request.status='filled' AND sell_request.status='filled'
+                 )
+                 ORDER BY ready.ready_at ASC
+                 LIMIT $2
+               )
+               SELECT e.execution_id::text AS execution_id,e.idempotency_key,e.mint,e.quote_mint,
+                      e.leg,e.status,e.signature,e.final_evidence,e.request_evidence
+               FROM paper_local_executions e
+               JOIN pending p
+                 ON regexp_replace(e.idempotency_key, ':(buy|sell)
+    items = []
+    for row in rows:
+        final_evidence = row["final_evidence"]
+        request_evidence = row["request_evidence"]
+        if isinstance(final_evidence, str):
+            final_evidence = json.loads(final_evidence)
+        if isinstance(request_evidence, str):
+            request_evidence = json.loads(request_evidence)
+        if not isinstance(final_evidence, dict) or not isinstance(request_evidence, dict):
+            continue
+        envelope = request_evidence.get("strategy_input_envelope")
+        digest = request_evidence.get("decision_digest")
+        if not isinstance(envelope, str) or not isinstance(digest, str):
+            continue
+        items.append({
+            "execution_id": row["execution_id"],
+            "idempotency_key": row["idempotency_key"],
+            "mint": row["mint"], "quote_mint": row["quote_mint"],
+            "leg": row["leg"], "status": row["status"],
+            "signature": row["signature"], "decision_digest": digest,
+            "strategy_input_envelope": envelope,
+            "final_evidence": final_evidence,
+        })
+    return web.json_response({
+        "source": "postgresql_reconciled_localnet_execution_journal",
+        "cluster": "localnet", "items": items,
+    })
+
+
+async def internal_strategy_health(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_strategy_health_account")
+    async with request.app[POOL_KEY].acquire() as conn:
+        account = await conn.fetchrow(
+            """SELECT CASE WHEN strategy_health_updated_at IS NULL
+                                  OR strategy_health_updated_at < now()-interval '120 seconds'
+                             THEN 'degraded' ELSE strategy_health_status END AS strategy_health_status,
+                      strategy_health_updated_at,
+                      CASE WHEN strategy_health_updated_at IS NULL
+                                  OR strategy_health_updated_at < now()-interval '120 seconds'
+                             THEN 'strategy_health_monitor_stale' ELSE strategy_health_reason END AS strategy_health_reason,
+                      entries_frozen
+               FROM paper_accounts WHERE account_id=$1""",
+            account_id,
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        report = await conn.fetchrow(
+            """SELECT status,recent_trade_count,baseline_trade_count,
+                      recent_mean_return::text,baseline_mean_return::text,
+                      recent_profit_factor::text,baseline_profit_factor::text,
+                      recent_win_rate::text,recent_mean_profit_score::text,
+                      recent_max_drawdown::text,shadow_5m_count,shadow_5m_mean_return::text,
+                      shadow_15m_count,shadow_15m_mean_return::text,recommended_action,reasons,
+                      (EXTRACT(EPOCH FROM evaluated_at)*1000)::BIGINT AS evaluated_at_ms
+               FROM paper_strategy_health_reports
+               WHERE account_id=$1 ORDER BY evaluated_at DESC,report_id DESC LIMIT 1""",
+            account_id,
+        )
+    return web.json_response({
+        "account_id": str(account_id),
+        "status": account["strategy_health_status"],
+        "entries_frozen": account["entries_frozen"],
+        "updated_at": _json_time(account["strategy_health_updated_at"]),
+        "reason": account["strategy_health_reason"],
+        "report": dict(report) if report else None,
+    })
+
+
+async def internal_paper_trade_scores(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+        offset = int(request.query.get("offset", "0"))
+        limit = int(request.query.get("limit", "500"))
+        if offset < 0 or not 1 <= limit <= 1000:
+            raise ValueError()
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_trade_score_pagination")
+    async with request.app[POOL_KEY].acquire() as conn:
+        account = await conn.fetchval(
+            "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        rows = await conn.fetch(
+            """SELECT position_id,net_pnl_sol::text,entry_notional_sol::text,
+                      net_return_fraction::text,profit_score,grade,scoring_version,
+                      onchain_evidence,(EXTRACT(EPOCH FROM closed_at)*1000)::BIGINT AS closed_at_ms
+               FROM paper_trade_scores WHERE account_id=$1
+               ORDER BY closed_at,position_id OFFSET $2 LIMIT $3""",
+            account_id, offset, limit,
+        )
+        total = await conn.fetchval(
+            "SELECT count(*) FROM paper_trade_scores WHERE account_id=$1", account_id
+        )
+    return web.json_response({
+        "reconciliation": "passed",
+        "source": "postgresql_reconciled_paper_trade_scores",
+        "scoring_version": "profit-score-v1",
+        "offset": offset, "limit": limit, "total": total,
+        "has_more": offset + len(rows) < total,
+        "scores": [{
+            "position_id": row["position_id"],
+            "net_pnl_sol": row["net_pnl_sol"],
+            "entry_notional_sol": row["entry_notional_sol"],
+            "net_return_fraction": row["net_return_fraction"],
+            "profit_score": row["profit_score"],
+            "grade": row["grade"],
+            "scoring_version": row["scoring_version"],
+            "onchain_evidence": row["onchain_evidence"],
+            "closed_at_ms": row["closed_at_ms"],
+        } for row in rows],
+    })
+
+
+async def create_lab_session(request: web.Request) -> web.Response:
+    claims = await authenticate(request, "lab:write")
+    body = await _body(request)
+    mode = body.get("mode")
+    build_version = body.get("build_version", "unknown")
+    if not isinstance(mode, str) or mode not in {"synthetic", "paper_replay", "live_observation"}:
+        raise web.HTTPBadRequest(text="invalid lab mode")
+    if not isinstance(build_version, str) or not 1 <= len(build_version) <= 64:
+        raise web.HTTPBadRequest(text="invalid build_version")
+    if body.get("consented_to_share") is not True:
+        raise web.HTTPForbidden(text="explicit telemetry consent is required")
+    session_id = uuid.uuid4()
+    async with request.app[POOL_KEY].acquire() as conn:
+        await conn.execute(
+            """INSERT INTO lab_sessions
+               (session_id,app_instance_id,started_at,mode,build_version,consented_to_share)
+               VALUES($1,$2,now(),$3,$4,TRUE)""",
+            session_id, claims["sub"], mode, build_version,
+        )
+    return web.json_response({
+        "session_id": str(session_id),
+        "websocket_path": f"/v1/lab/sessions/{session_id}/ws",
+        "consented_to_share": True,
+    }, status=201)
+
+
+async def _owned_lab_session(pool, session_id: uuid.UUID, device_id: str):
+    async with pool.acquire() as conn:
+        return await conn.fetchrow(
+            """SELECT session_id,app_instance_id,consented_to_share,ended_at
+               FROM lab_sessions WHERE session_id=$1""", session_id
+        )
+
+
+
+async def _close_lab_session(pool, session_id: uuid.UUID, device_id: str) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """UPDATE lab_sessions SET ended_at=COALESCE(ended_at,now())
+               WHERE session_id=$1 AND app_instance_id=$2""",
+            session_id, device_id,
+        )
+
+
+async def lab_events_socket(request: web.Request) -> web.StreamResponse:
+    claims = await authenticate(request, "lab:write")
+    try:
+        session_id = uuid.UUID(request.match_info["session_id"])
+    except ValueError:
+        raise web.HTTPBadRequest(text="invalid session_id")
+    session = await _owned_lab_session(request.app[POOL_KEY], session_id, claims["sub"])
+    if (session is None or session["app_instance_id"] != claims["sub"]
+            or not session["consented_to_share"] or session["ended_at"] is not None):
+        raise web.HTTPForbidden(text="session unavailable or consent not active")
+    ws = web.WebSocketResponse(heartbeat=20, max_msg_size=64 * 1024, autoping=True)
+    await ws.prepare(request)
+    try:
+        while not ws.closed:
+            try:
+                message = await asyncio.wait_for(
+                    ws.receive(), timeout=LAB_AUTH_RECHECK_SECONDS
+                )
+            except asyncio.TimeoutError:
+                try:
+                    await authenticate(request, "lab:write")
+                except web.HTTPException:
+                    await ws.send_json({"type": "error", "error": "session_auth_expired"})
+                    await ws.close(code=1008, message=b"session authentication expired")
+                    break
+                continue
+            if message.type in {WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.CLOSING}:
+                break
+            if message.type == WSMsgType.TEXT:
+                try:
+                    try:
+                        await authenticate(request, "lab:write")
+                    except web.HTTPException:
+                        await ws.send_json({"type": "error", "error": "session_auth_expired"})
+                        await ws.close(code=1008, message=b"session authentication expired")
+                        break
+                    raw = json.loads(message.data)
+                    if not isinstance(raw, dict):
+                        raise ValueError("event message must be a JSON object")
+                    event = validate_lab_event(raw)
+                    async with request.app[POOL_KEY].acquire() as conn:
+                        async with conn.transaction():
+                            locked = await conn.fetchrow(
+                                """SELECT ended_at,consented_to_share FROM lab_sessions
+                                   WHERE session_id=$1 FOR UPDATE""", session_id
+                            )
+                            if locked is None or locked["ended_at"] is not None or not locked["consented_to_share"]:
+                                await ws.send_json({"type": "error", "error": "session_closed"})
+                                await ws.close()
+                                break
+                            last_sequence = await conn.fetchval(
+                                "SELECT COALESCE(MAX(sequence_no),-1) FROM lab_events WHERE session_id=$1",
+                                session_id,
+                            )
+                            sequence = event["sequence_no"]
+                            if sequence <= last_sequence:
+                                exists = await conn.fetchval(
+                                    "SELECT EXISTS(SELECT 1 FROM lab_events WHERE session_id=$1 AND sequence_no=$2)",
+                                    session_id, sequence,
+                                )
+                                if exists:
+                                    await ws.send_json({"type": "ack", "sequence_no": sequence, "status": "duplicate"})
+                                    continue
+                                await ws.send_json({"type": "error", "error": "sequence_conflict"})
+                                continue
+                            if sequence != last_sequence + 1:
+                                await ws.send_json({
+                                    "type": "error", "error": "sequence_gap",
+                                    "expected_sequence_no": last_sequence + 1,
+                                })
+                                continue
+                            await conn.execute(
+                                """INSERT INTO lab_events
+                                   (session_id,sequence_no,event_type,occurred_at,scenario,payload)
+                                   VALUES($1,$2,$3,$4,$5,$6::jsonb)""",
+                                session_id, sequence, event["event_type"],
+                                event["occurred_at"], event["scenario"],
+                                json.dumps(event["payload"]),
+                            )
+                            if event["event_type"] == "session_ended":
+                                await conn.execute(
+                                    "UPDATE lab_sessions SET ended_at=now() WHERE session_id=$1",
+                                    session_id,
+                                )
+                    await ws.send_json({"type": "ack", "sequence_no": event["sequence_no"], "status": "stored"})
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    await ws.send_json({"type": "error", "error": str(exc)[:160]})
+            elif message.type == WSMsgType.ERROR:
+                break
+    finally:
+        # The HTTP server may cancel this handler as the peer disconnects. Run
+        # cleanup in its own task and shield it so cancellation cannot interrupt
+        # the database update halfway through.
+        cleanup_task = asyncio.create_task(
+            _close_lab_session(request.app[POOL_KEY], session_id, claims["sub"])
+        )
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            try:
+                await cleanup_task
+            finally:
+                raise
+    return ws
+
+
+
+async def end_lab_session(request: web.Request) -> web.Response:
+    claims = await authenticate(request, "lab:write")
+    try:
+        session_id = uuid.UUID(request.match_info["session_id"])
+    except ValueError:
+        raise web.HTTPBadRequest(text="invalid session_id")
+    async with request.app[POOL_KEY].acquire() as conn:
+        result = await conn.execute(
+            """UPDATE lab_sessions SET ended_at=COALESCE(ended_at,now())
+               WHERE session_id=$1 AND app_instance_id=$2 AND consented_to_share=TRUE""",
+            session_id, claims["sub"],
+        )
+    return web.json_response({"ended": result.endswith(" 1")})
+
+
+async def list_lab_events(request: web.Request) -> web.Response:
+    claims = await authenticate(request, "lab:read")
+    try:
+        session_id = uuid.UUID(request.match_info["session_id"])
+        after = int(request.query.get("after_sequence", "-1"))
+        limit = max(1, min(int(request.query.get("limit", "200")), MAX_LAB_PAGE))
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid session or pagination")
+    async with request.app[POOL_KEY].acquire() as conn:
+        session = await conn.fetchrow(
+            "SELECT app_instance_id,consented_to_share FROM lab_sessions WHERE session_id=$1",
+            session_id,
+        )
+        if session is None or session["app_instance_id"] != claims["sub"] or not session["consented_to_share"]:
+            raise web.HTTPNotFound(text="lab session not found")
+        rows = await conn.fetch(
+            """SELECT sequence_no,event_type,occurred_at,received_at,scenario,payload
+               FROM lab_events WHERE session_id=$1 AND sequence_no>$2
+               ORDER BY sequence_no LIMIT $3""",
+            session_id, after, limit,
+        )
+    return web.json_response({"events": [{
+        "sequence_no": row["sequence_no"], "event_type": row["event_type"],
+        "occurred_at": _json_time(row["occurred_at"]),
+        "received_at": _json_time(row["received_at"]),
+        "scenario": row["scenario"], "payload": (json.loads(row["payload"]) if isinstance(row["payload"], str) else row["payload"]),
+    } for row in rows]})
+
+
+async def internal_devnet_orca_swap(request: web.Request) -> web.Response:
+    """HMAC-authenticated server-only Devnet Orca runner; never callable by Android clients."""
+    body = await _internal_json_body(request)
+    if set(body) != {"request", "unsigned_plan", "confirm_devnet_execution"}:
+        raise web.HTTPBadRequest(text="invalid_devnet_orca_request_shape")
+    if (not isinstance(body["request"], dict)
+            or not isinstance(body["unsigned_plan"], dict)
+            or not isinstance(body["confirm_devnet_execution"], bool)):
+        raise web.HTTPBadRequest(text="invalid_devnet_orca_request_types")
+    if os.getenv("PUMPPILOT_DEVNET_ORCA_RUNNER_ENABLED", "").strip().lower() != "true":
+        raise web.HTTPServiceUnavailable(text="devnet_orca_runner_disabled")
+    if (os.getenv("PUMPPILOT_EXECUTION_CLUSTER", "").strip().lower() != "devnet"
+            or os.getenv("PUMPPILOT_DEVNET_SIGNING_APPROVED", "").strip().lower() != "true"):
+        raise web.HTTPServiceUnavailable(text="devnet_orca_signing_not_approved")
+    rpc_a = os.getenv("PUMPPILOT_DEVNET_RPC_URL_A", "").strip()
+    rpc_b = os.getenv("PUMPPILOT_DEVNET_RPC_URL_B", "").strip()
+    account_id = os.getenv("TURNKEY_PAPER_ACCOUNT_ID", "").strip()
+    if not rpc_a or not rpc_b or not account_id:
+        raise web.HTTPServiceUnavailable(text="devnet_orca_runtime_configuration_missing")
+    from urllib.parse import urlparse
+    parsed_a, parsed_b = urlparse(rpc_a), urlparse(rpc_b)
+    if (parsed_a.scheme != "https" or parsed_b.scheme != "https"
+            or not parsed_a.hostname or not parsed_b.hostname
+            or parsed_a.hostname == parsed_b.hostname):
+        raise web.HTTPServiceUnavailable(text="devnet_orca_two_independent_https_rpcs_required")
+    from .devnet_orca_runner import execute_devnet_orca_swap
+    async with request.app[POOL_KEY].acquire() as conn:
+        result = await execute_devnet_orca_swap(
+            conn,
+            request=body["request"],
+            unsigned_plan=body["unsigned_plan"],
+            expected_account_id=account_id,
+            rpc_a=rpc_a,
+            rpc_b=rpc_b,
+            confirm_devnet_execution=body["confirm_devnet_execution"],
+        )
+    return web.json_response(result)
+
+
+async def internal_devnet_orca_recover(request: web.Request) -> web.Response:
+    """Read-only journal/RPC recovery; it never broadcasts or signs."""
+    body = await _internal_json_body(request)
+    if body:
+        raise web.HTTPBadRequest(text="devnet_orca_recovery_body_must_be_empty")
+    if os.getenv("PUMPPILOT_DEVNET_ORCA_RUNNER_ENABLED", "").strip().lower() != "true":
+        raise web.HTTPServiceUnavailable(text="devnet_orca_runner_disabled")
+    rpc_a = os.getenv("PUMPPILOT_DEVNET_RPC_URL_A", "").strip()
+    rpc_b = os.getenv("PUMPPILOT_DEVNET_RPC_URL_B", "").strip()
+    if not rpc_a or not rpc_b:
+        raise web.HTTPServiceUnavailable(text="devnet_orca_runtime_configuration_missing")
+    from urllib.parse import urlparse
+    parsed_a, parsed_b = urlparse(rpc_a), urlparse(rpc_b)
+    if (parsed_a.scheme != "https" or parsed_b.scheme != "https"
+            or not parsed_a.hostname or not parsed_b.hostname
+            or parsed_a.hostname == parsed_b.hostname):
+        raise web.HTTPServiceUnavailable(text="devnet_orca_two_independent_https_rpcs_required")
+    try:
+        from uuid import UUID
+        execution_id = UUID(request.match_info["execution_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="devnet_orca_execution_id_invalid") from None
+    from .devnet_orca_runner import recover_devnet_orca_execution
+    async with request.app[POOL_KEY].acquire() as conn:
+        result = await recover_devnet_orca_execution(
+            conn, execution_id, rpc_a=rpc_a, rpc_b=rpc_b,
+        )
+    return web.json_response(result)
+
+
+def create_app(
+    pool: asyncpg.Pool, jwt_secret: str, internal_paper_secret: str = "",
+) -> web.Application:
+    if len(jwt_secret.encode("utf-8")) < 32:
+        raise ValueError("PUMPPILOT_JWT_SECRET must contain at least 32 bytes")
+    app = web.Application(client_max_size=64 * 1024)
+    app[POOL_KEY] = pool
+    app[JWT_SECRET_KEY] = jwt_secret
+    app[INTERNAL_PAPER_SECRET_KEY] = internal_paper_secret
+    app[GRAPH_STREAM_SLOTS_KEY] = asyncio.Semaphore(50)
+    app.router.add_get("/health", health)
+    app.router.add_get("/v1/strategy/telemetry", strategy_telemetry)
+    app.router.add_post("/v1/runtime/first-open", runtime_first_open)
+    app.router.add_get("/internal/v1/runtime/calibration", internal_runtime_calibration_status)
+    app.router.add_get("/v1/wallet/turnkey/status", turnkey_wallet_status)
+    app.router.add_post("/v1/assistant/chat", assistant_chat)
+    app.router.add_post("/v1/device/pair", pair_device)
+    app.router.add_post("/v1/device/refresh", refresh_device)
+    app.router.add_post("/v1/device/revoke", revoke_device)
+    app.router.add_get("/v1/graph/cursor", graph_cursor)
+    app.router.add_get("/v1/graph/neighborhood", graph_neighborhood)
+    app.router.add_get("/v1/wallet/balance-ledger", wallet_balance_ledger)
+    app.router.add_get("/v1/wallet/funding-paths", wallet_funding_paths)
+    app.router.add_get("/v1/market/flow", market_flow_observation)
+    app.router.add_get("/internal/v1/market/{mint}/context", internal_market_context)
+    app.router.add_get("/internal/v1/market/{mint}/capital-flows", internal_capital_flows)
+    app.router.add_get("/internal/v1/wallet/{wallet}/capital-rotation", internal_wallet_capital_rotation)
+    app.router.add_get("/internal/v1/market/{mint}/ohlcv", internal_ohlcv_candles)
+    app.router.add_get("/internal/v1/market/{mint}/strategy-input-evidence", internal_strategy_input_evidence)
+    app.router.add_get("/internal/v1/market/{mint}/paper-round-trip-quote", internal_paper_round_trip_quote)
+    app.router.add_get("/internal/v1/market/{mint}/paper-position-exit-quote", internal_paper_position_exit_quote)
+    app.router.add_get("/v1/graph/stream", graph_stream)
+    app.router.add_post("/internal/v1/devnet/orca/swap", internal_devnet_orca_swap)
+    app.router.add_post("/internal/v1/devnet/orca/executions/{execution_id}/recover", internal_devnet_orca_recover)
+    app.router.add_post("/internal/v1/paper/observation", internal_strategy_observation)
+    app.router.add_post("/internal/v1/paper/entry", internal_paper_entry)
+    app.router.add_post("/internal/v1/paper/exit", internal_paper_exit)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/snapshot", internal_paper_account_snapshot)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/edge-history", internal_paper_edge_history)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/trade-scores", internal_paper_trade_scores)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/strategy-health", internal_strategy_health)
+    app.router.add_get("/internal/v1/candidates/queue", internal_candidate_queue)
+    app.router.add_get("/internal/v1/paper/local-executions/reconciled", internal_local_execution_evidence)
+    app.router.add_post("/internal/v1/paper/position-directive", internal_paper_position_directive)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/controller-state", internal_paper_controller_state)
+    app.router.add_post("/internal/v1/paper/controller-state", internal_paper_controller_state_update)
+    app.router.add_post("/internal/v1/paper/freeze", internal_paper_freeze)
+    app.router.add_post("/v1/lab/sessions", create_lab_session)
+    app.router.add_get("/v1/lab/sessions/{session_id}/events", list_lab_events)
+    app.router.add_post("/v1/lab/sessions/{session_id}/end", end_lab_session)
+    app.router.add_get("/v1/lab/sessions/{session_id}/ws", lab_events_socket)
+    return app
+
+
+async def main() -> None:
+    database_url = os.getenv("DATABASE_URL", "").strip()
+    jwt_secret = os.getenv("PUMPPILOT_JWT_SECRET", "")
+    internal_paper_secret = os.getenv("PUMPPILOT_INTERNAL_PAPER_SECRET", "")
+    if not database_url:
+        raise RuntimeError("DATABASE_URL is required")
+    pool = await asyncpg.create_pool(database_url, min_size=2, max_size=12, command_timeout=15)
+    app = create_app(pool, jwt_secret, internal_paper_secret)
+
+    async def close_pool(_app):
+        await pool.close()
+
+    app.on_cleanup.append(close_pool)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    site = web.TCPSite(
+        runner, host=os.getenv("COLLECTOR_API_HOST", "0.0.0.0"),
+        port=int(os.getenv("COLLECTOR_API_PORT", "8080")),
+    )
+    await site.start()
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await runner.cleanup()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+, '')=p.round_trip_id
+               WHERE e.cluster='localnet' AND e.status='reconciled'
+                 AND e.signature IS NOT NULL AND e.reconciled_at IS NOT NULL
+               ORDER BY p.ready_at,e.leg""",
+            account_id, limit,
         )
     items = []
     for row in rows:
