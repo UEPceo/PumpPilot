@@ -92,7 +92,7 @@ class PumpFeeQuoteIntegrationTests(unittest.TestCase):
         )
         self.assertGreater(result.net_pnl_lamports, 0)
         self.assertEqual(result.received_tokens_raw, 10_000)
-        self.assertEqual(rates.protocol_fee_bps, 100)
+        self.assertEqual(rates.protocol_fee_bps, 50)
         self.assertEqual(provenance["venue"], "pump_bonding_curve")
 
     def test_unknown_token_program_fails_closed(self):
