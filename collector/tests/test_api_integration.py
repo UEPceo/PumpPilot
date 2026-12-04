@@ -39,6 +39,32 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.client.close()
         await self.pool.close()
 
+    async def test_internal_strategy_input_evidence_requires_explicit_paper_account(self):
+        path = f"/internal/v1/market/{MINT}/strategy-input-evidence"
+        timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+        nonce = uuid.uuid4().hex
+        signature = internal_request_signature(
+            self.internal_secret, timestamp, nonce, "GET", path, b"",
+        )
+        headers = {
+            "X-PumpPilot-Timestamp": timestamp,
+            "X-PumpPilot-Nonce": nonce,
+            "X-PumpPilot-Signature": signature,
+        }
+        missing = await self.client.get(path, headers=headers)
+        self.assertEqual(missing.status, 400)
+
+        nonce = uuid.uuid4().hex
+        signature = internal_request_signature(
+            self.internal_secret, timestamp, nonce, "GET", path, b"",
+        )
+        headers["X-PumpPilot-Nonce"] = nonce
+        headers["X-PumpPilot-Signature"] = signature
+        absent = await self.client.get(
+            path, params={"account_id": str(uuid.uuid4())}, headers=headers,
+        )
+        self.assertEqual(absent.status, 404)
+
     async def test_internal_local_execution_evidence_pages_pending_roundtrips_and_skips_filled_pairs(self):
         now = datetime.now(timezone.utc)
         async with self.pool.acquire() as conn:
