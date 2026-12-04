@@ -239,6 +239,8 @@ async def execute_devnet_pump_swap(conn, *, request:dict[str,Any], unsigned_plan
         raise ValueError("devnet_pump_journal_evidence_binding_mismatch")
     if unsigned_plan["venue"] not in {"pump", "pumpswap"} or unsigned_plan["leg"] not in {"buy", "sell"}:
         raise ValueError("devnet_pump_venue_or_leg_invalid")
+    if unsigned_plan["quote_mint"] != "So11111111111111111111111111111111111111112":
+        raise ValueError("devnet_pump_quote_mint_not_supported_yet")
     if str(unsigned_plan["amount_raw"]) != str(unsigned_plan["input_amount_raw"]):
         raise ValueError("devnet_pump_input_amount_binding_mismatch")
     if str(unsigned_plan["limit_amount_raw"]) != str(unsigned_plan["minimum_output_raw"]):
@@ -268,7 +270,9 @@ async def execute_devnet_pump_swap(conn, *, request:dict[str,Any], unsigned_plan
           expected_curve_or_pool=unsigned_plan["curve_or_pool"],expected_amount=unsigned_plan["amount_raw"],
           expected_limit_amount=unsigned_plan["limit_amount_raw"],venue=unsigned_plan["venue"],leg=unsigned_plan["leg"],
           expected_pool_base_vault=unsigned_plan.get("pool_base_vault"),
-          expected_pool_quote_vault=unsigned_plan.get("pool_quote_vault"))
+          expected_pool_quote_vault=unsigned_plan.get("pool_quote_vault"),
+          expected_base_token_program=unsigned_plan["base_token_program"],
+          expected_quote_token_program=unsigned_plan["quote_token_program"])
         signed_b64=signed["signed_transaction"]
         signature=verify_signed_transaction_pair(unsigned_plan["unsigned_transaction_base64"],signed_b64,unsigned_plan["wallet"])
         unsigned_hash=_sha(unsigned_plan["unsigned_transaction_base64"]); signed_hash=_sha(signed_b64)
