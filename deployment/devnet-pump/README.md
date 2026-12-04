@@ -13,10 +13,10 @@ This is an opt-in, server-side Devnet-only integration path. It is separate from
 
 The API routes are HMAC-authenticated internal endpoints, not Android/public routes:
 
-- `POST /internal/v1/devnet/pump/swap`
+- `POST /internal/v1/devnet/pump/plan` (compiles an unsigned-only plan; no signing or broadcast)\n- `POST /internal/v1/devnet/pump/swap`
 - `POST /internal/v1/devnet/pump/executions/{execution_id}/recover`
 
-The swap request must include a single exact unsigned Pump/PumpSwap plan, its matching journal request and the boolean `confirm_devnet_execution`. The plan must include the expected account addresses, owners and SHA-256 digests for the mint, curve/pool, global config and fee config. PumpSwap additionally requires both vaults. The runner fetches all listed accounts independently from both RPCs and requires identical bytes, expected owners and a bounded slot spread before Turnkey signing. PumpSwap pool/vault layouts are decoded and bound to the exact mints and pool authority.
+The plan request compiles the pinned instruction from the exact account map, venue, leg, raw amounts and recent blockhash. It returns an unsigned-only plan plus a journal request bound to the same account-evidence manifest. The swap request then includes that plan, its matching journal request and the boolean `confirm_devnet_execution`. The plan must include the expected account addresses, owners and SHA-256 digests for the mint, curve/pool, global config and fee config. PumpSwap additionally requires both vaults. The runner fetches all listed accounts independently from both RPCs and requires identical bytes, expected owners and a bounded slot spread before Turnkey signing. PumpSwap pool/vault layouts are decoded and bound to the exact mints and pool authority.
 
 The runner then validates the unsigned transaction against the pinned Pump/PumpSwap instruction guard, signs through the Devnet-only Turnkey wrapper, verifies the signed message is unchanged, simulates on both RPCs, and only broadcasts after both explicit request confirmation and the server-side approval flag. Preflight is enabled and RPC retries are disabled. An ambiguous send is journaled as unknown and recovery only checks signature status/finality; it never blindly rebroadcasts.
 
