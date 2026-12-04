@@ -313,3 +313,80 @@ mod tests {
         assert_eq!(wrong.validate_against(&value, &sim, &tx), Err(BackendError::ReconciliationMismatch));
     }
 }
+
+
+/// Explicit, Devnet-only operator approval. There is intentionally no Mainnet
+/// variant and no implicit/default constructor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevnetSubmissionPermit {
+    pub operator_approved: bool,
+    pub expected_genesis_hash: String,
+}
+
+impl DevnetSubmissionPermit {
+    pub const DEVNET_GENESIS_HASH: &'static str =
+        "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+
+    pub fn validate(&self, cluster: ExecutionCluster) -> Result<(), BackendError> {
+        if cluster != ExecutionCluster::Devnet
+            || !self.operator_approved
+            || self.expected_genesis_hash != Self::DEVNET_GENESIS_HASH {
+            return Err(BackendError::UnsupportedCluster);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubmissionReceipt {
+    pub cluster: ExecutionCluster,
+    pub message_digest: String,
+    pub signature: String,
+    pub accepted: bool,
+    pub finalized: bool,
+}
+
+/// Submission is a separate capability from quote/build/simulate/reconcile.
+/// A backend must opt into this trait and still require an explicit Devnet permit.
+/// No production Mainnet backend is defined by this contract.
+pub trait DevnetExecutionSubmitBackend: ExecutionBackend {
+    fn submit_devnet(
+        &self,
+        intent: &ExecutionIntent,
+        transaction: &BuiltTransaction,
+        simulation: &SimulationReceipt,
+        permit: &DevnetSubmissionPermit,
+    ) -> Result<SubmissionReceipt, BackendError>;
+
+    fn reconcile_finalized_devnet(
+        &self,
+        intent: &ExecutionIntent,
+        transaction: &BuiltTransaction,
+        signature: &str,
+    ) -> Result<ReconciliationReceipt, BackendError>;
+}
+
+#[cfg(test)]
+mod devnet_submission_permit_tests {
+    use super::*;
+
+    #[test]
+    fn devnet_submission_requires_explicit_approval_and_exact_genesis() {
+        let permit = DevnetSubmissionPermit {
+            operator_approved: false,
+            expected_genesis_hash: DevnetSubmissionPermit::DEVNET_GENESIS_HASH.into(),
+        };
+        assert_eq!(permit.validate(ExecutionCluster::Devnet), Err(BackendError::UnsupportedCluster));
+        let approved = DevnetSubmissionPermit {
+            operator_approved: true,
+            expected_genesis_hash: DevnetSubmissionPermit::DEVNET_GENESIS_HASH.into(),
+        };
+        assert!(approved.validate(ExecutionCluster::Devnet).is_ok());
+        assert_eq!(approved.validate(ExecutionCluster::LocalValidator), Err(BackendError::UnsupportedCluster));
+        let wrong_genesis = DevnetSubmissionPermit {
+            operator_approved: true,
+            expected_genesis_hash: "mainnet".into(),
+        };
+        assert_eq!(wrong_genesis.validate(ExecutionCluster::Devnet), Err(BackendError::UnsupportedCluster));
+    }
+}
