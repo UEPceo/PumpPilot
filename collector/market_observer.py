@@ -285,7 +285,7 @@ async def persist_preselection_observations(pool: asyncpg.Pool, *, limit: int = 
                     """INSERT INTO paper_strategy_observations
                        (observation_id,account_id,mint,action,score,research_mode,
                         stages_passed,stages_total,reasons,evidence,engine_version,observed_at_ms)
-                       VALUES($1,$2,$3,'Watch',$4,TRUE,0,7,$5::jsonb,$6::jsonb,
+                       VALUES($1,$2,$3,'Watch',$4,FALSE,0,7,$5::jsonb,$6::jsonb,
                               'collector-bootstrap-v1',$7)
                        ON CONFLICT(account_id,observation_id) DO NOTHING""",
                     observation_id, account_id, row["mint"], int(row["preselection_score"]),
@@ -295,7 +295,7 @@ async def persist_preselection_observations(pool: asyncpg.Pool, *, limit: int = 
                     """INSERT INTO paper_decisions
                        (decision_id,account_id,mint,action,score,research_mode,
                         stages_passed,stages_total,reasons,evidence,engine_version,observed_at)
-                       VALUES(md5($1)::uuid,$2,$3,'Watch',$4,TRUE,0,7,$5::jsonb,$6::jsonb,
+                       VALUES(md5($1)::uuid,$2,$3,'Watch',$4,FALSE,0,7,$5::jsonb,$6::jsonb,
                               'collector-bootstrap-v1',to_timestamp($7/1000.0))
                        ON CONFLICT(decision_id) DO NOTHING""",
                     observation_id, account_id, row["mint"], int(row["preselection_score"]),
