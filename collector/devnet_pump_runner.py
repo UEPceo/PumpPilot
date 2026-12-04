@@ -251,6 +251,68 @@ async def _broadcast_pump(session,rpc_a,rpc_b,signed_b64,signature,*,wallet,simu
     if returned != signature: raise DevnetOrcaExecutionError("devnet_pump_signature_mismatch")
     return {"status":"broadcast_accepted","signature":signature,"broadcasted_now":True}
 
+def build_unsigned_devnet_pump_plan(*, request: dict[str, Any], accounts: dict[str, str],
+                                         account_evidence: dict[str, Any], venue: str, leg: str,
+                                         recent_blockhash: str) -> dict[str, Any]:
+    """Compile one exact unsigned Pump/PumpSwap transaction; never signs or simulates."""
+    from .pump_instruction_builder import build_unsigned_swap_transaction
+    if not isinstance(request, dict) or request.get("cluster") != "devnet":
+        raise ValueError("devnet_pump_plan_request_must_be_devnet")
+    if venue not in {"pump", "pumpswap"} or leg not in {"buy", "sell"}:
+        raise ValueError("devnet_pump_venue_or_leg_invalid")
+    if not isinstance(accounts, dict) or not isinstance(account_evidence, dict):
+        raise ValueError("devnet_pump_plan_account_map_invalid")
+    wallet = accounts.get("user")
+    mint = accounts.get("base_mint")
+    quote_mint = accounts.get("quote_mint")
+    curve_or_pool = accounts.get("bonding_curve") if venue == "pump" else accounts.get("pool")
+    if (wallet != request.get("wallet") or curve_or_pool != request.get("pool")
+        or mint is None or quote_mint is None
+        or quote_mint != "So11111111111111111111111111111111111111112"):
+        raise ValueError("devnet_pump_plan_request_account_binding_mismatch")
+    if (accounts.get("base_token_program") is None or accounts.get("quote_token_program") is None):
+        raise ValueError("devnet_pump_plan_token_program_missing")
+    input_amount = int(request.get("input_amount_raw", 0))
+    minimum_output = int(request.get("minimum_output_raw", 0))
+    if input_amount <= 0 or minimum_output <= 0:
+        raise ValueError("devnet_pump_plan_amount_invalid")
+    if leg == "buy":
+        if request.get("input_mint") != quote_mint or request.get("output_mint") != mint:
+            raise ValueError("devnet_pump_buy_mint_direction_invalid")
+        amount_raw, limit_amount_raw = minimum_output, input_amount
+    else:
+        if request.get("input_mint") != mint or request.get("output_mint") != quote_mint:
+            raise ValueError("devnet_pump_sell_mint_direction_invalid")
+        amount_raw, limit_amount_raw = input_amount, minimum_output
+    unsigned_b64 = build_unsigned_swap_transaction(
+        venue=venue, leg=leg, accounts=accounts,
+        amount_raw=amount_raw, limit_amount_raw=limit_amount_raw,
+        recent_blockhash=recent_blockhash,
+    )
+    plan = {
+        "status": "unsigned_devnet_plan", "cluster": "devnet",
+        "signed": False, "simulated": False, "broadcast": False,
+        "execution_ready": False, "paper_fill_created": False,
+        "unsigned_transaction_base64": unsigned_b64,
+        "wallet": wallet, "mint": mint, "quote_mint": quote_mint,
+        "curve_or_pool": curve_or_pool, "venue": venue, "leg": leg,
+        "amount_raw": str(amount_raw), "limit_amount_raw": str(limit_amount_raw),
+        "input_mint": request["input_mint"], "output_mint": request["output_mint"],
+        "input_amount_raw": str(input_amount), "minimum_output_raw": str(minimum_output),
+        "base_token_program": accounts["base_token_program"],
+        "quote_token_program": accounts["quote_token_program"],
+        "pool_base_vault": accounts.get("pool_base_token_account"),
+        "pool_quote_vault": accounts.get("pool_quote_token_account"),
+        "account_evidence": account_evidence,
+    }
+    _account_evidence_entries(plan)
+    bound_request = dict(request)
+    request_evidence = dict(request.get("request_evidence") or {})
+    request_evidence.update({"venue": venue, "leg": leg, "account_evidence": account_evidence})
+    bound_request["request_evidence"] = request_evidence
+    return {"request": bound_request, "unsigned_plan": plan}
+
+
 async def execute_devnet_pump_swap(conn, *, request:dict[str,Any], unsigned_plan:dict[str,Any],
     expected_account_id:str, rpc_a:str, rpc_b:str, confirm_devnet_execution:bool=False) -> dict[str,Any]:
     required={"status","cluster","signed","simulated","broadcast","execution_ready","paper_fill_created",
