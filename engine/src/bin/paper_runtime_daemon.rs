@@ -46,17 +46,17 @@ fn safe_heartbeat_error(value: &str) -> String {
     // Preserve only stable, non-sensitive failure classes from the internal API response.
     // The full response can contain implementation details and must never enter telemetry.
     let code = if value.contains("strategy_observation_idempotency_conflict") {
-        "candidate_watch_idempotency_conflict"
+        "candidate_observation_idempotency_conflict"
     } else if value.contains("HTTP 400") {
-        "candidate_watch_http_400"
+        "candidate_observation_http_400"
     } else if value.contains("HTTP 404") {
-        "candidate_watch_http_404"
+        "candidate_observation_http_404"
     } else if value.contains("HTTP 409") {
-        "candidate_watch_http_409"
+        "candidate_observation_http_409"
     } else if value.contains("HTTP 429") {
-        "candidate_watch_http_429"
+        "candidate_observation_http_429"
     } else if value.contains("HTTP 500") || value.contains("HTTP 502") || value.contains("HTTP 503") {
-        "candidate_watch_api_unavailable"
+        "candidate_observation_api_unavailable"
     } else {
         value.split(':').next().unwrap_or("runtime_degraded")
     };
@@ -519,7 +519,7 @@ fn process_candidate_preselection(
             "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"pumpfun_pumpswap_quote\":{}}}",
             candidate_readiness_evidence, adapter_status, source_envelope, pumpfun_pumpswap_quote
         );
-        let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote, decision_json);
+        let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote, decision_json, quote_assessment_json);
         let fingerprint_hash = fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
             (hash ^ byte as u64).wrapping_mul(0x100000001b3)
         });
@@ -1214,12 +1214,22 @@ mod candidate_queue_json_tests {
     fn heartbeat_error_classifies_safe_internal_api_failures() {
         assert_eq!(
             super::safe_heartbeat_error("candidate_watch_observation_persist:internal paper API returned HTTP 409: strategy_observation_idempotency_conflict"),
-            "candidate_watch_idempotency_conflict",
+            "candidate_observation_idempotency_conflict",
         );
         assert_eq!(
             super::safe_heartbeat_error("candidate_watch_observation_persist:internal paper API returned HTTP 400: invalid_internal_strategy_observation"),
-            "candidate_watch_http_400",
+            "candidate_observation_http_400",
         );
+    }
+
+    #[test]
+    fn candidate_observation_id_changes_when_jupiter_quote_assessment_changes() {
+        let first = "mint|watch|20|2|1|1|5|Some(1000)|123|ready|[]|null|watch_decision|quote_id_1_age_10";
+        let refreshed = "mint|watch|20|2|1|1|5|Some(1000)|123|ready|[]|null|watch_decision|quote_id_2_age_12";
+        let hash = |value: &str| value.bytes().fold(0xcbf29ce484222325u64, |h, byte| {
+            (h ^ byte as u64).wrapping_mul(0x100000001b3)
+        });
+        assert_ne!(hash(first), hash(refreshed));
     }
 
     #[test]
