@@ -2989,6 +2989,17 @@ async def internal_local_execution_evidence(request: web.Request) -> web.Respons
                  ON regexp_replace(e.idempotency_key, ':(buy|sell)$', '')=p.round_trip_id
                WHERE e.cluster='localnet' AND e.status='reconciled'
                  AND e.request_evidence->>'paper_account_id'=$1
+                 AND NOT (
+                   EXISTS (SELECT 1 FROM paper_order_requests b
+                           WHERE b.account_id=$1::uuid
+                             AND b.idempotency_key=p.round_trip_id || ':buy'
+                             AND b.status='filled')
+                   AND
+                   EXISTS (SELECT 1 FROM paper_order_requests x
+                           WHERE x.account_id=$1::uuid
+                             AND x.idempotency_key=p.round_trip_id || ':sell'
+                             AND x.status='filled')
+                 )
                ORDER BY p.reconciled_at,e.leg""",
             str(account_id), limit,
         )
