@@ -4,6 +4,7 @@ import os
 import secrets
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 import uuid
 from datetime import datetime, timezone
@@ -15,6 +16,8 @@ from collector import migrate
 from collector.api import create_app
 from collector.auth import hash_secret, internal_request_signature
 from collector.worker import persist_decoded_event
+from collector.pumpswap_quotes import persist_pumpswap_quote, quote_pumpswap_round_trip
+from collector.pumpfun_net_quote import PumpFeeRates
 
 
 DATABASE_URL = os.getenv("DATABASE_URL")
@@ -39,6 +42,87 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.client.close()
         await self.pool.close()
+
+    async def test_candidate_queue_carries_fee_aware_pump_and_pumpswap_quotes(self):
+        now = datetime.now(timezone.utc)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO token_launches
+                   (mint,creator,created_slot,created_at,program_id,decoder_version,completeness)
+                   VALUES($1,$2,100,$3,$4,'integration-test','complete')
+                   ON CONFLICT(mint) DO NOTHING""",
+                MINT, WALLET, now, PROGRAM,
+            )
+            await conn.execute(
+                """INSERT INTO paper_candidate_queue
+                   (mint,last_seen_at,candidate_state,preselection_score,missing_evidence,readiness_evidence)
+                   VALUES($1,$2,'awaiting_evidence',70,'[]'::jsonb,'{}'::jsonb)
+                   ON CONFLICT(mint) DO UPDATE SET last_seen_at=EXCLUDED.last_seen_at""",
+                MINT, now,
+            )
+            await conn.execute(
+                """INSERT INTO pumpfun_curve_quotes
+                   (mint,curve_address,slot,virtual_token_reserves,virtual_quote_reserves,
+                    real_token_reserves,real_quote_reserves,token_total_supply,curve_complete,
+                    creator,quote_size_lamports,buy_tokens_raw_gross,sell_quote_lamports_gross,
+                    buy_impact_pct_gross,sell_impact_pct_gross,round_trip_gross_return_pct,
+                    provider_quorum,fee_schedule_complete,execution_ready,net_quote_payload)
+                   VALUES($1,$2,101,1000000,1000000,1000000,1000000,10000000,FALSE,
+                          $3,100000000,900000,95000000,0.5,0.6,-1.0,TRUE,TRUE,FALSE,
+                          '{"net_pnl_lamports":"-5000000","costs_complete":false}'::jsonb)""",
+                MINT, "33333333333333333333333333333333", WALLET,
+            )
+            await conn.execute(
+                """INSERT INTO pumpfun_pumpswap_quotes
+                   (mint,pool_address,slot,quote_input_raw,quote_payload,fee_provenance)
+                   VALUES($1,$2,102,100000000,
+                          '{"trading_net_pnl_raw":"-4000000","costs_complete":false}'::jsonb,
+                          '{"source_slots":{"pool":{"provider_a":101,"provider_b":102}}}'::jsonb)""",
+                MINT, "44444444444444444444444444444444",
+            )
+        path = "/internal/v1/candidates/queue"
+        timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+        nonce = uuid.uuid4().hex
+        signature = internal_request_signature(
+            self.internal_secret, timestamp, nonce, "GET", path, b"",
+        )
+        response = await self.client.get(path, headers={
+            "X-PumpPilot-Timestamp": timestamp,
+            "X-PumpPilot-Nonce": nonce,
+            "X-PumpPilot-Signature": signature,
+        })
+        self.assertEqual(response.status, 200)
+        body = await response.json()
+        candidate = next(item for item in body["candidates"] if item["mint"] == MINT)
+        self.assertEqual(candidate["pumpfun_curve_quote"]["net_quote"]["net_pnl_lamports"], "-5000000")
+        self.assertEqual(candidate["pumpfun_pumpswap_quote"]["quote"]["trading_net_pnl_raw"], "-4000000")
+        self.assertFalse(candidate["pumpfun_pumpswap_quote"]["execution_ready"])
+        self.assertFalse(candidate["entry_authorized"])
+
+    async def test_devnet_pump_plan_route_is_disabled_by_default(self):
+        path = "/internal/v1/devnet/pump/plan"
+        body = json.dumps({
+            "venue": "pump", "leg": "buy", "accounts": {"user": WALLET},
+            "mint": MINT, "quote_mint": "So11111111111111111111111111111111111111112",
+            "market_address": "33333333333333333333333333333333",
+            "instruction_amount_raw": 100, "instruction_limit_raw": 1000,
+            "recent_blockhash": "11111111111111111111111111111111",
+        }, separators=(",", ":")).encode()
+        timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+        nonce = uuid.uuid4().hex
+        signature = internal_request_signature(
+            self.internal_secret, timestamp, nonce, "POST", path, body,
+        )
+        with patch.dict(os.environ, {"PUMPPILOT_DEVNET_PUMP_RUNNER_ENABLED": "false"}):
+            response = await self.client.post(path, data=body, headers={
+                "Content-Type": "application/json",
+                "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce,
+                "X-PumpPilot-Signature": signature,
+            })
+        self.assertEqual(response.status, 503)
+        self.assertEqual(await response.text(), "devnet_pump_runner_disabled")
+
 
     async def test_internal_strategy_input_evidence_requires_explicit_paper_account(self):
         path = f"/internal/v1/market/{MINT}/strategy-input-evidence"
@@ -745,6 +829,62 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(after_revoke.status, 401)
 
+
+    async def test_pumpswap_quote_persists_and_is_exposed_on_graph(self):
+        pool_address = "33333333333333333333333333333333"
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO token_launches
+                   (mint,creator,created_slot,program_id,decoder_version,completeness)
+                   VALUES($1,$2,100,$3,'pumpswap-integration-test','complete')
+                   ON CONFLICT(mint) DO NOTHING""",
+                MINT, WALLET, PROGRAM,
+            )
+        snapshot = SimpleNamespace(
+            mint=MINT, pool_address=pool_address, slot=101,
+            provider_a_slot=100, provider_b_slot=101,
+            pool=SimpleNamespace(index=0),
+            base_vault=SimpleNamespace(amount_raw=1_000_000),
+            quote_vault=SimpleNamespace(amount_raw=10_000_000),
+            base_mint_owner="Tokenkeg",
+            base_mint_supply_raw=1_000_000_000, base_mint_decimals=6,
+            base_transfer_fee=None, fee_rates=PumpFeeRates(100, 50, 30),
+            fee_config_digest="a"*64, global_config_digest="b"*64,
+            pool_digest="c"*64, base_vault_digest="d"*64,
+            quote_vault_digest="e"*64, mint_digest="f"*64,
+            fee_epoch=20,
+            source_slots={"pool": {"provider_a": 100, "provider_b": 101}},
+        )
+        quote = quote_pumpswap_round_trip(
+            snapshot, 1_000_000,
+            buy_network_fee_raw=0, sell_network_fee_raw=0,
+            buy_priority_fee_raw=0, sell_priority_fee_raw=0,
+            buy_jito_tip_raw=0, sell_jito_tip_raw=0,
+            buy_rent_raw=0, sell_rent_raw=0,
+        )
+        async with self.pool.acquire() as conn:
+            quote_id = await persist_pumpswap_quote(conn, snapshot, quote)
+            stored = await conn.fetchrow(
+                "SELECT quote_payload,fee_provenance FROM pumpfun_pumpswap_quotes WHERE quote_id=$1",
+                quote_id,
+            )
+            self.assertIsNotNone(stored)
+            self.assertIsNotNone(await conn.fetchrow(
+                "SELECT id FROM wallet_graph_edges WHERE from_entity_id=$1 AND to_entity_id=$2 AND relation='trades_in'",
+                MINT, pool_address,
+            ))
+        _, paired = await self.pair_device()
+        response = await self.client.get(
+            "/v1/graph/neighborhood?entity_id=" + MINT,
+            headers={"Authorization": "Bearer " + paired["access_token"]},
+        )
+        self.assertEqual(response.status, 200)
+        graph = await response.json()
+        self.assertTrue(any(
+            edge["pumpswap_quote"] is not None
+            and edge["pumpswap_quote"]["pool_address"] == pool_address
+            for edge in graph["edges"]
+        ))
 
 if __name__ == "__main__":
     unittest.main()
