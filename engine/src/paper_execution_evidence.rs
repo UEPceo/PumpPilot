@@ -332,6 +332,26 @@ mod tests {
     }
 
     #[test]
+    fn converts_validated_round_trip_into_paper_units_without_mixing_fee_units() {
+        let mut buy_report = report(ExecutionLeg::Buy);
+        let mut sell_report = report(ExecutionLeg::Sell);
+        buy_report.transfer_fee_raw = 10;
+        sell_report.transfer_fee_raw = 20;
+        let round_trip = ValidatedRoundTrip::validate(
+            buy_report.validate().unwrap(),
+            sell_report.validate().unwrap(),
+        ).unwrap();
+        let amounts = round_trip.paper_amounts().unwrap();
+        assert!((amounts.buy_input_sol - 0.005).abs() < 1e-12);
+        assert!((amounts.buy_fees_sol - 0.000006).abs() < 1e-12);
+        assert!((amounts.bought_token_quantity - 0.123456).abs() < 1e-12);
+        assert!((amounts.sell_proceeds_sol - 0.0049).abs() < 1e-12);
+        assert!((amounts.sell_fees_sol - 0.000006).abs() < 1e-12);
+        assert!((amounts.sold_token_quantity - 0.123456).abs() < 1e-12);
+        assert!((amounts.net_pnl_sol + 0.000112).abs() < 1e-12);
+    }
+
+    #[test]
     fn rejects_fee_overflow() {
         let mut r = report(ExecutionLeg::Buy);
         r.network_fees_lamports = u64::MAX;
