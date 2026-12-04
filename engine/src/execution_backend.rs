@@ -364,6 +364,12 @@ pub trait DevnetExecutionSubmitBackend: ExecutionBackend {
         transaction: &BuiltTransaction,
         signature: &str,
     ) -> Result<ReconciliationReceipt, BackendError>;
+}
+
+#[cfg(test)]
+mod devnet_submission_permit_tests {
+    use super::*;
+
     #[test]
     fn devnet_submission_requires_explicit_approval_and_exact_genesis() {
         let permit = DevnetSubmissionPermit {
@@ -383,5 +389,4 @@ pub trait DevnetExecutionSubmitBackend: ExecutionBackend {
         };
         assert_eq!(wrong_genesis.validate(ExecutionCluster::Devnet), Err(BackendError::UnsupportedCluster));
     }
-
 }
