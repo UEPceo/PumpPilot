@@ -213,7 +213,9 @@ impl ValidatedRoundTrip {
         if buy.leg() != ExecutionLeg::Buy || sell.leg() != ExecutionLeg::Sell
             || buy.report.mint != sell.report.mint
             || sell.input_amount_raw() != buy.output_amount_raw()
-            || buy.report.token_decimals != sell.report.token_decimals {
+            || buy.report.token_decimals != sell.report.token_decimals
+            || buy.report.quote_mint != sell.report.quote_mint
+            || buy.report.quote_decimals != sell.report.quote_decimals {
             return Err(EvidenceError::AccountDeltaNotVerified);
         }
         if buy.report.origin != sell.report.origin {
