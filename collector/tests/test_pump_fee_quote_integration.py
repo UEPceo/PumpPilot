@@ -109,6 +109,7 @@ class PumpFeeQuoteIntegrationTests(unittest.TestCase):
             build_bonding_curve_fee_schedule_for_state(
                 curve_state=self.curve, global_evidence=self.global_ev,
                 fee_config_evidence=old, mint_owner=SPL_TOKEN,
+                token_2022_evidence=self.mint_ev,
             )
 
     def test_empty_tier_schedule_fails_closed(self):
