@@ -81,6 +81,13 @@ class PaperQuoteContractTests(unittest.TestCase):
                 now=datetime(2026, 12, 3, 12, 0, 5, tzinfo=timezone.utc),
             )
 
+    def test_large_negative_price_impact_is_rejected(self):
+        payload = self.observation()
+        payload["buy"]["price_impact_pct"] = "-2.5"
+        result = self.assess(payload)
+        self.assertIn("route_impact_exceeds_limit", result.reasons)
+        self.assertLess(result.stressed_net_return_pct, Decimal("0"))
+
     def test_missing_fee_or_transfer_tax_keeps_gate_closed(self):
         payload = self.observation()
         payload["buy"]["rent_fee_lamports"] = None
