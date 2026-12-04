@@ -97,6 +97,14 @@ class LocalExecutionJournalIntegrationTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 await transition_execution(conn, self.execution_id, "unknown", "broadcast")
 
+    async def test_prebroadcast_state_is_recoverable_without_rpc(self):
+        async with self.pool.acquire() as conn:
+            await reserve_execution(conn, self.request)
+            rows = await load_recoverable_executions(conn)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["status"], "planned")
+            self.assertEqual(rows[0]["recovery_action"], "safe_to_abandon_without_rpc")
+
 
 if __name__ == "__main__":
     unittest.main()
