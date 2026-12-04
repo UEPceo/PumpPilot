@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS devnet_pump_executions (
   )),
   unsigned_transaction_sha256 TEXT CHECK (unsigned_transaction_sha256 IS NULL OR length(unsigned_transaction_sha256)=64),
   signed_transaction_sha256 TEXT CHECK (signed_transaction_sha256 IS NULL OR length(signed_transaction_sha256)=64),
+  signed_transaction_base64 TEXT,
   signature TEXT UNIQUE,
   request_evidence JSONB NOT NULL DEFAULT '{}'::jsonb,
   final_evidence JSONB NOT NULL DEFAULT '{}'::jsonb,
