@@ -191,6 +191,14 @@ fn is_json_object(value: &str) -> bool {
     crate::paper_snapshot::json_object_is_valid(value)
 }
 
+fn p0_failpoint_after_buy_commit_enabled(
+    origin: crate::paper_execution_evidence::SimulationOrigin,
+    setting: Option<&str>,
+) -> bool {
+    origin == crate::paper_execution_evidence::SimulationOrigin::LocalValidatorConfirmedExecution
+        && setting == Some("1")
+}
+
 fn escape_evidence_json(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -512,8 +520,10 @@ impl PaperBook {
         // Controlled failure injection for the localnet acceptance script.
         // This is inert for every other execution origin and is never enabled
         // by the normal Compose PAPER runtime.
-        if buy_report.origin == crate::paper_execution_evidence::SimulationOrigin::LocalValidatorConfirmedExecution
-            && std::env::var("PAPER_P0_TEST_FAIL_AFTER_BUY_COMMIT").as_deref() == Ok("1") {
+        if p0_failpoint_after_buy_commit_enabled(
+            buy_report.origin,
+            std::env::var("PAPER_P0_TEST_FAIL_AFTER_BUY_COMMIT").ok().as_deref(),
+        ) {
             return Err("paper_p0_test_failpoint_after_buy_commit".into());
         }
 
@@ -1190,6 +1200,19 @@ pub fn run_lab_smoke() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p0_buy_commit_failpoint_is_localnet_origin_only() {
+        use crate::paper_execution_evidence::SimulationOrigin;
+        assert!(p0_failpoint_after_buy_commit_enabled(
+            SimulationOrigin::LocalValidatorConfirmedExecution, Some("1")));
+        assert!(!p0_failpoint_after_buy_commit_enabled(
+            SimulationOrigin::LocalDeterministicValidator, Some("1")));
+        assert!(!p0_failpoint_after_buy_commit_enabled(
+            SimulationOrigin::LocalValidatorConfirmedExecution, Some("0")));
+        assert!(!p0_failpoint_after_buy_commit_enabled(
+            SimulationOrigin::LocalValidatorConfirmedExecution, None));
+    }
     use crate::adaptive::{AdaptiveDecision, MarketRegime, PositionAction};
     use crate::strategy::{EntryAction, StrategyDecision};
     fn decision()->StrategyDecision {
