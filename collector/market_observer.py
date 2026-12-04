@@ -187,13 +187,130 @@ async def mark_batch_error(pool: asyncpg.Pool, mints: list[str], error: str) -> 
             )
 
 
+async def persist_preselection_observations(pool: asyncpg.Pool, *, limit: int = 200) -> int:
+    """Persist real candidate/market snapshots as explicitly non-executable WATCH observations."""
+    if not 1 <= limit <= 1000:
+        raise ValueError("preselection_observation_limit_out_of_range")
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984211)
+            account_id = await conn.fetchval(
+                """SELECT account_id FROM paper_accounts
+                   WHERE account_mode='research'
+                   ORDER BY created_at,account_id LIMIT 1"""
+            )
+            if account_id is None:
+                LOG.warning("strategy observation bootstrap skipped: no research account")
+                return 0
+            rows = await conn.fetch(
+                """SELECT c.mint,c.candidate_state,c.preselection_score,
+                          c.dual_provider_flow_events,c.unique_buyers_5m,
+                          c.unique_sellers_5m,c.candles_1m_count,c.market_data_age_ms,
+                          c.missing_evidence,c.readiness_evidence,
+                          s.snapshot_id,s.pair_address,s.price_usd,s.liquidity_usd,
+                          s.volume_m5_usd,s.buys_m5,s.sells_m5,s.observed_at
+                   FROM paper_candidate_queue c
+                   JOIN LATERAL (
+                     SELECT snapshot_id,pair_address,price_usd,liquidity_usd,
+                            volume_m5_usd,buys_m5,sells_m5,observed_at
+                     FROM collector_market_snapshots
+                     WHERE token_mint=c.mint AND target_is_base=TRUE
+                       AND price_usd>0 AND liquidity_usd>0
+                     ORDER BY observed_at DESC,snapshot_id DESC LIMIT 1
+                   ) s ON TRUE
+                   WHERE c.candidate_state IN ('awaiting_evidence','awaiting_engine_input','blocked')
+                     AND NOT EXISTS (
+                       SELECT 1 FROM paper_strategy_observations o
+                       WHERE o.account_id=$1 AND o.mint=c.mint
+                         AND o.evidence->>'bootstrap_snapshot_id'=s.snapshot_id::text
+                     )
+                   ORDER BY c.preselection_score DESC,s.observed_at DESC
+                   LIMIT $2""",
+                account_id, limit,
+            )
+            inserted = 0
+            for row in rows:
+                observed_at_ms = int(row["observed_at"].timestamp() * 1000)
+                snapshot_id = int(row["snapshot_id"])
+                observation_id = "bootstrap-" + __import__("hashlib").sha256(
+                    f"{account_id}:{row['mint']}:{snapshot_id}".encode()
+                ).hexdigest()[:48]
+                missing = row["missing_evidence"]
+                readiness = row["readiness_evidence"]
+                if isinstance(missing, str):
+                    missing = json.loads(missing)
+                if isinstance(readiness, str):
+                    readiness = json.loads(readiness)
+                evidence = {
+                    "source": "collector_preselection_bootstrap",
+                    "bootstrap_snapshot_id": str(snapshot_id),
+                    "bootstrap_only": True,
+                    "engine_evaluated": False,
+                    "strategy_input_ready": False,
+                    "entry_authorized": False,
+                    "candidate_state": row["candidate_state"],
+                    "preselection_score": int(row["preselection_score"]),
+                    "dual_provider_flow_events": int(row["dual_provider_flow_events"]),
+                    "unique_buyers_5m": int(row["unique_buyers_5m"]),
+                    "unique_sellers_5m": int(row["unique_sellers_5m"]),
+                    "candles_1m_count": int(row["candles_1m_count"]),
+                    "market_data_age_ms": row["market_data_age_ms"],
+                    "readiness_evidence": readiness,
+                    "missing_evidence": missing,
+                    "market_snapshot": {
+                        "snapshot_id": snapshot_id,
+                        "pair_address": row["pair_address"],
+                        "price_usd": str(row["price_usd"]),
+                        "liquidity_usd": str(row["liquidity_usd"]),
+                        "volume_m5_usd": str(row["volume_m5_usd"]) if row["volume_m5_usd"] is not None else None,
+                        "buys_m5": row["buys_m5"],
+                        "sells_m5": row["sells_m5"],
+                        "observed_at": row["observed_at"].isoformat(),
+                    },
+                }
+                reasons = ["collector_preselection_only", "rust_strategy_evaluation_pending"]
+                await conn.execute(
+                    """INSERT INTO paper_strategy_observations
+                       (observation_id,account_id,mint,action,score,research_mode,
+                        stages_passed,stages_total,reasons,evidence,engine_version,observed_at_ms)
+                       VALUES($1,$2,$3,'Watch',$4,TRUE,0,7,$5::jsonb,$6::jsonb,
+                              'collector-bootstrap-v1',$7)
+                       ON CONFLICT(account_id,observation_id) DO NOTHING""",
+                    observation_id, account_id, row["mint"], int(row["preselection_score"]),
+                    json.dumps(reasons), json.dumps(evidence), observed_at_ms,
+                )
+                await conn.execute(
+                    """INSERT INTO paper_decisions
+                       (decision_id,account_id,mint,action,score,research_mode,
+                        stages_passed,stages_total,reasons,evidence,engine_version,observed_at)
+                       VALUES(md5($1)::uuid,$2,$3,'Watch',$4,TRUE,0,7,$5::jsonb,$6::jsonb,
+                              'collector-bootstrap-v1',to_timestamp($7/1000.0))
+                       ON CONFLICT(decision_id) DO NOTHING""",
+                    observation_id, account_id, row["mint"], int(row["preselection_score"]),
+                    json.dumps(reasons), json.dumps(evidence), observed_at_ms,
+                )
+                inserted += 1
+            return inserted
+
+
+async def ensure_learning_calibration_session(pool: asyncpg.Pool) -> None:
+    """Start the temporary learning/calibration window when collector starts."""
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """INSERT INTO runtime_learning_calibration(id,started_at)
+               VALUES(1,now()) ON CONFLICT(id) DO NOTHING"""
+        )
+
+
 async def run_with_pool(pool: asyncpg.Pool) -> None:
     """Run market snapshots and OHLCV ingestion using the collector's shared DB pool."""
     timeout = aiohttp.ClientTimeout(total=8)
     connector = aiohttp.TCPConnector(limit=4, ttl_dns_cache=300)
     ohlcv_task = None
     try:
+        await ensure_learning_calibration_session(pool)
         next_shadow_label_at = 0.0
+        next_preselection_at = 0.0
         async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
             ohlcv_task = await start_ohlcv_task(pool, session)
             while True:
@@ -210,6 +327,16 @@ async def run_with_pool(pool: asyncpg.Pool) -> None:
                         await mark_batch_error(pool, mints, type(exc).__name__)
                         LOG.warning("market snapshot batch failed type=%s", type(exc).__name__)
                 loop_now = asyncio.get_running_loop().time()
+                if loop_now >= next_preselection_at:
+                    try:
+                        observed = await persist_preselection_observations(pool)
+                        if observed:
+                            LOG.info("strategy preselection observations persisted=%d", observed)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        LOG.warning("strategy preselection observer failed type=%s", type(exc).__name__)
+                    next_preselection_at = loop_now + max(30, SHADOW_LABEL_INTERVAL_SECONDS)
                 if loop_now >= next_shadow_label_at:
                     try:
                         labelled = await label_matured_observations(pool)
