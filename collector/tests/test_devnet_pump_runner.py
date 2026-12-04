@@ -10,6 +10,7 @@ from collector.devnet_pump_journal import validate_execution_request, validate_s
 from collector.devnet_pump_runner import (
     _account_evidence_entries, execute_devnet_pump_swap,
     verify_pump_devnet_accounts_on_two_rpcs, _require_pump_broadcast_approval,
+    validate_devnet_pump_submission_receipt,
     recover_devnet_pump_execution,
 )
 
@@ -212,3 +213,32 @@ class DevnetPumpBroadcastGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["rebroadcasted"])
 
 
+
+
+
+class DevnetPumpTypedReceiptConformanceTests(unittest.TestCase):
+    def setUp(self):
+        self.digest="a"*64
+        self.signature="1"*64
+        self.simulation={"signature":self.signature,"signature_verified":True,
+                         "rpc_a":{"slot":100},"rpc_b":{"slot":101}}
+        self.receipt={"cluster":"devnet","message_digest":self.digest,
+                      "signature":self.signature,"accepted":True,"finalized":False}
+
+    def test_receipt_conforms_to_devnet_submission_contract(self):
+        validate_devnet_pump_submission_receipt(self.receipt,expected_message_digest=self.digest,
+            expected_signature=self.signature,simulation=self.simulation)
+
+    def test_rejects_digest_mismatch_and_premature_finality(self):
+        from collector.devnet_orca_execution import DevnetOrcaExecutionError
+        for receipt in (dict(self.receipt,message_digest="b"*64),dict(self.receipt,finalized=True)):
+            with self.assertRaises(DevnetOrcaExecutionError):
+                validate_devnet_pump_submission_receipt(receipt,expected_message_digest=self.digest,
+                    expected_signature=self.signature,simulation=self.simulation)
+
+    def test_rejects_unapproved_or_unverified_simulation(self):
+        from collector.devnet_orca_execution import DevnetOrcaExecutionError
+        bad=dict(self.simulation,signature_verified=False)
+        with self.assertRaises(DevnetOrcaExecutionError):
+            validate_devnet_pump_submission_receipt(self.receipt,expected_message_digest=self.digest,
+                expected_signature=self.signature,simulation=bad)
