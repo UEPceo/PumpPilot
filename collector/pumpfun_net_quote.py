@@ -1,0 +1,140 @@
+"""Fail-closed net round-trip accounting for Pump bonding-curve quotes.
+
+This module deliberately does not decode on-chain fee accounts or claim a quote is
+executable. Callers must supply fee values decoded from fresh, verified account
+state. Unknown fee schedules and incomplete Token-2022 evidence are rejected.
+Slippage/price impact are execution constraints, never fee line items.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+
+
+class NetQuoteError(ValueError):
+    pass
+
+
+class TokenProgram(str, Enum):
+    LEGACY = "spl_token"
+    TOKEN_2022 = "token_2022"
+
+
+@dataclass(frozen=True)
+class FeeScheduleEvidence:
+    protocol_fee_bps: int | None
+    creator_fee_bps: int | None
+    token_program: TokenProgram
+    token_transfer_fee_complete: bool
+    fee_epoch: int | None
+    source_slot: int
+    observed_slot: int
+    max_slot_age: int = 2
+
+
+@dataclass(frozen=True)
+class RoundTripAmounts:
+    buy_input_lamports: int
+    gross_buy_tokens_raw: int
+    buy_transfer_fee_tokens_raw: int
+    gross_sell_output_lamports: int
+    sell_transfer_fee_tokens_raw: int
+    sell_token_input_raw: int
+    buy_protocol_fee_lamports: int
+    buy_creator_fee_lamports: int
+    sell_protocol_fee_lamports: int
+    sell_creator_fee_lamports: int
+    buy_network_fee_lamports: int
+    sell_network_fee_lamports: int
+    buy_priority_fee_lamports: int = 0
+    sell_priority_fee_lamports: int = 0
+    buy_rent_lamports: int = 0
+    sell_rent_lamports: int = 0
+    buy_jito_tip_lamports: int = 0
+    sell_jito_tip_lamports: int = 0
+
+
+@dataclass(frozen=True)
+class NetRoundTrip:
+    received_tokens_raw: int
+    sellable_tokens_raw: int
+    total_entry_cost_lamports: int
+    net_exit_proceeds_lamports: int
+    net_pnl_lamports: int
+    net_return_bps: int
+
+
+def _nonnegative(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise NetQuoteError(f"{name}_invalid")
+    return value
+
+
+def calculate_net_round_trip(
+    fees: FeeScheduleEvidence,
+    amounts: RoundTripAmounts,
+    *,
+    max_fee_bps: int = 10_000,
+) -> NetRoundTrip:
+    """Calculate net PnL only when all fee evidence is explicit and fresh.
+
+    Protocol/creator fees are supplied as independently decoded lamport amounts.
+    Token transfer fees are supplied as exact raw token deltas from the fee config.
+    Network, priority, rent and Jito costs remain separate accounting components.
+    """
+    if fees.protocol_fee_bps is None or fees.creator_fee_bps is None:
+        raise NetQuoteError("fee_schedule_incomplete")
+    for name, value in (("protocol_fee_bps", fees.protocol_fee_bps),
+                        ("creator_fee_bps", fees.creator_fee_bps)):
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= max_fee_bps:
+            raise NetQuoteError(f"{name}_invalid")
+    if fees.source_slot <= 0 or fees.observed_slot < fees.source_slot:
+        raise NetQuoteError("fee_evidence_slot_invalid")
+    if fees.observed_slot - fees.source_slot > fees.max_slot_age:
+        raise NetQuoteError("fee_evidence_stale")
+    if fees.token_program == TokenProgram.TOKEN_2022:
+        if not fees.token_transfer_fee_complete or fees.fee_epoch is None or fees.fee_epoch < 0:
+            raise NetQuoteError("token_2022_transfer_fee_incomplete")
+    elif fees.token_program == TokenProgram.LEGACY:
+        if fees.fee_epoch is not None:
+            raise NetQuoteError("legacy_token_fee_epoch_unexpected")
+    else:
+        raise NetQuoteError("token_program_unknown")
+
+    for name, value in amounts.__dict__.items():
+        _nonnegative(name, value)
+    if amounts.buy_input_lamports <= 0 or amounts.gross_buy_tokens_raw <= 0:
+        raise NetQuoteError("buy_amount_zero")
+    if amounts.gross_sell_output_lamports <= 0 or amounts.sell_token_input_raw <= 0:
+        raise NetQuoteError("sell_amount_zero")
+    if amounts.buy_transfer_fee_tokens_raw >= amounts.gross_buy_tokens_raw:
+        raise NetQuoteError("buy_transfer_fee_exceeds_output")
+    received = amounts.gross_buy_tokens_raw - amounts.buy_transfer_fee_tokens_raw
+    if amounts.sell_token_input_raw != received:
+        raise NetQuoteError("sell_input_must_equal_net_buy_output")
+    if amounts.sell_transfer_fee_tokens_raw >= amounts.sell_token_input_raw:
+        raise NetQuoteError("sell_transfer_fee_exceeds_input")
+
+    buy_fees = sum((
+        amounts.buy_protocol_fee_lamports, amounts.buy_creator_fee_lamports,
+        amounts.buy_network_fee_lamports, amounts.buy_priority_fee_lamports,
+        amounts.buy_rent_lamports, amounts.buy_jito_tip_lamports,
+    ))
+    sell_fees = sum((
+        amounts.sell_protocol_fee_lamports, amounts.sell_creator_fee_lamports,
+        amounts.sell_network_fee_lamports, amounts.sell_priority_fee_lamports,
+        amounts.sell_rent_lamports, amounts.sell_jito_tip_lamports,
+    ))
+    entry = amounts.buy_input_lamports + buy_fees
+    if amounts.gross_sell_output_lamports <= sell_fees:
+        raise NetQuoteError("sell_costs_exceed_gross_proceeds")
+    exit_net = amounts.gross_sell_output_lamports - sell_fees
+    pnl = exit_net - entry
+    return NetRoundTrip(
+        received_tokens_raw=received,
+        sellable_tokens_raw=amounts.sell_token_input_raw - amounts.sell_transfer_fee_tokens_raw,
+        total_entry_cost_lamports=entry,
+        net_exit_proceeds_lamports=exit_net,
+        net_pnl_lamports=pnl,
+        net_return_bps=(pnl * 10_000) // entry,
+    )
