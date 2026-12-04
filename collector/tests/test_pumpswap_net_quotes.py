@@ -3,10 +3,13 @@ from __future__ import annotations
 import unittest
 from types import SimpleNamespace
 
+from solders.pubkey import Pubkey
+
 from collector.pump_account_decoders import TransferFee, Token2022TransferFeeConfig
 from collector.pumpfun_net_quote import PumpFeeRates
 from collector.pumpswap_quotes import (
     PumpSwapSnapshot, PumpSwapQuoteError, quote_pumpswap_round_trip,
+    derive_pump_pool_authority, derive_pumpswap_pool_address, PUMP_PROGRAM_ID, WSOL_MINT,
 )
 
 
@@ -25,6 +28,25 @@ class PumpSwapNetQuoteTests(unittest.TestCase):
             pool_digest="c"*64, base_vault_digest="d"*64,
             quote_vault_digest="e"*64, mint_digest="f"*64, fee_epoch=20,
             source_slots={"pool": {"provider_a": 100, "provider_b": 101}},
+        )
+
+    def test_migration_pool_pda_uses_pump_pool_authority_seed(self):
+        mint = str(Pubkey.new_unique())
+        expected_authority = Pubkey.find_program_address(
+            [b"pool-authority", bytes(Pubkey.from_string(mint))],
+            Pubkey.from_string(PUMP_PROGRAM_ID),
+        )[0]
+        self.assertEqual(derive_pump_pool_authority(mint), str(expected_authority))
+        expected_pool = Pubkey.find_program_address(
+            [b"pool", bytes((0, 0)), bytes(expected_authority),
+             bytes(Pubkey.from_string(mint)), bytes(Pubkey.from_string(WSOL_MINT))],
+            Pubkey.from_string("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"),
+        )[0]
+        self.assertEqual(
+            derive_pumpswap_pool_address(
+                index=0, creator=str(expected_authority), base_mint=mint,
+            ),
+            str(expected_pool),
         )
 
     def test_round_trip_applies_venue_fees_and_both_transfer_fees(self):
