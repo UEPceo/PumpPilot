@@ -96,6 +96,8 @@ class DevnetPumpAccountEvidenceTests(unittest.TestCase):
             "mint": "So11111111111111111111111111111111111111112",
             "quote_mint": "11111111111111111111111111111111",
             "curve_or_pool": "11111111111111111111111111111111",
+            "pool_base_vault": "SysvarRent111111111111111111111111111111111",
+            "pool_quote_vault": "SysvarC1ock11111111111111111111111111111111",
             "account_evidence": {},
         }
         with self.assertRaisesRegex(ValueError, "required_account_evidence_missing"):
