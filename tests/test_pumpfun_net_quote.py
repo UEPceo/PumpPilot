@@ -1,0 +1,109 @@
+from __future__ import annotations
+
+import pytest
+
+from collector.pumpfun_net_quote import (
+    FeeScheduleEvidence,
+    NetQuoteError,
+    RoundTripAmounts,
+    TokenProgram,
+    calculate_net_round_trip,
+)
+
+
+def fee_evidence(*, token_program=TokenProgram.LEGACY, complete=True, epoch=None, source=100, observed=101):
+    return FeeScheduleEvidence(
+        protocol_fee_bps=100,
+        creator_fee_bps=50,
+        token_program=token_program,
+        token_transfer_fee_complete=complete,
+        fee_epoch=epoch,
+        source_slot=source,
+        observed_slot=observed,
+    )
+
+
+def amounts(**overrides):
+    values = dict(
+        buy_input_lamports=100_000_000,
+        gross_buy_tokens_raw=1_000_000,
+        buy_transfer_fee_tokens_raw=10_000,
+        gross_sell_output_lamports=120_000_000,
+        sell_transfer_fee_tokens_raw=9_900,
+        sell_token_input_raw=990_000,
+        buy_protocol_fee_lamports=1_000_000,
+        buy_creator_fee_lamports=500_000,
+        sell_protocol_fee_lamports=1_200_000,
+        sell_creator_fee_lamports=600_000,
+        buy_network_fee_lamports=5_000,
+        sell_network_fee_lamports=5_000,
+        buy_priority_fee_lamports=10_000,
+        sell_priority_fee_lamports=10_000,
+        buy_rent_lamports=2_039_280,
+        sell_rent_lamports=0,
+        buy_jito_tip_lamports=0,
+        sell_jito_tip_lamports=0,
+    )
+    values.update(overrides)
+    return RoundTripAmounts(**values)
+
+
+def test_net_round_trip_accounts_for_each_cost_separately():
+    result = calculate_net_round_trip(fee_evidence(), amounts())
+    assert result.received_tokens_raw == 990_000
+    assert result.sellable_tokens_raw == 980_100
+    assert result.total_entry_cost_lamports == 103_554_280
+    assert result.net_exit_proceeds_lamports == 118_185_000
+    assert result.net_pnl_lamports == 14_630_720
+    assert result.net_return_bps == 1413
+
+
+def test_unknown_fee_schedule_fails_closed():
+    evidence = FeeScheduleEvidence(None, 50, TokenProgram.LEGACY, True, None, 100, 100)
+    with pytest.raises(NetQuoteError, match="fee_schedule_incomplete"):
+        calculate_net_round_trip(evidence, amounts())
+
+
+def test_token_2022_requires_epoch_bound_transfer_fee_evidence():
+    with pytest.raises(NetQuoteError, match="token_2022_transfer_fee_incomplete"):
+        calculate_net_round_trip(
+            fee_evidence(token_program=TokenProgram.TOKEN_2022, complete=False, epoch=None),
+            amounts(),
+        )
+    result = calculate_net_round_trip(
+        fee_evidence(token_program=TokenProgram.TOKEN_2022, complete=True, epoch=42),
+        amounts(),
+    )
+    assert result.received_tokens_raw == 990_000
+
+
+def test_stale_fee_schedule_is_rejected():
+    with pytest.raises(NetQuoteError, match="fee_evidence_stale"):
+        calculate_net_round_trip(fee_evidence(source=90, observed=100), amounts())
+
+
+def test_sell_must_use_exact_net_buy_amount():
+    with pytest.raises(NetQuoteError, match="sell_input_must_equal_net_buy_output"):
+        calculate_net_round_trip(fee_evidence(), amounts(sell_token_input_raw=1_000_000))
+
+
+def test_transfer_fee_cannot_consume_entire_buy_or_sell_amount():
+    with pytest.raises(NetQuoteError, match="buy_transfer_fee_exceeds_output"):
+        calculate_net_round_trip(fee_evidence(), amounts(buy_transfer_fee_tokens_raw=1_000_000))
+    with pytest.raises(NetQuoteError, match="sell_transfer_fee_exceeds_input"):
+        calculate_net_round_trip(fee_evidence(), amounts(sell_transfer_fee_tokens_raw=990_000))
+
+
+def test_invalid_fee_values_and_negative_costs_are_rejected():
+    bad = FeeScheduleEvidence(10_001, 50, TokenProgram.LEGACY, True, None, 100, 100)
+    with pytest.raises(NetQuoteError, match="protocol_fee_bps_invalid"):
+        calculate_net_round_trip(bad, amounts())
+    with pytest.raises(NetQuoteError, match="sell_network_fee_lamports_invalid"):
+        calculate_net_round_trip(fee_evidence(), amounts(sell_network_fee_lamports=-1))
+
+
+def test_price_impact_is_not_added_as_a_fee():
+    result = calculate_net_round_trip(fee_evidence(), amounts())
+    # No extra cost is charged for price impact here: the gross output must already
+    # reflect the route's reserve-based price impact and min-out bound.
+    assert result.net_exit_proceeds_lamports == 118_185_000
