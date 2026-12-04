@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import signal
+import tempfile
 import time
 from decimal import Decimal
 from pathlib import Path
@@ -19,7 +20,8 @@ import asyncpg
 
 from .local_pump_roundtrip import execute_local_pump_round_trip
 from .local_validator_paper import LocalValidatorExecutionBackend
-from .localnet_pump_fixture import _load_manifest, launch_fixture
+from .localnet_pump_fixture import _load_manifest, _rpc, launch_fixture
+from .pump_instruction_builder import BUYBACK_FEE_RECIPIENT_WALLETS, PUMPSWAP_PROGRAM_ID, TOKEN_PROGRAM_ID, WSOL_MINT
 
 
 async def _verify_ledger(pool, account_id: UUID, round_trip_id: str, mint: str,
@@ -258,6 +260,85 @@ async def _verify_buy_committed(pool, account_id: UUID, round_trip_id: str) -> d
     }
 
 
+async def _auto_pumpswap_manifest(pool) -> tuple[Path, dict]:
+    """Select a fresh SOL-quoted PumpSwap pool and verify its on-chain program owners."""
+    source_rpc = os.environ.get("PUMP_LOCALNET_SOURCE_RPC", "").strip()
+    if not source_rpc.startswith("https://"):
+        raise RuntimeError("PUMP_LOCALNET_SOURCE_RPC_must_be_https_for_auto_manifest")
+    async with pool.acquire() as conn:
+        candidates = await conn.fetch(
+            """SELECT token_mint,pair_address,quote_token_address,
+                      liquidity_quote::text AS liquidity_quote,
+                      liquidity_usd::text AS liquidity_usd,observed_at
+               FROM collector_market_snapshots
+               WHERE dex_id='pumpswap' AND target_is_base=TRUE
+                 AND quote_token_address=$1
+                 AND token_mint=base_token_address
+                 AND observed_at >= now()-interval '120 seconds'
+                 AND observed_at <= now()
+                 AND liquidity_quote >= 0.05
+                 AND liquidity_usd >= 50
+               ORDER BY liquidity_usd DESC,observed_at DESC
+               LIMIT 20""",
+            str(WSOL_MINT),
+        )
+    if not candidates:
+        raise RuntimeError("no_fresh_sol_quoted_pumpswap_pool_in_neon_last_120s")
+
+    for row in candidates:
+        try:
+            pool_info, mint_info, quote_info = await asyncio.gather(
+                asyncio.to_thread(_rpc, source_rpc, "getAccountInfo", [
+                    row["pair_address"], {"encoding": "base64", "commitment": "confirmed"},
+                ]),
+                asyncio.to_thread(_rpc, source_rpc, "getAccountInfo", [
+                    row["token_mint"], {"encoding": "base64", "commitment": "confirmed"},
+                ]),
+                asyncio.to_thread(_rpc, source_rpc, "getAccountInfo", [
+                    str(WSOL_MINT), {"encoding": "base64", "commitment": "confirmed"},
+                ]),
+            )
+            pool_account = pool_info.get("value") if isinstance(pool_info, dict) else None
+            mint_account = mint_info.get("value") if isinstance(mint_info, dict) else None
+            quote_account = quote_info.get("value") if isinstance(quote_info, dict) else None
+            if not pool_account or pool_account.get("owner") != str(PUMPSWAP_PROGRAM_ID):
+                continue
+            if not mint_account or mint_account.get("owner") != str(TOKEN_PROGRAM_ID):
+                continue
+            if not quote_account or quote_account.get("owner") != str(TOKEN_PROGRAM_ID):
+                continue
+            if not isinstance(pool_account.get("data"), list) or not pool_account["data"][0]:
+                continue
+            manifest = {
+                "venue": "pumpswap",
+                "buyback_fee_recipient_wallet": str(BUYBACK_FEE_RECIPIENT_WALLETS[0]),
+                "accounts": {
+                    "pool": row["pair_address"],
+                    "base_mint": row["token_mint"],
+                    "quote_mint": str(WSOL_MINT),
+                    "base_token_program": str(TOKEN_PROGRAM_ID),
+                    "quote_token_program": str(TOKEN_PROGRAM_ID),
+                },
+            }
+            with tempfile.NamedTemporaryFile(
+                mode="w", suffix=".json", prefix="pumppilot-p0-", delete=False,
+                encoding="utf-8",
+            ) as handle:
+                json.dump(manifest, handle, sort_keys=True)
+                manifest_path = Path(handle.name)
+            selected = {
+                "pool": row["pair_address"], "mint": row["token_mint"],
+                "liquidity_quote": row["liquidity_quote"],
+                "liquidity_usd": row["liquidity_usd"],
+                "snapshot_observed_at": row["observed_at"].isoformat(),
+                "pool_owner_verified": True, "legacy_spl_token_verified": True,
+            }
+            return manifest_path, selected
+        except Exception:
+            continue
+    raise RuntimeError("no_fresh_pumpswap_pool_passed_onchain_owner_and_legacy_token_checks")
+
+
 async def _run(args) -> dict:
     database_url = os.environ.get("DATABASE_URL", "")
     account_value = args.paper_account_id or os.environ.get("PAPER_ACCOUNT_ID", "")
@@ -269,6 +350,8 @@ async def _run(args) -> dict:
         raise RuntimeError("PAPER_ACCOUNT_ID_must_be_an_existing_UUID") from None
 
     pool = await asyncpg.create_pool(database_url, min_size=1, max_size=4)
+    manifest_path: Path | None = None
+    temporary_manifest = False
     try:
         async with pool.acquire() as conn:
             exists = await conn.fetchval(
@@ -295,17 +378,23 @@ async def _run(args) -> dict:
                     last_error = str(error)
                     await asyncio.sleep(2)
             raise TimeoutError("p0_restart_ledger_verification_timeout:" + last_error)
-        if not args.manifest:
-            raise RuntimeError("--manifest_required_for_localnet_execution")
+        if args.manifest:
+            manifest_path = Path(args.manifest)
+        elif args.auto_manifest:
+            manifest_path, selected_pool = await _auto_pumpswap_manifest(pool)
+            temporary_manifest = True
+            print(json.dumps({"event": "p0_auto_manifest_selected", **selected_pool}, sort_keys=True))
+        else:
+            raise RuntimeError("--manifest_or_--auto-manifest_required_for_localnet_execution")
 
-        venue, accounts, _clone_accounts = _load_manifest(Path(args.manifest))
+        venue, accounts, _clone_accounts = _load_manifest(manifest_path)
         mint = accounts["base_mint"]
         round_trip_id = args.round_trip_id or f"p0-localnet-{uuid4().hex}"
         if not 16 <= len(round_trip_id) <= 90:
             raise ValueError("round_trip_id_length_invalid")
 
         validator = launch_fixture(
-            Path(args.manifest), Path(args.ledger), rpc_port=args.rpc_port,
+            manifest_path, Path(args.ledger), rpc_port=args.rpc_port,
             fresh=args.fresh, startup_timeout=args.startup_timeout,
         )
         try:
@@ -366,12 +455,16 @@ async def _run(args) -> dict:
                 validator.kill()
                 validator.wait(timeout=5)
     finally:
+        if temporary_manifest and manifest_path is not None:
+            manifest_path.unlink(missing_ok=True)
         await pool.close()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run one isolated Pump/PumpSwap localnet P0 round trip.")
     parser.add_argument("--manifest", default=None, help="Pinned static pool/curve manifest JSON")
+    parser.add_argument("--auto-manifest", action="store_true",
+                        help="Select the freshest eligible PumpSwap SOL pool from Neon and verify on-chain owners")
     parser.add_argument("--ledger", default="/data/localnet", help="Local validator ledger directory")
     parser.add_argument("--rpc-port", type=int, default=8899)
     parser.add_argument("--fresh", action="store_true", help="Delete and recreate the local ledger")
