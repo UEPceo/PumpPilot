@@ -186,7 +186,7 @@ def build_bonding_curve_fee_schedule_for_state(
         "account_digests": {
             "pump_global": global_ev.account_digest,
             "pump_fee_config": config_ev.account_digest,
-            "token_2022_mint": token_digest,
+            "mint_account": token_digest,
         },
         "source_slots": {
             "pump_global_a": global_ev.provider_a_slot,
@@ -194,8 +194,8 @@ def build_bonding_curve_fee_schedule_for_state(
             "pump_fee_config_a": config_ev.provider_a_slot,
             "pump_fee_config_b": config_ev.provider_b_slot,
             "curve": curve_state.slot,
-            "token_2022_mint_a": token_2022_evidence.provider_a_slot if token_2022_evidence else None,
-            "token_2022_mint_b": token_2022_evidence.provider_b_slot if token_2022_evidence else None,
+            "mint_provider_a_slot": token_2022_evidence.provider_a_slot if token_2022_evidence else None,
+            "mint_provider_b_slot": token_2022_evidence.provider_b_slot if token_2022_evidence else None,
             "conservative": source_slot,
             "observed": observed,
         },
