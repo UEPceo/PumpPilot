@@ -1794,11 +1794,17 @@ async def internal_paper_position_exit_quote(request: web.Request) -> web.Respon
 
     from .jupiter_route_quotes import fetch_order_quote
     timeout = ClientTimeout(total=10)
+    # Measure quote age from before the provider request. This is conservative:
+    # network latency is counted rather than incorrectly reporting every quote as age zero.
+    quote_started_at = datetime.now(timezone.utc)
     try:
         async with ClientSession(timeout=timeout) as session:
             quote = await fetch_order_quote(session, mint, WRAPPED_SOL_MINT, str(token_amount_raw))
     except Exception as exc:
         raise web.HTTPBadGateway(text=f"position_exit_quote_unavailable:{type(exc).__name__}") from exc
+    quote_age_ms = max(0, int((datetime.now(timezone.utc) - quote_started_at).total_seconds() * 1000))
+    if quote_age_ms > 3_000:
+        raise web.HTTPConflict(text="position_exit_quote_stale")
     fee_keys = ("signature_fee_lamports", "priority_fee_lamports", "rent_fee_lamports")
     fees_complete = all(quote.get(key) is not None for key in fee_keys)
     if not fees_complete:
@@ -1809,8 +1815,8 @@ async def internal_paper_position_exit_quote(request: web.Request) -> web.Respon
         "token_decimals": int(decimals["min_decimals"]),
         "token_decimals_verified": True,
         "transfer_fee_complete": True,
-        "observed_at": datetime.now(timezone.utc).isoformat(),
-        "age_ms": 0,
+        "observed_at": quote_started_at.isoformat(),
+        "age_ms": quote_age_ms,
         "sell": {
             "in_amount": quote["in_amount"],
             "out_amount": quote["out_amount"],
