@@ -84,11 +84,26 @@ class PaperRoundTripQuoteApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(body["indicative_only"])
         self.assertFalse(body["execution_ready"])
         self.assertFalse(body["transfer_fee_complete"])
+        # The fixture has no dual-provider mint-authority observations; decimals
+        # must remain explicitly unverified rather than inferred from quote data.
+        self.assertIsNone(body["token_decimals"])
+        self.assertFalse(body["token_decimals_verified"])
 
     async def test_rejects_different_notional_and_missing_quote(self):
         path = f"/internal/v1/market/{self.mint}/paper-round-trip-quote?size_lamports=200000000&max_age_seconds=20"
         response = await self.client.get(path, headers=self.headers("GET", path))
         self.assertEqual(response.status, 404)
+
+    async def test_position_exit_quote_requires_exact_positive_raw_quantity(self):
+        path = f"/internal/v1/market/{self.mint}/paper-position-exit-quote?token_amount_raw=0"
+        response = await self.client.get(path, headers=self.headers("GET", path))
+        self.assertEqual(response.status, 400)
+
+    async def test_position_exit_quote_fails_closed_without_dual_provider_authority(self):
+        path = f"/internal/v1/market/{self.mint}/paper-position-exit-quote?token_amount_raw=2000000000"
+        response = await self.client.get(path, headers=self.headers("GET", path))
+        self.assertEqual(response.status, 409)
+        self.assertIn("transfer_fee_unverified", await response.text())
 
     async def test_rejects_stale_quote(self):
         async with self.pool.acquire() as conn:

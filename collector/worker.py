@@ -888,7 +888,7 @@ async def main() -> None:
         tasks.append(asyncio.create_task(pumpfun_readonly_loop(pool)))
         tasks.append(asyncio.create_task(token_risk_observer_loop(pool, session, providers)))
         tasks.append(await start_quote_task(pool))
-        tasks.append(await start_jupiter_quote_task(pool))
+        tasks.append(await start_jupiter_quote_task(pool, providers))
         try:
             if COLLECTOR_RUN_SECONDS > 0:
                 LOG.info("bounded observation started duration_seconds=%s", COLLECTOR_RUN_SECONDS)
