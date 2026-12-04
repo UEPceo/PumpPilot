@@ -226,6 +226,18 @@ fn process_candidate_preselection(
             || json_field(object, "entry_authorized") != Some("false") {
             return Err("candidate_authorization_invariant_violation".into());
         }
+        // Persist a deterministic WATCH record before the typed StrategyInput fetch.
+        // If that fetch is unavailable, the research history still records the candidate and
+        // exact evidence gaps; this fallback can never authorize a PAPER entry.
+        let preselection_fingerprint = format!("{}|{}|{}|{}", mint, state, score, last_seen);
+        let preselection_hash = preselection_fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+            (hash ^ byte as u64).wrapping_mul(0x100000001b3)
+        });
+        let preselection_id = format!("preselect-{:016x}", preselection_hash);
+        client.record_candidate_preselection_watch(
+            account_id, mint, &preselection_id, state, score, flow, buyers, sellers,
+            candles, age, readiness_evidence, missing_evidence, pumpfun_curve_quote, last_seen,
+        ).map_err(|e| format!("candidate_watch_observation_persist:{e}"))?;
         // Pull the versioned source envelope and decode it through the typed Rust boundary.
         // Missing behaviour/rug/authority/exit/account data is preserved as missing.
         // Complete inputs are evaluated by the restored learner; decisions are audited
