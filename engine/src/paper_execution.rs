@@ -485,7 +485,7 @@ impl PaperBook {
             key,
             position_id: idempotency_key.to_string(),
             net_return_fraction,
-            closed_at_ms: now_ms(),
+            closed_at_ms: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
         }) {
             Ok(()) | Err("duplicate_closed_position") => {},
             Err(error) => return Err(format!("closed_trade_learner_rejected:{error}")),
