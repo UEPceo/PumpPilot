@@ -24,6 +24,8 @@ class TokenProgram(str, Enum):
 class FeeScheduleEvidence:
     protocol_fee_bps: int | None
     creator_fee_bps: int | None
+    lp_fee_bps: int | None
+    block0_fee_bps: int | None
     token_program: TokenProgram
     token_transfer_fee_complete: bool
     fee_epoch: int | None
@@ -42,8 +44,12 @@ class RoundTripAmounts:
     sell_token_input_raw: int
     buy_protocol_fee_lamports: int
     buy_creator_fee_lamports: int
+    buy_lp_fee_lamports: int
+    buy_block0_fee_lamports: int
     sell_protocol_fee_lamports: int
     sell_creator_fee_lamports: int
+    sell_lp_fee_lamports: int
+    sell_block0_fee_lamports: int
     buy_network_fee_lamports: int
     sell_network_fee_lamports: int
     buy_priority_fee_lamports: int = 0
