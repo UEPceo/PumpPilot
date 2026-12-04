@@ -205,7 +205,7 @@ async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, 
                             retry_delay = min(max(float(retry_after), 0.25), 3.0)
                         except ValueError:
                             pass
-                    if attempt < 3:
+                    if attempt + 1 < GET_TRANSACTION_MAX_ATTEMPTS:
                         LOG.info("getTransaction transient provider=%s status=%s retry_in=%.2fs attempt=%s",
                                  provider.provider_id, response.status, retry_delay, attempt + 1)
                         await asyncio.sleep(retry_delay)
@@ -218,7 +218,7 @@ async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, 
                     code = error.get("code") if isinstance(error, dict) else "unknown"
                     message = error.get("message", "rpc_error") if isinstance(error, dict) else "rpc_error"
                     last_reason = f"rpc_{code}_{str(message)[:100]}"
-                    if attempt < 3 and code in (-32005, -32004, -32002):
+                    if attempt + 1 < GET_TRANSACTION_MAX_ATTEMPTS and code in (-32005, -32004, -32002):
                         await asyncio.sleep(retry_delay)
                         continue
                     break
@@ -228,14 +228,14 @@ async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, 
                 return result
         except aiohttp.ClientResponseError as exc:
             last_reason = f"http_{exc.status}"
-            if attempt == 3:
+            if attempt + 1 >= GET_TRANSACTION_MAX_ATTEMPTS:
                 break
             LOG.info("getTransaction HTTP error provider=%s status=%s retry_in=%.2fs attempt=%s",
                      provider.provider_id, exc.status, retry_delay, attempt + 1)
             await asyncio.sleep(retry_delay)
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             last_reason = type(exc).__name__
-            if attempt == 3:
+            if attempt + 1 >= GET_TRANSACTION_MAX_ATTEMPTS:
                 break
             LOG.info("getTransaction transient provider=%s reason=%s retry_in=%.2fs attempt=%s",
                      provider.provider_id, last_reason, retry_delay, attempt + 1)
