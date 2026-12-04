@@ -82,7 +82,8 @@ def validate_simulated_token_deltas(*, before: dict[str, Any], simulated: dict[s
     post_slot = simulated.get("context", {}).get("slot")
     if (isinstance(pre_slot, bool) or not isinstance(pre_slot, int) or pre_slot <= 0
             or isinstance(post_slot, bool) or not isinstance(post_slot, int)
-            or isinstance(max_slot_gap, bool) or not isinstance(max_slot_gap, int)\n            or max_slot_gap < 0 or post_slot < pre_slot or post_slot - pre_slot > max_slot_gap):
+            or isinstance(max_slot_gap, bool) or not isinstance(max_slot_gap, int)
+            or max_slot_gap < 0 or post_slot < pre_slot or post_slot - pre_slot > max_slot_gap):
         raise LocalValidatorError("simulation_slot_stale")
     pre_token, token_decimals = _token_account(_account_at(before, 0), mint=mint, owner=owner)
     pre_quote, quote_decimals = _token_account(_account_at(before, 1), mint=quote_mint, owner=owner)
