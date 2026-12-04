@@ -231,6 +231,8 @@ async def fetch_dual_rpc_mint_fee_evidence(
         return a.owner, evidence
     if a.owner != TOKEN_2022_PROGRAM_ID:
         raise PumpFeeEvidenceError("mint_token_program_unknown")
+    if len(a.data) < 82 or a.data[45] != 1 or a.data[44] > 18:
+        raise PumpFeeEvidenceError("token_2022_mint_base_layout_invalid")
     if len(a.data) == 82 and a.data[45] == 1:
         decoded = None  # base-length Token-2022 mint has no transfer-fee extension
     else:
