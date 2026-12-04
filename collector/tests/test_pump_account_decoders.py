@@ -32,7 +32,7 @@ class PumpAccountDecoderTests(unittest.TestCase):
 
     def test_fee_config_accepts_zero_reserved_capacity_but_rejects_nonzero_tail(self):
         fees = u(20) + u(30) + u(40)
-        encoded = (PUMP_FEE_CONFIG_DISC + b"\\x01" + pk(7) + fees
+        encoded = (PUMP_FEE_CONFIG_DISC + b"\x01" + pk(7) + fees
                    + u(0, 4) + u(0, 4) + fees)
         padded = encoded + bytes(256)
         result = decode_pump_fee_config(padded, actual_owner=PUMP_FEES_PROGRAM_ID)
