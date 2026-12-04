@@ -43,7 +43,7 @@ class PumpFeeQuoteIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(schedule.token_program, TokenProgram.LEGACY)
         self.assertTrue(schedule.token_transfer_fee_complete)
-        self.assertEqual(rates.protocol_fee_bps, 100)
+        self.assertEqual(rates.protocol_fee_bps, 50)
         self.assertEqual(schedule.block0_fee_bps, 25)
         self.assertEqual(provenance["source_slots"]["conservative"], 100)
 
