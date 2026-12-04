@@ -682,7 +682,9 @@ fn persist_and_apply_market_directives(
                     continue;
                 }
                 let gross_proceeds_sol = exit_quote.out_amount_lamports as f64 / 1_000_000_000.0;
-                let exit_price = gross_proceeds_sol / position.remaining_token_quantity;
+                // The quote covers only the requested reduction, so derive unit price
+                // from that same partial quantity (not the whole remaining position).
+                let exit_price = gross_proceeds_sol / requested_token_quantity;
                 let network_fee_lamports = exit_quote.signature_fee_lamports as u128
                     + exit_quote.priority_fee_lamports as u128
                     + exit_quote.rent_fee_lamports as u128;
