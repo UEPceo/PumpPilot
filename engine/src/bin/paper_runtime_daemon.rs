@@ -1022,35 +1022,37 @@ fn run() -> Result<(), String> {
             );
         }
 
-        let candidate_observations = match process_candidate_preselection(&client, &account_id, &runtime) {
-            Ok(count) => count,
-            Err(error) => {
-                // Candidate ingestion is advisory only. Existing positions continue to be
-                // managed, but an unavailable queue can never be treated as entry evidence.
-                eprintln!("paper_runtime_candidate_observation_degraded={error}");
-                0
-            }
-        };
+        let (candidate_observations, candidate_error) =
+            match process_candidate_preselection(&client, &account_id, &runtime) {
+                Ok(count) => (count, None),
+                Err(error) => {
+                    // Candidate ingestion is advisory only. Existing positions continue to be
+                    // managed, but an unavailable queue can never be treated as entry evidence.
+                    eprintln!("paper_runtime_candidate_observation_degraded={error}");
+                    (0, Some(error))
+                }
+            };
         if candidate_observations > 0 {
             println!("{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"candidate_preselection_observed\",\"count\":{},\"entry_authorized\":false}}", candidate_observations);
         }
-        let local_roundtrips_imported = match process_local_validator_roundtrips(
-            &client, &account_id, &mut book, &mut runtime,
-        ) {
-            Ok(count) => {
-                if count > 0 {
-                    println!(
-                        "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"local_validator_roundtrips_imported\",\"count\":{},\"origin\":\"localnet_finalized_reconciled\"}}",
-                        count
-                    );
+        let (local_roundtrips_imported, local_roundtrip_error) =
+            match process_local_validator_roundtrips(
+                &client, &account_id, &mut book, &mut runtime,
+            ) {
+                Ok(count) => {
+                    if count > 0 {
+                        println!(
+                            "{{\\"service\\":\\"pumppilot-paper-runtime\\",\\"event\\":\\"local_validator_roundtrips_imported\\",\\"count\\":{},\\"origin\\":\\"localnet_finalized_reconciled\\"}}",
+                            count
+                        );
+                    }
+                    (count, None)
                 }
-                count
-            }
-            Err(error) => {
-                eprintln!("paper_runtime_local_roundtrip_import_degraded={error}");
-                0
-            }
-        };
+                Err(error) => {
+                    eprintln!("paper_runtime_local_roundtrip_import_degraded={error}");
+                    (0, Some(error))
+                }
+            };
         let (directives, market_fetch_ms, position_processing_ms) =
             match persist_and_apply_market_directives(&client, &account_id, &mut book, &mut runtime, market_concurrency) {
                 Ok(result) => result,
@@ -1069,12 +1071,18 @@ fn run() -> Result<(), String> {
                     book.risk_state().strategy_paused, reconcile_ms, market_fetch_ms, position_processing_ms,
                     cycle_started.elapsed().as_millis(), market_concurrency
                 );
+                let heartbeat_status = if candidate_error.is_some() || local_roundtrip_error.is_some() {
+                    "degraded"
+                } else {
+                    "healthy"
+                };
+                let heartbeat_error = candidate_error.as_deref().or(local_roundtrip_error.as_deref());
                 client.record_runtime_heartbeat(
-                    &account_id, &instance_id, "healthy", started_at_ms, now_ms(), cycles,
+                    &account_id, &instance_id, heartbeat_status, started_at_ms, now_ms(), cycles,
                     book.positions().len().min(u32::MAX as usize) as u32,
                     restored as u64, runtime.learner.recorded_count() as u64,
                     candidate_observations as u64, local_roundtrips_imported as u64,
-                    outcomes as u64, directives as u64, None,
+                    outcomes as u64, directives as u64, heartbeat_error,
                 ).map_err(|error| format!("paper_runtime_cycle_heartbeat_failed:{error}"))?;
             },
             Err(error) => {
