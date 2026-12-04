@@ -30,6 +30,8 @@ class PumpFeeQuoteIntegrationTests(unittest.TestCase):
                             PumpFeeConfig(1, "admin", DecodedFees(100, 50, 25),
                                 (DecodedFeeTier(0, DecodedFees(100, 50, 25)),),
                                 (), DecodedFees(100, 50, 25)))
+        self.mint_ev = ev("spl_token_mint", SPL_TOKEN,
+                          {"supply_raw": 1_000_000, "decimals": 6, "initialized": True})
         self.curve = SimpleNamespace(token_total_supply=1_000_000,
             virtual_quote_reserves=1_000, virtual_token_reserves=1_000, slot=101)
 
@@ -37,6 +39,7 @@ class PumpFeeQuoteIntegrationTests(unittest.TestCase):
         schedule, rates, provenance = build_bonding_curve_fee_schedule_for_state(
             curve_state=self.curve, global_evidence=self.global_ev,
             fee_config_evidence=self.config_ev, mint_owner=SPL_TOKEN,
+            token_2022_evidence=self.mint_ev,
         )
         self.assertEqual(schedule.token_program, TokenProgram.LEGACY)
         self.assertTrue(schedule.token_transfer_fee_complete)
@@ -85,7 +88,7 @@ class PumpFeeQuoteIntegrationTests(unittest.TestCase):
         result, rates, provenance = calculate_pump_net_round_trip(
             curve_state=self.curve, global_evidence=self.global_ev,
             fee_config_evidence=self.config_ev, mint_owner=SPL_TOKEN,
-            amounts=amounts,
+            token_2022_evidence=self.mint_ev, amounts=amounts,
         )
         self.assertGreater(result.net_pnl_lamports, 0)
         self.assertEqual(result.received_tokens_raw, 10_000)
