@@ -7,6 +7,7 @@ an exact-quantity SELL through the journaled loopback-only backend.
 from __future__ import annotations
 
 import base64
+import hashlib
 import time
 from typing import Any, Mapping
 
@@ -70,17 +71,24 @@ async def _confirm(session: aiohttp.ClientSession, url: str, signature: str, pol
 
 
 async def _send_setup(session: aiohttp.ClientSession, url: str, backend: LocalValidatorExecutionBackend,
-                      instructions: list[Instruction]) -> None:
+                      instructions: list[Instruction]) -> int:
     blockhash = await _latest_blockhash(session, url)
     encoded = _signed_transaction(instructions, backend.payer.pubkey(), backend.payer, blockhash)
     signature = await _rpc(session, url, "sendTransaction", [
         encoded, {"encoding": "base64", "skipPreflight": False, "preflightCommitment": "confirmed", "maxRetries": 0},
     ])
     await _confirm(session, url, signature)
+    tx_result = await _rpc(session, url, "getTransaction", [
+        signature, {"encoding": "jsonParsed", "commitment": "finalized", "maxSupportedTransactionVersion": 0},
+    ])
+    fee = tx_result.get("meta", {}).get("fee") if isinstance(tx_result, dict) else None
+    if isinstance(fee, bool) or not isinstance(fee, int) or fee < 0:
+        raise LocalValidatorError("local_fixture_setup_fee_missing")
+    return fee
 
 
 async def _ensure_user_accounts(backend: LocalValidatorExecutionBackend, mint: str, token_program: str,
-                                quote_budget_lamports: int) -> tuple[str, str]:
+                                quote_budget_lamports: int) -> tuple[str, str, int, int]:
     from solders.pubkey import Pubkey
 
     url = backend.rpc_url
@@ -116,8 +124,11 @@ async def _ensure_user_accounts(backend: LocalValidatorExecutionBackend, mint: s
                         AccountMeta(program, False, False),
                     ],
                 ))
+        rent_per_account = await _rpc(session, url, "getMinimumBalanceForRentExemption", [165])
+        rent_lamports = int(rent_per_account) * len(setup)
+        setup_network_fees = 0
         if setup:
-            await _send_setup(session, url, backend, setup)
+            setup_network_fees += await _send_setup(session, url, backend, setup)
         # Fund WSOL ATA and sync its native-token amount. This never touches a remote cluster.
         transfer_data = (2).to_bytes(4, "little") + int(quote_budget_lamports).to_bytes(8, "little")
         transfer = Instruction(
@@ -125,8 +136,8 @@ async def _ensure_user_accounts(backend: LocalValidatorExecutionBackend, mint: s
             [AccountMeta(owner, True, True), AccountMeta(quote_ata, False, True)],
         )
         sync_native = Instruction(quote_program, bytes((17,)), [AccountMeta(quote_ata, False, True)])
-        await _send_setup(session, url, backend, [transfer, sync_native])
-    return str(base_ata), str(quote_ata)
+        setup_network_fees += await _send_setup(session, url, backend, [transfer, sync_native])
+    return str(base_ata), str(quote_ata), rent_lamports, setup_network_fees
 
 
 async def execute_local_pump_round_trip(
@@ -141,7 +152,7 @@ async def execute_local_pump_round_trip(
     minimum_buy_token_raw: int,
     minimum_sell_quote_raw: int,
     round_trip_id: str,
-    decision_digest: str,
+    strategy_input_envelope: str,
 ) -> dict[str, Any]:
     """Run a localnet BUY and an exact-quantity SELL, both journaled and finalized."""
     if not isinstance(backend, LocalValidatorExecutionBackend) or backend.journal_pool is None:
@@ -150,8 +161,11 @@ async def execute_local_pump_round_trip(
         raise LocalValidatorError("local_fixture_venue_or_mint_invalid")
     if not 16 <= len(round_trip_id) <= 90:
         raise LocalValidatorError("local_fixture_round_trip_id_invalid")
-    if len(decision_digest) != 64 or any(ch not in "0123456789abcdef" for ch in decision_digest):
-        raise LocalValidatorError("local_fixture_decision_digest_invalid")
+    if not isinstance(strategy_input_envelope, str) or not 2 <= len(strategy_input_envelope) <= 28_000:
+        raise LocalValidatorError("local_fixture_strategy_input_envelope_required")
+    if not strategy_input_envelope.lstrip().startswith("{") or not strategy_input_envelope.rstrip().endswith("}"):
+        raise LocalValidatorError("local_fixture_strategy_input_envelope_invalid")
+    decision_digest = hashlib.sha256(strategy_input_envelope.encode("utf-8")).hexdigest()
     if accounts.get("base_mint") != mint or accounts.get("quote_mint") != WSOL_MINT:
         raise LocalValidatorError("local_fixture_account_mint_binding_mismatch")
     if accounts.get("quote_token_program") != str(TOKEN_PROGRAM_ID):
@@ -165,7 +179,7 @@ async def execute_local_pump_round_trip(
     if minimum_buy_token_raw > buy_token_amount_raw:
         raise LocalValidatorError("local_fixture_buy_minimum_exceeds_target")
 
-    base_ata, quote_ata = await _ensure_user_accounts(
+    base_ata, quote_ata, rent_lamports, setup_network_fees = await _ensure_user_accounts(
         backend, mint, token_program, quote_budget_lamports,
     )
     bound = dict(accounts)
@@ -204,6 +218,8 @@ async def execute_local_pump_round_trip(
         leg="buy", expected_input_raw=quote_budget_lamports,
         minimum_output_raw=minimum_buy_token_raw,
         idempotency_key=f"{round_trip_id}:buy", decision_digest=decision_digest,
+        strategy_input_envelope=strategy_input_envelope, rent_lamports=rent_lamports,
+        additional_network_fees_lamports=setup_network_fees,
     )
     exact_bought_raw = int(buy["output_amount_raw"])
     if exact_bought_raw <= 0:
@@ -228,6 +244,7 @@ async def execute_local_pump_round_trip(
         leg="sell", expected_input_raw=exact_bought_raw,
         minimum_output_raw=minimum_sell_quote_raw,
         idempotency_key=f"{round_trip_id}:sell", decision_digest=decision_digest,
+        strategy_input_envelope=strategy_input_envelope,
     )
     if int(sell["input_amount_raw"]) != exact_bought_raw:
         raise LocalValidatorError("local_fixture_sell_not_exact_buy_quantity")
