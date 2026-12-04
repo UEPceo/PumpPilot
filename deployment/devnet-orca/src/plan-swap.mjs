@@ -17,7 +17,7 @@ const DEVNET_GENESIS = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
 const ORCA_PROGRAM = "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc";
 const MAX_INPUT_LAMPORTS = 5_000_000n; // 0.005 SOL hard ceiling for this first Devnet harness.
 const MAX_SLIPPAGE_BPS = 100;
-const MAX_TX_BYTES = 1232;
+const MAX_TX_BYTES = 1232;\nconst WRAPPED_SOL_MINT = "So11111111111111111111111111111111111111112";
 
 export function assertDevnetGenesis(genesis) {
   if (genesis !== DEVNET_GENESIS) throw new Error("devnet_genesis_hash_mismatch");
@@ -27,7 +27,7 @@ export function assertPoolOwner(owner) {
   if (owner !== ORCA_PROGRAM) throw new Error("orca_pool_program_owner_mismatch");
 }
 
-export function assertSwapBounds(inputAmount, slippageBps) {
+export function assertIndependentHttpsRpcUrls(rpcA, rpcB) {\n  let a;\n  let b;\n  try { a = new URL(rpcA); b = new URL(rpcB); } catch { throw new Error("devnet_rpc_url_invalid"); }\n  if (a.protocol !== "https:" || b.protocol !== "https:") throw new Error("devnet_rpc_https_required");\n  if (a.hostname === b.hostname) throw new Error("two_independent_devnet_rpcs_required");\n}\n\nexport function assertSwapBounds(inputAmount, slippageBps) {
   const amount = BigInt(inputAmount);
   if (amount <= 0n || amount > MAX_INPUT_LAMPORTS) throw new Error("devnet_swap_input_out_of_bounds");
   if (!Number.isInteger(slippageBps) || slippageBps < 1 || slippageBps > MAX_SLIPPAGE_BPS) {
