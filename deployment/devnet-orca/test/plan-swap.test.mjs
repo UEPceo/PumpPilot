@@ -25,3 +25,9 @@ test("enforces a 0.005 SOL maximum exact-input amount", () => {
   assert.throws(() => assertSwapBounds("5000001", 50), /devnet_swap_input_out_of_bounds/);
   assert.throws(() => assertSwapBounds("1000000", 101), /devnet_swap_slippage_out_of_bounds/);
 });
+
+test("requires two HTTPS RPC hosts", () => {
+  assert.doesNotThrow(() => assertIndependentHttpsRpcUrls("https://rpc-a.example", "https://rpc-b.example"));
+  assert.throws(() => assertIndependentHttpsRpcUrls("http://rpc-a.example", "https://rpc-b.example"), /devnet_rpc_https_required/);
+  assert.throws(() => assertIndependentHttpsRpcUrls("https://same.example/a", "https://same.example/b"), /two_independent_devnet_rpcs_required/);
+});
