@@ -363,7 +363,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                  (mint, provider_b, 101, now, __import__("json").dumps(holder_accounts))],
             )
 
-        path = f"/internal/v1/market/{mint}/strategy-input-evidence"
+        path = f"/internal/v1/market/{mint}/strategy-input-evidence?account_id={self.account_id}"
         denied = await self.client.get(path)
         self.assertEqual(denied.status, 401)
         response = await self.client.get(path, headers=self.signed_headers("GET", path))
