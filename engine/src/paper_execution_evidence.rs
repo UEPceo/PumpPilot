@@ -92,7 +92,7 @@ impl ExecutionEvidenceReport {
     /// Validate one execution leg. A route quote by itself is never sufficient.
     pub fn validate(self) -> Result<ValidatedExecutionEvidence, EvidenceError> {
         if self.mint.len() < 32 || self.mint.len() > 44
-            || !self.mint.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            || !self.mint.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l')) {
             return Err(EvidenceError::InvalidMint);
         }
         if self.quote_mint.len() < 32 || self.quote_mint.len() > 44
