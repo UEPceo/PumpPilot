@@ -1,0 +1,337 @@
+"""Read-only, dual-RPC PumpSwap pool snapshot and fee-aware round-trip quotes.
+
+Only canonical SOL-quoted PumpSwap pools are accepted here. Boost pools with
+virtual quote reserves, non-SOL quote assets, unknown fee schedules and stale
+provider state fail closed. Quotes never authorize execution.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+from dataclasses import asdict, dataclass
+from typing import Any
+
+import aiohttp
+
+from .pump_account_decoders import (
+    PUMP_PROGRAM_ID, PUMP_FEES_PROGRAM_ID, PUMPSWAP_PROGRAM_ID,
+    TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, Token2022TransferFeeConfig,
+    calculate_transfer_fee, decode_pumpswap_pool, decode_pumpswap_vault,
+    decode_pumpswap_global_config, decode_pump_fee_config,
+    decode_token2022_transfer_fee_config,
+)
+from .pump_fee_evidence import (
+    PumpFeeEvidenceError, RpcAccountEvidence, _rpc_account, _validate_rpc_pair,
+)
+from .pumpfun_net_quote import (
+    FeeTier, PumpFeeRates, pump_swap_fee_rates,
+)
+
+WSOL_MINT = "So11111111111111111111111111111111111111112"
+
+
+class PumpSwapQuoteError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class PumpSwapSnapshot:
+    mint: str
+    pool_address: str
+    slot: int
+    provider_a_slot: int
+    provider_b_slot: int
+    pool: Any
+    base_vault: Any
+    quote_vault: Any
+    base_mint_owner: str
+    base_mint_supply_raw: int
+    base_mint_decimals: int
+    base_transfer_fee: Token2022TransferFeeConfig | None
+    fee_rates: PumpFeeRates
+    fee_config_digest: str
+    global_config_digest: str
+    pool_digest: str
+    base_vault_digest: str
+    quote_vault_digest: str
+    mint_digest: str
+
+
+@dataclass(frozen=True)
+class PumpSwapRoundTripQuote:
+    quote_input_raw: int
+    buy_base_gross_raw: int
+    buy_transfer_fee_raw: int
+    base_received_raw: int
+    sell_transfer_fee_raw: int
+    base_delivered_to_pool_raw: int
+    sell_quote_gross_raw: int
+    buy_protocol_fee_raw: int
+    buy_lp_fee_raw: int
+    buy_creator_fee_raw: int
+    sell_protocol_fee_raw: int
+    sell_lp_fee_raw: int
+    sell_creator_fee_raw: int
+    sell_quote_net_raw: int
+    trading_net_pnl_raw: int
+    trading_net_return_bps: int
+    fee_rates: PumpFeeRates
+    costs_complete: bool
+    all_in_net_pnl_raw: int | None
+
+
+def _digest(owner: str, data: bytes) -> str:
+    return hashlib.sha256(owner.encode() + b"\\0" + data).hexdigest()
+
+
+async def _dual_account(session: aiohttp.ClientSession, address: str, rpc_a: str,
+                        rpc_b: str, bearer_a: str, bearer_b: str):
+    a, b = await asyncio.gather(
+        _rpc_account(session, rpc_a, bearer_a, address),
+        _rpc_account(session, rpc_b, bearer_b, address),
+    )
+    if a.owner != b.owner or a.data != b.data:
+        raise PumpSwapQuoteError("pumpswap_provider_account_conflict")
+    if abs(a.slot - b.slot) > 2:
+        raise PumpSwapQuoteError("pumpswap_provider_slot_gap")
+    return a, b
+
+
+def derive_pumpswap_pool_address(*, index: int, creator: str, base_mint: str,
+                                 quote_mint: str = WSOL_MINT) -> str:
+    from solders.pubkey import Pubkey
+    if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index <= 65535:
+        raise PumpSwapQuoteError("pumpswap_pool_index_invalid")
+    try:
+        program = Pubkey.from_string(PUMPSWAP_PROGRAM_ID)
+        seeds = [b"pool", index.to_bytes(2, "little"),
+                 bytes(Pubkey.from_string(creator)), bytes(Pubkey.from_string(base_mint)),
+                 bytes(Pubkey.from_string(quote_mint))]
+        return str(Pubkey.find_program_address(seeds, program)[0])
+    except Exception:
+        raise PumpSwapQuoteError("pumpswap_pool_pda_input_invalid") from None
+
+
+async def fetch_pumpswap_snapshot(
+    session: aiohttp.ClientSession, *, mint: str, creator: str,
+    rpc_a: str, rpc_b: str, bearer_a: str = "", bearer_b: str = "",
+    pool_index: int = 0, max_slot_age: int = 2,
+) -> PumpSwapSnapshot:
+    """Read pool, vaults, mint and fee accounts twice; require byte-identical state."""
+    _validate_rpc_pair(rpc_a, rpc_b)
+    pool_address = derive_pumpswap_pool_address(
+        index=pool_index, creator=creator, base_mint=mint, quote_mint=WSOL_MINT,
+    )
+    global_address = _pda([b"global_config"], PUMPSWAP_PROGRAM_ID)
+    fee_address = _pda([b"fee_config", bytes.fromhex("0c14defc825ec67694250818bb654065f4298d3156d571b4d4f8090c18e9a863")], PUMP_FEES_PROGRAM_ID)
+    addresses = (pool_address, global_address, fee_address, mint)
+    pairs = await asyncio.gather(*(
+        _dual_account(session, address, rpc_a, rpc_b, bearer_a, bearer_b)
+        for address in addresses
+    ))
+    pool_a, pool_b = pairs[0]
+    global_a, global_b = pairs[1]
+    fee_a, fee_b = pairs[2]
+    mint_a, mint_b = pairs[3]
+    if pool_a.owner != PUMPSWAP_PROGRAM_ID:
+        raise PumpSwapQuoteError("pumpswap_pool_owner_mismatch")
+    pool = decode_pumpswap_pool(
+        pool_a.data, actual_owner=pool_a.owner, address=pool_address,
+        expected_base_mint=mint, expected_quote_mint=WSOL_MINT,
+    )
+    if pool.virtual_quote_reserves != 0:
+        raise PumpSwapQuoteError("pumpswap_boost_pool_not_supported")
+    if pool.index != pool_index or pool.creator != creator:
+        raise PumpSwapQuoteError("pumpswap_pool_identity_mismatch")
+    if global_a.owner != PUMPSWAP_PROGRAM_ID:
+        raise PumpSwapQuoteError("pumpswap_global_config_owner_mismatch")
+    global_cfg = decode_pumpswap_global_config(global_a.data, actual_owner=global_a.owner)
+    if global_cfg.disable_flags & (1 << 3) or global_cfg.disable_flags & (1 << 4):
+        raise PumpSwapQuoteError("pumpswap_trading_disabled")
+    if fee_a.owner != PUMP_FEES_PROGRAM_ID:
+        raise PumpSwapQuoteError("pumpswap_fee_config_owner_mismatch")
+    fee_cfg = decode_pump_fee_config(fee_a.data, actual_owner=fee_a.owner)
+
+    base_vault_pair, quote_vault_pair = await asyncio.gather(
+        _dual_account(session, pool.base_vault, rpc_a, rpc_b, bearer_a, bearer_b),
+        _dual_account(session, pool.quote_vault, rpc_a, rpc_b, bearer_a, bearer_b),
+    )
+    base_a, base_b = base_vault_pair
+    quote_a, quote_b = quote_vault_pair
+    base_vault = decode_pumpswap_vault(
+        base_a.data, actual_owner=base_a.owner, expected_mint=mint,
+        expected_authority=pool_address,
+    )
+    quote_vault = decode_pumpswap_vault(
+        quote_a.data, actual_owner=quote_a.owner, expected_mint=WSOL_MINT,
+        expected_authority=pool_address,
+    )
+    if quote_vault.token_program != TOKEN_PROGRAM_ID:
+        raise PumpSwapQuoteError("pumpswap_wsol_vault_program_invalid")
+    if mint_a.owner != mint_b.owner or mint_a.data != mint_b.data:
+        raise PumpSwapQuoteError("pumpswap_mint_provider_conflict")
+    if mint_a.owner not in (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID):
+        raise PumpSwapQuoteError("pumpswap_base_mint_program_unknown")
+    if mint_a.owner == TOKEN_PROGRAM_ID:
+        if len(mint_a.data) != 82 or mint_a.data[45] != 1:
+            raise PumpSwapQuoteError("pumpswap_spl_mint_layout_invalid")
+        decimals = mint_a.data[44]
+        transfer_cfg = None
+    else:
+        if len(mint_a.data) < 166 or mint_a.data[165] != 1:
+            raise PumpSwapQuoteError("pumpswap_token2022_mint_layout_invalid")
+        decimals = mint_a.data[44]
+        try:
+            transfer_cfg = decode_token2022_transfer_fee_config(
+                mint_a.data, actual_owner=mint_a.owner,
+            )
+        except Exception as exc:
+            # Missing transfer-fee extension means a valid zero-tax Token-2022 mint.
+            if "extension_missing" not in str(exc):
+                raise
+            transfer_cfg = None
+    supply = int.from_bytes(mint_a.data[36:44], "little")
+    if not 0 <= decimals <= 18 or supply <= 0:
+        raise PumpSwapQuoteError("pumpswap_base_mint_supply_invalid")
+
+    # Pool index zero is the canonical Pump migration pool and uses Pump's
+    # dynamic FeeConfig tiers. Other pools use explicit GlobalConfig flat fees.
+    market_cap = (quote_vault.amount_raw * supply) // base_vault.amount_raw if base_vault.amount_raw else 0
+    tiers = tuple(FeeTier(
+        market_cap_threshold=t.market_cap_lamports_threshold,
+        protocol_fee_bps=t.fees.protocol_fee_bps,
+        creator_fee_bps=t.fees.creator_fee_bps,
+        lp_fee_bps=t.fees.lp_fee_bps,
+    ) for t in fee_cfg.fee_tiers)
+    flat = PumpFeeRates(
+        protocol_fee_bps=global_cfg.protocol_fee_basis_points,
+        creator_fee_bps=pool.creator_fee_bps,
+        lp_fee_bps=global_cfg.lp_fee_basis_points,
+    )
+    try:
+        rates = pump_swap_fee_rates(
+            global_cfg.protocol_fee_basis_points, pool.creator_fee_bps,
+            global_cfg.lp_fee_basis_points, tiers if tiers else None, flat,
+            pool_index == 0, market_cap,
+        )
+    except Exception as exc:
+        raise PumpSwapQuoteError("pumpswap_fee_schedule_invalid") from None
+    slots = [pool_a.slot, pool_b.slot, global_a.slot, global_b.slot, fee_a.slot, fee_b.slot,
+             mint_a.slot, mint_b.slot, base_a.slot, base_b.slot, quote_a.slot, quote_b.slot]
+    conservative, observed = min(slots), max(slots)
+    if observed - conservative > max_slot_age:
+        raise PumpSwapQuoteError("pumpswap_snapshot_stale")
+    return PumpSwapSnapshot(
+        mint, pool_address, conservative, pool_a.slot, pool_b.slot, pool,
+        base_vault, quote_vault, mint_a.owner, supply, decimals, transfer_cfg,
+        rates, _digest(fee_a.owner, fee_a.data), _digest(global_a.owner, global_a.data),
+        _digest(pool_a.owner, pool_a.data), _digest(base_a.owner, base_a.data),
+        _digest(quote_a.owner, quote_a.data), _digest(mint_a.owner, mint_a.data),
+    )
+
+
+def _pda(seeds: list[bytes], program_id: str) -> str:
+    from solders.pubkey import Pubkey
+    return str(Pubkey.find_program_address(seeds, Pubkey.from_string(program_id))[0])
+
+
+def _fee(amount: int, bps: int) -> int:
+    if isinstance(amount, bool) or not isinstance(amount, int) or amount < 0:
+        raise PumpSwapQuoteError("pumpswap_amount_invalid")
+    if isinstance(bps, bool) or not isinstance(bps, int) or not 0 <= bps <= 10_000:
+        raise PumpSwapQuoteError("pumpswap_fee_rate_invalid")
+    return (amount * bps + 9_999) // 10_000 if amount and bps else 0
+
+
+def quote_pumpswap_round_trip(
+    snapshot: PumpSwapSnapshot, quote_input_raw: int, *,
+    buy_network_fee_raw: int | None = None, sell_network_fee_raw: int | None = None,
+    buy_priority_fee_raw: int | None = None, sell_priority_fee_raw: int | None = None,
+    buy_rent_raw: int | None = None, sell_rent_raw: int | None = None,
+    buy_jito_tip_raw: int | None = None, sell_jito_tip_raw: int | None = None,
+) -> PumpSwapRoundTripQuote:
+    """Exact-input constant-product estimate with separately itemized fees.
+
+    Network/rent/tip fields are optional. If any is unknown, all-in PnL is
+    withheld; trading PnL still includes venue and token transfer fees.
+    """
+    if isinstance(quote_input_raw, bool) or not isinstance(quote_input_raw, int) or quote_input_raw <= 0:
+        raise PumpSwapQuoteError("pumpswap_quote_input_invalid")
+    base_reserve, quote_reserve = snapshot.base_vault.amount_raw, snapshot.quote_vault.amount_raw
+    if base_reserve <= 0 or quote_reserve <= 0:
+        raise PumpSwapQuoteError("pumpswap_pool_reserves_zero")
+    rates = snapshot.fee_rates
+    buy_protocol = _fee(quote_input_raw, rates.protocol_fee_bps)
+    buy_lp = _fee(quote_input_raw, rates.lp_fee_bps)
+    buy_creator = _fee(quote_input_raw, rates.creator_fee_bps)
+    buy_total = buy_protocol + buy_lp + buy_creator
+    if buy_total >= quote_input_raw:
+        raise PumpSwapQuoteError("pumpswap_buy_fees_exceed_input")
+    pool_quote_in = quote_input_raw - buy_total
+    buy_base_gross = (base_reserve * pool_quote_in) // (quote_reserve + pool_quote_in)
+    if buy_base_gross <= 0 or buy_base_gross >= base_reserve:
+        raise PumpSwapQuoteError("pumpswap_buy_output_invalid")
+    buy_transfer = 0
+    if snapshot.base_transfer_fee is not None:
+        buy_transfer = calculate_transfer_fee(
+            buy_base_gross, snapshot.base_transfer_fee.for_epoch(0),
+        )
+    base_received = buy_base_gross - buy_transfer
+    sell_transfer = 0
+    if snapshot.base_transfer_fee is not None:
+        sell_transfer = calculate_transfer_fee(
+            base_received, snapshot.base_transfer_fee.for_epoch(0),
+        )
+    pool_base_in = base_received - sell_transfer
+    if pool_base_in <= 0 or pool_base_in >= base_reserve:
+        raise PumpSwapQuoteError("pumpswap_sell_input_invalid")
+    sell_quote_gross = (quote_reserve * pool_base_in) // (base_reserve + pool_base_in)
+    sell_protocol = _fee(sell_quote_gross, rates.protocol_fee_bps)
+    sell_lp = _fee(sell_quote_gross, rates.lp_fee_bps)
+    sell_creator = _fee(sell_quote_gross, rates.creator_fee_bps)
+    sell_total = sell_protocol + sell_lp + sell_creator
+    if sell_total >= sell_quote_gross:
+        raise PumpSwapQuoteError("pumpswap_sell_fees_exceed_output")
+    sell_quote_net = sell_quote_gross - sell_total
+    pnl = sell_quote_net - quote_input_raw
+    trading_return = (pnl * 10_000) // quote_input_raw
+    costs = (buy_network_fee_raw, sell_network_fee_raw, buy_priority_fee_raw,
+             sell_priority_fee_raw, buy_rent_raw, sell_rent_raw,
+             buy_jito_tip_raw, sell_jito_tip_raw)
+    costs_complete = all(v is not None for v in costs)
+    if costs_complete:
+        if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in costs):
+            raise PumpSwapQuoteError("pumpswap_execution_cost_invalid")
+        all_in_pnl = pnl - sum(costs)
+    else:
+        all_in_pnl = None
+    return PumpSwapRoundTripQuote(
+        quote_input_raw, buy_base_gross, buy_transfer, base_received,
+        sell_transfer, pool_base_in, sell_quote_gross,
+        buy_protocol, buy_lp, buy_creator, sell_protocol, sell_lp,
+        sell_creator, sell_quote_net, pnl, trading_return, rates,
+        costs_complete, all_in_pnl,
+    )
+
+
+async def persist_pumpswap_quote(conn, snapshot: PumpSwapSnapshot, quote: PumpSwapRoundTripQuote) -> int:
+    payload = json.dumps(asdict(quote), default=lambda v: v.value if hasattr(v, "value") else str(v),
+                         sort_keys=True, separators=(",", ":"))
+    row = await conn.fetchrow(
+        """INSERT INTO pumpfun_pumpswap_quotes
+           (mint,pool_address,slot,quote_input_raw,quote_payload,fee_provenance)
+           VALUES($1,$2,$3,$4,$5::jsonb,$6::jsonb) RETURNING quote_id""",
+        snapshot.mint, snapshot.pool_address, snapshot.slot, quote.quote_input_raw,
+        payload, json.dumps({
+            "fee_config_digest": snapshot.fee_config_digest,
+            "global_config_digest": snapshot.global_config_digest,
+            "pool_digest": snapshot.pool_digest,
+            "base_vault_digest": snapshot.base_vault_digest,
+            "quote_vault_digest": snapshot.quote_vault_digest,
+            "mint_digest": snapshot.mint_digest,
+            "provider_a_slot": snapshot.provider_a_slot,
+            "provider_b_slot": snapshot.provider_b_slot,
+        }, sort_keys=True, separators=(",", ":")),
+    )
+    return int(row["quote_id"])
