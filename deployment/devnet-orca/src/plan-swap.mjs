@@ -52,6 +52,16 @@ export function assertSwapBounds(inputAmount, slippageBps) {
   }
 }
 
+export function assertTokenAmountBounds(inputAmount, slippageBps) {
+  const amount = BigInt(inputAmount);
+  if (amount <= 0n || amount > 18_446_744_073_709_551_615n) {
+    throw new Error("devnet_exit_token_amount_out_of_bounds");
+  }
+  if (!Number.isInteger(slippageBps) || slippageBps < 1 || slippageBps > MAX_SLIPPAGE_BPS) {
+    throw new Error("devnet_swap_slippage_out_of_bounds");
+  }
+}
+
 export function assertPoolPair(poolInfo, requestedPool, inputMint, outputMint) {
   if (!poolInfo || poolInfo.initialized !== true) throw new Error("orca_pool_not_initialized");
   if (poolInfo.address !== requestedPool) throw new Error("orca_pool_address_mismatch");
@@ -159,7 +169,7 @@ export function assertSimulationSlotAgreement(a, b) {
  * It performs unsigned, signature-verification-disabled simulation on two RPCs only.
  * It does not sign, broadcast, or create a PAPER fill.
  */
-export async function planDevnetSwap({
+async function planDevnetExactInputSwap({
   rpcA,
   rpcB,
   wallet,
@@ -169,19 +179,28 @@ export async function planDevnetSwap({
   inputAmount,
   tickSpacing = 64,
   slippageBps = 50,
-}) {
+}, tradeSide = "buy") {
   if (!wallet || !pool || !inputMint || !outputMint) {
     throw new Error("wallet_pool_and_both_mints_required");
   }
   assertIndependentHttpsRpcUrls(rpcA, rpcB);
-  if (inputMint !== WRAPPED_SOL_MINT) throw new Error("devnet_buy_input_must_be_wrapped_sol");
-  if (outputMint === WRAPPED_SOL_MINT || outputMint === inputMint) {
-    throw new Error("devnet_buy_output_mint_invalid");
+  if (tradeSide === "buy") {
+    if (inputMint !== WRAPPED_SOL_MINT) throw new Error("devnet_buy_input_must_be_wrapped_sol");
+    if (outputMint === WRAPPED_SOL_MINT || outputMint === inputMint) {
+      throw new Error("devnet_buy_output_mint_invalid");
+    }
+    assertSwapBounds(inputAmount, slippageBps);
+  } else if (tradeSide === "sell") {
+    if (outputMint !== WRAPPED_SOL_MINT || inputMint === WRAPPED_SOL_MINT) {
+      throw new Error("devnet_exit_mints_invalid");
+    }
+    assertTokenAmountBounds(inputAmount, slippageBps);
+  } else {
+    throw new Error("devnet_trade_side_invalid");
   }
   if (!Number.isInteger(tickSpacing) || tickSpacing < 1 || tickSpacing > 65535) {
     throw new Error("orca_tick_spacing_invalid");
   }
-  assertSwapBounds(inputAmount, slippageBps);
 
   const [genesisA, genesisB] = await Promise.all([
     rpcCall(rpcA, "getGenesisHash"),
@@ -321,6 +340,7 @@ export async function planDevnetSwap({
 
   return {
     status: "unsigned_dual_rpc_simulated_plan",
+    trade_side: tradeSide,
     cluster: "devnet",
     deployment: {
       program_id: WhirlpoolDeployment.devnet.programId,
@@ -357,6 +377,30 @@ export async function planDevnetSwap({
     execution_ready: false,
     paper_fill_created: false,
   };
+}
+
+export function planDevnetSwap(args) {
+  return planDevnetExactInputSwap(args, "buy");
+}
+
+/**
+ * Builds the reverse exact-input sell plan using the precise raw token quantity
+ * returned by the finalized buy. No floating-point conversion is accepted.
+ */
+export function planDevnetExitSwap({
+  tokenMint,
+  exactTokenAmount,
+  ...rest
+}) {
+  if (!tokenMint || exactTokenAmount === undefined || exactTokenAmount === null) {
+    throw new Error("devnet_exit_exact_raw_amount_required");
+  }
+  return planDevnetExactInputSwap({
+    ...rest,
+    inputMint: tokenMint,
+    outputMint: WRAPPED_SOL_MINT,
+    inputAmount: exactTokenAmount,
+  }, "sell");
 }
 
 function parseArgs(argv) {
