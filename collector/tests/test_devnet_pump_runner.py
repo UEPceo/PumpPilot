@@ -111,7 +111,7 @@ class DevnetPumpAccountQuorumTests(unittest.IsolatedAsyncioTestCase):
         ]
         response = {"context": {"slot": 100}, "value": values}
         with patch("collector.devnet_pump_runner._rpc", new=AsyncMock(side_effect=[response, response])):
-            with patch("collector.pump_account_decoders.decode_pumpswap_vault"):
+            with patch("collector.pump_account_decoders.decode_pumpswap_vault"), patch("collector.pump_account_decoders.decode_pump_fee_config"), patch("collector.pump_account_decoders.decode_pump_global_fees"):
                 result = await verify_pump_devnet_accounts_on_two_rpcs(
                     object(), "https://a.example", "https://b.example", plan,
                 )
