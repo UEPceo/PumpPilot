@@ -97,3 +97,41 @@ class MarketObserverRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MarketObserverWatchConstraintTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bootstrap_watch_uses_non_research_decision_mode(self):
+        class Conn:
+            def __init__(self):
+                self.executed = []
+            async def execute(self, query, *args):
+                self.executed.append((query, args))
+            async def fetchval(self, query, *args):
+                return "3ecb9ccb-2aa4-458d-ae24-fccfcf8c9d05"
+            async def fetch(self, query, *args):
+                return [{
+                    "mint": TOKEN, "candidate_state": "blocked", "preselection_score": 35,
+                    "dual_provider_flow_events": 0, "unique_buyers_5m": 0,
+                    "unique_sellers_5m": 0, "candles_1m_count": 0, "market_data_age_ms": 1000,
+                    "missing_evidence": [], "readiness_evidence": {},
+                    "snapshot_id": 501, "pair_address": "Pair501",
+                    "price_usd": Decimal("0.001"), "liquidity_usd": Decimal("1000"),
+                    "volume_m5_usd": Decimal("10"), "buys_m5": 1, "sells_m5": 0,
+                    "observed_at": datetime(2026, 12, 4, tzinfo=timezone.utc),
+                }]
+            def transaction(self):
+                return FakeSessionContext(self)
+        class Pool:
+            def __init__(self):
+                self.conn = Conn()
+            def acquire(self):
+                return FakeSessionContext(self.conn)
+        pool = Pool()
+        inserted = await __import__(
+            "collector.market_observer", fromlist=["persist_preselection_observations"]
+        ).persist_preselection_observations(pool)
+        self.assertEqual(inserted, 1)
+        inserts = [q for q, _ in pool.conn.executed if "INSERT INTO paper_" in q]
+        self.assertEqual(len(inserts), 2)
+        for query in inserts:
+            self.assertIn("'Watch',$4,FALSE,0,7", query)
