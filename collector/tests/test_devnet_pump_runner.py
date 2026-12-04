@@ -52,15 +52,15 @@ class DevnetPumpAccountEvidenceTests(unittest.TestCase):
             "account_evidence": {
                 role: {
                     "address": address,
-                    "owner": "11111111111111111111111111111111",
+                    "owner": owner,
                     "sha256": "a" * 64,
                 }
-                for role, address in {
-                    "mint": "So11111111111111111111111111111111111111112",
-                    "curve_or_pool": "11111111111111111111111111111111",
-                    "global_or_global_config": "SysvarRent111111111111111111111111111111111",
-                    "fee_config": "SysvarC1ock11111111111111111111111111111111",
-                }.items()
+                for role, address, owner in [
+                    ("mint", "So11111111111111111111111111111111111111112", "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
+                    ("curve_or_pool", "11111111111111111111111111111111", "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"),
+                    ("global_or_global_config", "SysvarRent111111111111111111111111111111111", "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"),
+                    ("fee_config", "SysvarC1ock11111111111111111111111111111111", "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojZV"),
+                ]
             },
         }
         entries = _account_evidence_entries(plan)
