@@ -235,7 +235,7 @@ def validate_pump_devnet_transaction(
             if actual not in value:
                 raise PumpDevnetGuardError("pump_token_program_mismatch")
         elif actual != value:
-            raise PumpDevnetGuardError("pump_swap_account_binding_mismatch")
+            raise PumpDevnetGuardError(f"pump_swap_account_binding_mismatch_{index}")
 
     if venue == "pump":
         writable_positions = {5, 6, 7, 8, 9, 10, 11, 13}
