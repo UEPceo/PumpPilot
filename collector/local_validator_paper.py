@@ -395,4 +395,5 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             "transaction_digest":hashlib.sha256(signed_raw).hexdigest(),
             "slot":tx_slot, "network_fee_lamports":meta.get("fee"),
             "simulation_only":False, "signed":True, "broadcast":True,
-            "cluster":"localnet", "payer":self.payer_pubkey}
+            "cluster":"localnet", "payer":self.payer_pubkey,
+            "journal_execution_id":str(journal_execution_id), "journal_status":"reconciled"}
