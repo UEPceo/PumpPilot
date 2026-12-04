@@ -7,6 +7,7 @@ import hashlib
 from typing import Any
 import aiohttp
 from solders.transaction import VersionedTransaction
+from solders.signature import Signature
 
 TOKEN_PROGRAM_IDS = frozenset({
     "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
