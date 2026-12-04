@@ -11,34 +11,36 @@ pub enum ExecutionLeg { Buy, Sell }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimulationOrigin {
-    LocalDeterministicValidator,
+    LocalDeterministicHarness,
     IndependentRpc,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutionEvidenceReport {
-    pub origin: SimulationOrigin,
-    pub leg: ExecutionLeg,
-    pub mint: String,
-    pub transaction_digest: String,
-    pub pre_state_digest: String,
-    pub post_state_digest: String,
-    pub observed_slot: u64,
-    pub simulated_slot: u64,
-    pub blockhash_valid: bool,
-    pub transaction_built: bool,
-    pub simulation_succeeded: bool,
-    pub exact_account_delta_verified: bool,
-    pub input_amount_raw: u128,
-    pub output_amount_raw: u128,
-    pub token_decimals: u8,
-    pub token_program_verified: bool,
-    pub network_fees_lamports: u64,
-    pub priority_fees_lamports: u64,
-    pub rent_lamports: u64,
-    pub transfer_fees_lamports: u64,
-    pub quote_age_ms: u64,
-    pub max_quote_age_ms: u64,
+    pub(crate) origin: SimulationOrigin,
+    pub(crate) leg: ExecutionLeg,
+    pub(crate) mint: String,
+    pub(crate) transaction_digest: String,
+    pub(crate) pre_state_digest: String,
+    pub(crate) post_state_digest: String,
+    pub(crate) observed_slot: u64,
+    pub(crate) simulated_slot: u64,
+    pub(crate) blockhash_valid: bool,
+    pub(crate) transaction_built: bool,
+    pub(crate) simulation_succeeded: bool,
+    pub(crate) exact_account_delta_verified: bool,
+    pub(crate) input_amount_raw: u128,
+    pub(crate) output_amount_raw: u128,
+    pub(crate) token_decimals: u8,
+    pub(crate) token_program_verified: bool,
+    pub(crate) network_fees_lamports: u64,
+    pub(crate) priority_fees_lamports: u64,
+    pub(crate) rent_lamports: u64,
+    pub(crate) transfer_fees_lamports: u64,
+    /// Token-denominated transfer fee; kept separate from lamport network fees.
+    pub(crate) transfer_fee_amount_raw: u128,
+    pub(crate) quote_age_ms: u64,
+    pub(crate) max_quote_age_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +69,7 @@ pub enum EvidenceError {
     TokenProgramUnverified,
     QuoteStale,
     FeeOverflow,
+    StateContinuityMismatch,
 }
 
 impl fmt::Display for EvidenceError {
@@ -137,6 +140,10 @@ impl ValidatedRoundTrip {
         if buy.report.origin != sell.report.origin {
             return Err(EvidenceError::AccountDeltaNotVerified);
         }
+        if buy.report.post_state_digest != sell.report.pre_state_digest
+            || sell.report.simulated_slot < buy.report.simulated_slot {
+            return Err(EvidenceError::StateContinuityMismatch);
+        }
         Ok(Self { buy, sell })
     }
     pub fn buy(&self) -> &ValidatedExecutionEvidence { &self.buy }
@@ -149,12 +156,12 @@ mod tests {
 
     fn report(leg: ExecutionLeg) -> ExecutionEvidenceReport {
         ExecutionEvidenceReport {
-            origin: SimulationOrigin::LocalDeterministicValidator,
+            origin: SimulationOrigin::LocalDeterministicHarness,
             leg,
             mint: "So11111111111111111111111111111111111111112".into(),
             transaction_digest: "a".repeat(64),
-            pre_state_digest: "b".repeat(64),
-            post_state_digest: "c".repeat(64),
+            pre_state_digest: if leg == ExecutionLeg::Buy { "b" } else { "c" }.repeat(64),
+            post_state_digest: if leg == ExecutionLeg::Buy { "c" } else { "d" }.repeat(64),
             observed_slot: 100,
             simulated_slot: 100,
             blockhash_valid: true,
@@ -169,6 +176,7 @@ mod tests {
             priority_fees_lamports: 1_000,
             rent_lamports: 0,
             transfer_fees_lamports: 0,
+            transfer_fee_amount_raw: 0,
             quote_age_ms: 100,
             max_quote_age_ms: 2_000,
         }
@@ -228,6 +236,18 @@ mod tests {
         let buy = report(ExecutionLeg::Buy).validate().unwrap();
         let sell = report(ExecutionLeg::Sell).validate().unwrap();
         assert!(ValidatedRoundTrip::validate(buy, sell).is_ok());
+    }
+
+    #[test]
+    fn round_trip_rejects_discontinuous_pool_state() {
+        let buy = report(ExecutionLeg::Buy).validate().unwrap();
+        let mut sell_report = report(ExecutionLeg::Sell);
+        sell_report.pre_state_digest = "d".repeat(64);
+        let sell = sell_report.validate().unwrap();
+        assert_eq!(
+            ValidatedRoundTrip::validate(buy, sell),
+            Err(EvidenceError::StateContinuityMismatch)
+        );
     }
 
     #[test]

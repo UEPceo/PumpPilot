@@ -152,3 +152,5 @@ pub mod cost_model;
 pub mod execution_router;
 
 pub mod paper_execution_evidence;
+
+pub mod paper_local_harness;
