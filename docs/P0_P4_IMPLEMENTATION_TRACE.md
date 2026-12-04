@@ -11,10 +11,10 @@ The ordinary market-candidate path remains observation-only by design. A separat
 | Phase | Existing components | Actual boundary / missing link | Status |
 |---|---|---|---|
 | P0 — validated PAPER E2E | Pump V3/PumpSwap V2 builders; loopback validator; durable journal; sealed Rust importer; daemon handoff; restart acceptance script | Code and CI integrated. Runtime acceptance still needs a fresh collector feed, a verified pool manifest, and one successful VPS localnet run with exact Neon evidence. Token-2022 remains fail-closed. | CODE INTEGRATED / ACCEPTANCE PENDING |
-| P1 — net quotes | dual-RPC Pump curve observer; Jupiter exact-notional unsigned preflight | Pump curve is gross-only; completed curves rejected; fee schedule/Token-2022/rent/priority/tip completeness missing. No PumpSwap observer/decoder found in production quote path. | BLOCKED |
+| P1 — net quotes | dual-RPC Pump curve + PumpSwap pool/vault observers; dynamic fee tiers; Token-2022 transfer fees; net BUY/SELL estimates; immutable quote provenance; liquidity graph | Code now persists fee-aware round-trip estimates for supported SOL-quoted curve and PumpSwap pools. Wallet-specific rent and exact transaction network/priority/tip costs remain unknown until a concrete transaction/account context exists; quotes deliberately remain non-executable. | CODE INTEGRATED / RUNTIME ACCEPTANCE PENDING |
 | P2 — canonical StrategyInput | collector HMAC evidence envelope; Rust adapter; shared builder and freshness checks | Candidate observer evaluates/audits but does not pass to execution. Candidate queue deliberately reports readiness/authorization false. Need one canonical production assembly/evaluation result consumed by PAPER and later LIVE. | PARTIAL |
-| P3 — execution backend | quote router; PAPER position book; separate Devnet Orca runner | No common `ExecutionBackend` trait. Quote routing is not transaction execution. Need separate typed backends and origin-bound evidence. | BLOCKED |
-| P4 — Devnet lifecycle | Turnkey Devnet signer; Orca instruction guard; dual-RPC simulation, broadcast, finality and journal | This is Orca-only and separately gated. It is not Pump.fun/PumpSwap, is not wired to the PumpPilot strategy loop and does not establish LIVE readiness. | PARTIAL |
+| P3 — execution backend | typed `DevnetExecutionSubmitBackend` contract; exact Devnet genesis-bound permit; explicit operator approval; typed submission receipt | The Devnet-only submission capability contract is merged. A concrete production backend and canonical routing from strategy/PAPER remain separate implementation gates; this contract does not authorize Mainnet. | CONTRACT MERGED / IMPLEMENTATION PENDING |
+| P4 — Devnet lifecycle | Pump/PumpSwap unsigned builder; strict signer guard; Turnkey Devnet signer; dual-RPC simulation; approval-gated one-shot submit; finalized reconciliation; append-only journal and recovery | Pump/PumpSwap now has a separate HMAC-protected Devnet runner. It journals broadcast intent before submission, refuses automatic rebroadcast, and can resume approval from a stored signed transaction. No Devnet broadcast has been run; CI and runtime acceptance remain pending. | CODE IMPLEMENTED / CI + DEVNET ACCEPTANCE PENDING |
 
 ## Trace by phase
 
@@ -54,28 +54,27 @@ The ordinary market-candidate path remains observation-only by design. A separat
 - **Runtime acceptance is still pending.** A read-only Neon check on 2026-12-04 found 0 rows in `paper_local_executions`, `paper_local_execution_events`, `paper_order_requests`, `paper_fills`, `paper_edge_outcomes` and `paper_trade_scores`; 75 observations, 68 WATCH decisions and one 24-hour calibration session exist. The collector's latest market snapshot was `2026-12-04 10:52:07 UTC`, with 0 snapshots in the preceding 15 minutes; Helius/PublicNode heartbeats were around 10:50 UTC. The localnet acceptance run must wait until the collector is healthy and a fresh eligible pool is available.
 - P0 remains **acceptance pending**, not LIVE-ready. No Mainnet signing/broadcast, real wallet or funded wallet is used by this localnet path. No VPS deployment or localnet round trip is claimed until the acceptance script has actually run and its Neon evidence is verified.
 
-## P1 — executable net quotes: Pump.fun and PumpSwap
+## P1 — fee-aware net quotes: Pump.fun and PumpSwap
 
-**Observed path**
-- `collector/pumpfun_curve_quotes.py` derives the Pump bonding-curve PDA, validates owner/discriminator and reads confirmed state from two independent HTTPS RPC providers. It computes gross constant-product estimates.
-- `quote_curve_round_trip` rejects `complete=true` with `pump_curve_graduated_to_pumpswap` and rejects unsupported non-SOL quote mints.
-- The collector persists `fee_schedule_complete=false` and `execution_ready=false` in migration `030_pumpfun_curve_quotes.sql`.
-- `collector/api.py` exposes these fields and their omissions; the Rust candidate daemon records them as evidence only.
-- `collector/live_order_preflight.py` can assemble an unsigned Jupiter transaction and simulate it against two RPCs, but its output explicitly remains `execution_ready=false`, `signature_created=false`, `network_broadcast=false` when transfer-fee/account evidence is incomplete.
+**Implemented path**
+- The Pump bonding-curve observer reads curve state from two independent HTTPS RPCs and validates owner, discriminator, reserves, mint, creator and the extended account fields. The extended layout records `created_at_slot` and `tax_exempt_creator`.
+- Fee evidence reads Pump Global, Pump FeeConfig and mint state from both providers. Owners and account bytes must match; slots must remain within the freshness window. Token-2022 transfer-fee extensions are decoded by epoch, while valid Token-2022 mints without that extension are treated as zero transfer tax.
+- Ungraduated SOL curves now persist a fee-aware round-trip payload. BUY and SELL use the post-trade virtual reserves, dynamic protocol/creator/LP fees, Token-2022 transfer fees on both token transfers and Block0 only when the observed slot equals the creation slot. The quote helper supports the creator exemption when the trader public key is supplied; the background observer assumes non-exempt for a conservative estimate.
+- Graduated SOL tokens now derive the canonical PumpSwap pool PDA, validate the exact Pool layout/PDA, bind both vaults to the pool authority and their expected mints/programs, and require matching dual-RPC pool/global-config/FeeConfig/mint/vault data plus a matching current epoch. Canonical pools use the dynamic fee tiers; noncanonical pools use explicit flat GlobalConfig rates and the pool's creator fee. SELL is calculated from post-BUY reserves.
+- Pump and PumpSwap net quote payloads persist in PostgreSQL with account digests and per-account source slots. PumpSwap observations also create a token-to-pool structural edge and are exposed in the graph neighborhood API.
+- Network fee, priority fee and Jito tip are separate per-leg fields. ATA/account rent is a deposit/cash requirement, with potential recovery separated from actual recovery; it is not double-counted as an economic fee. If wallet/account context or a configured execution-cost input is absent, all-in PnL and/or extra cash requirement are withheld rather than filled with zero.
+- Quotes always keep `execution_ready=false`. This path does not build, sign or broadcast transactions and does not create PAPER fills.
 
-**Required implementation seam**
-- Add versioned decoders with owner, discriminator, layout-length and PDA checks for Pump Global/fee configuration, fee recipients/tiers and PumpSwap pool state. Pin program IDs and layout versions; unknown layouts must fail closed.
-- Detect mint program owner and parse Token-2022 extensions, especially TransferFeeConfig, including epoch-dependent fee calculation and maximum fee. Verify mint decimals and token program for each side.
-- For ungraduated curves, calculate exact-input BUY/SELL with documented virtual/real reserve constraints and dynamic fees. For graduated tokens, derive the PumpSwap pool PDA, validate pool authority/vault mints/owners, read both vault balances and calculate exact-input swap output with protocol fee and rounding.
-- Quote both directions at the intended notional. Keep AMM price impact/slippage as reserve math and enforce it via min-out/max-cost; do not model it as another fee. Add lamport costs separately: base/signature fee, priority fee, ATA rent only if account creation is required, optional Jito tip, and any recoverable rent as a separately tracked cash-flow item.
-- Do not set `execution_ready=true` until the exact transaction has been built and simulated, all fee/extension fields are known, and both buy and exit legs have fresh, verified sellability evidence.
+**Fail-closed limits**
+- Non-SOL quote assets, PumpSwap boost pools, Mayhem/cashback pools and unknown fee/account layouts are not estimated.
+- PumpSwap is not charged Block0 tax. Pump documents Block0 as a same-creation-slot bonding-curve fee, exempting the designated creator; it does not apply to PumpSwap. See [Pump public documentation](https://github.com/pump-fun/pump-public-docs) and [Pump fees](https://pump.fun/docs/fees).
+- Price impact remains reserve math and a min-out/max-cost execution constraint, not a second fee line.
+- A quote is not executable evidence. Exact transaction simulation, account-existence/rent resolution and runtime comparison against fresh on-chain accounts remain acceptance gates.
 
 **P1 acceptance**
-- Golden fixtures from verified on-chain accounts for curve, Global config, PumpSwap pool and Token-2022 mints.
-- Differential quote tests against independently decoded RPC/official program behavior, including rounding boundaries and fee epochs.
-- Graduated token tests continue to produce both BUY and SELL quotes; no graduation gap.
-- Unknown account owner/layout, non-SOL quote asset without a supported route, missing fee tier, stale pool, low exit depth or provider quorum conflict => `execution_ready=false`.
-- Net return reports show gross proceeds, each fee/cost in its native unit, conversion source/rate and net SOL PnL without double-counting.
+- CI: decoder/worker unit suite, PostgreSQL migration/API persistence and graph exposure, Android, Rust and virtual-lab checks must pass on the final PR head.
+- Runtime: observe at least one fresh ungraduated curve and one graduated canonical PumpSwap pool through both configured RPCs; verify persisted digests/slots, net BUY/SELL estimates and Token-2022 fee epoch; compare against an independently simulated transaction before considering execution readiness.
+- Unknown owner/layout, provider disagreement, stale account, missing fee tier, unsupported pool mode, insufficient reserves or incomplete transaction costs => no executable quote.
 
 ### P2 — one canonical StrategyInput path
 
