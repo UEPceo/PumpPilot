@@ -39,6 +39,7 @@ COLLECTOR_RUN_SECONDS = int(os.getenv("COLLECTOR_RUN_SECONDS", "0"))
 SHUTDOWN_GRACE_SECONDS = float(os.getenv("COLLECTOR_SHUTDOWN_GRACE_SECONDS", "10"))
 PENDING_RETRY_BATCH_SIZE = int(os.getenv("COLLECTOR_PENDING_RETRY_BATCH_SIZE", "20"))
 PENDING_RETRY_INTERVAL_SECONDS = float(os.getenv("COLLECTOR_PENDING_RETRY_INTERVAL_SECONDS", "5"))
+GET_TRANSACTION_MAX_ATTEMPTS = max(1, min(3, int(os.getenv("COLLECTOR_GET_TRANSACTION_MAX_ATTEMPTS", "2"))))
 RECONNECT_MAX_SECONDS = 30
 TOKEN_RISK_REFRESH_SECONDS = max(30, int(os.getenv("TOKEN_RISK_REFRESH_SECONDS", "60")))
 TOKEN_RISK_BATCH_SIZE = max(1, min(10, int(os.getenv("TOKEN_RISK_BATCH_SIZE", "4"))))
@@ -191,8 +192,8 @@ async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, 
         }],
     }
     last_reason = "unknown"
-    for attempt in range(4):
-        retry_delay = min(0.75 * (2 ** attempt), 6.0)
+    for attempt in range(GET_TRANSACTION_MAX_ATTEMPTS):
+        retry_delay = min(0.5 * (2 ** attempt), 2.0)
         try:
             headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
             async with session.post(provider.http_url, json=request, headers=headers) as response:
@@ -201,7 +202,7 @@ async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, 
                     retry_after = response.headers.get("Retry-After")
                     if retry_after:
                         try:
-                            retry_delay = min(max(float(retry_after), 0.25), 60.0)
+                            retry_delay = min(max(float(retry_after), 0.25), 3.0)
                         except ValueError:
                             pass
                     if attempt < 3:
@@ -492,11 +493,30 @@ async def fetch_transaction_with_fallback(
     return None
 
 
+async def mark_decode_attempt_started(pool: asyncpg.Pool, raw_id: int) -> int | None:
+    """Count an attempt when work actually starts, not only after slow RPC completion."""
+    async with pool.acquire() as conn:
+        value = await conn.fetchval(
+            """UPDATE collector_raw_notifications SET
+                 decode_attempts=decode_attempts+1,
+                 retry_exhausted=(decode_attempts+1 >= 20),
+                 last_decode_attempt_at=now()
+               WHERE id=$1 RETURNING decode_attempts""",
+            raw_id,
+        )
+    return int(value) if value is not None else None
+
+
 async def decode_and_persist(
     pool: asyncpg.Pool, session: aiohttp.ClientSession, provider: Provider,
     raw_id: int, signature: str, slot: int, received_at: datetime,
     registry: dict, providers: dict[str, Provider] | None = None,
 ) -> None:
+    attempt_number = await mark_decode_attempt_started(pool, raw_id)
+    if attempt_number is None:
+        return
+    LOG.debug("decode attempt started provider=%s signature=%s attempt=%s",
+              provider.provider_id, signature[:10], attempt_number)
     transaction = (
         await fetch_transaction_with_fallback(session, provider, providers, signature)
         if providers else await fetch_transaction(session, provider, signature)
@@ -569,12 +589,11 @@ async def decode_and_persist(
     async with pool.acquire() as conn:
         await conn.execute(
             """UPDATE collector_raw_notifications SET decode_status=$2,
-               decoder_version=$3, decode_attempts=decode_attempts+1,
-               retry_exhausted=(decode_attempts+1 >= 20),
-               last_decode_attempt_at=now() WHERE id=$1""",
+               decoder_version=$3 WHERE id=$1""",
             raw_id, status, DECODER_VERSION,
         )
-
+    LOG.debug("decode attempt completed provider=%s signature=%s status=%s attempt=%s",
+              provider.provider_id, signature[:10], status, attempt_number)
 
 
 async def process_pending_retry_batch(
