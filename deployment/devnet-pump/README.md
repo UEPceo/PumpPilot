@@ -9,7 +9,7 @@ This is an opt-in, server-side Devnet-only integration path. It is separate from
 - `PUMPPILOT_DEVNET_SIGNING_APPROVED=true`
 - `PUMPPILOT_DEVNET_PUMP_BROADCAST_APPROVED=true` only for an explicitly approved Devnet test
 - `PUMPPILOT_DEVNET_RPC_URL_A` and `PUMPPILOT_DEVNET_RPC_URL_B`: independent HTTPS Devnet RPC providers
-- Dedicated disposable Devnet Turnkey wallet configuration; never reuse a Mainnet wallet or account
+- `TURNKEY_DEVNET_PUMP_ACCOUNT_ID`: dedicated disposable Devnet Turnkey account; never reuse a PAPER or Mainnet wallet/account
 
 The API routes are HMAC-authenticated internal endpoints, not Android/public routes:
 
