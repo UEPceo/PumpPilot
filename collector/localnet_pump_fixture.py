@@ -22,6 +22,8 @@ from typing import Any
 
 from solders.pubkey import Pubkey
 
+from .pump_instruction_builder import BUYBACK_FEE_RECIPIENT_WALLETS
+
 PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
 PUMPSWAP_PROGRAM_ID = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
 PUMP_FEE_PROGRAM_ID = "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojZV"
@@ -56,31 +58,107 @@ def _rpc(url: str, method: str, params: list[Any] | None = None) -> Any:
     return payload["result"]
 
 
-def _load_manifest(path: Path) -> tuple[str, list[str]]:
+def _pda(seeds: list[bytes], program_id: str | Pubkey) -> str:
+    program = program_id if isinstance(program_id, Pubkey) else Pubkey.from_string(program_id)
+    return str(Pubkey.find_program_address(seeds, program)[0])
+
+
+def _ata(owner: str | Pubkey, mint: str | Pubkey, token_program: str | Pubkey) -> str:
+    owner_key = owner if isinstance(owner, Pubkey) else Pubkey.from_string(owner)
+    mint_key = mint if isinstance(mint, Pubkey) else Pubkey.from_string(mint)
+    token_key = token_program if isinstance(token_program, Pubkey) else Pubkey.from_string(token_program)
+    return _pda([bytes(owner_key), bytes(token_key), bytes(mint_key)], ASSOCIATED_TOKEN_PROGRAM_ID)
+
+
+def _load_manifest(path: Path) -> tuple[str, dict[str, str], list[str]]:
     manifest = json.loads(path.read_text(encoding="utf-8"))
     venue = manifest.get("venue")
     if venue not in ("pump", "pumpswap"):
         raise ValueError("manifest_venue_must_be_pump_or_pumpswap")
-    accounts = manifest.get("accounts")
-    required = PUMP_STATIC if venue == "pump" else PUMPSWAP_STATIC
-    if not isinstance(accounts, dict) or set(accounts) != required:
-        raise ValueError("manifest_static_accounts_must_match_pinned_instruction_layout")
+    supplied = manifest.get("accounts")
+    if not isinstance(supplied, dict):
+        raise ValueError("manifest_accounts_required")
+    accounts = dict(supplied)
+    quote_mint = accounts.get("quote_mint", "")
+    if quote_mint != "So11111111111111111111111111111111111111112":
+        raise ValueError("p0_localnet_requires_wrapped_sol_quote")
+    base_token_program = accounts.get("base_token_program", TOKEN_PROGRAM_ID)
+    quote_token_program = accounts.get("quote_token_program", TOKEN_PROGRAM_ID)
+    if base_token_program != TOKEN_PROGRAM_ID or quote_token_program != TOKEN_PROGRAM_ID:
+        raise ValueError("p0_localnet_legacy_spl_token_only_token2022_fee_evidence_not_wired")
+    accounts["base_token_program"] = base_token_program
+    accounts["quote_token_program"] = quote_token_program
+
+    wallet = manifest.get("buyback_fee_recipient_wallet")
+    try:
+        wallet_key = Pubkey.from_string(wallet or "")
+    except Exception:
+        raise ValueError("manifest_buyback_fee_recipient_wallet_invalid") from None
+    if wallet_key not in BUYBACK_FEE_RECIPIENT_WALLETS:
+        raise ValueError("manifest_buyback_fee_recipient_wallet_not_in_pinned_allowlist")
+
+    if venue == "pump":
+        base_mint = Pubkey.from_string(accounts["base_mint"])
+        quote_key = Pubkey.from_string(quote_mint)
+        curve = _pda([b"bonding-curve", bytes(base_mint)], PUMP_PROGRAM_ID)
+        derived = {
+            "global": _pda([b"global"], PUMP_PROGRAM_ID),
+            "bonding_curve": curve,
+            "associated_base_bonding_curve": _ata(curve, base_mint, base_token_program),
+            "associated_quote_bonding_curve": _ata(curve, quote_key, quote_token_program),
+            "fee_config": _pda([b"fee_config", bytes(Pubkey.from_string(PUMP_PROGRAM_ID))], PUMP_FEE_PROGRAM_ID),
+            "buyback_fee_recipient": str(wallet_key),
+            "system_program": SYSTEM_PROGRAM_ID,
+            "event_authority": _pda([b"__event_authority"], PUMP_PROGRAM_ID),
+            "program": PUMP_PROGRAM_ID,
+        }
+        required = PUMP_STATIC
+    else:
+        pool = Pubkey.from_string(accounts["pool"])
+        base_mint = Pubkey.from_string(accounts["base_mint"])
+        quote_key = Pubkey.from_string(quote_mint)
+        derived = {
+            "global_config": _pda([b"global_config"], PUMPSWAP_PROGRAM_ID),
+            "fee_config": _pda([b"fee_config", bytes(Pubkey.from_string(PUMPSWAP_PROGRAM_ID))], PUMP_FEE_PROGRAM_ID),
+            "buyback_fee_recipient": _ata(wallet_key, quote_key, quote_token_program),
+            "system_program": SYSTEM_PROGRAM_ID,
+            "event_authority": _pda([b"__event_authority"], PUMPSWAP_PROGRAM_ID),
+            "program": PUMPSWAP_PROGRAM_ID,
+        }
+        expected_base_vault = _ata(pool, base_mint, base_token_program)
+        expected_quote_vault = _ata(pool, quote_key, quote_token_program)
+        if accounts.get("pool_base_token_account") != expected_base_vault:
+            raise ValueError("manifest_pumpswap_base_vault_not_pool_ata")
+        if accounts.get("pool_quote_token_account") != expected_quote_vault:
+            raise ValueError("manifest_pumpswap_quote_vault_not_pool_ata")
+        required = PUMPSWAP_STATIC
+
+    for name, value in derived.items():
+        existing = accounts.get(name)
+        if existing is not None and existing != value:
+            raise ValueError(f"manifest_derived_account_mismatch:{name}")
+        accounts[name] = value
+    if set(accounts) != required:
+        missing = sorted(required - set(accounts))
+        extra = sorted(set(accounts) - required)
+        raise ValueError(f"manifest_static_accounts_mismatch:missing={missing}:extra={extra}")
+
     addresses: list[str] = []
     for name, value in accounts.items():
         try:
             Pubkey.from_string(value)
         except Exception:
             raise ValueError(f"manifest_invalid_pubkey:{name}") from None
-        # Pump v3 SOL-paired curves still require the derived quote ATA address
-        # in the instruction, but the account is intentionally not created.
+        # Pump v3 SOL-paired curves require this derived address in the
+        # instruction, but the quote ATA is intentionally not created.
         if (venue == "pump" and name == "associated_quote_bonding_curve"
-                and accounts.get("quote_mint") == "So11111111111111111111111111111111111111112"):
+                and quote_mint == "So11111111111111111111111111111111111111112"):
             continue
         if value not in BUILTINS and value not in addresses:
             addresses.append(value)
     if not addresses:
         raise ValueError("manifest_clone_account_set_empty")
-    return venue, addresses
+    return venue, accounts, addresses
 
 
 def _start_source_proxy(source_rpc: str) -> tuple[ThreadingHTTPServer, threading.Thread, str]:
@@ -122,7 +200,7 @@ def launch_fixture(manifest_path: Path, ledger_path: Path, *, rpc_port: int = 88
     binary = shutil.which("solana-test-validator")
     if not binary:
         raise RuntimeError("solana-test-validator_not_installed")
-    venue, accounts = _load_manifest(manifest_path)
+    venue, account_map, accounts = _load_manifest(manifest_path)
     ledger_path.mkdir(parents=True, exist_ok=True)
     local_url = f"http://127.0.0.1:{rpc_port}"
     # A persistent ledger makes subsequent starts use the same cloned account snapshot.
