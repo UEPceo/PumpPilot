@@ -1,0 +1,86 @@
+import unittest
+
+from solders.pubkey import Pubkey
+
+from collector.pump_instruction_builder import (
+    PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID, PUMP_FEE_PROGRAM_ID,
+    TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID,
+    PUMP_ACCOUNTS, PUMPSWAP_ACCOUNTS,
+    build_swap_instruction, PumpInstructionBuildError,
+)
+from collector.devnet_pump_signer_guard import validate_pump_swap_data
+
+
+def pda(seeds, program):
+    return str(Pubkey.find_program_address(seeds, program)[0])
+
+
+class PumpInstructionBuilderTests(unittest.TestCase):
+    def account_map(self, venue):
+        names = PUMP_ACCOUNTS if venue == "pump" else PUMPSWAP_ACCOUNTS
+        values = {name: str(Pubkey.new_unique()) for name in names}
+        if venue == "pump":
+            mint = Pubkey.from_string(values["base_mint"])
+            values["global"] = pda([b"global"], PUMP_PROGRAM_ID)
+            values["bonding_curve"] = pda([b"bonding-curve", bytes(mint)], PUMP_PROGRAM_ID)
+            values["fee_config"] = pda([b"fee_config", bytes(PUMP_PROGRAM_ID)], PUMP_FEE_PROGRAM_ID)
+            values["event_authority"] = pda([b"__event_authority"], PUMP_PROGRAM_ID)
+            values["program"] = str(PUMP_PROGRAM_ID)
+            values["system_program"] = str(SYSTEM_PROGRAM_ID)
+            values["base_token_program"] = str(TOKEN_PROGRAM_ID)
+            values["quote_token_program"] = str(TOKEN_PROGRAM_ID)
+        else:
+            values["global_config"] = pda([b"global_config"], PUMPSWAP_PROGRAM_ID)
+            values["fee_config"] = pda([b"fee_config", bytes(PUMPSWAP_PROGRAM_ID)], PUMP_FEE_PROGRAM_ID)
+            values["event_authority"] = pda([b"__event_authority"], PUMPSWAP_PROGRAM_ID)
+            values["program"] = str(PUMPSWAP_PROGRAM_ID)
+            values["system_program"] = str(SYSTEM_PROGRAM_ID)
+            values["base_token_program"] = str(TOKEN_PROGRAM_ID)
+            values["quote_token_program"] = str(TOKEN_PROGRAM_ID)
+        return values
+
+    def test_builds_pump_v3_buy_and_sell_with_guard_compatible_data(self):
+        for leg in ("buy", "sell"):
+            ix = build_swap_instruction(venue="pump", leg=leg, accounts=self.account_map("pump"),
+                                        amount_raw=123, limit_amount_raw=456)
+            policy = validate_pump_swap_data(bytes(ix.data), venue="pump", leg=leg,
+                                             expected_amount=123, expected_limit_amount=456)
+            self.assertEqual(policy["amount"], 123)
+            self.assertEqual(len(ix.accounts), 17)
+            self.assertTrue(ix.accounts[8].is_signer)
+            self.assertTrue(ix.accounts[8].is_writable)
+
+    def test_builds_pumpswap_v2_buy_and_sell_from_pinned_idl_order(self):
+        for leg in ("buy", "sell"):
+            ix = build_swap_instruction(venue="pumpswap", leg=leg, accounts=self.account_map("pumpswap"),
+                                        amount_raw=123, limit_amount_raw=456)
+            policy = validate_pump_swap_data(bytes(ix.data), venue="pumpswap", leg=leg,
+                                             expected_amount=123, expected_limit_amount=456)
+            self.assertEqual(policy["amount"], 123)
+            self.assertEqual(len(ix.accounts), 17)
+            self.assertTrue(ix.accounts[1].is_signer)
+            self.assertTrue(ix.accounts[1].is_writable)
+
+    def test_rejects_account_map_drift_and_bad_amounts(self):
+        accounts = self.account_map("pumpswap")
+        accounts["unexpected"] = accounts.pop("pool")
+        with self.assertRaisesRegex(PumpInstructionBuildError, "account_map_must_match"):
+            build_swap_instruction(venue="pumpswap", leg="buy", accounts=accounts,
+                                   amount_raw=1, limit_amount_raw=1)
+        with self.assertRaisesRegex(PumpInstructionBuildError, "invalid_amount"):
+            build_swap_instruction(venue="pumpswap", leg="buy", accounts=self.account_map("pumpswap"),
+                                   amount_raw=True, limit_amount_raw=1)
+
+    def test_rejects_pda_substitution_and_partial_fill(self):
+        accounts = self.account_map("pump")
+        accounts["bonding_curve"] = str(Pubkey.new_unique())
+        with self.assertRaisesRegex(PumpInstructionBuildError, "pump_pda_binding"):
+            build_swap_instruction(venue="pump", leg="sell", accounts=accounts,
+                                   amount_raw=1, limit_amount_raw=1)
+        with self.assertRaisesRegex(PumpInstructionBuildError, "partial_fill_policy"):
+            build_swap_instruction(venue="pumpswap", leg="buy", accounts=self.account_map("pumpswap"),
+                                   amount_raw=1, limit_amount_raw=1, allow_partial_fill=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
