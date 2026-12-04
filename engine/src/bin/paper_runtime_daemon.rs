@@ -46,17 +46,17 @@ fn safe_heartbeat_error(value: &str) -> String {
     // Preserve only stable, non-sensitive failure classes from the internal API response.
     // The full response can contain implementation details and must never enter telemetry.
     let code = if value.contains("strategy_observation_idempotency_conflict") {
-        "candidate_watch_idempotency_conflict"
+        "candidate_observation_idempotency_conflict"
     } else if value.contains("HTTP 400") {
-        "candidate_watch_http_400"
+        "candidate_observation_http_400"
     } else if value.contains("HTTP 404") {
-        "candidate_watch_http_404"
+        "candidate_observation_http_404"
     } else if value.contains("HTTP 409") {
-        "candidate_watch_http_409"
+        "candidate_observation_http_409"
     } else if value.contains("HTTP 429") {
-        "candidate_watch_http_429"
+        "candidate_observation_http_429"
     } else if value.contains("HTTP 500") || value.contains("HTTP 502") || value.contains("HTTP 503") {
-        "candidate_watch_api_unavailable"
+        "candidate_observation_api_unavailable"
     } else {
         value.split(':').next().unwrap_or("runtime_degraded")
     };
@@ -295,7 +295,7 @@ fn process_local_validator_roundtrips(
 
 fn process_candidate_preselection(
     client: &PaperLedgerClient, account_id: &str, runtime: &AdaptiveNetEdgeRuntime,
-) -> Result<usize, String> {
+) -> Result<(usize, Option<String>), String> {
     let candidate_batch_size: usize = env::var("PAPER_CANDIDATE_BATCH_SIZE")
         .unwrap_or_else(|_| "20".into()).parse()
         .map_err(|_| "invalid_candidate_batch_size")?;
@@ -313,7 +313,10 @@ fn process_candidate_preselection(
         .map_err(|_| "invalid_paper_quote_size_lamports")?;
     if quote_size_lamports == 0 { return Err("paper_quote_size_must_be_positive".into()); }
     let mut persisted = 0usize;
+    let mut first_error: Option<String> = None;
     for object in candidates {
+        let mint_hint = json_field(object, "mint").unwrap_or("unknown");
+        let candidate_result = (|| -> Result<(), String> {
         let mint = json_field(object, "mint").ok_or("candidate_missing_mint")?;
         let state = json_field(object, "state").ok_or("candidate_missing_state")?;
         let score = json_field(object, "preselection_score").ok_or("candidate_missing_score")?
@@ -364,6 +367,7 @@ fn process_candidate_preselection(
             account_id, mint, &preselection_id, state, score, flow, buyers, sellers,
             candles, age, &candidate_readiness_evidence, missing_evidence, pumpfun_curve_quote, now_ms(),
         ).map_err(|e| format!("candidate_watch_observation_persist:{e}"))?;
+        persisted += 1;
         // Pull the versioned source envelope and decode it through the typed Rust boundary.
         // Missing behaviour/rug/authority/exit/account data is preserved as missing.
         // Complete inputs are evaluated by the restored learner; decisions are audited
@@ -519,11 +523,8 @@ fn process_candidate_preselection(
             "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"pumpfun_pumpswap_quote\":{}}}",
             candidate_readiness_evidence, adapter_status, source_envelope, pumpfun_pumpswap_quote
         );
-        let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote, decision_json);
-        let fingerprint_hash = fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
-            (hash ^ byte as u64).wrapping_mul(0x100000001b3)
-        });
-        let observation_id = format!("preselect-{:016x}", fingerprint_hash);
+        let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote, decision_json, quote_assessment_json);
+        let observation_id = candidate_observation_id_from_fingerprint(&fingerprint);
         // Candidate observations preserve the learner's actual decision and whether a
         // quote-only simulated entry was durably recorded. No live authorization is emitted.
         let evidence_json = format!(
@@ -536,9 +537,22 @@ fn process_candidate_preselection(
         client.record_candidate_strategy_decision(
             account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
         ).map_err(|e| format!("candidate_decision_persist:{e}"))?;
-        persisted += 1;
+        Ok(())
+        })();
+        match candidate_result {
+            Ok(()) => {},
+            Err(error) => {
+                eprintln!(
+                    "paper_runtime_candidate_persist_failed mint={} error={}",
+                    &mint_hint[..mint_hint.len().min(10)], safe_heartbeat_error(&error),
+                );
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
     }
-    Ok(persisted)
+    Ok((persisted, first_error))
 }
 
 fn unhealthy_context() -> MarketContextSnapshot {
@@ -1047,11 +1061,11 @@ fn run() -> Result<(), String> {
 
         let (candidate_observations, candidate_error) =
             match process_candidate_preselection(&client, &account_id, &runtime) {
-                Ok(count) => (count, None),
+                Ok((count, error)) => (count, error),
                 Err(error) => {
                     // Candidate ingestion is advisory only. Existing positions continue to be
                     // managed, but an unavailable queue can never be treated as entry evidence.
-                    eprintln!("paper_runtime_candidate_observation_degraded={error}");
+                    eprintln!("paper_runtime_candidate_observation_degraded={}", safe_heartbeat_error(&error));
                     (0, Some(error))
                 }
             };
@@ -1122,6 +1136,14 @@ fn run() -> Result<(), String> {
     }
 }
 
+fn candidate_observation_id_from_fingerprint(fingerprint: &str) -> String {
+    let hash = fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ byte as u64).wrapping_mul(0x100000001b3)
+    });
+    format!("preselect-{:016x}", hash)
+}
+
+
 fn preselection_observation_id(
     mint: &str, state: &str, score: u8, flow: u32, buyers: u32, sellers: u32,
     candles: u32, market_age_ms: Option<u64>, last_seen_ms: u64,
@@ -1134,10 +1156,7 @@ fn preselection_observation_id(
         mint, state, score, flow, buyers, sellers, candles, age, last_seen_ms,
         readiness_evidence, missing_evidence, pumpfun_curve_quote, pumpfun_pumpswap_quote,
     );
-    let hash = fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
-        (hash ^ byte as u64).wrapping_mul(0x100000001b3)
-    });
-    format!("preselect-{:016x}", hash)
+    candidate_observation_id_from_fingerprint(&fingerprint)
 }
 
 
@@ -1214,11 +1233,21 @@ mod candidate_queue_json_tests {
     fn heartbeat_error_classifies_safe_internal_api_failures() {
         assert_eq!(
             super::safe_heartbeat_error("candidate_watch_observation_persist:internal paper API returned HTTP 409: strategy_observation_idempotency_conflict"),
-            "candidate_watch_idempotency_conflict",
+            "candidate_observation_idempotency_conflict",
         );
         assert_eq!(
             super::safe_heartbeat_error("candidate_watch_observation_persist:internal paper API returned HTTP 400: invalid_internal_strategy_observation"),
-            "candidate_watch_http_400",
+            "candidate_observation_http_400",
+        );
+    }
+
+    #[test]
+    fn candidate_observation_id_changes_when_jupiter_quote_assessment_changes() {
+        let first = "mint|watch|20|2|1|1|5|Some(1000)|123|ready|[]|null|watch_decision|quote_id_1_age_10";
+        let refreshed = "mint|watch|20|2|1|1|5|Some(1000)|123|ready|[]|null|watch_decision|quote_id_2_age_12";
+        assert_ne!(
+            super::candidate_observation_id_from_fingerprint(first),
+            super::candidate_observation_id_from_fingerprint(refreshed),
         );
     }
 
