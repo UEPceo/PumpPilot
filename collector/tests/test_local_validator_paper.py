@@ -50,3 +50,34 @@ class LocalValidatorPaperTests(unittest.TestCase):
         with self.assertRaisesRegex(LocalValidatorError,"identity_mismatch"):
             validate_simulated_token_deltas(before=before,simulated=simulated,mint=self.mint,
                 quote_mint=self.quote,owner=self.owner,leg="buy",expected_input_raw=100,minimum_output_raw=40)
+
+    def test_unsigned_transaction_guard_rejects_signed_payloads_and_binds_accounts(self):
+        import base64
+        from solders.hash import Hash
+        from solders.instruction import Instruction
+        from solders.keypair import Keypair
+        from solders.message import MessageV0
+        from solders.pubkey import Pubkey
+        from solders.signature import Signature
+        from solders.transaction import VersionedTransaction
+        from collector.local_validator_paper import _transaction_programs
+
+        wallet = Keypair()
+        program = Pubkey.new_unique()
+        message = MessageV0.try_compile(wallet.pubkey(), [Instruction(program, b"", [])], [], Hash.default())
+        unsigned = VersionedTransaction.populate(message, [Signature.default()])
+        encoded = base64.b64encode(bytes(unsigned)).decode("ascii")
+        raw, programs, keys = _transaction_programs(encoded, str(wallet.pubkey()))
+        self.assertEqual(programs, (str(program),))
+        self.assertIn(str(wallet.pubkey()), keys)
+        self.assertTrue(raw)
+
+        signed = VersionedTransaction(message, [wallet])
+        signed_encoded = base64.b64encode(bytes(signed)).decode("ascii")
+        with self.assertRaisesRegex(LocalValidatorError, "signed_transaction_not_allowed"):
+            _transaction_programs(signed_encoded, str(wallet.pubkey()))
+
+    def test_backend_rejects_non_loopback_rpc(self):
+        from collector.local_validator_paper import LocalValidatorSimulationBackend
+        with self.assertRaisesRegex(LocalValidatorError, "loopback_url_required"):
+            LocalValidatorSimulationBackend("https://api.mainnet-beta.solana.com")
