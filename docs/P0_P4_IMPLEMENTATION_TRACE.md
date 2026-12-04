@@ -43,7 +43,16 @@ The production path currently stops at authenticated evidence ingestion and obse
 - Inject stale quote, blockhash expiry, provider disagreement, failed simulation, insufficient token balance, Token-2022 fee, partial SELL and DB retry. Each must fail closed or reconcile deterministically.
 - No signer, broadcast, Mainnet RPC transaction submission or funded wallet in P0.
 
-### P1 — executable net quotes: Pump.fun and PumpSwap
+#### P0 update — local execution journal and validated ledger import (PR #172 / #173)
+- PR #172 is merged. The stateful loopback executor now requires the durable journal, reserves idempotently, persists the signed transaction signature/hash before simulation, records successful simulation before broadcast, records broadcast attempt before RPC submission, and only emits reconciled evidence after finalized confirmation and exact account-delta reconciliation. Ambiguous broadcast states are recovery-only; retries do not rebroadcast.
+- PR #173 adds a Rust import seam accepting only a sealed `ValidatedRoundTrip` whose origin is `LocalValidatorConfirmedExecution`. It re-runs the adaptive entry gate, checks fresh evidence, raw BUY output == raw SELL input, capacity/reserve bounds, and persists separate idempotent BUY and SELL records through the existing authenticated PAPER ledger client. Exact observed amounts and transaction/state digests are retained in evidence; price impact is not double-counted as a fee.
+- PR #173 CI is still running; Rust engine, PostgreSQL integration, collector tests, Devnet guard tests and VPS Compose validation have passed in the latest run. Android APK and 10k/50k/100k virtual lab jobs are still in progress.
+- This is not yet a closed P0 circuit. The importer is not yet called by the production PAPER daemon, and no end-to-end harness currently supplies the sealed round-trip from the local executor into the Rust importer and verifies Neon fills, closed outcomes, score creation and learner ingestion across restart.
+- The repo currently has pinned Pump/PumpSwap IDLs and a transaction signer guard, but no Pump/PumpSwap instruction builder or reproducible local-validator program fixtures. The existing in-memory AMM harness is not a Solana validator and cannot stand in for Pump execution.
+- Remaining P0 acceptance: (1) reproducible local-validator fixture with pinned program/instruction accounts; (2) build and execute sequential BUY then exact-quantity SELL using ephemeral local payer; (3) transform journal reconciliation records into sealed Rust evidence; (4) daemon/importer handoff and transactional Neon fills; (5) restart/failure-injection tests at every journal and ledger boundary; (6) verify closed outcome and score are created exactly once and only mature reconciled outcomes reach learner.
+- No VPS deployment or Mainnet operation is implied by these merges.
+
+## P1 — executable net quotes: Pump.fun and PumpSwap
 
 **Observed path**
 - `collector/pumpfun_curve_quotes.py` derives the Pump bonding-curve PDA, validates owner/discriminator and reads confirmed state from two independent HTTPS RPC providers. It computes gross constant-product estimates.
