@@ -332,7 +332,7 @@ fn process_candidate_preselection(
         // Persist a deterministic WATCH record before the typed StrategyInput fetch.
         // If that fetch is unavailable, the research history still records the candidate and
         // exact evidence gaps; this fallback can never authorize a PAPER entry.
-        let preselection_fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()), last_seen, missing_evidence, pumpfun_pumpswap_quote);
+        let preselection_fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()), last_seen, missing_evidence, pumpfun_curve_quote, pumpfun_pumpswap_quote);
         let preselection_hash = preselection_fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
             (hash ^ byte as u64).wrapping_mul(0x100000001b3)
         });
