@@ -166,7 +166,8 @@ class LocalP0FixtureTests(unittest.TestCase):
     def test_strategy_input_fetch_fails_closed_without_internal_hmac_secret(self):
         with self.assertRaisesRegex(LocalValidatorError, "internal_paper_secret_missing"):
             asyncio.run(fetch_strategy_input_envelope(
-                str(Pubkey.new_unique()), api_base_url="http://127.0.0.1:1", internal_secret="x",
+                str(Pubkey.new_unique()), "00000000-0000-0000-0000-000000000001",
+                api_base_url="http://127.0.0.1:1", internal_secret="x",
             ))
 
 
