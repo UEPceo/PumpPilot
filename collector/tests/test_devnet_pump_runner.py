@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import unittest
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from collector.devnet_pump_journal import validate_execution_request, validate_status_transition
-from collector.devnet_pump_runner import _account_evidence_entries, execute_devnet_pump_swap
+from collector.devnet_pump_runner import (
+    _account_evidence_entries, execute_devnet_pump_swap,
+    verify_pump_devnet_accounts_on_two_rpcs,
+)
 
 
 def _request():
@@ -77,6 +83,66 @@ class DevnetPumpAccountEvidenceTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(ValueError, "required_account_evidence_missing"):
             _account_evidence_entries(plan)
+
+
+class DevnetPumpAccountQuorumTests(unittest.IsolatedAsyncioTestCase):
+    async def test_dual_rpc_quorum_requires_identical_owner_and_account_bytes(self):
+        plan = {
+            "venue": "pump",
+            "mint": "So11111111111111111111111111111111111111112",
+            "curve_or_pool": "11111111111111111111111111111111",
+        }
+        account_specs = [
+            ("mint", plan["mint"], "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", b"mint-bytes"),
+            ("curve_or_pool", plan["curve_or_pool"], "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P", b"curve-bytes"),
+            ("global_or_global_config", "SysvarRent111111111111111111111111111111111", "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P", b"global-bytes"),
+            ("fee_config", "SysvarC1ock11111111111111111111111111111111", "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojZV", b"fee-bytes"),
+        ]
+        plan["account_evidence"] = {
+            role: {"address": address, "owner": owner, "sha256": hashlib.sha256(raw).hexdigest()}
+            for role, address, owner, raw in account_specs
+        }
+        values = [
+            {"owner": owner, "data": [base64.b64encode(raw).decode(), "base64"]}
+            for _, _, owner, raw in account_specs
+        ]
+        response = {"context": {"slot": 100}, "value": values}
+        with patch("collector.devnet_pump_runner._rpc", new=AsyncMock(side_effect=[response, response])):
+            result = await verify_pump_devnet_accounts_on_two_rpcs(
+                object(), "https://a.example", "https://b.example", plan,
+            )
+        self.assertTrue(result["dual_rpc_account_quorum"])
+        self.assertEqual(len(result["accounts"]), 4)
+
+    async def test_dual_rpc_quorum_rejects_different_account_bytes(self):
+        plan = {
+            "venue": "pump",
+            "mint": "So11111111111111111111111111111111111111112",
+            "curve_or_pool": "11111111111111111111111111111111",
+        }
+        account_specs = [
+            ("mint", plan["mint"], "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", b"mint-bytes"),
+            ("curve_or_pool", plan["curve_or_pool"], "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P", b"curve-bytes"),
+            ("global_or_global_config", "SysvarRent111111111111111111111111111111111", "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P", b"global-bytes"),
+            ("fee_config", "SysvarC1ock11111111111111111111111111111111", "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojZV", b"fee-bytes"),
+        ]
+        plan["account_evidence"] = {
+            role: {"address": address, "owner": owner, "sha256": hashlib.sha256(raw).hexdigest()}
+            for role, address, owner, raw in account_specs
+        }
+        values_a = [
+            {"owner": owner, "data": [base64.b64encode(raw).decode(), "base64"]}
+            for _, _, owner, raw in account_specs
+        ]
+        values_b = [dict(value) for value in values_a]
+        values_b[0] = {"owner": values_b[0]["owner"], "data": [base64.b64encode(b"tampered").decode(), "base64"]}
+        response_a = {"context": {"slot": 100}, "value": values_a}
+        response_b = {"context": {"slot": 101}, "value": values_b}
+        with patch("collector.devnet_pump_runner._rpc", new=AsyncMock(side_effect=[response_a, response_b])):
+            with self.assertRaisesRegex(Exception, "account_data_disagreement"):
+                await verify_pump_devnet_accounts_on_two_rpcs(
+                    object(), "https://a.example", "https://b.example", plan,
+                )
 
 
 class DevnetPumpRunnerTests(unittest.IsolatedAsyncioTestCase):
