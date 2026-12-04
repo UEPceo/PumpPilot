@@ -5,7 +5,7 @@ use pumppilot_engine::paper_execution::{PaperBook, PaperOpenRequest};
 use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
 use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, decode_collector_strategy_input_json, CollectorAdapterError};
 use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
-use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, JupiterRoundTripQuote, assess_jupiter_round_trip_quote};
+use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, JupiterRoundTripQuote, assess_jupiter_round_trip_quote, paper_exit_quote_execution_ready};
 use pumppilot_engine::indicator_intelligence::{analyze as analyze_indicators, IndicatorAlignment};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -685,7 +685,7 @@ fn persist_and_apply_market_directives(
                 // simulated transaction result and must never be persisted as a fill.
                 // Keep the reduction directive pending until an exact-quantity,
                 // transaction-built and RPC-simulated sell adapter is available.
-                if exit_quote.quote_only || !exit_quote.execution_ready {
+                if !paper_exit_quote_execution_ready(&exit_quote) {
                     eprintln!("paper_partial_exit_blocked=validated_paper_execution_model_unavailable position_id={}", position_id);
                     continue;
                 }
