@@ -407,6 +407,22 @@ impl PaperBook {
             } else {
                 self.positions.remove(idempotency_key);
             }
+            // The SELL transaction may have committed while its HTTP response
+            // was lost. Re-apply the closed outcome to the in-memory learner;
+            // record_closed is idempotent by position_id, so this also safely
+            // covers a restart that already restored the same outcome.
+            let net_return_fraction = amounts.net_pnl_sol
+                / (amounts.buy_input_sol + amounts.buy_fees_sol);
+            match runtime.learner.record_closed(ClosedTradeOutcome {
+                key,
+                position_id: idempotency_key.to_string(),
+                net_return_fraction,
+                closed_at_ms: SystemTime::now().duration_since(UNIX_EPOCH)
+                    .unwrap_or_default().as_millis() as u64,
+            }) {
+                Ok(()) | Err("duplicate_closed_position") => {},
+                Err(error) => return Err(format!("closed_trade_learner_recovery_failed:{error}")),
+            }
             return Ok((entry_fill, exit_fill));
         }
 
