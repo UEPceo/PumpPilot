@@ -2955,6 +2955,53 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
     })
 
 
+async def internal_local_execution_evidence(request: web.Request) -> web.Response:
+    """Return finalized/reconciled loopback executions with their original StrategyInput."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        limit = max(1, min(int(request.query.get("limit", "200")), 500))
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_local_execution_evidence_limit")
+    async with request.app[POOL_KEY].acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT execution_id::text AS execution_id,idempotency_key,mint,quote_mint,
+                      leg,status,signature,final_evidence,request_evidence
+               FROM paper_local_executions
+               WHERE cluster='localnet' AND status='reconciled'
+                 AND signature IS NOT NULL AND reconciled_at IS NOT NULL
+               ORDER BY reconciled_at ASC LIMIT $1""",
+            limit,
+        )
+    items = []
+    for row in rows:
+        final_evidence = row["final_evidence"]
+        request_evidence = row["request_evidence"]
+        if isinstance(final_evidence, str):
+            final_evidence = json.loads(final_evidence)
+        if isinstance(request_evidence, str):
+            request_evidence = json.loads(request_evidence)
+        if not isinstance(final_evidence, dict) or not isinstance(request_evidence, dict):
+            continue
+        envelope = request_evidence.get("strategy_input_envelope")
+        digest = request_evidence.get("decision_digest")
+        if not isinstance(envelope, str) or not isinstance(digest, str):
+            continue
+        items.append({
+            "execution_id": row["execution_id"],
+            "idempotency_key": row["idempotency_key"],
+            "mint": row["mint"], "quote_mint": row["quote_mint"],
+            "leg": row["leg"], "status": row["status"],
+            "signature": row["signature"], "decision_digest": digest,
+            "strategy_input_envelope": envelope,
+            "final_evidence": final_evidence,
+        })
+    return web.json_response({
+        "source": "postgresql_reconciled_localnet_execution_journal",
+        "cluster": "localnet", "items": items,
+    })
+
+
 async def internal_strategy_health(request: web.Request) -> web.Response:
     raw = await request.read()
     await authenticate_internal_paper(request, raw)
@@ -3353,6 +3400,7 @@ def create_app(
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/trade-scores", internal_paper_trade_scores)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/strategy-health", internal_strategy_health)
     app.router.add_get("/internal/v1/candidates/queue", internal_candidate_queue)
+    app.router.add_get("/internal/v1/paper/local-executions/reconciled", internal_local_execution_evidence)
     app.router.add_post("/internal/v1/paper/position-directive", internal_paper_position_directive)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/controller-state", internal_paper_controller_state)
     app.router.add_post("/internal/v1/paper/controller-state", internal_paper_controller_state_update)
