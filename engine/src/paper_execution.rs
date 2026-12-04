@@ -460,7 +460,7 @@ impl PaperBook {
                 return Err("portfolio_capacity_or_reserve_gate_rejected".into());
             }
             let entry_request = PaperOpenRequest {
-                idempotency_key: idempotency_key.to_string(),
+                idempotency_key: buy_key.clone(),
                 mint: buy_report.mint.clone(),
                 decision: decision.clone(),
                 entry_quote_price: entry_price,
