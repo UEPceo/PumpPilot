@@ -44,6 +44,17 @@ class StrategyQualityTests(unittest.TestCase):
         self.assertEqual(report["recommended_action"], "reduce_new_risk")
         self.assertIn("shadow_forward_returns_deteriorating", report["reasons"])
 
+
+    def test_watch_shadow_outcomes_feed_conservative_risk_feedback(self):
+        shadow = {
+            300: {"count": 10, "mean_return": "-0.05"},
+            900: {"count": 9, "mean_return": "-0.03"},
+        }
+        report = evaluate_strategy_health([], shadow)
+        self.assertEqual(report["status"], "degraded")
+        self.assertEqual(report["recommended_action"], "reduce_new_risk")
+        self.assertEqual(report["recent_trade_count"], 0)
+
     def test_invalid_returns_are_excluded(self):
         report = evaluate_strategy_health([
             {"net_return_fraction": "NaN", "profit_score": 99},
