@@ -322,20 +322,10 @@ impl PaperBook {
             || account_id.is_empty() {
             return Err("validated_round_trip_import_invalid_identity_or_evidence".into());
         }
-        if self.risk_state.new_entries_frozen || self.risk_state.strategy_paused {
-            return Err("new_entries_disabled".into());
-        }
 
-        let decision = runtime.evaluate_entry(input, key);
-        if !matches!(decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch)
-            || !decision.estimated_position_sol.is_finite()
-            || decision.estimated_position_sol <= 0.0
-            || (decision.action == EntryAction::EnterPaperResearch) != decision.research_mode {
-            return Err("adaptive_strategy_did_not_authorize_validated_round_trip".into());
-        }
-
-        // Refresh server-authoritative idempotency state before deciding whether
-        // this is a new entry or a replay after an ambiguous HTTP response/restart.
+        // Reconcile the durable ledger before any strategy gate. This is what
+        // distinguishes a new BUY from a retry after a committed BUY/SELL whose
+        // HTTP response or process-local state was lost.
         let remote_snapshot = client.recovery_snapshot(account_id).map_err(|error| error.to_string())?;
         let remote_book = Self::from_recovery(remote_snapshot).map_err(str::to_string)?;
         self.recovered_idempotency_keys.extend(remote_book.recovered_idempotency_keys.iter().cloned());
@@ -346,7 +336,8 @@ impl PaperBook {
         let amounts = round_trip.paper_amounts().map_err(|error| error.to_string())?;
         let buy_report = round_trip.buy().report();
         let sell_report = round_trip.sell().report();
-        if buy_report.origin != crate::paper_execution_evidence::SimulationOrigin::LocalValidatorConfirmedExecution {
+        if buy_report.origin != crate::paper_execution_evidence::SimulationOrigin::LocalValidatorConfirmedExecution
+            || sell_report.origin != crate::paper_execution_evidence::SimulationOrigin::LocalValidatorConfirmedExecution {
             return Err("paper_import_requires_confirmed_local_validator_execution".into());
         }
         if buy_report.mint.is_empty() || buy_report.mint.len() > 64
@@ -354,17 +345,16 @@ impl PaperBook {
             || sell_report.quote_age_ms > sell_report.max_quote_age_ms
             || buy_report.quote_age_ms > 3_000
             || sell_report.quote_age_ms > 3_000
-            || amounts.sold_token_quantity != amounts.bought_token_quantity
-            || amounts.buy_input_sol + amounts.buy_fees_sol > decision.estimated_position_sol + 1e-9 {
+            || amounts.sold_token_quantity != amounts.bought_token_quantity {
             return Err("validated_round_trip_amount_or_freshness_mismatch".into());
         }
-        if self.positions.values().any(|position| !position.closed && position.mint == buy_report.mint) {
-            return Err("portfolio_max_positions_per_mint_reached".into());
-        }
-        let portfolio = self.portfolio_risk_snapshot().map_err(str::to_string)?;
-        if portfolio.open_positions >= portfolio.max_open_positions
-            || amounts.buy_input_sol + amounts.buy_fees_sol > portfolio.available_after_reserve_sol {
-            return Err("portfolio_capacity_or_reserve_gate_rejected".into());
+
+        let exit_key = format!("{idempotency_key}:sell");
+        let entry_already_persisted = self.recovered_idempotency_keys.contains(idempotency_key)
+            || self.positions.contains_key(idempotency_key);
+        let exit_already_persisted = self.recovered_idempotency_keys.contains(&exit_key);
+        if exit_already_persisted && !entry_already_persisted {
+            return Err("paper_round_trip_exit_without_persisted_entry".into());
         }
 
         let entry_price = amounts.buy_input_sol / amounts.bought_token_quantity;
@@ -378,15 +368,45 @@ impl PaperBook {
             return Err("validated_round_trip_costs_out_of_bounds".into());
         }
 
-        let origin_name = match buy_report.origin {
-            crate::paper_execution_evidence::SimulationOrigin::LocalDeterministicValidator => "local_deterministic_validator",
-            crate::paper_execution_evidence::SimulationOrigin::LocalValidatorConfirmedExecution => "local_validator_confirmed_execution",
-            crate::paper_execution_evidence::SimulationOrigin::IndependentRpc => "independent_rpc",
+        let entry_fill = PaperFill {
+            idempotency_key: idempotency_key.to_string(),
+            position_id: idempotency_key.to_string(),
+            side: PaperSide::Buy,
+            filled_size_sol: amounts.buy_input_sol,
+            token_quantity: amounts.bought_token_quantity,
+            effective_price: entry_price,
+            fee_sol: amounts.buy_fees_sol,
+            realized_net_pnl_sol: 0.0,
+            remaining_token_quantity: amounts.bought_token_quantity,
+            partial: false,
         };
+        let exit_fill = PaperFill {
+            idempotency_key: exit_key.clone(),
+            position_id: idempotency_key.to_string(),
+            side: PaperSide::Sell,
+            filled_size_sol: amounts.sell_proceeds_sol,
+            token_quantity: amounts.sold_token_quantity,
+            effective_price: exit_price,
+            fee_sol: amounts.sell_fees_sol,
+            realized_net_pnl_sol: amounts.net_pnl_sol,
+            remaining_token_quantity: 0.0,
+            partial: false,
+        };
+
+        // Both ledger legs already exist. Startup restores the closed outcome
+        // into the learner, so replay is a true no-op and cannot double-score it.
+        if exit_already_persisted {
+            if let Some(position) = remote_book.positions.get(idempotency_key) {
+                self.positions.insert(idempotency_key.to_string(), position.clone());
+            } else {
+                self.positions.remove(idempotency_key);
+            }
+            return Ok((entry_fill, exit_fill));
+        }
+
         let evidence = format!(
-            "{},\"execution_round_trip\":{{\"origin\":\"{}\",\"mint\":\"{}\",\"buy_digest\":\"{}\",\"sell_digest\":\"{}\",\"buy_pre_state_digest\":\"{}\",\"buy_post_state_digest\":\"{}\",\"sell_pre_state_digest\":\"{}\",\"sell_post_state_digest\":\"{}\",\"buy_slot\":{},\"sell_slot\":{},\"buy_input_raw\":\"{}\",\"buy_output_raw\":\"{}\",\"sell_input_raw\":\"{}\",\"sell_output_raw\":\"{}\",\"buy_transfer_fee_raw\":\"{}\",\"sell_transfer_fee_raw\":\"{}\",\"buy_network_fees_lamports\":\"{}\",\"sell_network_fees_lamports\":\"{}\",\"buy_rent_lamports\":\"{}\",\"sell_rent_lamports\":\"{}\"}}}}",
+            "{},\"execution_round_trip\":{{\"origin\":\"local_validator_confirmed_execution\",\"mint\":\"{}\",\"buy_digest\":\"{}\",\"sell_digest\":\"{}\",\"buy_pre_state_digest\":\"{}\",\"buy_post_state_digest\":\"{}\",\"sell_pre_state_digest\":\"{}\",\"sell_post_state_digest\":\"{}\",\"buy_slot\":{},\"sell_slot\":{},\"buy_input_raw\":\"{}\",\"buy_output_raw\":\"{}\",\"sell_input_raw\":\"{}\",\"sell_output_raw\":\"{}\",\"buy_transfer_fee_raw\":\"{}\",\"sell_transfer_fee_raw\":\"{}\",\"buy_network_fees_lamports\":\"{}\",\"sell_network_fees_lamports\":\"{}\",\"buy_rent_lamports\":\"{}\",\"sell_rent_lamports\":\"{}\"}}}}",
             strategy_evidence_json.trim_end().strip_suffix('}').ok_or("strategy_evidence_json_invalid")?,
-            origin_name,
             escape_evidence_json(&buy_report.mint),
             buy_report.transaction_digest, sell_report.transaction_digest,
             buy_report.pre_state_digest, buy_report.post_state_digest,
@@ -402,52 +422,71 @@ impl PaperBook {
             return Err("validated_round_trip_evidence_serialization_failed".into());
         }
 
-        let entry_request = PaperOpenRequest {
-            idempotency_key: idempotency_key.to_string(),
-            mint: buy_report.mint.clone(),
-            decision: decision.clone(),
-            entry_quote_price: entry_price,
-            quote_age_ms: buy_report.quote_age_ms,
-            quote_fresh: true,
-            fill_fraction: amounts.buy_input_sol / decision.estimated_position_sol,
-            fee_fraction: buy_fee_fraction,
-            // Price impact is already reflected in the exact acquired token amount;
-            // it is not added again as a fee or fabricated slippage cost.
-            slippage_fraction: 0.0,
-        };
-        if !(0.0..=1.0).contains(&entry_request.fill_fraction) || entry_request.fill_fraction <= 0.0 {
-            return Err("validated_buy_exceeds_strategy_position_budget".into());
-        }
-        let entry_fill = PaperFill {
-            idempotency_key: idempotency_key.to_string(),
-            position_id: idempotency_key.to_string(),
-            side: PaperSide::Buy,
-            filled_size_sol: amounts.buy_input_sol,
-            token_quantity: amounts.bought_token_quantity,
-            effective_price: entry_price,
-            fee_sol: amounts.buy_fees_sol,
-            realized_net_pnl_sol: 0.0,
-            remaining_token_quantity: amounts.bought_token_quantity,
-            partial: false,
-        };
-        let open_position = PaperPosition {
-            position_id: idempotency_key.to_string(),
-            mint: buy_report.mint.clone(),
-            remaining_token_quantity: amounts.bought_token_quantity,
-            remaining_cost_basis_sol: amounts.buy_input_sol + amounts.buy_fees_sol,
-            realized_net_pnl_sol: 0.0,
-            closed: false,
-            research_mode: decision.research_mode,
-            exit_review_required: false,
-            requested_reduction_bps: 0,
+        let research_mode = if entry_already_persisted {
+            let existing = self.positions.get(idempotency_key)
+                .filter(|position| !position.closed && position.mint == buy_report.mint)
+                .ok_or("recovered_paper_entry_missing_open_position")?;
+            if (existing.remaining_token_quantity - amounts.bought_token_quantity).abs() > 1e-10
+                || (existing.remaining_cost_basis_sol - amounts.buy_input_sol - amounts.buy_fees_sol).abs() > 1e-9 {
+                return Err("recovered_paper_entry_quantity_or_cost_mismatch".into());
+            }
+            existing.research_mode
+        } else {
+            if self.risk_state.new_entries_frozen || self.risk_state.strategy_paused {
+                return Err("new_entries_disabled".into());
+            }
+            let decision = runtime.evaluate_entry(input, key);
+            if !matches!(decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch)
+                || !decision.estimated_position_sol.is_finite()
+                || decision.estimated_position_sol <= 0.0
+                || (decision.action == EntryAction::EnterPaperResearch) != decision.research_mode
+                || amounts.buy_input_sol + amounts.buy_fees_sol > decision.estimated_position_sol + 1e-9 {
+                return Err("adaptive_strategy_did_not_authorize_validated_round_trip".into());
+            }
+            if self.positions.values().any(|position|
+                !position.closed && position.mint == buy_report.mint && position.position_id != idempotency_key) {
+                return Err("portfolio_max_positions_per_mint_reached".into());
+            }
+            let portfolio = self.portfolio_risk_snapshot().map_err(str::to_string)?;
+            if portfolio.open_positions >= portfolio.max_open_positions
+                || amounts.buy_input_sol + amounts.buy_fees_sol > portfolio.available_after_reserve_sol {
+                return Err("portfolio_capacity_or_reserve_gate_rejected".into());
+            }
+            let entry_request = PaperOpenRequest {
+                idempotency_key: idempotency_key.to_string(),
+                mint: buy_report.mint.clone(),
+                decision: decision.clone(),
+                entry_quote_price: entry_price,
+                quote_age_ms: buy_report.quote_age_ms,
+                quote_fresh: true,
+                fill_fraction: amounts.buy_input_sol / decision.estimated_position_sol,
+                fee_fraction: buy_fee_fraction,
+                slippage_fraction: 0.0,
+            };
+            if !(0.0..=1.0).contains(&entry_request.fill_fraction) || entry_request.fill_fraction <= 0.0 {
+                return Err("validated_buy_exceeds_strategy_position_budget".into());
+            }
+            let open_position = PaperPosition {
+                position_id: idempotency_key.to_string(),
+                mint: buy_report.mint.clone(),
+                remaining_token_quantity: amounts.bought_token_quantity,
+                remaining_cost_basis_sol: amounts.buy_input_sol + amounts.buy_fees_sol,
+                realized_net_pnl_sol: 0.0,
+                closed: false,
+                research_mode: decision.research_mode,
+                exit_review_required: false,
+                requested_reduction_bps: 0,
+            };
+            client.record_entry(account_id, &entry_request, &entry_fill, &open_position, &evidence, engine_version)
+                .map_err(|error| error.to_string())?;
+            // Record the durable BUY in memory immediately. A later SELL API
+            // failure can now be replayed without requiring a second entry gate.
+            self.open_requests.insert(idempotency_key.to_string(), (entry_request, entry_fill.clone()));
+            self.positions.insert(idempotency_key.to_string(), open_position);
+            self.recovered_idempotency_keys.insert(idempotency_key.to_string());
+            decision.research_mode
         };
 
-        // This call is idempotent. If the process previously stopped after BUY
-        // persistence, replay returns the original entry rather than duplicating it.
-        client.record_entry(account_id, &entry_request, &entry_fill, &open_position, &evidence, engine_version)
-            .map_err(|error| error.to_string())?;
-
-        let exit_key = format!("{idempotency_key}:sell");
         let exit_request = PaperCloseRequest {
             idempotency_key: exit_key.clone(),
             position_id: idempotency_key.to_string(),
@@ -459,39 +498,21 @@ impl PaperBook {
             fee_fraction: sell_fee_fraction,
             slippage_fraction: 0.0,
         };
-        let realized_net_pnl = amounts.net_pnl_sol;
-        let exit_fill = PaperFill {
-            idempotency_key: exit_key,
-            position_id: idempotency_key.to_string(),
-            side: PaperSide::Sell,
-            filled_size_sol: amounts.sell_proceeds_sol,
-            token_quantity: amounts.sold_token_quantity,
-            effective_price: exit_price,
-            fee_sol: amounts.sell_fees_sol,
-            realized_net_pnl_sol: realized_net_pnl,
-            remaining_token_quantity: 0.0,
-            partial: false,
-        };
         let closed_position = PaperPosition {
             position_id: idempotency_key.to_string(),
             mint: buy_report.mint.clone(),
             remaining_token_quantity: 0.0,
             remaining_cost_basis_sol: 0.0,
-            realized_net_pnl_sol: realized_net_pnl,
+            realized_net_pnl_sol: amounts.net_pnl_sol,
             closed: true,
-            research_mode: decision.research_mode,
+            research_mode,
             exit_review_required: false,
             requested_reduction_bps: 0,
         };
-        // If this fails after entry persistence, the open position remains durable.
-        // Recovery can replay this same exact SELL evidence with the same idempotency key.
         client.record_exit(account_id, &exit_request, &exit_fill, &closed_position)
             .map_err(|error| error.to_string())?;
 
-        // The outcome is now durably closed and reconciled. Feed the in-memory
-        // learner exactly once; a replay after process restart is reconstructed
-        // from the canonical PostgreSQL closed-outcome history during daemon boot.
-        let net_return_fraction = realized_net_pnl / (amounts.buy_input_sol + amounts.buy_fees_sol);
+        let net_return_fraction = amounts.net_pnl_sol / (amounts.buy_input_sol + amounts.buy_fees_sol);
         match runtime.learner.record_closed(ClosedTradeOutcome {
             key,
             position_id: idempotency_key.to_string(),
@@ -502,11 +523,10 @@ impl PaperBook {
             Err(error) => return Err(format!("closed_trade_learner_rejected:{error}")),
         }
 
-        self.open_requests.insert(entry_request.idempotency_key.clone(), (entry_request, entry_fill.clone()));
-        self.close_requests.insert(exit_request.idempotency_key.clone(), (exit_request, exit_fill.clone()));
+        self.close_requests.insert(exit_key.clone(), (exit_request, exit_fill.clone()));
         self.positions.insert(idempotency_key.to_string(), closed_position);
-        self.recovered_idempotency_keys.remove(idempotency_key);
-        self.recovered_idempotency_keys.remove(&format!("{idempotency_key}:sell"));
+        self.recovered_idempotency_keys.insert(idempotency_key.to_string());
+        self.recovered_idempotency_keys.insert(exit_key);
         Ok((entry_fill, exit_fill))
     }
 
