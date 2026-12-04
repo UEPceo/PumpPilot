@@ -143,3 +143,50 @@ async def fetch_dual_rpc_fee_evidence(
     return DualRpcFeeEvidence(
         kind, address, a.slot, b.slot, min(a.slot, b.slot), digest, decoded
     )
+
+
+def derive_pump_fee_account_addresses(mint: str) -> dict[str, str]:
+    """Derive the pinned Pump Global and Pump FeeConfig PDAs for a bonding curve."""
+    from solders.pubkey import Pubkey
+    try:
+        pump = Pubkey.from_string(PUMP_PROGRAM_ID)
+        fee_program = Pubkey.from_string(PUMP_FEES_PROGRAM_ID)
+        mint_key = Pubkey.from_string(mint)
+    except Exception:
+        raise PumpFeeEvidenceError("pump_fee_pda_input_invalid") from None
+    global_address = Pubkey.find_program_address([b"global"], pump)[0]
+    fee_config = Pubkey.find_program_address([b"fee_config", bytes(pump)], fee_program)[0]
+    return {"global": str(global_address), "fee_config": str(fee_config), "mint": str(mint_key)}
+
+
+async def fetch_dual_rpc_epoch(
+    session: aiohttp.ClientSession, *, rpc_a: str, rpc_b: str,
+    bearer_a: str = "", bearer_b: str = "",
+) -> int:
+    """Require both providers to report the same current Solana epoch."""
+    _validate_rpc_pair(rpc_a, rpc_b)
+
+    async def read(url: str, bearer: str) -> int:
+        headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
+        try:
+            async with session.post(
+                url, headers=headers,
+                json={"jsonrpc": "2.0", "id": 1, "method": "getEpochInfo", "params": []},
+            ) as response:
+                if response.status != 200:
+                    raise PumpFeeEvidenceError("rpc_epoch_http_error")
+                payload = await response.json(content_type=None)
+        except PumpFeeEvidenceError:
+            raise
+        except Exception:
+            raise PumpFeeEvidenceError("rpc_epoch_transport_failed") from None
+        result = payload.get("result") if isinstance(payload, dict) else None
+        epoch = result.get("epoch") if isinstance(result, dict) else None
+        if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+            raise PumpFeeEvidenceError("rpc_epoch_response_invalid")
+        return epoch
+
+    epoch_a, epoch_b = await asyncio.gather(read(rpc_a, bearer_a), read(rpc_b, bearer_b))
+    if epoch_a != epoch_b:
+        raise PumpFeeEvidenceError("rpc_epoch_provider_disagreement")
+    return epoch_a
