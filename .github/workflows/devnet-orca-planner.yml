@@ -27,8 +27,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: npm
-          cache-dependency-path: deployment/devnet-orca/package.json
       - name: Install pinned Orca and Solana Kit dependencies
         run: npm install --no-audit --no-fund
       - name: Run offline safety tests
