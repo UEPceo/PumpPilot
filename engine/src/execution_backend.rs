@@ -126,6 +126,9 @@ impl BuiltTransaction {
             || self.last_valid_block_height == 0 {
             return Err(BackendError::TransactionNotBuilt);
         }
+        if crate::paper_ledger_client::sha256_hex(&self.serialized_transaction) != self.message_digest {
+            return Err(BackendError::DigestMismatch);
+        }
         if !self.required_signers.iter().any(|signer| signer == &intent.owner)
             || self.invoked_program_ids.iter().any(|program| !intent.expected_program_ids.contains(program))
             || intent.expected_program_ids.iter().any(|program| !self.invoked_program_ids.contains(program)) {
@@ -324,10 +327,12 @@ mod tests {
     }
 
     fn transaction(intent: &ExecutionIntent) -> BuiltTransaction {
+        let serialized_transaction = vec![1, 2, 3];
+        let message_digest = crate::paper_ledger_client::sha256_hex(&serialized_transaction);
         BuiltTransaction {
             cluster: intent.cluster,
-            message_digest: "a".repeat(64),
-            serialized_transaction: vec![1, 2, 3],
+            message_digest,
+            serialized_transaction,
             required_signers: vec![intent.owner.clone()],
             invoked_program_ids: intent.expected_program_ids.clone(),
             last_valid_block_height: 100,
@@ -337,7 +342,7 @@ mod tests {
     fn simulation(intent: &ExecutionIntent) -> SimulationReceipt {
         SimulationReceipt {
             cluster: intent.cluster,
-            message_digest: "a".repeat(64),
+            message_digest: crate::paper_ledger_client::sha256_hex(&[1, 2, 3]),
             simulation_slot: 11,
             succeeded: true,
             exact_account_deltas_verified: true,
@@ -397,6 +402,9 @@ mod tests {
         let mut tx = transaction(&value);
         tx.invoked_program_ids = vec!["So11111111111111111111111111111111111111112".into()];
         assert_eq!(tx.validate_for(&value), Err(BackendError::InvalidIntent));
+        let mut tx = transaction(&value);
+        tx.serialized_transaction.push(0xff);
+        assert_eq!(tx.validate_for(&value), Err(BackendError::DigestMismatch));
     }
 
     #[test]
