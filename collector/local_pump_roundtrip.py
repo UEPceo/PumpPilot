@@ -57,7 +57,7 @@ def _signed_transaction(instructions: list[Instruction], payer: Pubkey, keypair,
 
 
 async def fetch_strategy_input_envelope(
-    mint: str, *, api_base_url: str | None = None, internal_secret: str | None = None,
+    mint: str, account_id: str, *, api_base_url: str | None = None, internal_secret: str | None = None,
     timeout: aiohttp.ClientTimeout | None = None,
 ) -> str:
     """Fetch the exact HMAC-authenticated StrategyInput envelope for this local round trip."""
@@ -65,7 +65,10 @@ async def fetch_strategy_input_envelope(
     secret = internal_secret or os.environ.get("PUMPPILOT_INTERNAL_PAPER_SECRET", "")
     if len(secret.encode("utf-8")) < 32:
         raise LocalValidatorError("local_fixture_internal_paper_secret_missing")
+    if not isinstance(account_id, str) or not 36 <= len(account_id) <= 36:
+        raise LocalValidatorError("local_fixture_paper_account_id_invalid")
     path = f"/internal/v1/market/{mint}/strategy-input-evidence"
+    request_url = f"{base_url}{path}?account_id={quote(account_id, safe='')}"
     timestamp = str(int(time.time()))
     nonce = secrets.token_urlsafe(24)
     signature = internal_request_signature(secret, timestamp, nonce, "GET", path, b"")
@@ -75,7 +78,7 @@ async def fetch_strategy_input_envelope(
         "X-PumpPilot-Signature": signature,
     }
     async with aiohttp.ClientSession(timeout=timeout or aiohttp.ClientTimeout(total=15)) as session:
-        async with session.get(base_url + path, headers=headers) as response:
+        async with session.get(request_url, headers=headers) as response:
             if response.status != 200:
                 raise LocalValidatorError(f"local_fixture_strategy_input_http_{response.status}")
             envelope = await response.text()
@@ -315,7 +318,9 @@ async def execute_local_pump_round_trip(
         accounts["buyback_fee_recipient"],
     )
     if strategy_input_envelope is None:
-        strategy_input_envelope = await fetch_strategy_input_envelope(mint, timeout=backend.timeout)
+        strategy_input_envelope = await fetch_strategy_input_envelope(
+            mint, paper_account_id, timeout=backend.timeout,
+        )
     decision_digest = hashlib.sha256(strategy_input_envelope.encode("utf-8")).hexdigest()
     try:
         paper_account_id = str(UUID(paper_account_id or os.environ.get("PAPER_ACCOUNT_ID", "")))
