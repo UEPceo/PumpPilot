@@ -6,9 +6,10 @@ from collector.pump_instruction_builder import (
     PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID, PUMP_FEE_PROGRAM_ID,
     TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID,
     PUMP_ACCOUNTS, PUMPSWAP_ACCOUNTS,
-    build_swap_instruction, PumpInstructionBuildError,
+    build_swap_instruction, build_unsigned_swap_transaction, PumpInstructionBuildError,
 )
-from collector.devnet_pump_signer_guard import validate_pump_swap_data
+from collector.devnet_pump_signer_guard import validate_pump_swap_data, validate_pump_devnet_transaction
+from solders.hash import Hash
 
 
 def pda(seeds, program):
@@ -60,6 +61,25 @@ class PumpInstructionBuilderTests(unittest.TestCase):
             self.assertEqual(len(ix.accounts), 17)
             self.assertTrue(ix.accounts[1].is_signer)
             self.assertTrue(ix.accounts[1].is_writable)
+
+    def test_compiled_unsigned_transactions_pass_existing_fail_closed_guard(self):
+        for venue in ("pump", "pumpswap"):
+            accounts = self.account_map(venue)
+            encoded = build_unsigned_swap_transaction(
+                venue=venue, leg="sell", accounts=accounts,
+                amount_raw=123, limit_amount_raw=456,
+                recent_blockhash=str(Hash.default()),
+            )
+            result = validate_pump_devnet_transaction(
+                encoded, expected_wallet=accounts["user"],
+                expected_mint=accounts["base_mint"],
+                expected_quote_mint=accounts["quote_mint"],
+                expected_curve_or_pool=accounts["bonding_curve"] if venue == "pump" else accounts["pool"],
+                expected_amount=123, expected_limit_amount=456,
+                venue=venue, leg="sell",
+            )
+            self.assertEqual(result["amount"], 123)
+            self.assertEqual(result["cluster"], "devnet")
 
     def test_rejects_account_map_drift_and_bad_amounts(self):
         accounts = self.account_map("pumpswap")
