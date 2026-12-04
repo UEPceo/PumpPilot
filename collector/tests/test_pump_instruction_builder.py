@@ -100,6 +100,10 @@ class PumpInstructionBuilderTests(unittest.TestCase):
                 expected_curve_or_pool=accounts["bonding_curve"] if venue == "pump" else accounts["pool"],
                 expected_amount=123, expected_limit_amount=456,
                 venue=venue, leg="sell",
+                expected_pool_base_vault=accounts.get("pool_base_token_account"),
+                expected_pool_quote_vault=accounts.get("pool_quote_token_account"),
+                expected_base_token_program=accounts["base_token_program"],
+                expected_quote_token_program=accounts["quote_token_program"],
             )
             self.assertEqual(result["amount"], 123)
             self.assertEqual(result["cluster"], "devnet")
