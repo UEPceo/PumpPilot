@@ -1333,7 +1333,7 @@ mod tests {
                   "final_evidence":{buy}}},
                 {{"execution_id":"00000000-0000-0000-0000-000000000002","idempotency_key":"p0-roundtrip-123456:sell",
                   "mint":"{mint}","quote_mint":"{quote}","leg":"sell","status":"reconciled",
-                  "signature":"{sell_sig}","decision_digest":"{digest}","strategy_input_envelope":{envelope},
+                  "signature":"{sell_sig}","decision_digest":"{digest}","strategy_input_envelope":"{envelope}",
                   "final_evidence":{sell}}}
             ]}}"#
         );
