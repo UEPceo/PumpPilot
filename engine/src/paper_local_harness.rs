@@ -443,18 +443,20 @@ mod tests {
         ledger.positions.push(LocalPaperPosition {
             position_id: "open-1".into(),
             mint: "So11111111111111111111111111111111111111112".into(),
-            original_token_amount_raw: 1_000,
-            remaining_token_amount_raw: 1_000,
-            cost_basis_lamports: 10_000,
+            original_token_amount_raw: 1_000_000_000,
+            remaining_token_amount_raw: 1_000_000_000,
+            cost_basis_lamports: 10_000_000,
             realized_pnl_lamports: 0,
             closed: false,
         });
         let mut amm = pool();
-        let sell = amm.simulate(amm.build_sell(400, 1, 10, 1).unwrap(), 10).unwrap();
+        let sell = amm.simulate(amm.build_sell(400_000_000, 1, 10, 1).unwrap(), 10).unwrap();
         let validated_sell = sell.report.validate().unwrap();
-        assert_eq!(ledger.apply_partial_exit("open-1", "partial-1", &validated_sell, 399), Err(HarnessError::WrongLeg));
-        let position = ledger.apply_partial_exit("open-1", "partial-1", &validated_sell, 400).unwrap();
-        assert_eq!(position.remaining_token_amount_raw, 600);
+        assert_eq!(ledger.apply_partial_exit("open-1", "partial-1", &validated_sell, 399_000_000), Err(HarnessError::WrongLeg));
+        let position = ledger.apply_partial_exit("open-1", "partial-1", &validated_sell, 400_000_000).unwrap();
+        assert_eq!(position.remaining_token_amount_raw, 600_000_000);
+        assert_eq!(position.cost_basis_lamports, 6_000_000);
+        assert_ne!(position.realized_pnl_lamports, 0);
         assert!(!position.closed);
     }
 
