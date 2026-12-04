@@ -70,6 +70,9 @@ pub enum EvidenceError {
     AccountDeltaNotVerified,
     ZeroAmount,
     TokenProgramUnverified,
+    InvalidTokenDecimals,
+    TransferFeeExceedsAmount,
+    UnsupportedOrigin,
     QuoteStale,
     FeeOverflow,
 }
@@ -110,6 +113,14 @@ impl ExecutionEvidenceReport {
             return Err(EvidenceError::ZeroAmount);
         }
         if !self.token_program_verified { return Err(EvidenceError::TokenProgramUnverified); }
+        if self.token_decimals > 18 { return Err(EvidenceError::InvalidTokenDecimals); }
+        let token_amount = match self.leg {
+            ExecutionLeg::Buy => self.output_amount_raw,
+            ExecutionLeg::Sell => self.input_amount_raw,
+        };
+        if self.transfer_fee_raw >= token_amount {
+            return Err(EvidenceError::TransferFeeExceedsAmount);
+        }
         if self.max_quote_age_ms == 0 || self.quote_age_ms > self.max_quote_age_ms {
             return Err(EvidenceError::QuoteStale);
         }
@@ -145,6 +156,9 @@ impl ValidatedRoundTrip {
         }
         if buy.report.origin != sell.report.origin {
             return Err(EvidenceError::AccountDeltaNotVerified);
+        }
+        if buy.report.origin != SimulationOrigin::LocalDeterministicValidator {
+            return Err(EvidenceError::UnsupportedOrigin);
         }
         Ok(Self { buy, sell })
     }
