@@ -11,10 +11,10 @@ from dataclasses import asdict
 from typing import Any
 
 from .pump_account_decoders import (
-    PUMP_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, Token2022TransferFeeConfig,
+    PUMP_FEES_PROGRAM_ID, PUMP_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, Token2022TransferFeeConfig,
     calculate_transfer_fee,
 )
-from .pump_fee_evidence import DualRpcFeeEvidence, PumpFeeEvidenceError
+from .pump_fee_evidence import DualRpcFeeEvidence
 from .pumpfun_net_quote import (
     FeeScheduleEvidence, FeeTier, NetQuoteError, PumpFeeRates, TokenProgram,
     bonding_curve_fee_rates, bonding_curve_market_cap_lamports,
@@ -38,34 +38,6 @@ def _require_evidence(value: DualRpcFeeEvidence | None, kind: str) -> DualRpcFee
     return value
 
 
-def build_bonding_curve_fee_schedule(
-    *,
-    global_evidence: DualRpcFeeEvidence,
-    fee_config_evidence: DualRpcFeeEvidence,
-    mint_owner: str,
-    token_2022_evidence: DualRpcFeeEvidence | None = None,
-    epoch: int | None = None,
-    observed_slot: int | None = None,
-    max_slot_age: int = 2,
-) -> tuple[FeeScheduleEvidence, PumpFeeRates, dict[str, Any]]:
-    """Build a strict schedule from current Pump curve accounts and mint owner."""
-    global_ev = _require_evidence(global_evidence, "pump_global")
-    config_ev = _require_evidence(fee_config_evidence, "pump_fee_config")
-    if global_ev.owner != PUMP_PROGRAM_ID or config_ev.owner == "":
-        raise PumpFeeIntegrationError("pump_fee_account_owner_invalid")
-    decoded_global = global_ev.decoded
-    decoded_config = config_ev.decoded
-    if not hasattr(decoded_global, "block0_tax_bps") or not hasattr(decoded_config, "fee_tiers"):
-        raise PumpFeeIntegrationError("pump_fee_account_decode_type_invalid")
-
-    market_cap = bonding_curve_market_cap_lamports(
-        # The market cap is supplied by the same curve snapshot by the caller
-        # through build_bonding_curve_fee_schedule_for_state below.
-        1, 1, 1,
-    )
-    raise PumpFeeIntegrationError("curve_state_required_use_build_bonding_curve_fee_schedule_for_state")
-
-
 def build_bonding_curve_fee_schedule_for_state(
     *,
     curve_state: Any,
@@ -81,7 +53,7 @@ def build_bonding_curve_fee_schedule_for_state(
     config_ev = _require_evidence(fee_config_evidence, "pump_fee_config")
     if global_ev.owner != PUMP_PROGRAM_ID or not hasattr(global_ev.decoded, "block0_tax_bps"):
         raise PumpFeeIntegrationError("pump_global_evidence_invalid")
-    if not hasattr(config_ev.decoded, "fee_tiers"):
+    if config_ev.owner != PUMP_FEES_PROGRAM_ID or not hasattr(config_ev.decoded, "fee_tiers"):
         raise PumpFeeIntegrationError("pump_fee_config_evidence_invalid")
     if not all(hasattr(curve_state, field) for field in (
         "token_total_supply", "virtual_quote_reserves", "virtual_token_reserves", "slot"
@@ -183,6 +155,22 @@ def build_bonding_curve_fee_schedule_for_state(
         },
     }
     return schedule, rates, provenance
+
+
+def calculate_pump_net_round_trip(*, curve_state: Any, global_evidence: DualRpcFeeEvidence, fee_config_evidence: DualRpcFeeEvidence, mint_owner: str, amounts, token_2022_evidence: DualRpcFeeEvidence | None = None, epoch: int | None = None, observed_slot: int | None = None, max_slot_age: int = 2):
+    """Use the shared net-of-cost calculator with the verified Pump fee schedule."""
+    from .pumpfun_net_quote import calculate_net_round_trip
+    schedule, rates, provenance = build_bonding_curve_fee_schedule_for_state(
+        curve_state=curve_state, global_evidence=global_evidence,
+        fee_config_evidence=fee_config_evidence, mint_owner=mint_owner,
+        token_2022_evidence=token_2022_evidence, epoch=epoch,
+        observed_slot=observed_slot, max_slot_age=max_slot_age,
+    )
+    try:
+        result = calculate_net_round_trip(schedule, amounts)
+    except NetQuoteError as exc:
+        raise PumpFeeIntegrationError(str(exc)) from None
+    return result, rates, provenance
 
 
 def token_2022_transfer_fee_raw(
