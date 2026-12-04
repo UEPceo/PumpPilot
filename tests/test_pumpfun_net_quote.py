@@ -70,6 +70,9 @@ def test_unknown_fee_schedule_fails_closed():
     evidence = FeeScheduleEvidence(None, 50, 0, 0, TokenProgram.LEGACY, True, None, 100, 100)
     with pytest.raises(NetQuoteError, match="fee_schedule_incomplete"):
         calculate_net_round_trip(evidence, amounts())
+    missing_lp = FeeScheduleEvidence(100, 50, None, 0, TokenProgram.LEGACY, True, None, 100, 100)
+    with pytest.raises(NetQuoteError, match="fee_schedule_incomplete"):
+        calculate_net_round_trip(missing_lp, amounts())
 
 
 def test_token_2022_requires_epoch_bound_transfer_fee_evidence():
@@ -131,6 +134,8 @@ def test_dynamic_fee_tier_selection_uses_decoded_thresholds():
 def test_dynamic_fee_tier_rejects_bad_or_missing_account_schedule():
     with pytest.raises(NetQuoteError, match="fee_tier_input_invalid"):
         select_dynamic_fee_tier((), 100)
+    with pytest.raises(NetQuoteError, match="fee_tier_zero_threshold_missing"):
+        select_dynamic_fee_tier((FeeTier(1, 1, 1, 1),), 100)
     with pytest.raises(NetQuoteError, match="fee_tiers_not_strictly_increasing"):
         select_dynamic_fee_tier((FeeTier(10, 1, 1, 1), FeeTier(10, 2, 2, 2)), 100)
     with pytest.raises(NetQuoteError, match="fee_tier_rate_invalid"):
