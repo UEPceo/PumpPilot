@@ -83,10 +83,15 @@ class MarketObserverRuntimeTests(unittest.IsolatedAsyncioTestCase):
              patch("collector.market_observer.start_ohlcv_task",
                    new=AsyncMock(return_value=background)) as start_ohlcv, \
              patch("collector.market_observer.claim_tokens",
-                   new=AsyncMock(side_effect=asyncio.CancelledError)):
+                   new=AsyncMock(side_effect=asyncio.CancelledError)), \
+             patch("collector.market_observer.ensure_learning_calibration_session",
+                   new=AsyncMock()) as ensure_learning, \
+             patch("collector.market_observer.persist_preselection_observations",
+                   new=AsyncMock(return_value=0)) as persist_preselection:
             with self.assertRaises(asyncio.CancelledError):
                 await run_with_pool(pool)
         start_ohlcv.assert_awaited_once_with(pool, session)
+        ensure_learning.assert_awaited_once_with(pool)
         self.assertTrue(background.cancelled())
 
 
