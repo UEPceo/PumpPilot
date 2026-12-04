@@ -384,3 +384,30 @@ def reconcile_dual_finalized_swaps(
     if result_a != result_b:
         raise DevnetOrcaExecutionError("devnet_orca_reconciliation_provider_disagreement")
     return {**result_a, "finalized_slot": slot_a, "dual_rpc_reconciled": True}
+
+
+async def fetch_finalized_transaction_pair(
+    session: aiohttp.ClientSession,
+    rpc_a: str,
+    rpc_b: str,
+    signature: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Fetch finalized transaction metadata from both providers after dual finality."""
+    _validate_rpc_pair(rpc_a, rpc_b)
+    tx_a, tx_b = await asyncio.gather(
+        _rpc(session, rpc_a, "getTransaction", [signature, {
+            "encoding": "json", "commitment": "finalized",
+            "maxSupportedTransactionVersion": 0,
+        }]),
+        _rpc(session, rpc_b, "getTransaction", [signature, {
+            "encoding": "json", "commitment": "finalized",
+            "maxSupportedTransactionVersion": 0,
+        }]),
+    )
+    if not isinstance(tx_a, dict) or not isinstance(tx_b, dict):
+        raise DevnetOrcaExecutionError("devnet_orca_finalized_transaction_missing")
+    if tx_a.get("slot") != tx_b.get("slot"):
+        raise DevnetOrcaExecutionError("devnet_orca_finalized_slot_disagreement")
+    if tx_a.get("meta") != tx_b.get("meta"):
+        raise DevnetOrcaExecutionError("devnet_orca_finalized_provider_metadata_disagreement")
+    return tx_a, tx_b
