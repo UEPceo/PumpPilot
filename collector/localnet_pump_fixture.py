@@ -12,8 +12,11 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +79,37 @@ def _load_manifest(path: Path) -> tuple[str, list[str]]:
     return venue, addresses
 
 
+def _start_source_proxy(source_rpc: str) -> tuple[ThreadingHTTPServer, threading.Thread, str]:
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = self.rfile.read(length)
+            request = urllib.request.Request(
+                source_rpc, data=payload, headers={"content-type": "application/json"},
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=60) as response:
+                    body = response.read()
+                    status = response.status
+            except urllib.error.HTTPError as error:
+                body, status = error.read(), error.code
+            except Exception:
+                body, status = b'{"error":"source_rpc_proxy_failed"}', 502
+            self.send_response(status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, _format, *_args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread, f"http://127.0.0.1:{server.server_address[1]}"
+
+
 def launch_fixture(manifest_path: Path, ledger_path: Path, *, rpc_port: int = 8899,
                    fresh: bool = False, startup_timeout: float = 90.0) -> subprocess.Popen:
     source_rpc = os.environ.get("PUMP_LOCALNET_SOURCE_RPC", "").strip()
@@ -89,9 +123,10 @@ def launch_fixture(manifest_path: Path, ledger_path: Path, *, rpc_port: int = 88
     local_url = f"http://127.0.0.1:{rpc_port}"
     # A persistent ledger makes subsequent starts use the same cloned account snapshot.
     # --reset is opt-in and should only be used to create a fresh initial snapshot.
+    source_proxy, source_thread, source_url = _start_source_proxy(source_rpc)
     command = [
         binary, "--ledger", str(ledger_path), "--bind-address", "127.0.0.1",
-        "--rpc-port", str(rpc_port), "--url", source_rpc,
+        "--rpc-port", str(rpc_port), "--url", source_url,
         "--clone-upgradeable-program", PUMP_PROGRAM_ID,
         "--clone-upgradeable-program", PUMPSWAP_PROGRAM_ID,
         "--clone-upgradeable-program", PUMP_FEE_PROGRAM_ID,
@@ -105,27 +140,33 @@ def launch_fixture(manifest_path: Path, ledger_path: Path, *, rpc_port: int = 88
     process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, close_fds=True)
     deadline = time.monotonic() + startup_timeout
     last_error = "not_started"
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            raise RuntimeError(f"solana_test_validator_exited:{process.returncode}; inspect {log_path}")
-        try:
-            _rpc(local_url, "getHealth")
-            for address in [PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID, PUMP_FEE_PROGRAM_ID, *accounts]:
-                result = _rpc(local_url, "getAccountInfo", [address, {"encoding": "base64"}])
-                if result.get("value") is None:
-                    raise RuntimeError(f"cloned_account_missing:{address}")
-            print(json.dumps({
-                "status": "ready", "cluster": "localnet", "venue": venue,
-                "rpc_url": local_url, "pid": process.pid,
-                "cloned_account_count": len(accounts), "ledger_path": str(ledger_path),
-                "source_rpc_used_for_clone_only": True,
-            }, sort_keys=True))
-            return process
-        except Exception as error:
-            last_error = type(error).__name__
-            time.sleep(1)
-    process.terminate()
-    raise TimeoutError(f"local_validator_startup_timeout:{last_error}; inspect {log_path}")
+    try:
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise RuntimeError(f"solana_test_validator_exited:{process.returncode}; inspect {log_path}")
+            try:
+                _rpc(local_url, "getHealth")
+                for address in [PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID, PUMP_FEE_PROGRAM_ID, *accounts]:
+                    result = _rpc(local_url, "getAccountInfo", [address, {"encoding": "base64"}])
+                    if result.get("value") is None:
+                        raise RuntimeError(f"cloned_account_missing:{address}")
+                print(json.dumps({
+                    "status": "ready", "cluster": "localnet", "venue": venue,
+                    "rpc_url": local_url, "pid": process.pid,
+                    "cloned_account_count": len(accounts), "ledger_path": str(ledger_path),
+                    "source_rpc_used_for_clone_only": True,
+                    "source_rpc_url_hidden_from_validator_process_args": True,
+                }, sort_keys=True))
+                return process
+            except Exception as error:
+                last_error = type(error).__name__
+                time.sleep(1)
+        process.terminate()
+        raise TimeoutError(f"local_validator_startup_timeout:{last_error}; inspect {log_path}")
+    finally:
+        source_proxy.shutdown()
+        source_proxy.server_close()
+        source_thread.join(timeout=2)
 
 
 def main() -> int:
