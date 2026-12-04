@@ -85,6 +85,8 @@ pub enum BackendError {
     ReconciliationMismatch,
     DuplicateIdempotencyKey,
     BackendUnavailable,
+    SubmissionRejected,
+    InvalidSubmissionReceipt,
 }
 
 impl fmt::Display for BackendError {
@@ -477,6 +479,40 @@ pub struct SubmissionReceipt {
     pub finalized: bool,
 }
 
+impl SubmissionReceipt {
+    /// Validate immediate Devnet RPC acceptance against the exact transaction
+    /// and successful simulation. Finality is proven by a separate reconciliation.
+    pub fn validate_for(
+        &self,
+        intent: &ExecutionIntent,
+        transaction: &BuiltTransaction,
+        simulation: &SimulationReceipt,
+        permit: &DevnetSubmissionPermit,
+    ) -> Result<(), BackendError> {
+        permit.validate(ExecutionCluster::Devnet)?;
+        intent.validate()?;
+        transaction.validate_for(intent)?;
+        simulation.validate_for(intent, transaction)?;
+        if intent.cluster != ExecutionCluster::Devnet
+            || self.cluster != ExecutionCluster::Devnet
+            || self.message_digest != transaction.message_digest {
+            return Err(BackendError::DigestMismatch);
+        }
+        if !self.accepted {
+            return Err(BackendError::SubmissionRejected);
+        }
+        if self.finalized
+            || self.signature.len() < 64
+            || self.signature.len() > 88
+            || !self.signature.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() && !matches!(byte, b'0' | b'O' | b'I' | b'l')
+            }) {
+            return Err(BackendError::InvalidSubmissionReceipt);
+        }
+        Ok(())
+    }
+}
+
 /// Submission is a separate capability from quote/build/simulate/reconcile.
 /// A backend must opt into this trait and still require an explicit Devnet permit.
 /// No production Mainnet backend is defined by this contract.
@@ -500,6 +536,74 @@ pub trait DevnetExecutionSubmitBackend: ExecutionBackend {
 #[cfg(test)]
 mod devnet_submission_permit_tests {
     use super::*;
+
+    #[test]
+    fn submission_receipt_is_bound_to_approved_devnet_simulation_and_digest() {
+        let value = ExecutionIntent {
+            leg: ExecutionLeg::Buy,
+            cluster: ExecutionCluster::Devnet,
+            mint: "So11111111111111111111111111111111111111112".into(),
+            owner: "11111111111111111111111111111111".into(),
+            input_amount_raw: 1_000_000,
+            minimum_output_raw: 900_000,
+            expected_program_ids: vec!["11111111111111111111111111111111".into()],
+            recent_state_slot: 10,
+            expiry_slot: 12,
+            idempotency_key: "devnet-submit-test-1".into(),
+        };
+        let serialized_transaction = vec![1, 2, 3];
+        let digest = crate::paper_ledger_client::sha256_hex(&serialized_transaction);
+        let tx = BuiltTransaction {
+            cluster: ExecutionCluster::Devnet,
+            message_digest: digest.clone(),
+            serialized_transaction,
+            required_signers: vec![value.owner.clone()],
+            invoked_program_ids: value.expected_program_ids.clone(),
+            last_valid_block_height: 100,
+        };
+        let sim = SimulationReceipt {
+            cluster: ExecutionCluster::Devnet,
+            message_digest: digest.clone(),
+            simulation_slot: 11,
+            succeeded: true,
+            exact_account_deltas_verified: true,
+            input_amount_raw: value.input_amount_raw,
+            output_amount_raw: value.minimum_output_raw,
+            network_fee_lamports: 5_000,
+            priority_fee_lamports: 0,
+            rent_lamports: 0,
+            transfer_fee_raw: 0,
+        };
+        let permit = DevnetSubmissionPermit {
+            operator_approved: true,
+            expected_genesis_hash: DevnetSubmissionPermit::DEVNET_GENESIS_HASH.into(),
+        };
+        let receipt = SubmissionReceipt {
+            cluster: ExecutionCluster::Devnet,
+            message_digest: digest,
+            signature: "1".repeat(64),
+            accepted: true,
+            finalized: false,
+        };
+        assert!(receipt.validate_for(&value, &tx, &sim, &permit).is_ok());
+
+        let mut wrong_digest = receipt.clone();
+        wrong_digest.message_digest = "0".repeat(64);
+        assert_eq!(wrong_digest.validate_for(&value, &tx, &sim, &permit),
+                   Err(BackendError::DigestMismatch));
+        let mut rejected = receipt.clone();
+        rejected.accepted = false;
+        assert_eq!(rejected.validate_for(&value, &tx, &sim, &permit),
+                   Err(BackendError::SubmissionRejected));
+        let mut premature_finality = receipt.clone();
+        premature_finality.finalized = true;
+        assert_eq!(premature_finality.validate_for(&value, &tx, &sim, &permit),
+                   Err(BackendError::InvalidSubmissionReceipt));
+        let mut malformed_signature = receipt;
+        malformed_signature.signature = "not-a-solana-signature".into();
+        assert_eq!(malformed_signature.validate_for(&value, &tx, &sim, &permit),
+                   Err(BackendError::InvalidSubmissionReceipt));
+    }
 
     #[test]
     fn devnet_submission_requires_explicit_approval_and_exact_genesis() {
