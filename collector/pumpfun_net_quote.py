@@ -92,14 +92,12 @@ def bonding_curve_fee_rates(
     fee_tiers: tuple[FeeTier, ...] | None,
     market_cap_lamports: int,
 ) -> PumpFeeRates:
-    """Use decoded dynamic tiers when present, otherwise decoded Global rates."""
-    if fee_tiers is not None:
-        tier = select_dynamic_fee_tier(fee_tiers, market_cap_lamports)
-        return _validate_fee_rates(PumpFeeRates(
-            tier.protocol_fee_bps, tier.creator_fee_bps, tier.lp_fee_bps
-        ))
+    """Use the live Pump Fees tier schedule; deprecated Global bps are never fallback."""
+    if fee_tiers is None:
+        raise NetQuoteError("pump_fee_config_tiers_missing")
+    tier = select_dynamic_fee_tier(fee_tiers, market_cap_lamports)
     return _validate_fee_rates(PumpFeeRates(
-        global_protocol_fee_bps, global_creator_fee_bps, 0
+        tier.protocol_fee_bps, tier.creator_fee_bps, tier.lp_fee_bps
     ))
 
 
@@ -112,19 +110,17 @@ def pump_swap_fee_rates(
     is_pump_canonical_pool: bool,
     market_cap_quote_raw: int,
 ) -> PumpFeeRates:
-    """Mirror Pump's canonical-pool tier selection and noncanonical flat fees."""
-    if fee_tiers is not None:
-        if is_pump_canonical_pool:
-            tier = select_dynamic_fee_tier(fee_tiers, market_cap_quote_raw)
-            return _validate_fee_rates(PumpFeeRates(
-                tier.protocol_fee_bps, tier.creator_fee_bps, tier.lp_fee_bps
-            ))
-        if flat_fees is None:
-            raise NetQuoteError("noncanonical_pool_flat_fees_missing")
-        return _validate_fee_rates(flat_fees)
-    return _validate_fee_rates(PumpFeeRates(
-        global_protocol_fee_bps, global_creator_fee_bps, global_lp_fee_bps
-    ))
+    """Use dynamic tiers for canonical pools and explicit flat fees otherwise."""
+    if is_pump_canonical_pool:
+        if fee_tiers is None:
+            raise NetQuoteError("pumpswap_canonical_fee_tiers_missing")
+        tier = select_dynamic_fee_tier(fee_tiers, market_cap_quote_raw)
+        return _validate_fee_rates(PumpFeeRates(
+            tier.protocol_fee_bps, tier.creator_fee_bps, tier.lp_fee_bps
+        ))
+    if flat_fees is None:
+        raise NetQuoteError("noncanonical_pool_flat_fees_missing")
+    return _validate_fee_rates(flat_fees)
 
 
 class TokenProgram(str, Enum):
