@@ -296,6 +296,11 @@ pub fn assess_jupiter_round_trip_quote(
     // is required before any quote may authorize a PAPER fill.
     let paper_simulation_eligible =
         quote.age_ms <= 20_000
+        && quote.quote_only
+        && quote.indicative_only
+        && !quote.transaction_built
+        && !quote.simulated
+        && !quote.execution_ready
         && quote.token_decimals_verified
         && quote.token_decimals.is_some()
         && fees_complete
@@ -449,6 +454,15 @@ fn optional_u64(map: &HashMap<String, Value>, key: &str) -> Result<Option<u64>, 
     }
 }
 
+fn optional_u128(map: &HashMap<String, Value>, key: &str) -> Result<Option<u128>, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) | Some(Value::Number(raw)) =>
+            Ok(Some(raw.parse::<u128>().map_err(|_| format!("invalid_quote_integer:{key}"))?)),
+        _ => Err(format!("invalid_quote_integer_type:{key}")),
+    }
+}
+
 fn quote_leg<'a>(map: &'a HashMap<String, Value>, key: &str) -> Result<&'a HashMap<String, Value>, String> {
     object(field(map, key)?)
 }
@@ -468,8 +482,8 @@ pub fn parse_jupiter_round_trip_quote(input: &str) -> Result<JupiterRoundTripQuo
         age_ms: number(root, "age_ms")? as u64,
         quote_size_lamports: optional_u64(root, "quote_size_lamports")?.ok_or("quote_size_missing")?,
         buy_input_raw: optional_u64(buy, "in_amount")?.ok_or("buy_input_missing")?,
-        buy_output_raw: optional_u64(buy, "out_amount")?.map(u128::from).ok_or("buy_output_missing")?,
-        sell_input_raw: optional_u64(sell, "in_amount")?.map(u128::from).ok_or("sell_input_missing")?,
+        buy_output_raw: optional_u128(buy, "out_amount")?.ok_or("buy_output_missing")?,
+        sell_input_raw: optional_u128(sell, "in_amount")?.ok_or("sell_input_missing")?,
         sell_output_lamports: optional_u64(sell, "out_amount")?.ok_or("sell_output_missing")?,
         buy_router: string(buy, "router")?,
         sell_router: string(sell, "router")?,
