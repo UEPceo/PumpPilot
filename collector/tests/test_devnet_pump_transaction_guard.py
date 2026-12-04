@@ -8,6 +8,13 @@ from solders.pubkey import Pubkey
 from solders.signature import Signature
 from solders.transaction import VersionedTransaction
 
+from collector.pump_instruction_builder import (
+    PUMP_PROGRAM_ID as BUILDER_PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID as BUILDER_PUMPSWAP_PROGRAM_ID,
+    PUMP_FEE_PROGRAM_ID as BUILDER_FEE_PROGRAM_ID, TOKEN_PROGRAM_ID as BUILDER_TOKEN_PROGRAM_ID,
+    SYSTEM_PROGRAM_ID as BUILDER_SYSTEM_PROGRAM_ID, ASSOCIATED_TOKEN_PROGRAM_ID,
+    BUYBACK_FEE_RECIPIENT_WALLETS, WSOL_MINT, build_swap_instruction, build_unsigned_swap_transaction,
+)
+
 from collector.devnet_pump_signer_guard import (
     PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID, PUMP_FEE_PROGRAM_ID, SYSTEM_PROGRAM_ID,
     TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
@@ -15,75 +22,92 @@ from collector.devnet_pump_signer_guard import (
 )
 
 
+def _pda(seeds, program):
+    return Pubkey.find_program_address(seeds, program)[0]
+
+
+def _ata(owner, mint, token_program):
+    return Pubkey.find_program_address(
+        [bytes(owner), bytes(token_program), bytes(mint)], ASSOCIATED_TOKEN_PROGRAM_ID,
+    )[0]
+
+
 def build_swap_transaction(venue, leg, *, amount=123_456, limit=789_012, extra_instruction=False):
     wallet = Pubkey.new_unique()
     mint = Pubkey.new_unique()
-    quote_mint = Pubkey.new_unique()
-    program = Pubkey.from_string(PUMP_PROGRAM_ID if venue == "pump" else PUMPSWAP_PROGRAM_ID)
+    quote_mint = WSOL_MINT
+    token_program = BUILDER_TOKEN_PROGRAM_ID
     if venue == "pump":
-        writable_positions = {5, 6, 7, 8, 9, 10, 11, 13}
-        curve_or_pool = Pubkey.find_program_address([b"bonding-curve", bytes(mint)], program)[0]
+        program = BUILDER_PUMP_PROGRAM_ID
+        curve = _pda([b"bonding-curve", bytes(mint)], program)
+        accounts = {
+            "global": str(_pda([b"global"], program)),
+            "base_mint": str(mint), "quote_mint": str(quote_mint),
+            "base_token_program": str(token_program), "quote_token_program": str(token_program),
+            "bonding_curve": str(curve),
+            "associated_base_bonding_curve": str(_ata(curve, mint, token_program)),
+            "associated_quote_bonding_curve": str(_ata(curve, quote_mint, token_program)),
+            "user": str(wallet),
+            "associated_base_user": str(_ata(wallet, mint, token_program)),
+            "associated_quote_user": str(_ata(wallet, quote_mint, token_program)),
+            "user_volume_accumulator": str(_pda([b"user_volume_accumulator", bytes(wallet)], program)),
+            "fee_config": str(_pda([b"fee_config", bytes(program)], BUILDER_FEE_PROGRAM_ID)),
+            "buyback_fee_recipient": str(BUYBACK_FEE_RECIPIENT_WALLETS[0]),
+            "system_program": str(BUILDER_SYSTEM_PROGRAM_ID),
+            "event_authority": str(_pda([b"__event_authority"], program)),
+            "program": str(program),
+        }
+        curve_or_pool = str(curve)
+        pool_base_vault = pool_quote_vault = None
     else:
-        curve_or_pool = Pubkey.new_unique()
-        writable_positions = {0, 1, 5, 6, 7, 8, 12, 14}
-    fee_program = Pubkey.from_string(PUMP_FEE_PROGRAM_ID)
-    fee_config = Pubkey.find_program_address([b"fee_config", bytes(program)], fee_program)[0]
-    event_authority = Pubkey.find_program_address([b"__event_authority"], program)[0]
-    token_program = Pubkey.from_string(TOKEN_PROGRAM_ID)
-    keys = [Pubkey.new_unique() for _ in range(17)]
-    if venue == "pump":
-        keys[0] = Pubkey.find_program_address([b"global"], program)[0]
-        keys[1] = mint
-        keys[2] = quote_mint
-        keys[3] = token_program
-        keys[4] = token_program
-        keys[5] = curve_or_pool
-        keys[8] = wallet
-        keys[12] = fee_config
-        keys[14] = Pubkey.from_string(SYSTEM_PROGRAM_ID)
-        keys[15] = event_authority
-        keys[16] = program
-        tail = b"\x00" if leg == "buy" else b""
-    else:
-        keys[0] = curve_or_pool
-        keys[1] = wallet
-        keys[2] = Pubkey.find_program_address([b"global_config"], program)[0]
-        keys[3] = mint
-        keys[4] = quote_mint
-        keys[9] = token_program
-        keys[10] = token_program
-        keys[11] = Pubkey.from_string(SYSTEM_PROGRAM_ID)
-        keys[13] = fee_config
-        keys[15] = event_authority
-        keys[16] = program
-        tail = b""
-    data = (
-        SWAPS[(venue, leg)]
-        + amount.to_bytes(8, "little")
-        + limit.to_bytes(8, "little")
-        + tail
-    )
-    instruction = Instruction(
-        program,
-        data,
-        [AccountMeta(key, key == wallet, index in writable_positions) for index, key in enumerate(keys)],
-    )
-    instructions = [instruction]
-    if extra_instruction:
-        instructions.append(Instruction(Pubkey.from_string(SYSTEM_PROGRAM_ID), b"", []))
-    message = MessageV0.try_compile(wallet, instructions, [], Hash.default())
-    tx = VersionedTransaction.populate(message, [Signature.default()])
+        program = BUILDER_PUMPSWAP_PROGRAM_ID
+        pool = Pubkey.new_unique()
+        accounts = {
+            "pool": str(pool), "user": str(wallet),
+            "global_config": str(_pda([b"global_config"], program)),
+            "base_mint": str(mint), "quote_mint": str(quote_mint),
+            "user_base_token_account": str(_ata(wallet, mint, token_program)),
+            "user_quote_token_account": str(_ata(wallet, quote_mint, token_program)),
+            "pool_base_token_account": str(_ata(pool, mint, token_program)),
+            "pool_quote_token_account": str(_ata(pool, quote_mint, token_program)),
+            "base_token_program": str(token_program), "quote_token_program": str(token_program),
+            "system_program": str(BUILDER_SYSTEM_PROGRAM_ID),
+            "user_volume_accumulator": str(_pda([b"user_volume_accumulator", bytes(wallet)], program)),
+            "fee_config": str(_pda([b"fee_config", bytes(program)], BUILDER_FEE_PROGRAM_ID)),
+            "buyback_fee_recipient": str(_ata(BUYBACK_FEE_RECIPIENT_WALLETS[0], quote_mint, token_program)),
+            "event_authority": str(_pda([b"__event_authority"], program)),
+            "program": str(program),
+        }
+        curve_or_pool = str(pool)
+        pool_base_vault = accounts["pool_base_token_account"]
+        pool_quote_vault = accounts["pool_quote_token_account"]
     expected = {
-        "expected_wallet": str(wallet),
-        "expected_mint": str(mint),
-        "expected_quote_mint": str(quote_mint),
-        "expected_curve_or_pool": str(curve_or_pool),
-        "expected_amount": amount,
-        "expected_limit_amount": limit,
-        "venue": venue,
-        "leg": leg,
+        "expected_wallet": str(wallet), "expected_mint": str(mint),
+        "expected_quote_mint": str(quote_mint), "expected_curve_or_pool": curve_or_pool,
+        "expected_amount": amount, "expected_limit_amount": limit,
+        "venue": venue, "leg": leg,
+        "expected_pool_base_vault": pool_base_vault,
+        "expected_pool_quote_vault": pool_quote_vault,
+        "expected_base_token_program": str(token_program),
+        "expected_quote_token_program": str(token_program),
     }
-    return base64.b64encode(bytes(tx)).decode("ascii"), expected
+    if extra_instruction:
+        ix = build_swap_instruction(
+            venue=venue, leg=leg, accounts=accounts,
+            amount_raw=amount, limit_amount_raw=limit,
+        )
+        message = MessageV0.try_compile(
+            wallet, [ix, Instruction(BUILDER_SYSTEM_PROGRAM_ID, b"", [])], [], Hash.default(),
+        )
+        tx = VersionedTransaction.populate(message, [Signature.default()])
+        encoded = base64.b64encode(bytes(tx)).decode("ascii")
+    else:
+        encoded = build_unsigned_swap_transaction(
+            venue=venue, leg=leg, accounts=accounts,
+            amount_raw=amount, limit_amount_raw=limit,
+            recent_blockhash=str(Hash.default()),
+        )
+    return encoded, expected
 
 
 class PumpDevnetTransactionGuardTests(unittest.TestCase):
