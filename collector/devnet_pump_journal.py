@@ -114,6 +114,22 @@ async def reserve_execution(conn, request: dict[str, Any]) -> dict[str, Any]:
             "idempotent_replay": row["status"] != "planned"}
 
 
+async def bind_unsigned_plan(conn, execution_id: UUID, unsigned_hash: str) -> None:
+    if not _HASH_RE.fullmatch(unsigned_hash):
+        raise ValueError("devnet_pump_unsigned_hash_invalid")
+    row = await conn.fetchrow(
+        """UPDATE devnet_pump_executions
+           SET unsigned_transaction_sha256=COALESCE(unsigned_transaction_sha256,$2),
+               updated_at=now()
+           WHERE execution_id=$1 AND status='planned'
+             AND (unsigned_transaction_sha256 IS NULL OR unsigned_transaction_sha256=$2)
+           RETURNING unsigned_transaction_sha256""",
+        execution_id, unsigned_hash,
+    )
+    if row is None or row["unsigned_transaction_sha256"] != unsigned_hash:
+        raise DevnetPumpJournalConflict("devnet_pump_unsigned_plan_binding_conflict")
+
+
 async def transition_execution(
     conn, execution_id: UUID, expected_status: str, next_status: str, *,
     signature: str | None = None, unsigned_hash: str | None = None,
