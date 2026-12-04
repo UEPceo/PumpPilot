@@ -81,3 +81,16 @@ class LocalValidatorPaperTests(unittest.TestCase):
         from collector.local_validator_paper import LocalValidatorSimulationBackend
         with self.assertRaisesRegex(LocalValidatorError, "loopback_url_required"):
             LocalValidatorSimulationBackend("https://api.mainnet-beta.solana.com")
+
+    def test_associated_token_account_is_bound_to_owner_mint_and_program(self):
+        from solders.pubkey import Pubkey
+        from collector.local_validator_paper import ASSOCIATED_TOKEN_PROGRAM_ID, TOKEN_PROGRAM_IDS, _assert_associated_token_account, LocalValidatorError
+        owner = Pubkey.new_unique()
+        mint = Pubkey.new_unique()
+        token_program = sorted(TOKEN_PROGRAM_IDS)[0]
+        expected, _ = Pubkey.find_program_address([bytes(owner), bytes(Pubkey.from_string(token_program)), bytes(mint)], Pubkey.from_string(ASSOCIATED_TOKEN_PROGRAM_ID))
+        _assert_associated_token_account(str(expected), mint=str(mint), owner=str(owner), token_program=token_program)
+        with self.assertRaisesRegex(LocalValidatorError, 'not_canonical_ata'):
+            _assert_associated_token_account(str(Pubkey.new_unique()), mint=str(mint), owner=str(owner), token_program=token_program)
+        with self.assertRaisesRegex(LocalValidatorError, 'program_unverified'):
+            _assert_associated_token_account(str(expected), mint=str(mint), owner=str(owner), token_program='BadProgram')
