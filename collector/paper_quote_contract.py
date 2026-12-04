@@ -128,7 +128,7 @@ def assess_round_trip(
     if abs(buy_impact) > Decimal(100) or abs(sell_impact) > Decimal(100):
         raise PaperQuoteContractError("price_impact_out_of_range")
     reasons: list[str] = []
-    if buy_impact > max_leg_impact_pct or sell_impact > max_leg_impact_pct:
+    if abs(buy_impact) > max_leg_impact_pct or abs(sell_impact) > max_leg_impact_pct:
         reasons.append("route_impact_exceeds_limit")
 
     fee_fields = (
@@ -169,7 +169,7 @@ def assess_round_trip(
     stressed_return = (
         route_return - fee_drag_pct
         - Decimal(2) * stress_slippage_pct_per_leg
-        - buy_impact - sell_impact
+        - abs(buy_impact) - abs(sell_impact)
     )
     if stressed_return <= 0:
         reasons.append("stressed_net_edge_non_positive")
