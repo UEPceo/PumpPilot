@@ -57,24 +57,54 @@ def _validate_rpc_pair(rpc_a: str, rpc_b: str) -> None:
         raise PumpFeeEvidenceError("independent_rpc_hosts_required")
 
 
+async def _rpc_post_json(
+    session: aiohttp.ClientSession,
+    *,
+    url: str,
+    bearer: str,
+    payload: dict[str, Any],
+    http_error_prefix: str,
+    transport_error: str,
+) -> dict[str, Any]:
+    """Bounded retry for provider throttling/transient HTTP without weakening quorum."""
+    headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
+    for attempt in range(3):
+        try:
+            async with session.post(url, headers=headers, json=payload) as response:
+                if response.status == 200:
+                    result = await response.json(content_type=None)
+                    if not isinstance(result, dict):
+                        raise PumpFeeEvidenceError(f"{http_error_prefix}_response_invalid")
+                    return result
+                status = response.status
+                if status != 429 and status < 500:
+                    raise PumpFeeEvidenceError(f"{http_error_prefix}_http_{status}")
+                if attempt == 2:
+                    raise PumpFeeEvidenceError(f"{http_error_prefix}_http_{status}")
+                retry_after = response.headers.get("Retry-After")
+                try:
+                    delay = float(retry_after) if retry_after is not None else 0.5 * (2 ** attempt)
+                except (TypeError, ValueError):
+                    delay = 0.5 * (2 ** attempt)
+                await asyncio.sleep(min(5.0, max(0.25, delay)))
+        except PumpFeeEvidenceError:
+            raise
+        except Exception:
+            if attempt == 2:
+                raise PumpFeeEvidenceError(transport_error) from None
+            await asyncio.sleep(0.5 * (2 ** attempt))
+    raise PumpFeeEvidenceError(f"{http_error_prefix}_retry_exhausted")
+
+
 async def _rpc_account(
     session: aiohttp.ClientSession, url: str, bearer: str, address: str
 ) -> RpcAccountEvidence:
-    headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
-    try:
-        async with session.post(
-            url,
-            headers=headers,
-            json={"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo",
-                  "params": [address, {"encoding": "base64", "commitment": "confirmed"}]},
-        ) as response:
-            if response.status != 200:
-                raise PumpFeeEvidenceError(f"rpc_http_{response.status}")
-            payload = await response.json(content_type=None)
-    except PumpFeeEvidenceError:
-        raise
-    except Exception:
-        raise PumpFeeEvidenceError("rpc_account_transport_failed") from None
+    payload = await _rpc_post_json(
+        session, url=url, bearer=bearer,
+        payload={"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo",
+                 "params": [address, {"encoding": "base64", "commitment": "confirmed"}]},
+        http_error_prefix="rpc", transport_error="rpc_account_transport_failed",
+    )
     if not isinstance(payload, dict) or payload.get("error"):
         raise PumpFeeEvidenceError("rpc_account_response_invalid")
     result = payload.get("result")
@@ -175,19 +205,11 @@ async def fetch_dual_rpc_epoch(
     _validate_rpc_pair(rpc_a, rpc_b)
 
     async def read(url: str, bearer: str) -> int:
-        headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
-        try:
-            async with session.post(
-                url, headers=headers,
-                json={"jsonrpc": "2.0", "id": 1, "method": "getEpochInfo", "params": []},
-            ) as response:
-                if response.status != 200:
-                    raise PumpFeeEvidenceError("rpc_epoch_http_error")
-                payload = await response.json(content_type=None)
-        except PumpFeeEvidenceError:
-            raise
-        except Exception:
-            raise PumpFeeEvidenceError("rpc_epoch_transport_failed") from None
+        payload = await _rpc_post_json(
+            session, url=url, bearer=bearer,
+            payload={"jsonrpc": "2.0", "id": 1, "method": "getEpochInfo", "params": []},
+            http_error_prefix="rpc_epoch", transport_error="rpc_epoch_transport_failed",
+        )
         result = payload.get("result") if isinstance(payload, dict) else None
         epoch = result.get("epoch") if isinstance(result, dict) else None
         if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
