@@ -282,3 +282,13 @@ Esta sección prevalece sobre las notas históricas contradictorias anteriores. 
 **Safety boundary:** PAPER only. The Jupiter round-trip is quote evidence for a simulated fill, not a transaction execution guarantee. No signer, funded wallet, transaction submission or mainnet broadcast is permitted. No LIVE readiness claim until separately authorized, independently verified end-to-end testing exists.
 
 - [x] Fail closed on Jupiter quote-only/indicative routes: a route quote with complete fee metadata is not a fill model and cannot open a PAPER position; record `validated_paper_execution_model_unavailable` until a validated build/simulation adapter exists.
+
+
+## Virtual-lab profitability interpretation — 4 December 2026
+
+The latest CI run (head `73ad43d`, run `47286645290`) completed the synthetic 10k/50k/100k PAPER soak with execution-integrity checks passing, but the PAPER profitability gate failed at every scale:
+- 10k: net PnL `-0.5562 SOL`, profit factor `0.6831`, win rate `45.49%`.
+- 50k: net PnL `-2.9205 SOL`, profit factor `0.6712`, win rate `45.06%`.
+- 100k: net PnL `-5.8862 SOL`, profit factor `0.6695`, win rate `45.00%`.
+
+The separate adaptive soak reports positive OOS results, but its own mode is `synthetic_delayed_regime_signal_not_market_data`; the regime signal is deliberately correlated with a synthetic latent winner/loser switch. Those results validate only that the filter reacts to this constructed scenario. They are **not** evidence of a tradable edge, real-market OOS performance, or expected LIVE profitability. Do not use the adaptive synthetic win rate or profit factor to authorize capital. A real historical replay with point-in-time market/on-chain data, realistic fees/priority fees/transfer fees/slippage and leakage-safe chronological splits remains mandatory.
