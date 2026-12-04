@@ -302,7 +302,7 @@ fn process_candidate_preselection(
         // batch before any WATCH decisions reach Neon. Convert source/adapter errors
         // into durable, explicitly blocked observations; never promote them to entries.
         let evaluation = (|| -> Result<(String, String, String, String), String> {
-            let source_envelope = client.strategy_input_evidence(mint)
+            let source_envelope = client.strategy_input_evidence(mint, account_id)
                 .map_err(|error| format!("strategy_input_evidence_fetch:{error}"))?;
             // Attach the exact-notional Jupiter round-trip evidence to every candidate.
             // This is an assessment only: quote_only observations can never authorize fills.
