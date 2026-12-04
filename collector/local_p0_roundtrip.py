@@ -11,6 +11,7 @@ import json
 import os
 import signal
 import time
+from decimal import Decimal
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -22,7 +23,7 @@ from .localnet_pump_fixture import _load_manifest, launch_fixture
 
 
 async def _verify_ledger(pool, account_id: UUID, round_trip_id: str, mint: str,
-                         timeout_seconds: int) -> dict:
+                         expected_token_quantity: Decimal, timeout_seconds: int) -> dict:
     buy_key, sell_key = f"{round_trip_id}:buy", f"{round_trip_id}:sell"
     deadline = time.monotonic() + timeout_seconds
     last_state: dict = {}
@@ -88,10 +89,12 @@ async def _verify_ledger(pool, account_id: UUID, round_trip_id: str, mint: str,
         if (len(journal) == 2 and all(row["status"] == "reconciled" for row in journal)
                 and len(orders) == 2 and all(row["status"] == "filled" for row in orders)
                 and len(fills) == 2 and {row["side"] for row in fills} == {"buy", "sell"}
-                and fills[0]["token_quantity"] == fills[1]["token_quantity"]
+                and abs(Decimal(fills[0]["token_quantity"]) - expected_token_quantity) <= Decimal("1e-12")
+                and abs(Decimal(fills[1]["token_quantity"]) - expected_token_quantity) <= Decimal("1e-12")
                 and outcome is not None and score is not None
                 and position is not None and position["status"] == "closed"
-                and position["remaining_token_quantity"] == "0"):
+                and Decimal(position["remaining_token_quantity"]) == 0
+                and Decimal(position["realized_net_pnl_sol"]) == Decimal(score["net_pnl_sol"])):
             return {
                 "status": "P0_LOCALNET_LEDGER_ACCEPTED",
                 "account_id": str(account_id),
@@ -146,8 +149,15 @@ async def _run(args) -> dict:
                 round_trip_id=round_trip_id,
                 paper_account_id=str(account_id),
             )
+            if execution["sell"].get("input_amount_raw") != execution["buy"].get("output_amount_raw"):
+                raise RuntimeError("localnet_sell_input_does_not_equal_exact_buy_output")
+            expected_token_quantity = (
+                Decimal(execution["buy"]["output_amount_raw"])
+                / (Decimal(10) ** int(execution["buy"]["token_decimals"]))
+            )
             accepted = await _verify_ledger(
-                pool, account_id, round_trip_id, mint, args.verification_timeout,
+                pool, account_id, round_trip_id, mint, expected_token_quantity,
+                args.verification_timeout,
             )
             return {
                 **accepted,
