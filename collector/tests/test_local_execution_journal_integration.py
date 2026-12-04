@@ -78,7 +78,7 @@ class LocalExecutionJournalIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.execution_id,
             )
             self.assertEqual(rows[0]["status"], "reconciled")
-            self.assertEqual(rows[0]["signature"], "local-signature")
+            self.assertEqual(rows[0]["signature"], f"local-signature-{self.execution_id}")
             self.assertEqual(rows[0]["final_evidence"], evidence)
             recoverable = await load_recoverable_executions(conn)
             self.assertFalse(any(str(row["execution_id"]) == str(self.execution_id) for row in recoverable))
