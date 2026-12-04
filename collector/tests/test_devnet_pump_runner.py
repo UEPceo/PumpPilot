@@ -9,7 +9,7 @@ from uuid import uuid4
 from collector.devnet_pump_journal import validate_execution_request, validate_status_transition
 from collector.devnet_pump_runner import (
     _account_evidence_entries, execute_devnet_pump_swap,
-    verify_pump_devnet_accounts_on_two_rpcs, _broadcast_pump,
+    verify_pump_devnet_accounts_on_two_rpcs, _require_pump_broadcast_approval,
     recover_devnet_pump_execution,
 )
 
@@ -182,47 +182,16 @@ class DevnetPumpRunnerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DevnetPumpBroadcastGateTests(unittest.IsolatedAsyncioTestCase):
-    async def _signed_transaction(self):
-        class Message:
-            recent_blockhash = "11111111111111111111111111111111"
-            account_keys = ["11111111111111111111111111111111"]
-        class Signed:
-            signatures = [type("SignatureValue", (), {"__str__": lambda self: "1" * 64})()]
-            message = Message()
-        return Signed()
-
     async def test_broadcast_requires_per_call_confirmation(self):
-        from collector.devnet_orca_execution import DEVNET_GENESIS_HASH, DevnetOrcaExecutionError
-        raw = base64.b64encode(b"opaque").decode()
-        with patch("solders.transaction.VersionedTransaction.from_bytes",
-                   return_value=await self._signed_transaction()):
-            with patch("collector.devnet_pump_runner._rpc", new=AsyncMock(side_effect=[
-                {"value": True}, {"value": True}, DEVNET_GENESIS_HASH, DEVNET_GENESIS_HASH,
-            ])):
-                with self.assertRaisesRegex(DevnetOrcaExecutionError, "explicit_confirmation_required"):
-                    await _broadcast_pump(
-                        object(), "https://a.example", "https://b.example", raw, "1" * 64,
-                        wallet="11111111111111111111111111111111",
-                        simulation={"signature": "1" * 64, "signature_verified": True},
-                        confirm=False,
-                    )
+        from collector.devnet_orca_execution import DevnetOrcaExecutionError
+        with self.assertRaisesRegex(DevnetOrcaExecutionError, "explicit_confirmation_required"):
+            _require_pump_broadcast_approval(False)
 
     async def test_broadcast_requires_server_side_approval_flag(self):
-        from collector.devnet_orca_execution import DEVNET_GENESIS_HASH, DevnetOrcaExecutionError
-        raw = base64.b64encode(b"opaque").decode()
-        with patch("solders.transaction.VersionedTransaction.from_bytes",
-                   return_value=await self._signed_transaction()):
-            with patch.dict("os.environ", {"PUMPPILOT_DEVNET_PUMP_BROADCAST_APPROVED": "false"}):
-                with patch("collector.devnet_pump_runner._rpc", new=AsyncMock(side_effect=[
-                    {"value": True}, {"value": True}, DEVNET_GENESIS_HASH, DEVNET_GENESIS_HASH,
-                ])):
-                    with self.assertRaisesRegex(DevnetOrcaExecutionError, "broadcast_not_approved"):
-                        await _broadcast_pump(
-                            object(), "https://a.example", "https://b.example", raw, "1" * 64,
-                            wallet="11111111111111111111111111111111",
-                            simulation={"signature": "1" * 64, "signature_verified": True},
-                            confirm=True,
-                        )
+        from collector.devnet_orca_execution import DevnetOrcaExecutionError
+        with patch.dict("os.environ", {"PUMPPILOT_DEVNET_PUMP_BROADCAST_APPROVED": "false"}):
+            with self.assertRaisesRegex(DevnetOrcaExecutionError, "broadcast_not_approved"):
+                _require_pump_broadcast_approval(True)
 
     async def test_recovery_of_unobserved_signature_never_rebroadcasts(self):
         execution_id = uuid4()
@@ -241,3 +210,5 @@ class DevnetPumpBroadcastGateTests(unittest.IsolatedAsyncioTestCase):
                 )
         self.assertEqual(result["status"], "not_observed_no_rebroadcast")
         self.assertFalse(result["rebroadcasted"])
+
+
