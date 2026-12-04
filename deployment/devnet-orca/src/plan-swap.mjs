@@ -17,7 +17,8 @@ const DEVNET_GENESIS = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
 const ORCA_PROGRAM = "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc";
 const MAX_INPUT_LAMPORTS = 5_000_000n; // 0.005 SOL hard ceiling for this first Devnet harness.
 const MAX_SLIPPAGE_BPS = 100;
-const MAX_TX_BYTES = 1232;\nconst WRAPPED_SOL_MINT = "So11111111111111111111111111111111111111112";
+const MAX_TX_BYTES = 1232;
+const WRAPPED_SOL_MINT = "So11111111111111111111111111111111111111112";
 
 export function assertDevnetGenesis(genesis) {
   if (genesis !== DEVNET_GENESIS) throw new Error("devnet_genesis_hash_mismatch");
@@ -27,7 +28,15 @@ export function assertPoolOwner(owner) {
   if (owner !== ORCA_PROGRAM) throw new Error("orca_pool_program_owner_mismatch");
 }
 
-export function assertIndependentHttpsRpcUrls(rpcA, rpcB) {\n  let a;\n  let b;\n  try { a = new URL(rpcA); b = new URL(rpcB); } catch { throw new Error("devnet_rpc_url_invalid"); }\n  if (a.protocol !== "https:" || b.protocol !== "https:") throw new Error("devnet_rpc_https_required");\n  if (a.hostname === b.hostname) throw new Error("two_independent_devnet_rpcs_required");\n}\n\nexport function assertSwapBounds(inputAmount, slippageBps) {
+export function assertIndependentHttpsRpcUrls(rpcA, rpcB) {
+  let a;
+  let b;
+  try { a = new URL(rpcA); b = new URL(rpcB); } catch { throw new Error("devnet_rpc_url_invalid"); }
+  if (a.protocol !== "https:" || b.protocol !== "https:") throw new Error("devnet_rpc_https_required");
+  if (a.hostname === b.hostname) throw new Error("two_independent_devnet_rpcs_required");
+}
+
+export function assertSwapBounds(inputAmount, slippageBps) {
   const amount = BigInt(inputAmount);
   if (amount <= 0n || amount > MAX_INPUT_LAMPORTS) throw new Error("devnet_swap_input_out_of_bounds");
   if (!Number.isInteger(slippageBps) || slippageBps < 1 || slippageBps > MAX_SLIPPAGE_BPS) {
@@ -78,8 +87,9 @@ export async function planDevnetSwap({
   inputAmount,
   slippageBps = 50,
 }) {
-  if (!rpcA || !rpcB || rpcA === rpcB) throw new Error("two_independent_devnet_rpcs_required");
   if (!wallet || !pool || !inputMint) throw new Error("wallet_pool_and_input_mint_required");
+  assertIndependentHttpsRpcUrls(rpcA, rpcB);
+  if (inputMint !== WRAPPED_SOL_MINT) throw new Error("devnet_buy_input_must_be_wrapped_sol");
   assertSwapBounds(inputAmount, slippageBps);
 
   const [genesisA, genesisB] = await Promise.all([
@@ -197,11 +207,13 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       inputAmount: args["input-amount"],
       slippageBps: Number(args["slippage-bps"] ?? 50),
     });
-    process.stdout.write(JSON.stringify(result) + "\n");
+    process.stdout.write(JSON.stringify(result) + "
+");
   } catch (error) {
     const message = String(error?.message ?? "devnet_orca_planner_failed");
     const safe = /^[a-z0-9_]+$/.test(message) ? message : "devnet_orca_planner_failed";
-    process.stderr.write(JSON.stringify({ status: "failed", error: safe }) + "\n");
+    process.stderr.write(JSON.stringify({ status: "failed", error: safe }) + "
+");
     process.exitCode = 1;
   }
 }
