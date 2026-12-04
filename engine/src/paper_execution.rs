@@ -288,7 +288,7 @@ impl PaperBook {
     /// Raw open methods are crate-private so callers cannot bypass the edge gate.
     pub(crate) fn open_adaptive(
         &mut self,
-        runtime: &mut AdaptiveNetEdgeRuntime,
+        runtime: &AdaptiveNetEdgeRuntime,
         input: &StrategyInput,
         key: SetupKey,
         mut request: PaperOpenRequest,
@@ -306,7 +306,7 @@ impl PaperBook {
     /// replayed safely after recovery without rebroadcasting either transaction.
     pub fn persist_validated_round_trip(
         &mut self,
-        runtime: &AdaptiveNetEdgeRuntime,
+        runtime: &mut AdaptiveNetEdgeRuntime,
         input: &StrategyInput,
         key: SetupKey,
         client: &PaperLedgerClient,
