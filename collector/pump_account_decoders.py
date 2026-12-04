@@ -14,6 +14,7 @@ PUMP_FEES_PROGRAM_ID = "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"
 PUMP_GLOBAL_DISC = bytes((167, 232, 232, 177, 200, 108, 114, 127))
 PUMP_FEE_CONFIG_DISC = bytes((143, 52, 146, 187, 219, 123, 76, 155))
 PUMPSWAP_GLOBAL_CONFIG_DISC = bytes((149, 8, 156, 202, 160, 252, 176, 217))
+PUMPSWAP_POOL_DISC = bytes((241, 154, 109, 4, 17, 177, 109, 188))
 TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
 
 
@@ -234,3 +235,106 @@ def calculate_transfer_fee(amount_raw: int, fee: TransferFee) -> int:
         return 0
     # SPL Token-2022 rounds the fee up to the next raw unit, then caps it.
     return min(fee.maximum_fee, (amount_raw * fee.basis_points + 9_999) // 10_000)
+
+
+@dataclass(frozen=True)
+class PumpSwapPoolState:
+    address: str
+    bump: int
+    index: int
+    creator: str
+    base_mint: str
+    quote_mint: str
+    lp_mint: str
+    base_vault: str
+    quote_vault: str
+    lp_supply: int
+    coin_creator: str
+    is_mayhem_mode: bool
+    is_cashback_coin: bool
+    virtual_quote_reserves: int
+    creator_fee_bps: int
+    can_edit_creator_fee: bool
+    is_holder_reward: bool
+    protocol_fees: int
+    creator_fees: int
+
+
+@dataclass(frozen=True)
+class PumpSwapVaultState:
+    mint: str
+    authority: str
+    amount_raw: int
+    token_program: str
+
+
+def decode_pumpswap_pool(
+    data: bytes, *, actual_owner: str, address: str, expected_base_mint: str | None = None,
+    expected_quote_mint: str | None = None,
+) -> PumpSwapPoolState:
+    """Decode the pinned PumpSwap Pool account layout (official IDL 0.1.0, 287 bytes)."""
+    _owner(data, actual_owner, PUMPSWAP_PROGRAM_ID)
+    _disc(data, PUMPSWAP_POOL_DISC, "pumpswap_pool")
+    if len(data) != 287:
+        raise AccountDecodeError("pumpswap_pool_layout_length_unrecognized")
+    bump = _u(data, 8, 1, "pool_bump")
+    index = _u(data, 9, 2, "pool_index")
+    creator = _pubkey(data, 11, "pool_creator")
+    base_mint = _pubkey(data, 43, "pool_base_mint")
+    quote_mint = _pubkey(data, 75, "pool_quote_mint")
+    lp_mint = _pubkey(data, 107, "pool_lp_mint")
+    base_vault = _pubkey(data, 139, "pool_base_vault")
+    quote_vault = _pubkey(data, 171, "pool_quote_vault")
+    lp_supply = _u(data, 203, 8, "pool_lp_supply")
+    coin_creator = _pubkey(data, 211, "pool_coin_creator")
+    mayhem = _bool(data, 243, "pool_is_mayhem_mode")
+    cashback = _bool(data, 244, "pool_is_cashback_coin")
+    virtual_quote = int.from_bytes(data[245:261], "little", signed=True)
+    creator_fee = _u(data, 261, 8, "pool_creator_fee_bps")
+    can_edit = _bool(data, 269, "pool_can_edit_creator_fee")
+    holder_reward = _bool(data, 270, "pool_is_holder_reward")
+    protocol_fees = _u(data, 271, 8, "pool_protocol_fees")
+    creator_fees = _u(data, 279, 8, "pool_creator_fees")
+    if virtual_quote < 0 or creator_fee > 10_000:
+        raise AccountDecodeError("pumpswap_pool_fee_or_virtual_reserve_invalid")
+    if expected_base_mint is not None and base_mint != expected_base_mint:
+        raise AccountDecodeError("pumpswap_pool_base_mint_mismatch")
+    if expected_quote_mint is not None and quote_mint != expected_quote_mint:
+        raise AccountDecodeError("pumpswap_pool_quote_mint_mismatch")
+    from solders.pubkey import Pubkey
+    try:
+        program = Pubkey.from_string(PUMPSWAP_PROGRAM_ID)
+        derived, derived_bump = Pubkey.find_program_address(
+            [b"pool", index.to_bytes(2, "little"), bytes(Pubkey.from_string(creator)),
+             bytes(Pubkey.from_string(base_mint)), bytes(Pubkey.from_string(quote_mint))],
+            program,
+        )
+        Pubkey.from_string(address)
+    except Exception:
+        raise AccountDecodeError("pumpswap_pool_pda_input_invalid") from None
+    if str(derived) != address or derived_bump != bump:
+        raise AccountDecodeError("pumpswap_pool_pda_mismatch")
+    return PumpSwapPoolState(
+        address, bump, index, creator, base_mint, quote_mint, lp_mint,
+        base_vault, quote_vault, lp_supply, coin_creator, mayhem, cashback,
+        virtual_quote, creator_fee, can_edit, holder_reward, protocol_fees, creator_fees,
+    )
+
+
+def decode_pumpswap_vault(
+    data: bytes, *, actual_owner: str, expected_mint: str, expected_authority: str,
+) -> PumpSwapVaultState:
+    """Decode the common SPL/Token-2022 token-account prefix and bind mint/authority."""
+    if actual_owner not in (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID):
+        raise AccountDecodeError("pumpswap_vault_token_program_unknown")
+    if len(data) < 165:
+        raise AccountDecodeError("pumpswap_vault_layout_truncated")
+    mint = _pubkey(data, 0, "vault_mint")
+    authority = _pubkey(data, 32, "vault_authority")
+    amount = _u(data, 64, 8, "vault_amount")
+    state = _u(data, 108, 1, "vault_state")
+    if state not in (1, 2):
+        raise AccountDecodeError("pumpswap_vault_not_initialized")
+    if mint != expected_mint or authority != expected_authority:
+        raise AccountDecodeError("pumpswap_vault_binding_mismatch")
+    return PumpSwapVaultState(mint, authority, amount, actual_owner)
