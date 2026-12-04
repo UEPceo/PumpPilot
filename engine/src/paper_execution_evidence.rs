@@ -258,6 +258,34 @@ mod tests {
     }
 
     #[test]
+    fn paper_round_trip_rejects_independent_rpc_only_origin() {
+        let mut buy_report = report(ExecutionLeg::Buy);
+        let mut sell_report = report(ExecutionLeg::Sell);
+        buy_report.origin = SimulationOrigin::IndependentRpc;
+        sell_report.origin = SimulationOrigin::IndependentRpc;
+        let buy = buy_report.validate().unwrap();
+        let sell = sell_report.validate().unwrap();
+        assert_eq!(ValidatedRoundTrip::validate(buy, sell), Err(EvidenceError::UnsupportedOrigin));
+    }
+
+    #[test]
+    fn token_transfer_fee_uses_raw_token_units_not_lamports() {
+        let mut r = report(ExecutionLeg::Buy);
+        r.transfer_fee_raw = r.output_amount_raw - 1;
+        assert!(r.validate().is_ok());
+        r.transfer_fee_raw = u128::MAX;
+        assert_eq!(r.validate(), Err(EvidenceError::TransferFeeExceedsAmount));
+    }
+
+    #[test]
+    fn protocol_and_creator_fees_are_included_in_lamport_overflow_check() {
+        let mut r = report(ExecutionLeg::Buy);
+        r.protocol_fees_lamports = u64::MAX;
+        r.creator_fees_lamports = 1;
+        assert_eq!(r.validate(), Err(EvidenceError::FeeOverflow));
+    }
+
+    #[test]
     fn rejects_fee_overflow() {
         let mut r = report(ExecutionLeg::Buy);
         r.network_fees_lamports = u64::MAX;
