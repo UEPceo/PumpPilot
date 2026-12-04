@@ -232,11 +232,12 @@ async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> Non
                 round_trip_route_return_pct,quote_only,transaction_built,simulated,
                 signature_fee_lamports,priority_fee_estimate_lamports,rent_and_ata_cost_lamports,
                 network_fee_total_lamports,network_fees_complete,
-                transfer_fee_complete,execution_ready,missing)
+                transfer_fee_complete,execution_ready,missing,
+                token_decimals,token_decimals_verified)
                VALUES($1,$2,$3,$4,$5::numeric,$6::numeric,$7,$8::jsonb,
                       $9::numeric,$10,$11,$12::jsonb,$13::jsonb,
                       $14::numeric,$15::numeric,$16,$17::jsonb,$18::numeric,$19,$20,$21::jsonb,$22::jsonb,
-                      $23::numeric,TRUE,FALSE,FALSE,$24,$25,$26,$27,$28,$29,FALSE,$30::jsonb)""",
+                      $23::numeric,TRUE,FALSE,FALSE,$24,$25,$26,$27,$28,$29,FALSE,$30::jsonb,$31,$32)""",
             observation["mint"], observation["quote_provider"], observation["observed_at"],
             observation["quote_size_lamports"], buy["in_amount"], buy["out_amount"],
             buy["router"], json.dumps(buy["route_labels"]), buy["price_impact_pct"],
@@ -261,6 +262,8 @@ async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> Non
             ),
             observation["network_fee_total_lamports"], observation["network_fees_complete"],
             observation.get("transfer_fee_complete", False), json.dumps(observation["missing"]),
+            observation.get("token_decimals") if observation.get("token_decimals_verified") else None,
+            bool(observation.get("token_decimals_verified", False)),
         )
 
 
