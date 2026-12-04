@@ -30,6 +30,9 @@ fi
 
 COMPOSE=(docker compose --env-file "$ENV_FILE" -f deployment/docker-compose.yml)
 
+echo "Stopping the normal PAPER daemon so it cannot import the round trip before the failpoint"
+"${COMPOSE[@]}" stop paper-runtime
+
 echo "Running isolated localnet BUY->SELL round trip: $ROUND_TRIP_ID"
 "${COMPOSE[@]}" --profile localnet run --build --rm localnet-runner \
   "${MANIFEST_ARGS[@]}" --fresh --round-trip-id "$ROUND_TRIP_ID" \
@@ -38,8 +41,7 @@ echo "Running isolated localnet BUY->SELL round trip: $ROUND_TRIP_ID"
   --minimum-buy-token-raw "$MIN_BUY" \
   --minimum-sell-quote-raw "$MIN_SELL" --execute-only
 
-echo "Stopping the normal PAPER daemon and injecting a crash boundary after the durable BUY commit"
-"${COMPOSE[@]}" stop paper-runtime
+echo "Injecting a crash boundary after the durable BUY commit"
 set +e
 timeout 35s "${COMPOSE[@]}" run --build --rm --no-deps \
   -e PAPER_P0_TEST_FAIL_AFTER_BUY_COMMIT=1 \
