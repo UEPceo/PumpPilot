@@ -24,6 +24,79 @@ from .devnet_orca_execution import DEVNET_GENESIS_HASH
 def _sha(value: str) -> str:
     return hashlib.sha256(base64.b64decode(value,validate=True)).hexdigest()
 
+def _account_evidence_entries(plan: dict[str, Any]) -> list[dict[str, str]]:
+    evidence = plan.get("account_evidence")
+    if not isinstance(evidence, dict):
+        raise ValueError("devnet_pump_dual_rpc_account_evidence_missing")
+    required = {"mint", "curve_or_pool", "global_or_global_config", "fee_config"}
+    if plan.get("venue") == "pumpswap":
+        required |= {"base_vault", "quote_vault"}
+    if not required.issubset(evidence):
+        raise ValueError("devnet_pump_required_account_evidence_missing")
+    entries = []
+    for role in sorted(required):
+        item = evidence.get(role)
+        if not isinstance(item, dict):
+            raise ValueError("devnet_pump_account_evidence_invalid")
+        address, owner, digest = item.get("address"), item.get("owner"), item.get("sha256")
+        if (not isinstance(address, str) or not 32 <= len(address) <= 64
+            or not isinstance(owner, str) or not 32 <= len(owner) <= 64
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+            raise ValueError("devnet_pump_account_evidence_invalid")
+        entries.append({"role": role, "address": address, "owner": owner, "sha256": digest})
+    by_role = {item["role"]: item["address"] for item in entries}
+    if by_role["mint"] != plan.get("mint") or by_role["curve_or_pool"] != plan.get("curve_or_pool"):
+        raise ValueError("devnet_pump_account_address_binding_mismatch")
+    return entries
+
+
+async def verify_pump_devnet_accounts_on_two_rpcs(session, rpc_a: str, rpc_b: str,
+                                                    plan: dict[str, Any]) -> dict[str, Any]:
+    """Require matching account owners and bytes for all execution-critical accounts."""
+    entries = _account_evidence_entries(plan)
+    addresses = [item["address"] for item in entries]
+    options = {"encoding": "base64", "commitment": "confirmed"}
+    result_a, result_b = await __import__("asyncio").gather(
+        _rpc(session, rpc_a, "getMultipleAccounts", [addresses, options]),
+        _rpc(session, rpc_b, "getMultipleAccounts", [addresses, options]),
+    )
+    context_a = result_a.get("context") if isinstance(result_a, dict) else None
+    context_b = result_b.get("context") if isinstance(result_b, dict) else None
+    slot_a = context_a.get("slot") if isinstance(context_a, dict) else None
+    slot_b = context_b.get("slot") if isinstance(context_b, dict) else None
+    if (isinstance(slot_a, bool) or not isinstance(slot_a, int) or slot_a <= 0
+        or isinstance(slot_b, bool) or not isinstance(slot_b, int) or slot_b <= 0
+        or abs(slot_a - slot_b) > 32):
+        raise DevnetOrcaExecutionError("devnet_pump_account_slot_quorum_invalid")
+    values_a = result_a.get("value") if isinstance(result_a, dict) else None
+    values_b = result_b.get("value") if isinstance(result_b, dict) else None
+    if not isinstance(values_a, list) or not isinstance(values_b, list) or len(values_a) != len(entries) or len(values_b) != len(entries):
+        raise DevnetOrcaExecutionError("devnet_pump_account_response_shape_invalid")
+    verified = []
+    for expected, account_a, account_b in zip(entries, values_a, values_b):
+        if not isinstance(account_a, dict) or not isinstance(account_b, dict):
+            raise DevnetOrcaExecutionError("devnet_pump_account_missing_on_provider")
+        if account_a.get("owner") != expected["owner"] or account_b.get("owner") != expected["owner"]:
+            raise DevnetOrcaExecutionError("devnet_pump_account_owner_mismatch")
+        data_a, data_b = account_a.get("data"), account_b.get("data")
+        if (not isinstance(data_a, list) or len(data_a) < 1 or not isinstance(data_a[0], str)
+            or not isinstance(data_b, list) or len(data_b) < 1 or not isinstance(data_b[0], str)
+            or data_a[1] != "base64" or data_b[1] != "base64"):
+            raise DevnetOrcaExecutionError("devnet_pump_account_data_encoding_invalid")
+        try:
+            raw_a = base64.b64decode(data_a[0], validate=True)
+            raw_b = base64.b64decode(data_b[0], validate=True)
+        except Exception:
+            raise DevnetOrcaExecutionError("devnet_pump_account_data_decode_failed") from None
+        digest_a, digest_b = hashlib.sha256(raw_a).hexdigest(), hashlib.sha256(raw_b).hexdigest()
+        if digest_a != expected["sha256"] or digest_b != expected["sha256"] or raw_a != raw_b:
+            raise DevnetOrcaExecutionError("devnet_pump_account_data_disagreement")
+        verified.append({"role": expected["role"], "address": expected["address"],
+                         "owner": expected["owner"], "sha256": digest_a})
+    return {"rpc_a_slot": slot_a, "rpc_b_slot": slot_b, "accounts": verified,
+            "dual_rpc_account_quorum": True}
+
+
 def _failure(exc: Exception) -> str:
     value=str(exc)
     return value if 1 <= len(value) <= 96 and re.fullmatch(r"[a-z0-9_]+",value) else type(exc).__name__.lower()
@@ -118,9 +191,10 @@ async def execute_devnet_pump_swap(conn, *, request:dict[str,Any], unsigned_plan
             raise RuntimeError("devnet_pump_resumed_signature_conflict")
         await append_execution_event(conn,eid,"turnkey_signed","turnkey",{"cluster":"devnet","signed_hash":signed_hash,"broadcasted":False},signature=signature)
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
+            account_quorum = await verify_pump_devnet_accounts_on_two_rpcs(session, rpc_a, rpc_b, unsigned_plan)
             simulation=await simulate_signed_on_two_rpcs(session,rpc_a,rpc_b,signed_b64)
             if phase=="signed": await transition_execution(conn,eid,"signed","simulated"); phase="simulated"
-            await append_execution_event(conn,eid,"dual_simulation_passed","dual_rpc",{"rpc_a":simulation["rpc_a"],"rpc_b":simulation["rpc_b"],"signature_verified":True},signature=signature)
+            await append_execution_event(conn,eid,"dual_simulation_passed","dual_rpc",{"rpc_a":simulation["rpc_a"],"rpc_b":simulation["rpc_b"],"signature_verified":True,"account_quorum":account_quorum},signature=signature)
             try:
                 result=await _broadcast_pump(session,rpc_a,rpc_b,signed_b64,signature,wallet=unsigned_plan["wallet"],simulation=simulation,confirm=confirm_devnet_execution)
             except DevnetOrcaExecutionError as exc:
