@@ -19,11 +19,12 @@ Create a JSON file with:
   confirmed pool/curve lookup. Do not copy arbitrary account names or assume
   that displayed liquidity is executable depth.
 
-The Pump manifest requires: `global`, `base_mint`, `quote_mint`,
+The Pump v3 manifest requires: `global`, `base_mint`, `quote_mint`,
 `base_token_program`, `quote_token_program`, `bonding_curve`,
 `associated_base_bonding_curve`, `associated_quote_bonding_curve`,
-`creator_vault`, `fee_config`, `associated_creator_vault`,
-`system_program`, `event_authority`, `program`.
+`fee_config`, `buyback_fee_recipient`, `system_program`,
+`event_authority`, `program`. The ephemeral payer, its two ATAs and the
+Pump user-volume accumulator are derived at runtime.
 
 The PumpSwap manifest requires: `pool`, `global_config`, `base_mint`,
 `quote_mint`, `pool_base_token_account`, `pool_quote_token_account`,
