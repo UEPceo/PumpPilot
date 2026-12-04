@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import secrets
 import time
@@ -9,6 +10,7 @@ import uuid
 from datetime import datetime, timezone
 
 import asyncpg
+from solders.pubkey import Pubkey
 from aiohttp.test_utils import TestClient, TestServer
 
 from collector import migrate
@@ -17,6 +19,10 @@ from collector.auth import hash_secret, internal_request_signature
 from collector.worker import persist_decoded_event
 from collector.pumpswap_quotes import persist_pumpswap_quote, quote_pumpswap_round_trip
 from collector.pumpfun_net_quote import PumpFeeRates
+from collector.devnet_pump_journal import (
+    DevnetPumpJournalConflict, append_execution_event, bind_unsigned_plan,
+    load_execution, reserve_execution, transition_execution,
+)
 
 
 DATABASE_URL = os.getenv("DATABASE_URL")
@@ -97,6 +103,82 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(candidate["pumpfun_pumpswap_quote"]["quote"]["trading_net_pnl_raw"], "-4000000")
         self.assertFalse(candidate["pumpfun_pumpswap_quote"]["execution_ready"])
         self.assertFalse(candidate["entry_authorized"])
+
+    async def test_devnet_pump_journal_resumes_signed_plan_and_never_mutates_events(self):
+        execution_id = uuid.uuid4()
+        request = {
+            "execution_id": str(execution_id),
+            "idempotency_key": "devnet-pump-journal-test-0001",
+            "cluster": "devnet", "venue": "pump", "leg": "buy",
+            "wallet": WALLET,
+            "market_address": str(Pubkey.new_unique()),
+            "mint": str(Pubkey.new_unique()),
+            "quote_mint": "So11111111111111111111111111111111111111112",
+            "input_amount_raw": "1000000", "minimum_output_raw": "900000",
+            "request_evidence": {"source": "integration-test"},
+        }
+        async with self.pool.acquire() as conn:
+            reserved = await reserve_execution(conn, request)
+            self.assertEqual(reserved["status"], "planned")
+            await bind_unsigned_plan(conn, execution_id, "a" * 64)
+            await bind_unsigned_plan(conn, execution_id, "a" * 64)
+            with self.assertRaises(DevnetPumpJournalConflict):
+                await bind_unsigned_plan(conn, execution_id, "c" * 64)
+            await transition_execution(
+                conn, execution_id, "planned", "signed",
+                signature="devnet-pump-signature-test",
+                unsigned_hash="a" * 64, signed_hash="b" * 64,
+                signed_transaction_b64="AA==",
+            )
+            await append_execution_event(
+                conn, execution_id, "turnkey_signed", "turnkey",
+                {"signed_hash": "b" * 64, "broadcasted": False},
+                signature="devnet-pump-signature-test",
+            )
+            await transition_execution(conn, execution_id, "signed", "simulated")
+            await transition_execution(conn, execution_id, "simulated", "broadcast")
+            await append_execution_event(
+                conn, execution_id, "broadcast_attempted", "runner",
+                {"retry_forbidden": True}, signature="devnet-pump-signature-test",
+            )
+            stored = await load_execution(conn, execution_id)
+            self.assertEqual(stored["status"], "broadcast")
+            self.assertEqual(stored["signed_transaction_base64"], "AA==")
+            replay = await reserve_execution(conn, request)
+            self.assertEqual(replay["status"], "broadcast")
+            self.assertTrue(replay["idempotent_replay"])
+            with self.assertRaises(ValueError):
+                await transition_execution(conn, execution_id, "broadcast", "simulated")
+            with self.assertRaises(asyncpg.PostgresError):
+                await conn.execute(
+                    "UPDATE devnet_pump_execution_events SET payload='{}'::jsonb WHERE execution_id=$1",
+                    execution_id,
+                )
+
+    async def test_devnet_pump_plan_route_is_disabled_by_default(self):
+        path = "/internal/v1/devnet/pump/plan"
+        body = json.dumps({
+            "venue": "pump", "leg": "buy", "accounts": {"user": WALLET},
+            "mint": MINT, "quote_mint": "So11111111111111111111111111111111111111112",
+            "market_address": "33333333333333333333333333333333",
+            "instruction_amount_raw": 100, "instruction_limit_raw": 1000,
+            "recent_blockhash": "11111111111111111111111111111111",
+        }, separators=(",", ":")).encode()
+        timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+        nonce = uuid.uuid4().hex
+        signature = internal_request_signature(
+            self.internal_secret, timestamp, nonce, "POST", path, body,
+        )
+        with patch.dict(os.environ, {"PUMPPILOT_DEVNET_PUMP_RUNNER_ENABLED": "false"}):
+            response = await self.client.post(path, data=body, headers={
+                "Content-Type": "application/json",
+                "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce,
+                "X-PumpPilot-Signature": signature,
+            })
+        self.assertEqual(response.status, 503)
+        self.assertEqual(await response.text(), "devnet_pump_runner_disabled")
+
 
     async def test_internal_strategy_input_evidence_requires_explicit_paper_account(self):
         path = f"/internal/v1/market/{MINT}/strategy-input-evidence"
