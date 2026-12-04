@@ -148,7 +148,9 @@ def build_bonding_curve_fee_schedule_for_state(
         token_config = None
     elif mint_owner == TOKEN_2022_PROGRAM_ID:
         token_ev = _require_evidence(token_2022_evidence, "token_2022_mint")
-        if not isinstance(token_ev.decoded, Token2022TransferFeeConfig):
+        if token_ev.decoded is not None and not isinstance(
+            token_ev.decoded, Token2022TransferFeeConfig
+        ):
             raise PumpFeeIntegrationError("token_2022_transfer_fee_decode_invalid")
         if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
             raise PumpFeeIntegrationError("token_2022_epoch_required")
@@ -240,6 +242,8 @@ def token_2022_transfer_fee_raw(
     evidence: DualRpcFeeEvidence, *, amount_raw: int, epoch: int
 ) -> int:
     token_ev = _require_evidence(evidence, "token_2022_mint")
+    if token_ev.decoded is None:
+        return 0
     if not isinstance(token_ev.decoded, Token2022TransferFeeConfig):
         raise PumpFeeIntegrationError("token_2022_transfer_fee_decode_invalid")
     try:
