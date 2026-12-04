@@ -75,14 +75,15 @@ def _account_at(response: dict[str, Any], index: int) -> dict[str, Any]:
 
 def validate_simulated_token_deltas(*, before: dict[str, Any], simulated: dict[str, Any],
     mint: str, quote_mint: str, owner: str, leg: str, expected_input_raw: int,
-    minimum_output_raw: int) -> dict[str, int]:
+    minimum_output_raw: int, max_slot_gap: int = 2) -> dict[str, int]:
     if leg not in {"buy", "sell"} or expected_input_raw <= 0 or minimum_output_raw <= 0:
         raise LocalValidatorError("simulation_intent_invalid")
     pre_slot = before.get("context", {}).get("slot")
     post_slot = simulated.get("context", {}).get("slot")
     if (isinstance(pre_slot, bool) or not isinstance(pre_slot, int) or pre_slot <= 0
             or isinstance(post_slot, bool) or not isinstance(post_slot, int)
-            or post_slot < pre_slot or post_slot - pre_slot > 2):
+            or isinstance(max_slot_gap, bool) or not isinstance(max_slot_gap, int)
+            or max_slot_gap < 0 or post_slot < pre_slot or post_slot - pre_slot > max_slot_gap):
         raise LocalValidatorError("simulation_slot_stale")
     pre_token, token_decimals = _token_account(_account_at(before, 0), mint=mint, owner=owner)
     pre_quote, quote_decimals = _token_account(_account_at(before, 1), mint=quote_mint, owner=owner)
@@ -154,3 +155,122 @@ class LocalValidatorSimulationBackend:
             "transaction_digest":hashlib.sha256(raw).hexdigest(),
             "network_fee_lamports":value.get("fee"), "simulation_only":True,
             "signed":False, "broadcast":False}
+
+
+class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
+    """Stateful round-trip backend restricted to a local test validator.
+
+    The caller must build a real program instruction transaction using this
+    backend's disposable payer. This backend signs only in-memory test
+    transactions, simulates with signature verification, submits only to
+    loopback, waits for confirmation, then reconciles confirmed account state.
+    It is deliberately not a production or Devnet signer.
+    """
+    def __init__(self, rpc_url: str, *, timeout_seconds: float = 10.0,
+                 confirmation_polls: int = 20, poll_interval_seconds: float = 0.25):
+        from solders.keypair import Keypair
+        super().__init__(rpc_url, timeout_seconds=timeout_seconds)
+        if (isinstance(confirmation_polls, bool) or not isinstance(confirmation_polls, int)
+                or not 1 <= confirmation_polls <= 120
+                or poll_interval_seconds <= 0 or poll_interval_seconds > 2):
+            raise LocalValidatorError("local_validator_confirmation_config_invalid")
+        self._payer = Keypair()
+        self.confirmation_polls = confirmation_polls
+        self.poll_interval_seconds = poll_interval_seconds
+
+    @property
+    def payer(self):
+        """Disposable in-memory keypair; never serialize or persist this value."""
+        return self._payer
+
+    @property
+    def payer_pubkey(self) -> str:
+        return str(self._payer.pubkey())
+
+    async def execute(self, *, encoded_transaction: str, expected_program_ids: set[str],
+        mint: str, quote_mint: str, token_account: str, quote_account: str,
+        leg: str, expected_input_raw: int, minimum_output_raw: int) -> dict[str, Any]:
+        import asyncio
+        from solders.transaction import VersionedTransaction
+        from solders.signature import Signature
+
+        raw, invoked, account_keys = _transaction_programs(encoded_transaction, self.payer_pubkey)
+        if not expected_program_ids:
+            raise LocalValidatorError("transaction_program_allowlist_empty")
+        if token_account not in account_keys or quote_account not in account_keys:
+            raise LocalValidatorError("token_accounts_not_in_transaction")
+        allowed = set(expected_program_ids) | {COMPUTE_BUDGET_PROGRAM}
+        if set(invoked) - allowed or not set(expected_program_ids).issubset(set(invoked)):
+            raise LocalValidatorError("transaction_program_allowlist_mismatch")
+
+        addresses = [token_account, quote_account]
+        async with aiohttp.ClientSession(timeout=self.timeout) as session:
+            before = await self._rpc(session, "getMultipleAccounts",
+                [addresses, {"encoding":"jsonParsed","commitment":"confirmed"}])
+            # Sign only after the unsigned message has passed all local guards.
+            unsigned = VersionedTransaction.from_bytes(raw)
+            signed = VersionedTransaction(unsigned.message, [self._payer])
+            signed_raw = bytes(signed)
+            if len(signed.signatures) != 1 or signed.signatures[0] == Signature.default():
+                raise LocalValidatorError("ephemeral_local_signature_missing")
+            if not all(signed.verify_with_results()):
+                raise LocalValidatorError("ephemeral_local_signature_invalid")
+            encoded_signed = base64.b64encode(signed_raw).decode("ascii")
+            sim = await self._rpc(session, "simulateTransaction", [
+                encoded_signed, {"encoding":"base64","commitment":"confirmed",
+                    "sigVerify":True,"replaceRecentBlockhash":False,
+                    "accounts":{"encoding":"jsonParsed","addresses":addresses}},
+            ])
+            sim_value = sim.get("value", {}) if isinstance(sim, dict) else {}
+            if sim_value.get("err") is not None:
+                raise LocalValidatorError("local_validator_signed_simulation_failed")
+            # A simulation is a preflight only. It never counts as a fill.
+            sent = await self._rpc(session, "sendTransaction", [
+                encoded_signed, {"encoding":"base64","skipPreflight":False,
+                    "preflightCommitment":"confirmed","maxRetries":0},
+            ])
+            if not isinstance(sent, str) or sent != str(signed.signatures[0]):
+                raise LocalValidatorError("local_validator_signature_mismatch")
+            confirmed = False
+            for _ in range(self.confirmation_polls):
+                status_result = await self._rpc(session, "getSignatureStatuses",
+                    [[sent], {"searchTransactionHistory":True}])
+                statuses = status_result.get("value") if isinstance(status_result, dict) else None
+                status = statuses[0] if isinstance(statuses, list) and statuses else None
+                if isinstance(status, dict):
+                    if status.get("err") is not None:
+                        raise LocalValidatorError("local_validator_transaction_failed")
+                    if status.get("confirmationStatus") in {"confirmed", "finalized"}:
+                        confirmed = True
+                        break
+                await asyncio.sleep(self.poll_interval_seconds)
+            if not confirmed:
+                raise LocalValidatorError("local_validator_confirmation_timeout")
+            tx_result = await self._rpc(session, "getTransaction", [
+                sent, {"encoding":"jsonParsed","commitment":"confirmed",
+                    "maxSupportedTransactionVersion":0},
+            ])
+            if not isinstance(tx_result, dict) or not isinstance(tx_result.get("meta"), dict):
+                raise LocalValidatorError("local_validator_transaction_metadata_missing")
+            meta = tx_result["meta"]
+            if meta.get("err") is not None:
+                raise LocalValidatorError("local_validator_transaction_failed")
+            after = await self._rpc(session, "getMultipleAccounts",
+                [addresses, {"encoding":"jsonParsed","commitment":"confirmed"}])
+
+        before_slot = before.get("context", {}).get("slot")
+        after_slot = after.get("context", {}).get("slot")
+        if (isinstance(before_slot, bool) or not isinstance(before_slot, int)
+                or isinstance(after_slot, bool) or not isinstance(after_slot, int)
+                or after_slot < before_slot):
+            raise LocalValidatorError("local_validator_reconciliation_slot_invalid")
+        deltas = validate_simulated_token_deltas(
+            before=before, simulated=after, mint=mint, quote_mint=quote_mint,
+            owner=self.payer_pubkey, leg=leg, expected_input_raw=expected_input_raw,
+            minimum_output_raw=minimum_output_raw)
+        return {**deltas, "origin":"local_validator_confirmed_execution",
+            "transaction_signature":sent,
+            "transaction_digest":hashlib.sha256(signed_raw).hexdigest(),
+            "slot":tx_result.get("slot"), "network_fee_lamports":meta.get("fee"),
+            "simulation_only":False, "signed":True, "broadcast":True,
+            "cluster":"localnet", "payer":self.payer_pubkey}
