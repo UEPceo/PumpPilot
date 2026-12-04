@@ -221,7 +221,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         denied = await self.client.get(path)
         self.assertEqual(denied.status, 401)
         response = await self.client.get(path, headers=self.signed_headers("GET", path.split("?")[0]))
-        self.assertEqual(response.status, 200)
+        self.assertEqual(response.status, 200, await response.text())
         payload = await response.json()
         self.assertEqual(payload["source"], "collector_ohlcv_candles")
         self.assertEqual(payload["provider_ids"], ["geckoterminal"])
