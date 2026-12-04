@@ -337,6 +337,9 @@ impl PaperBook {
         let amounts = round_trip.paper_amounts().map_err(|error| error.to_string())?;
         let buy_report = round_trip.buy().report();
         let sell_report = round_trip.sell().report();
+        if buy_report.origin != crate::paper_execution_evidence::SimulationOrigin::LocalValidatorConfirmedExecution {
+            return Err("paper_import_requires_confirmed_local_validator_execution".into());
+        }
         if buy_report.mint.is_empty() || buy_report.mint.len() > 64
             || buy_report.quote_age_ms > buy_report.max_quote_age_ms
             || sell_report.quote_age_ms > sell_report.max_quote_age_ms
@@ -366,9 +369,15 @@ impl PaperBook {
             return Err("validated_round_trip_costs_out_of_bounds".into());
         }
 
+        let origin_name = match buy_report.origin {
+            crate::paper_execution_evidence::SimulationOrigin::LocalDeterministicValidator => "local_deterministic_validator",
+            crate::paper_execution_evidence::SimulationOrigin::LocalValidatorConfirmedExecution => "local_validator_confirmed_execution",
+            crate::paper_execution_evidence::SimulationOrigin::IndependentRpc => "independent_rpc",
+        };
         let evidence = format!(
-            "{},\"execution_round_trip\":{{\"origin\":\"local_deterministic_validator\",\"mint\":\"{}\",\"buy_digest\":\"{}\",\"sell_digest\":\"{}\",\"buy_pre_state_digest\":\"{}\",\"buy_post_state_digest\":\"{}\",\"sell_pre_state_digest\":\"{}\",\"sell_post_state_digest\":\"{}\",\"buy_slot\":{},\"sell_slot\":{},\"buy_input_raw\":\"{}\",\"buy_output_raw\":\"{}\",\"sell_input_raw\":\"{}\",\"sell_output_raw\":\"{}\",\"buy_transfer_fee_raw\":\"{}\",\"sell_transfer_fee_raw\":\"{}\"}}}}",
+            "{},\"execution_round_trip\":{{\"origin\":\"{}\",\"mint\":\"{}\",\"buy_digest\":\"{}\",\"sell_digest\":\"{}\",\"buy_pre_state_digest\":\"{}\",\"buy_post_state_digest\":\"{}\",\"sell_pre_state_digest\":\"{}\",\"sell_post_state_digest\":\"{}\",\"buy_slot\":{},\"sell_slot\":{},\"buy_input_raw\":\"{}\",\"buy_output_raw\":\"{}\",\"sell_input_raw\":\"{}\",\"sell_output_raw\":\"{}\",\"buy_transfer_fee_raw\":\"{}\",\"sell_transfer_fee_raw\":\"{}\"}}}}",
             strategy_evidence_json.trim_end().strip_suffix('}').ok_or("strategy_evidence_json_invalid")?,
+            origin_name,
             escape_evidence_json(&buy_report.mint),
             buy_report.transaction_digest, sell_report.transaction_digest,
             buy_report.pre_state_digest, buy_report.post_state_digest,
