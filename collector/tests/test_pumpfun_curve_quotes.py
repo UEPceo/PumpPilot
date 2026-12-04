@@ -118,7 +118,7 @@ class PumpQuotePollSchedulerTests(unittest.IsolatedAsyncioTestCase):
 
         pool = Pool()
         await _record_quote_poll_result(pool, MINT, "ok")
-        self.assertIn("consecutive_failures=0", pool.conn.query)
+        self.assertIn("consecutive_failures=CASE WHEN $2=\'ok\' THEN 0", pool.conn.query)
         self.assertEqual(pool.conn.args[1], "ok")
         self.assertEqual(pool.conn.args[2], 180)
 
