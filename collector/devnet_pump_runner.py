@@ -62,6 +62,14 @@ def _validate_plan(request: dict[str, Any], plan: dict[str, Any]) -> None:
         raise ValueError("devnet_pump_plan_trade_direction_mismatch")
     if plan["venue"] not in {"pump", "pumpswap"} or plan["leg"] not in {"buy", "sell"}:
         raise ValueError("devnet_pump_plan_venue_or_leg_invalid")
+    if plan["leg"] == "buy":
+        if (str(plan["instruction_amount_raw"]) != str(request["minimum_output_raw"])
+                or str(plan["instruction_limit_raw"]) != str(request["input_amount_raw"])):
+            raise ValueError("devnet_pump_buy_instruction_amount_binding_mismatch")
+    else:
+        if (str(plan["instruction_amount_raw"]) != str(request["input_amount_raw"])
+                or str(plan["instruction_limit_raw"]) != str(request["minimum_output_raw"])):
+            raise ValueError("devnet_pump_sell_instruction_amount_binding_mismatch")
     for key in ("instruction_amount_raw", "instruction_limit_raw", "input_amount_raw", "minimum_output_raw"):
         value = plan[key]
         if isinstance(value, bool) or not str(value).isdigit() or int(value) <= 0:
@@ -125,6 +133,84 @@ async def _broadcast_once(
     if returned != signature:
         raise DevnetOrcaExecutionError("devnet_pump_broadcast_signature_mismatch")
     return {"status": "broadcast_accepted", "signature": signature, "broadcasted_now": True}
+
+
+async def build_and_simulate_devnet_pump_plan(
+    *, venue: str, leg: str, accounts: dict[str, str], mint: str, quote_mint: str,
+    market_address: str, instruction_amount_raw: int, instruction_limit_raw: int,
+    recent_blockhash: str, rpc_a: str, rpc_b: str,
+) -> dict[str, Any]:
+    """Build and dual-simulate one unsigned Pump swap; never signs or broadcasts."""
+    _validate_rpc_pair(rpc_a, rpc_b)
+    if venue not in {"pump", "pumpswap"} or leg not in {"buy", "sell"}:
+        raise ValueError("devnet_pump_venue_or_leg_invalid")
+    if not isinstance(accounts, dict) or accounts.get("user") is None:
+        raise ValueError("devnet_pump_account_map_invalid")
+    from .pump_instruction_builder import build_unsigned_swap_transaction
+    from .devnet_pump_signer_guard import validate_pump_devnet_transaction
+    unsigned_b64 = build_unsigned_swap_transaction(
+        venue=venue, leg=leg, accounts=accounts,
+        amount_raw=instruction_amount_raw, limit_amount_raw=instruction_limit_raw,
+        recent_blockhash=recent_blockhash, allow_partial_fill=False,
+    )
+    wallet = accounts["user"]
+    validate_pump_devnet_transaction(
+        unsigned_b64, expected_wallet=wallet, expected_mint=mint,
+        expected_quote_mint=quote_mint, expected_curve_or_pool=market_address,
+        expected_amount=instruction_amount_raw,
+        expected_limit_amount=instruction_limit_raw, venue=venue, leg=leg,
+    )
+    input_mint = quote_mint if leg == "buy" else mint
+    output_mint = mint if leg == "buy" else quote_mint
+    input_amount = instruction_limit_raw if leg == "buy" else instruction_amount_raw
+    minimum_output = instruction_amount_raw if leg == "buy" else instruction_limit_raw
+    timeout = aiohttp.ClientTimeout(total=20)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        genesis_a, genesis_b = await asyncio.gather(
+            _rpc(session, rpc_a, "getGenesisHash", []),
+            _rpc(session, rpc_b, "getGenesisHash", []),
+        )
+        if genesis_a != DEVNET_GENESIS_HASH or genesis_b != DEVNET_GENESIS_HASH:
+            raise DevnetOrcaExecutionError("devnet_pump_genesis_mismatch")
+        sim_a, sim_b = await asyncio.gather(
+            _rpc(session, rpc_a, "simulateTransaction", [unsigned_b64, {
+                "encoding": "base64", "commitment": "confirmed",
+                "sigVerify": False, "replaceRecentBlockhash": False,
+            }]),
+            _rpc(session, rpc_b, "simulateTransaction", [unsigned_b64, {
+                "encoding": "base64", "commitment": "confirmed",
+                "sigVerify": False, "replaceRecentBlockhash": False,
+            }]),
+        )
+    def evidence(result: dict[str, Any]) -> dict[str, Any]:
+        value = result.get("value") if isinstance(result, dict) else None
+        context = result.get("context") if isinstance(result, dict) else None
+        slot = context.get("slot") if isinstance(context, dict) else None
+        if not isinstance(value, dict) or value.get("err") is not None:
+            raise DevnetOrcaExecutionError("devnet_pump_unsigned_simulation_failed")
+        units = value.get("unitsConsumed")
+        if (isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0
+                or isinstance(units, bool) or not isinstance(units, int) or units <= 0):
+            raise DevnetOrcaExecutionError("devnet_pump_unsigned_simulation_evidence_invalid")
+        return {"slot": slot, "units_consumed": units, "err": None}
+    ev_a, ev_b = evidence(sim_a), evidence(sim_b)
+    if abs(ev_a["slot"] - ev_b["slot"]) > 32:
+        raise DevnetOrcaExecutionError("devnet_pump_unsigned_simulation_slot_spread")
+    return {
+        "status": "unsigned_dual_rpc_simulated_plan", "cluster": "devnet",
+        "signed": False, "simulated": True, "broadcast": False,
+        "execution_ready": False, "paper_fill_created": False,
+        "unsigned_transaction_base64": unsigned_b64,
+        "wallet": wallet, "market_address": market_address,
+        "mint": mint, "quote_mint": quote_mint, "venue": venue, "leg": leg,
+        "instruction_amount_raw": str(instruction_amount_raw),
+        "instruction_limit_raw": str(instruction_limit_raw),
+        "input_mint": input_mint, "output_mint": output_mint,
+        "input_amount_raw": str(input_amount),
+        "minimum_output_raw": str(minimum_output),
+        "unsigned_simulation": {"rpc_a": ev_a, "rpc_b": ev_b,
+                                "signature_verified": False},
+    }
 
 
 async def execute_devnet_pump_swap(
