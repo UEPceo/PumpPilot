@@ -20,6 +20,8 @@ pub struct ExecutionEvidenceReport {
     pub origin: SimulationOrigin,
     pub leg: ExecutionLeg,
     pub mint: String,
+    pub quote_mint: String,
+    pub quote_decimals: u8,
     pub transaction_digest: String,
     pub pre_state_digest: String,
     pub post_state_digest: String,
@@ -74,6 +76,7 @@ pub enum EvidenceError {
     InvalidTokenDecimals,
     TransferFeeExceedsAmount,
     UnsupportedOrigin,
+    UnsupportedQuoteAsset,
     QuoteStale,
     FeeOverflow,
 }
@@ -91,6 +94,11 @@ impl ExecutionEvidenceReport {
         if self.mint.len() < 32 || self.mint.len() > 44
             || !self.mint.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return Err(EvidenceError::InvalidMint);
+        }
+        if self.quote_mint.len() < 32 || self.quote_mint.len() > 44
+            || !self.quote_mint.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l))
+            || self.quote_decimals > 18 {
+            return Err(EvidenceError::UnsupportedQuoteAsset);
         }
         if self.transaction_digest.len() != 64
             || !self.transaction_digest.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -172,6 +180,11 @@ impl ValidatedRoundTrip {
         }
         let buy = self.buy.report();
         let sell = self.sell.report();
+        const WSOL_MINT: &str = "So11111111111111111111111111111111111111112";
+        if buy.quote_mint != WSOL_MINT || sell.quote_mint != WSOL_MINT
+            || buy.quote_decimals != 9 || sell.quote_decimals != 9 {
+            return Err(EvidenceError::UnsupportedQuoteAsset);
+        }
         let token_scale = 10_f64.powi(buy.token_decimals as i32);
         let buy_input_sol = buy.input_amount_raw as f64 / 1_000_000_000.0;
         let buy_fees_sol = lamport_fees(buy)? as f64 / 1_000_000_000.0;
@@ -224,6 +237,8 @@ mod tests {
             origin: SimulationOrigin::LocalDeterministicValidator,
             leg,
             mint: "So11111111111111111111111111111111111111112".into(),
+            quote_mint: "So11111111111111111111111111111111111111112".into(),
+            quote_decimals: 9,
             transaction_digest: "a".repeat(64),
             pre_state_digest: "b".repeat(64),
             post_state_digest: "c".repeat(64),
