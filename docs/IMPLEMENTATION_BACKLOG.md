@@ -215,3 +215,45 @@ Updated: 2 December 2026. Research-first delivery; Android is the control surfac
 - [x] Report losses by recorded exit intent without presenting intent as causal root cause.
 - [ ] Thread the actual controller/decision reason through Rust `PaperCloseRequest` and authenticated exit persistence; never default missing reason to a guessed category.
 - [ ] Add causal loss attribution only after independently validated market/execution evidence can distinguish selection, timing, exit-policy and liquidity failures.
+
+
+## Estado verificado en main — auditoría 4 diciembre 2026
+
+Esta sección prevalece sobre las notas históricas contradictorias anteriores. Se inspeccionaron la rama `main`, el workflow CI, el backlog, la arquitectura, el contrato de recuperación y los PR abiertos. No se cargaron firmantes ni se ejecutaron operaciones de red con efectos de trading.
+
+### Evidencia actual
+- [x] CI completo de main: ejecución 47113982856 (run 1023), seis jobs correctos: Compose, Rust, virtual lab + paper soak 10k/50k/100k, Android tests/APK, collector unit/security e integración PostgreSQL/API/graph stream.
+- [x] CI completo del head del PR #76: ejecución 47115158394 (run 1045), los mismos seis jobs correctos.
+- [x] El adaptador Rust de recuperación PAPER, restauración del learner y reconciliación periódica están presentes en main. El contrato rechaza snapshots inválidos/divergentes y congela entradas ante error; véase `PAPER_RECOVERY_BOOTSTRAP.md`.
+- [x] El collector conserva evidencia raw-first, fuentes por proveedor, eventos normalizados, grafo y stream autenticado con límites.
+- [x] El builder de evidencia expone componentes con estado/procedencia y valores ausentes explícitos. Hay señales de mercado/flujo y evaluaciones de launch/riesgo, pero no equivale a disponer de todas las fuentes críticas ni a autorizar entradas.
+- [x] Las cotizaciones Jupiter añadidas en el PR #76 son `quote_only`: sin transacción construida, simulación ni garantía de fill; la propia implementación marca `execution_ready=false`. No deben considerarse cotización ejecutable.
+- [x] La soak 10k/50k/100k es sintética y determinista. Sus resultados negativos documentados son fixtures, no evidencia de mercado ni de edge.
+
+### Bloqueos de aceptación PAPER end-to-end
+- [ ] Provisionar y verificar en staging dos proveedores realmente independientes, con cobertura, retención, rate limits y lag medidos. Un endpoint público compartido es solo diagnóstico.
+- [ ] Completar cobertura de slots/forks/reorgs y reconciliación de gaps; quorum por coincidencia de eventos observados no demuestra cobertura completa.
+- [ ] Adquirir OHLCV histórico y reciente con continuidad, timestamps y procedencia por vela; excluir huecos, mezclas de proveedor y datos retrospectivos no disponibles al tiempo de decisión.
+- [ ] Completar snapshot/market context on-chain: reserves/pool state verificados y migración Pump.fun → PumpSwap/Raydium; la liquidez mostrada por agregadores no es profundidad ejecutable.
+- [ ] Completar comportamiento de lanzamiento/creador, holders, autoridades y controles Token-2022 desde muestras completas y fuentes verificables. Mantener cada subcampo ausente si no existe evidencia suficiente.
+- [ ] Sustituir las indicaciones de ruta por quotes netas específicas del tamaño, buy + sell, con fees DEX/creator, transfer fees, ATA/rent, signature/priority fees, tips si aplican, impacto, simulación y caducidad. Si falta un coste, no autorizar entrada.
+- [ ] Terminar el puente automático candidate queue → StrategyInput tipado → evaluador Rust → decisión PAPER. El preselector no es autorización y ningún componente parcial puede convertirse en cero/default.
+- [ ] Ejecutar un test de proceso real: matar y reiniciar supervisor/collector durante entrada, salida y respuesta perdida; comprobar replay idempotente, ledger y fills sin duplicados.
+- [ ] Validar lifecycle persistente de posiciones: partial fills/exits, lot accounting, refresh de quote, stops y salida simulada. Una directiva ExitReview no es una venta.
+- [ ] Ejecutar pruebas de pérdida diaria/semanal, drawdown, exposición, kill switch persistente, reinicio con latch y recuperación solo por acción auditada.
+- [ ] Medir estabilidad del stream bajo desconexión, 429, backpressure, colas llenas, reordenamiento, duplicados y divergencia de proveedores.
+- [ ] Walk-forward OOS con datos reales y sesgo de supervivencia controlado. Las simulaciones sintéticas no cumplen este gate.
+
+### PR abiertos revisados
+- #76: 18 commits, 15 archivos; CI observado verde en head, pero GitHub reporta `mergeable=false`. Incluye quotes Jupiter que siguen siendo parciales/no ejecutables. No fusionar hasta resolver conflictos y repetir CI sobre el resultado actualizado.
+- #92: 25 commits, 9 archivos; `mergeable=false`. Funcionalidad wallet/Neon declarada read-only; faltan evidencia de CI verde en el head y validación de staging. No fusionar por tamaño/descripción solamente.
+- #89: `mergeable=true`, probe de RPC público provisional. No lo eleva a proveedor productivo ni demuestra redundancia independiente. Requiere CI del head y revisión final antes de merge.
+
+### Próximas prioridades
+1. P0 — automatizar StrategyInput con un inventario por campo: estado, fuente, proveedor, observed_at, freshness, ventana, integridad, quorum y motivo de ausencia. Añadir prueba de contrato que rechace cada campo crítico ausente/stale/mismatch.
+2. P0 — cerrar el loop PAPER real con datos reales, quote completa de ida/vuelta y lifecycle persistente; prueba de reinicio/crash con PostgreSQL.
+3. P0 — validar independencia/cobertura del stream y controles de pérdida/kill switch bajo fallos.
+4. P1 — construir dataset temporal completo y walk-forward OOS; publicar métricas netas e intervalos de confianza por cohorte.
+5. P2 — Android control plane y operación VPS tras completar autenticación, alertas, observabilidad y runbooks.
+
+**Gate vigente:** PAPER solo para investigación y pruebas fail-closed. No declarar PAPER autónomo end-to-end ni LIVE operativo. No firmar, financiar, construir ni difundir transacciones mainnet.
