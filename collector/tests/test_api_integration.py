@@ -761,7 +761,10 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         snapshot = SimpleNamespace(
             mint=MINT, pool_address=pool_address, slot=101,
             provider_a_slot=100, provider_b_slot=101,
-            pool=SimpleNamespace(index=0),
+            pool=SimpleNamespace(
+                index=0, virtual_quote_reserves=0, protocol_fees=0, creator_fees=0,
+                is_mayhem_mode=False, is_cashback_coin=False,
+            ),
             base_vault=SimpleNamespace(amount_raw=1_000_000),
             quote_vault=SimpleNamespace(amount_raw=10_000_000),
             base_mint_owner="Tokenkeg",
