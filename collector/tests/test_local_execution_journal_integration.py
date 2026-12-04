@@ -64,7 +64,7 @@ class LocalExecutionJournalIntegrationTests(unittest.IsolatedAsyncioTestCase):
         async with self.pool.acquire() as conn:
             await reserve_execution(conn, self.request)
             await transition_execution(conn, self.execution_id, "planned", "signed",
-                signature="local-signature", signed_hash="c" * 64)
+                signature=f"local-signature-{self.execution_id}", signed_hash="c" * 64)
             await transition_execution(conn, self.execution_id, "signed", "simulated")
             await transition_execution(conn, self.execution_id, "simulated", "broadcast_attempted")
             await transition_execution(conn, self.execution_id, "broadcast_attempted", "broadcast")
@@ -80,16 +80,18 @@ class LocalExecutionJournalIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rows[0]["status"], "reconciled")
             self.assertEqual(rows[0]["signature"], "local-signature")
             self.assertEqual(rows[0]["final_evidence"], evidence)
-            self.assertEqual(await load_recoverable_executions(conn), [])
+            recoverable = await load_recoverable_executions(conn)
+            self.assertFalse(any(str(row["execution_id"]) == str(self.execution_id) for row in recoverable))
 
     async def test_ambiguous_broadcast_is_recoverable_but_never_rebroadcastable(self):
         async with self.pool.acquire() as conn:
             await reserve_execution(conn, self.request)
             await transition_execution(conn, self.execution_id, "planned", "signed",
-                signature="local-signature", signed_hash="c" * 64)
+                signature=f"local-signature-{self.execution_id}", signed_hash="c" * 64)
             await transition_execution(conn, self.execution_id, "signed", "simulated")
             await transition_execution(conn, self.execution_id, "simulated", "broadcast_attempted")
             rows = await load_recoverable_executions(conn)
+            rows = [row for row in rows if str(row["execution_id"]) == str(self.execution_id)]
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["status"], "broadcast_attempted")
             with self.assertRaises(ValueError):
@@ -101,6 +103,7 @@ class LocalExecutionJournalIntegrationTests(unittest.IsolatedAsyncioTestCase):
         async with self.pool.acquire() as conn:
             await reserve_execution(conn, self.request)
             rows = await load_recoverable_executions(conn)
+            rows = [row for row in rows if str(row["execution_id"]) == str(self.execution_id)]
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["status"], "planned")
             self.assertEqual(rows[0]["recovery_action"], "safe_to_abandon_without_rpc")
