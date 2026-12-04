@@ -127,10 +127,13 @@ def _load_manifest(path: Path) -> tuple[str, dict[str, str], list[str]]:
         }
         expected_base_vault = _ata(pool, base_mint, base_token_program)
         expected_quote_vault = _ata(pool, quote_key, quote_token_program)
-        if accounts.get("pool_base_token_account") != expected_base_vault:
-            raise ValueError("manifest_pumpswap_base_vault_not_pool_ata")
-        if accounts.get("pool_quote_token_account") != expected_quote_vault:
-            raise ValueError("manifest_pumpswap_quote_vault_not_pool_ata")
+        for name, expected in (
+            ("pool_base_token_account", expected_base_vault),
+            ("pool_quote_token_account", expected_quote_vault),
+        ):
+            if accounts.get(name) not in (None, expected):
+                raise ValueError(f"manifest_pumpswap_vault_not_pool_ata:{name}")
+            accounts[name] = expected
         required = PUMPSWAP_STATIC
 
     for name, value in derived.items():
