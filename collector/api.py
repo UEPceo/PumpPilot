@@ -2937,12 +2937,23 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
                       q.sell_impact_pct_gross::text AS sell_impact_pct_gross,
                       q.provider_quorum AS curve_provider_quorum,
                       q.fee_schedule_complete,q.execution_ready AS curve_execution_ready,
-                      (EXTRACT(EPOCH FROM q.observed_at)*1000)::BIGINT AS curve_observed_at_ms
+                      q.net_quote_payload AS curve_net_quote_payload,
+                      (EXTRACT(EPOCH FROM q.observed_at)*1000)::BIGINT AS curve_observed_at_ms,
+                      ps.pool_address AS pumpswap_pool_address,ps.slot AS pumpswap_slot,
+                      ps.quote_input_raw::text AS pumpswap_quote_input_raw,
+                      ps.quote_payload AS pumpswap_quote_payload,
+                      ps.fee_provenance AS pumpswap_fee_provenance,
+                      (EXTRACT(EPOCH FROM ps.observed_at)*1000)::BIGINT AS pumpswap_observed_at_ms
                FROM paper_candidate_queue c
                LEFT JOIN LATERAL (
                  SELECT * FROM pumpfun_curve_quotes WHERE mint=c.mint
                  ORDER BY observed_at DESC,quote_id DESC LIMIT 1
                ) q ON TRUE
+               LEFT JOIN LATERAL (
+                 SELECT * FROM pumpfun_pumpswap_quotes
+                 WHERE mint=c.mint
+                 ORDER BY observed_at DESC,quote_id DESC LIMIT 1
+               ) ps ON TRUE
                LEFT JOIN LATERAL (
                  SELECT COUNT(*) AS edge_count,
                         COUNT(DISTINCT CASE WHEN from_entity_id=c.mint THEN to_entity_id
@@ -2999,7 +3010,18 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
                 "fee_schedule_complete": row["fee_schedule_complete"],
                 "execution_ready": row["curve_execution_ready"],
                 "observed_at_ms": row["curve_observed_at_ms"],
+                "net_quote": _json_value(row["curve_net_quote_payload"]),
             } if row["curve_address"] else None),
+            "pumpfun_pumpswap_quote": ({
+                "source": "pumpfun_pumpswap_dual_rpc",
+                "pool_address": row["pumpswap_pool_address"],
+                "slot": row["pumpswap_slot"],
+                "quote_input_raw": row["pumpswap_quote_input_raw"],
+                "quote": _json_value(row["pumpswap_quote_payload"]),
+                "fee_provenance": _json_value(row["pumpswap_fee_provenance"]),
+                "observed_at_ms": row["pumpswap_observed_at_ms"],
+                "execution_ready": False,
+            } if row["pumpswap_pool_address"] else None),
         } for row in rows],
     })
 
