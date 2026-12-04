@@ -2956,26 +2956,46 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
 
 
 async def internal_local_execution_evidence(request: web.Request) -> web.Response:
-    """Return finalized/reconciled loopback executions with their original StrategyInput."""
+    """Return only complete, reconciled localnet BUY/SELL pairs for one PAPER account."""
     raw = await request.read()
     await authenticate_internal_paper(request, raw)
     try:
-        account_id = UUID(request.query.get("account_id", ""))
+        account_id = uuid.UUID(request.query.get("account_id", ""))
         limit = max(1, min(int(request.query.get("limit", "10")), 10))
     except (ValueError, TypeError, AttributeError):
         raise web.HTTPBadRequest(text="invalid_local_execution_evidence_account_or_limit")
     async with request.app[POOL_KEY].acquire() as conn:
         rows = await conn.fetch(
-            """WITH ready AS (
-                 SELECT regexp_replace(idempotency_key, ':(buy|sell)
+            """WITH paired AS (
+                 SELECT regexp_replace(idempotency_key, ':(buy|sell)$', '') AS round_trip_id,
+                        count(*) FILTER (WHERE leg='buy') AS buy_count,
+                        count(*) FILTER (WHERE leg='sell') AS sell_count,
+                        max(reconciled_at) AS reconciled_at
+                 FROM paper_local_executions
+                 WHERE cluster='localnet' AND status='reconciled'
+                   AND signature IS NOT NULL AND reconciled_at IS NOT NULL
+                   AND request_evidence->>'paper_account_id'=$1
+                 GROUP BY regexp_replace(idempotency_key, ':(buy|sell)$', '')
+                 HAVING count(*) FILTER (WHERE leg='buy')=1
+                    AND count(*) FILTER (WHERE leg='sell')=1
+                 ORDER BY max(reconciled_at) ASC
+                 LIMIT $2
+               )
+               SELECT e.execution_id::text AS execution_id,e.idempotency_key,
+                      e.mint,e.quote_mint,e.leg,e.status,e.signature,
+                      e.final_evidence,e.request_evidence
+               FROM paper_local_executions e
+               JOIN paired p
+                 ON regexp_replace(e.idempotency_key, ':(buy|sell)$', '')=p.round_trip_id
+               WHERE e.cluster='localnet' AND e.status='reconciled'
+                 AND e.request_evidence->>'paper_account_id'=$1
+               ORDER BY p.reconciled_at,e.leg""",
+            str(account_id), limit,
+        )
     items = []
     for row in rows:
-        final_evidence = row["final_evidence"]
-        request_evidence = row["request_evidence"]
-        if isinstance(final_evidence, str):
-            final_evidence = json.loads(final_evidence)
-        if isinstance(request_evidence, str):
-            request_evidence = json.loads(request_evidence)
+        final_evidence = _json_value(row["final_evidence"])
+        request_evidence = _json_value(row["request_evidence"])
         if not isinstance(final_evidence, dict) or not isinstance(request_evidence, dict):
             continue
         envelope = request_evidence.get("strategy_input_envelope")
