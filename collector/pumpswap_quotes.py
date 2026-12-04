@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
@@ -266,8 +266,10 @@ async def fetch_pumpswap_snapshot(
             global_cfg.lp_fee_basis_points, tiers if tiers else None, flat,
             pool_index == 0, market_cap,
         )
-    except Exception as exc:
+    except Exception:
         raise PumpSwapQuoteError("pumpswap_fee_schedule_invalid") from None
+    if pool.coin_creator == "11111111111111111111111111111111":
+        rates = replace(rates, creator_fee_bps=0)
     slots = [pool_a.slot, pool_b.slot, global_a.slot, global_b.slot, fee_a.slot, fee_b.slot,
              mint_a.slot, mint_b.slot, base_a.slot, base_b.slot, quote_a.slot, quote_b.slot]
     conservative, observed = min(slots), max(slots)
