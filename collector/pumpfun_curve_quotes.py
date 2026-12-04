@@ -19,6 +19,9 @@ from typing import Any
 import aiohttp
 import asyncpg
 from solders.pubkey import Pubkey
+from .pump_fee_quote_integration import (
+    fetch_bonding_curve_fee_schedule, persist_fee_schedule_evidence,
+)
 
 LOG = logging.getLogger("pumppilot.pumpfun_curve_quotes")
 PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
@@ -44,6 +47,8 @@ class CurveState:
     complete: bool
     creator: str
     quote_mint: str | None
+    created_at_slot: int | None = None
+    tax_exempt_creator: str | None = None
 
 
 def derive_bonding_curve(mint: str) -> str:
@@ -67,6 +72,8 @@ def decode_curve_account(mint: str, address: str, slot: int, owner: str, encoded
     # Current documented layout appends mayhem/cashback flags and quote mint.
     # Older 81-byte accounts predate quote_mint and are legacy SOL curves.
     quote_mint = None
+    created_at_slot = None
+    tax_exempt_creator = None
     if len(raw) >= 115:
         mayhem, cashback = raw[81], raw[82]
         if mayhem not in (0, 1) or cashback not in (0, 1):
@@ -75,12 +82,16 @@ def decode_curve_account(mint: str, address: str, slot: int, owner: str, encoded
         quote_mint = str(Pubkey.from_bytes(quote_bytes))
         if quote_mint == "11111111111111111111111111111111":
             quote_mint = None
+    if len(raw) >= 206:
+        created_at_slot = u64(166)
+        tax_exempt_creator = str(Pubkey.from_bytes(raw[174:206]))
     return CurveState(
         mint=mint, address=address, slot=slot,
         virtual_token_reserves=u64(8), virtual_quote_reserves=u64(16),
         real_token_reserves=u64(24), real_quote_reserves=u64(32),
         token_total_supply=u64(40), complete=bool(complete_byte),
         creator=creator, quote_mint=quote_mint,
+        created_at_slot=created_at_slot, tax_exempt_creator=tax_exempt_creator,
     )
 
 
@@ -119,6 +130,121 @@ def quote_curve_round_trip(state: CurveState, quote_lamports: int) -> dict[str, 
         "round_trip_gross_return_pct": str(
             (Decimal(gross_sell_lamports) / Decimal(quote_lamports) - 1) * 100
         ),
+    }
+
+
+def _fee_raw(amount: int, bps: int) -> int:
+    if isinstance(amount, bool) or not isinstance(amount, int) or amount < 0:
+        raise ValueError("pump_net_quote_amount_invalid")
+    if isinstance(bps, bool) or not isinstance(bps, int) or not 0 <= bps <= 10_000:
+        raise ValueError("pump_net_quote_fee_rate_invalid")
+    return (amount * bps + 9_999) // 10_000 if amount and bps else 0
+
+
+def quote_curve_net_round_trip(
+    state: CurveState, quote_lamports: int, fee_evidence: tuple, *,
+    trader_pubkey: str | None = None,
+) -> dict[str, Any]:
+    """Fee-aware exact-input round trip; network/rent costs remain explicitly unknown."""
+    from .pump_account_decoders import TransferFee, calculate_transfer_fee
+    schedule, rates, provenance = fee_evidence
+    if not schedule.token_transfer_fee_complete:
+        raise ValueError("pump_net_quote_transfer_fee_incomplete")
+    if (schedule.source_slot <= 0 or schedule.observed_slot < schedule.source_slot
+            or max(state.slot, schedule.observed_slot) - schedule.source_slot > schedule.max_slot_age):
+        raise ValueError("pump_net_quote_fee_evidence_stale")
+    if schedule.block0_fee_bps and state.created_at_slot is None:
+        raise ValueError("pump_net_quote_block0_context_missing")
+    if state.complete or state.quote_mint is not None:
+        raise ValueError("pump_net_quote_curve_not_supported")
+    if quote_lamports <= 0 or state.virtual_token_reserves <= 0 or state.virtual_quote_reserves <= 0:
+        raise ValueError("pump_net_quote_reserves_invalid")
+    # Block0 tax is only due in the creation slot and excludes the exact
+    # tax_exempt_creator wallet. Without a trader wallet, assume non-exempt.
+    block0_due = (
+        state.created_at_slot is not None
+        and state.slot == state.created_at_slot
+        and trader_pubkey != state.tax_exempt_creator
+    )
+    block0_bps = schedule.block0_fee_bps if block0_due else 0
+    buy_rates = {
+        "protocol": rates.protocol_fee_bps,
+        "creator": rates.creator_fee_bps,
+        "lp": rates.lp_fee_bps,
+        "block0": block0_bps,
+    }
+    buy_fees = {name: _fee_raw(quote_lamports, bps) for name, bps in buy_rates.items()}
+    buy_fee_total = sum(buy_fees.values())
+    if buy_fee_total >= quote_lamports:
+        raise ValueError("pump_net_quote_buy_fees_exceed_input")
+    pool_quote_in = quote_lamports - buy_fee_total
+    k = state.virtual_token_reserves * state.virtual_quote_reserves
+    post_buy_quote = state.virtual_quote_reserves + pool_quote_in
+    post_buy_token = (k + post_buy_quote - 1) // post_buy_quote
+    gross_tokens = state.virtual_token_reserves - post_buy_token
+    if gross_tokens <= 0 or gross_tokens > state.real_token_reserves:
+        raise ValueError("pump_net_quote_insufficient_real_tokens")
+    transfer_cfg = provenance.get("token_transfer_fee_config")
+    buy_transfer = sell_transfer = 0
+    if transfer_cfg is not None:
+        epoch = schedule.fee_epoch
+        def fee_for_epoch(raw: dict[str, Any]) -> TransferFee:
+            newer = transfer_cfg["newer"]
+            older = transfer_cfg["older"]
+            chosen = newer if epoch >= int(newer["epoch"]) else older
+            return TransferFee(int(chosen["epoch"]), int(chosen["maximum_fee"]),
+                               int(chosen["basis_points"]))
+        transfer_fee = fee_for_epoch(transfer_cfg)
+        buy_transfer = calculate_transfer_fee(gross_tokens, transfer_fee)
+    received = gross_tokens - buy_transfer
+    if received <= 0:
+        raise ValueError("pump_net_quote_buy_transfer_fee_exceeds_output")
+    if transfer_cfg is not None:
+        sell_transfer = calculate_transfer_fee(received, transfer_fee)
+    pool_token_in = received - sell_transfer
+    if pool_token_in <= 0:
+        raise ValueError("pump_net_quote_sell_transfer_fee_exceeds_input")
+    post_sell_token = post_buy_token + pool_token_in
+    post_sell_quote = (k + post_sell_token - 1) // post_sell_token
+    gross_sell = max(0, post_buy_quote - post_sell_quote)
+    if gross_sell <= 0:
+        raise ValueError("pump_net_quote_sell_output_zero")
+    sell_fees = {name: _fee_raw(gross_sell, bps) for name, bps in buy_rates.items()}
+    sell_fee_total = sum(sell_fees.values())
+    if sell_fee_total >= gross_sell:
+        raise ValueError("pump_net_quote_sell_fees_exceed_output")
+    net_sell = gross_sell - sell_fee_total
+    pnl = net_sell - quote_lamports
+    return {
+        "venue": "pump_bonding_curve",
+        "quote_input_lamports": quote_lamports,
+        "buy_tokens_gross_raw": gross_tokens,
+        "buy_transfer_fee_tokens_raw": buy_transfer,
+        "tokens_received_raw": received,
+        "sell_transfer_fee_tokens_raw": sell_transfer,
+        "tokens_delivered_to_curve_raw": pool_token_in,
+        "sell_quote_gross_lamports": gross_sell,
+        "buy_fees_lamports": buy_fees,
+        "sell_fees_lamports": sell_fees,
+        "sell_quote_net_lamports": net_sell,
+        "trading_net_pnl_lamports": pnl,
+        "trading_net_return_bps": (pnl * 10_000) // quote_lamports,
+        "chain_costs": {
+            "buy_network_fee_lamports": None,
+            "sell_network_fee_lamports": None,
+            "buy_priority_fee_lamports": None,
+            "sell_priority_fee_lamports": None,
+            "buy_ata_rent_deposit_lamports": None,
+            "sell_ata_rent_deposit_lamports": None,
+            "rent_recoverable_if_closed_lamports": None,
+            "rent_recovered_actual_lamports": None,
+            "buy_jito_tip_lamports": None,
+            "sell_jito_tip_lamports": None,
+            "rent_recoverable_lamports": None,
+            "all_in_net_pnl_lamports": None,
+            "complete": False,
+        },
+        "execution_ready": False,
     }
 
 
@@ -173,6 +299,8 @@ async def fetch_quorum_curve(session: aiohttp.ClientSession, mint: str) -> Curve
         and a.token_total_supply == b.token_total_supply
         and a.complete == b.complete and a.creator == b.creator
         and a.quote_mint == b.quote_mint
+        and a.created_at_slot == b.created_at_slot
+        and a.tax_exempt_creator == b.tax_exempt_creator
     )
     if abs(a.slot - b.slot) > 2 or not same_state:
         raise RuntimeError("pump_curve_provider_quorum_conflict")
@@ -180,11 +308,25 @@ async def fetch_quorum_curve(session: aiohttp.ClientSession, mint: str) -> Curve
     return a if a.slot <= b.slot else b
 
 
-async def persist_quote(pool: asyncpg.Pool, state: CurveState, quote_size_sol: Decimal) -> None:
+async def persist_quote(pool: asyncpg.Pool, state: CurveState, quote_size_sol: Decimal,
+                       fee_evidence: tuple | None = None) -> None:
     quote_lamports = int((quote_size_sol * LAMPORTS_PER_SOL).to_integral_value(rounding=ROUND_CEILING))
     quote = quote_curve_round_trip(state, quote_lamports)
     async with pool.acquire() as conn:
         async with conn.transaction():
+            fee_evidence_id = None
+            if fee_evidence is not None:
+                schedule, rates, provenance = fee_evidence
+                fee_evidence_id = await persist_fee_schedule_evidence(
+                    conn, mint=state.mint, schedule=schedule, rates=rates, provenance=provenance,
+                )
+            net_quote = None
+            if fee_evidence is not None and not state.complete:
+                try:
+                    net_quote = quote_curve_net_round_trip(state, quote_lamports, fee_evidence)
+                except Exception as net_exc:
+                    LOG.warning("pump_curve_net_quote_rejected mint=%s error=%s",
+                                state.mint[:10], type(net_exc).__name__)
             await conn.execute(
                 """INSERT INTO pumpfun_curve_quotes
                    (mint,curve_address,slot,virtual_token_reserves,virtual_quote_reserves,
@@ -192,15 +334,17 @@ async def persist_quote(pool: asyncpg.Pool, state: CurveState, quote_size_sol: D
                     creator,quote_mint,quote_size_lamports,buy_tokens_raw_gross,
                     sell_quote_lamports_gross,buy_impact_pct_gross,sell_impact_pct_gross,
                     round_trip_gross_return_pct,provider_quorum,fee_schedule_complete,
-                    execution_ready,observed_at)
+                    execution_ready,fee_schedule_evidence_id,net_quote_payload,observed_at)
                    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,
-                          TRUE,FALSE,FALSE,now())""",
+                          TRUE,$18,FALSE,$19,$20::jsonb,now())""",
                 state.mint, state.address, state.slot, state.virtual_token_reserves,
                 state.virtual_quote_reserves, state.real_token_reserves, state.real_quote_reserves,
                 state.token_total_supply, state.complete, state.creator, state.quote_mint,
                 quote["quote_size_lamports"], quote["buy_tokens_raw_gross"],
                 quote["sell_quote_lamports_gross"], quote["buy_impact_pct_gross"],
                 quote["sell_impact_pct_gross"], quote["round_trip_gross_return_pct"],
+                fee_evidence is not None, fee_evidence_id,
+                json.dumps(net_quote, sort_keys=True, separators=(",", ":")) if net_quote else None,
             )
             now = datetime.now(timezone.utc)
             await conn.execute(
@@ -250,7 +394,45 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                     async with semaphore:
                         try:
                             state = await fetch_quorum_curve(session, mint)
-                            await persist_quote(pool, state, QUOTE_SIZE_SOL)
+                            if state.complete:
+                                from .pumpswap_quotes import (
+                                    fetch_pumpswap_snapshot, quote_pumpswap_round_trip,
+                                    persist_pumpswap_quote,
+                                )
+                                rpc_a = os.getenv("SOLANA_PROVIDER_A_HTTP", "").strip()
+                                rpc_b = os.getenv("SOLANA_PROVIDER_B_HTTP", "").strip()
+                                bearer_a = os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip()
+                                bearer_b = os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip()
+                                snapshot = await fetch_pumpswap_snapshot(
+                                    session, mint=state.mint,
+                                    rpc_a=rpc_a, rpc_b=rpc_b,
+                                    bearer_a=bearer_a, bearer_b=bearer_b,
+                                )
+                                quote_lamports = int((QUOTE_SIZE_SOL * LAMPORTS_PER_SOL).to_integral_value(rounding=ROUND_CEILING))
+                                assume_zero_optional = os.getenv(
+                                    "PUMPPILOT_QUOTE_ASSUME_ZERO_PRIORITY_AND_TIP", "false"
+                                ).lower() == "true"
+                                quote = quote_pumpswap_round_trip(
+                                    snapshot, quote_lamports,
+                                    buy_network_fee_raw=5_000, sell_network_fee_raw=5_000,
+                                    buy_priority_fee_raw=0 if assume_zero_optional else None,
+                                    sell_priority_fee_raw=0 if assume_zero_optional else None,
+                                    buy_jito_tip_raw=0 if assume_zero_optional else None,
+                                    sell_jito_tip_raw=0 if assume_zero_optional else None,
+                                )
+                                async with pool.acquire() as conn:
+                                    async with conn.transaction():
+                                        await persist_pumpswap_quote(conn, snapshot, quote)
+                                return
+                            fee_evidence = None
+                            try:
+                                fee_evidence = await fetch_bonding_curve_fee_schedule(
+                                    session, curve_state=state,
+                                )
+                            except Exception as fee_exc:
+                                LOG.debug("pump_fee_schedule_unavailable mint=%s error=%s",
+                                          mint[:10], type(fee_exc).__name__)
+                            await persist_quote(pool, state, QUOTE_SIZE_SOL, fee_evidence)
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:

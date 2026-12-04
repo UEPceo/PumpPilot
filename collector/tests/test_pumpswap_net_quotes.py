@@ -1,0 +1,96 @@
+from __future__ import annotations
+
+import unittest
+from types import SimpleNamespace
+
+from solders.pubkey import Pubkey
+
+from collector.pump_account_decoders import TransferFee, Token2022TransferFeeConfig
+from collector.pumpfun_net_quote import PumpFeeRates
+from collector.pumpswap_quotes import (
+    PumpSwapSnapshot, PumpSwapQuoteError, quote_pumpswap_round_trip,
+    derive_pump_pool_authority, derive_pumpswap_pool_address, PUMP_PROGRAM_ID, WSOL_MINT,
+)
+
+
+class PumpSwapNetQuoteTests(unittest.TestCase):
+    def _snapshot(self, transfer_fee=None):
+        return PumpSwapSnapshot(
+            mint="mint", pool_address="pool", slot=100,
+            provider_a_slot=100, provider_b_slot=101,
+            pool=SimpleNamespace(index=0, virtual_quote_reserves=0),
+            base_vault=SimpleNamespace(amount_raw=1_000_000),
+            quote_vault=SimpleNamespace(amount_raw=10_000_000),
+            base_mint_owner="Tokenz", base_mint_supply_raw=1_000_000_000,
+            base_mint_decimals=6, base_transfer_fee=transfer_fee,
+            fee_rates=PumpFeeRates(100, 50, 30),
+            fee_config_digest="a"*64, global_config_digest="b"*64,
+            pool_digest="c"*64, base_vault_digest="d"*64,
+            quote_vault_digest="e"*64, mint_digest="f"*64, fee_epoch=20,
+            source_slots={"pool": {"provider_a": 100, "provider_b": 101}},
+        )
+
+    def test_migration_pool_pda_uses_pump_pool_authority_seed(self):
+        mint = str(Pubkey.new_unique())
+        expected_authority = Pubkey.find_program_address(
+            [b"pool-authority", bytes(Pubkey.from_string(mint))],
+            Pubkey.from_string(PUMP_PROGRAM_ID),
+        )[0]
+        self.assertEqual(derive_pump_pool_authority(mint), str(expected_authority))
+        expected_pool = Pubkey.find_program_address(
+            [b"pool", bytes((0, 0)), bytes(expected_authority),
+             bytes(Pubkey.from_string(mint)), bytes(Pubkey.from_string(WSOL_MINT))],
+            Pubkey.from_string("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"),
+        )[0]
+        self.assertEqual(
+            derive_pumpswap_pool_address(
+                index=0, creator=str(expected_authority), base_mint=mint,
+            ),
+            str(expected_pool),
+        )
+
+    def test_round_trip_applies_venue_fees_and_both_transfer_fees(self):
+        transfer = Token2022TransferFeeConfig(
+            TransferFee(0, 10_000_000, 100),
+            TransferFee(15, 10_000_000, 200),
+        )
+        quote = quote_pumpswap_round_trip(
+            self._snapshot(transfer), 1_000_000,
+        )
+        self.assertGreater(quote.buy_base_gross_raw, quote.base_received_raw)
+        self.assertGreater(quote.base_received_raw, quote.base_delivered_to_pool_raw)
+        self.assertGreater(quote.buy_protocol_fee_raw, 0)
+        self.assertGreater(quote.sell_creator_fee_raw, 0)
+        self.assertFalse(quote.costs_complete)
+        self.assertIsNone(quote.all_in_net_pnl_raw)
+
+    def test_priority_and_network_costs_are_separate_and_rent_is_cash_not_pnl(self):
+        quote = quote_pumpswap_round_trip(
+            self._snapshot(), 1_000_000,
+            buy_network_fee_raw=5_000, sell_network_fee_raw=5_000,
+            buy_priority_fee_raw=2_000, sell_priority_fee_raw=2_000,
+            buy_jito_tip_raw=0, sell_jito_tip_raw=0,
+            buy_rent_raw=2_000_000, sell_rent_raw=0,
+        )
+        self.assertTrue(quote.costs_complete)
+        self.assertEqual(quote.all_in_net_pnl_raw,
+                         quote.trading_net_pnl_raw - 14_000)
+        self.assertEqual(quote.rent_deposit_raw, 2_000_000)
+        self.assertEqual(quote.cash_required_extra_raw, 2_014_000)
+
+    def test_rejects_zero_reserves_and_invalid_costs(self):
+        snapshot = self._snapshot()
+        object.__setattr__(snapshot.base_vault, "amount_raw", 0)
+        with self.assertRaisesRegex(PumpSwapQuoteError, "reserves_zero"):
+            quote_pumpswap_round_trip(snapshot, 1_000)
+        with self.assertRaisesRegex(PumpSwapQuoteError, "execution_cost_invalid"):
+            quote_pumpswap_round_trip(
+                self._snapshot(), 1_000,
+                buy_network_fee_raw=-1, sell_network_fee_raw=0,
+                buy_priority_fee_raw=0, sell_priority_fee_raw=0,
+                buy_jito_tip_raw=0, sell_jito_tip_raw=0,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
