@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import time
 from typing import Any
 import aiohttp
 from solders.transaction import VersionedTransaction
@@ -169,6 +170,7 @@ class LocalValidatorSimulationBackend:
         if set(invoked) - allowed or not set(expected_program_ids).issubset(set(invoked)):
             raise LocalValidatorError("transaction_program_allowlist_mismatch")
         addresses = [token_account, quote_account]
+        execution_started = time.monotonic()
         async with aiohttp.ClientSession(timeout=self.timeout) as session:
             before = await self._rpc(session, "getMultipleAccounts",
                 [addresses, {"encoding":"jsonParsed","commitment":"processed"}])
@@ -243,7 +245,9 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
     async def execute(self, *, encoded_transaction: str, expected_program_ids: set[str],
         mint: str, quote_mint: str, token_account: str, quote_account: str,
         leg: str, expected_input_raw: int, minimum_output_raw: int,
-        idempotency_key: str | None = None, decision_digest: str | None = None) -> dict[str, Any]:
+        idempotency_key: str | None = None, decision_digest: str | None = None,
+        strategy_input_envelope: str | None = None, rent_lamports: int = 0,
+        additional_network_fees_lamports: int = 0) -> dict[str, Any]:
         import asyncio
         from uuid import NAMESPACE_URL, uuid5
         from solders.transaction import VersionedTransaction
@@ -264,8 +268,17 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
         if self.journal_pool is not None:
             if not isinstance(idempotency_key, str) or not 16 <= len(idempotency_key) <= 128:
                 raise LocalValidatorError("local_validator_journal_idempotency_key_required")
-            if decision_digest is not None and (not isinstance(decision_digest, str) or len(decision_digest) != 64 or any(ch not in "0123456789abcdef" for ch in decision_digest)):
-                raise LocalValidatorError("local_validator_decision_digest_invalid")
+            if not isinstance(strategy_input_envelope, str) or not 2 <= len(strategy_input_envelope) <= 28_000:
+                raise LocalValidatorError("local_validator_strategy_input_envelope_required")
+            if not strategy_input_envelope.lstrip().startswith("{") or not strategy_input_envelope.rstrip().endswith("}"):
+                raise LocalValidatorError("local_validator_strategy_input_envelope_invalid")
+            envelope_digest = hashlib.sha256(strategy_input_envelope.encode("utf-8")).hexdigest()
+            if decision_digest != envelope_digest:
+                raise LocalValidatorError("local_validator_strategy_input_digest_mismatch")
+            for name, value in (("rent_lamports", rent_lamports),
+                                ("additional_network_fees_lamports", additional_network_fees_lamports)):
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 0xFFFFFFFFFFFFFFFF:
+                    raise LocalValidatorError(f"local_validator_{name}_invalid")
             execution_id = uuid5(NAMESPACE_URL, f"pumppilot-localnet:{idempotency_key}")
             from .local_execution_journal import reserve_execution, append_event
             request = {
@@ -274,7 +287,9 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
                 "quote_mint": quote_mint, "leg": leg,
                 "input_amount_raw": str(expected_input_raw), "minimum_output_raw": str(minimum_output_raw),
                 "unsigned_transaction_sha256": hashlib.sha256(raw).hexdigest(),
-                "request_evidence": {"decision_digest": decision_digest or "", "program_ids": sorted(expected_program_ids)},
+                "request_evidence": {"decision_digest": decision_digest, "program_ids": sorted(expected_program_ids),
+                    "strategy_input_envelope": strategy_input_envelope, "rent_lamports": rent_lamports,
+                    "additional_network_fees_lamports": additional_network_fees_lamports},
             }
             async with self.journal_pool.acquire() as conn:
                 async with conn.transaction():
@@ -405,10 +420,18 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             minimum_output_raw=minimum_output_raw, max_slot_gap=32)
         before_values = before.get("value", [])
         after_values = after.get("value", [])
+        network_fee = meta.get("fee")
+        if isinstance(network_fee, bool) or not isinstance(network_fee, int) or network_fee < 0:
+            raise LocalValidatorError("local_validator_network_fee_missing")
+        quote_age_ms = int((time.monotonic() - execution_started) * 1000)
         final_evidence = {**deltas, "origin": "local_validator_confirmed_execution",
             "cluster": "localnet", "payer": self.payer_pubkey,
             "mint": mint, "quote_mint": quote_mint, "leg": leg,
-            "slot": tx_slot, "network_fee_lamports": meta.get("fee"),
+            "slot": tx_slot, "network_fee_lamports": network_fee + additional_network_fees_lamports,
+            "priority_fees_lamports": 0, "rent_lamports": rent_lamports,
+            "jito_tip_lamports": 0, "protocol_fees_lamports": 0,
+            "creator_fees_lamports": 0, "lp_fees_lamports": 0, "block0_fees_lamports": 0,
+            "transfer_fee_raw": 0, "quote_age_ms": quote_age_ms, "max_quote_age_ms": 3_000,
             "transaction_signature": signature,
             "transaction_digest": hashlib.sha256(signed_raw).hexdigest(),
             "pre_state_digest": _account_state_digest(before_values, addresses),
