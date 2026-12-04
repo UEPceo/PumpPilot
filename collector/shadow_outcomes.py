@@ -93,7 +93,7 @@ def build_shadow_label(observation: dict, snapshots: list[dict], horizon_seconds
         "exit_price_usd": str(exit_price),
         "max_price_usd": str(max_price),
         "min_price_usd": str(min_price),
-        "sample_count": len(path),
+        "sample_count": len(timestamps),
         "max_gap_seconds": max_gap,
         "shadow_return_fraction": str(shadow_return),
         "max_favorable_excursion_fraction": str(favorable),
@@ -272,24 +272,25 @@ def build_shadow_ohlcv_label(observation: dict, candles: list[dict], horizon_sec
     if not endpoints:
         return None
     exit_row = endpoints[0]
-    exit_price = _decimal(exit_row["close_usd"])
+    # Use the opening price at the first candle boundary at/after the target.
+    # Using that candle's close/high/low would leak up to one extra minute beyond
+    # the requested horizon into the exit price and excursion statistics.
+    exit_price = _decimal(exit_row["open_usd"])
     if exit_price is None:
         return None
     path = [
         row for row in candles
-        if entry["candle_opened_at"] <= row["candle_opened_at"] <= exit_row["candle_opened_at"]
+        if entry["candle_opened_at"] <= row["candle_opened_at"] < exit_row["candle_opened_at"]
     ]
-    if len(path) < MIN_SAMPLES:
+    if len(path) + 1 < MIN_SAMPLES:
         return None
-    gaps = [
-        (b["candle_opened_at"] - a["candle_opened_at"]).total_seconds()
-        for a, b in zip(path, path[1:])
-    ]
+    timestamps = [row["candle_opened_at"] for row in path] + [exit_row["candle_opened_at"]]
+    gaps = [(b - a).total_seconds() for a, b in zip(timestamps, timestamps[1:])]
     max_gap = math.ceil(max(gaps, default=0.0))
     if max_gap > MAX_GAP_SECONDS:
         return None
-    highs = [_decimal(row["high_usd"]) for row in path]
-    lows = [_decimal(row["low_usd"]) for row in path]
+    highs = [_decimal(row["high_usd"]) for row in path] + [exit_price]
+    lows = [_decimal(row["low_usd"]) for row in path] + [exit_price]
     if any(value is None for value in highs + lows):
         return None
     max_price, min_price = max(highs), min(lows)
