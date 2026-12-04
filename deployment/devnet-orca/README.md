@@ -4,7 +4,7 @@ This package is the isolated Devnet DEX planning tranche. It uses Orca's officia
 
 The planner requires two independently configured HTTPS RPC hosts and verifies the canonical Solana Devnet genesis hash on both. It checks the pool and Orca deployment config owners, compares pool/config account data, then asks the SDK to derive the pool from the requested WSOL/output-mint pair and tick spacing on both providers. It rejects a supplied pool address that does not match that derived pair, an uninitialized pool, mismatched mints/config, zero liquidity, and disagreement in decoded pool state.
 
-It independently checks both mint accounts are initialized classic SPL Token mints (Token-2022 is deliberately rejected for this first test tranche). It checks both pool vaults are classic SPL token accounts controlled by the pool PDA, have the expected mints, are initialized and non-empty, and agree across both RPCs. The SDK quote must include positive estimated and minimum output and exact requested input. Native SOL wrapping is explicitly set to the wallet ATA strategy to avoid additional ephemeral keypair signers.
+It independently checks both mint accounts are initialized classic SPL Token mints (Token-2022 is deliberately rejected for this first test tranche). It checks both pool vaults are classic SPL token accounts controlled by the pool PDA, have the expected mints, are initialized and non-empty, and agree across both RPCs. The SDK quote must include positive estimated and minimum output and exact requested input. Native SOL wrapping is explicitly set to the wallet ATA strategy to avoid additional ephemeral keypair signers. The final unsigned transaction is then simulated with signature verification disabled on both RPCs; both simulations must succeed, report compute usage, and be within 32 slots. The blockhash must also be valid on the second provider.
 
 ## Run
 
@@ -20,6 +20,6 @@ The documented Orca Devnet sample pair uses WSOL mint `So11111111111111111111111
 
 ## Deliberate limitations
 
-This tranche is **planner-only**. It does not sign, simulate, broadcast, confirm finality, reconcile balances, or create a PAPER fill. The no-op signer exists only to let the Orca SDK derive the required instruction set. The next tranche must inspect the compiled transaction with a strict instruction/account allowlist before Turnkey can receive it, then perform dual-RPC simulation, idempotent broadcast, finality recovery, exact raw-quantity reverse sell, and finalized balance/fee reconciliation.
+This tranche is **planner-only**. It does not sign, broadcast, confirm finality, reconcile balances, or create a PAPER fill. Unsigned simulation is not proof that Turnkey signing or on-chain execution will succeed. The no-op signer exists only to let the Orca SDK derive the required instruction set. The next tranche must inspect the compiled transaction with a strict instruction/account allowlist before Turnkey can receive it, then perform dual-RPC simulation, idempotent broadcast, finality recovery, exact raw-quantity reverse sell, and finalized balance/fee reconciliation.
 
 Do not use a Mainnet URL, Mainnet wallet, production funds, or any secret key material. Never paste Turnkey credentials or wallet recovery phrases into the repository or chat.
