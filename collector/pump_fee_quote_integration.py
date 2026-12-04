@@ -15,7 +15,11 @@ from .pump_account_decoders import (
     PUMP_FEES_PROGRAM_ID, PUMP_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, Token2022TransferFeeConfig,
     calculate_transfer_fee,
 )
-from .pump_fee_evidence import (\n    DualRpcFeeEvidence, derive_pump_fee_account_addresses,\n    fetch_dual_rpc_epoch, fetch_dual_rpc_fee_evidence,\n    fetch_dual_rpc_mint_fee_evidence,\n)
+from .pump_fee_evidence import (
+    DualRpcFeeEvidence, derive_pump_fee_account_addresses,
+    fetch_dual_rpc_epoch, fetch_dual_rpc_fee_evidence,
+    fetch_dual_rpc_mint_fee_evidence,
+)
 from .pumpfun_net_quote import (
     FeeScheduleEvidence, FeeTier, NetQuoteError, PumpFeeRates, TokenProgram,
     bonding_curve_fee_rates, bonding_curve_market_cap_lamports,
@@ -149,7 +153,11 @@ def build_bonding_curve_fee_schedule_for_state(
         global_ev.conservative_slot, config_ev.conservative_slot,
         token_2022_evidence.conservative_slot if token_2022_evidence else curve_state.slot,
     )
-    observed = max(\n        curve_state.slot, global_ev.conservative_slot, config_ev.conservative_slot,\n        token_2022_evidence.conservative_slot if token_2022_evidence else 0,\n        observed_slot or 0,\n    )
+    observed = max(
+        curve_state.slot, global_ev.conservative_slot, config_ev.conservative_slot,
+        token_2022_evidence.conservative_slot if token_2022_evidence else 0,
+        observed_slot or 0,
+    )
     if observed < source_slot or observed - source_slot > max_slot_age:
         raise PumpFeeIntegrationError("pump_fee_schedule_evidence_stale")
     schedule = FeeScheduleEvidence(
