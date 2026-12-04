@@ -256,7 +256,8 @@ def reconcile_dual_finalized_pump_swaps(
     if not isinstance(keys, list) or not keys or not isinstance(signatures, list):
         raise DevnetOrcaExecutionError("devnet_pump_finalized_transaction_shape_invalid")
     payer = keys[0].get("pubkey") if isinstance(keys[0], dict) else keys[0]
-    if payer != expected_wallet or not signatures or signatures[0] != expected_signature:
+    if (payer != expected_wallet or not isinstance(signatures, list)
+            or len(signatures) != 1 or signatures[0] != expected_signature):
         raise DevnetOrcaExecutionError("devnet_pump_finalized_signature_binding_mismatch")
     fee = meta.get("fee")
     pre_lamports, post_lamports = meta.get("preBalances"), meta.get("postBalances")
