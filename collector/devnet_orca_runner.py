@@ -21,6 +21,7 @@ from .devnet_orca_execution import (
     broadcast_idempotently,
     fetch_finalized_transaction_pair,
     reconcile_dual_finalized_swaps,
+    observe_signature_on_two_rpcs,
     simulate_signed_on_two_rpcs,
     verify_signed_transaction_pair,
     wait_finalized_on_two_rpcs,
@@ -29,6 +30,7 @@ from .devnet_orca_journal import (
     append_execution_event,
     reserve_execution,
     transition_execution,
+    load_execution,
 )
 
 
@@ -248,3 +250,91 @@ async def execute_devnet_orca_swap(
                     "signature": signature if "signature" in locals() else None,
                     "failure_code": code, "broadcasted": "possibly"}
         raise
+
+
+async def recover_devnet_orca_execution(
+    conn,
+    execution_id: UUID,
+    *,
+    rpc_a: str,
+    rpc_b: str,
+    finality_timeout_seconds: int = 180,
+) -> dict[str, Any]:
+    """Recover a journaled submission after restart without ever rebroadcasting."""
+    execution = await load_execution(conn, execution_id)
+    if execution is None:
+        raise ValueError("devnet_orca_execution_not_found")
+    status = execution["status"]
+    signature = execution.get("signature")
+    if status == "reconciled":
+        return {"status": "reconciled", "execution_id": str(execution_id),
+                "signature": signature, "recovered": True}
+    if not signature or status in {"planned", "signed", "simulated", "failed"}:
+        return {"status": "not_submitted_or_not_recoverable",
+                "execution_id": str(execution_id), "stored_status": status,
+                "rebroadcasted": False}
+
+    timeout = aiohttp.ClientTimeout(total=20)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        observed = await observe_signature_on_two_rpcs(session, rpc_a, rpc_b, signature)
+        if not observed["rpc_a_observed"] and not observed["rpc_b_observed"]:
+            return {"status": "not_observed_no_rebroadcast",
+                    "execution_id": str(execution_id), "signature": signature,
+                    "rebroadcasted": False}
+        await wait_finalized_on_two_rpcs(
+            session, rpc_a, rpc_b, signature,
+            timeout_seconds=finality_timeout_seconds,
+        )
+        tx_a, tx_b = await fetch_finalized_transaction_pair(
+            session, rpc_a, rpc_b, signature,
+        )
+        reconciled = reconcile_dual_finalized_swaps(
+            tx_a, tx_b,
+            expected_signature=signature,
+            expected_wallet=execution["wallet"],
+            input_mint=execution["input_mint"],
+            output_mint=execution["output_mint"],
+            input_amount_raw=execution["input_amount_raw"],
+            minimum_output_raw=execution["minimum_output_raw"],
+        )
+    final_evidence = {
+        "finalized_slot": reconciled["finalized_slot"],
+        "network_fee_lamports": reconciled["network_fee_lamports"],
+        "wallet_native_delta_lamports": reconciled["wallet_native_delta_lamports"],
+        "input_amount_raw": str(reconciled["input_amount_raw"]),
+        "actual_output_amount_raw": str(reconciled["actual_output_amount_raw"]),
+        "minimum_output_raw": str(reconciled["minimum_output_raw"]),
+        "dual_rpc_reconciled": True,
+        "recovered_after_restart": True,
+    }
+    if status in {"broadcast", "unknown"}:
+        await transition_execution(
+            conn, execution_id, status, "finalized", final_evidence=final_evidence,
+        )
+    elif status != "finalized":
+        return {"status": "recovery_state_not_supported",
+                "execution_id": str(execution_id), "stored_status": status,
+                "rebroadcasted": False}
+    await append_execution_event(
+        conn, execution_id, "recovery_observed", "dual_rpc",
+        {"status": "finalized_and_reconciled", "slot": reconciled["finalized_slot"]},
+        signature=signature, slot=reconciled["finalized_slot"],
+    )
+    await transition_execution(
+        conn, execution_id, "finalized", "reconciled",
+        final_evidence=final_evidence,
+    )
+    await append_execution_event(
+        conn, execution_id, "balances_reconciled", "dual_rpc",
+        final_evidence, signature=signature, slot=reconciled["finalized_slot"],
+    )
+    return {
+        "status": "reconciled",
+        "execution_id": str(execution_id),
+        "signature": signature,
+        "recovered": True,
+        "rebroadcasted": False,
+        **reconciled,
+        "paper_fill_created": False,
+        "live_enabled": False,
+    }
