@@ -156,7 +156,8 @@ export function assertSimulationSlotAgreement(a, b) {
 /**
  * Builds an unsigned exact-input WSOL buy plan only.
  * Pool pair, mint program, vault mint/authority, liquidity and two-RPC state are checked.
- * It does not sign, simulate, broadcast, or create a PAPER fill.
+ * It performs unsigned, signature-verification-disabled simulation on two RPCs only.
+ * It does not sign, broadcast, or create a PAPER fill.
  */
 export async function planDevnetSwap({
   rpcA,
