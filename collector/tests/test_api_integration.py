@@ -61,7 +61,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     "So11111111111111111111111111111111111111112", leg,
                     "a" * 64, "b" * 64, signature,
                     __import__("json").dumps({
-                        "decision_digest": digest, "strategy_input_envelope": envelope,
+                        "paper_account_id": str(account_id), "decision_digest": digest, "strategy_input_envelope": envelope,
                     }),
                     __import__("json").dumps({"transaction_signature": signature}), now,
                 )
