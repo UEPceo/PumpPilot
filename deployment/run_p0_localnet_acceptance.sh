@@ -51,8 +51,13 @@ fi
   --verify-buy-committed --round-trip-id "$ROUND_TRIP_ID"
 
 echo "Restarting the normal PAPER runtime; it must recover the open BUY and commit the exact SELL"
-RESTARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 "${COMPOSE[@]}" up -d --build paper-runtime
+"${COMPOSE[@]}" --profile localnet run --rm localnet-runner \
+  --wait-verify-only --round-trip-id "$ROUND_TRIP_ID"
+
+echo "Restarting once more to verify the closed outcome is restored into the learner"
+RESTARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+"${COMPOSE[@]}" restart paper-runtime
 
 RESTORED_CLOSED_OUTCOMES=""
 for _attempt in $(seq 1 30); do
@@ -72,4 +77,4 @@ fi
 "${COMPOSE[@]}" --profile localnet run --rm localnet-runner \
   --verify-only --round-trip-id "$ROUND_TRIP_ID"
 
-echo "P0 localnet ledger, learner restoration and restart idempotency passed: $ROUND_TRIP_ID"
+echo "P0 localnet ledger, BUY recovery, SELL close, learner restoration and idempotency passed: $ROUND_TRIP_ID"
