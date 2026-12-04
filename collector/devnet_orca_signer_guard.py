@@ -38,6 +38,8 @@ def parse_swap_v2_data(data: bytes) -> dict[str, int | bool]:
         raise ValueError("orca_swap_v2_data_truncated")
     if data[:8] != SWAP_V2_DISCRIMINATOR:
         raise ValueError("orca_swap_v2_discriminator_mismatch")
+    if data[40] not in (0, 1) or data[41] not in (0, 1):
+        raise ValueError("orca_swap_v2_boolean_invalid")
     option_tag = data[42]
     if option_tag not in (0, 1):
         raise ValueError("orca_swap_v2_remaining_accounts_option_invalid")
@@ -165,6 +167,8 @@ def validate_orca_swap_v2_transaction(
             continue
 
         if program_id == SYSTEM_PROGRAM_ID:
+            if expected_input_mint != "So11111111111111111111111111111111111111112":
+                raise ValueError("orca_system_transfer_not_allowed_for_token_input")
             if len(data) != 12 or int.from_bytes(data[:4], "little") != 2 or len(accounts) != 2:
                 raise ValueError("orca_system_instruction_not_allowed")
             lamports = int.from_bytes(data[4:12], "little")
