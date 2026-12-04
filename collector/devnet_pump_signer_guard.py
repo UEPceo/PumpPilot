@@ -11,6 +11,7 @@ from typing import Any
 
 PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
 PUMPSWAP_PROGRAM_ID = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+PUMP_FEE_PROGRAM_ID = "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojZV"
 TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
 SYSTEM_PROGRAM_ID = "11111111111111111111111111111111"
@@ -131,13 +132,28 @@ def validate_pump_devnet_transaction(
         raise PumpDevnetGuardError("pump_swap_account_index_invalid")
 
     if venue == "pump":
+        derived_curve = Pubkey.find_program_address(
+            [b"bonding-curve", bytes(Pubkey.from_string(expected_mint))],
+            Pubkey.from_string(PUMP_PROGRAM_ID),
+        )[0]
+        if str(derived_curve) != expected_curve_or_pool:
+            raise PumpDevnetGuardError("pump_bonding_curve_pda_mismatch")
         # Pump buy_v3/sell_v3 IDL: base mint=1, quote mint=2,
         # bonding curve=5, user=8, base token program=3, quote token program=4.
         expected = {
+            0: str(Pubkey.find_program_address([b"global"], Pubkey.from_string(PUMP_PROGRAM_ID))[0]),
             1: expected_mint, 2: expected_quote_mint,
             5: expected_curve_or_pool, 8: expected_wallet,
             3: (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID),
             4: (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID),
+            12: str(Pubkey.find_program_address(
+                [b"fee_config", bytes(Pubkey.from_string(PUMP_PROGRAM_ID))],
+                Pubkey.from_string(PUMP_FEE_PROGRAM_ID),
+            )[0]),
+            14: SYSTEM_PROGRAM_ID,
+            15: str(Pubkey.find_program_address(
+                [b"__event_authority"], Pubkey.from_string(PUMP_PROGRAM_ID)
+            )[0]),
             16: PUMP_PROGRAM_ID,
         }
     else:
@@ -145,9 +161,18 @@ def validate_pump_devnet_transaction(
         # quote mint=4, base/quote token programs=9/10.
         expected = {
             0: expected_curve_or_pool, 1: expected_wallet,
+            2: str(Pubkey.find_program_address([b"global_config"], Pubkey.from_string(PUMPSWAP_PROGRAM_ID))[0]),
             3: expected_mint, 4: expected_quote_mint,
             9: (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID),
             10: (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID),
+            11: SYSTEM_PROGRAM_ID,
+            13: str(Pubkey.find_program_address(
+                [b"fee_config", bytes(Pubkey.from_string(PUMPSWAP_PROGRAM_ID))],
+                Pubkey.from_string(PUMP_FEE_PROGRAM_ID),
+            )[0]),
+            15: str(Pubkey.find_program_address(
+                [b"__event_authority"], Pubkey.from_string(PUMPSWAP_PROGRAM_ID)
+            )[0]),
             16: PUMPSWAP_PROGRAM_ID,
         }
     for index, value in expected.items():
