@@ -209,7 +209,18 @@ async def fetch_dual_rpc_mint_fee_evidence(
     if a.owner == "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA":
         if len(a.data) != 82 or a.data[45] != 1:
             raise PumpFeeEvidenceError("spl_mint_layout_invalid")
-        return a.owner, None
+        import hashlib
+        digest = hashlib.sha256(a.owner.encode() + b"\\0" + a.data).hexdigest()
+        decoded = {
+            "supply_raw": int.from_bytes(a.data[36:44], "little"),
+            "decimals": a.data[44],
+            "initialized": True,
+            "account_data_len": len(a.data),
+        }
+        evidence = DualRpcFeeEvidence(
+            "spl_token_mint", mint, a.slot, b.slot, min(a.slot, b.slot), digest, decoded
+        )
+        return a.owner, evidence
     if a.owner != TOKEN_2022_PROGRAM_ID:
         raise PumpFeeEvidenceError("mint_token_program_unknown")
     decoded = decode_token2022_transfer_fee_config(a.data, actual_owner=a.owner)
