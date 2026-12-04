@@ -3446,6 +3446,8 @@ def create_app(
     app.router.add_get("/internal/v1/market/{mint}/paper-position-exit-quote", internal_paper_position_exit_quote)
     app.router.add_get("/v1/graph/stream", graph_stream)
     app.router.add_post("/internal/v1/devnet/orca/swap", internal_devnet_orca_swap)
+    app.router.add_post("/internal/v1/devnet/pump/swap", internal_devnet_pump_swap)
+    app.router.add_post("/internal/v1/devnet/pump/executions/{execution_id}/recover", internal_devnet_pump_recover)
     app.router.add_post("/internal/v1/devnet/orca/executions/{execution_id}/recover", internal_devnet_orca_recover)
     app.router.add_post("/internal/v1/paper/observation", internal_strategy_observation)
     app.router.add_post("/internal/v1/paper/entry", internal_paper_entry)
