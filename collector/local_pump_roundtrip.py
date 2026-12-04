@@ -15,7 +15,6 @@ from solders.hash import Hash
 from solders.instruction import AccountMeta, Instruction
 from solders.message import Message
 from solders.pubkey import Pubkey
-from solders.system_program import ID as SYSTEM_PROGRAM_ID
 from solders.transaction import VersionedTransaction
 
 from .local_validator_paper import LocalValidatorError, LocalValidatorExecutionBackend
@@ -94,9 +93,13 @@ async def _ensure_user_accounts(backend: LocalValidatorExecutionBackend, mint: s
     async with aiohttp.ClientSession(timeout=backend.timeout) as session:
         airdrop = await _rpc(session, url, "requestAirdrop", [str(owner), max(1_000_000_000, quote_budget_lamports + 50_000_000)])
         await _confirm(session, url, airdrop)
-        base_info, quote_info = await _rpc(session, url, "getMultipleAccounts", [
+        account_result = await _rpc(session, url, "getMultipleAccounts", [
             [str(base_ata), str(quote_ata)], {"encoding": "base64", "commitment": "confirmed"},
         ])
+        values = account_result.get("value") if isinstance(account_result, dict) else None
+        if not isinstance(values, list) or len(values) != 2:
+            raise LocalValidatorError("local_fixture_user_account_lookup_failed")
+        base_info, quote_info = values
         setup: list[Instruction] = []
         for address, info, mint_key, program in (
             (base_ata, base_info, base_mint, base_program),
@@ -117,7 +120,7 @@ async def _ensure_user_accounts(backend: LocalValidatorExecutionBackend, mint: s
         # Fund WSOL ATA and sync its native-token amount. This never touches a remote cluster.
         transfer_data = (2).to_bytes(4, "little") + int(quote_budget_lamports).to_bytes(8, "little")
         transfer = Instruction(
-            SYSTEM_PROGRAM_ID, transfer_data,
+            BUILDER_SYSTEM_PROGRAM_ID, transfer_data,
             [AccountMeta(owner, True, True), AccountMeta(quote_ata, False, True)],
         )
         sync_native = Instruction(quote_program, bytes((17,)), [AccountMeta(quote_ata, False, True)])
