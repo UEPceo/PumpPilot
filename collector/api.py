@@ -2978,7 +2978,7 @@ async def internal_local_execution_evidence(request: web.Request) -> web.Respons
                  GROUP BY regexp_replace(idempotency_key, ':(buy|sell)$', '')
                  HAVING count(*) FILTER (WHERE leg='buy')=1
                     AND count(*) FILTER (WHERE leg='sell')=1
-                 ORDER BY max(reconciled_at) ASC
+                 ORDER BY max(reconciled_at) DESC
                  LIMIT $2
                )
                SELECT e.execution_id::text AS execution_id,e.idempotency_key,
