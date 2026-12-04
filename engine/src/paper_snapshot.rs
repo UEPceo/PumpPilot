@@ -123,6 +123,11 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Strictly parse a JSON object using the recovery parser (no external dependency).
+pub fn json_object_is_valid(input: &str) -> bool {
+    matches!(Parser::new(input).finish(), Ok(Value::Object(_)))
+}
+
 fn object(value: &Value) -> Result<&HashMap<String, Value>, String> {
     if let Value::Object(v) = value { Ok(v) } else { Err("recovery_field_not_object".into()) }
 }
