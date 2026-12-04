@@ -23,6 +23,7 @@ from .pump_instruction_builder import (
     SYSTEM_PROGRAM_ID as BUILDER_SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID,
     build_unsigned_swap_transaction,
 )
+from .devnet_pump_signer_guard import validate_pump_devnet_transaction
 
 WSOL_MINT = "So11111111111111111111111111111111111111112"
 
@@ -151,7 +152,11 @@ async def execute_local_pump_round_trip(
         raise LocalValidatorError("local_fixture_round_trip_id_invalid")
     if len(decision_digest) != 64 or any(ch not in "0123456789abcdef" for ch in decision_digest):
         raise LocalValidatorError("local_fixture_decision_digest_invalid")
-    if token_program != TOKEN_PROGRAM_ID:
+    if accounts.get("base_mint") != mint or accounts.get("quote_mint") != WSOL_MINT:
+        raise LocalValidatorError("local_fixture_account_mint_binding_mismatch")
+    if accounts.get("quote_token_program") != TOKEN_PROGRAM_ID:
+        raise LocalValidatorError("local_fixture_wsol_token_program_mismatch")
+    if token_program != TOKEN_PROGRAM_ID or accounts.get("base_token_program") != token_program:
         # Token-2022 transfer-fee extensions must be decoded and bound before
         # exact raw-quantity ledger import is enabled for this fixture.
         raise LocalValidatorError("local_fixture_token2022_fee_evidence_not_wired")
@@ -186,6 +191,13 @@ async def execute_local_pump_round_trip(
         amount_raw=buy_token_amount_raw, limit_amount_raw=quote_budget_lamports,
         recent_blockhash=buy_blockhash,
     )
+    validate_pump_devnet_transaction(
+        buy_tx, expected_wallet=backend.payer_pubkey, expected_mint=mint,
+        expected_quote_mint=WSOL_MINT,
+        expected_curve_or_pool=bound["bonding_curve"] if venue == "pump" else bound["pool"],
+        expected_amount=buy_token_amount_raw, expected_limit_amount=quote_budget_lamports,
+        venue=venue, leg="buy",
+    )
     buy = await backend.execute(
         encoded_transaction=buy_tx, expected_program_ids={program_id},
         mint=mint, quote_mint=WSOL_MINT, token_account=base_ata, quote_account=quote_ata,
@@ -202,6 +214,13 @@ async def execute_local_pump_round_trip(
         venue=venue, leg="sell", accounts=bound,
         amount_raw=exact_bought_raw, limit_amount_raw=minimum_sell_quote_raw,
         recent_blockhash=sell_blockhash,
+    )
+    validate_pump_devnet_transaction(
+        sell_tx, expected_wallet=backend.payer_pubkey, expected_mint=mint,
+        expected_quote_mint=WSOL_MINT,
+        expected_curve_or_pool=bound["bonding_curve"] if venue == "pump" else bound["pool"],
+        expected_amount=exact_bought_raw, expected_limit_amount=minimum_sell_quote_raw,
+        venue=venue, leg="sell",
     )
     sell = await backend.execute(
         encoded_transaction=sell_tx, expected_program_ids={program_id},
