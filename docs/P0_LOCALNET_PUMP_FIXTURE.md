@@ -83,6 +83,47 @@ rent and setup transaction network fees in the BUY evidence. The runner:
 The source RPC is not a transaction destination. No Mainnet wallet, private
 key, or Devnet approval is used.
 
+## One-shot P0 acceptance runner
+
+The optional Compose profile `localnet` builds an isolated Agave
+`solana-test-validator` image and runs
+`python -m collector.local_p0_roundtrip`. It is not started by normal
+`docker compose up`.
+
+Manifest templates are provided at:
+- `deployment/localnet-pumpswap-manifest.example.json`
+- `deployment/localnet-pump-manifest.example.json`
+
+Only the active pool/mint identity needs to be supplied. The loader derives
+Pump/PumpSwap global, fee, event, curve and associated-token PDAs, plus the
+buyback recipient account. It derives and verifies PumpSwap pool vault ATAs.
+Token-2022 is rejected until exact transfer-fee evidence is wired.
+
+The one-shot runner:
+1. Starts a fresh local validator and clones the current deployed Pump,
+   PumpSwap and fee-program binaries plus the selected pool/curve state.
+2. Creates an ephemeral payer and local-only setup accounts.
+3. Fetches the exact HMAC StrategyInput envelope from the internal API.
+4. Executes BUY and exact-quantity SELL against loopback RPC only, journaling
+   each transition and requiring finalized confirmation.
+5. Waits for the PAPER daemon to import the round trip, then verifies exactly
+   two filled requests/fills, one closed position, one edge outcome and one
+   profit score in PostgreSQL before stopping the validator.
+
+Example invocation after filling a manifest in the repository:
+```bash
+docker compose --env-file deployment/.env -f deployment/docker-compose.yml \
+  --profile localnet run --build --rm localnet-runner \
+  --manifest /app/deployment/localnet-pumpswap-manifest.example.json --fresh \
+  --quote-budget-lamports 10000000 --buy-token-amount-raw 1000000 \
+  --minimum-buy-token-raw 1 --minimum-sell-quote-raw 1
+```
+
+The example values are small localnet test bounds, not trading parameters.
+The source RPC is used only for cloning public state; the local executor
+rejects non-loopback RPCs and the one-shot container has no signer other than
+its ephemeral in-memory payer. The run is not a Devnet or Mainnet trade.
+
 ## Scope
 
 The Rust PAPER daemon now polls the authenticated reconciled-journal endpoint,
