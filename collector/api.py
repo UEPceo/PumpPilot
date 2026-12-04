@@ -3413,6 +3413,44 @@ async def internal_devnet_orca_recover(request: web.Request) -> web.Response:
     return web.json_response(result)
 
 
+async def internal_devnet_pump_plan(request: web.Request) -> web.Response:
+    """Build and dual-simulate a Devnet Pump transaction without signing or broadcasting."""
+    body = await _internal_json_body(request)
+    required = {
+        "venue", "leg", "accounts", "mint", "quote_mint", "market_address",
+        "instruction_amount_raw", "instruction_limit_raw", "recent_blockhash",
+    }
+    if set(body) != required:
+        raise web.HTTPBadRequest(text="invalid_devnet_pump_plan_shape")
+    if os.getenv("PUMPPILOT_DEVNET_PUMP_RUNNER_ENABLED", "").strip().lower() != "true":
+        raise web.HTTPServiceUnavailable(text="devnet_pump_runner_disabled")
+    if os.getenv("PUMPPILOT_EXECUTION_CLUSTER", "").strip().lower() != "devnet":
+        raise web.HTTPServiceUnavailable(text="devnet_pump_cluster_not_selected")
+    rpc_a = os.getenv("PUMPPILOT_DEVNET_RPC_URL_A", "").strip()
+    rpc_b = os.getenv("PUMPPILOT_DEVNET_RPC_URL_B", "").strip()
+    if not rpc_a or not rpc_b:
+        raise web.HTTPServiceUnavailable(text="devnet_pump_runtime_configuration_missing")
+    from urllib.parse import urlparse
+    parsed_a, parsed_b = urlparse(rpc_a), urlparse(rpc_b)
+    if (parsed_a.scheme != "https" or parsed_b.scheme != "https"
+            or not parsed_a.hostname or not parsed_b.hostname
+            or parsed_a.hostname == parsed_b.hostname):
+        raise web.HTTPServiceUnavailable(text="devnet_pump_two_independent_https_rpcs_required")
+    from .devnet_pump_runner import build_and_simulate_devnet_pump_plan
+    try:
+        plan = await build_and_simulate_devnet_pump_plan(
+            venue=body["venue"], leg=body["leg"], accounts=body["accounts"],
+            mint=body["mint"], quote_mint=body["quote_mint"],
+            market_address=body["market_address"],
+            instruction_amount_raw=body["instruction_amount_raw"],
+            instruction_limit_raw=body["instruction_limit_raw"],
+            recent_blockhash=body["recent_blockhash"], rpc_a=rpc_a, rpc_b=rpc_b,
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from None
+    return web.json_response(plan)
+
+
 async def internal_devnet_pump_swap(request: web.Request) -> web.Response:
     """HMAC-authenticated, explicit-consent Devnet-only Pump/PumpSwap runner."""
     body = await _internal_json_body(request)
@@ -3510,6 +3548,7 @@ def create_app(
     app.router.add_get("/internal/v1/market/{mint}/paper-position-exit-quote", internal_paper_position_exit_quote)
     app.router.add_get("/v1/graph/stream", graph_stream)
     app.router.add_post("/internal/v1/devnet/orca/swap", internal_devnet_orca_swap)
+    app.router.add_post("/internal/v1/devnet/pump/plan", internal_devnet_pump_plan)
     app.router.add_post("/internal/v1/devnet/pump/swap", internal_devnet_pump_swap)
     app.router.add_post("/internal/v1/devnet/pump/executions/{execution_id}/recover", internal_devnet_pump_recover)
     app.router.add_post("/internal/v1/devnet/orca/executions/{execution_id}/recover", internal_devnet_orca_recover)
