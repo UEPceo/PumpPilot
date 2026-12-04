@@ -56,7 +56,7 @@ def validate_pump_swap_data(
     discriminator = SWAPS[(venue, leg)]
     expected_amount_raw = _positive_u64(expected_amount, "pump_expected_amount_invalid")
     expected_limit_raw = _positive_u64(expected_limit_amount, "pump_expected_limit_invalid")
-    expected_length = 25 if venue == "pump" else 24
+    expected_length = 25 if (venue, leg) == ("pump", "buy") else 24
     if not isinstance(data, bytes) or len(data) != expected_length:
         raise PumpDevnetGuardError("pump_swap_instruction_data_length_invalid")
     if data[:8] != discriminator:
@@ -65,7 +65,7 @@ def validate_pump_swap_data(
     limit = int.from_bytes(data[16:24], "little")
     if amount != expected_amount_raw or limit != expected_limit_raw:
         raise PumpDevnetGuardError("pump_swap_amount_or_limit_mismatch")
-    if venue == "pump" and data[24] not in (0, 1):
+    if (venue, leg) == ("pump", "buy") and data[24] not in (0, 1):
         raise PumpDevnetGuardError("pump_partial_fill_flag_invalid")
     return {"venue": venue, "leg": leg, "amount": amount, "limit_amount": limit}
 
