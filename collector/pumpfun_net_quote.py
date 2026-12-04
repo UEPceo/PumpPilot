@@ -31,8 +31,6 @@ def select_dynamic_fee_tier(tiers: tuple[FeeTier, ...], market_cap: int) -> FeeT
     """
     if not tiers or isinstance(market_cap, bool) or not isinstance(market_cap, int) or market_cap < 0:
         raise NetQuoteError("fee_tier_input_invalid")
-    if tiers[0].market_cap_threshold != 0:
-        raise NetQuoteError("fee_tier_zero_threshold_missing")
     previous = -1
     for tier in tiers:
         values = (tier.market_cap_threshold, tier.protocol_fee_bps,
