@@ -54,7 +54,10 @@ async def _broadcast_pump(session,rpc_a,rpc_b,signed_b64,signature,*,wallet,simu
     try:
         returned=await _rpc(session,rpc_a,"sendTransaction",[signed_b64,{"encoding":"base64","skipPreflight":False,"preflightCommitment":"confirmed","maxRetries":0}])
     except Exception:
-        observed=await __import__("asyncio").gather(_signature_status(session,rpc_a,signature),_signature_status(session,rpc_b,signature))
+        try:
+            observed=await __import__("asyncio").gather(_signature_status(session,rpc_a,signature),_signature_status(session,rpc_b,signature))
+        except Exception:
+            raise DevnetOrcaExecutionError("devnet_pump_broadcast_unknown_do_not_retry") from None
         if any(x is not None for x in observed):
             return {"status":"submission_observed_after_transport_error","signature":signature,"broadcasted_now":False}
         raise DevnetOrcaExecutionError("devnet_pump_broadcast_unknown_do_not_retry") from None
