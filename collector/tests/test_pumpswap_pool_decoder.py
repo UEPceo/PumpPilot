@@ -44,7 +44,7 @@ class PumpSwapPoolDecoderTests(unittest.TestCase):
 
     def test_decodes_negative_signed_virtual_quote_reserves(self):
         pool, base, quote, fields = self._pool_fixture()
-        fields = fields[:245] + (-12345).to_bytes(16, "little", signed=True) + fields[261:]
+        fields = fields[:237] + (-12345).to_bytes(16, "little", signed=True) + fields[253:]
         decoded = decode_pumpswap_pool(
             PUMPSWAP_POOL_DISC + fields, actual_owner=PUMPSWAP_PROGRAM_ID,
             address=str(pool), expected_base_mint=str(base), expected_quote_mint=str(quote),
