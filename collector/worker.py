@@ -605,7 +605,19 @@ async def process_pending_retry_batch(
     async def process(row: dict) -> bool:
         provider = providers.get(row["provider_id"])
         if provider is None:
-            LOG.warning("pending retry skipped unknown provider=%s", row["provider_id"])
+            # Preserve the raw notification, but do not reclaim it every retry
+            # interval when its original provider is no longer configured.
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    """UPDATE collector_raw_notifications
+                       SET retry_exhausted=TRUE,
+                           retry_exhaustion_reason='provider_not_configured',
+                           last_decode_attempt_at=now()
+                       WHERE id=$1 AND provider_id=$2 AND retry_exhausted=FALSE""",
+                    row["id"], row["provider_id"],
+                )
+            LOG.warning("pending retry quarantined id=%s provider=%s reason=provider_not_configured",
+                        row["id"], row["provider_id"])
             return False
         try:
             async with semaphore:
