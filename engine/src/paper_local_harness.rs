@@ -195,7 +195,7 @@ impl LocalAmmHarness {
                 (ExecutionLeg::Sell, net_output, transfer)
             }
         };
-        let post = digest(&state_bytes(self.sol_reserve_lamports, self.token_reserve_raw, simulated_slot));
+        let post = digest(&state_bytes(self.sol_reserve_lamports, self.token_reserve_raw));
         let output_amount_raw = output;
         let report = ExecutionEvidenceReport {
             origin: SimulationOrigin::LocalDeterministicHarness,
@@ -345,7 +345,7 @@ impl LocalPaperLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::paper_execution_evidence::{ValidatedExecutionEvidence, ValidatedRoundTrip};
+    use crate::paper_execution_evidence::ValidatedRoundTrip;
 
     fn pool() -> LocalAmmHarness {
         LocalAmmHarness::new(LocalPoolConfig {
