@@ -328,6 +328,13 @@ async def execute_devnet_pump_swap(
     if (stored.get("unsigned_transaction_sha256") is not None
             and stored["unsigned_transaction_sha256"] != unsigned_hash):
         raise RuntimeError("devnet_pump_unsigned_plan_changed_on_resume")
+    if phase == "planned":
+        await append_execution_event(
+            conn, execution_id, "plan_reserved", "runner",
+            {"cluster": "devnet", "venue": unsigned_plan["venue"],
+             "leg": unsigned_plan["leg"], "unsigned_transaction_sha256": unsigned_hash,
+             "unsigned_simulation": unsigned_plan["unsigned_simulation"]},
+        )
     signature = None
     try:
         if phase == "planned":
