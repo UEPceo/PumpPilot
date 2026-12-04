@@ -29,6 +29,8 @@ if [[ -n "$MANIFEST_HOST" && ! -f "$MANIFEST_HOST" ]]; then
 fi
 
 COMPOSE=(docker compose --env-file "$ENV_FILE" -f deployment/docker-compose.yml)
+# Never leave the normal PAPER daemon stopped if a localnet check aborts.
+trap '"${COMPOSE[@]}" up -d paper-runtime >/dev/null 2>&1 || true' EXIT
 
 echo "Stopping the normal PAPER daemon so it cannot import the round trip before the failpoint"
 "${COMPOSE[@]}" stop paper-runtime
