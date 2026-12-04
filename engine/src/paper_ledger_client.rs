@@ -362,6 +362,23 @@ impl PaperLedgerClient {
         self.send("GET", &path, b"")
     }
 
+    /// Fetch the latest exact-notional Jupiter buy/sell quote pair through the
+    /// HMAC-authenticated private API. The response is quote evidence only.
+    pub fn paper_round_trip_quote(
+        &self, mint: &str, size_lamports: u64, max_age_seconds: u8,
+    ) -> Result<String, PaperLedgerClientError> {
+        let valid_mint = (32..=44).contains(&mint.len()) && mint.bytes().all(
+            |b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'I' | b'O' | b'l')
+        );
+        if !valid_mint || size_lamports == 0 || !(1..=30).contains(&max_age_seconds) {
+            return Err(PaperLedgerClientError("invalid round-trip quote request".into()));
+        }
+        let path = format!(
+            "/internal/v1/market/{}/paper-round-trip-quote?size_lamports={}&max_age_seconds={}",
+            mint, size_lamports, max_age_seconds
+        );
+        self.send("GET", &path, b"")
+    }
 
     pub fn candidate_queue(&self, limit: usize) -> Result<String, PaperLedgerClientError> {
         if !(1..=200).contains(&limit) {
