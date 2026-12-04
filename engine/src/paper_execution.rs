@@ -334,6 +334,15 @@ impl PaperBook {
             return Err("adaptive_strategy_did_not_authorize_validated_round_trip".into());
         }
 
+        // Refresh server-authoritative idempotency state before deciding whether
+        // this is a new entry or a replay after an ambiguous HTTP response/restart.
+        let remote_snapshot = client.recovery_snapshot(account_id).map_err(|error| error.to_string())?;
+        let remote_book = Self::from_recovery(remote_snapshot).map_err(str::to_string)?;
+        self.recovered_idempotency_keys.extend(remote_book.recovered_idempotency_keys.iter().cloned());
+        if let Some(position) = remote_book.positions.get(idempotency_key) {
+            self.positions.insert(idempotency_key.to_string(), position.clone());
+        }
+
         let amounts = round_trip.paper_amounts().map_err(|error| error.to_string())?;
         let buy_report = round_trip.buy().report();
         let sell_report = round_trip.sell().report();
@@ -375,7 +384,7 @@ impl PaperBook {
             crate::paper_execution_evidence::SimulationOrigin::IndependentRpc => "independent_rpc",
         };
         let evidence = format!(
-            "{},\"execution_round_trip\":{{\"origin\":\"{}\",\"mint\":\"{}\",\"buy_digest\":\"{}\",\"sell_digest\":\"{}\",\"buy_pre_state_digest\":\"{}\",\"buy_post_state_digest\":\"{}\",\"sell_pre_state_digest\":\"{}\",\"sell_post_state_digest\":\"{}\",\"buy_slot\":{},\"sell_slot\":{},\"buy_input_raw\":\"{}\",\"buy_output_raw\":\"{}\",\"sell_input_raw\":\"{}\",\"sell_output_raw\":\"{}\",\"buy_transfer_fee_raw\":\"{}\",\"sell_transfer_fee_raw\":\"{}\"}}}}",
+            "{},\"execution_round_trip\":{{\"origin\":\"{}\",\"mint\":\"{}\",\"buy_digest\":\"{}\",\"sell_digest\":\"{}\",\"buy_pre_state_digest\":\"{}\",\"buy_post_state_digest\":\"{}\",\"sell_pre_state_digest\":\"{}\",\"sell_post_state_digest\":\"{}\",\"buy_slot\":{},\"sell_slot\":{},\"buy_input_raw\":\"{}\",\"buy_output_raw\":\"{}\",\"sell_input_raw\":\"{}\",\"sell_output_raw\":\"{}\",\"buy_transfer_fee_raw\":\"{}\",\"sell_transfer_fee_raw\":\"{}\",\"buy_network_fees_lamports\":\"{}\",\"sell_network_fees_lamports\":\"{}\",\"buy_rent_lamports\":\"{}\",\"sell_rent_lamports\":\"{}\"}}}}",
             strategy_evidence_json.trim_end().strip_suffix('}').ok_or("strategy_evidence_json_invalid")?,
             origin_name,
             escape_evidence_json(&buy_report.mint),
@@ -386,6 +395,8 @@ impl PaperBook {
             buy_report.input_amount_raw, buy_report.output_amount_raw,
             sell_report.input_amount_raw, sell_report.output_amount_raw,
             buy_report.transfer_fee_raw, sell_report.transfer_fee_raw,
+            buy_report.network_fees_lamports, sell_report.network_fees_lamports,
+            buy_report.rent_lamports, sell_report.rent_lamports,
         );
         if !is_json_object(&evidence) {
             return Err("validated_round_trip_evidence_serialization_failed".into());
