@@ -42,6 +42,14 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
+fn safe_heartbeat_error(value: &str) -> String {
+    let code = value.split(':').next().unwrap_or("runtime_degraded");
+    let sanitized = code.chars().take(96)
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+        .collect::<String>();
+    if sanitized.is_empty() { "runtime_degraded".into() } else { sanitized }
+}
+
 
 fn json_field<'a>(object: &'a str, key: &str) -> Option<&'a str> {
     let needle = format!("\"{}\":", key);
@@ -1071,7 +1079,7 @@ fn run() -> Result<(), String> {
                     "healthy"
                 };
                 let heartbeat_error = candidate_error.as_deref().or(local_roundtrip_error.as_deref())
-                    .map(|value| value.chars().take(160).collect::<String>());
+                    .map(safe_heartbeat_error);
                 println!(
                     "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"{}\",\"cycle\":{},\"positions\":{},\"new_closed_outcomes\":{},\"directives_persisted\":{},\"entries_frozen\":{},\"strategy_paused\":{},\"reconcile_ms\":{},\"market_context_fetch_ms\":{},\"position_processing_ms\":{},\"cycle_ms\":{},\"market_context_concurrency\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
                     heartbeat_status, cycles, book.positions().len(), outcomes, directives, book.risk_state().new_entries_frozen,
@@ -1142,6 +1150,13 @@ mod candidate_queue_json_tests {
         assert!(decision.contains("\"action\":\"Watch\""));
         assert!(decision.contains("collector_strategy_input_unavailable"));
         assert!(!decision.contains("EnterPaper"));
+    }
+
+    #[test]
+    fn heartbeat_error_is_reduced_to_a_safe_code_prefix() {
+        assert_eq!(super::safe_heartbeat_error("candidate_queue_fetch: bearer secret"), "candidate_queue_fetch");
+        assert_eq!(super::safe_heartbeat_error("unsafe value with spaces"), "unsafevaluewithspaces");
+        assert_eq!(super::safe_heartbeat_error(""), "runtime_degraded");
     }
 
     #[test]
