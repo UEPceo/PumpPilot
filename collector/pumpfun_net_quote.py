@@ -31,6 +31,8 @@ def select_dynamic_fee_tier(tiers: tuple[FeeTier, ...], market_cap: int) -> FeeT
     """
     if not tiers or isinstance(market_cap, bool) or not isinstance(market_cap, int) or market_cap < 0:
         raise NetQuoteError("fee_tier_input_invalid")
+    if tiers[0].market_cap_threshold != 0:
+        raise NetQuoteError("fee_tier_zero_threshold_missing")
     previous = -1
     for tier in tiers:
         values = (tier.market_cap_threshold, tier.protocol_fee_bps,
@@ -121,10 +123,13 @@ def calculate_net_round_trip(
     Token transfer fees are supplied as exact raw token deltas from the fee config.
     Network, priority, rent and Jito costs remain separate accounting components.
     """
-    if fees.protocol_fee_bps is None or fees.creator_fee_bps is None:
+    if any(value is None for value in (fees.protocol_fee_bps, fees.creator_fee_bps,
+                                        fees.lp_fee_bps, fees.block0_fee_bps)):
         raise NetQuoteError("fee_schedule_incomplete")
     for name, value in (("protocol_fee_bps", fees.protocol_fee_bps),
-                        ("creator_fee_bps", fees.creator_fee_bps)):
+                        ("creator_fee_bps", fees.creator_fee_bps),
+                        ("lp_fee_bps", fees.lp_fee_bps),
+                        ("block0_fee_bps", fees.block0_fee_bps)):
         if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= max_fee_bps:
             raise NetQuoteError(f"{name}_invalid")
     if fees.source_slot <= 0 or fees.observed_slot < fees.source_slot:
