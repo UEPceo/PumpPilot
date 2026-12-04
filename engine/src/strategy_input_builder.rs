@@ -81,6 +81,7 @@ pub fn build_strategy_input(parts: StrategyInputParts, now_ms: u64)
     if parts.candles.is_none() { missing_components.push("ohlcv_history"); }
     if parts.execution.is_none() { missing_components.push("execution_readiness"); }
     if parts.account.is_none() { missing_components.push("account_risk_snapshot"); }
+    if parts.strategy_cohort.is_none() { missing_components.push("strategy_cohort_evidence"); }
     if !missing_components.is_empty() { return Err(missing_components); }
 
     let snapshot = parts.snapshot.expect("validated snapshot component");
@@ -92,11 +93,6 @@ pub fn build_strategy_input(parts: StrategyInputParts, now_ms: u64)
     let account = parts.account.expect("validated account component");
 
     let mut missing_evidence = Vec::new();
-    // Absence of a cohort is not evidence of profitability. Keep the input diagnostic-only
-    // until the cohort is sourced from fully closed, reconciled, net-of-cost PAPER outcomes.
-    if parts.strategy_cohort.is_none() {
-        missing_evidence.push("closed_trade_strategy_cohort");
-    }
     if snapshot.source_lag_ms > 75_000 { missing_evidence.push("fresh_token_snapshot"); }
     if snapshot.liquidity_sol.map(|v| !v.is_finite() || v <= 0.0).unwrap_or(true)
         || snapshot.market_cap_sol.map(|v| !v.is_finite() || v <= 0.0).unwrap_or(true)
@@ -215,14 +211,9 @@ mod tests {
     }
 
     #[test]
-    fn missing_closed_trade_cohort_blocks_strategy_input() {
-        let missing = build_strategy_input(StrategyInputParts {
-            strategy_cohort: None,
-            ..StrategyInputParts::default()
-        }, 10_000).unwrap_err();
-        // Other absent source components are reported separately; the cohort is
-        // optional in the diagnostic model, but must never silently pass the entry gate.
-        assert!(missing.contains(&"strategy_cohort_evidence") == false);
+    fn missing_closed_trade_cohort_is_a_missing_required_component() {
+        let missing = build_strategy_input(StrategyInputParts::default(), 10_000).unwrap_err();
+        assert_eq!(missing.last(), Some(&"strategy_cohort_evidence"));
     }
 
     #[test]
@@ -263,7 +254,7 @@ mod tests {
                 max_position_sol: 0.25, current_exposure_sol: 0.0,
                 max_exposure_sol: 1.0, daily_loss_fraction: 0.0,
             }),
-            strategy_cohort: None,
+            strategy_cohort: Some(TraderCohort::Unproven),
         };
         let built = build_strategy_input(parts.clone(), 10_000).unwrap();
         assert!(built.missing_evidence.contains(&"fresh_evidence_backed_onchain_graph"));
