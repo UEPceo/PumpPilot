@@ -345,10 +345,14 @@ fn process_candidate_preselection(
                                     + quote.buy_rent_fee_lamports.unwrap_or(0) as u128;
                                 let fee_fraction = buy_fees as f64 / quote.buy_input_raw as f64;
                                 let slippage_fraction = quote.buy_price_impact_pct.abs() / 100.0 + 0.005;
+                                let quote_size_sol = quote.buy_input_raw as f64 / 1_000_000_000.0;
+                                let fill_fraction = (quote_size_sol / decision.estimated_position_sol).clamp(0.0, 1.0);
                                 if entry_price.is_finite() && entry_price > 0.0
                                     && fee_fraction.is_finite() && (0.0..=0.10).contains(&fee_fraction)
                                     && slippage_fraction.is_finite()
-                                    && (0.0..=0.25).contains(&slippage_fraction) {
+                                    && (0.0..=0.25).contains(&slippage_fraction)
+                                    && fill_fraction.is_finite() && (0.0..=1.0).contains(&fill_fraction)
+                                    && fill_fraction > 0.0 {
                                     let idempotency_key = format!("paper-jupiter-{}-{}", mint, quote.quote_id);
                                     let request = PaperOpenRequest {
                                         idempotency_key,
@@ -357,7 +361,7 @@ fn process_candidate_preselection(
                                         entry_quote_price: entry_price,
                                         quote_age_ms: quote.age_ms,
                                         quote_fresh: true,
-                                        fill_fraction: 1.0,
+                                        fill_fraction,
                                         fee_fraction,
                                         slippage_fraction,
                                     };
