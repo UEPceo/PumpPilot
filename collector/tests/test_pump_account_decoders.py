@@ -37,7 +37,7 @@ class PumpAccountDecoderTests(unittest.TestCase):
         with self.assertRaisesRegex(AccountDecodeError, "discriminator"):
             decode_pump_fee_config(b"0" * len(valid), actual_owner="x", expected_owner="x")
         malformed = (PUMP_FEE_CONFIG_DISC + b"\x01" + pk(7) + u(1) * 3
-                     + u(65, 4))
+                     + u(65, 4) + bytes(40 * 65 + 4 + 24))
         with self.assertRaisesRegex(AccountDecodeError, "exceeds_limit"):
             decode_pump_fee_config(malformed, actual_owner="x", expected_owner="x")
 
@@ -58,17 +58,17 @@ class PumpAccountDecoderTests(unittest.TestCase):
         body[:8] = PUMPSWAP_GLOBAL_CONFIG_DISC
         body[40:48] = u(20)
         body[48:56] = u(5)
-        body[321:329] = u(30)
-        body[689:697] = u(0)
+        body[313:321] = u(30)
+        body[899:907] = u(0)
         result = decode_pumpswap_global_config(bytes(body), actual_owner=PUMPSWAP_PROGRAM_ID)
         self.assertEqual((result.lp_fee_basis_points, result.protocol_fee_basis_points,
                           result.coin_creator_fee_basis_points), (20, 5, 30))
 
     def test_token2022_transfer_fee_epoch_selection_and_rounding(self):
-        data = bytearray(83 + 4 + 108)
-        data[82] = 1
-        data[83:85] = u(1, 2)
-        data[85:87] = u(108, 2)
+        data = bytearray(166 + 4 + 108)
+        data[165] = 1
+        data[166:168] = u(1, 2)
+        data[168:170] = u(108, 2)
         # 64 authority bytes + withheld amount, then older and newer fee structs.
         data[166 + 4 + 80:166 + 4 + 98] = u(10) + u(100) + u(100, 2)
         data[166 + 4 + 98:166 + 4 + 116] = u(20) + u(50) + u(250, 2)
@@ -81,10 +81,10 @@ class PumpAccountDecoderTests(unittest.TestCase):
     def test_token2022_missing_or_malformed_extension_fails_closed(self):
         with self.assertRaisesRegex(AccountDecodeError, "missing"):
             decode_token2022_transfer_fee_config(bytes(166), actual_owner=TOKEN_2022_PROGRAM_ID)
-        malformed = bytearray(83 + 4 + 10)
-        malformed[82] = 1
-        malformed[83:85] = u(1, 2)
-        malformed[85:87] = u(108, 2)
+        malformed = bytearray(166 + 4 + 10)
+        malformed[165] = 1
+        malformed[166:168] = u(1, 2)
+        malformed[168:170] = u(108, 2)
         with self.assertRaisesRegex(AccountDecodeError, "length_invalid"):
             decode_token2022_transfer_fee_config(bytes(malformed), actual_owner=TOKEN_2022_PROGRAM_ID)
 
