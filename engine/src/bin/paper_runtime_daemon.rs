@@ -295,7 +295,7 @@ fn process_local_validator_roundtrips(
 
 fn process_candidate_preselection(
     client: &PaperLedgerClient, account_id: &str, runtime: &AdaptiveNetEdgeRuntime,
-) -> Result<usize, String> {
+) -> Result<(usize, Option<String>), String> {
     let candidate_batch_size: usize = env::var("PAPER_CANDIDATE_BATCH_SIZE")
         .unwrap_or_else(|_| "20".into()).parse()
         .map_err(|_| "invalid_candidate_batch_size")?;
@@ -313,7 +313,10 @@ fn process_candidate_preselection(
         .map_err(|_| "invalid_paper_quote_size_lamports")?;
     if quote_size_lamports == 0 { return Err("paper_quote_size_must_be_positive".into()); }
     let mut persisted = 0usize;
+    let mut first_error: Option<String> = None;
     for object in candidates {
+        let mint_hint = json_field(object, "mint").unwrap_or("unknown");
+        let candidate_result = (|| -> Result<(), String> {
         let mint = json_field(object, "mint").ok_or("candidate_missing_mint")?;
         let state = json_field(object, "state").ok_or("candidate_missing_state")?;
         let score = json_field(object, "preselection_score").ok_or("candidate_missing_score")?
@@ -533,9 +536,22 @@ fn process_candidate_preselection(
         client.record_candidate_strategy_decision(
             account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
         ).map_err(|e| format!("candidate_decision_persist:{e}"))?;
-        persisted += 1;
+        Ok(())
+        })();
+        match candidate_result {
+            Ok(()) => persisted += 1,
+            Err(error) => {
+                eprintln!(
+                    "paper_runtime_candidate_persist_failed mint={} error={}",
+                    &mint_hint[..mint_hint.len().min(10)], error,
+                );
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
     }
-    Ok(persisted)
+    Ok((persisted, first_error))
 }
 
 fn unhealthy_context() -> MarketContextSnapshot {
@@ -1044,7 +1060,7 @@ fn run() -> Result<(), String> {
 
         let (candidate_observations, candidate_error) =
             match process_candidate_preselection(&client, &account_id, &runtime) {
-                Ok(count) => (count, None),
+                Ok((count, error)) => (count, error),
                 Err(error) => {
                     // Candidate ingestion is advisory only. Existing positions continue to be
                     // managed, but an unavailable queue can never be treated as entry evidence.
