@@ -138,6 +138,21 @@ function safeJson(value) {
   ));
 }
 
+export function assertUnsignedSimulationResult(result) {
+  const value = result?.value;
+  const slot = result?.context?.slot;
+  if (!value || value.err !== null) throw new Error("devnet_unsigned_simulation_failed");
+  if (!Number.isSafeInteger(slot) || slot < 1) throw new Error("devnet_unsigned_simulation_slot_missing");
+  if (!Number.isSafeInteger(value.unitsConsumed) || value.unitsConsumed < 1) {
+    throw new Error("devnet_unsigned_simulation_units_missing");
+  }
+  return { slot, unitsConsumed: value.unitsConsumed };
+}
+
+export function assertSimulationSlotAgreement(a, b) {
+  if (Math.abs(a.slot - b.slot) > 32) throw new Error("devnet_simulation_slot_spread_too_large");
+}
+
 /**
  * Builds an unsigned exact-input WSOL buy plan only.
  * Pool pair, mint program, vault mint/authority, liquidity and two-RPC state are checked.
@@ -289,8 +304,22 @@ export async function planDevnetSwap({
     throw new Error("devnet_unsigned_transaction_size_invalid");
   }
 
+  const [blockhashValid, simulationA, simulationB] = await Promise.all([
+    rpcCall(rpcB, "isBlockhashValid", [lifetime.value.blockhash, { commitment: "confirmed" }]),
+    rpcCall(rpcA, "simulateTransaction", [unsignedTransaction, {
+      encoding: "base64", commitment: "confirmed", sigVerify: false, replaceRecentBlockhash: false,
+    }]),
+    rpcCall(rpcB, "simulateTransaction", [unsignedTransaction, {
+      encoding: "base64", commitment: "confirmed", sigVerify: false, replaceRecentBlockhash: false,
+    }]),
+  ]);
+  if (blockhashValid?.value !== true) throw new Error("devnet_blockhash_not_valid_on_second_rpc");
+  const simA = assertUnsignedSimulationResult(simulationA);
+  const simB = assertUnsignedSimulationResult(simulationB);
+  assertSimulationSlotAgreement(simA, simB);
+
   return {
-    status: "unsigned_plan_only",
+    status: "unsigned_dual_rpc_simulated_plan",
     cluster: "devnet",
     deployment: {
       program_id: WhirlpoolDeployment.devnet.programId,
@@ -317,9 +346,12 @@ export async function planDevnetSwap({
     instruction_count: instructions.length,
     unsigned_transaction_base64: unsignedTransaction,
     unsigned_transaction_bytes: decodedSize,
+    simulation_a: simA,
+    simulation_b: simB,
+    simulation_signature_verification: false,
     quote: safeJson(quote),
     signed: false,
-    simulated: false,
+    simulated: true,
     broadcast: false,
     execution_ready: false,
     paper_fill_created: false,
