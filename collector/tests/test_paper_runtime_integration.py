@@ -433,6 +433,9 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_authenticated_entry_snapshot_exit_and_idempotent_retry(self):
         entry_path = "/internal/v1/paper/entry"
         payload = self.entry_body()
+        # Persist a stable learner segment on entry; the closed trade must be
+        # materialized as a reconciled, net-of-cost outcome after the final fill.
+        payload["evidence"]["adaptive_edge"] = {"regime": 2, "setup": 7}
         response, _, raw = await self.post_signed_json(entry_path, payload)
         self.assertEqual(response.status, 200)
         result = await response.json()
@@ -504,6 +507,20 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         final_state = await final_snapshot.json()
         self.assertEqual(final_state["open_position_count"], 0)
         self.assertEqual(final_state["closed_position_count"], 1)
+
+        # The learner must consume the ledger-derived closed outcome, not a
+        # client-supplied label or an open/partial position.
+        history_path = f"/internal/v1/paper/accounts/{self.account_id}/edge-history?offset=0&limit=10"
+        history = await self.client.get(
+            history_path, headers=self.signed_headers("GET", history_path.split("?")[0])
+        )
+        self.assertEqual(history.status, 200)
+        learned = await history.json()
+        self.assertEqual(learned["total"], 1)
+        self.assertEqual(learned["outcomes"][0]["position_id"], self.key)
+        self.assertEqual(learned["outcomes"][0]["regime"], 2)
+        self.assertEqual(learned["outcomes"][0]["setup"], 7)
+        self.assertTrue(Decimal(learned["outcomes"][0]["net_return_fraction"]).is_finite())
 
     async def test_invalid_signature_and_replayed_nonce_are_rejected(self):
         path = "/internal/v1/paper/entry"
