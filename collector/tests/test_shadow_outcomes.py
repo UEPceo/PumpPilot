@@ -68,6 +68,7 @@ class ShadowOutcomeTests(unittest.TestCase):
         self.assertEqual(label["entry_candle_opened_at"], self.start)
         self.assertEqual(label["exit_candle_opened_at"], self.start + timedelta(seconds=300))
         self.assertEqual(label["sample_count"], 6)
+        self.assertEqual(label["exit_price_usd"], "1.15")
         self.assertEqual(label["label_source"], "geckoterminal_1m_ohlcv_same_pair_path")
         self.assertGreater(float(label["max_favorable_excursion_fraction"]), 0)
         self.assertLess(float(label["max_adverse_excursion_fraction"]), 0)
