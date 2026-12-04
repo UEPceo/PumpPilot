@@ -520,10 +520,7 @@ fn process_candidate_preselection(
             candidate_readiness_evidence, adapter_status, source_envelope, pumpfun_pumpswap_quote
         );
         let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote, decision_json, quote_assessment_json);
-        let fingerprint_hash = fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
-            (hash ^ byte as u64).wrapping_mul(0x100000001b3)
-        });
-        let observation_id = format!("preselect-{:016x}", fingerprint_hash);
+        let observation_id = candidate_observation_id_from_fingerprint(&fingerprint);
         // Candidate observations preserve the learner's actual decision and whether a
         // quote-only simulated entry was durably recorded. No live authorization is emitted.
         let evidence_json = format!(
@@ -1122,6 +1119,11 @@ fn run() -> Result<(), String> {
     }
 }
 
+fn candidate_observation_id_from_fingerprint(fingerprint: &str) -> String {
+    candidate_observation_id_from_fingerprint(&fingerprint)
+}
+
+
 fn preselection_observation_id(
     mint: &str, state: &str, score: u8, flow: u32, buyers: u32, sellers: u32,
     candles: u32, market_age_ms: Option<u64>, last_seen_ms: u64,
@@ -1226,10 +1228,10 @@ mod candidate_queue_json_tests {
     fn candidate_observation_id_changes_when_jupiter_quote_assessment_changes() {
         let first = "mint|watch|20|2|1|1|5|Some(1000)|123|ready|[]|null|watch_decision|quote_id_1_age_10";
         let refreshed = "mint|watch|20|2|1|1|5|Some(1000)|123|ready|[]|null|watch_decision|quote_id_2_age_12";
-        let hash = |value: &str| value.bytes().fold(0xcbf29ce484222325u64, |h, byte| {
-            (h ^ byte as u64).wrapping_mul(0x100000001b3)
-        });
-        assert_ne!(hash(first), hash(refreshed));
+        assert_ne!(
+            super::candidate_observation_id_from_fingerprint(first),
+            super::candidate_observation_id_from_fingerprint(refreshed),
+        );
     }
 
     #[test]
