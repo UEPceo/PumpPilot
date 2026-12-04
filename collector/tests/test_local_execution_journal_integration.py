@@ -6,8 +6,8 @@ import asyncpg
 
 from collector import migrate
 from collector.local_execution_journal import (
-    LocalExecutionJournalConflict, append_event, load_recoverable_executions,
-    reserve_execution, transition_execution,
+    LocalExecutionJournalConflict, abandon_prebroadcast_execution, append_event,
+    load_recoverable_executions, reserve_execution, transition_execution,
 )
 
 DATABASE_URL = os.getenv("DATABASE_URL")
@@ -104,6 +104,14 @@ class LocalExecutionJournalIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["status"], "planned")
             self.assertEqual(rows[0]["recovery_action"], "safe_to_abandon_without_rpc")
+
+    async def test_prebroadcast_attempt_can_be_abandoned_but_broadcast_attempt_cannot(self):
+        async with self.pool.acquire() as conn:
+            await reserve_execution(conn, self.request)
+            status = await abandon_prebroadcast_execution(conn, self.execution_id, "planned")
+            self.assertEqual(status, "failed")
+            with self.assertRaisesRegex(ValueError, "prebroadcast_state_required"):
+                await abandon_prebroadcast_execution(conn, self.execution_id, "broadcast_attempted")
 
 
 if __name__ == "__main__":
