@@ -5,10 +5,15 @@ import pytest
 from collector.pumpfun_net_quote import (
     FeeScheduleEvidence,
     FeeTier,
+    PumpFeeRates,
     NetQuoteError,
     RoundTripAmounts,
     TokenProgram,
     calculate_net_round_trip,
+    bonding_curve_fee_rates,
+    bonding_curve_market_cap_lamports,
+    pump_swap_fee_rates,
+    pump_swap_pool_market_cap_quote_raw,
     select_dynamic_fee_tier,
 )
 
@@ -140,3 +145,28 @@ def test_dynamic_fee_tier_rejects_bad_or_missing_account_schedule():
         select_dynamic_fee_tier((FeeTier(10, 1, 1, 1), FeeTier(10, 2, 2, 2)), 100)
     with pytest.raises(NetQuoteError, match="fee_tier_rate_invalid"):
         select_dynamic_fee_tier((FeeTier(0, 10_001, 0, 0),), 100)
+
+
+def test_pump_market_cap_formulas_use_integer_raw_units():
+    assert bonding_curve_market_cap_lamports(1_000_000_000, 20_000_000_000, 500_000_000) == 40_000_000_000
+    assert pump_swap_pool_market_cap_quote_raw(1_000_000_000, 30_000_000, 750_000_000) == 40_000_000
+    with pytest.raises(NetQuoteError, match="curve_virtual_token_reserves_zero"):
+        bonding_curve_market_cap_lamports(1, 1, 0)
+    with pytest.raises(NetQuoteError, match="pool_base_reserves_zero"):
+        pump_swap_pool_market_cap_quote_raw(1, 1, 0)
+
+
+def test_bonding_curve_fee_rates_use_dynamic_config_or_global_fallback():
+    tiers = (FeeTier(0, 95, 30, 0), FeeTier(100, 5, 95, 20))
+    assert bonding_curve_fee_rates(100, 50, tiers, 100) == PumpFeeRates(5, 95, 20)
+    assert bonding_curve_fee_rates(100, 50, None, 100) == PumpFeeRates(100, 50, 0)
+
+
+def test_pumpswap_canonical_uses_tiers_and_noncanonical_uses_flat_schedule():
+    tiers = (FeeTier(0, 5, 30, 20), FeeTier(100, 5, 95, 20))
+    flat = PumpFeeRates(50, 10, 200)
+    assert pump_swap_fee_rates(5, 30, 20, tiers, flat, True, 100) == PumpFeeRates(5, 95, 20)
+    assert pump_swap_fee_rates(5, 30, 20, tiers, flat, False, 100) == flat
+    with pytest.raises(NetQuoteError, match="noncanonical_pool_flat_fees_missing"):
+        pump_swap_fee_rates(5, 30, 20, tiers, None, False, 100)
+    assert pump_swap_fee_rates(5, 30, 20, None, None, False, 100) == PumpFeeRates(5, 30, 20)
