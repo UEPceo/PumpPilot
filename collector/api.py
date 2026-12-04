@@ -2439,9 +2439,17 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                FROM collector_holder_sample_observations
                WHERE mint=$1 ORDER BY observed_at DESC LIMIT 2""", mint,
         )
+        raw_account_id = request.query.get("account_id", "")
+        try:
+            requested_account_id = uuid.UUID(raw_account_id)
+        except (ValueError, TypeError, AttributeError):
+            raise web.HTTPBadRequest(text="valid account_id query parameter required")
         paper_account = await conn.fetchrow(
-            """SELECT account_id FROM paper_accounts ORDER BY created_at DESC LIMIT 1"""
+            "SELECT account_id FROM paper_accounts WHERE account_id=$1",
+            requested_account_id,
         )
+        if paper_account is None:
+            raise web.HTTPNotFound(text="paper account not found")
         route_quote = await conn.fetchrow(
             """SELECT quote_provider,observed_at,quote_size_lamports,
                       buy_out_amount_raw::text,buy_router,buy_route_labels,
