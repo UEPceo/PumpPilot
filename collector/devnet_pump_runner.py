@@ -28,9 +28,12 @@ def _account_evidence_entries(plan: dict[str, Any]) -> list[dict[str, str]]:
     evidence = plan.get("account_evidence")
     if not isinstance(evidence, dict):
         raise ValueError("devnet_pump_dual_rpc_account_evidence_missing")
-    required = {"mint", "curve_or_pool", "global_or_global_config", "fee_config"}
+    required = {"mint", "curve_or_pool", "global_or_global_config", "fee_config",
+                "user_base_token_account", "buyback_fee_recipient"}
     if plan.get("venue") == "pumpswap":
-        required |= {"base_vault", "quote_vault"}
+        required |= {"base_vault", "quote_vault", "user_quote_token_account"}
+    elif plan.get("venue") == "pump":
+        required |= {"curve_base_vault"}
     if not required.issubset(evidence):
         raise ValueError("devnet_pump_required_account_evidence_missing")
     entries = []
@@ -55,13 +58,41 @@ def _account_evidence_entries(plan: dict[str, Any]) -> list[dict[str, str]]:
             "fee_config": {fee_program},
             "base_vault": token_programs,
             "quote_vault": token_programs,
+            "curve_base_vault": token_programs,
+            "user_base_token_account": token_programs,
+            "user_quote_token_account": token_programs,
+            "buyback_fee_recipient": ({ "11111111111111111111111111111111" } if plan.get("venue") == "pump" and plan.get("quote_mint") == "So11111111111111111111111111111111111111112" else token_programs),
         }[role]
         if owner not in expected_owner:
             raise ValueError("devnet_pump_account_expected_owner_invalid")
         entries.append({"role": role, "address": address, "owner": owner, "sha256": digest})
     by_role = {item["role"]: item["address"] for item in entries}
+    by_owner = {item["role"]: item["owner"] for item in entries}
     if by_role["mint"] != plan.get("mint") or by_role["curve_or_pool"] != plan.get("curve_or_pool"):
         raise ValueError("devnet_pump_account_address_binding_mismatch")
+    from .devnet_pump_signer_guard import BUYBACK_FEE_RECIPIENTS, _ata
+    if plan.get("venue") == "pump":
+        if by_role["curve_base_vault"] != _ata(plan["curve_or_pool"], plan["mint"], by_owner["curve_base_vault"]):
+            raise ValueError("devnet_pump_curve_base_vault_binding_mismatch")
+        if by_role["user_base_token_account"] != _ata(plan["wallet"], plan["mint"], by_owner["user_base_token_account"]):
+            raise ValueError("devnet_pump_user_base_ata_binding_mismatch")
+        if plan.get("quote_mint") == "So11111111111111111111111111111111111111112":
+            if by_role["buyback_fee_recipient"] not in BUYBACK_FEE_RECIPIENTS:
+                raise ValueError("devnet_pump_buyback_recipient_not_allowed")
+        else:
+            allowed = {_ata(recipient, plan["quote_mint"], by_owner["buyback_fee_recipient"]) for recipient in BUYBACK_FEE_RECIPIENTS}
+            if by_role["buyback_fee_recipient"] not in allowed:
+                raise ValueError("devnet_pump_buyback_recipient_not_allowed")
+    else:
+        if by_role["base_vault"] != plan.get("pool_base_vault") or by_role["quote_vault"] != plan.get("pool_quote_vault"):
+            raise ValueError("devnet_pump_pool_vault_evidence_binding_mismatch")
+        if by_role["user_base_token_account"] != _ata(plan["wallet"], plan["mint"], by_owner["user_base_token_account"]):
+            raise ValueError("devnet_pump_user_base_ata_binding_mismatch")
+        if by_role["user_quote_token_account"] != _ata(plan["wallet"], plan["quote_mint"], by_owner["user_quote_token_account"]):
+            raise ValueError("devnet_pump_user_quote_ata_binding_mismatch")
+        allowed = {_ata(recipient, plan["quote_mint"], by_owner["buyback_fee_recipient"]) for recipient in BUYBACK_FEE_RECIPIENTS}
+        if by_role["buyback_fee_recipient"] not in allowed:
+            raise ValueError("devnet_pump_buyback_recipient_not_allowed")
     return entries
 
 
