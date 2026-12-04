@@ -294,20 +294,11 @@ pub fn assess_jupiter_round_trip_quote(
     }
     // This quote contract is observational. A separate, validated execution model
     // is required before any quote may authorize a PAPER fill.
-    let paper_simulation_eligible =
-        quote.age_ms <= 20_000
-        && quote.quote_only
-        && quote.indicative_only
-        && !quote.transaction_built
-        && !quote.simulated
-        && !quote.execution_ready
-        && quote.token_decimals_verified
-        && quote.token_decimals.is_some()
-        && fees_complete
-        && quote.transfer_fee_complete
-        && quote.buy_price_impact_pct.abs() <= 2.0
-        && quote.sell_price_impact_pct.abs() <= 2.0
-        && stressed_net_return_pct.is_some_and(|value| value > 0.0);
+    // A route quote, even with complete fee metadata, is not a fill model.
+    // Until a separately validated transaction-build + simulation adapter exists,
+    // do not let indicative Jupiter quotes create PAPER positions.
+    let paper_simulation_eligible = false;
+    reasons.push("validated_paper_execution_model_unavailable");
     // This quote contract is observational. A separate validated transaction model
     // remains required before an executable entry may be authorized.
     let entry_eligible = false;
@@ -1029,7 +1020,7 @@ mod tests {
     }
 
     #[test]
-    fn complete_quote_only_evidence_can_support_paper_simulation_but_not_live_entry() {
+    fn complete_quote_only_evidence_remains_observational_until_execution_model_exists() {
         let body = r#"{"quote_id":8,"mint":"So11111111111111111111111111111111111111112",
             "age_ms":1000,"quote_size_lamports":"100000000",
             "buy":{"in_amount":"100000000","out_amount":"2000000000","router":"jupiter",
@@ -1044,8 +1035,9 @@ mod tests {
             "token_decimals":9,"token_decimals_verified":true}"#;
         let quote = parse_jupiter_round_trip_quote(body).unwrap();
         let assessment = assess_jupiter_round_trip_quote(&quote).unwrap();
-        assert!(assessment.paper_simulation_eligible);
+        assert!(!assessment.paper_simulation_eligible);
         assert!(!assessment.entry_eligible);
+        assert!(assessment.reasons.contains(&"validated_paper_execution_model_unavailable"));
     }
 
     #[test]
