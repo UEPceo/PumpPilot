@@ -1050,7 +1050,7 @@ fn run() -> Result<(), String> {
                 Ok(count) => {
                     if count > 0 {
                         println!(
-                            "{{\\"service\\":\\"pumppilot-paper-runtime\\",\\"event\\":\\"local_validator_roundtrips_imported\\",\\"count\\":{},\\"origin\\":\\"localnet_finalized_reconciled\\"}}",
+                            "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"local_validator_roundtrips_imported\",\"count\":{},\"origin\":\"localnet_finalized_reconciled\"}}",
                             count
                         );
                     }
