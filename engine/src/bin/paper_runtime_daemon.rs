@@ -1140,6 +1140,7 @@ fn preselection_observation_id(
         readiness_evidence, missing_evidence, pumpfun_curve_quote, pumpfun_pumpswap_quote,
     );
     candidate_observation_id_from_fingerprint(&fingerprint)
+}
 
 
 fn main() -> ExitCode {
