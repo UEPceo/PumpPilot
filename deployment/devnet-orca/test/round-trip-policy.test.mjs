@@ -4,6 +4,7 @@ import {
   validateRoundTripBuyAmount,
   exactSellAmountFromBuy,
   assertSellReconciled,
+  assertHttpsApiUrl,
 } from "../src/round-trip-policy.mjs";
 
 test("round-trip buy size is positive and capped at 0.005 SOL", () => {
@@ -36,4 +37,12 @@ test("round-trip is complete only after reconciled sell with no PAPER or LIVE si
   assert.equal(assertSellReconciled(result), 990000n);
   assert.throws(() => assertSellReconciled({ ...result, paper_fill_created: true }),
     /devnet_orca_sell_not_reconciled/);
+});
+
+test("round-trip HMAC secret is only sent to a valid HTTPS API origin", () => {
+  assert.equal(assertHttpsApiUrl("https://pumpilot.example").protocol, "https:");
+  assert.throws(() => assertHttpsApiUrl("http://pumpilot.example"), /devnet_api_https_url_required/);
+  assert.throws(() => assertHttpsApiUrl("https://user:pass@pumpilot.example"),
+    /devnet_api_https_url_required/);
+  assert.throws(() => assertHttpsApiUrl("not a url"), /devnet_api_url_invalid/);
 });
