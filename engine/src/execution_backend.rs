@@ -1,0 +1,315 @@
+//! Typed execution-backend boundary shared by PAPER, local-validator and Devnet.
+//!
+//! The trait intentionally has no signing or broadcast method. A quote provider
+//! cannot implement a validated fill: callers must obtain a built transaction,
+//! a successful cluster-bound simulation and exact account-delta reconciliation.
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionCluster {
+    DeterministicFixture,
+    LocalValidator,
+    Devnet,
+    MainnetBeta,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionLeg {
+    Buy,
+    Sell,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutionIntent {
+    pub leg: ExecutionLeg,
+    pub cluster: ExecutionCluster,
+    pub mint: String,
+    pub owner: String,
+    pub input_amount_raw: u128,
+    pub minimum_output_raw: u128,
+    pub expected_program_ids: Vec<String>,
+    pub recent_state_slot: u64,
+    pub expiry_slot: u64,
+    pub idempotency_key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuiltTransaction {
+    pub cluster: ExecutionCluster,
+    pub message_digest: String,
+    pub serialized_transaction: Vec<u8>,
+    pub required_signers: Vec<String>,
+    pub invoked_program_ids: Vec<String>,
+    pub last_valid_block_height: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimulationReceipt {
+    pub cluster: ExecutionCluster,
+    pub message_digest: String,
+    pub simulation_slot: u64,
+    pub succeeded: bool,
+    pub exact_account_deltas_verified: bool,
+    pub input_amount_raw: u128,
+    pub output_amount_raw: u128,
+    pub network_fee_lamports: u64,
+    pub priority_fee_lamports: u64,
+    pub rent_lamports: u64,
+    pub transfer_fee_raw: u128,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReconciliationReceipt {
+    pub cluster: ExecutionCluster,
+    pub message_digest: String,
+    pub finalized: bool,
+    pub idempotency_key: String,
+    pub input_debit_raw: u128,
+    pub output_credit_raw: u128,
+    pub network_fee_lamports: u64,
+    pub priority_fee_lamports: u64,
+    pub rent_lamports: u64,
+    pub transfer_fee_raw: u128,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BackendError {
+    InvalidIntent,
+    UnsupportedCluster,
+    TransactionNotBuilt,
+    DigestMismatch,
+    SimulationFailed,
+    AccountDeltaUnverified,
+    StaleSimulation,
+    ReconciliationNotFinal,
+    ReconciliationMismatch,
+    DuplicateIdempotencyKey,
+    BackendUnavailable,
+}
+
+impl fmt::Display for BackendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for BackendError {}
+
+impl ExecutionIntent {
+    pub fn validate(&self) -> Result<(), BackendError> {
+        if self.mint.len() < 32 || self.mint.len() > 44
+            || self.owner.len() < 32 || self.owner.len() > 44
+            || self.input_amount_raw == 0 || self.minimum_output_raw == 0
+            || self.expected_program_ids.is_empty()
+            || self.expected_program_ids.iter().any(|id| id.len() < 32 || id.len() > 44
+                || !id.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l')))
+            || !self.mint.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l'))
+            || !self.owner.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l'))
+            || self.recent_state_slot == 0 || self.expiry_slot < self.recent_state_slot
+            || self.idempotency_key.trim().is_empty() {
+            return Err(BackendError::InvalidIntent);
+        }
+        if self.cluster == ExecutionCluster::MainnetBeta {
+            // Mainnet has no implementation in this contract. Do not silently
+            // route it through a local or Devnet adapter.
+            return Err(BackendError::UnsupportedCluster);
+        }
+        Ok(())
+    }
+}
+
+impl BuiltTransaction {
+    pub fn validate_for(&self, intent: &ExecutionIntent) -> Result<(), BackendError> {
+        if self.cluster != intent.cluster || self.serialized_transaction.is_empty()
+            || self.message_digest.len() != 64
+            || !self.message_digest.bytes().all(|b| b.is_ascii_hexdigit())
+            || self.required_signers.is_empty() || self.invoked_program_ids.is_empty()
+            || self.last_valid_block_height == 0 {
+            return Err(BackendError::TransactionNotBuilt);
+        }
+        if !self.required_signers.iter().any(|signer| signer == &intent.owner)
+            || self.invoked_program_ids.iter().any(|program| !intent.expected_program_ids.contains(program))
+            || intent.expected_program_ids.iter().any(|program| !self.invoked_program_ids.contains(program)) {
+            return Err(BackendError::InvalidIntent);
+        }
+        Ok(())
+    }
+}
+
+impl SimulationReceipt {
+    pub fn validate_for(
+        &self,
+        intent: &ExecutionIntent,
+        transaction: &BuiltTransaction,
+    ) -> Result<(), BackendError> {
+        intent.validate()?;
+        transaction.validate_for(intent)?;
+        if self.cluster != intent.cluster || self.message_digest != transaction.message_digest {
+            return Err(BackendError::DigestMismatch);
+        }
+        if !self.succeeded {
+            return Err(BackendError::SimulationFailed);
+        }
+        if !self.exact_account_deltas_verified || self.input_amount_raw != intent.input_amount_raw
+            || self.output_amount_raw < intent.minimum_output_raw {
+            return Err(BackendError::AccountDeltaUnverified);
+        }
+        if self.simulation_slot < intent.recent_state_slot
+            || self.simulation_slot > intent.expiry_slot {
+            return Err(BackendError::StaleSimulation);
+        }
+        Ok(())
+    }
+}
+
+impl ReconciliationReceipt {
+    pub fn validate_against(
+        &self,
+        intent: &ExecutionIntent,
+        simulation: &SimulationReceipt,
+        transaction: &BuiltTransaction,
+    ) -> Result<(), BackendError> {
+        intent.validate()?;
+        transaction.validate_for(intent)?;
+        simulation.validate_for(intent, transaction)?;
+        if self.cluster != intent.cluster || self.message_digest != transaction.message_digest
+            || self.idempotency_key != intent.idempotency_key {
+            return Err(BackendError::DigestMismatch);
+        }
+        if !self.finalized {
+            return Err(BackendError::ReconciliationNotFinal);
+        }
+        if self.input_debit_raw != simulation.input_amount_raw
+            || self.output_credit_raw != simulation.output_amount_raw
+            || self.network_fee_lamports != simulation.network_fee_lamports
+            || self.priority_fee_lamports != simulation.priority_fee_lamports
+            || self.rent_lamports != simulation.rent_lamports
+            || self.transfer_fee_raw != simulation.transfer_fee_raw {
+            return Err(BackendError::ReconciliationMismatch);
+        }
+        Ok(())
+    }
+}
+
+/// Backends implement construction, simulation and read-only reconciliation.
+/// Broadcasting is deliberately a separate, not-yet-implemented capability.
+pub trait ExecutionBackend: Send + Sync {
+    fn cluster(&self) -> ExecutionCluster;
+    fn build(&self, intent: &ExecutionIntent) -> Result<BuiltTransaction, BackendError>;
+    fn simulate(
+        &self,
+        intent: &ExecutionIntent,
+        transaction: &BuiltTransaction,
+    ) -> Result<SimulationReceipt, BackendError>;
+    fn reconcile(
+        &self,
+        intent: &ExecutionIntent,
+        transaction: &BuiltTransaction,
+    ) -> Result<ReconciliationReceipt, BackendError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn intent() -> ExecutionIntent {
+        ExecutionIntent {
+            leg: ExecutionLeg::Buy,
+            cluster: ExecutionCluster::LocalValidator,
+            mint: "So11111111111111111111111111111111111111112".into(),
+            owner: "11111111111111111111111111111111".into(),
+            input_amount_raw: 1_000_000,
+            minimum_output_raw: 900_000,
+            expected_program_ids: vec!["11111111111111111111111111111111".into()],
+            recent_state_slot: 10,
+            expiry_slot: 12,
+            idempotency_key: "paper-buy-test-1".into(),
+        }
+    }
+
+    fn transaction(intent: &ExecutionIntent) -> BuiltTransaction {
+        BuiltTransaction {
+            cluster: intent.cluster,
+            message_digest: "a".repeat(64),
+            serialized_transaction: vec![1, 2, 3],
+            required_signers: vec![intent.owner.clone()],
+            invoked_program_ids: intent.expected_program_ids.clone(),
+            last_valid_block_height: 100,
+        }
+    }
+
+    fn simulation(intent: &ExecutionIntent) -> SimulationReceipt {
+        SimulationReceipt {
+            cluster: intent.cluster,
+            message_digest: "a".repeat(64),
+            simulation_slot: 11,
+            succeeded: true,
+            exact_account_deltas_verified: true,
+            input_amount_raw: intent.input_amount_raw,
+            output_amount_raw: 950_000,
+            network_fee_lamports: 5_000,
+            priority_fee_lamports: 1_000,
+            rent_lamports: 0,
+            transfer_fee_raw: 10_000,
+        }
+    }
+
+    #[test]
+    fn intent_rejects_mainnet_and_invalid_amounts() {
+        let mut value = intent();
+        assert_eq!(value.validate(), Ok(()));
+        value.cluster = ExecutionCluster::MainnetBeta;
+        assert_eq!(value.validate(), Err(BackendError::UnsupportedCluster));
+        value.cluster = ExecutionCluster::LocalValidator;
+        value.input_amount_raw = 0;
+        assert_eq!(value.validate(), Err(BackendError::InvalidIntent));
+    }
+
+    #[test]
+    fn built_transaction_is_bound_to_cluster_digest_and_owner() {
+        let value = intent();
+        let mut tx = transaction(&value);
+        assert!(tx.validate_for(&value).is_ok());
+        tx.required_signers.clear();
+        assert_eq!(tx.validate_for(&value), Err(BackendError::TransactionNotBuilt));
+        let mut tx = transaction(&value);
+        tx.invoked_program_ids = vec!["So11111111111111111111111111111111111111112".into()];
+        assert_eq!(tx.validate_for(&value), Err(BackendError::InvalidIntent));
+    }
+
+    #[test]
+    fn simulation_requires_exact_intent_and_fresh_slot() {
+        let value = intent();
+        let tx = transaction(&value);
+        let receipt = simulation(&value);
+        assert!(receipt.validate_for(&value, &tx).is_ok());
+        let mut stale = receipt.clone();
+        stale.simulation_slot = 13;
+        assert_eq!(stale.validate_for(&value, &tx), Err(BackendError::StaleSimulation));
+        let mut quote_only = receipt;
+        quote_only.exact_account_deltas_verified = false;
+        assert_eq!(quote_only.validate_for(&value, &tx), Err(BackendError::AccountDeltaUnverified));
+    }
+
+    #[test]
+    fn reconciliation_must_match_finalized_simulation_and_idempotency_key() {
+        let value = intent();
+        let tx = transaction(&value);
+        let sim = simulation(&value);
+        let receipt = ReconciliationReceipt {
+            cluster: value.cluster,
+            message_digest: tx.message_digest.clone(),
+            finalized: true,
+            idempotency_key: value.idempotency_key.clone(),
+            input_debit_raw: sim.input_amount_raw,
+            output_credit_raw: sim.output_amount_raw,
+            network_fee_lamports: sim.network_fee_lamports,
+            priority_fee_lamports: sim.priority_fee_lamports,
+            rent_lamports: sim.rent_lamports,
+            transfer_fee_raw: sim.transfer_fee_raw,
+        };
+        assert!(receipt.validate_against(&value, &sim, &tx).is_ok());
+        let mut wrong = receipt;
+        wrong.output_credit_raw -= 1;
+        assert_eq!(wrong.validate_against(&value, &sim, &tx), Err(BackendError::ReconciliationMismatch));
+    }
+}

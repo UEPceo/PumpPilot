@@ -20,6 +20,8 @@ pub struct ExecutionEvidenceReport {
     pub origin: SimulationOrigin,
     pub leg: ExecutionLeg,
     pub mint: String,
+    pub quote_mint: String,
+    pub quote_decimals: u8,
     pub transaction_digest: String,
     pub pre_state_digest: String,
     pub post_state_digest: String,
@@ -36,7 +38,13 @@ pub struct ExecutionEvidenceReport {
     pub network_fees_lamports: u64,
     pub priority_fees_lamports: u64,
     pub rent_lamports: u64,
-    pub transfer_fees_lamports: u64,
+    pub jito_tip_lamports: u64,
+    pub protocol_fees_lamports: u64,
+    pub creator_fees_lamports: u64,
+    pub lp_fees_lamports: u64,
+    pub block0_fees_lamports: u64,
+    /// Token-2022 transfer fee in the token's raw units, not lamports.
+    pub transfer_fee_raw: u128,
     pub quote_age_ms: u64,
     pub max_quote_age_ms: u64,
 }
@@ -65,6 +73,10 @@ pub enum EvidenceError {
     AccountDeltaNotVerified,
     ZeroAmount,
     TokenProgramUnverified,
+    InvalidTokenDecimals,
+    TransferFeeExceedsAmount,
+    UnsupportedOrigin,
+    UnsupportedQuoteAsset,
     QuoteStale,
     FeeOverflow,
 }
@@ -80,8 +92,13 @@ impl ExecutionEvidenceReport {
     /// Validate one execution leg. A route quote by itself is never sufficient.
     pub fn validate(self) -> Result<ValidatedExecutionEvidence, EvidenceError> {
         if self.mint.len() < 32 || self.mint.len() > 44
-            || !self.mint.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            || !self.mint.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l')) {
             return Err(EvidenceError::InvalidMint);
+        }
+        if self.quote_mint.len() < 32 || self.quote_mint.len() > 44
+            || !self.quote_mint.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l'))
+            || self.quote_decimals > 18 {
+            return Err(EvidenceError::UnsupportedQuoteAsset);
         }
         if self.transaction_digest.len() != 64
             || !self.transaction_digest.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -105,12 +122,24 @@ impl ExecutionEvidenceReport {
             return Err(EvidenceError::ZeroAmount);
         }
         if !self.token_program_verified { return Err(EvidenceError::TokenProgramUnverified); }
+        if self.token_decimals > 18 { return Err(EvidenceError::InvalidTokenDecimals); }
+        let token_amount = match self.leg {
+            ExecutionLeg::Buy => self.output_amount_raw,
+            ExecutionLeg::Sell => self.input_amount_raw,
+        };
+        if self.transfer_fee_raw >= token_amount {
+            return Err(EvidenceError::TransferFeeExceedsAmount);
+        }
         if self.max_quote_age_ms == 0 || self.quote_age_ms > self.max_quote_age_ms {
             return Err(EvidenceError::QuoteStale);
         }
         self.network_fees_lamports.checked_add(self.priority_fees_lamports)
             .and_then(|v| v.checked_add(self.rent_lamports))
-            .and_then(|v| v.checked_add(self.transfer_fees_lamports))
+            .and_then(|v| v.checked_add(self.jito_tip_lamports))
+            .and_then(|v| v.checked_add(self.protocol_fees_lamports))
+            .and_then(|v| v.checked_add(self.creator_fees_lamports))
+            .and_then(|v| v.checked_add(self.lp_fees_lamports))
+            .and_then(|v| v.checked_add(self.block0_fees_lamports))
             .ok_or(EvidenceError::FeeOverflow)?;
         Ok(ValidatedExecutionEvidence { report: self })
     }
@@ -124,18 +153,76 @@ pub struct ValidatedRoundTrip {
     sell: ValidatedExecutionEvidence,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaperRoundTripAmounts {
+    pub buy_input_sol: f64,
+    pub buy_fees_sol: f64,
+    pub bought_token_quantity: f64,
+    pub sell_proceeds_sol: f64,
+    pub sell_fees_sol: f64,
+    pub sold_token_quantity: f64,
+    pub net_pnl_sol: f64,
+}
+
 impl ValidatedRoundTrip {
+    /// Convert validated raw deltas to PAPER units. Token transfer fees remain in
+    /// token raw units and are not incorrectly added to lamport-denominated costs.
+    pub fn paper_amounts(&self) -> Result<PaperRoundTripAmounts, EvidenceError> {
+        fn lamport_fees(report: &ExecutionEvidenceReport) -> Result<u64, EvidenceError> {
+            report.network_fees_lamports.checked_add(report.priority_fees_lamports)
+                .and_then(|v| v.checked_add(report.rent_lamports))
+                .and_then(|v| v.checked_add(report.jito_tip_lamports))
+                .and_then(|v| v.checked_add(report.protocol_fees_lamports))
+                .and_then(|v| v.checked_add(report.creator_fees_lamports))
+                .and_then(|v| v.checked_add(report.lp_fees_lamports))
+                .and_then(|v| v.checked_add(report.block0_fees_lamports))
+                .ok_or(EvidenceError::FeeOverflow)
+        }
+        let buy = self.buy.report();
+        let sell = self.sell.report();
+        const WSOL_MINT: &str = "So11111111111111111111111111111111111111112";
+        if buy.quote_mint != WSOL_MINT || sell.quote_mint != WSOL_MINT
+            || buy.quote_decimals != 9 || sell.quote_decimals != 9 {
+            return Err(EvidenceError::UnsupportedQuoteAsset);
+        }
+        let token_scale = 10_f64.powi(buy.token_decimals as i32);
+        let buy_input_sol = buy.input_amount_raw as f64 / 1_000_000_000.0;
+        let buy_fees_sol = lamport_fees(buy)? as f64 / 1_000_000_000.0;
+        let bought_token_quantity = buy.output_amount_raw as f64 / token_scale;
+        let sell_proceeds_sol = sell.output_amount_raw as f64 / 1_000_000_000.0;
+        let sell_fees_sol = lamport_fees(sell)? as f64 / 1_000_000_000.0;
+        let sold_token_quantity = sell.input_amount_raw as f64 / token_scale;
+        let net_pnl_sol = sell_proceeds_sol - sell_fees_sol - buy_input_sol - buy_fees_sol;
+        let values = [buy_input_sol, buy_fees_sol, bought_token_quantity,
+                      sell_proceeds_sol, sell_fees_sol, sold_token_quantity, net_pnl_sol];
+        if values.iter().any(|value| !value.is_finite())
+            || buy_input_sol <= 0.0 || bought_token_quantity <= 0.0
+            || sell_proceeds_sol <= 0.0 || sold_token_quantity <= 0.0 {
+            return Err(EvidenceError::ZeroAmount);
+        }
+        Ok(PaperRoundTripAmounts {
+            buy_input_sol, buy_fees_sol, bought_token_quantity,
+            sell_proceeds_sol, sell_fees_sol, sold_token_quantity, net_pnl_sol,
+        })
+    }
+
     pub fn validate(
         buy: ValidatedExecutionEvidence,
         sell: ValidatedExecutionEvidence,
     ) -> Result<Self, EvidenceError> {
         if buy.leg() != ExecutionLeg::Buy || sell.leg() != ExecutionLeg::Sell
             || buy.report.mint != sell.report.mint
-            || sell.input_amount_raw() != buy.output_amount_raw() {
+            || sell.input_amount_raw() != buy.output_amount_raw()
+            || buy.report.token_decimals != sell.report.token_decimals
+            || buy.report.quote_mint != sell.report.quote_mint
+            || buy.report.quote_decimals != sell.report.quote_decimals {
             return Err(EvidenceError::AccountDeltaNotVerified);
         }
         if buy.report.origin != sell.report.origin {
             return Err(EvidenceError::AccountDeltaNotVerified);
+        }
+        if buy.report.origin != SimulationOrigin::LocalDeterministicValidator {
+            return Err(EvidenceError::UnsupportedOrigin);
         }
         Ok(Self { buy, sell })
     }
@@ -152,6 +239,8 @@ mod tests {
             origin: SimulationOrigin::LocalDeterministicValidator,
             leg,
             mint: "So11111111111111111111111111111111111111112".into(),
+            quote_mint: "So11111111111111111111111111111111111111112".into(),
+            quote_decimals: 9,
             transaction_digest: "a".repeat(64),
             pre_state_digest: "b".repeat(64),
             post_state_digest: "c".repeat(64),
@@ -168,7 +257,12 @@ mod tests {
             network_fees_lamports: 5_000,
             priority_fees_lamports: 1_000,
             rent_lamports: 0,
-            transfer_fees_lamports: 0,
+            jito_tip_lamports: 0,
+            protocol_fees_lamports: 0,
+            creator_fees_lamports: 0,
+            lp_fees_lamports: 0,
+            block0_fees_lamports: 0,
+            transfer_fee_raw: 0,
             quote_age_ms: 100,
             max_quote_age_ms: 2_000,
         }
@@ -228,6 +322,69 @@ mod tests {
         let buy = report(ExecutionLeg::Buy).validate().unwrap();
         let sell = report(ExecutionLeg::Sell).validate().unwrap();
         assert!(ValidatedRoundTrip::validate(buy, sell).is_ok());
+    }
+
+    #[test]
+    fn paper_round_trip_rejects_independent_rpc_only_origin() {
+        let mut buy_report = report(ExecutionLeg::Buy);
+        let mut sell_report = report(ExecutionLeg::Sell);
+        buy_report.origin = SimulationOrigin::IndependentRpc;
+        sell_report.origin = SimulationOrigin::IndependentRpc;
+        let buy = buy_report.validate().unwrap();
+        let sell = sell_report.validate().unwrap();
+        assert_eq!(ValidatedRoundTrip::validate(buy, sell), Err(EvidenceError::UnsupportedOrigin));
+    }
+
+    #[test]
+    fn token_transfer_fee_uses_raw_token_units_not_lamports() {
+        let mut r = report(ExecutionLeg::Buy);
+        r.transfer_fee_raw = r.output_amount_raw - 1;
+        assert!(r.clone().validate().is_ok());
+        r.transfer_fee_raw = u128::MAX;
+        assert_eq!(r.validate(), Err(EvidenceError::TransferFeeExceedsAmount));
+    }
+
+    #[test]
+    fn protocol_and_creator_fees_are_included_in_lamport_overflow_check() {
+        let mut r = report(ExecutionLeg::Buy);
+        r.protocol_fees_lamports = u64::MAX;
+        r.creator_fees_lamports = 1;
+        assert_eq!(r.validate(), Err(EvidenceError::FeeOverflow));
+    }
+
+    #[test]
+    fn converts_validated_round_trip_into_paper_units_without_mixing_fee_units() {
+        let mut buy_report = report(ExecutionLeg::Buy);
+        let mut sell_report = report(ExecutionLeg::Sell);
+        buy_report.transfer_fee_raw = 10;
+        sell_report.transfer_fee_raw = 20;
+        let round_trip = ValidatedRoundTrip::validate(
+            buy_report.validate().unwrap(),
+            sell_report.validate().unwrap(),
+        ).unwrap();
+        let amounts = round_trip.paper_amounts().unwrap();
+        assert!((amounts.buy_input_sol - 0.005).abs() < 1e-12);
+        assert!((amounts.buy_fees_sol - 0.000006).abs() < 1e-12);
+        assert!((amounts.bought_token_quantity - 0.123456).abs() < 1e-12);
+        assert!((amounts.sell_proceeds_sol - 0.0049).abs() < 1e-12);
+        assert!((amounts.sell_fees_sol - 0.000006).abs() < 1e-12);
+        assert!((amounts.sold_token_quantity - 0.123456).abs() < 1e-12);
+        assert!((amounts.net_pnl_sol + 0.000112).abs() < 1e-12);
+    }
+
+    #[test]
+    fn paper_conversion_rejects_non_wsol_quote_units() {
+        let mut buy_report = report(ExecutionLeg::Buy);
+        let mut sell_report = report(ExecutionLeg::Sell);
+        let usdc = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+        buy_report.quote_mint = usdc.into();
+        sell_report.quote_mint = usdc.into();
+        buy_report.quote_decimals = 6;
+        sell_report.quote_decimals = 6;
+        let buy = buy_report.validate().unwrap();
+        let sell = sell_report.validate().unwrap();
+        let round_trip = ValidatedRoundTrip::validate(buy, sell).unwrap();
+        assert_eq!(round_trip.paper_amounts(), Err(EvidenceError::UnsupportedQuoteAsset));
     }
 
     #[test]

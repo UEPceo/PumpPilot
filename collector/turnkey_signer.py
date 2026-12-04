@@ -213,6 +213,54 @@ async def sign_devnet_transaction(
     }
 
 
+
+async def sign_devnet_pump_transaction(
+    unsigned_transaction_b64: str,
+    *,
+    expected_account_id: str,
+    expected_public_key: str,
+    expected_mint: str,
+    expected_quote_mint: str,
+    expected_curve_or_pool: str,
+    expected_amount: int | str,
+    expected_limit_amount: int | str,
+    venue: str,
+    leg: str,
+) -> dict[str, Any]:
+    """Validate one exact Pump/PumpSwap swap before Devnet-only Turnkey signing.
+
+    The wrapper never broadcasts. The generic signer still enforces the explicit
+    Devnet approval flag, cluster binding, account binding and Turnkey key match.
+    """
+    if expected_public_key != _configuration()["public_key"]:
+        raise RuntimeError("turnkey_public_key_binding_mismatch")
+    from .devnet_pump_signer_guard import validate_pump_devnet_transaction
+
+    policy = validate_pump_devnet_transaction(
+        unsigned_transaction_b64,
+        expected_wallet=expected_public_key,
+        expected_mint=expected_mint,
+        expected_quote_mint=expected_quote_mint,
+        expected_curve_or_pool=expected_curve_or_pool,
+        expected_amount=expected_amount,
+        expected_limit_amount=expected_limit_amount,
+        venue=venue,
+        leg=leg,
+    )
+    signed = await sign_devnet_transaction(
+        unsigned_transaction_b64,
+        expected_account_id=expected_account_id,
+        expected_public_key=expected_public_key,
+    )
+    if signed.get("cluster") != "devnet" or signed.get("broadcasted") is not False:
+        raise RuntimeError("turnkey_devnet_signer_response_contract_violation")
+    return {
+        **signed,
+        "transaction_policy": policy,
+        "broadcasted": False,
+        "execution_enabled": False,
+    }
+
 def reset_turnkey_status_cache_for_tests() -> None:
     global _cache, _cache_at, _cache_account_id
     _cache = None
