@@ -1670,6 +1670,90 @@ def _required_object(body: dict, key: str) -> dict:
     return value
 
 
+async def internal_paper_runtime_heartbeat(request: web.Request) -> web.Response:
+    """Persist the latest authenticated PAPER runtime liveness and cycle counters."""
+    body = await _internal_json_body(request)
+    required = {
+        "account_id", "instance_id", "status", "started_at_ms", "heartbeat_at_ms",
+        "cycle", "restored_positions", "restored_closed_outcomes", "learner_samples",
+        "candidate_observations", "local_roundtrips_imported", "new_closed_outcomes",
+        "directives_persisted", "last_error",
+    }
+    if set(body) != required:
+        raise web.HTTPBadRequest(text="invalid_paper_runtime_heartbeat_fields")
+    try:
+        account_id = uuid.UUID(body["account_id"])
+        instance_id = body["instance_id"]
+        status = body["status"]
+        if (not isinstance(instance_id, str) or not 1 <= len(instance_id) <= 64
+                or status not in {"ready", "healthy", "degraded"}):
+            raise ValueError("invalid_heartbeat_identity_or_status")
+        numeric = {}
+        for field in ("started_at_ms", "heartbeat_at_ms", "cycle", "restored_positions",
+                      "restored_closed_outcomes", "learner_samples", "candidate_observations",
+                      "local_roundtrips_imported", "new_closed_outcomes", "directives_persisted"):
+            value = body[field]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError("invalid_heartbeat_counter")
+            if field in {"started_at_ms", "heartbeat_at_ms"} and value == 0:
+                raise ValueError("invalid_heartbeat_timestamp")
+            numeric[field] = value
+        if numeric["started_at_ms"] > numeric["heartbeat_at_ms"]:
+            raise ValueError("heartbeat_started_after_last_seen")
+        last_error = body["last_error"]
+        if last_error is not None and (not isinstance(last_error, str) or len(last_error) > 160):
+            raise ValueError("invalid_heartbeat_error")
+    except (ValueError, TypeError, KeyError):
+        raise web.HTTPBadRequest(text="invalid_paper_runtime_heartbeat") from None
+
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        account = await conn.fetchval(
+            "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        await conn.execute(
+            """INSERT INTO paper_runtime_heartbeats
+               (account_id,instance_id,status,started_at,last_seen_at,cycle,
+                restored_positions,restored_closed_outcomes,learner_samples,
+                candidate_observations,local_roundtrips_imported,new_closed_outcomes,
+                directives_persisted,last_error)
+               VALUES($1,$2,$3,to_timestamp($4/1000.0),to_timestamp($5/1000.0),$6,
+                      $7,$8,$9,$10,$11,$12,$13,$14)
+               ON CONFLICT(account_id,instance_id) DO UPDATE SET
+                 status=CASE WHEN EXCLUDED.cycle>=paper_runtime_heartbeats.cycle
+                             THEN EXCLUDED.status ELSE paper_runtime_heartbeats.status END,
+                 last_seen_at=GREATEST(paper_runtime_heartbeats.last_seen_at,EXCLUDED.last_seen_at),
+                 cycle=GREATEST(paper_runtime_heartbeats.cycle,EXCLUDED.cycle),
+                 restored_positions=CASE WHEN EXCLUDED.cycle>=paper_runtime_heartbeats.cycle
+                             THEN EXCLUDED.restored_positions ELSE paper_runtime_heartbeats.restored_positions END,
+                 restored_closed_outcomes=GREATEST(
+                   paper_runtime_heartbeats.restored_closed_outcomes,EXCLUDED.restored_closed_outcomes),
+                 learner_samples=GREATEST(paper_runtime_heartbeats.learner_samples,EXCLUDED.learner_samples),
+                 candidate_observations=paper_runtime_heartbeats.candidate_observations
+                   + CASE WHEN EXCLUDED.cycle>paper_runtime_heartbeats.cycle
+                          THEN EXCLUDED.candidate_observations ELSE 0 END,
+                 local_roundtrips_imported=paper_runtime_heartbeats.local_roundtrips_imported
+                   + CASE WHEN EXCLUDED.cycle>paper_runtime_heartbeats.cycle
+                          THEN EXCLUDED.local_roundtrips_imported ELSE 0 END,
+                 new_closed_outcomes=paper_runtime_heartbeats.new_closed_outcomes
+                   + CASE WHEN EXCLUDED.cycle>paper_runtime_heartbeats.cycle
+                          THEN EXCLUDED.new_closed_outcomes ELSE 0 END,
+                 directives_persisted=paper_runtime_heartbeats.directives_persisted
+                   + CASE WHEN EXCLUDED.cycle>paper_runtime_heartbeats.cycle
+                          THEN EXCLUDED.directives_persisted ELSE 0 END,
+                 last_error=CASE WHEN EXCLUDED.cycle>=paper_runtime_heartbeats.cycle
+                             THEN EXCLUDED.last_error ELSE paper_runtime_heartbeats.last_error END""",
+            account_id, instance_id, status, numeric["started_at_ms"], numeric["heartbeat_at_ms"],
+            numeric["cycle"], numeric["restored_positions"], numeric["restored_closed_outcomes"],
+            numeric["learner_samples"], numeric["candidate_observations"],
+            numeric["local_roundtrips_imported"], numeric["new_closed_outcomes"],
+            numeric["directives_persisted"], last_error,
+        )
+    return web.json_response({"persisted": True, "status": status, "cycle": numeric["cycle"]})
+
+
 async def internal_strategy_observation(request: web.Request) -> web.Response:
     body = await _internal_json_body(request)
     required = {"account_id", "observation_id", "mint", "decision", "evidence",
@@ -3582,6 +3666,7 @@ def create_app(
     app.router.add_post("/internal/v1/devnet/pump/swap", internal_devnet_pump_swap)
     app.router.add_post("/internal/v1/devnet/pump/executions/{execution_id}/recover", internal_devnet_pump_recover)
     app.router.add_post("/internal/v1/devnet/orca/executions/{execution_id}/recover", internal_devnet_orca_recover)
+    app.router.add_post("/internal/v1/paper/runtime-heartbeat", internal_paper_runtime_heartbeat)
     app.router.add_post("/internal/v1/paper/observation", internal_strategy_observation)
     app.router.add_post("/internal/v1/paper/entry", internal_paper_entry)
     app.router.add_post("/internal/v1/paper/exit", internal_paper_exit)
