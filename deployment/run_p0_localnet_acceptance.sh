@@ -30,11 +30,29 @@ echo "Running isolated localnet BUY->SELL round trip: $ROUND_TRIP_ID"
   --quote-budget-lamports "$QUOTE_BUDGET" \
   --buy-token-amount-raw "$BUY_AMOUNT" \
   --minimum-buy-token-raw "$MIN_BUY" \
-  --minimum-sell-quote-raw "$MIN_SELL"
+  --minimum-sell-quote-raw "$MIN_SELL" --execute-only
 
-echo "Restarting PAPER runtime to verify durable learner recovery"
+echo "Stopping the normal PAPER daemon and injecting a crash boundary after the durable BUY commit"
+"${COMPOSE[@]}" stop paper-runtime
+set +e
+timeout 35s "${COMPOSE[@]}" run --rm --no-deps \
+  -e PAPER_P0_TEST_FAIL_AFTER_BUY_COMMIT=1 \
+  -e PAPER_RECONCILE_INTERVAL_SECONDS=5 \
+  -e PAPER_OBSERVATION_MINUTES=1 \
+  paper-runtime
+FAILPOINT_STATUS=$?
+set -e
+if [[ "$FAILPOINT_STATUS" -ne 124 ]]; then
+  echo "P0 BUY-commit failure-injection daemon exited unexpectedly: $FAILPOINT_STATUS" >&2
+  exit 4
+fi
+
+"${COMPOSE[@]}" --profile localnet run --rm localnet-runner \
+  --verify-buy-committed --round-trip-id "$ROUND_TRIP_ID"
+
+echo "Restarting the normal PAPER runtime; it must recover the open BUY and commit the exact SELL"
 RESTARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-"${COMPOSE[@]}" restart paper-runtime
+"${COMPOSE[@]}" up -d paper-runtime
 
 RESTORED_CLOSED_OUTCOMES=""
 for _attempt in $(seq 1 30); do
