@@ -43,16 +43,11 @@ def _validate_plan(request: dict[str, Any], plan: dict[str, Any]) -> None:
     }
     if not isinstance(plan, dict) or not required.issubset(plan):
         raise ValueError("devnet_pump_unsigned_plan_incomplete")
-    if (plan["cluster"] != "devnet" or plan["status"] != "unsigned_duorum_simulated_plan"
+    if (plan["cluster"] != "devnet" or plan["status"] != "unsigned_dual_rpc_simulated_plan"
             or plan["signed"] is not False or plan["simulated"] is not True
             or plan["broadcast"] is not False or plan["execution_ready"] is not False
             or plan["paper_fill_created"] is not False):
-        # The state label is a contract; simulation must be a successful, read-only
-        # simulation of this exact unsigned transaction, not a generic readiness flag.
-        if plan.get("cluster") != "devnet" or plan.get("signed") is not False or plan.get("broadcast") is not False:
-            raise ValueError("devnet_pump_plan_state_invalid")
-        if plan.get("execution_ready") is not False or plan.get("paper_fill_created") is not False:
-            raise ValueError("devnet_pump_plan_readiness_contract_invalid")
+        raise ValueError("devnet_pump_plan_state_contract_invalid")
     if (plan["wallet"] != request["wallet"]
             or plan["market_address"] != request["market_address"]
             or plan["mint"] != request["mint"]
@@ -243,15 +238,23 @@ async def execute_devnet_pump_swap(
     except Exception as exc:
         code = _failure_code(exc)
         if phase in {"planned", "signed", "simulated"}:
+            target = "unknown" if code == "devnet_pump_broadcast_unknown_do_not_retry" else "failed"
             try:
-                await transition_execution(conn, execution_id, phase, "failed",
+                await transition_execution(conn, execution_id, phase, target,
                                            failure_code=code, signature=signature)
                 await append_execution_event(
-                    conn, execution_id, "execution_failed", "runner",
-                    {"failure_code": code, "broadcasted": False}, signature=signature,
+                    conn, execution_id,
+                    "recovery_observed" if target == "unknown" else "execution_failed",
+                    "runner",
+                    {"failure_code": code, "broadcasted": target == "unknown",
+                     "retry_forbidden": target == "unknown"}, signature=signature,
                 )
             except Exception:
                 pass
+            if target == "unknown":
+                return {"status": "unknown_requires_read_only_recovery",
+                        "execution_id": str(execution_id), "signature": signature,
+                        "failure_code": code, "broadcasted": "unknown"}
             return {"status": "failed_before_broadcast", "execution_id": str(execution_id),
                     "failure_code": code, "broadcasted": False}
         if phase in {"broadcast", "finalized"}:
