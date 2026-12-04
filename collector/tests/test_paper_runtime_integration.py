@@ -115,7 +115,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             token_total_supply=1_000_000_000_000_000,
             complete=False, creator=creator, quote_mint=None,
         )
-        await persist_quote(self.pool, state, Decimal("0.1"))
+        await persist_quote(self.pool, state, Decimal("0.1"), fee_evidence_error="provider_disagreement")
         async with self.pool.acquire() as conn:
             edge = await conn.fetchrow(
                 """SELECT relation,event_count,confidence FROM wallet_graph_edges
@@ -127,12 +127,17 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             quote_count = await conn.fetchval(
                 "SELECT count(*) FROM pumpfun_curve_quotes WHERE mint=$1", mint
             )
+            fee_error = await conn.fetchval(
+                "SELECT fee_evidence_error FROM pumpfun_curve_quotes WHERE mint=$1 ORDER BY observed_at DESC LIMIT 1",
+                mint,
+            )
         self.assertIsNotNone(edge)
         self.assertEqual(edge["relation"], "trades_in")
         self.assertEqual(edge["event_count"], 0)
         self.assertGreaterEqual(edge["confidence"], 0.9)
         self.assertEqual(pool_kind, "pool")
         self.assertEqual(quote_count, 1)
+        self.assertEqual(fee_error, "provider_disagreement")
 
     async def test_paper_entry_is_locked_until_first_open_calibration_is_complete(self):
         async with self.pool.acquire() as conn:
