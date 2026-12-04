@@ -1,0 +1,150 @@
+"""Launch a loopback Solana test validator with pinned Pump program/account clones.
+
+The remote RPC is used only by solana-test-validator to read public program and
+pool accounts while initializing the local ledger. All transactions are later
+sent only to the loopback validator by LocalValidatorExecutionBackend.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from solders.pubkey import Pubkey
+
+PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+PUMPSWAP_PROGRAM_ID = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+PUMP_FEE_PROGRAM_ID = "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojZV"
+TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+SYSTEM_PROGRAM_ID = "11111111111111111111111111111111"
+ASSOCIATED_TOKEN_PROGRAM_ID = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+
+PUMP_STATIC = {
+    "global", "base_mint", "quote_mint", "base_token_program", "quote_token_program",
+    "bonding_curve", "associated_base_bonding_curve", "associated_quote_bonding_curve",
+    "creator_vault", "fee_config", "associated_creator_vault", "system_program",
+    "event_authority", "program",
+}
+PUMPSWAP_STATIC = {
+    "pool", "global_config", "base_mint", "quote_mint", "pool_base_token_account",
+    "pool_quote_token_account", "base_token_program", "quote_token_program",
+    "system_program", "fee_config", "buyback_fee_recipient", "event_authority", "program",
+}
+BUILTINS = {
+    TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, SYSTEM_PROGRAM_ID,
+    ASSOCIATED_TOKEN_PROGRAM_ID, PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID, PUMP_FEE_PROGRAM_ID,
+}
+
+
+def _rpc(url: str, method: str, params: list[Any] | None = None) -> Any:
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or []}).encode()
+    request = urllib.request.Request(url, data=body, headers={"content-type": "application/json"})
+    with urllib.request.urlopen(request, timeout=5) as response:
+        payload = json.loads(response.read())
+    if not isinstance(payload, dict) or payload.get("error") or "result" not in payload:
+        raise RuntimeError(f"fixture_rpc_{method}_failed")
+    return payload["result"]
+
+
+def _load_manifest(path: Path) -> tuple[str, list[str]]:
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    venue = manifest.get("venue")
+    if venue not in ("pump", "pumpswap"):
+        raise ValueError("manifest_venue_must_be_pump_or_pumpswap")
+    accounts = manifest.get("accounts")
+    required = PUMP_STATIC if venue == "pump" else PUMPSWAP_STATIC
+    if not isinstance(accounts, dict) or set(accounts) != required:
+        raise ValueError("manifest_static_accounts_must_match_pinned_instruction_layout")
+    addresses: list[str] = []
+    for name, value in accounts.items():
+        try:
+            Pubkey.from_string(value)
+        except Exception:
+            raise ValueError(f"manifest_invalid_pubkey:{name}") from None
+        if value not in BUILTINS and value not in addresses:
+            addresses.append(value)
+    if not addresses:
+        raise ValueError("manifest_clone_account_set_empty")
+    return venue, addresses
+
+
+def launch_fixture(manifest_path: Path, ledger_path: Path, *, rpc_port: int = 8899,
+                   fresh: bool = False, startup_timeout: float = 90.0) -> subprocess.Popen:
+    source_rpc = os.environ.get("PUMP_LOCALNET_SOURCE_RPC", "").strip()
+    if not source_rpc.startswith("https://"):
+        raise ValueError("PUMP_LOCALNET_SOURCE_RPC_must_be_https_read_only_clone_source")
+    binary = shutil.which("solana-test-validator")
+    if not binary:
+        raise RuntimeError("solana-test-validator_not_installed")
+    venue, accounts = _load_manifest(manifest_path)
+    ledger_path.mkdir(parents=True, exist_ok=True)
+    local_url = f"http://127.0.0.1:{rpc_port}"
+    # A persistent ledger makes subsequent starts use the same cloned account snapshot.
+    # --reset is opt-in and should only be used to create a fresh initial snapshot.
+    command = [
+        binary, "--ledger", str(ledger_path), "--bind-address", "127.0.0.1",
+        "--rpc-port", str(rpc_port), "--url", source_rpc,
+        "--clone-upgradeable-program", PUMP_PROGRAM_ID,
+        "--clone-upgradeable-program", PUMPSWAP_PROGRAM_ID,
+        "--clone-upgradeable-program", PUMP_FEE_PROGRAM_ID,
+    ]
+    for address in accounts:
+        command.extend(["--clone", address])
+    if fresh:
+        command.append("--reset")
+    log_path = ledger_path / "validator.log"
+    log = log_path.open("ab")
+    process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, close_fds=True)
+    deadline = time.monotonic() + startup_timeout
+    last_error = "not_started"
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError(f"solana_test_validator_exited:{process.returncode}; inspect {log_path}")
+        try:
+            _rpc(local_url, "getHealth")
+            for address in [PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID, PUMP_FEE_PROGRAM_ID, *accounts]:
+                result = _rpc(local_url, "getAccountInfo", [address, {"encoding": "base64"}])
+                if result.get("value") is None:
+                    raise RuntimeError(f"cloned_account_missing:{address}")
+            print(json.dumps({
+                "status": "ready", "cluster": "localnet", "venue": venue,
+                "rpc_url": local_url, "pid": process.pid,
+                "cloned_account_count": len(accounts), "ledger_path": str(ledger_path),
+                "source_rpc_used_for_clone_only": True,
+            }, sort_keys=True))
+            return process
+        except Exception as error:
+            last_error = type(error).__name__
+            time.sleep(1)
+    process.terminate()
+    raise TimeoutError(f"local_validator_startup_timeout:{last_error}; inspect {log_path}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--manifest", required=True, type=Path)
+    parser.add_argument("--ledger", required=True, type=Path)
+    parser.add_argument("--rpc-port", type=int, default=8899)
+    parser.add_argument("--fresh", action="store_true", help="discard the existing local snapshot and clone again")
+    args = parser.parse_args()
+    if not 1024 <= args.rpc_port <= 65535:
+        parser.error("--rpc-port must be between 1024 and 65535")
+    try:
+        process = launch_fixture(args.manifest, args.ledger, rpc_port=args.rpc_port, fresh=args.fresh)
+        print(f"validator_pid={process.pid}")
+        return 0
+    except Exception as error:
+        print(str(error), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
