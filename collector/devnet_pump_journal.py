@@ -1,4 +1,4 @@
-"""Append-only execution journal for Devnet Orca swap tests.
+"""Append-only execution journal for Devnet Pump/PumpSwap swap tests.
 
 The journal is intentionally separate from PAPER fills and from Mainnet LIVE state.
 It stores public transaction evidence only; never credentials or private key material.
