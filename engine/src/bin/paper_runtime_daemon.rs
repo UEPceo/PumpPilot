@@ -234,22 +234,22 @@ fn process_candidate_preselection(
             .map_err(|error| format!("strategy_input_evidence_fetch:{error}"))?;
         // Attach the exact-notional Jupiter round-trip evidence to every candidate.
         // This is an assessment only: quote_only observations can never authorize fills.
-        let mut quote_entry_eligible = false;
+        let mut quote_paper_simulation_eligible = false;
         let quote_assessment_json = match client.paper_round_trip_quote(mint, quote_size_lamports, 20) {
             Ok(quote) => match assess_jupiter_round_trip_quote(&quote) {
                 Ok(assessment) => {
-                    quote_entry_eligible = assessment.entry_eligible;
+                    quote_paper_simulation_eligible = assessment.paper_simulation_eligible;
                     let reasons = assessment.reasons.iter()
                         .map(|reason| format!("\"{}\"", reason)).collect::<Vec<_>>().join(",");
                     let stressed = assessment.stressed_net_return_pct
                         .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
                     format!(
-                        "{{\"status\":\"assessed\",\"quote_id\":{},\"age_ms\":{},\"route_return_pct\":{},\"stressed_net_return_pct\":{},\"entry_eligible\":{},\"reasons\":[{}]}}",
+                        "{{\"status\":\"assessed\",\"quote_id\":{},\"age_ms\":{},\"route_return_pct\":{},\"stressed_net_return_pct\":{},\"paper_simulation_eligible\":{},\"reasons\":[{}]}}",
                         quote.quote_id, quote.age_ms, assessment.route_return_pct,
-                        stressed, assessment.entry_eligible, reasons
+                        stressed, assessment.paper_simulation_eligible, reasons
                     )
                 }
-                Err(_) => "{\"status\":\"invalid_quote_contract\",\"entry_eligible\":false}".into(),
+                Err(_) => "{\"status\":\"invalid_quote_contract\",\"paper_simulation_eligible\":false}".into(),
             },
             Err(_) => "{\"status\":\"quote_unavailable\",\"entry_eligible\":false}".into(),
         };
@@ -317,11 +317,11 @@ fn process_candidate_preselection(
                     decision.action,
                     pumppilot_engine::strategy::EntryAction::EnterPaper
                         | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
-                ) && !quote_entry_eligible {
+                ) && !quote_paper_simulation_eligible {
                     decision.action = pumppilot_engine::strategy::EntryAction::Watch;
                     decision.estimated_position_sol = 0.0;
                     decision.research_mode = false;
-                    decision.reasons.push("jupiter_round_trip_quote_not_execution_ready");
+                    decision.reasons.push("jupiter_round_trip_quote_not_paper_simulation_eligible");
                 }
                 let reasons = decision.reasons.iter().map(|reason| format!("\"{}\"", reason))
                     .collect::<Vec<_>>().join(",");
