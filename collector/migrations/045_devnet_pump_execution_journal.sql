@@ -35,8 +35,8 @@ CREATE TABLE IF NOT EXISTS devnet_pump_execution_events (
   execution_id UUID NOT NULL REFERENCES devnet_pump_executions(execution_id),
   event_hash TEXT NOT NULL CHECK (length(event_hash)=64),
   event_type TEXT NOT NULL CHECK (event_type IN (
-    'plan_reserved','turnkey_signed','dual_simulation_passed','broadcast_accepted',
-    'provider_finalized','balances_reconciled','execution_failed','recovery_observed'
+    'plan_reserved','turnkey_signed','dual_simulation_passed','broadcast_attempted',
+    'broadcast_accepted','provider_finalized','balances_reconciled','execution_failed','recovery_observed'
   )),
   provider TEXT NOT NULL DEFAULT 'local' CHECK (length(provider) BETWEEN 1 AND 64),
   signature TEXT,
