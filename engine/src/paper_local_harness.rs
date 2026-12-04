@@ -217,7 +217,8 @@ impl LocalAmmHarness {
             network_fees_lamports: self.config.network_fee_lamports,
             priority_fees_lamports: self.config.priority_fee_lamports,
             rent_lamports: self.config.rent_lamports,
-            transfer_fees_lamports: u64::try_from(transfer_fee).unwrap_or(u64::MAX),
+            transfer_fees_lamports: 0,
+            transfer_fee_amount_raw: if leg == ExecutionLeg::Buy || leg == ExecutionLeg::Sell { transfer_fee } else { 0 },
             quote_age_ms: intent.quote_age_ms,
             max_quote_age_ms: self.config.max_quote_age_ms,
         };
@@ -381,8 +382,10 @@ mod tests {
     #[test]
     fn idempotency_prevents_duplicate_roundtrip() {
         let mut amm = pool();
-        let b = amm.simulate(amm.build_buy(100_000_000, 1, 10, 1).unwrap(), 10).unwrap();
-        let s = amm.simulate(amm.build_sell(b.report.output_amount_raw, 1, 11, 1).unwrap(), 11).unwrap();
+        let buy_tx = amm.build_buy(100_000_000, 1, 10, 1).unwrap();
+        let b = amm.simulate(buy_tx, 10).unwrap();
+        let sell_tx = amm.build_sell(b.report.output_amount_raw, 1, 11, 1).unwrap();
+        let s = amm.simulate(sell_tx, 11).unwrap();
         let rt = ValidatedRoundTrip::validate(b.report.validate().unwrap(), s.report.validate().unwrap()).unwrap();
         let mut ledger = LocalPaperLedger::default();
         ledger.apply_round_trip("same-key", &rt).unwrap();
@@ -392,8 +395,10 @@ mod tests {
     #[test]
     fn snapshot_recovery_preserves_quantities_pnl_and_keys() {
         let mut amm = pool();
-        let b = amm.simulate(amm.build_buy(100_000_000, 1, 10, 1).unwrap(), 10).unwrap();
-        let s = amm.simulate(amm.build_sell(b.report.output_amount_raw, 1, 11, 1).unwrap(), 11).unwrap();
+        let buy_tx = amm.build_buy(100_000_000, 1, 10, 1).unwrap();
+        let b = amm.simulate(buy_tx, 10).unwrap();
+        let sell_tx = amm.build_sell(b.report.output_amount_raw, 1, 11, 1).unwrap();
+        let s = amm.simulate(sell_tx, 11).unwrap();
         let rt = ValidatedRoundTrip::validate(b.report.validate().unwrap(), s.report.validate().unwrap()).unwrap();
         let mut ledger = LocalPaperLedger::default();
         ledger.apply_round_trip("recover-me", &rt).unwrap();
@@ -434,7 +439,7 @@ mod tests {
         config.transfer_fee_bps = 100;
         let mut amm = LocalAmmHarness::new(config).unwrap();
         let buy = amm.simulate(amm.build_buy(100_000_000, 1, 10, 1).unwrap(), 10).unwrap();
-        assert!(buy.report.transfer_fees_lamports > 0 || buy.report.output_amount_raw > 0);
+        assert!(buy.report.transfer_fee_amount_raw > 0);
         assert_eq!(buy.report.priority_fees_lamports, 2_000);
         assert_eq!(buy.report.rent_lamports, 1_000);
     }
