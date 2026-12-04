@@ -389,6 +389,14 @@ async def _run(args) -> dict:
 
         venue, accounts, _clone_accounts = _load_manifest(manifest_path)
         mint = accounts["base_mint"]
+        if args.check_only:
+            return {
+                "status": "P0_LOCALNET_MANIFEST_READY",
+                "venue": venue, "mint": mint,
+                "pool": accounts.get("pool"),
+                "manifest_source": "manual" if args.manifest else "fresh_neon_snapshot_and_onchain_owner_check",
+                "token_program": accounts["base_token_program"],
+            }
         round_trip_id = args.round_trip_id or f"p0-localnet-{uuid4().hex}"
         if not 16 <= len(round_trip_id) <= 90:
             raise ValueError("round_trip_id_length_invalid")
@@ -465,6 +473,8 @@ def main() -> None:
     parser.add_argument("--manifest", default=None, help="Pinned static pool/curve manifest JSON")
     parser.add_argument("--auto-manifest", action="store_true",
                         help="Select the freshest eligible PumpSwap SOL pool from Neon and verify on-chain owners")
+    parser.add_argument("--check-only", action="store_true",
+                        help="Validate the selected manifest and exit without launching a validator")
     parser.add_argument("--ledger", default="/data/localnet", help="Local validator ledger directory")
     parser.add_argument("--rpc-port", type=int, default=8899)
     parser.add_argument("--fresh", action="store_true", help="Delete and recreate the local ledger")
