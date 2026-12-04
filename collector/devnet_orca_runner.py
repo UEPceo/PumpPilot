@@ -183,13 +183,13 @@ async def execute_devnet_orca_swap(
                             "signature": signature, "broadcasted": "unknown"}
                 raise
 
-            await transition_execution(conn, execution_id, "simulated", "broadcast")
+            phase = "broadcast"
             await append_execution_event(
                 conn, execution_id, "broadcast_accepted", "rpc_a",
                 {"status": broadcast["status"], "broadcasted_now": broadcast["broadcasted_now"]},
                 signature=signature,
             )
-            phase = "broadcast"
+            await transition_execution(conn, execution_id, "simulated", "broadcast")
 
             await wait_finalized_on_two_rpcs(session, rpc_a, rpc_b, signature)
             tx_a, tx_b = await fetch_finalized_transaction_pair(
@@ -213,10 +213,6 @@ async def execute_devnet_orca_swap(
                 "minimum_output_raw": str(reconciled["minimum_output_raw"]),
                 "dual_rpc_reconciled": True,
             }
-            await transition_execution(
-                conn, execution_id, "broadcast", "finalized",
-                final_evidence=final_evidence,
-            )
             await append_execution_event(
                 conn, execution_id, "provider_finalized", "rpc_a",
                 {"slot": reconciled["finalized_slot"]}, signature=signature,
@@ -228,14 +224,17 @@ async def execute_devnet_orca_swap(
                 slot=reconciled["finalized_slot"],
             )
             phase = "finalized"
-
             await transition_execution(
-                conn, execution_id, "finalized", "reconciled",
+                conn, execution_id, "broadcast", "finalized",
                 final_evidence=final_evidence,
             )
             await append_execution_event(
                 conn, execution_id, "balances_reconciled", "dual_rpc",
                 final_evidence, signature=signature, slot=reconciled["finalized_slot"],
+            )
+            await transition_execution(
+                conn, execution_id, "finalized", "reconciled",
+                final_evidence=final_evidence,
             )
             return {
                 "status": "reconciled",
