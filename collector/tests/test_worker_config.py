@@ -215,6 +215,44 @@ class DecodeAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
 
 
 class PendingRetryBatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unconfigured_provider_retry_is_quarantined_once(self):
+        class FakeConn:
+            def __init__(self):
+                self.calls = []
+            async def execute(self, query, *args):
+                self.calls.append((query, args))
+
+        class Acquire:
+            def __init__(self, conn):
+                self.conn = conn
+            async def __aenter__(self):
+                return self.conn
+            async def __aexit__(self, *args):
+                return False
+
+        class FakePool:
+            def __init__(self):
+                self.conn = FakeConn()
+            def acquire(self):
+                return Acquire(self.conn)
+
+        pool = FakePool()
+        rows = [{
+            "id": 77, "provider_id": "solana-public",
+            "signature": "legacy-signature", "slot": 100,
+            "received_at": None,
+        }]
+        completed = await process_pending_retry_batch(
+            pool, {"helius": Provider("helius", "wss://h.example", "https://h.example")},
+            object(), {}, asyncio.Semaphore(1), rows,
+        )
+        self.assertEqual(completed, 0)
+        self.assertEqual(len(pool.conn.calls), 1)
+        query, args = pool.conn.calls[0]
+        self.assertIn("retry_exhausted=TRUE", query)
+        self.assertIn("provider_not_configured", query)
+        self.assertEqual(args, (77, "solana-public"))
+
     async def test_batch_processes_rows_concurrently_with_shared_semaphore(self):
         import asyncio
         from datetime import datetime, timezone
