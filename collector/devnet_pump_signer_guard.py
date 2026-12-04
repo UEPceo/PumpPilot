@@ -183,6 +183,22 @@ def validate_pump_devnet_transaction(
         elif actual != value:
             raise PumpDevnetGuardError("pump_swap_account_binding_mismatch")
 
+    if venue == "pump":
+        writable_positions = {5, 6, 7, 8, 9, 10, 11, 13}
+    else:
+        writable_positions = {0, 1, 5, 6, 7, 8, 12, 14}
+    header = message.header
+    writable_static = set(range(
+        header.num_required_signatures - header.num_readonly_signed_accounts
+    )) | set(range(
+        header.num_required_signatures,
+        len(keys) - header.num_readonly_unsigned_accounts,
+    ))
+    for position, account_index in enumerate(accounts):
+        should_be_writable = position in writable_positions
+        if (account_index in writable_static) != should_be_writable:
+            raise PumpDevnetGuardError("pump_swap_account_writable_flags_mismatch")
+
     policy = validate_pump_swap_data(
         bytes(instruction.data), venue=venue, leg=leg,
         expected_amount=expected_amount, expected_limit_amount=expected_limit_amount,
