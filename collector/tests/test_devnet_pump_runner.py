@@ -9,7 +9,8 @@ from uuid import uuid4
 from collector.devnet_pump_journal import validate_execution_request, validate_status_transition
 from collector.devnet_pump_runner import (
     _account_evidence_entries, execute_devnet_pump_swap,
-    verify_pump_devnet_accounts_on_two_rpcs,
+    verify_pump_devnet_accounts_on_two_rpcs, _require_pump_broadcast_approval,
+    recover_devnet_pump_execution,
 )
 
 
@@ -178,3 +179,36 @@ class DevnetPumpRunnerTests(unittest.IsolatedAsyncioTestCase):
                 expected_account_id="test-account", rpc_a="https://a.example",
                 rpc_b="https://b.example", confirm_devnet_execution=False,
             )
+
+
+class DevnetPumpBroadcastGateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_broadcast_requires_per_call_confirmation(self):
+        from collector.devnet_orca_execution import DevnetOrcaExecutionError
+        with self.assertRaisesRegex(DevnetOrcaExecutionError, "explicit_confirmation_required"):
+            _require_pump_broadcast_approval(False)
+
+    async def test_broadcast_requires_server_side_approval_flag(self):
+        from collector.devnet_orca_execution import DevnetOrcaExecutionError
+        with patch.dict("os.environ", {"PUMPPILOT_DEVNET_PUMP_BROADCAST_APPROVED": "false"}):
+            with self.assertRaisesRegex(DevnetOrcaExecutionError, "broadcast_not_approved"):
+                _require_pump_broadcast_approval(True)
+
+    async def test_recovery_of_unobserved_signature_never_rebroadcasts(self):
+        execution_id = uuid4()
+        execution = {
+            "execution_id": str(execution_id), "status": "unknown",
+            "signature": "1" * 64, "wallet": "11111111111111111111111111111111",
+            "input_mint": "So11111111111111111111111111111111111111112",
+            "output_mint": "11111111111111111111111111111111",
+            "input_amount_raw": "1000", "minimum_output_raw": "900",
+        }
+        with patch("collector.devnet_pump_runner.load_execution", new=AsyncMock(return_value=execution)):
+            with patch("collector.devnet_pump_runner.observe_signature_on_two_rpcs",
+                       new=AsyncMock(return_value={"rpc_a_observed": False, "rpc_b_observed": False})):
+                result = await recover_devnet_pump_execution(
+                    object(), execution_id, rpc_a="https://a.example", rpc_b="https://b.example",
+                )
+        self.assertEqual(result["status"], "not_observed_no_rebroadcast")
+        self.assertFalse(result["rebroadcasted"])
+
+

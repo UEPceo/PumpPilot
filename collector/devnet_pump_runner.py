@@ -225,6 +225,13 @@ def _failure(exc: Exception) -> str:
     value=str(exc)
     return value if 1 <= len(value) <= 96 and re.fullmatch(r"[a-z0-9_]+",value) else type(exc).__name__.lower()
 
+def _require_pump_broadcast_approval(confirm: bool) -> None:
+    if confirm is not True:
+        raise DevnetOrcaExecutionError("devnet_pump_explicit_confirmation_required")
+    if os.getenv("PUMPPILOT_DEVNET_PUMP_BROADCAST_APPROVED", "").strip().lower() != "true":
+        raise DevnetOrcaExecutionError("devnet_pump_broadcast_not_approved")
+
+
 async def _broadcast_pump(session,rpc_a,rpc_b,signed_b64,signature,*,wallet,simulation,confirm):
     from solders.transaction import VersionedTransaction
     _validate_rpc_pair(rpc_a,rpc_b)
@@ -242,9 +249,7 @@ async def _broadcast_pump(session,rpc_a,rpc_b,signed_b64,signature,*,wallet,simu
     genesis=await __import__("asyncio").gather(_rpc(session,rpc_a,"getGenesisHash",[]),_rpc(session,rpc_b,"getGenesisHash",[]))
     if genesis != [DEVNET_GENESIS_HASH,DEVNET_GENESIS_HASH]:
         raise DevnetOrcaExecutionError("devnet_pump_genesis_mismatch")
-    if confirm is not True: raise DevnetOrcaExecutionError("devnet_pump_explicit_confirmation_required")
-    if os.getenv("PUMPPILOT_DEVNET_PUMP_BROADCAST_APPROVED","").strip().lower()!="true":
-        raise DevnetOrcaExecutionError("devnet_pump_broadcast_not_approved")
+    _require_pump_broadcast_approval(confirm)
     statuses=await __import__("asyncio").gather(_signature_status(session,rpc_a,signature),_signature_status(session,rpc_b,signature))
     if any(x is not None for x in statuses):
         return {"status":"already_submitted","signature":signature,"broadcasted_now":False}
