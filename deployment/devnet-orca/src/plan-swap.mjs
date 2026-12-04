@@ -236,6 +236,8 @@ export async function planDevnetSwap({
     rpcCall(rpcB, "getAccountInfo", [stateB.tokenVaultA, { encoding: "base64", commitment: "confirmed" }]),
     rpcCall(rpcB, "getAccountInfo", [stateB.tokenVaultB, { encoding: "base64", commitment: "confirmed" }]),
   ]);
+  verifyVault(rpcBVaults[0].value, stateB.tokenMintA, pool);
+  verifyVault(rpcBVaults[1].value, stateB.tokenMintB, pool);
   if (createHash("sha256").update(vaultA.value.data[0], "base64").digest("hex") !==
       createHash("sha256").update(rpcBVaults[0].value.data[0], "base64").digest("hex") ||
       createHash("sha256").update(vaultB.value.data[0], "base64").digest("hex") !==
