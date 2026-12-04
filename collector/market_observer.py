@@ -24,7 +24,7 @@ LOG = logging.getLogger("pumppilot.market_observer")
 BASE_URL = "https://api.dexscreener.com"
 BATCH_SIZE = 30
 POLL_INTERVAL_SECONDS = max(2, int(os.getenv("MARKET_POLL_INTERVAL_SECONDS", "2")))
-TOKEN_REFRESH_SECONDS = max(60, int(os.getenv("MARKET_TOKEN_REFRESH_SECONDS", "60")))
+TOKEN_REFRESH_SECONDS = max(15, int(os.getenv("MARKET_TOKEN_REFRESH_SECONDS", "30")))
 SHADOW_LABEL_INTERVAL_SECONDS = max(15, int(os.getenv("SHADOW_LABEL_INTERVAL_SECONDS", "30")))
 
 
@@ -118,26 +118,41 @@ async def claim_tokens(pool: asyncpg.Pool) -> list[str]:
             await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984209)
             rows = await conn.fetch(
                 """WITH candidate_sources AS (
-                     SELECT e.mint, max(COALESCE(e.observed_at,e.received_at)) AS last_seen
+                     SELECT o.mint, max(to_timestamp(o.observed_at_ms/1000.0)) AS last_seen, 0 AS priority
+                     FROM paper_strategy_observations o
+                     WHERE o.observed_at_ms >= (EXTRACT(EPOCH FROM now()-interval '62 minutes')*1000)::BIGINT
+                       AND EXISTS (
+                         SELECT 1 FROM unnest(ARRAY[300,900,3600]::int[]) h(seconds)
+                         WHERE o.observed_at_ms <= (EXTRACT(EPOCH FROM now())*1000)::BIGINT
+                               - (h.seconds+120)::BIGINT*1000
+                           AND NOT EXISTS (
+                             SELECT 1 FROM paper_strategy_shadow_outcomes x
+                             WHERE x.account_id=o.account_id AND x.observation_id=o.observation_id
+                               AND x.horizon_seconds=h.seconds
+                           )
+                       )
+                     GROUP BY o.mint
+                     UNION ALL
+                     SELECT e.mint, max(COALESCE(e.observed_at,e.received_at)) AS last_seen, 1 AS priority
                      FROM collector_decoded_events e
                      WHERE e.relation IN ('created','bought','sold')
                      GROUP BY e.mint
                      UNION ALL
-                     SELECT q.mint, max(q.last_seen_at) AS last_seen
+                     SELECT q.mint, max(q.last_seen_at) AS last_seen, 2 AS priority
                      FROM paper_candidate_queue q
                      WHERE q.candidate_state IN ('awaiting_evidence','awaiting_engine_input','blocked')
                        AND q.readiness_evidence->>'reason' IS DISTINCT FROM 'quote_asset_not_candidate'
                      GROUP BY q.mint
                    ),
                    candidates AS (
-                     SELECT mint,max(last_seen) AS last_seen
+                     SELECT mint,min(priority) AS priority,max(last_seen) AS last_seen
                      FROM candidate_sources GROUP BY mint
                    )
                    SELECT c.mint FROM candidates c
                    LEFT JOIN collector_market_poll_state p ON p.token_mint=c.mint
                    WHERE p.last_polled_at IS NULL
                       OR p.last_polled_at < now() - ($1::int * interval '1 second')
-                   ORDER BY c.last_seen DESC
+                   ORDER BY c.priority ASC,p.last_polled_at ASC NULLS FIRST,c.last_seen DESC
                    LIMIT $2""",
                 TOKEN_REFRESH_SECONDS, BATCH_SIZE,
             )
