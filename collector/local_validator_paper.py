@@ -507,6 +507,7 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             "jito_tip_lamports": 0, "protocol_fees_lamports": 0,
             "creator_fees_lamports": 0, "lp_fees_lamports": 0, "block0_fees_lamports": 0,
             "transfer_fee_raw": 0, "quote_age_ms": quote_age_ms, "max_quote_age_ms": 3_000,
+            "quote_mode": quote_mode, "rent_in_execution_lamports": rent_in_execution_lamports,
             "transaction_signature": signature,
             "transaction_digest": hashlib.sha256(signed_raw).hexdigest(),
             "pre_state_digest": _account_state_digest(before_values, addresses),
