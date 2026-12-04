@@ -24,6 +24,7 @@ class PumpSwapNetQuoteTests(unittest.TestCase):
             fee_config_digest="a"*64, global_config_digest="b"*64,
             pool_digest="c"*64, base_vault_digest="d"*64,
             quote_vault_digest="e"*64, mint_digest="f"*64, fee_epoch=20,
+            source_slots={"pool": {"provider_a": 100, "provider_b": 101}},
         )
 
     def test_round_trip_applies_venue_fees_and_both_transfer_fees(self):
