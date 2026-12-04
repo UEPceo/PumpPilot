@@ -74,7 +74,7 @@ class PumpSwapNetQuoteTests(unittest.TestCase):
         self.assertNotEqual(pool_quote_in, 1_000_000 - protocol - creator - lp)
 
     def test_boosted_virtual_reserve_state_fails_closed(self):
-        snapshot = self.snapshot()
+        snapshot = self._snapshot()
         snapshot = replace(
             snapshot,
             pool=SimpleNamespace(
