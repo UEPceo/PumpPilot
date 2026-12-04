@@ -135,6 +135,11 @@ class DevnetPumpRunnerContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "request_binding"):
             _validate_plan(self.request, self.plan)
 
+    def test_rejects_secret_bearing_plan_fields(self):
+        plan = dict(self.plan, private_key="never-accept")
+        with self.assertRaisesRegex(ValueError, "sensitive_plan_fields"):
+            _validate_plan(self.request, plan)
+
     def test_rejects_unconfirmed_execution_readiness(self):
         self.plan["execution_ready"] = True
         with self.assertRaisesRegex(ValueError, "plan_state_contract"):
