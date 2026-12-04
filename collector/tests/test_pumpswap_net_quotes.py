@@ -18,7 +18,7 @@ class PumpSwapNetQuoteTests(unittest.TestCase):
         return PumpSwapSnapshot(
             mint="mint", pool_address="pool", slot=100,
             provider_a_slot=100, provider_b_slot=101,
-            pool=SimpleNamespace(index=0, virtual_quote_reserves=0),
+            pool=SimpleNamespace(index=0, virtual_quote_reserves=0, protocol_fees=0, creator_fees=0, is_mayhem_mode=False, is_cashback_coin=False),
             base_vault=SimpleNamespace(amount_raw=1_000_000),
             quote_vault=SimpleNamespace(amount_raw=10_000_000),
             base_mint_owner="Tokenz", base_mint_supply_raw=1_000_000_000,
@@ -48,6 +48,42 @@ class PumpSwapNetQuoteTests(unittest.TestCase):
             ),
             str(expected_pool),
         )
+
+    def test_signed_virtual_reserves_and_lp_fee_are_reflected_in_effective_quote(self):
+        snapshot = self.snapshot()
+        snapshot = replace(
+            snapshot,
+            pool=SimpleNamespace(
+                index=0, virtual_quote_reserves=-3000,
+                protocol_fees=2000, creator_fees=1000,
+                is_mayhem_mode=False, is_cashback_coin=False,
+            ),
+        )
+        quote = quote_pumpswap_round_trip(snapshot, 1_000_000)
+        effective_quote = snapshot.quote_vault.amount_raw - 3000
+        protocol = (1_000_000 * 100 + 9999) // 10_000
+        creator = (1_000_000 * 50 + 9999) // 10_000
+        lp = (1_000_000 * 30 + 9999) // 10_000
+        pool_quote_in = 1_000_000 - protocol - creator
+        expected_base_out = (
+            snapshot.base_vault.amount_raw * pool_quote_in
+        ) // (effective_quote + pool_quote_in)
+        self.assertEqual(quote.buy_base_gross_raw, expected_base_out)
+        self.assertEqual(quote.buy_lp_fee_raw, lp)
+        self.assertNotEqual(pool_quote_in, 1_000_000 - protocol - creator - lp)
+
+    def test_boosted_virtual_reserve_state_fails_closed(self):
+        snapshot = self.snapshot()
+        snapshot = replace(
+            snapshot,
+            pool=SimpleNamespace(
+                index=0, virtual_quote_reserves=1000,
+                protocol_fees=1000, creator_fees=1000,
+                is_mayhem_mode=False, is_cashback_coin=False,
+            ),
+        )
+        with self.assertRaisesRegex(PumpSwapQuoteError, "boost_pool_not_supported"):
+            quote_pumpswap_round_trip(snapshot, 1_000_000)
 
     def test_round_trip_applies_venue_fees_and_both_transfer_fees(self):
         transfer = Token2022TransferFeeConfig(
