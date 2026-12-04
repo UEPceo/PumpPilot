@@ -62,6 +62,8 @@ def _validate_plan(request: dict[str, Any], plan: dict[str, Any]) -> None:
         raise ValueError("devnet_pump_plan_trade_direction_mismatch")
     if plan["venue"] not in {"pump", "pumpswap"} or plan["leg"] not in {"buy", "sell"}:
         raise ValueError("devnet_pump_plan_venue_or_leg_invalid")
+    if plan["quote_mint"] != "So11111111111111111111111111111111111111112":
+        raise ValueError("devnet_pump_quote_mint_must_be_wsol")
     if plan["leg"] == "buy":
         if (str(plan["instruction_amount_raw"]) != str(request["minimum_output_raw"])
                 or str(plan["instruction_limit_raw"]) != str(request["input_amount_raw"])):
@@ -157,6 +159,8 @@ async def build_and_simulate_devnet_pump_plan(
     _validate_rpc_pair(rpc_a, rpc_b)
     if venue not in {"pump", "pumpswap"} or leg not in {"buy", "sell"}:
         raise ValueError("devnet_pump_venue_or_leg_invalid")
+    if quote_mint != "So11111111111111111111111111111111111111112":
+        raise ValueError("devnet_pump_quote_mint_must_be_wsol")
     if not isinstance(accounts, dict) or accounts.get("user") is None:
         raise ValueError("devnet_pump_account_map_invalid")
     from .pump_instruction_builder import build_unsigned_swap_transaction
