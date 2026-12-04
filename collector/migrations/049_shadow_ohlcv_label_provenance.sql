@@ -6,7 +6,7 @@ ALTER TABLE paper_strategy_shadow_outcomes
 ALTER TABLE paper_strategy_shadow_outcomes
   ADD COLUMN IF NOT EXISTS entry_candle_opened_at TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS exit_candle_opened_at TIMESTAMPTZ,
-  ADD COLUMN IF NOT EXISTS candle_timeframe_seconds SMALLINT;
+  ADD COLUMN IF NOT EXISTS candle_timeframe_seconds INTEGER;
 
 ALTER TABLE paper_strategy_shadow_outcomes
   DROP CONSTRAINT IF EXISTS paper_strategy_shadow_outcomes_label_source_check;
