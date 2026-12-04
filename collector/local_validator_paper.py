@@ -215,7 +215,6 @@ class LocalValidatorSimulationBackend:
         if set(invoked) - allowed or not set(expected_program_ids).issubset(set(invoked)):
             raise LocalValidatorError("transaction_program_allowlist_mismatch")
         addresses = [token_account, quote_account]
-        execution_started = time.monotonic()
         async with aiohttp.ClientSession(timeout=self.timeout) as session:
             before = await self._rpc(session, "getMultipleAccounts",
                 [addresses, {"encoding":"jsonParsed","commitment":"processed"}])
@@ -314,6 +313,13 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
         if self.journal_pool is not None:
             if not isinstance(idempotency_key, str) or not 16 <= len(idempotency_key) <= 128:
                 raise LocalValidatorError("local_validator_journal_idempotency_key_required")
+            if not isinstance(paper_account_id, str):
+                raise LocalValidatorError("local_validator_paper_account_id_required")
+            try:
+                if str(UUID(paper_account_id)) != paper_account_id.lower():
+                    raise ValueError()
+            except (ValueError, TypeError, AttributeError):
+                raise LocalValidatorError("local_validator_paper_account_id_invalid") from None
             if not isinstance(strategy_input_envelope, str) or not 2 <= len(strategy_input_envelope) <= 28_000:
                 raise LocalValidatorError("local_validator_strategy_input_envelope_required")
             if not strategy_input_envelope.lstrip().startswith("{") or not strategy_input_envelope.rstrip().endswith("}"):
