@@ -1,0 +1,236 @@
+"""Strict, fail-closed decoders for Pump/PumpSwap fee account evidence.
+
+Account owners are supplied by the caller from the pinned deployment manifest; this
+module intentionally does not guess the Pump Fees program id. These decoders only
+produce account evidence. They do not make a quote executable.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+PUMPSWAP_PROGRAM_ID = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+PUMP_FEES_PROGRAM_ID = "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"
+PUMP_GLOBAL_DISC = bytes((167, 232, 232, 177, 200, 108, 114, 127))
+PUMP_FEE_CONFIG_DISC = bytes((143, 52, 146, 187, 219, 123, 76, 155))
+PUMPSWAP_GLOBAL_CONFIG_DISC = bytes((149, 8, 156, 202, 160, 252, 176, 217))
+TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+
+
+class AccountDecodeError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class DecodedFees:
+    lp_fee_bps: int
+    protocol_fee_bps: int
+    creator_fee_bps: int
+
+
+@dataclass(frozen=True)
+class DecodedFeeTier:
+    market_cap_lamports_threshold: int
+    fees: DecodedFees
+
+
+@dataclass(frozen=True)
+class PumpFeeConfig:
+    bump: int
+    admin: str
+    flat_fees: DecodedFees
+    fee_tiers: tuple[DecodedFeeTier, ...]
+    stable_fee_tiers: tuple[DecodedFeeTier, ...]
+    exotic_flat_fees: DecodedFees
+
+
+@dataclass(frozen=True)
+class PumpGlobalFees:
+    fee_basis_points: int
+    creator_fee_basis_points: int
+    block0_tax_bps: int
+    enable_migrate: bool
+    pool_migration_fee: int
+
+
+@dataclass(frozen=True)
+class PumpSwapGlobalFees:
+    lp_fee_basis_points: int
+    protocol_fee_basis_points: int
+    coin_creator_fee_basis_points: int
+    disable_flags: int
+    buyback_basis_points: int
+
+
+@dataclass(frozen=True)
+class TransferFee:
+    epoch: int
+    maximum_fee: int
+    basis_points: int
+
+
+@dataclass(frozen=True)
+class Token2022TransferFeeConfig:
+    older: TransferFee
+    newer: TransferFee
+
+    def for_epoch(self, epoch: int) -> TransferFee:
+        if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+            raise AccountDecodeError("token_2022_epoch_invalid")
+        return self.newer if epoch >= self.newer.epoch else self.older
+
+
+def _owner(data: bytes, actual_owner: str, expected_owner: str) -> None:
+    if not expected_owner or actual_owner != expected_owner:
+        raise AccountDecodeError("account_owner_mismatch")
+    if not isinstance(data, bytes):
+        raise AccountDecodeError("account_data_not_bytes")
+
+
+def _disc(data: bytes, expected: bytes, name: str) -> None:
+    if len(data) < 8 or data[:8] != expected:
+        raise AccountDecodeError(f"{name}_discriminator_mismatch")
+
+
+def _u(data: bytes, offset: int, size: int, name: str) -> int:
+    if offset < 0 or offset + size > len(data):
+        raise AccountDecodeError(f"{name}_truncated")
+    return int.from_bytes(data[offset:offset + size], "little")
+
+
+def _pubkey(data: bytes, offset: int, name: str) -> str:
+    if offset < 0 or offset + 32 > len(data):
+        raise AccountDecodeError(f"{name}_truncated")
+    from solders.pubkey import Pubkey
+    return str(Pubkey.from_bytes(data[offset:offset + 32]))
+
+
+def _bool(data: bytes, offset: int, name: str) -> bool:
+    value = _u(data, offset, 1, name)
+    if value not in (0, 1):
+        raise AccountDecodeError(f"{name}_invalid_bool")
+    return bool(value)
+
+
+def _fees(data: bytes, offset: int) -> tuple[DecodedFees, int]:
+    values = tuple(_u(data, offset + i * 8, 8, "fee_rate") for i in range(3))
+    if any(v > 10_000 for v in values):
+        raise AccountDecodeError("fee_rate_out_of_range")
+    return DecodedFees(*values), offset + 24
+
+
+def _tiers(data: bytes, offset: int, name: str) -> tuple[tuple[DecodedFeeTier, ...], int]:
+    count = _u(data, offset, 4, f"{name}_count")
+    offset += 4
+    if count > 64:
+        raise AccountDecodeError(f"{name}_count_exceeds_limit")
+    result = []
+    previous = -1
+    for _ in range(count):
+        threshold = _u(data, offset, 16, f"{name}_threshold")
+        fees, offset = _fees(data, offset + 16)
+        if threshold <= previous:
+            raise AccountDecodeError(f"{name}_thresholds_not_increasing")
+        previous = threshold
+        result.append(DecodedFeeTier(threshold, fees))
+    return tuple(result), offset
+
+
+def decode_pump_fee_config(data: bytes, *, actual_owner: str, expected_owner: str = PUMP_FEES_PROGRAM_ID) -> PumpFeeConfig:
+    """Decode the Anchor FeeConfig layout from pump.json, including both tier vectors."""
+    _owner(data, actual_owner, expected_owner)
+    _disc(data, PUMP_FEE_CONFIG_DISC, "pump_fee_config")
+    if len(data) < 8 + 1 + 32 + 24 + 4 + 4 + 24:
+        raise AccountDecodeError("pump_fee_config_truncated")
+    bump = _u(data, 8, 1, "bump")
+    admin = _pubkey(data, 9, "admin")
+    flat, offset = _fees(data, 41)
+    tiers, offset = _tiers(data, offset, "fee_tiers")
+    stable, offset = _tiers(data, offset, "stable_fee_tiers")
+    exotic, offset = _fees(data, offset)
+    if offset != len(data):
+        raise AccountDecodeError("pump_fee_config_trailing_bytes")
+    return PumpFeeConfig(bump, admin, flat, tiers, stable, exotic)
+
+
+def decode_pump_global_fees(data: bytes, *, actual_owner: str) -> PumpGlobalFees:
+    """Decode Pump Global fee fields, including Block0 tax, from the current IDL."""
+    _owner(data, actual_owner, PUMP_PROGRAM_ID)
+    _disc(data, PUMP_GLOBAL_DISC, "pump_global")
+    if len(data) < 1104:
+        raise AccountDecodeError("pump_global_layout_truncated")
+    enable_migrate = _bool(data, 145, "enable_migrate")
+    fee_bps = _u(data, 105, 8, "fee_basis_points")
+    creator_bps = _u(data, 154, 8, "creator_fee_basis_points")
+    if fee_bps > 10_000 or creator_bps > 10_000:
+        raise AccountDecodeError("pump_global_fee_rate_out_of_range")
+    return PumpGlobalFees(
+        fee_basis_points=fee_bps,
+        creator_fee_basis_points=creator_bps,
+        block0_tax_bps=_u(data, 1096, 8, "block0_tax_bps"),
+        enable_migrate=enable_migrate,
+        pool_migration_fee=_u(data, 146, 8, "pool_migration_fee"),
+    )
+
+
+def decode_pumpswap_global_config(data: bytes, *, actual_owner: str) -> PumpSwapGlobalFees:
+    """Decode the fee-bearing prefix/fields of PumpSwap GlobalConfig from pump_amm.json."""
+    _owner(data, actual_owner, PUMPSWAP_PROGRAM_ID)
+    _disc(data, PUMPSWAP_GLOBAL_CONFIG_DISC, "pumpswap_global_config")
+    lp = _u(data, 40, 8, "lp_fee_basis_points")
+    protocol = _u(data, 48, 8, "protocol_fee_basis_points")
+    disable_flags = _u(data, 56, 1, "disable_flags")
+    creator = _u(data, 313, 8, "coin_creator_fee_basis_points")
+    buyback = _u(data, 899, 8, "buyback_basis_points")
+    if any(v > 10_000 for v in (lp, protocol, creator, buyback)):
+        raise AccountDecodeError("pumpswap_fee_rate_out_of_range")
+    return PumpSwapGlobalFees(lp, protocol, creator, disable_flags, buyback)
+
+
+def decode_token2022_transfer_fee_config(
+    data: bytes, *, actual_owner: str
+) -> Token2022TransferFeeConfig:
+    """Decode Token-2022 mint TLV TransferFeeConfig (extension type 1, length 108)."""
+    _owner(data, actual_owner, TOKEN_2022_PROGRAM_ID)
+    if len(data) < 166 or data[165] != 1:
+        raise AccountDecodeError("token_2022_mint_base_or_account_type_invalid")
+    offset = 166
+    found = None
+    while offset < len(data):
+        if offset + 4 > len(data):
+            raise AccountDecodeError("token_2022_tlv_header_truncated")
+        extension_type = _u(data, offset, 2, "tlv_type")
+        length = _u(data, offset + 2, 2, "tlv_length")
+        offset += 4
+        if extension_type == 0 and length == 0:
+            if any(data[offset:]):
+                raise AccountDecodeError("token_2022_tlv_nonzero_after_sentinel")
+            break
+        if length == 0 or offset + length > len(data):
+            raise AccountDecodeError("token_2022_tlv_length_invalid")
+        if extension_type == 1:
+            if found is not None or length != 108:
+                raise AccountDecodeError("token_2022_transfer_fee_extension_invalid")
+            payload = data[offset:offset + length]
+            # authorities (64), withheld amount (8), older and newer fee (18 each)
+            def fee(at: int) -> TransferFee:
+                epoch = _u(payload, at, 8, "transfer_fee_epoch")
+                maximum = _u(payload, at + 8, 8, "transfer_fee_maximum")
+                bps = _u(payload, at + 16, 2, "transfer_fee_basis_points")
+                if bps > 10_000:
+                    raise AccountDecodeError("token_2022_transfer_fee_bps_invalid")
+                return TransferFee(epoch, maximum, bps)
+            found = Token2022TransferFeeConfig(fee(72), fee(90))
+        offset += length
+    if found is None:
+        raise AccountDecodeError("token_2022_transfer_fee_extension_missing")
+    return found
+
+
+def calculate_transfer_fee(amount_raw: int, fee: TransferFee) -> int:
+    if isinstance(amount_raw, bool) or not isinstance(amount_raw, int) or amount_raw < 0:
+        raise AccountDecodeError("transfer_amount_invalid")
+    if amount_raw == 0 or fee.basis_points == 0:
+        return 0
+    # SPL Token-2022 rounds the fee up to the next raw unit, then caps it.
+    return min(fee.maximum_fee, (amount_raw * fee.basis_points + 9_999) // 10_000)
