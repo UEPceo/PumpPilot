@@ -39,6 +39,7 @@ pub struct BuiltTransaction {
     pub message_digest: String,
     pub serialized_transaction: Vec<u8>,
     pub required_signers: Vec<String>,
+    pub invoked_program_ids: Vec<String>,
     pub last_valid_block_height: u64,
 }
 
@@ -99,7 +100,10 @@ impl ExecutionIntent {
             || self.owner.len() < 32 || self.owner.len() > 44
             || self.input_amount_raw == 0 || self.minimum_output_raw == 0
             || self.expected_program_ids.is_empty()
-            || self.expected_program_ids.iter().any(|id| id.len() < 32 || id.len() > 44)
+            || self.expected_program_ids.iter().any(|id| id.len() < 32 || id.len() > 44
+                || !id.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l)))
+            || !self.mint.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l))
+            || !self.owner.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l))
             || self.recent_state_slot == 0 || self.expiry_slot < self.recent_state_slot
             || self.idempotency_key.trim().is_empty() {
             return Err(BackendError::InvalidIntent);
@@ -118,11 +122,13 @@ impl BuiltTransaction {
         if self.cluster != intent.cluster || self.serialized_transaction.is_empty()
             || self.message_digest.len() != 64
             || !self.message_digest.bytes().all(|b| b.is_ascii_hexdigit())
-            || self.required_signers.is_empty()
+            || self.required_signers.is_empty() || self.invoked_program_ids.is_empty()
             || self.last_valid_block_height == 0 {
             return Err(BackendError::TransactionNotBuilt);
         }
-        if !self.required_signers.iter().any(|signer| signer == &intent.owner) {
+        if !self.required_signers.iter().any(|signer| signer == &intent.owner)
+            || self.invoked_program_ids.iter().any(|program| !intent.expected_program_ids.contains(program))
+            || intent.expected_program_ids.iter().any(|program| !self.invoked_program_ids.contains(program)) {
             return Err(BackendError::InvalidIntent);
         }
         Ok(())
@@ -135,6 +141,8 @@ impl SimulationReceipt {
         intent: &ExecutionIntent,
         transaction: &BuiltTransaction,
     ) -> Result<(), BackendError> {
+        intent.validate()?;
+        transaction.validate_for(intent)?;
         if self.cluster != intent.cluster || self.message_digest != transaction.message_digest {
             return Err(BackendError::DigestMismatch);
         }
@@ -160,6 +168,9 @@ impl ReconciliationReceipt {
         simulation: &SimulationReceipt,
         transaction: &BuiltTransaction,
     ) -> Result<(), BackendError> {
+        intent.validate()?;
+        transaction.validate_for(intent)?;
+        simulation.validate_for(intent, transaction)?;
         if self.cluster != intent.cluster || self.message_digest != transaction.message_digest
             || self.idempotency_key != intent.idempotency_key {
             return Err(BackendError::DigestMismatch);
@@ -221,6 +232,7 @@ mod tests {
             message_digest: "a".repeat(64),
             serialized_transaction: vec![1, 2, 3],
             required_signers: vec![intent.owner.clone()],
+            invoked_program_ids: intent.expected_program_ids.clone(),
             last_valid_block_height: 100,
         }
     }
