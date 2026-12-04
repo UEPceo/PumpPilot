@@ -327,10 +327,12 @@ mod tests {
     }
 
     fn transaction(intent: &ExecutionIntent) -> BuiltTransaction {
+        let serialized_transaction = vec![1, 2, 3];
+        let message_digest = crate::paper_ledger_client::sha256_hex(&serialized_transaction);
         BuiltTransaction {
             cluster: intent.cluster,
-            message_digest: "a".repeat(64),
-            serialized_transaction: vec![1, 2, 3],
+            message_digest,
+            serialized_transaction,
             required_signers: vec![intent.owner.clone()],
             invoked_program_ids: intent.expected_program_ids.clone(),
             last_valid_block_height: 100,
@@ -340,7 +342,7 @@ mod tests {
     fn simulation(intent: &ExecutionIntent) -> SimulationReceipt {
         SimulationReceipt {
             cluster: intent.cluster,
-            message_digest: "a".repeat(64),
+            message_digest: crate::paper_ledger_client::sha256_hex(&[1, 2, 3]),
             simulation_slot: 11,
             succeeded: true,
             exact_account_deltas_verified: true,
