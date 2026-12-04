@@ -231,77 +231,107 @@ async def execute_devnet_pump_swap(
     expected_account_id: str, rpc_a: str, rpc_b: str,
     confirm_devnet_execution: bool = False,
 ) -> dict[str, Any]:
-    """Sign, dual-simulate, submit once only after two explicit gates, and reconcile."""
+    """Sign and simulate; broadcast only after durable intent plus two approval gates."""
     validate_request(request)
     _validate_plan(request, unsigned_plan)
     _validate_rpc_pair(rpc_a, rpc_b)
     reservation = await reserve_execution(conn, request)
     execution_id = UUID(str(request["execution_id"]))
     phase = reservation["status"]
-    if phase != "planned":
+    if phase not in {"planned", "signed", "simulated"}:
         return {"status": "existing_execution_requires_read_only_recovery",
                 "execution_id": str(execution_id), "stored_status": phase,
-                "broadcasted": False}
+                "broadcasted": phase in {"broadcast", "finalized", "reconciled", "unknown"}}
+    stored = await load_execution(conn, execution_id)
+    if stored is None:
+        raise RuntimeError("devnet_pump_journal_record_missing")
     unsigned_b64 = unsigned_plan["unsigned_transaction_base64"]
     unsigned_hash = _sha256_b64(unsigned_b64)
+    if (stored.get("unsigned_transaction_sha256") is not None
+            and stored["unsigned_transaction_sha256"] != unsigned_hash):
+        raise RuntimeError("devnet_pump_unsigned_plan_changed_on_resume")
     signature = None
     try:
-        from .turnkey_signer import sign_devnet_pump_transaction
-        signed_result = await sign_devnet_pump_transaction(
-            unsigned_b64, expected_account_id=expected_account_id,
-            expected_public_key=unsigned_plan["wallet"],
-            expected_mint=unsigned_plan["mint"],
-            expected_quote_mint=unsigned_plan["quote_mint"],
-            expected_curve_or_pool=unsigned_plan["market_address"],
-            expected_amount=unsigned_plan["instruction_amount_raw"],
-            expected_limit_amount=unsigned_plan["instruction_limit_raw"],
-            venue=unsigned_plan["venue"], leg=unsigned_plan["leg"],
-        )
-        signed_b64 = signed_result["signed_transaction"]
-        signature = verify_signed_transaction_pair(unsigned_b64, signed_b64, unsigned_plan["wallet"])
-        signed_hash = _sha256_b64(signed_b64)
-        await transition_execution(
-            conn, execution_id, "planned", "signed", signature=signature,
-            unsigned_hash=unsigned_hash, signed_hash=signed_hash,
-        )
-        phase = "signed"
-        await append_execution_event(
-            conn, execution_id, "turnkey_signed", "turnkey",
-            {"cluster": "devnet", "venue": unsigned_plan["venue"],
-             "signed_hash": signed_hash, "broadcasted": False}, signature=signature,
-        )
+        if phase == "planned":
+            from .turnkey_signer import sign_devnet_pump_transaction
+            signed_result = await sign_devnet_pump_transaction(
+                unsigned_b64, expected_account_id=expected_account_id,
+                expected_public_key=unsigned_plan["wallet"],
+                expected_mint=unsigned_plan["mint"],
+                expected_quote_mint=unsigned_plan["quote_mint"],
+                expected_curve_or_pool=unsigned_plan["market_address"],
+                expected_amount=unsigned_plan["instruction_amount_raw"],
+                expected_limit_amount=unsigned_plan["instruction_limit_raw"],
+                venue=unsigned_plan["venue"], leg=unsigned_plan["leg"],
+            )
+            signed_b64 = signed_result["signed_transaction"]
+            signature = verify_signed_transaction_pair(
+                unsigned_b64, signed_b64, unsigned_plan["wallet"],
+            )
+            signed_hash = _sha256_b64(signed_b64)
+            await transition_execution(
+                conn, execution_id, "planned", "signed", signature=signature,
+                unsigned_hash=unsigned_hash, signed_hash=signed_hash,
+                signed_transaction_b64=signed_b64,
+            )
+            phase = "signed"
+            await append_execution_event(
+                conn, execution_id, "turnkey_signed", "turnkey",
+                {"cluster": "devnet", "venue": unsigned_plan["venue"],
+                 "signed_hash": signed_hash, "broadcasted": False}, signature=signature,
+            )
+        else:
+            signed_b64 = stored.get("signed_transaction_base64")
+            if not isinstance(signed_b64, str) or not signed_b64:
+                raise RuntimeError("devnet_pump_signed_transaction_missing_on_resume")
+            signature = verify_signed_transaction_pair(
+                unsigned_b64, signed_b64, unsigned_plan["wallet"],
+            )
+            if (stored.get("signature") != signature
+                    or stored.get("signed_transaction_sha256") != _sha256_b64(signed_b64)):
+                raise RuntimeError("devnet_pump_signed_transaction_journal_mismatch")
+
         timeout = aiohttp.ClientTimeout(total=25)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             simulation = await simulate_signed_on_two_rpcs(session, rpc_a, rpc_b, signed_b64)
-            await transition_execution(conn, execution_id, "signed", "simulated")
-            phase = "simulated"
+            if phase == "signed":
+                await transition_execution(conn, execution_id, "signed", "simulated")
+                phase = "simulated"
             await append_execution_event(
                 conn, execution_id, "dual_simulation_passed", "dual_rpc",
                 {"rpc_a": simulation["rpc_a"], "rpc_b": simulation["rpc_b"],
                  "signature_verified": True}, signature=signature,
             )
-            if confirm_devnet_execution is not True or os.getenv(
-                "PUMPPILOT_DEVNET_PUMP_BROADCAST_APPROVED", ""
-            ).strip().lower() != "true":
+            if (confirm_devnet_execution is not True
+                    or os.getenv("PUMPPILOT_DEVNET_PUMP_BROADCAST_APPROVED", "").strip().lower() != "true"):
                 return {"status": "awaiting_explicit_devnet_approval",
                         "execution_id": str(execution_id), "signature": signature,
                         "stored_status": "simulated", "broadcasted": False,
                         "required_gates": ["confirm_devnet_execution=true",
                                            "PUMPPILOT_DEVNET_PUMP_BROADCAST_APPROVED=true"]}
+
+            # Commit the irreversible boundary before the network call. If the
+            # process dies or the response is ambiguous, future calls are recovery-only.
+            await transition_execution(conn, execution_id, "simulated", "broadcast")
+            phase = "broadcast"
+            await append_execution_event(
+                conn, execution_id, "broadcast_attempted", "runner",
+                {"cluster": "devnet", "retry_forbidden": True}, signature=signature,
+            )
             broadcast = await _broadcast_once(
                 session, rpc_a, rpc_b, signed_b64, signature,
                 wallet=unsigned_plan["wallet"], simulation=simulation,
                 confirm_devnet_execution=confirm_devnet_execution,
             )
-            await transition_execution(conn, execution_id, "simulated", "broadcast")
-            phase = "broadcast"
             await append_execution_event(
                 conn, execution_id, "broadcast_accepted", "rpc_a",
                 {"status": broadcast["status"], "broadcasted_now": broadcast["broadcasted_now"]},
                 signature=signature,
             )
             await wait_finalized_on_two_rpcs(session, rpc_a, rpc_b, signature)
-            tx_a, tx_b = await fetch_finalized_transaction_pair(session, rpc_a, rpc_b, signature)
+            tx_a, tx_b = await fetch_finalized_transaction_pair(
+                session, rpc_a, rpc_b, signature,
+            )
             reconciled = reconcile_dual_finalized_swaps(
                 tx_a, tx_b, expected_signature=signature,
                 expected_wallet=unsigned_plan["wallet"],
@@ -319,19 +349,27 @@ async def execute_devnet_pump_swap(
                 "minimum_output_raw": str(reconciled["minimum_output_raw"]),
                 "dual_rpc_reconciled": True,
             }
-            await append_execution_event(conn, execution_id, "provider_finalized", "rpc_a",
-                                         {"slot": reconciled["finalized_slot"]},
-                                         signature=signature, slot=reconciled["finalized_slot"])
-            await append_execution_event(conn, execution_id, "provider_finalized", "rpc_b",
-                                         {"slot": reconciled["finalized_slot"]},
-                                         signature=signature, slot=reconciled["finalized_slot"])
-            await transition_execution(conn, execution_id, "broadcast", "finalized",
-                                       final_evidence=final)
+            await append_execution_event(
+                conn, execution_id, "provider_finalized", "rpc_a",
+                {"slot": reconciled["finalized_slot"]}, signature=signature,
+                slot=reconciled["finalized_slot"],
+            )
+            await append_execution_event(
+                conn, execution_id, "provider_finalized", "rpc_b",
+                {"slot": reconciled["finalized_slot"]}, signature=signature,
+                slot=reconciled["finalized_slot"],
+            )
+            await transition_execution(
+                conn, execution_id, "broadcast", "finalized", final_evidence=final,
+            )
             phase = "finalized"
-            await append_execution_event(conn, execution_id, "balances_reconciled", "dual_rpc",
-                                         final, signature=signature, slot=reconciled["finalized_slot"])
-            await transition_execution(conn, execution_id, "finalized", "reconciled",
-                                       final_evidence=final)
+            await append_execution_event(
+                conn, execution_id, "balances_reconciled", "dual_rpc",
+                final, signature=signature, slot=reconciled["finalized_slot"],
+            )
+            await transition_execution(
+                conn, execution_id, "finalized", "reconciled", final_evidence=final,
+            )
             return {"status": "reconciled", "execution_id": str(execution_id),
                     "signature": signature, "broadcasted": True,
                     "paper_fill_created": False, "live_enabled": False, **reconciled}
@@ -370,7 +408,6 @@ async def execute_devnet_pump_swap(
             return {"status": "unknown_requires_read_only_recovery",
                     "execution_id": str(execution_id), "signature": signature,
                     "failure_code": code, "broadcasted": "unknown"}
-        raise
 
 
 async def recover_devnet_pump_execution(
