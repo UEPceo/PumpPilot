@@ -361,11 +361,22 @@ fn process_candidate_preselection(
                                         fee_fraction,
                                         slippage_fraction,
                                     };
+                                    let total_fees = [
+                                        quote.buy_signature_fee_lamports,
+                                        quote.buy_priority_fee_lamports,
+                                        quote.buy_rent_fee_lamports,
+                                        quote.sell_signature_fee_lamports,
+                                        quote.sell_priority_fee_lamports,
+                                        quote.sell_rent_fee_lamports,
+                                    ].iter().map(|fee| fee.unwrap_or(0) as u128).sum::<u128>();
+                                    let route_return_pct =
+                                        (quote.sell_output_lamports as f64 / quote.buy_input_raw as f64 - 1.0) * 100.0;
+                                    let fee_drag_pct = total_fees as f64 / quote.buy_input_raw as f64 * 100.0;
+                                    let stressed_net_return_pct = route_return_pct - fee_drag_pct - 1.0
+                                        - quote.buy_price_impact_pct.abs() - quote.sell_price_impact_pct.abs();
                                     let quote_evidence = format!(
                                         "{{\"jupiter_round_trip_quote\":{{\"quote_id\":{},\"age_ms\":{},\"route_return_pct\":{},\"stressed_net_return_pct\":{},\"paper_simulation_only\":true,\"indicative_only\":true}}}}",
-                                        quote.quote_id, quote.age_ms,
-                                        (quote.sell_output_lamports as f64 / quote.buy_input_raw as f64 - 1.0) * 100.0,
-                                        quote.buy_price_impact_pct + quote.sell_price_impact_pct
+                                        quote.quote_id, quote.age_ms, route_return_pct, stressed_net_return_pct
                                     );
                                     match book.open_adaptive_persisted(
                                         runtime, &build.input, SetupKey { regime, setup },
@@ -427,9 +438,8 @@ fn process_candidate_preselection(
             (hash ^ byte as u64).wrapping_mul(0x100000001b3)
         });
         let observation_id = format!("preselect-{:016x}", fingerprint_hash);
-        // Candidate observations preserve the learner's actual decision. Even an
-        // EnterPaper/EnterPaperResearch result is an audit intent only here: this worker
-        // never calls the paper-entry endpoint and never creates a fill or position.
+        // Candidate observations preserve the learner's actual decision and whether a
+        // quote-only simulated entry was durably recorded. No live authorization is emitted.
         let evidence_json = format!(
             "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"entry_authorization_supported\":false,\"paper_entry_submitted\":{}}",
             state, score, flow, buyers, sellers, candles,
