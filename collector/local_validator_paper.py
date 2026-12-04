@@ -50,6 +50,13 @@ def _transaction_programs(encoded: str, signer: str) -> tuple[bytes, tuple[str, 
         raise LocalValidatorError("address_lookup_tables_not_supported")
     if len(tx.signatures) != 1 or tx.signatures[0] != Signature.default():
         raise LocalValidatorError("signed_transaction_not_allowed")
+    try:
+        if any(tx.verify_with_results()):
+            raise LocalValidatorError("signed_transaction_not_allowed")
+    except LocalValidatorError:
+        raise
+    except Exception as exc:
+        raise LocalValidatorError("transaction_signature_state_invalid") from exc
     programs = []
     for instruction in message.instructions:
         try:
