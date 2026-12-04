@@ -285,6 +285,13 @@ async def execute_local_pump_round_trip(
         raise LocalValidatorError("local_fixture_venue_or_mint_invalid")
     if not 16 <= len(round_trip_id) <= 90:
         raise LocalValidatorError("local_fixture_round_trip_id_invalid")
+    if not isinstance(paper_account_id, str):
+        raise LocalValidatorError("local_fixture_paper_account_id_required")
+    try:
+        if str(UUID(paper_account_id)) != paper_account_id.lower():
+            raise ValueError()
+    except (ValueError, TypeError, AttributeError):
+        raise LocalValidatorError("local_fixture_paper_account_id_invalid") from None
     if strategy_input_envelope is not None and (
         not isinstance(strategy_input_envelope, str) or not 2 <= len(strategy_input_envelope) <= 28_000
         or not strategy_input_envelope.lstrip().startswith("{") or not strategy_input_envelope.rstrip().endswith("}")
