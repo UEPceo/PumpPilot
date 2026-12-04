@@ -157,6 +157,10 @@ def _load_manifest(path: Path) -> tuple[str, dict[str, str], list[str]]:
         if (venue == "pump" and name == "associated_quote_bonding_curve"
                 and quote_mint == "So11111111111111111111111111111111111111112"):
             continue
+        # PumpSwap's buyback quote ATA is deterministically created locally by
+        # the ephemeral payer; cloning a funded mainnet ATA is unnecessary.
+        if venue == "pumpswap" and name == "buyback_fee_recipient":
+            continue
         if value not in BUILTINS and value not in addresses:
             addresses.append(value)
     if not addresses:
