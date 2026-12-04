@@ -7,10 +7,15 @@ loopback-only LocalValidatorExecutionBackend.
 """
 from __future__ import annotations
 
+import base64
 from typing import Mapping
 
+from solders.hash import Hash
 from solders.instruction import AccountMeta, Instruction
+from solders.message import Message
 from solders.pubkey import Pubkey
+from solders.signature import Signature
+from solders.transaction import VersionedTransaction
 
 PUMP_PROGRAM_ID = Pubkey.from_string("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P")
 PUMPSWAP_PROGRAM_ID = Pubkey.from_string("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA")
@@ -116,3 +121,30 @@ def build_swap_instruction(
         for index, key in enumerate(keys)
     ]
     return Instruction(program, data, metas)
+
+
+def build_unsigned_swap_transaction(
+    *, venue: str, leg: str, accounts: Mapping[str, str],
+    amount_raw: int, limit_amount_raw: int, recent_blockhash: str,
+    allow_partial_fill: bool = False,
+) -> str:
+    """Compile the pinned swap instruction into a legacy unsigned transaction.
+
+    Address lookup tables and extra top-level instructions are intentionally
+    absent; the existing Pump guard requires exactly one swap instruction.
+    """
+    ix = build_swap_instruction(
+        venue=venue, leg=leg, accounts=accounts,
+        amount_raw=amount_raw, limit_amount_raw=limit_amount_raw,
+        allow_partial_fill=allow_partial_fill,
+    )
+    try:
+        blockhash = Hash.from_string(recent_blockhash)
+        payer = _pubkey(accounts["user"], "user")
+        message = Message.new_with_blockhash([ix], payer, blockhash)
+        tx = VersionedTransaction.populate(message, [Signature.default()])
+        return base64.b64encode(bytes(tx)).decode("ascii")
+    except PumpInstructionBuildError:
+        raise
+    except Exception:
+        raise PumpInstructionBuildError("unsigned_transaction_compile_failed") from None
