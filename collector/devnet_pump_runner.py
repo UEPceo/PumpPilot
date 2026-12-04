@@ -271,7 +271,7 @@ def _require_pump_broadcast_approval(confirm: bool) -> None:
         raise DevnetOrcaExecutionError("devnet_pump_broadcast_not_approved")
 
 
-async def _broadcast_pump(session,rpc_a,rpc_b,signed_b64,signature,*,wallet,simulation,confirm):
+async def _broadcast_pump(session,rpc_a,rpc_b,signed_b64,signature,*,wallet,simulation,permit: DevnetSubmissionPermit):
     from solders.transaction import VersionedTransaction
     _validate_rpc_pair(rpc_a,rpc_b)
     if simulation.get("signature") != signature or simulation.get("signature_verified") is not True:
@@ -288,12 +288,8 @@ async def _broadcast_pump(session,rpc_a,rpc_b,signed_b64,signature,*,wallet,simu
     genesis=await __import__("asyncio").gather(_rpc(session,rpc_a,"getGenesisHash",[]),_rpc(session,rpc_b,"getGenesisHash",[]))
     if genesis != [DEVNET_GENESIS_HASH,DEVNET_GENESIS_HASH]:
         raise DevnetOrcaExecutionError("devnet_pump_genesis_mismatch")
-    permit = DevnetSubmissionPermit(
-        operator_approved=confirm,
-        expected_genesis_hash=DEVNET_GENESIS_HASH,
-    )
     permit.validate()
-    _require_pump_broadcast_approval(confirm)
+    _require_pump_broadcast_approval(permit.operator_approved)
     statuses=await __import__("asyncio").gather(_signature_status(session,rpc_a,signature),_signature_status(session,rpc_b,signature))
     if any(x is not None for x in statuses):
         return {"status":"already_submitted","signature":signature,"broadcasted_now":False}
@@ -533,7 +529,8 @@ async def execute_devnet_pump_swap(conn, *, request:dict[str,Any], unsigned_plan
                     operator_approved=confirm_devnet_execution,
                     expected_genesis_hash=DEVNET_GENESIS_HASH,
                 )
-                result=await _broadcast_pump(session,rpc_a,rpc_b,signed_b64,signature,wallet=unsigned_plan["wallet"],simulation=simulation,confirm=confirm_devnet_execution)
+                result=await _broadcast_pump(session,rpc_a,rpc_b,signed_b64,signature,
+                    wallet=unsigned_plan["wallet"],simulation=simulation,permit=permit)
                 receipt={"cluster":"devnet","message_digest":signed_hash,"signature":result.get("signature"),
                          "accepted":result.get("status") in {"broadcast_accepted","already_submitted","submission_observed_after_transport_error"},
                          "finalized":False}
