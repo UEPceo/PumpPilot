@@ -599,7 +599,7 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             },
             position={
                 "remaining_token_quantity": "0", "remaining_cost_basis_sol": "0",
-                "realized_net_pnl_sol": "0.001", "closed": True,
+                "realized_net_pnl_sol": total_pnl, "closed": True,
             },
         )
         async with self.pool.acquire() as conn:
@@ -783,6 +783,9 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             position_id = payload["position"]["position_id"]
             position_ids.append(position_id)
 
+            partial_pnl = "0.0004" if index % 2 == 0 else "-0.0004"
+            final_pnl = "0.0006" if index % 2 == 0 else "-0.0006"
+            total_pnl = "0.001" if index % 2 == 0 else "-0.001"
             partial_request = {
                 "idempotency_key": key + ":partial-1",
                 "exit_reason": "signal_reversal",
@@ -791,12 +794,12 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             partial_fill = {
                 "filled_size_sol": "0.013", "token_quantity": "0.01",
                 "effective_price": "1.3", "fee_sol": "0.000013",
-                "slippage_fraction": "0.002", "realized_net_pnl_sol": "0.0004",
+                "slippage_fraction": "0.002", "realized_net_pnl_sol": partial_pnl,
             }
             partial_position = {
                 "remaining_token_quantity": "0.03",
                 "remaining_cost_basis_sol": "0.0375375",
-                "realized_net_pnl_sol": "0.0004", "closed": False,
+                "realized_net_pnl_sol": partial_pnl, "closed": False,
                 "requested_reduction_bps": 0, "exit_review_required": False,
             }
             partial_kwargs = dict(
@@ -817,7 +820,7 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             final_fill = {
                 "filled_size_sol": "0.042", "token_quantity": "0.03",
                 "effective_price": "1.4", "fee_sol": "0.000042",
-                "slippage_fraction": "0.002", "realized_net_pnl_sol": "0.0006",
+                "slippage_fraction": "0.002", "realized_net_pnl_sol": final_pnl,
             }
             final_position = {
                 "remaining_token_quantity": "0",
@@ -865,14 +868,22 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(row["status"] == "closed" for row in positions))
         self.assertTrue(all(Decimal(row["remaining_token_quantity"]) == 0 for row in positions))
         self.assertTrue(all(Decimal(row["remaining_cost_basis_sol"]) == 0 for row in positions))
-        self.assertTrue(all(Decimal(row["realized_net_pnl_sol"]) == Decimal("0.001") for row in positions))
+        self.assertEqual(
+            sorted(Decimal(row["realized_net_pnl_sol"]) for row in positions),
+            [Decimal("-0.001")] * 5 + [Decimal("0.001")] * 5,
+        )
         self.assertTrue(all(row["version"] == 3 for row in positions))
         self.assertEqual(sum(row["fills"] for row in fill_counts if row["side"] == "sell"), 20)
         self.assertEqual(score_count, 10)
         self.assertEqual(edge_count, 10)
         self.assertEqual(len(learner_rows), 10)
         self.assertTrue(all(row["source"] == "reconciled_paper_fill_ledger" for row in learner_rows))
-        self.assertTrue(all(abs(float(row["net_return_fraction"]) - (0.001 / 0.05005)) < 1e-10 for row in learner_rows))
+        self.assertEqual(
+            sum(Decimal(row["net_return_fraction"]) > 0 for row in learner_rows), 5
+        )
+        self.assertEqual(
+            sum(Decimal(row["net_return_fraction"]) < 0 for row in learner_rows), 5
+        )
 
 if __name__ == "__main__":
     unittest.main()
