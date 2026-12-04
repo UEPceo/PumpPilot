@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import json
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 import aiohttp
@@ -388,5 +389,31 @@ async def persist_pumpswap_quote(conn, snapshot: PumpSwapSnapshot, quote: PumpSw
             "provider_b_slot": snapshot.provider_b_slot,
             "source_slots": snapshot.source_slots,
         }, sort_keys=True, separators=(",", ":")),
+    )
+    now = datetime.now(timezone.utc)
+    await conn.execute(
+        """INSERT INTO wallet_graph_nodes
+           (entity_id,entity_kind,label,first_seen_at,last_seen_at,label_source)
+           VALUES($1,'token',$1,$2,$2,'pumpfun-pumpswap-rpc')
+           ON CONFLICT(entity_id) DO UPDATE SET last_seen_at=GREATEST(
+             wallet_graph_nodes.last_seen_at,EXCLUDED.last_seen_at),updated_at=now()""",
+        snapshot.mint, now,
+    )
+    await conn.execute(
+        """INSERT INTO wallet_graph_nodes
+           (entity_id,entity_kind,label,first_seen_at,last_seen_at,label_source)
+           VALUES($1,'pool',$1,$2,$2,'pumpfun-pumpswap-rpc')
+           ON CONFLICT(entity_id) DO UPDATE SET last_seen_at=GREATEST(
+             wallet_graph_nodes.last_seen_at,EXCLUDED.last_seen_at),updated_at=now()""",
+        snapshot.pool_address, now,
+    )
+    await conn.execute(
+        """INSERT INTO wallet_graph_edges
+           (from_entity_id,to_entity_id,relation,first_seen_at,last_seen_at,event_count,confidence)
+           VALUES($1,$2,'trades_in',$3,$3,0,0.95)
+           ON CONFLICT(from_entity_id,to_entity_id,relation) DO UPDATE SET
+             last_seen_at=GREATEST(wallet_graph_edges.last_seen_at,EXCLUDED.last_seen_at),
+             confidence=GREATEST(wallet_graph_edges.confidence,EXCLUDED.confidence)""",
+        snapshot.mint, snapshot.pool_address, now,
     )
     return int(row["quote_id"])
