@@ -117,39 +117,66 @@ async def label_matured_observations(pool, *, limit: int = 200) -> int:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984210)
             observations = await conn.fetch(
-                """SELECT o.account_id,o.observation_id,o.mint,o.action,o.score,
-                          o.evidence,o.observed_at_ms,
-                          ARRAY(
-                            SELECT h.seconds FROM unnest(ARRAY[300,900,3600]::int[]) h(seconds)
-                            WHERE o.observed_at_ms <= $2::bigint - (h.seconds+120)::bigint*1000
-                              AND NOT EXISTS (
-                                SELECT 1 FROM paper_strategy_shadow_outcomes x
-                                WHERE x.account_id=o.account_id
-                                  AND x.observation_id=o.observation_id
-                                  AND x.horizon_seconds=h.seconds
-                              )
-                          ) AS missing_horizons
-                   FROM paper_strategy_observations o
-                   WHERE o.observed_at_ms <= $1
-                     AND EXISTS (
-                       SELECT 1 FROM collector_market_snapshots s
+                """WITH observation_entry AS (
+                     SELECT o.account_id,o.observation_id,o.mint,o.action,o.score,
+                            o.evidence,o.observed_at_ms,e.snapshot_id AS entry_snapshot_id,
+                            e.pair_address,e.observed_at AS entry_at
+                     FROM paper_strategy_observations o
+                     JOIN LATERAL (
+                       SELECT snapshot_id,pair_address,observed_at
+                       FROM collector_market_snapshots s
                        WHERE s.token_mint=o.mint AND s.target_is_base=TRUE
                          AND s.price_usd>0 AND s.liquidity_usd>0
                          AND s.observed_at >= to_timestamp(o.observed_at_ms/1000.0)
                          AND s.observed_at <= to_timestamp(o.observed_at_ms/1000.0)
                              + interval '120 seconds'
-                     )
-                     AND EXISTS (
-                       SELECT 1 FROM unnest(ARRAY[300,900,3600]::int[]) h(seconds)
-                       WHERE o.observed_at_ms <= $2 - (h.seconds+120)*1000
-                         AND NOT EXISTS (
-                           SELECT 1 FROM paper_strategy_shadow_outcomes x
-                           WHERE x.account_id=o.account_id
-                             AND x.observation_id=o.observation_id
-                             AND x.horizon_seconds=h.seconds
-                         )
-                     )
-                   ORDER BY o.observed_at_ms
+                       ORDER BY s.observed_at ASC,s.liquidity_usd DESC
+                       LIMIT 1
+                     ) e ON TRUE
+                     WHERE o.observed_at_ms <= $1
+                   ),
+                   missing AS (
+                     SELECT e.*,h.seconds AS horizon_seconds,
+                            e.entry_at + h.seconds * interval '1 second' AS target_at,
+                            e.entry_at + (h.seconds+120) * interval '1 second' AS deadline_at
+                     FROM observation_entry e
+                     CROSS JOIN unnest(ARRAY[300,900,3600]::int[]) h(seconds)
+                     WHERE e.observed_at_ms <= $2 - (h.seconds+120)::bigint*1000
+                       AND NOT EXISTS (
+                         SELECT 1 FROM paper_strategy_shadow_outcomes x
+                         WHERE x.account_id=e.account_id AND x.observation_id=e.observation_id
+                           AND x.horizon_seconds=h.seconds
+                       )
+                   ),
+                   eligible AS (
+                     SELECT m.*,
+                            (SELECT count(*) FROM collector_market_snapshots s
+                             WHERE s.token_mint=m.mint AND s.pair_address=m.pair_address
+                               AND s.target_is_base=TRUE AND s.price_usd>0 AND s.liquidity_usd>0
+                               AND s.observed_at BETWEEN m.entry_at AND m.deadline_at) AS sample_count,
+                            (SELECT bool_or(s.observed_at >= m.target_at)
+                             FROM collector_market_snapshots s
+                             WHERE s.token_mint=m.mint AND s.pair_address=m.pair_address
+                               AND s.target_is_base=TRUE AND s.price_usd>0 AND s.liquidity_usd>0
+                               AND s.observed_at BETWEEN m.entry_at AND m.deadline_at) AS endpoint_present,
+                            (SELECT max(path.observed_at-path.prev_at)
+                             FROM (
+                               SELECT s.observed_at,
+                                      lag(s.observed_at) OVER(ORDER BY s.observed_at,s.snapshot_id) AS prev_at
+                               FROM collector_market_snapshots s
+                               WHERE s.token_mint=m.mint AND s.pair_address=m.pair_address
+                                 AND s.target_is_base=TRUE AND s.price_usd>0 AND s.liquidity_usd>0
+                                 AND s.observed_at BETWEEN m.entry_at AND m.deadline_at
+                             ) path WHERE path.prev_at IS NOT NULL) AS max_gap
+                     FROM missing m
+                   )
+                   SELECT account_id,observation_id,mint,action,score,evidence,observed_at_ms,
+                          array_agg(horizon_seconds ORDER BY horizon_seconds) AS missing_horizons
+                   FROM eligible
+                   WHERE sample_count >= 3 AND endpoint_present IS TRUE
+                     AND max_gap <= interval '120 seconds'
+                   GROUP BY account_id,observation_id,mint,action,score,evidence,observed_at_ms
+                   ORDER BY observed_at_ms ASC
                    LIMIT $3""",
                 int(now.timestamp() * 1000),
                 int(now.timestamp() * 1000),
