@@ -93,9 +93,9 @@ def build_bonding_curve_fee_schedule_for_state(
 ) -> tuple[FeeScheduleEvidence, PumpFeeRates, dict[str, Any]]:
     global_ev = _require_evidence(global_evidence, "pump_global")
     config_ev = _require_evidence(fee_config_evidence, "pump_fee_config")
-    if global_ev.owner != PUMP_PROGRAM_ID or not hasattr(global_ev.decoded, "block0_tax_bps"):
+    if not hasattr(global_ev.decoded, "block0_tax_bps"):
         raise PumpFeeIntegrationError("pump_global_evidence_invalid")
-    if config_ev.owner != PUMP_FEES_PROGRAM_ID or not hasattr(config_ev.decoded, "fee_tiers"):
+    if not hasattr(config_ev.decoded, "fee_tiers"):
         raise PumpFeeIntegrationError("pump_fee_config_evidence_invalid")
     if not all(hasattr(curve_state, field) for field in (
         "token_total_supply", "virtual_quote_reserves", "virtual_token_reserves", "slot"
@@ -135,7 +135,7 @@ def build_bonding_curve_fee_schedule_for_state(
         token_digest = None
     elif mint_owner == TOKEN_2022_PROGRAM_ID:
         token_ev = _require_evidence(token_2022_evidence, "token_2022_mint")
-        if token_ev.owner != TOKEN_2022_PROGRAM_ID or not isinstance(
+        if not isinstance(
             token_ev.decoded, Token2022TransferFeeConfig
         ):
             raise PumpFeeIntegrationError("token_2022_transfer_fee_decode_invalid")
