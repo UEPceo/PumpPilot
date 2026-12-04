@@ -184,6 +184,10 @@ async def fetch_pumpswap_snapshot(
     global_cfg = decode_pumpswap_global_config(global_a.data, actual_owner=global_a.owner)
     if global_cfg.disable_flags & (1 << 3) or global_cfg.disable_flags & (1 << 4):
         raise PumpSwapQuoteError("pumpswap_trading_disabled")
+    # The current quote model does not yet allocate the protocol buyback slice
+    # to its dedicated recipient. Never silently omit a non-zero component.
+    if global_cfg.buyback_basis_points:
+        raise PumpSwapQuoteError("pumpswap_buyback_fee_not_supported")
     if fee_a.owner != PUMP_FEES_PROGRAM_ID:
         raise PumpSwapQuoteError("pumpswap_fee_config_owner_mismatch")
     fee_cfg = decode_pump_fee_config(fee_a.data, actual_owner=fee_a.owner)
