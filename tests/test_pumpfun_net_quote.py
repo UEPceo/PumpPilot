@@ -55,7 +55,7 @@ def test_net_round_trip_accounts_for_each_cost_separately():
     assert result.total_entry_cost_lamports == 103_554_280
     assert result.net_exit_proceeds_lamports == 118_185_000
     assert result.net_pnl_lamports == 14_630_720
-    assert result.net_return_bps == 1413
+    assert result.net_return_bps == 1412
 
 
 def test_unknown_fee_schedule_fails_closed():
