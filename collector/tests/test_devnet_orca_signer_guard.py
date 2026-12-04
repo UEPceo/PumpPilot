@@ -122,6 +122,11 @@ class OrcaSwapV2GuardTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "orca_swap_min_output_mismatch"):
             validate_orca_swap_v2_transaction(encoded, **expected)
 
+    def test_enforces_signer_level_wsol_amount_cap(self):
+        encoded, expected = _build_transaction(amount=5_000_001)
+        with self.assertRaisesRegex(ValueError, "orca_wsol_input_exceeds_devnet_cap"):
+            validate_orca_swap_v2_transaction(encoded, **expected)
+
     def test_rejects_additional_top_level_program(self):
         encoded, expected = _build_transaction(extra_instructions=[
             Instruction(Pubkey.from_string(SYSTEM_PROGRAM_ID), bytes(12), [])
