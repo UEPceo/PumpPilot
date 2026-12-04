@@ -161,11 +161,13 @@ def calculate_net_round_trip(
 
     buy_fees = sum((
         amounts.buy_protocol_fee_lamports, amounts.buy_creator_fee_lamports,
+        amounts.buy_lp_fee_lamports, amounts.buy_block0_fee_lamports,
         amounts.buy_network_fee_lamports, amounts.buy_priority_fee_lamports,
         amounts.buy_rent_lamports, amounts.buy_jito_tip_lamports,
     ))
     sell_fees = sum((
         amounts.sell_protocol_fee_lamports, amounts.sell_creator_fee_lamports,
+        amounts.sell_lp_fee_lamports, amounts.sell_block0_fee_lamports,
         amounts.sell_network_fee_lamports, amounts.sell_priority_fee_lamports,
         amounts.sell_rent_lamports, amounts.sell_jito_tip_lamports,
     ))
