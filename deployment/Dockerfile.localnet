@@ -25,6 +25,7 @@ USER 10001:10001
 ENV HOME=/home/pumppilot \
     PATH=/home/pumppilot/.local/share/solana/install/active_release/bin:$PATH
 
-RUN sh -c "$(curl -sSfL https://release.anza.xyz/${AGAVE_VERSION}/install)"
+RUN sh -c "$(curl -sSfL https://release.anza.xyz/${AGAVE_VERSION}/install)" \
+    && command -v solana-test-validator
 
 ENTRYPOINT ["python", "-m", "collector.local_p0_roundtrip"]
