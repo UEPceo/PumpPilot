@@ -24,7 +24,8 @@ from solders.transaction import VersionedTransaction
 from .auth import internal_request_signature
 from .local_validator_paper import LocalValidatorError, LocalValidatorExecutionBackend
 from .pump_instruction_builder import (
-    ASSOCIATED_TOKEN_PROGRAM_ID, PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID,
+    ASSOCIATED_TOKEN_PROGRAM_ID, BUYBACK_FEE_RECIPIENT_WALLETS,
+    PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID,
     SYSTEM_PROGRAM_ID as BUILDER_SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID,
     build_unsigned_swap_transaction,
 )
@@ -122,7 +123,8 @@ async def _send_setup(session: aiohttp.ClientSession, url: str, backend: LocalVa
 
 
 async def _ensure_user_accounts(backend: LocalValidatorExecutionBackend, mint: str, token_program: str,
-                                quote_budget_lamports: int, venue: str) -> tuple[str, str, int, int]:
+                                quote_budget_lamports: int, venue: str,
+                                buyback_fee_recipient: str) -> tuple[str, str, int, int]:
     from solders.pubkey import Pubkey
 
     url = backend.rpc_url
@@ -136,24 +138,40 @@ async def _ensure_user_accounts(backend: LocalValidatorExecutionBackend, mint: s
     async with aiohttp.ClientSession(timeout=backend.timeout) as session:
         airdrop = await _rpc(session, url, "requestAirdrop", [str(owner), max(1_000_000_000, quote_budget_lamports + 50_000_000)])
         await _confirm(session, url, airdrop)
+        buyback_ata = Pubkey.from_string(buyback_fee_recipient)
+        buyback_wallet = None
+        if venue == "pumpswap":
+            buyback_wallet = next((
+                wallet for wallet in BUYBACK_FEE_RECIPIENT_WALLETS
+                if _ata(wallet, quote_mint, quote_program) == buyback_ata
+            ), None)
+            if buyback_wallet is None:
+                raise LocalValidatorError("local_fixture_buyback_ata_not_in_pinned_allowlist")
+            lookup_addresses = [str(base_ata), str(quote_ata), str(buyback_ata)]
+        else:
+            lookup_addresses = [str(base_ata), str(quote_ata)]
         account_result = await _rpc(session, url, "getMultipleAccounts", [
-            [str(base_ata), str(quote_ata)], {"encoding": "base64", "commitment": "confirmed"},
+            lookup_addresses, {"encoding": "base64", "commitment": "confirmed"},
         ])
         values = account_result.get("value") if isinstance(account_result, dict) else None
-        if not isinstance(values, list) or len(values) != 2:
+        if not isinstance(values, list) or len(values) != len(lookup_addresses):
             raise LocalValidatorError("local_fixture_user_account_lookup_failed")
-        base_info, quote_info = values
+        base_info, quote_info = values[:2]
+        buyback_info = values[2] if venue == "pumpswap" else None
         setup: list[Instruction] = []
-        account_specs = [(base_ata, base_info, base_mint, base_program)]
+        account_specs = [(base_ata, base_info, base_mint, base_program, owner)]
         if venue == "pumpswap":
-            account_specs.append((quote_ata, quote_info, quote_mint, quote_program))
-        for address, info, mint_key, program in account_specs:
+            account_specs.extend([
+                (quote_ata, quote_info, quote_mint, quote_program, owner),
+                (buyback_ata, buyback_info, quote_mint, quote_program, buyback_wallet),
+            ])
+        for address, info, mint_key, program, token_owner in account_specs:
             if info is None:
                 setup.append(Instruction(
                     ASSOCIATED_TOKEN_PROGRAM_ID, b"",
                     [
                         AccountMeta(owner, True, True), AccountMeta(address, False, True),
-                        AccountMeta(owner, False, False), AccountMeta(mint_key, False, False),
+                        AccountMeta(token_owner, False, False), AccountMeta(mint_key, False, False),
                         AccountMeta(BUILDER_SYSTEM_PROGRAM_ID, False, False),
                         AccountMeta(program, False, False),
                     ],
@@ -287,6 +305,7 @@ async def execute_local_pump_round_trip(
 
     base_ata, quote_ata, rent_lamports, setup_network_fees = await _ensure_user_accounts(
         backend, mint, token_program, quote_budget_lamports, venue,
+        accounts["buyback_fee_recipient"],
     )
     if strategy_input_envelope is None:
         strategy_input_envelope = await fetch_strategy_input_envelope(mint, timeout=backend.timeout)
