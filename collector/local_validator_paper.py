@@ -48,6 +48,8 @@ def _transaction_programs(encoded: str, signer: str) -> tuple[bytes, tuple[str, 
         raise LocalValidatorError("transaction_signer_set_invalid")
     if getattr(message, "address_table_lookups", ()):
         raise LocalValidatorError("address_lookup_tables_not_supported")
+    if len(tx.signatures) != 1 or tx.signatures[0] != Signature.default():
+        raise LocalValidatorError("signed_transaction_not_allowed")
     programs = []
     for instruction in message.instructions:
         try:
@@ -113,7 +115,11 @@ class LocalValidatorSimulationBackend:
         expected_program_ids: set[str], mint: str, quote_mint: str,
         token_account: str, quote_account: str, leg: str,
         expected_input_raw: int, minimum_output_raw: int) -> dict[str, Any]:
-        raw, invoked = _transaction_programs(encoded_transaction, expected_signer)
+        raw, invoked, account_keys = _transaction_programs(encoded_transaction, expected_signer)
+        if not expected_program_ids:
+            raise LocalValidatorError("transaction_program_allowlist_empty")
+        if token_account not in account_keys or quote_account not in account_keys:
+            raise LocalValidatorError("token_accounts_not_in_transaction")
         allowed = set(expected_program_ids) | {COMPUTE_BUDGET_PROGRAM}
         if set(invoked) - allowed or not set(expected_program_ids).issubset(set(invoked)):
             raise LocalValidatorError("transaction_program_allowlist_mismatch")
