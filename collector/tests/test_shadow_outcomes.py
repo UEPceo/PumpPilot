@@ -54,5 +54,41 @@ class ShadowOutcomeTests(unittest.TestCase):
         self.assertEqual(float(label["max_adverse_excursion_fraction"]), 0.0)
 
 
+class ShadowLabelerQueryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_mature_dense_same_pair_paths_enter_label_batch(self):
+        from collector.shadow_outcomes import label_matured_observations
+
+        class Transaction:
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): return False
+
+        class Connection:
+            def __init__(self): self.query = None; self.args = None
+            def transaction(self): return Transaction()
+            async def execute(self, query, *args): return "SELECT 1"
+            async def fetch(self, query, *args):
+                self.query, self.args = query, args
+                return []
+
+        class Acquire:
+            def __init__(self, conn): self.conn = conn
+            async def __aenter__(self): return self.conn
+            async def __aexit__(self, *args): return False
+
+        class Pool:
+            def __init__(self): self.conn = Connection()
+            def acquire(self): return Acquire(self.conn)
+
+        pool = Pool()
+        self.assertEqual(await label_matured_observations(pool, limit=17), 0)
+        query = pool.conn.query
+        self.assertIn("JOIN LATERAL", query)
+        self.assertIn("endpoint_at", query)
+        self.assertIn("max_gap <= interval '120 seconds'", query)
+        self.assertIn("sample_count >= 3", query)
+        self.assertIn("ORDER BY observed_at_ms ASC", query)
+        self.assertEqual(pool.conn.args[2], 17)
+
+
 if __name__ == "__main__":
     unittest.main()
