@@ -263,13 +263,17 @@ async def execute_devnet_orca_swap(
                     "failure_code": code, "broadcasted": False}
         if phase in {"broadcast", "finalized"}:
             try:
-                await transition_execution(
-                    conn, execution_id, phase, "unknown", failure_code=code,
-                )
+                stored = await load_execution(conn, execution_id)
+                current = stored["status"] if stored else phase
                 await append_execution_event(
                     conn, execution_id, "recovery_observed", "runner",
                     {"failure_code": code, "manual_recovery_required": True},
+                    signature=signature if "signature" in locals() else None,
                 )
+                if current in {"simulated", "broadcast", "finalized"}:
+                    await transition_execution(
+                        conn, execution_id, current, "unknown", failure_code=code,
+                    )
             except Exception:
                 pass
             return {"status": "unknown_requires_recovery", "execution_id": str(execution_id),
