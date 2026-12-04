@@ -280,7 +280,7 @@ pub fn assess_jupiter_round_trip_quote(
     if !quote.transaction_built { reasons.push("transaction_not_built"); }
     if !quote.simulated { reasons.push("transaction_not_simulated"); }
     if !quote.execution_ready { reasons.push("execution_readiness_not_proven"); }
-    if quote.buy_price_impact_pct > 2.0 || quote.sell_price_impact_pct > 2.0 {
+    if quote.buy_price_impact_pct.abs() > 2.0 || quote.sell_price_impact_pct.abs() > 2.0 {
         reasons.push("route_impact_exceeds_limit");
     }
     let stressed_net_return_pct = if fees_complete {
@@ -300,8 +300,8 @@ pub fn assess_jupiter_round_trip_quote(
         && quote.token_decimals.is_some()
         && fees_complete
         && quote.transfer_fee_complete
-        && quote.buy_price_impact_pct <= 2.0
-        && quote.sell_price_impact_pct <= 2.0
+        && quote.buy_price_impact_pct.abs() <= 2.0
+        && quote.sell_price_impact_pct.abs() <= 2.0
         && stressed_net_return_pct.is_some_and(|value| value > 0.0);
     // This quote contract is observational. A separate validated transaction model
     // remains required before an executable entry may be authorized.
@@ -1032,6 +1032,26 @@ mod tests {
         let assessment = assess_jupiter_round_trip_quote(&quote).unwrap();
         assert!(assessment.paper_simulation_eligible);
         assert!(!assessment.entry_eligible);
+    }
+
+    #[test]
+    fn rejects_large_negative_price_impact_for_paper_simulation() {
+        let body = r#"{"quote_id":8,"mint":"So11111111111111111111111111111111111111112",
+            "age_ms":1000,"quote_size_lamports":"100000000",
+            "buy":{"in_amount":"100000000","out_amount":"2000000000","router":"jupiter",
+                "price_impact_pct":"-2.5","signature_fee_lamports":5000,
+                "priority_fee_lamports":1000,"rent_fee_lamports":0},
+            "sell":{"in_amount":"2000000000","out_amount":"102000000","router":"jupiter",
+                "price_impact_pct":"0.3","signature_fee_lamports":5000,
+                "priority_fee_lamports":1000,"rent_fee_lamports":0},
+            "quote_only":true,"transaction_built":false,"simulated":false,
+            "network_fees_complete":true,"transfer_fee_complete":true,
+            "execution_ready":false,"indicative_only":true,
+            "token_decimals":9,"token_decimals_verified":true}"#;
+        let quote = parse_jupiter_round_trip_quote(body).unwrap();
+        let assessment = assess_jupiter_round_trip_quote(&quote).unwrap();
+        assert!(!assessment.paper_simulation_eligible);
+        assert!(assessment.reasons.contains(&"route_impact_exceeds_limit"));
     }
 
     #[test]
