@@ -25,12 +25,24 @@ TOKEN_2022_PROGRAM_ID = Pubkey.from_string("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCX
 SYSTEM_PROGRAM_ID = Pubkey.default()
 ASSOCIATED_TOKEN_PROGRAM_ID = Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
 
+BUYBACK_FEE_RECIPIENT_WALLETS = tuple(Pubkey.from_string(value) for value in (
+    "5YxQFdt3Tr9zJLvkFccqXVUwhdTWJQc1fFg2YPbxvxeD",
+    "9M4giFFMxmFGXtc3feFzRai56WbBqehoSeRE5GK7gf7",
+    "GXPFM2caqTtQYC2cJ5yJRi9VDkpsYZXzYdwYpGnLmtDL",
+    "3BpXnfJaUTiwXnJNe7Ej1rcbzqTTQUvLShZaWazebsVR",
+    "5cjcW9wExnJJiqgLjq7DEG75Pm6JBgE1hNv4B2vHXUW6",
+    "EHAAiTxcdDwQ3U4bU6YcMsQGaekdzLS3B5SmYo46kJtL",
+    "5eHhjP8JaYkz83CWwvGU2uMUXefd3AazWGx4gpcuEEYD",
+    "A7hAgCzFw14fejgCp387JUJRMNyz4j89JKnhtKU8piqW",
+))
+WSOL_MINT = Pubkey.from_string("So11111111111111111111111111111111111111112")
+
 PUMP_ACCOUNTS = (
     "global", "base_mint", "quote_mint", "base_token_program",
     "quote_token_program", "bonding_curve", "associated_base_bonding_curve",
     "associated_quote_bonding_curve", "user", "associated_base_user",
-    "associated_quote_user", "creator_vault", "fee_config",
-    "associated_creator_vault", "system_program", "event_authority", "program",
+    "associated_quote_user", "user_volume_accumulator", "fee_config",
+    "buyback_fee_recipient", "system_program", "event_authority", "program",
 )
 PUMPSWAP_ACCOUNTS = (
     "pool", "user", "global_config", "base_mint", "quote_mint",
@@ -98,18 +110,26 @@ def _validate_accounts(venue: str, accounts: Mapping[str, str]) -> tuple[list[Pu
         global_pda, _ = Pubkey.find_program_address([b"global"], PUMP_PROGRAM_ID)
         fee_config, _ = Pubkey.find_program_address([b"fee_config", bytes(PUMP_PROGRAM_ID)], PUMP_FEE_PROGRAM_ID)
         event, _ = Pubkey.find_program_address([b"__event_authority"], PUMP_PROGRAM_ID)
-        if keys[5] != curve or keys[0] != global_pda or keys[12] != fee_config or keys[15] != event:
+        user = keys[8]
+        user_volume, _ = Pubkey.find_program_address(
+            [b"user_volume_accumulator", bytes(user)], PUMP_PROGRAM_ID,
+        )
+        if (keys[5] != curve or keys[0] != global_pda or keys[11] != user_volume
+                or keys[12] != fee_config or keys[14] != SYSTEM_PROGRAM_ID or keys[15] != event):
             raise PumpInstructionBuildError("pump_pda_binding_mismatch")
-        user, creator_vault = keys[8], keys[11]
         expected_atas = {
             6: _ata(curve, keys[1], keys[3]),
             7: _ata(curve, keys[2], keys[4]),
             9: _ata(user, keys[1], keys[3]),
             10: _ata(user, keys[2], keys[4]),
-            13: _ata(creator_vault, keys[2], keys[4]),
         }
         if any(keys[index] != expected for index, expected in expected_atas.items()):
             raise PumpInstructionBuildError("pump_associated_token_account_mismatch")
+        valid_buyback = set(BUYBACK_FEE_RECIPIENT_WALLETS) if keys[2] == WSOL_MINT else {
+            _ata(wallet, keys[2], keys[4]) for wallet in BUYBACK_FEE_RECIPIENT_WALLETS
+        }
+        if keys[13] not in valid_buyback:
+            raise PumpInstructionBuildError("pump_buyback_fee_recipient_mismatch")
     else:
         global_config, _ = Pubkey.find_program_address([b"global_config"], PUMPSWAP_PROGRAM_ID)
         fee_config, _ = Pubkey.find_program_address([b"fee_config", bytes(PUMPSWAP_PROGRAM_ID)], PUMP_FEE_PROGRAM_ID)
@@ -128,6 +148,11 @@ def _validate_accounts(venue: str, accounts: Mapping[str, str]) -> tuple[list[Pu
         )
         if any(keys[index] != expected for index, expected in expected_atas.items()) or keys[12] != user_volume:
             raise PumpInstructionBuildError("pumpswap_associated_account_mismatch")
+        valid_buyback = {
+            _ata(wallet, keys[4], keys[10]) for wallet in BUYBACK_FEE_RECIPIENT_WALLETS
+        }
+        if keys[14] not in valid_buyback:
+            raise PumpInstructionBuildError("pumpswap_buyback_fee_recipient_mismatch")
     return keys, program
 
 
