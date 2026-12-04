@@ -198,7 +198,7 @@ impl LocalAmmHarness {
         let post = digest(&state_bytes(self.sol_reserve_lamports, self.token_reserve_raw, simulated_slot));
         let output_amount_raw = output;
         let report = ExecutionEvidenceReport {
-            origin: SimulationOrigin::LocalDeterministicValidator,
+            origin: SimulationOrigin::LocalDeterministicHarness,
             leg,
             mint: self.config.mint.clone(),
             transaction_digest: intent.transaction_digest.clone(),
@@ -258,8 +258,8 @@ impl LocalPaperLedger {
         }
         let buy = round_trip.buy().report();
         let sell = round_trip.sell().report();
-        if buy.origin != SimulationOrigin::LocalDeterministicValidator
-            || sell.origin != SimulationOrigin::LocalDeterministicValidator
+        if buy.origin != SimulationOrigin::LocalDeterministicHarness
+            || sell.origin != SimulationOrigin::LocalDeterministicHarness
             || buy.leg != ExecutionLeg::Buy || sell.leg != ExecutionLeg::Sell
             || buy.mint != sell.mint || sell.input_amount_raw != buy.output_amount_raw {
             return Err(HarnessError::WrongLeg);
@@ -301,20 +301,40 @@ impl LocalPaperLedger {
         if close_amount_raw == 0 { return Err(HarnessError::InvalidCloseFraction); }
         let position = self.positions.iter_mut().find(|p| p.position_id == position_id && !p.closed)
             .ok_or(HarnessError::MissingPosition)?;
-        if sell_report.origin != SimulationOrigin::LocalDeterministicValidator
-            || sell_report.leg != ExecutionLeg::Sell || sell_report.mint != position.mint
-            || sell_report.input_amount_raw != close_amount_raw
+        let report = sell_report.report();
+        if report.origin != SimulationOrigin::LocalDeterministicHarness
+            || report.leg != ExecutionLeg::Sell || report.mint != position.mint
+            || report.input_amount_raw != close_amount_raw
             || close_amount_raw > position.remaining_token_amount_raw {
             return Err(HarnessError::WrongLeg);
         }
+        let remaining_before = position.remaining_token_amount_raw;
+        let close_cost = position.cost_basis_lamports.checked_mul(close_amount_raw)
+            .ok_or(HarnessError::ArithmeticOverflow)? / remaining_before;
+        let proceeds = sell_report.output_amount_raw
+            .checked_sub(sell_report.network_fees_lamports as u128)
+            .and_then(|v| v.checked_sub(sell_report.priority_fees_lamports as u128))
+            .and_then(|v| v.checked_sub(sell_report.rent_lamports as u128))
+            .and_then(|v| v.checked_sub(sell_report.transfer_fees_lamports as u128))
+            .ok_or(HarnessError::ArithmeticOverflow)?;
+        let pnl = i128::try_from(proceeds).map_err(|_| HarnessError::ArithmeticOverflow)?
+            - i128::try_from(close_cost).map_err(|_| HarnessError::ArithmeticOverflow)?;
         position.remaining_token_amount_raw -= close_amount_raw;
-        if position.remaining_token_amount_raw == 0 { position.closed = true; }
+        position.cost_basis_lamports -= close_cost;
+        position.realized_pnl_lamports = position.realized_pnl_lamports.checked_add(pnl)
+            .ok_or(HarnessError::ArithmeticOverflow)?;
+        if position.remaining_token_amount_raw == 0 {
+            position.closed = true;
+            position.cost_basis_lamports = 0;
+        }
         self.idempotency_keys.insert(key.to_string());
         Ok(position)
     }
 
     pub fn snapshot(&self) -> LocalLedgerSnapshot {
-        LocalLedgerSnapshot { positions: self.positions.clone(), idempotency_keys: self.idempotency_keys.iter().cloned().collect() }
+        let mut keys: Vec<String> = self.idempotency_keys.iter().cloned().collect();
+        keys.sort();
+        LocalLedgerSnapshot { positions: self.positions.clone(), idempotency_keys: keys }
     }
 
     pub fn recover(snapshot: LocalLedgerSnapshot) -> Self {
@@ -325,7 +345,7 @@ impl LocalPaperLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::paper_execution_evidence::ValidatedRoundTrip;
+    use crate::paper_execution_evidence::{ValidatedExecutionEvidence, ValidatedRoundTrip};
 
     fn pool() -> LocalAmmHarness {
         LocalAmmHarness::new(LocalPoolConfig {
@@ -431,8 +451,8 @@ mod tests {
         });
         let mut amm = pool();
         let sell = amm.simulate(amm.build_sell(400, 1, 10, 1).unwrap(), 10).unwrap();
-        assert_eq!(ledger.apply_partial_exit("open-1", "partial-1", &sell.report, 399), Err(HarnessError::WrongLeg));
-        let position = ledger.apply_partial_exit("open-1", "partial-1", &sell.report, 400).unwrap();
+        assert_eq!(ledger.apply_partial_exit("open-1", "partial-1", &&sell.report.validate().unwrap(), 399), Err(HarnessError::WrongLeg));
+        let position = ledger.apply_partial_exit("open-1", "partial-1", &&sell.report.validate().unwrap(), 400).unwrap();
         assert_eq!(position.remaining_token_amount_raw, 600);
         assert!(!position.closed);
     }
