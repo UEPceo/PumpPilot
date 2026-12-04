@@ -196,7 +196,7 @@ async def _run(args) -> dict:
                 account_id,
             )
         if not exists:
-            raise RuntimeError("PAPER_ACCOUNT_ID_not_found_in_Neon")
+            raise RuntimeError("PAPER_ACCOUNT_ID_not_found_in_PAPER_database")
         if args.verify_only:
             if not args.round_trip_id:
                 raise RuntimeError("--round-trip-id_required_with_--verify-only")
