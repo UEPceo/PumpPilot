@@ -292,7 +292,7 @@ impl LocalPaperLedger {
     /// Apply a partial exit against an open simulated position. The caller must
     /// provide a separately validated SELL report for exactly the requested raw amount.
     pub fn apply_partial_exit(
-        &mut self, position_id: &str, key: &str, sell_report: &ExecutionEvidenceReport,
+        &mut self, position_id: &str, key: &str, sell_report: &ValidatedExecutionEvidence,
         close_amount_raw: u128,
     ) -> Result<&LocalPaperPosition, HarnessError> {
         if key.is_empty() || self.idempotency_keys.contains(key) {
@@ -311,11 +311,11 @@ impl LocalPaperLedger {
         let remaining_before = position.remaining_token_amount_raw;
         let close_cost = position.cost_basis_lamports.checked_mul(close_amount_raw)
             .ok_or(HarnessError::ArithmeticOverflow)? / remaining_before;
-        let proceeds = sell_report.output_amount_raw
-            .checked_sub(sell_report.network_fees_lamports as u128)
-            .and_then(|v| v.checked_sub(sell_report.priority_fees_lamports as u128))
-            .and_then(|v| v.checked_sub(sell_report.rent_lamports as u128))
-            .and_then(|v| v.checked_sub(sell_report.transfer_fees_lamports as u128))
+        let proceeds = report.output_amount_raw
+            .checked_sub(report.network_fees_lamports as u128)
+            .and_then(|v| v.checked_sub(report.priority_fees_lamports as u128))
+            .and_then(|v| v.checked_sub(report.rent_lamports as u128))
+            .and_then(|v| v.checked_sub(report.transfer_fees_lamports as u128))
             .ok_or(HarnessError::ArithmeticOverflow)?;
         let pnl = i128::try_from(proceeds).map_err(|_| HarnessError::ArithmeticOverflow)?
             - i128::try_from(close_cost).map_err(|_| HarnessError::ArithmeticOverflow)?;
@@ -451,8 +451,9 @@ mod tests {
         });
         let mut amm = pool();
         let sell = amm.simulate(amm.build_sell(400, 1, 10, 1).unwrap(), 10).unwrap();
-        assert_eq!(ledger.apply_partial_exit("open-1", "partial-1", &&sell.report.validate().unwrap(), 399), Err(HarnessError::WrongLeg));
-        let position = ledger.apply_partial_exit("open-1", "partial-1", &&sell.report.validate().unwrap(), 400).unwrap();
+        let validated_sell = sell.report.validate().unwrap();
+        assert_eq!(ledger.apply_partial_exit("open-1", "partial-1", &validated_sell, 399), Err(HarnessError::WrongLeg));
+        let position = ledger.apply_partial_exit("open-1", "partial-1", &validated_sell, 400).unwrap();
         assert_eq!(position.remaining_token_amount_raw, 600);
         assert!(!position.closed);
     }
