@@ -51,7 +51,7 @@ class PumpSwapNetQuoteTests(unittest.TestCase):
         )
 
     def test_signed_virtual_reserves_and_lp_fee_are_reflected_in_effective_quote(self):
-        snapshot = self.snapshot()
+        snapshot = self._snapshot()
         snapshot = replace(
             snapshot,
             pool=SimpleNamespace(
