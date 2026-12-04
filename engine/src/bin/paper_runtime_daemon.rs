@@ -236,12 +236,10 @@ fn process_candidate_preselection(
         // Attach the exact-notional Jupiter round-trip evidence to every candidate.
         // This is an assessment only: quote_only observations can never authorize fills.
         let mut quote_paper_simulation_eligible = false;
-        let mut quote_for_paper: Option<JupiterRoundTripQuote> = None;
         let quote_assessment_json = match client.paper_round_trip_quote(mint, quote_size_lamports, 20) {
             Ok(quote) => match assess_jupiter_round_trip_quote(&quote) {
                 Ok(assessment) => {
                     quote_paper_simulation_eligible = assessment.paper_simulation_eligible;
-                    quote_for_paper = Some(quote.clone());
                     let reasons = assessment.reasons.iter()
                         .map(|reason| format!("\"{}\"", reason)).collect::<Vec<_>>().join(",");
                     let stressed = assessment.stressed_net_return_pct
@@ -327,83 +325,10 @@ fn process_candidate_preselection(
                     decision.research_mode = false;
                     decision.reasons.push("jupiter_round_trip_quote_not_paper_simulation_eligible");
                 }
-                if matches!(
-                    decision.action,
-                    pumppilot_engine::strategy::EntryAction::EnterPaper
-                        | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
-                ) && quote_paper_simulation_eligible {
-                    if let Some(quote) = quote_for_paper.as_ref() {
-                        if quote.age_ms <= 3_000 && quote.token_decimals_verified
-                            && quote.transfer_fee_complete {
-                            if let Some(decimals) = quote.token_decimals {
-                                let token_quantity = quote.buy_output_raw as f64
-                                    / 10_f64.powi(decimals as i32);
-                                let input_sol = quote.buy_input_raw as f64 / 1_000_000_000.0;
-                                let entry_price = input_sol / token_quantity;
-                                let buy_fees = quote.buy_signature_fee_lamports.unwrap_or(0) as u128
-                                    + quote.buy_priority_fee_lamports.unwrap_or(0) as u128
-                                    + quote.buy_rent_fee_lamports.unwrap_or(0) as u128;
-                                let fee_fraction = buy_fees as f64 / quote.buy_input_raw as f64;
-                                let slippage_fraction = quote.buy_price_impact_pct.abs() / 100.0 + 0.005;
-                                let quote_size_sol = quote.buy_input_raw as f64 / 1_000_000_000.0;
-                                let fill_fraction = (quote_size_sol / decision.estimated_position_sol).clamp(0.0, 1.0);
-                                if entry_price.is_finite() && entry_price > 0.0
-                                    && fee_fraction.is_finite() && (0.0..=0.10).contains(&fee_fraction)
-                                    && slippage_fraction.is_finite()
-                                    && (0.0..=0.25).contains(&slippage_fraction)
-                                    && fill_fraction.is_finite() && (0.0..=1.0).contains(&fill_fraction)
-                                    && fill_fraction > 0.0 {
-                                    let idempotency_key = format!("paper-jupiter-{}-{}", mint, quote.quote_id);
-                                    let request = PaperOpenRequest {
-                                        idempotency_key,
-                                        mint: mint.to_string(),
-                                        decision: decision.clone(),
-                                        entry_quote_price: entry_price,
-                                        quote_age_ms: quote.age_ms,
-                                        quote_fresh: true,
-                                        fill_fraction,
-                                        fee_fraction,
-                                        slippage_fraction,
-                                    };
-                                    let total_fees = [
-                                        quote.buy_signature_fee_lamports,
-                                        quote.buy_priority_fee_lamports,
-                                        quote.buy_rent_fee_lamports,
-                                        quote.sell_signature_fee_lamports,
-                                        quote.sell_priority_fee_lamports,
-                                        quote.sell_rent_fee_lamports,
-                                    ].iter().map(|fee| fee.unwrap_or(0) as u128).sum::<u128>();
-                                    let route_return_pct =
-                                        (quote.sell_output_lamports as f64 / quote.buy_input_raw as f64 - 1.0) * 100.0;
-                                    let fee_drag_pct = total_fees as f64 / quote.buy_input_raw as f64 * 100.0;
-                                    let stressed_net_return_pct = route_return_pct - fee_drag_pct - 1.0
-                                        - quote.buy_price_impact_pct.abs() - quote.sell_price_impact_pct.abs();
-                                    let quote_evidence = format!(
-                                        "{{\"jupiter_round_trip_quote\":{{\"quote_id\":{},\"age_ms\":{},\"route_return_pct\":{},\"stressed_net_return_pct\":{},\"paper_simulation_only\":true,\"indicative_only\":true}}}}",
-                                        quote.quote_id, quote.age_ms, route_return_pct, stressed_net_return_pct
-                                    );
-                                    match book.open_adaptive_persisted(
-                                        runtime, &build.input, SetupKey { regime, setup },
-                                        client, account_id, request, &quote_evidence,
-                                        "paper-runtime-jupiter-quote-v1",
-                                    ) {
-                                        Ok(fill) => {
-                                            paper_entry_submitted = true;
-                                            println!(
-                                                "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"paper_entry_simulated_quote_only\",\"position_id\":\"{}\",\"mint\":\"{}\",\"quote_age_ms\":{},\"filled_size_sol\":{},\"fee_sol\":{},\"mode\":\"paper_only\"}}",
-                                                fill.position_id, mint, quote.age_ms,
-                                                fill.filled_size_sol, fill.fee_sol
-                                            );
-                                        }
-                                        Err(error) => eprintln!(
-                                            "paper_entry_not_opened mint={} reason={}", mint, error
-                                        ),
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                // Candidate evaluation is observation-only. The quote adapter does not
+                // build and simulate an executable sell leg, so this daemon must not
+                // turn a route quote into a synthetic fill. A future validated PAPER
+                // execution adapter will own the entry boundary and ledger commit.
                 let reasons = decision.reasons.iter().map(|reason| format!("\"{}\"", reason))
                     .collect::<Vec<_>>().join(",");
                 let decision_json = format!(
