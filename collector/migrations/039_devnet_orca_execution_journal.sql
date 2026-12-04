@@ -32,6 +32,7 @@ CREATE INDEX IF NOT EXISTS devnet_orca_executions_status_idx
 CREATE TABLE IF NOT EXISTS devnet_orca_execution_events (
   event_id BIGSERIAL PRIMARY KEY,
   execution_id UUID NOT NULL REFERENCES devnet_orca_executions(execution_id),
+  event_hash TEXT NOT NULL CHECK (length(event_hash)=64),
   event_type TEXT NOT NULL CHECK (event_type IN (
     'plan_reserved','turnkey_signed','dual_simulation_passed','broadcast_accepted',
     'provider_finalized','balances_reconciled','execution_failed','recovery_observed'
@@ -41,7 +42,7 @@ CREATE TABLE IF NOT EXISTS devnet_orca_execution_events (
   slot BIGINT CHECK (slot IS NULL OR slot > 0),
   payload JSONB NOT NULL DEFAULT '{}'::jsonb,
   recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  UNIQUE (execution_id, event_type, provider)
+  UNIQUE (execution_id, event_hash)
 );
 
 CREATE OR REPLACE FUNCTION reject_devnet_orca_event_mutation()
