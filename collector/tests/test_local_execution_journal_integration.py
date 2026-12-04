@@ -1,3 +1,4 @@
+import json
 import os
 import unittest
 from uuid import uuid4
@@ -79,7 +80,10 @@ class LocalExecutionJournalIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(rows[0]["status"], "reconciled")
             self.assertEqual(rows[0]["signature"], f"local-signature-{self.execution_id}")
-            self.assertEqual(rows[0]["final_evidence"], evidence)
+            stored_evidence = rows[0]["final_evidence"]
+            if isinstance(stored_evidence, str):
+                stored_evidence = json.loads(stored_evidence)
+            self.assertEqual(stored_evidence, evidence)
             recoverable = await load_recoverable_executions(conn)
             self.assertFalse(any(str(row["execution_id"]) == str(self.execution_id) for row in recoverable))
 
