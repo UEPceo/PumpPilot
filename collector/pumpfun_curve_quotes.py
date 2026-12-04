@@ -28,8 +28,11 @@ PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
 BONDING_CURVE_DISCRIMINATOR = bytes.fromhex("17b7f83760d8ac60")
 SOL_MINT = "So11111111111111111111111111111111111111112"
 LAMPORTS_PER_SOL = 1_000_000_000
-POLL_SECONDS = max(3, int(os.getenv("PUMPFUN_CURVE_QUOTE_POLL_SECONDS", "5")))
-BATCH_LIMIT = max(1, min(100, int(os.getenv("PUMPFUN_CURVE_QUOTE_BATCH", "50"))))
+POLL_SECONDS = max(5, int(os.getenv("PUMPFUN_CURVE_QUOTE_POLL_SECONDS", "15")))
+BATCH_LIMIT = max(1, min(30, int(os.getenv("PUMPFUN_CURVE_QUOTE_BATCH", "8"))))
+QUOTE_REFRESH_SECONDS = max(60, int(os.getenv("PUMPFUN_CURVE_QUOTE_REFRESH_SECONDS", "180")))
+QUOTE_RETRY_BASE_SECONDS = max(60, int(os.getenv("PUMPFUN_CURVE_QUOTE_RETRY_BASE_SECONDS", "300")))
+QUOTE_RETRY_MAX_SECONDS = max(QUOTE_RETRY_BASE_SECONDS, int(os.getenv("PUMPFUN_CURVE_QUOTE_RETRY_MAX_SECONDS", "1800")))
 QUOTE_SIZE_SOL = Decimal(os.getenv("PUMPFUN_CURVE_QUOTE_SIZE_SOL", "0.1"))
 MAX_RESPONSE_BYTES = 2_000_000
 
@@ -383,28 +386,64 @@ async def persist_quote(pool: asyncpg.Pool, state: CurveState, quote_size_sol: D
             )
 
 
+async def _record_quote_poll_result(
+    pool: asyncpg.Pool, mint: str, result: str,
+) -> None:
+    """Persist per-mint due time and bounded exponential backoff."""
+    rate_limited = result in {
+        "rpc_http_429", "rpc_epoch_http_error", "rpc_epoch_transport_failed",
+        "rpc_transport_failed", "rpc_timeout",
+    }
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """INSERT INTO pump_quote_poll_state
+               (mint,last_attempt_at,next_attempt_at,consecutive_failures,last_result)
+               VALUES($1,now(),
+                 now()+CASE WHEN $2='ok' THEN $3::int ELSE $4::int END*interval '1 second',
+                 CASE WHEN $2='ok' THEN 0 ELSE 1 END,$2)
+               ON CONFLICT(mint) DO UPDATE SET
+                 last_attempt_at=now(),
+                 consecutive_failures=CASE WHEN $2='ok' THEN 0
+                   ELSE LEAST(pump_quote_poll_state.consecutive_failures+1,8) END,
+                 next_attempt_at=now()+CASE
+                   WHEN $2='ok' THEN $3::int
+                   ELSE LEAST($4::int * (1 << LEAST(
+                     pump_quote_poll_state.consecutive_failures,3)), $5::int)
+                 END*interval '1 second',
+                 last_result=$2,updated_at=now()""",
+            mint, result, QUOTE_REFRESH_SECONDS,
+            QUOTE_RETRY_BASE_SECONDS if rate_limited else 120,
+            QUOTE_RETRY_MAX_SECONDS,
+        )
+
+
 async def quote_loop(pool: asyncpg.Pool) -> None:
     if not QUOTE_SIZE_SOL.is_finite() or not Decimal("0.001") <= QUOTE_SIZE_SOL <= Decimal("5"):
         raise RuntimeError("PUMPFUN_CURVE_QUOTE_SIZE_SOL_must_be_between_0.001_and_5")
-    timeout = aiohttp.ClientTimeout(total=8)
-    connector = aiohttp.TCPConnector(limit=16, ttl_dns_cache=300)
-    # Each bonding-curve fee schedule requires several dual-RPC account reads.
-    # Eight concurrent mints multiplied that fan-out into provider HTTP 429s,
-    # leaving every quote gross-only. Serialize the bounded quote batch so both
-    # independent providers can serve each evidence set without weakening quorum.
+    timeout = aiohttp.ClientTimeout(total=12)
+    connector = aiohttp.TCPConnector(limit=8, ttl_dns_cache=300)
+    # Each fee-aware quote fans out to several independent RPC account reads.
+    # A durable per-mint scheduler avoids repeatedly selecting the newest launch
+    # batch, and backs off 429s without weakening dual-provider evidence.
     semaphore = asyncio.Semaphore(1)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         while True:
             try:
                 async with pool.acquire() as conn:
                     rows = await conn.fetch(
-                        """SELECT mint FROM token_launches
-                           WHERE program_id=$1 AND completeness<>'invalid'
-                           ORDER BY created_record_at DESC LIMIT $2""",
+                        """SELECT l.mint FROM token_launches l
+                           LEFT JOIN pump_quote_poll_state p ON p.mint=l.mint
+                           WHERE l.program_id=$1 AND l.completeness<>'invalid'
+                             AND (p.mint IS NULL OR p.next_attempt_at<=now())
+                           ORDER BY p.last_attempt_at ASC NULLS FIRST,
+                                    l.created_record_at DESC
+                           LIMIT $2""",
                         PUMP_PROGRAM_ID, BATCH_LIMIT,
                     )
+
                 async def observe(mint: str) -> None:
                     async with semaphore:
+                        outcome = "ok"
                         try:
                             state = await fetch_quorum_curve(session, mint)
                             if state.complete:
@@ -417,11 +456,14 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                                 bearer_a = os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip()
                                 bearer_b = os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip()
                                 snapshot = await fetch_pumpswap_snapshot(
-                                    session, mint=state.mint,
-                                    rpc_a=rpc_a, rpc_b=rpc_b,
+                                    session, mint=state.mint, rpc_a=rpc_a, rpc_b=rpc_b,
                                     bearer_a=bearer_a, bearer_b=bearer_b,
                                 )
-                                quote_lamports = int((QUOTE_SIZE_SOL * LAMPORTS_PER_SOL).to_integral_value(rounding=ROUND_CEILING))
+                                quote_lamports = int(
+                                    (QUOTE_SIZE_SOL * LAMPORTS_PER_SOL).to_integral_value(
+                                        rounding=ROUND_CEILING
+                                    )
+                                )
                                 assume_zero_optional = os.getenv(
                                     "PUMPPILOT_QUOTE_ASSUME_ZERO_PRIORITY_AND_TIP", "false"
                                 ).lower() == "true"
@@ -436,25 +478,34 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                                 async with pool.acquire() as conn:
                                     async with conn.transaction():
                                         await persist_pumpswap_quote(conn, snapshot, quote)
-                                return
-                            fee_evidence = None
-                            try:
-                                fee_evidence = await fetch_bonding_curve_fee_schedule(
-                                    session, curve_state=state,
+                            else:
+                                fee_evidence = None
+                                fee_error = None
+                                try:
+                                    fee_evidence = await fetch_bonding_curve_fee_schedule(
+                                        session, curve_state=state,
+                                    )
+                                except Exception as fee_exc:
+                                    fee_error = _safe_fee_error_code(fee_exc)
+                                    outcome = fee_error
+                                    LOG.warning(
+                                        "pump_fee_schedule_unavailable mint=%s reason=%s",
+                                        mint[:10], fee_error,
+                                    )
+                                await persist_quote(
+                                    pool, state, QUOTE_SIZE_SOL, fee_evidence,
+                                    fee_evidence_error=fee_error,
                                 )
-                            except Exception as fee_exc:
-                                fee_error = _safe_fee_error_code(fee_exc)
-                                LOG.warning("pump_fee_schedule_unavailable mint=%s reason=%s",
-                                            mint[:10], fee_error)
-                            await persist_quote(
-                                pool, state, QUOTE_SIZE_SOL, fee_evidence,
-                                fee_evidence_error=fee_error if fee_evidence is None else None,
-                            )
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
-                            LOG.debug("pump_curve_quote_unavailable mint=%s error=%s",
-                                      mint[:10], type(exc).__name__)
+                            outcome = _safe_fee_error_code(exc)
+                            LOG.warning(
+                                "pump_curve_quote_unavailable mint=%s reason=%s",
+                                mint[:10], outcome,
+                            )
+                        await _record_quote_poll_result(pool, mint, outcome)
+
                 await asyncio.gather(*(observe(row["mint"]) for row in rows))
             except asyncio.CancelledError:
                 raise
