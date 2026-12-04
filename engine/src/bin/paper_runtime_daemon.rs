@@ -43,7 +43,23 @@ fn now_ms() -> u64 {
 }
 
 fn safe_heartbeat_error(value: &str) -> String {
-    let code = value.split(':').next().unwrap_or("runtime_degraded");
+    // Preserve only stable, non-sensitive failure classes from the internal API response.
+    // The full response can contain implementation details and must never enter telemetry.
+    let code = if value.contains("strategy_observation_idempotency_conflict") {
+        "candidate_watch_idempotency_conflict"
+    } else if value.contains("HTTP 400") {
+        "candidate_watch_http_400"
+    } else if value.contains("HTTP 404") {
+        "candidate_watch_http_404"
+    } else if value.contains("HTTP 409") {
+        "candidate_watch_http_409"
+    } else if value.contains("HTTP 429") {
+        "candidate_watch_http_429"
+    } else if value.contains("HTTP 500") || value.contains("HTTP 502") || value.contains("HTTP 503") {
+        "candidate_watch_api_unavailable"
+    } else {
+        value.split(':').next().unwrap_or("runtime_degraded")
+    };
     let sanitized = code.chars().take(96)
         .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
         .collect::<String>();
@@ -340,11 +356,10 @@ fn process_candidate_preselection(
         // Persist a deterministic WATCH record before the typed StrategyInput fetch.
         // If that fetch is unavailable, the research history still records the candidate and
         // exact evidence gaps; this fallback can never authorize a PAPER entry.
-        let preselection_fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()), last_seen, missing_evidence, pumpfun_curve_quote, pumpfun_pumpswap_quote);
-        let preselection_hash = preselection_fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
-            (hash ^ byte as u64).wrapping_mul(0x100000001b3)
-        });
-        let preselection_id = format!("preselect-{:016x}", preselection_hash);
+        let preselection_id = preselection_observation_id(
+            mint, state, score, flow, buyers, sellers, candles, age, last_seen,
+            readiness_evidence, missing_evidence, pumpfun_curve_quote, pumpfun_pumpswap_quote,
+        );
         client.record_candidate_preselection_watch(
             account_id, mint, &preselection_id, state, score, flow, buyers, sellers,
             candles, age, &candidate_readiness_evidence, missing_evidence, pumpfun_curve_quote, now_ms(),
@@ -1107,6 +1122,25 @@ fn run() -> Result<(), String> {
     }
 }
 
+fn preselection_observation_id(
+    mint: &str, state: &str, score: u8, flow: u32, buyers: u32, sellers: u32,
+    candles: u32, market_age_ms: Option<u64>, last_seen_ms: u64,
+    readiness_evidence: &str, missing_evidence: &str,
+    pumpfun_curve_quote: &str, pumpfun_pumpswap_quote: &str,
+) -> String {
+    let age = market_age_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
+    let fingerprint = format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        mint, state, score, flow, buyers, sellers, candles, age, last_seen_ms,
+        readiness_evidence, missing_evidence, pumpfun_curve_quote, pumpfun_pumpswap_quote,
+    );
+    let hash = fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ byte as u64).wrapping_mul(0x100000001b3)
+    });
+    format!("preselect-{:016x}", hash)
+}
+
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -1157,6 +1191,35 @@ mod candidate_queue_json_tests {
         assert_eq!(super::safe_heartbeat_error("candidate_queue_fetch: bearer secret"), "candidate_queue_fetch");
         assert_eq!(super::safe_heartbeat_error("unsafe value with spaces"), "unsafevaluewithspaces");
         assert_eq!(super::safe_heartbeat_error(""), "runtime_degraded");
+    }
+
+    #[test]
+    fn preselection_id_changes_when_readiness_evidence_changes() {
+        let base = super::preselection_observation_id(
+            "Mint111111111111111111111111111111111111", "awaiting_evidence",
+            20, 3, 2, 1, 4, Some(1000), 1796417934882,
+            r#"{"provider_a":"fresh","provider_b":"fresh"}"#, r#"["onchain_graph"]"#,
+            "null", "null",
+        );
+        let changed = super::preselection_observation_id(
+            "Mint111111111111111111111111111111111111", "awaiting_evidence",
+            20, 3, 2, 1, 4, Some(1000), 1796417934882,
+            r#"{"provider_a":"fresh","provider_b":"stale"}"#, r#"["onchain_graph"]"#,
+            "null", "null",
+        );
+        assert_ne!(base, changed);
+    }
+
+    #[test]
+    fn heartbeat_error_classifies_safe_internal_api_failures() {
+        assert_eq!(
+            super::safe_heartbeat_error("candidate_watch_observation_persist:internal paper API returned HTTP 409: strategy_observation_idempotency_conflict"),
+            "candidate_watch_idempotency_conflict",
+        );
+        assert_eq!(
+            super::safe_heartbeat_error("candidate_watch_observation_persist:internal paper API returned HTTP 400: invalid_internal_strategy_observation"),
+            "candidate_watch_http_400",
+        );
     }
 
     #[test]
