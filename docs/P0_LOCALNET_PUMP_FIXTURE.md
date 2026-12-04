@@ -56,8 +56,12 @@ account set exists, and never signs or sends to the source RPC.
 Use `LocalValidatorExecutionBackend` with
 `rpc_url="http://127.0.0.1:8899"` and a PostgreSQL journal pool, then call
 `execute_local_pump_round_trip` with the static account map, a stable
-round-trip ID, a StrategyInput decision digest, a quote-input budget, a target
-BUY amount and minimum BUY/SELL outputs. The runner:
+round-trip ID, the original HMAC-authenticated StrategyInput envelope, a
+quote-input budget, a target BUY amount and minimum BUY/SELL outputs. The
+runner hashes and stores that exact envelope with both journal legs, so the
+Rust importer can verify the digest and re-run the same strategy input rather
+than substituting a later snapshot. It also accounts for newly-created ATA
+rent and setup transaction network fees in the BUY evidence. The runner:
 
 1. Creates canonical payer ATAs and wraps local SOL as WSOL.
 2. Builds a pinned Pump `buy_v3/sell_v3` or PumpSwap `buy_v2/sell_v2`
@@ -75,9 +79,17 @@ key, or Devnet approval is used.
 
 ## Scope
 
-This provides instruction construction and a repeatable localnet setup path;
-it does not by itself prove a successful Pump/PumpSwap round trip. P0 remains
-open until CI or an operator run executes both legs against cloned program and
-pool state, the journal evidence is imported by the Rust PAPER daemon, and
-Neon shows exactly one BUY fill, one exact SELL fill, one closed outcome and
-one score after injected restarts at each boundary.
+The Rust PAPER daemon now polls the authenticated reconciled-journal endpoint,
+pairs BUY/SELL by stable round-trip ID, verifies both finalized signatures,
+account-state digests and the StrategyInput SHA-256, decodes the evidence into
+sealed Rust types, re-runs the adaptive entry gate for new entries, and imports
+the exact fills through the idempotent PostgreSQL ledger. A replay after a
+committed BUY skips the entry gate and resumes the exact SELL; a replay after
+both ledger legs are committed is a no-op, with learning restored from the
+closed-outcome history.
+
+This is now wired end to end in code, but P0 is not yet declared closed. It
+still requires a successful local-validator run against cloned Pump/PumpSwap
+program and pool state, plus restart/failure-injection evidence showing exactly
+one BUY fill, one exact SELL fill, one closed outcome and one score in Neon.
+The fixture is not a Mainnet or Devnet execution path.
