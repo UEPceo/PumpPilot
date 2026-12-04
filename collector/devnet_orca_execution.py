@@ -156,10 +156,39 @@ async def broadcast_idempotently(
     signed_transaction_b64: str,
     signature: str,
     *,
+    simulation_evidence: dict[str, Any],
+    execution_status: str,
     confirm_devnet_execution: bool = False,
 ) -> dict[str, Any]:
     """Broadcast once only. Ambiguous transport results become unknown, never retried."""
+    from solders.transaction import VersionedTransaction
     _validate_rpc_pair(rpc_a, rpc_b)
+    if execution_status != "simulated":
+        raise DevnetOrcaExecutionError("devnet_orca_execution_not_in_simulated_state")
+    if (not isinstance(simulation_evidence, dict)
+            or simulation_evidence.get("signature_verified") is not True
+            or not isinstance(simulation_evidence.get("rpc_a"), dict)
+            or not isinstance(simulation_evidence.get("rpc_b"), dict)):
+        raise DevnetOrcaExecutionError("devnet_orca_dual_signed_simulation_required")
+    slot_a = simulation_evidence["rpc_a"].get("slot")
+    slot_b = simulation_evidence["rpc_b"].get("slot")
+    if (isinstance(slot_a, bool) or not isinstance(slot_a, int)
+            or isinstance(slot_b, bool) or not isinstance(slot_b, int)
+            or slot_a <= 0 or slot_b <= 0 or abs(slot_a - slot_b) > 32):
+        raise DevnetOrcaExecutionError("devnet_orca_dual_signed_simulation_invalid")
+    try:
+        raw = base64.b64decode(signed_transaction_b64, validate=True)
+        tx = VersionedTransaction.from_bytes(raw)
+    except Exception:
+        raise DevnetOrcaExecutionError("devnet_orca_broadcast_transaction_decode_failed") from None
+    if not tx.signatures or str(tx.signatures[0]) != signature:
+        raise DevnetOrcaExecutionError("devnet_orca_broadcast_signature_binding_mismatch")
+    genesis_a, genesis_b = await asyncio.gather(
+        _rpc(session, rpc_a, "getGenesisHash", []),
+        _rpc(session, rpc_b, "getGenesisHash", []),
+    )
+    if genesis_a != DEVNET_GENESIS_HASH or genesis_b != DEVNET_GENESIS_HASH:
+        raise DevnetOrcaExecutionError("devnet_orca_genesis_mismatch")
     if confirm_devnet_execution is not True:
         raise DevnetOrcaExecutionError("devnet_orca_explicit_execution_confirmation_required")
     if os.getenv("PUMPPILOT_DEVNET_ORCA_BROADCAST_APPROVED", "").strip().lower() != "true":
@@ -203,6 +232,12 @@ async def wait_finalized_on_two_rpcs(
     poll_seconds: float = 2.0,
 ) -> dict[str, Any]:
     _validate_rpc_pair(rpc_a, rpc_b)
+    genesis_a, genesis_b = await asyncio.gather(
+        _rpc(session, rpc_a, "getGenesisHash", []),
+        _rpc(session, rpc_b, "getGenesisHash", []),
+    )
+    if genesis_a != DEVNET_GENESIS_HASH or genesis_b != DEVNET_GENESIS_HASH:
+        raise DevnetOrcaExecutionError("devnet_orca_genesis_mismatch")
     deadline = asyncio.get_running_loop().time() + timeout_seconds
     last = [None, None]
     while asyncio.get_running_loop().time() < deadline:
