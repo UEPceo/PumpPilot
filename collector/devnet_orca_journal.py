@@ -21,7 +21,7 @@ _ALLOWED_TRANSITIONS = {
     "finalized": {"reconciled", "unknown"},
     "reconciled": set(),
     "failed": set(),
-    "unknown": {"broadcast", "finalized", "reconciled", "failed"},
+    "unknown": {"broadcast", "finalized", "failed"},
 }
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -153,13 +153,24 @@ async def transition_execution(
         raise ValueError("devnet_orca_failure_code_invalid")
     async with conn.transaction():
         row = await conn.fetchrow(
-            "SELECT status FROM devnet_orca_executions WHERE execution_id=$1 FOR UPDATE",
+            """SELECT status,signature,unsigned_transaction_sha256,signed_transaction_sha256,
+                      final_evidence,failure_code
+               FROM devnet_orca_executions WHERE execution_id=$1 FOR UPDATE""",
             execution_id,
         )
         if row is None:
             raise DevnetOrcaJournalConflict("devnet_orca_execution_not_found")
         current = row["status"]
         if current == next_status:
+            stored_evidence = row["final_evidence"]
+            if isinstance(stored_evidence, str):
+                stored_evidence = json.loads(stored_evidence)
+            if ((signature is not None and row["signature"] != signature)
+                    or (unsigned_hash is not None and row["unsigned_transaction_sha256"] != unsigned_hash)
+                    or (signed_hash is not None and row["signed_transaction_sha256"] != signed_hash)
+                    or (evidence and stored_evidence != evidence)
+                    or (failure_code is not None and row["failure_code"] != failure_code)):
+                raise DevnetOrcaJournalConflict("devnet_orca_transition_idempotency_conflict")
             return current
         if current != expected_status:
             raise DevnetOrcaJournalConflict("devnet_orca_execution_status_conflict")
