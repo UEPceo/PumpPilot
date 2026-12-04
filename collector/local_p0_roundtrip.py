@@ -105,6 +105,79 @@ async def _verify_ledger(pool, account_id: UUID, round_trip_id: str, mint: str,
     raise TimeoutError("p0_localnet_ledger_acceptance_timeout:" + json.dumps(last_state, default=str))
 
 
+async def _verify_existing_ledger(pool, account_id: UUID, round_trip_id: str) -> dict:
+    buy_key, sell_key = f"{round_trip_id}:buy", f"{round_trip_id}:sell"
+    async with pool.acquire() as conn:
+        journal = await conn.fetch(
+            """SELECT leg,status,signature FROM paper_local_executions
+               WHERE request_evidence->>'paper_account_id'=$1::text
+                 AND idempotency_key IN ($2,$3) ORDER BY leg""",
+            str(account_id), buy_key, sell_key,
+        )
+        orders = await conn.fetch(
+            """SELECT idempotency_key,status FROM paper_order_requests
+               WHERE account_id=$1 AND idempotency_key IN ($2,$3)""",
+            account_id, buy_key, sell_key,
+        )
+        fills = await conn.fetch(
+            """SELECT f.side,f.token_quantity::text AS token_quantity,
+                      f.fee_sol::text AS fee_sol,
+                      f.realized_net_pnl_sol::text AS realized_net_pnl_sol
+               FROM paper_fills f
+               JOIN paper_order_requests r ON r.idempotency_key=f.idempotency_key
+               WHERE r.account_id=$1 AND f.position_id=$2 ORDER BY f.side""",
+            account_id, round_trip_id,
+        )
+        outcome = await conn.fetchrow(
+            """SELECT net_return_fraction::text AS net_return_fraction,closed_at
+               FROM paper_edge_outcomes WHERE account_id=$1 AND position_id=$2""",
+            account_id, round_trip_id,
+        )
+        score = await conn.fetchrow(
+            """SELECT profit_score,grade,net_pnl_sol::text AS net_pnl_sol
+               FROM paper_trade_scores WHERE account_id=$1 AND position_id=$2""",
+            account_id, round_trip_id,
+        )
+        position = await conn.fetchrow(
+            """SELECT status,remaining_token_quantity::text AS remaining_token_quantity,
+                      realized_net_pnl_sol::text AS realized_net_pnl_sol
+               FROM paper_positions WHERE account_id=$1 AND position_id=$2""",
+            account_id, round_trip_id,
+        )
+    valid = (
+        len(journal) == 2 and {row["leg"] for row in journal} == {"buy", "sell"}
+        and all(row["status"] == "reconciled" and row["signature"] for row in journal)
+        and len(orders) == 2 and all(row["status"] == "filled" for row in orders)
+        and len(fills) == 2 and {row["side"] for row in fills} == {"buy", "sell"}
+        and Decimal(fills[0]["token_quantity"]) == Decimal(fills[1]["token_quantity"])
+        and outcome is not None and score is not None
+        and position is not None and position["status"] == "closed"
+        and Decimal(position["remaining_token_quantity"]) == 0
+        and Decimal(position["realized_net_pnl_sol"]) == Decimal(score["net_pnl_sol"])
+    )
+    if not valid:
+        raise RuntimeError("p0_restart_recovery_not_verified:" + json.dumps({
+            "journal": [dict(row) for row in journal],
+            "orders": [dict(row) for row in orders],
+            "fills": [dict(row) for row in fills],
+            "outcome": dict(outcome) if outcome else None,
+            "score": dict(score) if score else None,
+            "position": dict(position) if position else None,
+        }, default=str))
+    return {
+        "status": "P0_RESTART_RECOVERY_VERIFIED",
+        "account_id": str(account_id),
+        "round_trip_id": round_trip_id,
+        "journal_rows": len(journal),
+        "filled_order_requests": len(orders),
+        "fills": [dict(row) for row in fills],
+        "closed_outcomes": 1,
+        "trade_scores": 1,
+        "position": dict(position),
+        "score": dict(score),
+    }
+
+
 async def _run(args) -> dict:
     database_url = os.environ.get("DATABASE_URL", "")
     account_value = args.paper_account_id or os.environ.get("PAPER_ACCOUNT_ID", "")
@@ -124,6 +197,12 @@ async def _run(args) -> dict:
             )
         if not exists:
             raise RuntimeError("PAPER_ACCOUNT_ID_not_found_in_Neon")
+        if args.verify_only:
+            if not args.round_trip_id:
+                raise RuntimeError("--round-trip-id_required_with_--verify-only")
+            return await _verify_existing_ledger(pool, account_id, args.round_trip_id)
+        if not args.manifest:
+            raise RuntimeError("--manifest_required_for_localnet_execution")
 
         venue, accounts, _clone_accounts = _load_manifest(Path(args.manifest))
         mint = accounts["base_mint"]
@@ -185,12 +264,13 @@ async def _run(args) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run one isolated Pump/PumpSwap localnet P0 round trip.")
-    parser.add_argument("--manifest", required=True, help="Pinned static pool/curve manifest JSON")
+    parser.add_argument("--manifest", default=None, help="Pinned static pool/curve manifest JSON")
     parser.add_argument("--ledger", default="/data/localnet", help="Local validator ledger directory")
     parser.add_argument("--rpc-port", type=int, default=8899)
     parser.add_argument("--fresh", action="store_true", help="Delete and recreate the local ledger")
     parser.add_argument("--paper-account-id", default=None)
     parser.add_argument("--round-trip-id", default=None)
+    parser.add_argument("--verify-only", action="store_true", help="Verify existing Neon evidence after daemon restart")
     parser.add_argument("--quote-budget-lamports", type=int, default=10_000_000)
     parser.add_argument("--buy-token-amount-raw", type=int, default=1_000_000)
     parser.add_argument("--minimum-buy-token-raw", type=int, default=1)
