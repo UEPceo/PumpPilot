@@ -10,6 +10,7 @@ import uuid
 from datetime import datetime, timezone
 
 import asyncpg
+from solders.pubkey import Pubkey
 from aiohttp.test_utils import TestClient, TestServer
 
 from collector import migrate
@@ -110,8 +111,8 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "idempotency_key": "devnet-pump-journal-test-0001",
             "cluster": "devnet", "venue": "pump", "leg": "buy",
             "wallet": WALLET,
-            "market_address": PROGRAM,
-            "mint": MINT,
+            "market_address": str(Pubkey.new_unique()),
+            "mint": str(Pubkey.new_unique()),
             "quote_mint": "So11111111111111111111111111111111111111112",
             "input_amount_raw": "1000000", "minimum_output_raw": "900000",
             "request_evidence": {"source": "integration-test"},
