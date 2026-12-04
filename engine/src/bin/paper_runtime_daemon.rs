@@ -242,132 +242,152 @@ fn process_candidate_preselection(
         // Missing behaviour/rug/authority/exit/account data is preserved as missing.
         // Complete inputs are evaluated by the restored learner; decisions are audited
         // only and this candidate observer never creates an order.
-        let source_envelope = client.strategy_input_evidence(mint)
-            .map_err(|error| format!("strategy_input_evidence_fetch:{error}"))?;
-        // Attach the exact-notional Jupiter round-trip evidence to every candidate.
-        // This is an assessment only: quote_only observations can never authorize fills.
-        let mut quote_paper_simulation_eligible = false;
-        let quote_assessment_json = match client.paper_round_trip_quote(mint, quote_size_lamports, 20) {
-            Ok(quote) => match assess_jupiter_round_trip_quote(&quote) {
-                Ok(assessment) => {
-                    quote_paper_simulation_eligible = assessment.paper_simulation_eligible;
-                    let reasons = assessment.reasons.iter()
-                        .map(|reason| format!("\"{}\"", reason)).collect::<Vec<_>>().join(",");
-                    let stressed = assessment.stressed_net_return_pct
-                        .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
-                    format!(
-                        "{{\"status\":\"assessed\",\"quote_id\":{},\"age_ms\":{},\"route_return_pct\":{},\"stressed_net_return_pct\":{},\"paper_simulation_eligible\":{},\"reasons\":[{}]}}",
-                        quote.quote_id, quote.age_ms, assessment.route_return_pct,
-                        stressed, assessment.paper_simulation_eligible, reasons
+        let paper_entry_submitted = false;
+        // A single malformed/missing candidate envelope must not abort the whole
+        // batch before any WATCH decisions reach Neon. Convert source/adapter errors
+        // into durable, explicitly blocked observations; never promote them to entries.
+        let evaluation = (|| -> Result<(String, String, String, String), String> {
+            let source_envelope = client.strategy_input_evidence(mint)
+                .map_err(|error| format!("strategy_input_evidence_fetch:{error}"))?;
+            // Attach the exact-notional Jupiter round-trip evidence to every candidate.
+            // This is an assessment only: quote_only observations can never authorize fills.
+            let mut quote_paper_simulation_eligible = false;
+            let quote_assessment_json = match client.paper_round_trip_quote(mint, quote_size_lamports, 20) {
+                Ok(quote) => match assess_jupiter_round_trip_quote(&quote) {
+                    Ok(assessment) => {
+                        quote_paper_simulation_eligible = assessment.paper_simulation_eligible;
+                        let reasons = assessment.reasons.iter()
+                            .map(|reason| format!("\"{}\"", reason)).collect::<Vec<_>>().join(",");
+                        let stressed = assessment.stressed_net_return_pct
+                            .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
+                        format!(
+                            "{{\"status\":\"assessed\",\"quote_id\":{},\"age_ms\":{},\"route_return_pct\":{},\"stressed_net_return_pct\":{},\"paper_simulation_eligible\":{},\"reasons\":[{}]}}",
+                            quote.quote_id, quote.age_ms, assessment.route_return_pct,
+                            stressed, assessment.paper_simulation_eligible, reasons
+                        )
+                    }
+                    Err(_) => "{\"status\":\"invalid_quote_contract\",\"paper_simulation_eligible\":false}".into(),
+                },
+                Err(_) => "{\"status\":\"quote_unavailable\",\"entry_eligible\":false}".into(),
+            };
+            let decoded = decode_collector_strategy_input_json(source_envelope.as_bytes(), mint)
+                .map_err(|error| format!("strategy_input_evidence_decode:{error:?}"))?;
+            let (adapter_status, decision_json) = match adapt_collector_strategy_input(decoded, mint, now_ms()) {
+                Ok(build) => {
+                    // Use the same restored, outcome-trained learner as the position supervisor.
+                    // Regime is inferred from validated candles; setup IDs are stable pattern buckets.
+                    let indicators = analyze_indicators(&build.input.candles);
+                    let regime = indicators.as_ref().map(|value| value.regime as u8).unwrap_or(0);
+                    let setup = match pumppilot_engine::market::detect_pattern(&build.input.candles, 20) {
+                        pumppilot_engine::market::Pattern::BullishBreakout => 1,
+                        pumppilot_engine::market::Pattern::BearishBreakdown => 2,
+                        pumppilot_engine::market::Pattern::BullishPullback => 3,
+                        pumppilot_engine::market::Pattern::BearishPullback => 4,
+                        pumppilot_engine::market::Pattern::Range => 5,
+                        pumppilot_engine::market::Pattern::InsufficientData => 0,
+                        pumppilot_engine::market::Pattern::InvalidData => 0,
+                    };
+                    // The builder's missing-evidence gate is authoritative. Never bypass it
+                    // by invoking the learner directly on a partially populated StrategyInput.
+                    let base_decision = build.evaluate();
+                    let decision = if matches!(
+                        base_decision.action,
+                        pumppilot_engine::strategy::EntryAction::EnterPaper
+                            | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
+                    ) {
+                        // Candidate decisions must consume the same fresh, dual-provider
+                        // on-chain flow gate used by the persisted PAPER entry boundary.
+                        // A failed context fetch becomes an unhealthy snapshot and therefore WATCH.
+                        let context = client.market_context(mint).unwrap_or_else(|_| unhealthy_context());
+                        let flow = OnchainFlowEvidence {
+                            age_ms: if context.onchain_evidence_fresh { 0 } else { u64::MAX },
+                            provider_coverage_pct: context.onchain_provider_agreement_coverage_pct,
+                            event_count_5m: context.onchain_event_count_5m,
+                            unique_buyers_30s: context.onchain_unique_buyers_30s,
+                            unique_sellers_30s: context.onchain_unique_sellers_30s,
+                            net_flow_ratio_pct: context.onchain_net_flow_ratio_pct,
+                            top_wallet_share_pct: context.onchain_top_wallet_share_pct,
+                            buyer_change_pct: context.onchain_buyer_change_pct,
+                            creator_sold_60s: context.onchain_creator_sold_60s,
+                            price_change_pct: context.price_change_pct,
+                        };
+                        let gated = runtime.evaluate_entry_with_onchain_flow(
+                            &build.input, SetupKey { regime, setup }, &flow,
+                        );
+                        let flow_json = format!(
+                            "{{\"fresh\":{},\"provider_coverage_pct\":{},\"event_count_5m\":{},\"unique_buyers_30s\":{},\"unique_sellers_30s\":{},\"net_flow_ratio_pct\":{},\"top_wallet_share_pct\":{},\"buyer_change_pct\":{},\"creator_sold_60s\":{},\"price_change_pct\":{}}}",
+                            context.onchain_evidence_fresh,
+                            flow.provider_coverage_pct.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                            flow.event_count_5m, flow.unique_buyers_30s, flow.unique_sellers_30s,
+                            flow.net_flow_ratio_pct.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                            flow.top_wallet_share_pct.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                            flow.buyer_change_pct.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                            flow.creator_sold_60s.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                            flow.price_change_pct.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                        );
+                        (gated, flow_json)
+                    } else {
+                        (base_decision, "null".to_string())
+                    };
+                    let (mut decision, flow_json) = decision;
+                    if matches!(
+                        decision.action,
+                        pumppilot_engine::strategy::EntryAction::EnterPaper
+                            | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
+                    ) && !quote_paper_simulation_eligible {
+                        decision.action = pumppilot_engine::strategy::EntryAction::Watch;
+                        decision.estimated_position_sol = 0.0;
+                        decision.research_mode = false;
+                        decision.reasons.push("jupiter_round_trip_quote_not_paper_simulation_eligible");
+                    }
+                    // Candidate evaluation is observation-only. The quote adapter does not
+                    // build and simulate an executable sell leg, so this daemon must not
+                    // turn a route quote into a synthetic fill. A future validated PAPER
+                    // execution adapter will own the entry boundary and ledger commit.
+                    let reasons = decision.reasons.iter().map(|reason| format!("\"{}\"", reason))
+                        .collect::<Vec<_>>().join(",");
+                    let decision_json = format!(
+                        "{{\"action\":\"{:?}\",\"score\":{},\"research_mode\":{},\"stages_passed\":{},\"stages_total\":{},\"reasons\":[{}]}}",
+                        decision.action, decision.score, decision.research_mode,
+                        decision.stages_passed, decision.stages_total, reasons
+                    );
+                    (
+                        format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{},\"onchain_flow\":{}}}", decision.action, setup, regime, flow_json),
+                        decision_json,
                     )
                 }
-                Err(_) => "{\"status\":\"invalid_quote_contract\",\"paper_simulation_eligible\":false}".into(),
-            },
-            Err(_) => "{\"status\":\"quote_unavailable\",\"entry_eligible\":false}".into(),
-        };
-        let decoded = decode_collector_strategy_input_json(source_envelope.as_bytes(), mint)
-            .map_err(|error| format!("strategy_input_evidence_decode:{error:?}"))?;
-        let mut paper_entry_submitted = false;
-        let (adapter_status, decision_json) = match adapt_collector_strategy_input(decoded, mint, now_ms()) {
-            Ok(build) => {
-                // Use the same restored, outcome-trained learner as the position supervisor.
-                // Regime is inferred from validated candles; setup IDs are stable pattern buckets.
-                let indicators = analyze_indicators(&build.input.candles);
-                let regime = indicators.as_ref().map(|value| value.regime as u8).unwrap_or(0);
-                let setup = match pumppilot_engine::market::detect_pattern(&build.input.candles, 20) {
-                    pumppilot_engine::market::Pattern::BullishBreakout => 1,
-                    pumppilot_engine::market::Pattern::BearishBreakdown => 2,
-                    pumppilot_engine::market::Pattern::BullishPullback => 3,
-                    pumppilot_engine::market::Pattern::BearishPullback => 4,
-                    pumppilot_engine::market::Pattern::Range => 5,
-                    pumppilot_engine::market::Pattern::InsufficientData => 0,
-                    pumppilot_engine::market::Pattern::InvalidData => 0,
-                };
-                // The builder's missing-evidence gate is authoritative. Never bypass it
-                // by invoking the learner directly on a partially populated StrategyInput.
-                let base_decision = build.evaluate();
-                let decision = if matches!(
-                    base_decision.action,
-                    pumppilot_engine::strategy::EntryAction::EnterPaper
-                        | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
-                ) {
-                    // Candidate decisions must consume the same fresh, dual-provider
-                    // on-chain flow gate used by the persisted PAPER entry boundary.
-                    // A failed context fetch becomes an unhealthy snapshot and therefore WATCH.
-                    let context = client.market_context(mint).unwrap_or_else(|_| unhealthy_context());
-                    let flow = OnchainFlowEvidence {
-                        age_ms: if context.onchain_evidence_fresh { 0 } else { u64::MAX },
-                        provider_coverage_pct: context.onchain_provider_agreement_coverage_pct,
-                        event_count_5m: context.onchain_event_count_5m,
-                        unique_buyers_30s: context.onchain_unique_buyers_30s,
-                        unique_sellers_30s: context.onchain_unique_sellers_30s,
-                        net_flow_ratio_pct: context.onchain_net_flow_ratio_pct,
-                        top_wallet_share_pct: context.onchain_top_wallet_share_pct,
-                        buyer_change_pct: context.onchain_buyer_change_pct,
-                        creator_sold_60s: context.onchain_creator_sold_60s,
-                        price_change_pct: context.price_change_pct,
-                    };
-                    let gated = runtime.evaluate_entry_with_onchain_flow(
-                        &build.input, SetupKey { regime, setup }, &flow,
-                    );
-                    let flow_json = format!(
-                        "{{\"fresh\":{},\"provider_coverage_pct\":{},\"event_count_5m\":{},\"unique_buyers_30s\":{},\"unique_sellers_30s\":{},\"net_flow_ratio_pct\":{},\"top_wallet_share_pct\":{},\"buyer_change_pct\":{},\"creator_sold_60s\":{},\"price_change_pct\":{}}}",
-                        context.onchain_evidence_fresh,
-                        flow.provider_coverage_pct.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-                        flow.event_count_5m, flow.unique_buyers_30s, flow.unique_sellers_30s,
-                        flow.net_flow_ratio_pct.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-                        flow.top_wallet_share_pct.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-                        flow.buyer_change_pct.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-                        flow.creator_sold_60s.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-                        flow.price_change_pct.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-                    );
-                    (gated, flow_json)
-                } else {
-                    (base_decision, "null".to_string())
-                };
-                let (mut decision, flow_json) = decision;
-                if matches!(
-                    decision.action,
-                    pumppilot_engine::strategy::EntryAction::EnterPaper
-                        | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
-                ) && !quote_paper_simulation_eligible {
-                    decision.action = pumppilot_engine::strategy::EntryAction::Watch;
-                    decision.estimated_position_sol = 0.0;
-                    decision.research_mode = false;
-                    decision.reasons.push("jupiter_round_trip_quote_not_paper_simulation_eligible");
+                Err(CollectorAdapterError::MissingComponents(missing)) => {
+                    // Keep every typed blocker in the durable strategy observation. A generic
+                    // WATCH reason hid which source component must be collected next.
+                    let missing_json = missing.iter().map(|name| format!("\"{}\"", name))
+                        .collect::<Vec<_>>().join(",");
+                    (
+                        format!("{{\"status\":\"incomplete\",\"missing_components\":[{}]}}", missing_json),
+                        incomplete_strategy_decision_json(&missing),
+                    )
                 }
-                // Candidate evaluation is observation-only. The quote adapter does not
-                // build and simulate an executable sell leg, so this daemon must not
-                // turn a route quote into a synthetic fill. A future validated PAPER
-                // execution adapter will own the entry boundary and ledger commit.
-                let reasons = decision.reasons.iter().map(|reason| format!("\"{}\"", reason))
-                    .collect::<Vec<_>>().join(",");
-                let decision_json = format!(
-                    "{{\"action\":\"{:?}\",\"score\":{},\"research_mode\":{},\"stages_passed\":{},\"stages_total\":{},\"reasons\":[{}]}}",
-                    decision.action, decision.score, decision.research_mode,
-                    decision.stages_passed, decision.stages_total, reasons
-                );
+                Err(CollectorAdapterError::StaleComponent(component)) => {
+                    // Stale evidence is a normal research observation, not a worker crash.
+                    // Persist WATCH with the exact stale component; never promote it to entry.
+                    stale_strategy_input_observation(component)
+                }
+                Err(error) => return Err(format!("strategy_input_adapter_rejected:{error:?}")),
+            };
+    
+            Ok((source_envelope, quote_assessment_json, adapter_status, decision_json))
+        })();
+        let (source_envelope, quote_assessment_json, adapter_status, decision_json) = match evaluation {
+            Ok(values) => values,
+            Err(error) => {
+                eprintln!("paper_runtime_candidate_strategy_input_degraded mint={} error={}", &mint[..mint.len().min(10)], error);
+                let missing = ["collector_strategy_input_unavailable"];
                 (
-                    format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{},\"onchain_flow\":{}}}", decision.action, setup, regime, flow_json),
-                    decision_json,
-                )
-            }
-            Err(CollectorAdapterError::MissingComponents(missing)) => {
-                // Keep every typed blocker in the durable strategy observation. A generic
-                // WATCH reason hid which source component must be collected next.
-                let missing_json = missing.iter().map(|name| format!("\"{}\"", name))
-                    .collect::<Vec<_>>().join(",");
-                (
-                    format!("{{\"status\":\"incomplete\",\"missing_components\":[{}]}}", missing_json),
+                    "null".to_string(),
+                    "{\"status\":\"not_assessed\",\"paper_simulation_eligible\":false}".to_string(),
+                    "{\"status\":\"unavailable\",\"reason\":\"collector_strategy_input_unavailable\"}".to_string(),
                     incomplete_strategy_decision_json(&missing),
                 )
             }
-            Err(CollectorAdapterError::StaleComponent(component)) => {
-                // Stale evidence is a normal research observation, not a worker crash.
-                // Persist WATCH with the exact stale component; never promote it to entry.
-                stale_strategy_input_observation(component)
-            }
-            Err(error) => return Err(format!("strategy_input_adapter_rejected:{error:?}")),
         };
         let readiness_evidence = format!(
             "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{}}}",
@@ -961,6 +981,15 @@ mod candidate_queue_json_tests {
         assert!(adapter.contains("onchain_graph"));
         assert!(decision.contains("\"action\":\"Watch\""));
         assert!(decision.contains("onchain_graph"));
+        assert!(!decision.contains("EnterPaper"));
+    }
+
+    #[test]
+    fn unavailable_collector_envelope_is_a_persistable_watch() {
+        let missing = ["collector_strategy_input_unavailable"];
+        let decision = super::incomplete_strategy_decision_json(&missing);
+        assert!(decision.contains("\"action\":\"Watch\""));
+        assert!(decision.contains("collector_strategy_input_unavailable"));
         assert!(!decision.contains("EnterPaper"));
     }
 
