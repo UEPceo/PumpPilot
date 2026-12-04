@@ -1,5 +1,5 @@
 import unittest
-from collector.local_validator_paper import LocalValidatorError, validate_simulated_token_deltas, _account_state_digest
+from collector.local_validator_paper import LocalValidatorError, validate_simulated_token_deltas, validate_simulated_lamport_quote_deltas, _account_state_digest
 
 def account(mint, owner, amount, decimals=9):
     return {"owner":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
@@ -11,6 +11,54 @@ class LocalValidatorPaperTests(unittest.TestCase):
         self.mint="Mint111111111111111111111111111111111111111"
         self.quote="Quote1111111111111111111111111111111111111"
         self.owner="Owner1111111111111111111111111111111111111"
+
+    def test_pump_v3_sol_buy_sell_uses_exact_payer_lamport_delta_and_rent(self):
+        before_buy = {"context": {"slot": 100}, "value": [
+            account(self.mint, self.owner, 0),
+            {"owner": "11111111111111111111111111111111", "lamports": 1_000_000_000},
+        ]}
+        simulated_buy = {"context": {"slot": 101}, "value": [
+            account(self.mint, self.owner, 5_000_000),
+            {"owner": "11111111111111111111111111111111", "lamports": 897_995_000},
+        ]}
+        buy = validate_simulated_lamport_quote_deltas(
+            before=before_buy, simulated=simulated_buy, mint=self.mint, owner=self.owner,
+            leg="buy", expected_input_raw=100_000_000, minimum_output_raw=5_000_000,
+            network_fee_lamports=5_000, rent_in_execution_lamports=2_000_000,
+        )
+        self.assertEqual(buy["input_amount_raw"], 100_000_000)
+        self.assertEqual(buy["output_amount_raw"], 5_000_000)
+        before_sell = {"context": {"slot": 101}, "value": [
+            account(self.mint, self.owner, 5_000_000),
+            {"owner": "11111111111111111111111111111111", "lamports": 897_995_000},
+        ]}
+        simulated_sell = {"context": {"slot": 102}, "value": [
+            account(self.mint, self.owner, 0),
+            {"owner": "11111111111111111111111111111111", "lamports": 1_007_990_000},
+        ]}
+        sell = validate_simulated_lamport_quote_deltas(
+            before=before_sell, simulated=simulated_sell, mint=self.mint, owner=self.owner,
+            leg="sell", expected_input_raw=5_000_000, minimum_output_raw=100_000_000,
+            network_fee_lamports=5_000,
+        )
+        self.assertEqual(sell["input_amount_raw"], 5_000_000)
+        self.assertEqual(sell["output_amount_raw"], 110_000_000)
+
+    def test_pump_v3_sol_buy_rejects_lamport_spend_over_budget(self):
+        before = {"context": {"slot": 100}, "value": [
+            account(self.mint, self.owner, 0),
+            {"owner": "11111111111111111111111111111111", "lamports": 1_000_000_000},
+        ]}
+        simulated = {"context": {"slot": 101}, "value": [
+            account(self.mint, self.owner, 5_000_000),
+            {"owner": "11111111111111111111111111111111", "lamports": 897_994_999},
+        ]}
+        with self.assertRaisesRegex(LocalValidatorError, "input_debit_exceeds_budget"):
+            validate_simulated_lamport_quote_deltas(
+                before=before, simulated=simulated, mint=self.mint, owner=self.owner,
+                leg="buy", expected_input_raw=100_000_000, minimum_output_raw=5_000_000,
+                network_fee_lamports=5_000, rent_in_execution_lamports=2_000_000,
+            )
 
     def test_account_state_digest_is_stable_and_binds_addresses_and_balances(self):
         accounts = [account(self.mint, self.owner, 10), account(self.quote, self.owner, 20)]
