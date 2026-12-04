@@ -5,9 +5,11 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from solders.pubkey import Pubkey
 
+from collector.local_p0_roundtrip import _auto_pumpswap_manifest
 from collector.local_pump_roundtrip import (
     PUMP_BONDING_CURVE_V3_ACCOUNT_SIZE,
     PUMP_USER_VOLUME_ACCOUNT_SIZE,
@@ -23,6 +25,7 @@ from collector.pump_instruction_builder import (
     PUMP_PROGRAM_ID,
     PUMPSWAP_PROGRAM_ID,
     SYSTEM_PROGRAM_ID,
+    TOKEN_2022_PROGRAM_ID,
     TOKEN_PROGRAM_ID,
     WSOL_MINT,
 )
@@ -33,6 +36,33 @@ def ata(owner: Pubkey, mint: Pubkey, token_program: Pubkey = TOKEN_PROGRAM_ID) -
         [bytes(owner), bytes(token_program), bytes(mint)],
         ASSOCIATED_TOKEN_PROGRAM_ID,
     )[0])
+
+
+class _FakeConnection:
+    def __init__(self, rows):
+        self.rows = rows
+
+    async def fetch(self, *_args):
+        return self.rows
+
+
+class _FakeAcquire:
+    def __init__(self, rows):
+        self.connection = _FakeConnection(rows)
+
+    async def __aenter__(self):
+        return self.connection
+
+    async def __aexit__(self, *_args):
+        return False
+
+
+class _FakePool:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def acquire(self):
+        return _FakeAcquire(self.rows)
 
 
 class LocalP0FixtureTests(unittest.TestCase):
@@ -85,6 +115,53 @@ class LocalP0FixtureTests(unittest.TestCase):
         self.assertEqual(PUMP_BONDING_CURVE_V3_ACCOUNT_SIZE, layouts["pump"]["BondingCurve"]["size"])
         self.assertEqual(PUMPSWAP_USER_VOLUME_ACCOUNT_SIZE, layouts["pumpswap"]["UserVolumeAccumulator"]["size"])
         self.assertEqual(PUMPSWAP_POOL_ACCOUNT_SIZE, layouts["pumpswap"]["Pool"]["size"])
+
+    def test_auto_manifest_selects_only_onchain_verified_pumpswap_legacy_token_pool(self):
+        pool, mint = str(Pubkey.new_unique()), str(Pubkey.new_unique())
+        row = {
+            "token_mint": mint, "pair_address": pool,
+            "quote_token_address": str(WSOL_MINT),
+            "liquidity_quote": "2.5", "liquidity_usd": "500",
+            "observed_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc),
+        }
+        def rpc(_url, _method, params):
+            address = params[0]
+            if address == pool:
+                owner = str(PUMPSWAP_PROGRAM_ID)
+            else:
+                owner = str(TOKEN_PROGRAM_ID)
+            return {"value": {"owner": owner, "data": ["AQID", "base64"]}}
+        with patch.dict("os.environ", {"PUMP_LOCALNET_SOURCE_RPC": "https://rpc.example"}), \
+             patch("collector.local_p0_roundtrip._rpc", side_effect=rpc):
+            manifest_path, selected = asyncio.run(_auto_pumpswap_manifest(_FakePool([row])))
+        try:
+            venue, accounts, clone_accounts = _load_manifest(manifest_path)
+            self.assertEqual(venue, "pumpswap")
+            self.assertEqual(accounts["pool"], pool)
+            self.assertEqual(accounts["base_mint"], mint)
+            self.assertEqual(selected["pool_owner_verified"], True)
+            self.assertEqual(selected["legacy_spl_token_verified"], True)
+            self.assertIn(accounts["pool_base_token_account"], clone_accounts)
+        finally:
+            manifest_path.unlink(missing_ok=True)
+
+    def test_auto_manifest_rejects_token2022_and_stale_or_missing_candidates(self):
+        pool, mint = str(Pubkey.new_unique()), str(Pubkey.new_unique())
+        row = {
+            "token_mint": mint, "pair_address": pool,
+            "quote_token_address": str(WSOL_MINT),
+            "liquidity_quote": "2.5", "liquidity_usd": "500",
+            "observed_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc),
+        }
+        def rpc(_url, _method, params):
+            owner = str(PUMPSWAP_PROGRAM_ID) if params[0] == pool else str(TOKEN_2022_PROGRAM_ID)
+            return {"value": {"owner": owner, "data": ["AQID", "base64"]}}
+        with patch.dict("os.environ", {"PUMP_LOCALNET_SOURCE_RPC": "https://rpc.example"}), \
+             patch("collector.local_p0_roundtrip._rpc", side_effect=rpc):
+            with self.assertRaisesRegex(RuntimeError, "no_fresh_pumpswap_pool_passed"):
+                asyncio.run(_auto_pumpswap_manifest(_FakePool([row])))
+            with self.assertRaisesRegex(RuntimeError, "no_fresh_sol_quoted_pumpswap_pool"):
+                asyncio.run(_auto_pumpswap_manifest(_FakePool([])))
 
     def test_strategy_input_fetch_fails_closed_without_internal_hmac_secret(self):
         with self.assertRaisesRegex(LocalValidatorError, "internal_paper_secret_missing"):
