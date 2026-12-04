@@ -9,7 +9,7 @@ from solders.signature import Signature
 from solders.transaction import VersionedTransaction
 
 from collector.devnet_pump_signer_guard import (
-    PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID, SYSTEM_PROGRAM_ID,
+    PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID, PUMP_FEE_PROGRAM_ID, SYSTEM_PROGRAM_ID,
     TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
     PumpDevnetGuardError, SWAPS, validate_pump_devnet_transaction,
 )
@@ -19,26 +19,40 @@ def build_swap_transaction(venue, leg, *, amount=123_456, limit=789_012, extra_i
     wallet = Pubkey.new_unique()
     mint = Pubkey.new_unique()
     quote_mint = Pubkey.new_unique()
-    curve_or_pool = Pubkey.new_unique()
     program = Pubkey.from_string(PUMP_PROGRAM_ID if venue == "pump" else PUMPSWAP_PROGRAM_ID)
+    if venue == "pump":
+        curve_or_pool = Pubkey.find_program_address([b"bonding-curve", bytes(mint)], program)[0]
+    else:
+        curve_or_pool = Pubkey.new_unique()
+    fee_program = Pubkey.from_string(PUMP_FEE_PROGRAM_ID)
+    fee_config = Pubkey.find_program_address([b"fee_config", bytes(program)], fee_program)[0]
+    event_authority = Pubkey.find_program_address([b"__event_authority"], program)[0]
     token_program = Pubkey.from_string(TOKEN_PROGRAM_ID)
     keys = [Pubkey.new_unique() for _ in range(17)]
     if venue == "pump":
+        keys[0] = Pubkey.find_program_address([b"global"], program)[0]
         keys[1] = mint
         keys[2] = quote_mint
         keys[3] = token_program
         keys[4] = token_program
         keys[5] = curve_or_pool
         keys[8] = wallet
+        keys[12] = fee_config
+        keys[14] = Pubkey.from_string(SYSTEM_PROGRAM_ID)
+        keys[15] = event_authority
         keys[16] = program
         tail = b"\x00"
     else:
         keys[0] = curve_or_pool
         keys[1] = wallet
+        keys[2] = Pubkey.find_program_address([b"global_config"], program)[0]
         keys[3] = mint
         keys[4] = quote_mint
         keys[9] = token_program
         keys[10] = token_program
+        keys[11] = Pubkey.from_string(SYSTEM_PROGRAM_ID)
+        keys[13] = fee_config
+        keys[15] = event_authority
         keys[16] = program
         tail = b""
     data = (
