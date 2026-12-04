@@ -87,8 +87,8 @@ fn digest(bytes: &[u8]) -> String {
     out
 }
 
-fn state_bytes(sol: u128, tokens: u128, slot: u64) -> Vec<u8> {
-    format!("local-state-v1:{sol}:{tokens}:{slot}").into_bytes()
+fn state_bytes(sol: u128, tokens: u128) -> Vec<u8> {
+    format!("local-state-v1:{sol}:{tokens}").into_bytes()
 }
 
 impl LocalAmmHarness {
@@ -118,7 +118,7 @@ impl LocalAmmHarness {
         if input == 0 || min_output == 0 { return Err(HarnessError::InvalidAmount); }
         if quote_age_ms > self.config.max_quote_age_ms { return Err(HarnessError::StaleQuote); }
         if slot == 0 { return Err(HarnessError::InvalidSlot); }
-        let pre = digest(&state_bytes(self.sol_reserve_lamports, self.token_reserve_raw, slot));
+        let pre = digest(&state_bytes(self.sol_reserve_lamports, self.token_reserve_raw));
         let kind_text = match kind { LocalTransactionKind::Buy => "BUY", LocalTransactionKind::Sell => "SELL" };
         // This deterministic byte format is a test intent, not a Solana wire transaction.
         let serialized_intent = format!(
@@ -154,7 +154,7 @@ impl LocalAmmHarness {
         if simulated_slot == 0 || simulated_slot < intent.built_at_slot
             || simulated_slot - intent.built_at_slot > 2 { return Err(HarnessError::InvalidSlot); }
         if intent.quote_age_ms > self.config.max_quote_age_ms { return Err(HarnessError::StaleQuote); }
-        let current_pre = digest(&state_bytes(self.sol_reserve_lamports, self.token_reserve_raw, simulated_slot));
+        let current_pre = digest(&state_bytes(self.sol_reserve_lamports, self.token_reserve_raw));
         if intent.pre_state_digest != current_pre { return Err(HarnessError::StateChanged); }
         let (leg, output, transfer_fee) = match intent.kind {
             LocalTransactionKind::Buy => {

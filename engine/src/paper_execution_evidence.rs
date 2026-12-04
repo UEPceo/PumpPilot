@@ -69,6 +69,7 @@ pub enum EvidenceError {
     TokenProgramUnverified,
     QuoteStale,
     FeeOverflow,
+    StateContinuityMismatch,
 }
 
 impl fmt::Display for EvidenceError {
@@ -139,6 +140,10 @@ impl ValidatedRoundTrip {
         if buy.report.origin != sell.report.origin {
             return Err(EvidenceError::AccountDeltaNotVerified);
         }
+        if buy.report.post_state_digest != sell.report.pre_state_digest
+            || sell.report.simulated_slot < buy.report.simulated_slot {
+            return Err(EvidenceError::StateContinuityMismatch);
+        }
         Ok(Self { buy, sell })
     }
     pub fn buy(&self) -> &ValidatedExecutionEvidence { &self.buy }
@@ -155,8 +160,8 @@ mod tests {
             leg,
             mint: "So11111111111111111111111111111111111111112".into(),
             transaction_digest: "a".repeat(64),
-            pre_state_digest: "b".repeat(64),
-            post_state_digest: "c".repeat(64),
+            pre_state_digest: if leg == ExecutionLeg::Buy { "b" } else { "c" }.repeat(64),
+            post_state_digest: if leg == ExecutionLeg::Buy { "c" } else { "d" }.repeat(64),
             observed_slot: 100,
             simulated_slot: 100,
             blockhash_valid: true,
