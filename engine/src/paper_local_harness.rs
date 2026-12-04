@@ -7,7 +7,7 @@
 //! evidence. Production and LIVE paths must never treat this origin as RPC
 //! or chain execution evidence.
 use crate::paper_execution_evidence::{
-    ExecutionEvidenceReport, ExecutionLeg, SimulationOrigin, ValidatedRoundTrip,
+    ExecutionEvidenceReport, ExecutionLeg, SimulationOrigin, ValidatedExecutionEvidence, ValidatedRoundTrip,
 };
 use std::collections::HashSet;
 
