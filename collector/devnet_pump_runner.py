@@ -248,6 +248,8 @@ def reconcile_dual_finalized_pump_swaps(
                 "postTokenBalances", "err"):
         if meta_a.get(key) != meta_b.get(key):
             raise DevnetOrcaExecutionError("devnet_pump_finalized_provider_metadata_disagreement")
+    if transaction_a.get("transaction") != transaction_b.get("transaction"):
+        raise DevnetOrcaExecutionError("devnet_pump_finalized_transaction_disagreement")
     meta = meta_a
     tx = transaction_a.get("transaction") or {}
     message = tx.get("message") or {}
