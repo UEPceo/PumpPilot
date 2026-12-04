@@ -184,6 +184,8 @@ def validate_orca_swap_v2_transaction(
 
         if program_id == TOKEN_PROGRAM_ID:
             if data == b"\x11" and len(accounts) == 1:
+                if expected_input_mint != "So11111111111111111111111111111111111111112":
+                    raise ValueError("orca_sync_native_not_allowed_for_token_input")
                 expected_wsol_ata = _associated_token_address(
                     expected_wallet,
                     "So11111111111111111111111111111111111111112",
