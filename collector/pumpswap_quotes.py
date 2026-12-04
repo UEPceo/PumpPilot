@@ -91,6 +91,8 @@ class PumpSwapRoundTripQuote:
     costs_complete: bool
     all_in_net_pnl_raw: int | None
     rent_deposit_raw: int | None
+    rent_recoverable_if_closed_raw: int | None
+    rent_recovered_actual_raw: int | None
     cash_required_extra_raw: int | None
 
 
@@ -378,7 +380,7 @@ def quote_pumpswap_round_trip(
         buy_priority_fee_raw, sell_priority_fee_raw,
         buy_jito_tip_raw, sell_jito_tip_raw,
         buy_rent_raw, sell_rent_raw,
-        costs_complete, all_in_pnl, rent_deposit, cash_required,
+        costs_complete, all_in_pnl, rent_deposit, rent_deposit, None, cash_required,
     )
 
 
