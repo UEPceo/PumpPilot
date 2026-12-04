@@ -149,16 +149,11 @@ async def label_matured_observations(pool, *, limit: int = 200) -> int:
                        )
                    ),
                    eligible AS (
-                     SELECT m.*,
+                     SELECT m.*,ep.endpoint_at,
                             (SELECT count(*) FROM collector_market_snapshots s
                              WHERE s.token_mint=m.mint AND s.pair_address=m.pair_address
                                AND s.target_is_base=TRUE AND s.price_usd>0 AND s.liquidity_usd>0
-                               AND s.observed_at BETWEEN m.entry_at AND m.deadline_at) AS sample_count,
-                            (SELECT bool_or(s.observed_at >= m.target_at)
-                             FROM collector_market_snapshots s
-                             WHERE s.token_mint=m.mint AND s.pair_address=m.pair_address
-                               AND s.target_is_base=TRUE AND s.price_usd>0 AND s.liquidity_usd>0
-                               AND s.observed_at BETWEEN m.entry_at AND m.deadline_at) AS endpoint_present,
+                               AND s.observed_at BETWEEN m.entry_at AND ep.endpoint_at) AS sample_count,
                             (SELECT max(path.observed_at-path.prev_at)
                              FROM (
                                SELECT s.observed_at,
@@ -166,15 +161,21 @@ async def label_matured_observations(pool, *, limit: int = 200) -> int:
                                FROM collector_market_snapshots s
                                WHERE s.token_mint=m.mint AND s.pair_address=m.pair_address
                                  AND s.target_is_base=TRUE AND s.price_usd>0 AND s.liquidity_usd>0
-                                 AND s.observed_at BETWEEN m.entry_at AND m.deadline_at
+                                 AND s.observed_at BETWEEN m.entry_at AND ep.endpoint_at
                              ) path WHERE path.prev_at IS NOT NULL) AS max_gap
                      FROM missing m
+                     JOIN LATERAL (
+                       SELECT min(s.observed_at) AS endpoint_at
+                       FROM collector_market_snapshots s
+                       WHERE s.token_mint=m.mint AND s.pair_address=m.pair_address
+                         AND s.target_is_base=TRUE AND s.price_usd>0 AND s.liquidity_usd>0
+                         AND s.observed_at BETWEEN m.target_at AND m.deadline_at
+                     ) ep ON ep.endpoint_at IS NOT NULL
                    )
                    SELECT account_id,observation_id,mint,action,score,evidence,observed_at_ms,
                           array_agg(horizon_seconds ORDER BY horizon_seconds) AS missing_horizons
                    FROM eligible
-                   WHERE sample_count >= 3 AND endpoint_present IS TRUE
-                     AND max_gap <= interval '120 seconds'
+                   WHERE sample_count >= 3 AND max_gap <= interval '120 seconds'
                    GROUP BY account_id,observation_id,mint,action,score,evidence,observed_at_ms
                    ORDER BY observed_at_ms ASC
                    LIMIT $3""",
