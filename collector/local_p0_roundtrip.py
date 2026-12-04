@@ -281,10 +281,20 @@ async def _run(args) -> dict:
             if not args.round_trip_id:
                 raise RuntimeError("--round-trip-id_required_with_--verify-buy-committed")
             return await _verify_buy_committed(pool, account_id, args.round_trip_id)
-        if args.verify_only:
+        if args.verify_only or args.wait_verify_only:
             if not args.round_trip_id:
-                raise RuntimeError("--round-trip-id_required_with_--verify-only")
-            return await _verify_existing_ledger(pool, account_id, args.round_trip_id)
+                raise RuntimeError("--round-trip-id_required_with_ledger-verification")
+            if args.verify_only:
+                return await _verify_existing_ledger(pool, account_id, args.round_trip_id)
+            deadline = time.monotonic() + args.verification_timeout
+            last_error = "ledger_not_closed_yet"
+            while time.monotonic() < deadline:
+                try:
+                    return await _verify_existing_ledger(pool, account_id, args.round_trip_id)
+                except RuntimeError as error:
+                    last_error = str(error)
+                    await asyncio.sleep(2)
+            raise TimeoutError("p0_restart_ledger_verification_timeout:" + last_error)
         if not args.manifest:
             raise RuntimeError("--manifest_required_for_localnet_execution")
 
@@ -367,7 +377,9 @@ def main() -> None:
     parser.add_argument("--fresh", action="store_true", help="Delete and recreate the local ledger")
     parser.add_argument("--paper-account-id", default=None)
     parser.add_argument("--round-trip-id", default=None)
-    parser.add_argument("--verify-only", action="store_true", help="Verify existing Neon evidence after daemon restart")
+    parser.add_argument("--verify-only", action="store_true", help="Verify existing Neon evidence immediately")
+    parser.add_argument("--wait-verify-only", action="store_true",
+                        help="Wait for the daemon to finish the recovered SELL and score it")
     parser.add_argument("--verify-buy-committed", action="store_true",
                         help="Verify the injected post-BUY/pre-SELL failure state")
     parser.add_argument("--execute-only", action="store_true",
