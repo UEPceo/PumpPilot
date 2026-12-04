@@ -31,10 +31,15 @@ The PumpSwap manifest requires: `pool`, `global_config`, `base_mint`,
 `base_token_program`, `quote_token_program`, `system_program`,
 `fee_config`, `buyback_fee_recipient`, `event_authority`, `program`.
 
-The runner derives the ephemeral payer's user ATAs and PumpSwap volume
-accumulator at runtime. The current P0 round-trip harness deliberately supports
-legacy SPL Token mints only; Token-2022 is rejected until the transfer-fee
-extension is included in the local execution evidence contract.
+The runner derives the ephemeral payer's user ATAs and the venue-specific
+user-volume accumulator at runtime. Pump v3 SOL-paired trades debit the payer's
+lamports directly; the backend reconciles that exact lamport delta after
+subtracting the transaction fee and any in-transaction rent. PumpSwap uses the
+user's WSOL ATA. The builder validates the official eight buyback recipients:
+Pump v3 uses the wallet for SOL pairs, while PumpSwap uses that wallet's quote
+ATA. The current P0 round-trip harness deliberately supports legacy SPL Token
+mints only; Token-2022 is rejected until the transfer-fee extension is included
+in the local execution evidence contract.
 
 ## Launch
 
