@@ -331,6 +331,20 @@ mod tests {
     }
 
     #[test]
+    fn accepts_stateful_confirmed_local_validator_round_trip() {
+        let mut buy_report = report(ExecutionLeg::Buy);
+        let mut sell_report = report(ExecutionLeg::Sell);
+        buy_report.origin = SimulationOrigin::LocalValidatorConfirmedExecution;
+        sell_report.origin = SimulationOrigin::LocalValidatorConfirmedExecution;
+        let buy = buy_report.validate().unwrap();
+        let sell = sell_report.validate().unwrap();
+        assert_eq!(
+            ValidatedRoundTrip::validate(buy, sell).unwrap().buy().report().origin,
+            SimulationOrigin::LocalValidatorConfirmedExecution,
+        );
+    }
+
+    #[test]
     fn paper_round_trip_rejects_independent_rpc_only_origin() {
         let mut buy_report = report(ExecutionLeg::Buy);
         let mut sell_report = report(ExecutionLeg::Sell);
