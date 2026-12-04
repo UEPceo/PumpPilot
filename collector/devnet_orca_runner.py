@@ -59,7 +59,8 @@ async def execute_devnet_orca_swap(
     """Sign, dual-simulate, broadcast once, await dual finality and reconcile.
 
     The caller must pass the exact unsigned plan output and a matching durable
-    request. Existing non-planned executions are never re-signed or re-broadcast.
+    request. Planned/signed/simulated records may resume safely; broadcasted records
+    are handled only by the read-only recovery function and are never re-broadcast.
     """
     required_plan = {
         "unsigned_transaction_base64", "wallet", "pool", "input_mint", "output_mint",
@@ -78,15 +79,17 @@ async def execute_devnet_orca_swap(
 
     reservation = await reserve_execution(conn, request)
     execution_id = UUID(str(request["execution_id"]))
-    if reservation["status"] != "planned":
+    phase = reservation["status"]
+    if phase not in {"planned", "signed", "simulated"}:
         return {
             "status": "existing_execution_requires_recovery",
             "execution_id": reservation["execution_id"],
-            "stored_status": reservation["status"],
+            "stored_status": phase,
             "broadcasted": False,
         }
-
-    phase = "planned"
+    stored = await load_execution(conn, execution_id)
+    if stored is None:
+        raise RuntimeError("devnet_orca_journal_record_missing")
     unsigned_hash = _sha256_b64(unsigned_plan["unsigned_transaction_base64"])
     try:
         from .turnkey_signer import sign_devnet_orca_transaction
@@ -110,21 +113,28 @@ async def execute_devnet_orca_swap(
             unsigned_plan["unsigned_transaction_base64"], signed_b64, unsigned_plan["wallet"],
         )
         signed_hash = _sha256_b64(signed_b64)
-        await transition_execution(
-            conn, execution_id, "planned", "signed",
-            signature=signature, unsigned_hash=unsigned_hash, signed_hash=signed_hash,
-        )
+        if phase == "planned":
+            await transition_execution(
+                conn, execution_id, "planned", "signed",
+                signature=signature, unsigned_hash=unsigned_hash, signed_hash=signed_hash,
+            )
+            phase = "signed"
+        elif (stored.get("signature") != signature
+                or stored.get("unsigned_transaction_sha256") != unsigned_hash
+                or stored.get("signed_transaction_sha256") != signed_hash):
+            raise RuntimeError("devnet_orca_resumed_signature_binding_conflict")
         await append_execution_event(
             conn, execution_id, "turnkey_signed", "turnkey",
             {"cluster": "devnet", "signed_hash": signed_hash, "broadcasted": False},
             signature=signature,
         )
-        phase = "signed"
 
         timeout = aiohttp.ClientTimeout(total=20)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             simulation = await simulate_signed_on_two_rpcs(session, rpc_a, rpc_b, signed_b64)
-            await transition_execution(conn, execution_id, "signed", "simulated")
+            if phase == "signed":
+                await transition_execution(conn, execution_id, "signed", "simulated")
+                phase = "simulated"
             await append_execution_event(
                 conn, execution_id, "dual_simulation_passed", "dual_rpc",
                 {"rpc_a": simulation["rpc_a"], "rpc_b": simulation["rpc_b"],
@@ -143,6 +153,14 @@ async def execute_devnet_orca_swap(
                 )
             except DevnetOrcaExecutionError as exc:
                 code = _safe_failure_code(exc)
+                if code in {
+                    "devnet_orca_explicit_execution_confirmation_required",
+                    "devnet_orca_broadcast_not_approved",
+                }:
+                    return {"status": "awaiting_manual_devnet_approval",
+                            "execution_id": str(execution_id), "signature": signature,
+                            "stored_status": "simulated", "broadcasted": False,
+                            "required_gate": code}
                 if code == "devnet_orca_broadcast_unknown_do_not_retry":
                     await transition_execution(
                         conn, execution_id, "simulated", "unknown", failure_code=code,
