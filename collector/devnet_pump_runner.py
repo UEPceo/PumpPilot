@@ -226,6 +226,77 @@ async def build_and_simulate_devnet_pump_plan(
     }
 
 
+def reconcile_dual_finalized_pump_swaps(
+    transaction_a: dict[str, Any], transaction_b: dict[str, Any], *,
+    expected_signature: str, expected_wallet: str, leg: str,
+    input_mint: str, output_mint: str, input_limit_raw: int | str,
+    minimum_output_raw: int | str,
+) -> dict[str, Any]:
+    """Reconcile Pump exact-output BUY or exact-input SELL from two finalized RPCs."""
+    from .devnet_orca_execution import _token_amount_for_owner_mint
+    slot_a, slot_b = transaction_a.get("slot"), transaction_b.get("slot")
+    if (isinstance(slot_a, bool) or not isinstance(slot_a, int) or slot_a <= 0
+            or isinstance(slot_b, bool) or not isinstance(slot_b, int) or slot_b <= 0
+            or slot_a != slot_b):
+        raise DevnetOrcaExecutionError("devnet_pump_finalized_slot_disagreement")
+    meta_a, meta_b = transaction_a.get("meta") or {}, transaction_b.get("meta") or {}
+    for key in ("fee", "preBalances", "postBalances", "preTokenBalances",
+                "postTokenBalances", "err"):
+        if meta_a.get(key) != meta_b.get(key):
+            raise DevnetOrcaExecutionError("devnet_pump_finalized_provider_metadata_disagreement")
+    meta = meta_a
+    tx = transaction_a.get("transaction") or {}
+    message = tx.get("message") or {}
+    keys = message.get("accountKeys")
+    signatures = tx.get("signatures")
+    if not isinstance(keys, list) or not keys or not isinstance(signatures, list):
+        raise DevnetOrcaExecutionError("devnet_pump_finalized_transaction_shape_invalid")
+    payer = keys[0].get("pubkey") if isinstance(keys[0], dict) else keys[0]
+    if payer != expected_wallet or not signatures or signatures[0] != expected_signature:
+        raise DevnetOrcaExecutionError("devnet_pump_finalized_signature_binding_mismatch")
+    fee = meta.get("fee")
+    pre_lamports, post_lamports = meta.get("preBalances"), meta.get("postBalances")
+    if (meta.get("err") is not None or isinstance(fee, bool) or not isinstance(fee, int) or fee <= 0
+            or not isinstance(pre_lamports, list) or not isinstance(post_lamports, list)
+            or not pre_lamports or len(pre_lamports) != len(post_lamports)
+            or any(isinstance(v, bool) or not isinstance(v, int) or v < 0
+                   for v in pre_lamports + post_lamports)):
+        raise DevnetOrcaExecutionError("devnet_pump_finalized_balance_evidence_invalid")
+    pre_tokens, post_tokens = meta.get("preTokenBalances"), meta.get("postTokenBalances")
+    if not isinstance(pre_tokens, list) or not isinstance(post_tokens, list):
+        raise DevnetOrcaExecutionError("devnet_pump_finalized_token_balances_missing")
+    input_before = _token_amount_for_owner_mint(pre_tokens, expected_wallet, input_mint)
+    input_after = _token_amount_for_owner_mint(post_tokens, expected_wallet, input_mint)
+    output_before = _token_amount_for_owner_mint(pre_tokens, expected_wallet, output_mint)
+    output_after = _token_amount_for_owner_mint(post_tokens, expected_wallet, output_mint)
+    actual_input = input_before - input_after
+    actual_output = output_after - output_before
+    limit, minimum = int(input_limit_raw), int(minimum_output_raw)
+    if actual_input <= 0 or actual_output < minimum:
+        raise DevnetOrcaExecutionError("devnet_pump_finalized_swap_delta_below_limit")
+    if leg == "buy":
+        # Pump BUY is exact token output with a maximum quote-input bound.
+        if input_mint != "So11111111111111111111111111111111111111112" or actual_input > limit:
+            raise DevnetOrcaExecutionError("devnet_pump_buy_input_exceeds_max_quote")
+    elif leg == "sell":
+        # Pump SELL is exact token input with a minimum quote-output bound.
+        if output_mint != "So11111111111111111111111111111111111111112" or actual_input != limit:
+            raise DevnetOrcaExecutionError("devnet_pump_sell_input_amount_mismatch")
+    else:
+        raise DevnetOrcaExecutionError("devnet_pump_finalized_leg_invalid")
+    result = {
+        "reconciled": True, "signature": expected_signature,
+        "network_fee_lamports": fee,
+        "wallet_native_delta_lamports": post_lamports[0] - pre_lamports[0],
+        "input_amount_raw": actual_input, "input_limit_raw": limit,
+        "actual_output_amount_raw": actual_output,
+        "minimum_output_raw": minimum, "finalized_slot": slot_a,
+        "dual_rpc_reconciled": True, "paper_fill_created": False,
+        "live_enabled": False,
+    }
+    return result
+
+
 async def execute_devnet_pump_swap(
     conn, *, request: dict[str, Any], unsigned_plan: dict[str, Any],
     expected_account_id: str, rpc_a: str, rpc_b: str,
@@ -332,12 +403,12 @@ async def execute_devnet_pump_swap(
             tx_a, tx_b = await fetch_finalized_transaction_pair(
                 session, rpc_a, rpc_b, signature,
             )
-            reconciled = reconcile_dual_finalized_swaps(
+            reconciled = reconcile_dual_finalized_pump_swaps(
                 tx_a, tx_b, expected_signature=signature,
-                expected_wallet=unsigned_plan["wallet"],
+                expected_wallet=unsigned_plan["wallet"], leg=unsigned_plan["leg"],
                 input_mint=unsigned_plan["input_mint"],
                 output_mint=unsigned_plan["output_mint"],
-                input_amount_raw=unsigned_plan["input_amount_raw"],
+                input_limit_raw=unsigned_plan["input_amount_raw"],
                 minimum_output_raw=unsigned_plan["minimum_output_raw"],
             )
             final = {
@@ -439,12 +510,12 @@ async def recover_devnet_pump_execution(
         tx_a, tx_b = await fetch_finalized_transaction_pair(
             session, rpc_a, rpc_b, signature,
         )
-        reconciled = reconcile_dual_finalized_swaps(
+        reconciled = reconcile_dual_finalized_pump_swaps(
             tx_a, tx_b, expected_signature=signature,
-            expected_wallet=stored["wallet"],
+            expected_wallet=stored["wallet"], leg=stored["leg"],
             input_mint=stored["quote_mint"] if stored["leg"] == "buy" else stored["mint"],
             output_mint=stored["mint"] if stored["leg"] == "buy" else stored["quote_mint"],
-            input_amount_raw=stored["input_amount_raw"],
+            input_limit_raw=stored["input_amount_raw"],
             minimum_output_raw=stored["minimum_output_raw"],
         )
     final = {
