@@ -1287,4 +1287,76 @@ mod tests {
         let quote = parse_jupiter_round_trip_quote(body).unwrap();
         assert!(assess_jupiter_round_trip_quote(&quote).is_err());
     }
+    #[test]
+    fn imports_only_paired_finalized_localnet_journal_evidence_with_bound_strategy_digest() {
+        let mint = "Mint111111111111111111111111111111111111111";
+        let quote = "So11111111111111111111111111111111111111112";
+        let envelope = r#"{"schema_version":1}"#;
+        let digest = crate::paper_ledger_client::sha256_hex(envelope.as_bytes());
+        let buy_sig = "1".repeat(64);
+        let sell_sig = "2".repeat(64);
+        let buy = format!(r#"{{
+            "origin":"local_validator_confirmed_execution","cluster":"localnet",
+            "mint":"{mint}","quote_mint":"{quote}","leg":"buy",
+            "transaction_signature":"{buy_sig}","quote_decimals":9,
+            "transaction_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "pre_state_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "post_state_digest":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "slot":101,"simulation_slot":100,"blockhash_valid":true,"transaction_built":true,
+            "simulation_succeeded":true,"exact_account_delta_verified":true,
+            "input_amount_raw":"100000000","output_amount_raw":"5000000000",
+            "token_decimals":9,"token_program_verified":true,"network_fee_lamports":5000,
+            "priority_fees_lamports":0,"rent_lamports":2000000,"jito_tip_lamports":0,
+            "protocol_fees_lamports":0,"creator_fees_lamports":0,"lp_fees_lamports":0,
+            "block0_fees_lamports":0,"transfer_fee_raw":"0","quote_age_ms":100,"max_quote_age_ms":3000
+        }}"#);
+        let sell = format!(r#"{{
+            "origin":"local_validator_confirmed_execution","cluster":"localnet",
+            "mint":"{mint}","quote_mint":"{quote}","leg":"sell",
+            "transaction_signature":"{sell_sig}","quote_decimals":9,
+            "transaction_digest":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "pre_state_digest":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "post_state_digest":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "slot":102,"simulation_slot":101,"blockhash_valid":true,"transaction_built":true,
+            "simulation_succeeded":true,"exact_account_delta_verified":true,
+            "input_amount_raw":"5000000000","output_amount_raw":"110000000",
+            "token_decimals":9,"token_program_verified":true,"network_fee_lamports":5000,
+            "priority_fees_lamports":0,"rent_lamports":0,"jito_tip_lamports":0,
+            "protocol_fees_lamports":0,"creator_fees_lamports":0,"lp_fees_lamports":0,
+            "block0_fees_lamports":0,"transfer_fee_raw":"0","quote_age_ms":120,"max_quote_age_ms":3000
+        }}"#);
+        let body = format!(
+            r#"{{"source":"postgresql_reconciled_localnet_execution_journal","cluster":"localnet","items":[
+                {{"execution_id":"00000000-0000-0000-0000-000000000001","idempotency_key":"p0-roundtrip-123456:buy",
+                  "mint":"{mint}","quote_mint":"{quote}","leg":"buy","status":"reconciled",
+                  "signature":"{buy_sig}","decision_digest":"{digest}","strategy_input_envelope":{envelope},
+                  "final_evidence":{buy}}},
+                {{"execution_id":"00000000-0000-0000-0000-000000000002","idempotency_key":"p0-roundtrip-123456:sell",
+                  "mint":"{mint}","quote_mint":"{quote}","leg":"sell","status":"reconciled",
+                  "signature":"{sell_sig}","decision_digest":"{digest}","strategy_input_envelope":{envelope},
+                  "final_evidence":{sell}}}
+            ]}}"#
+        );
+        let parsed = parse_local_execution_evidence_page(&body).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].idempotency_key, "p0-roundtrip-123456");
+        assert_eq!(parsed[0].buy_signature, buy_sig);
+        assert_eq!(parsed[0].sell_signature, sell_sig);
+        assert_eq!(parsed[0].decision_digest, digest);
+        let amounts = parsed[0].round_trip.paper_amounts().unwrap();
+        assert!((amounts.buy_fees_sol - 0.002005).abs() < 1e-12);
+        assert!((amounts.net_pnl_sol - 0.007985).abs() < 1e-12);
+    }
+
+    #[test]
+    fn local_execution_parser_rejects_strategy_envelope_digest_mismatch() {
+        let body = r#"{"source":"postgresql_reconciled_localnet_execution_journal","cluster":"localnet",
+            "items":[{"idempotency_key":"p0-roundtrip-123456:buy","mint":"Mint111111111111111111111111111111111111111",
+            "quote_mint":"So11111111111111111111111111111111111111112","leg":"buy","status":"reconciled",
+            "signature":"1111111111111111111111111111111111111111111111111111111111111111",
+            "decision_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "strategy_input_envelope":"{}","final_evidence":{}}]}"#;
+        assert!(parse_local_execution_evidence_page(body).is_err());
+    }
+
 }
