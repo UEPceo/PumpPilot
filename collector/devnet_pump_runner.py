@@ -21,6 +21,40 @@ from .devnet_pump_journal import (
 )
 from .devnet_orca_execution import DEVNET_GENESIS_HASH
 
+def validate_devnet_pump_submission_receipt(
+    receipt: dict[str, Any],
+    *,
+    expected_message_digest: str,
+    expected_signature: str,
+    simulation: dict[str, Any],
+    devnet_permit_approved: bool,
+) -> None:
+    """Enforce the Rust SubmissionReceipt contract at the Python Pump runner boundary."""
+    if (not isinstance(receipt, dict)
+            or receipt.get("cluster") != "devnet"
+            or receipt.get("accepted") is not True
+            or receipt.get("finalized") is not False
+            or receipt.get("message_digest") != expected_message_digest
+            or receipt.get("signature") != expected_signature
+            or not re.fullmatch(r"[0-9a-f]{64}", expected_message_digest or "")
+            or not isinstance(expected_signature, str)
+            or not 64 <= len(expected_signature) <= 88
+            or not re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]+", expected_signature)
+            or devnet_permit_approved is not True):
+        raise ValueError("devnet_pump_submission_receipt_contract_invalid")
+    if (not isinstance(simulation, dict)
+            or simulation.get("signature") != expected_signature
+            or simulation.get("signature_verified") is not True
+            or not isinstance(simulation.get("rpc_a"), dict)
+            or not isinstance(simulation.get("rpc_b"), dict)):
+        raise ValueError("devnet_pump_submission_receipt_simulation_invalid")
+    slots = [simulation["rpc_a"].get("slot"), simulation["rpc_b"].get("slot")]
+    if any(isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0 for slot in slots):
+        raise ValueError("devnet_pump_submission_receipt_simulation_invalid")
+    if abs(slots[0] - slots[1]) > 32:
+        raise ValueError("devnet_pump_submission_receipt_simulation_invalid")
+
+
 def _sha(value: str) -> str:
     return hashlib.sha256(base64.b64decode(value,validate=True)).hexdigest()
 
@@ -481,6 +515,23 @@ async def execute_devnet_pump_swap(conn, *, request:dict[str,Any], unsigned_plan
             await append_execution_event(conn,eid,"dual_simulation_passed","dual_rpc",{"rpc_a":simulation["rpc_a"],"rpc_b":simulation["rpc_b"],"signature_verified":True,"account_quorum":account_quorum},signature=signature)
             try:
                 result=await _broadcast_pump(session,rpc_a,rpc_b,signed_b64,signature,wallet=unsigned_plan["wallet"],simulation=simulation,confirm=confirm_devnet_execution)
+                receipt = {
+                    "cluster": "devnet",
+                    "message_digest": signed_hash,
+                    "signature": result.get("signature"),
+                    "accepted": result.get("status") in {
+                        "broadcast_accepted", "already_submitted",
+                        "submission_observed_after_transport_error",
+                    },
+                    "finalized": False,
+                }
+                validate_devnet_pump_submission_receipt(
+                    receipt,
+                    expected_message_digest=signed_hash,
+                    expected_signature=signature,
+                    simulation=simulation,
+                    devnet_permit_approved=True,
+                )
             except DevnetOrcaExecutionError as exc:
                 code=_failure(exc)
                 if code in {"devnet_pump_explicit_confirmation_required","devnet_pump_broadcast_not_approved"}:
