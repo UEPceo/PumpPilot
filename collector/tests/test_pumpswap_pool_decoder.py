@@ -58,7 +58,7 @@ class PumpSwapPoolDecoderTests(unittest.TestCase):
     def test_vault_requires_exact_mint_and_pool_authority(self):
         mint, pool = Pubkey.new_unique(), Pubkey.new_unique()
         raw = (bytes(mint) + bytes(pool) + (1234).to_bytes(8, "little")
-               + bytes(32) + bytes(1) + bytes(32) + bytes(32) + bytes((1,)))
+               + bytes(36) + bytes((1,)) + bytes(12) + bytes(8) + bytes(36))
         decoded = decode_pumpswap_vault(
             raw, actual_owner=TOKEN_PROGRAM_ID,
             expected_mint=str(mint), expected_authority=str(pool),
