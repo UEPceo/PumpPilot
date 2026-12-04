@@ -230,20 +230,20 @@ pub struct JupiterPositionExitQuote {
     pub execution_ready: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
 /// A route quote is not an executable PAPER exit. This stays false for the
 /// current quote-only adapter and becomes true only for a built, simulated route.
 pub fn paper_exit_quote_execution_ready(quote: &JupiterPositionExitQuote) -> bool {
     !quote.quote_only && quote.execution_ready
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct JupiterRoundTripAssessment {
     pub route_return_pct: f64,
     pub stressed_net_return_pct: Option<f64>,
     /// Live/executable entry readiness. Quote-only observations never satisfy this.
     pub entry_eligible: bool,
-    /// Separate permission to model a PAPER fill from a fresh, cost-complete quote.
-    /// This does not claim a guaranteed fill or authorize signing/broadcast.
+    /// Separate permission to model a PAPER fill from a validated execution simulation.
+    /// Indicative route quotes alone never satisfy this gate.
     pub paper_simulation_eligible: bool,
     pub reasons: Vec<&'static str>,
 }
