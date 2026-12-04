@@ -1,0 +1,175 @@
+"""Fail-closed pre-signing guard for Pump bonding-curve and PumpSwap Devnet swaps.
+
+This validates a single, exact, already-built unsigned transaction. It does not
+build instructions, simulate, sign or broadcast. Only the two current instruction
+families listed below are accepted; all extra top-level instructions are rejected.
+"""
+from __future__ import annotations
+
+import base64
+from typing import Any
+
+PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+PUMPSWAP_PROGRAM_ID = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+SYSTEM_PROGRAM_ID = "11111111111111111111111111111111"
+ASSOCIATED_TOKEN_PROGRAM_ID = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+
+# Discriminators are pinned from the official Pump and PumpSwap IDLs.
+SWAPS = {
+    ("pump", "buy"): bytes((7, 5, 29, 196, 245, 23, 101, 80)),       # buy_v3
+    ("pump", "sell"): bytes((28, 146, 222, 119, 38, 196, 105, 213)), # sell_v3
+    ("pumpswap", "buy"): bytes((184, 23, 238, 97, 103, 197, 211, 61)), # buy_v2
+    ("pumpswap", "sell"): bytes((93, 246, 130, 60, 231, 233, 64, 178)), # sell_v2
+}
+
+
+class PumpDevnetGuardError(ValueError):
+    pass
+
+
+def _positive_u64(value: int | str, code: str) -> int:
+    if isinstance(value, bool):
+        raise PumpDevnetGuardError(code)
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise PumpDevnetGuardError(code) from None
+    if parsed <= 0 or parsed > 18_446_744_073_709_551_615:
+        raise PumpDevnetGuardError(code)
+    return parsed
+
+
+def validate_pump_swap_data(
+    data: bytes,
+    *,
+    venue: str,
+    leg: str,
+    expected_amount: int | str,
+    expected_limit_amount: int | str,
+) -> dict[str, Any]:
+    """Bind the swap discriminator and exact amount/limit fields."""
+    if venue not in ("pump", "pumpswap") or leg not in ("buy", "sell"):
+        raise PumpDevnetGuardError("pump_swap_venue_or_leg_invalid")
+    discriminator = SWAPS[(venue, leg)]
+    expected_amount_raw = _positive_u64(expected_amount, "pump_expected_amount_invalid")
+    expected_limit_raw = _positive_u64(expected_limit_amount, "pump_expected_limit_invalid")
+    expected_length = 25 if venue == "pump" else 24
+    if not isinstance(data, bytes) or len(data) != expected_length:
+        raise PumpDevnetGuardError("pump_swap_instruction_data_length_invalid")
+    if data[:8] != discriminator:
+        raise PumpDevnetGuardError("pump_swap_instruction_discriminator_mismatch")
+    amount = int.from_bytes(data[8:16], "little")
+    limit = int.from_bytes(data[16:24], "little")
+    if amount != expected_amount_raw or limit != expected_limit_raw:
+        raise PumpDevnetGuardError("pump_swap_amount_or_limit_mismatch")
+    if venue == "pump" and data[24] not in (0, 1):
+        raise PumpDevnetGuardError("pump_partial_fill_flag_invalid")
+    return {"venue": venue, "leg": leg, "amount": amount, "limit_amount": limit}
+
+
+def validate_pump_devnet_transaction(
+    unsigned_transaction_b64: str,
+    *,
+    expected_wallet: str,
+    expected_mint: str,
+    expected_quote_mint: str,
+    expected_curve_or_pool: str,
+    expected_amount: int | str,
+    expected_limit_amount: int | str,
+    venue: str,
+    leg: str,
+) -> dict[str, Any]:
+    """Validate one unsigned transaction with exactly one top-level swap instruction."""
+    from solders.pubkey import Pubkey
+    from solders.signature import Signature
+    from solders.transaction import VersionedTransaction
+
+    if not isinstance(unsigned_transaction_b64, str) or not unsigned_transaction_b64:
+        raise PumpDevnetGuardError("pump_unsigned_transaction_missing")
+    try:
+        raw = base64.b64decode(unsigned_transaction_b64, validate=True)
+        tx = VersionedTransaction.from_bytes(raw)
+    except Exception:
+        raise PumpDevnetGuardError("pump_unsigned_transaction_decode_failed") from None
+    if not raw or len(raw) > 1232:
+        raise PumpDevnetGuardError("pump_unsigned_transaction_size_invalid")
+    if venue not in ("pump", "pumpswap") or leg not in ("buy", "sell"):
+        raise PumpDevnetGuardError("pump_swap_venue_or_leg_invalid")
+    try:
+        for key in (expected_wallet, expected_mint, expected_quote_mint, expected_curve_or_pool):
+            Pubkey.from_string(key)
+    except Exception:
+        raise PumpDevnetGuardError("pump_expected_public_key_invalid") from None
+
+    message = tx.message
+    keys = [str(key) for key in message.account_keys]
+    if not keys or keys[0] != expected_wallet:
+        raise PumpDevnetGuardError("pump_fee_payer_binding_mismatch")
+    if message.header.num_required_signatures != 1 or len(tx.signatures) != 1:
+        raise PumpDevnetGuardError("pump_expected_single_wallet_signer")
+    if tx.signatures[0] != Signature.default():
+        raise PumpDevnetGuardError("pump_transaction_must_be_unsigned")
+    if getattr(message, "address_table_lookups", ()):
+        raise PumpDevnetGuardError("pump_address_lookup_tables_not_allowed")
+
+    instructions = list(message.instructions)
+    if len(instructions) != 1:
+        raise PumpDevnetGuardError("pump_only_one_swap_instruction_allowed")
+    instruction = instructions[0]
+    program_id = PUMP_PROGRAM_ID if venue == "pump" else PUMPSWAP_PROGRAM_ID
+    if instruction.program_id_index >= len(keys) or keys[instruction.program_id_index] != program_id:
+        raise PumpDevnetGuardError("pump_swap_program_id_mismatch")
+
+    accounts = list(instruction.accounts)
+    expected_account_count = 17
+    if len(accounts) != expected_account_count:
+        raise PumpDevnetGuardError("pump_swap_account_count_mismatch")
+    account_keys = [keys[index] if index < len(keys) else None for index in accounts]
+    if any(value is None for value in account_keys):
+        raise PumpDevnetGuardError("pump_swap_account_index_invalid")
+
+    if venue == "pump":
+        # Pump buy_v3/sell_v3 IDL: base mint=1, quote mint=2,
+        # bonding curve=5, user=8, base token program=3, quote token program=4.
+        expected = {
+            1: expected_mint, 2: expected_quote_mint,
+            5: expected_curve_or_pool, 8: expected_wallet,
+            3: (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID),
+            4: (TOKEN_PROGRAM_ID,),
+            16: PUMP_PROGRAM_ID,
+        }
+    else:
+        # PumpSwap buy_v2/sell_v2 IDL: pool=0, user=1, base mint=3,
+        # quote mint=4, base/quote token programs=9/10.
+        expected = {
+            0: expected_curve_or_pool, 1: expected_wallet,
+            3: expected_mint, 4: expected_quote_mint,
+            9: (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID),
+            10: (TOKEN_PROGRAM_ID,),
+            16: PUMPSWAP_PROGRAM_ID,
+        }
+    for index, value in expected.items():
+        actual = account_keys[index]
+        if isinstance(value, tuple):
+            if actual not in value:
+                raise PumpDevnetGuardError("pump_token_program_mismatch")
+        elif actual != value:
+            raise PumpDevnetGuardError("pump_swap_account_binding_mismatch")
+
+    policy = validate_pump_swap_data(
+        bytes(instruction.data), venue=venue, leg=leg,
+        expected_amount=expected_amount, expected_limit_amount=expected_limit_amount,
+    )
+    return {
+        **policy,
+        "cluster": "devnet",
+        "program_id": program_id,
+        "wallet": expected_wallet,
+        "mint": expected_mint,
+        "quote_mint": expected_quote_mint,
+        "curve_or_pool": expected_curve_or_pool,
+        "broadcasted": False,
+        "signing_performed": False,
+    }
