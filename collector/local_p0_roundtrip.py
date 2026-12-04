@@ -219,7 +219,7 @@ async def _run(args) -> dict:
                 f"http://127.0.0.1:{args.rpc_port}", journal_pool=pool,
             )
             execution = await execute_local_pump_round_trip(
-                backend, accounts, venue=venue, mint=mint,
+                backend, venue=venue, accounts=accounts, mint=mint,
                 token_program=accounts["base_token_program"],
                 quote_budget_lamports=args.quote_budget_lamports,
                 buy_token_amount_raw=args.buy_token_amount_raw,
