@@ -24,7 +24,6 @@ from .devnet_orca_execution import DEVNET_GENESIS_HASH
 def validate_devnet_pump_submission_receipt(
     receipt: dict[str, Any], *, expected_message_digest: str,
     expected_signature: str, simulation: dict[str, Any],
-    devnet_permit_approved: bool,
 ) -> None:
     if (not isinstance(receipt, dict) or receipt.get("cluster") != "devnet"
             or receipt.get("accepted") is not True or receipt.get("finalized") is not False
@@ -33,8 +32,7 @@ def validate_devnet_pump_submission_receipt(
             or not re.fullmatch(r"[0-9a-f]{64}", expected_message_digest or "")
             or not isinstance(expected_signature, str)
             or not 64 <= len(expected_signature) <= 88
-            or not re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]+", expected_signature)
-            or devnet_permit_approved is not True):
+            or not re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]+", expected_signature)):
         raise DevnetOrcaExecutionError("devnet_pump_submission_receipt_contract_invalid")
     if (not isinstance(simulation, dict) or simulation.get("signature") != expected_signature
             or simulation.get("signature_verified") is not True
@@ -515,7 +513,7 @@ async def execute_devnet_pump_swap(conn, *, request:dict[str,Any], unsigned_plan
                          "accepted":result.get("status") in {"broadcast_accepted","already_submitted","submission_observed_after_transport_error"},
                          "finalized":False}
                 validate_devnet_pump_submission_receipt(receipt,expected_message_digest=signed_hash,
-                    expected_signature=signature,simulation=simulation,devnet_permit_approved=True)
+                    expected_signature=signature,simulation=simulation)
             except DevnetOrcaExecutionError as exc:
                 code=_failure(exc)
                 if code in {"devnet_pump_explicit_confirmation_required","devnet_pump_broadcast_not_approved"}:
