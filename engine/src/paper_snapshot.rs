@@ -154,6 +154,8 @@ pub struct LocalExecutionRoundTrip {
     pub mint: String,
     pub decision_digest: String,
     pub strategy_input_envelope: String,
+    pub buy_signature: String,
+    pub sell_signature: String,
     pub round_trip: crate::paper_execution_evidence::ValidatedRoundTrip,
 }
 
@@ -240,6 +242,8 @@ pub fn parse_local_execution_evidence_page(input: &str) -> Result<Vec<LocalExecu
         mint: Option<String>,
         decision_digest: Option<String>,
         strategy_input_envelope: Option<String>,
+        buy_signature: Option<String>,
+        sell_signature: Option<String>,
         buy: Option<crate::paper_execution_evidence::ValidatedExecutionEvidence>,
         sell: Option<crate::paper_execution_evidence::ValidatedExecutionEvidence>,
     }
@@ -264,6 +268,10 @@ pub fn parse_local_execution_evidence_page(input: &str) -> Result<Vec<LocalExecu
             || crate::paper_ledger_client::sha256_hex(strategy_input_envelope.as_bytes()) != digest {
             return Err("local_execution_decision_digest_invalid".into());
         }
+        let signature = string(row, "signature")?;
+        if signature.is_empty() || signature.len() > 90 {
+            return Err("local_execution_signature_invalid".into());
+        }
         let report = local_execution_report(row)?;
         let pair = pairs.entry(round_trip_id).or_default();
         if pair.mint.as_ref().map(|value| value != &mint).unwrap_or(false)
@@ -274,25 +282,38 @@ pub fn parse_local_execution_evidence_page(input: &str) -> Result<Vec<LocalExecu
         pair.mint = Some(mint);
         pair.decision_digest = Some(digest);
         pair.strategy_input_envelope = Some(strategy_input_envelope);
-        let target = if leg == "buy" { &mut pair.buy } else { &mut pair.sell };
+        let (target, signature_target) = if leg == "buy" {
+            (&mut pair.buy, &mut pair.buy_signature)
+        } else {
+            (&mut pair.sell, &mut pair.sell_signature)
+        };
+        if signature_target.replace(signature).is_some() {
+            return Err("local_execution_duplicate_round_trip_signature".into());
+        }
         if target.replace(report).is_some() {
             return Err("local_execution_duplicate_round_trip_leg".into());
         }
     }
     let mut result = Vec::new();
     for (idempotency_key, pair) in pairs {
-        let (Some(buy), Some(sell), Some(mint), Some(decision_digest), Some(strategy_input_envelope)) =
-            (pair.buy, pair.sell, pair.mint, pair.decision_digest, pair.strategy_input_envelope) else {
+        let (Some(buy), Some(sell), Some(mint), Some(decision_digest), Some(strategy_input_envelope),
+             Some(buy_signature), Some(sell_signature)) =
+            (pair.buy, pair.sell, pair.mint, pair.decision_digest, pair.strategy_input_envelope,
+             pair.buy_signature, pair.sell_signature) else {
                 continue;
             };
         if buy.report().mint != mint || sell.report().mint != mint
             || buy.report().quote_mint != sell.report().quote_mint {
             return Err("local_execution_round_trip_mint_or_quote_mismatch".into());
         }
+        if buy_signature == sell_signature {
+            return Err("local_execution_round_trip_signature_reused".into());
+        }
         let round_trip = ValidatedRoundTrip::validate(buy, sell)
             .map_err(|error| format!("local_execution_round_trip_invalid:{error}"))?;
         result.push(LocalExecutionRoundTrip {
-            idempotency_key, mint, decision_digest, strategy_input_envelope, round_trip,
+            idempotency_key, mint, decision_digest, strategy_input_envelope,
+            buy_signature, sell_signature, round_trip,
         });
     }
     result.sort_by(|a,b| a.idempotency_key.cmp(&b.idempotency_key));
