@@ -340,6 +340,8 @@ impl PaperBook {
         if buy_report.mint.is_empty() || buy_report.mint.len() > 64
             || buy_report.quote_age_ms > buy_report.max_quote_age_ms
             || sell_report.quote_age_ms > sell_report.max_quote_age_ms
+            || buy_report.quote_age_ms > 3_000
+            || sell_report.quote_age_ms > 3_000
             || amounts.sold_token_quantity != amounts.bought_token_quantity
             || amounts.buy_input_sol + amounts.buy_fees_sol > decision.estimated_position_sol + 1e-9 {
             return Err("validated_round_trip_amount_or_freshness_mismatch".into());
