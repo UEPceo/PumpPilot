@@ -44,6 +44,24 @@ class DevnetPumpRunnerContractTests(unittest.TestCase):
         validate_request(self.request)
         _validate_plan(self.request, self.plan)
 
+    def test_sell_plan_binds_input_token_and_minimum_quote_output(self):
+        request = dict(self.request, leg="sell", input_amount_raw="700000",
+                       minimum_output_raw="800000")
+        plan = dict(self.plan, leg="sell", input_mint=self.mint, output_mint=self.quote,
+                    instruction_amount_raw="700000", instruction_limit_raw="800000",
+                    input_amount_raw="700000", minimum_output_raw="800000")
+        validate_request(request)
+        _validate_plan(request, plan)
+
+    def test_rejects_sell_instruction_with_buy_amount_order(self):
+        request = dict(self.request, leg="sell", input_amount_raw="700000",
+                       minimum_output_raw="800000")
+        plan = dict(self.plan, leg="sell", input_mint=self.mint, output_mint=self.quote,
+                    instruction_amount_raw="800000", instruction_limit_raw="700000",
+                    input_amount_raw="700000", minimum_output_raw="800000")
+        with self.assertRaisesRegex(ValueError, "sell_instruction_amount_binding"):
+            _validate_plan(request, plan)
+
     def test_rejects_mainnet_or_wrong_state(self):
         self.plan["cluster"] = "mainnet-beta"
         with self.assertRaisesRegex(ValueError, "plan_state_contract"):
