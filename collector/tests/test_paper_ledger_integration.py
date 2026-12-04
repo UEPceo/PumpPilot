@@ -599,7 +599,7 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             },
             position={
                 "remaining_token_quantity": "0", "remaining_cost_basis_sol": "0",
-                "realized_net_pnl_sol": total_pnl, "closed": True,
+                "realized_net_pnl_sol": "0.001", "closed": True,
             },
         )
         async with self.pool.acquire() as conn:
