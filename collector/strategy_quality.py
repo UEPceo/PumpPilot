@@ -172,7 +172,9 @@ async def evaluate_accounts(pool, *, limit: int = 100) -> int:
                      SELECT mint,horizon_seconds,avg(shadow_return_fraction) AS mean_return
                      FROM paper_strategy_shadow_outcomes
                      WHERE account_id=$1
-                       AND decision_action IN ('EnterPaper','EnterPaperResearch')
+                       -- WATCH bootstrap observations are counterfactual candidates, not fills.
+                       -- Their labels may only degrade/freeze risk; they never authorize entry.
+                       AND decision_action IN ('EnterPaper','EnterPaperResearch','Watch')
                        AND horizon_seconds IN (300,900)
                        AND observed_at_ms >= (EXTRACT(EPOCH FROM now()-interval '48 hours')*1000)::BIGINT
                      GROUP BY mint,horizon_seconds
