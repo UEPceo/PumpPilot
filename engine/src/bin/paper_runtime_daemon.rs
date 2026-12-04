@@ -175,7 +175,6 @@ fn incomplete_strategy_decision_json(missing: &[&'static str]) -> String {
 
 fn process_candidate_preselection(
     client: &PaperLedgerClient, account_id: &str, runtime: &AdaptiveNetEdgeRuntime,
-    book: &mut PaperBook,
 ) -> Result<usize, String> {
     let candidate_batch_size: usize = env::var("PAPER_CANDIDATE_BATCH_SIZE")
         .unwrap_or_else(|_| "20".into()).parse()
@@ -875,7 +874,7 @@ fn run() -> Result<(), String> {
             );
         }
 
-        let candidate_observations = match process_candidate_preselection(&client, &account_id, &runtime, &mut book) {
+        let candidate_observations = match process_candidate_preselection(&client, &account_id, &runtime) {
             Ok(count) => count,
             Err(error) => {
                 // Candidate ingestion is advisory only. Existing positions continue to be
