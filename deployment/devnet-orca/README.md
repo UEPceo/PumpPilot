@@ -4,7 +4,7 @@ This package is the first isolated Devnet DEX integration tranche. It uses the o
 
 The planner requires two independently configured HTTPS Devnet RPC URLs, verifies the canonical Devnet genesis hash on both, checks that the pool and deployment config are owned by the official Whirlpool program on both providers, and compares their account data hashes before requesting a quote.
 
-It builds an exact-input unsigned transaction with a 0.005 SOL hard input cap and a maximum 1% slippage bound. Output is a JSON plan containing the unsigned base64 transaction and the SDK quote.
+It currently plans the SOL-to-token buy leg only: input must be wrapped SOL, capped at 0.005 SOL (5,000,000 lamports), with a maximum 1% slippage bound. Output is a JSON plan containing the unsigned base64 transaction and the SDK quote.
 
 ## Run
 
@@ -13,7 +13,7 @@ From this directory:
 ```sh
 npm install --no-audit --no-fund
 npm test
-npm run plan -- --rpc-a https://DEVNET-RPC-A --rpc-b https://DEVNET-RPC-B --wallet TURNKEY_DEVNET_PUBLIC_KEY --pool VERIFIED_DEVNET_POOL --input-mint VERIFIED_INPUT_MINT --input-amount 1000000 --slippage-bps 50
+npm run plan -- --rpc-a https://DEVNET-RPC-A --rpc-b https://DEVNET-RPC-B --wallet TURNKEY_DEVNET_PUBLIC_KEY --pool VERIFIED_DEVNET_POOL --input-mint So11111111111111111111111111111111111111112 --input-amount 1000000 --slippage-bps 50
 ```
 
 Use a dedicated disposable Devnet wallet. Do not use a Mainnet URL, Mainnet wallet, or production funds.
