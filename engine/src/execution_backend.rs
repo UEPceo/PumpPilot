@@ -271,6 +271,9 @@ mod tests {
         assert!(tx.validate_for(&value).is_ok());
         tx.required_signers.clear();
         assert_eq!(tx.validate_for(&value), Err(BackendError::TransactionNotBuilt));
+        let mut tx = transaction(&value);
+        tx.invoked_program_ids = vec!["11111111111111111111111111111111".into()];
+        assert_eq!(tx.validate_for(&value), Err(BackendError::InvalidIntent));
     }
 
     #[test]
