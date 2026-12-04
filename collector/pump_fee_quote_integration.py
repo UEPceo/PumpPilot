@@ -127,21 +127,24 @@ def build_bonding_curve_fee_schedule_for_state(
 
     token_config: Token2022TransferFeeConfig | None = None
     if mint_owner == SPL_TOKEN_PROGRAM_ID:
-        if token_2022_evidence is not None or epoch is not None:
-            raise PumpFeeIntegrationError("legacy_token_transfer_fee_evidence_unexpected")
+        mint_ev = _require_evidence(token_2022_evidence, "spl_token_mint")
+        if (not isinstance(mint_ev.decoded, dict)
+                or mint_ev.decoded.get("initialized") is not True
+                or not isinstance(mint_ev.decoded.get("decimals"), int)
+                or not 0 <= mint_ev.decoded["decimals"] <= 18):
+            raise PumpFeeIntegrationError("spl_mint_evidence_invalid")
+        if epoch is not None:
+            raise PumpFeeIntegrationError("legacy_token_epoch_unexpected")
         token_program = TokenProgram.LEGACY
         transfer_complete = True
         fee_epoch = None
-        token_digest = None
+        token_digest = mint_ev.account_digest
     elif mint_owner == TOKEN_2022_PROGRAM_ID:
         token_ev = _require_evidence(token_2022_evidence, "token_2022_mint")
-        if not isinstance(
-            token_ev.decoded, Token2022TransferFeeConfig
-        ):
+        if not isinstance(token_ev.decoded, Token2022TransferFeeConfig):
             raise PumpFeeIntegrationError("token_2022_transfer_fee_decode_invalid")
         if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
             raise PumpFeeIntegrationError("token_2022_epoch_required")
-        token_config = token_ev.decoded
         token_program = TokenProgram.TOKEN_2022
         transfer_complete = True
         fee_epoch = epoch
