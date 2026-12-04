@@ -4,7 +4,7 @@ import unittest
 from uuid import uuid4
 
 from collector.devnet_pump_journal import validate_execution_request, validate_status_transition
-from collector.devnet_pump_runner import execute_devnet_pump_swap
+from collector.devnet_pump_runner import _account_evidence_entries, execute_devnet_pump_swap
 
 
 def _request():
@@ -41,6 +41,42 @@ class DevnetPumpJournalTests(unittest.TestCase):
         validate_status_transition("broadcast", "unknown")
         with self.assertRaisesRegex(ValueError, "transition_not_allowed"):
             validate_status_transition("unknown", "broadcast")
+
+
+class DevnetPumpAccountEvidenceTests(unittest.TestCase):
+    def test_requires_curve_pool_mint_global_and_fee_accounts(self):
+        plan = {
+            "venue": "pump",
+            "mint": "So11111111111111111111111111111111111111112",
+            "curve_or_pool": "11111111111111111111111111111111",
+            "account_evidence": {
+                role: {
+                    "address": address,
+                    "owner": "11111111111111111111111111111111",
+                    "sha256": "a" * 64,
+                }
+                for role, address in {
+                    "mint": "So11111111111111111111111111111111111111112",
+                    "curve_or_pool": "11111111111111111111111111111111",
+                    "global_or_global_config": "SysvarRent111111111111111111111111111111111",
+                    "fee_config": "SysvarC1ock11111111111111111111111111111111",
+                }.items()
+            },
+        }
+        entries = _account_evidence_entries(plan)
+        self.assertEqual({item["role"] for item in entries}, {
+            "mint", "curve_or_pool", "global_or_global_config", "fee_config",
+        })
+
+    def test_pumpswap_requires_both_vault_evidence_records(self):
+        plan = {
+            "venue": "pumpswap",
+            "mint": "So11111111111111111111111111111111111111112",
+            "curve_or_pool": "11111111111111111111111111111111",
+            "account_evidence": {},
+        }
+        with self.assertRaisesRegex(ValueError, "required_account_evidence_missing"):
+            _account_evidence_entries(plan)
 
 
 class DevnetPumpRunnerTests(unittest.IsolatedAsyncioTestCase):
