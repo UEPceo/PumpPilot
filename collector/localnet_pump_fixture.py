@@ -71,6 +71,11 @@ def _load_manifest(path: Path) -> tuple[str, list[str]]:
             Pubkey.from_string(value)
         except Exception:
             raise ValueError(f"manifest_invalid_pubkey:{name}") from None
+        # Pump v3 SOL-paired curves still require the derived quote ATA address
+        # in the instruction, but the account is intentionally not created.
+        if (venue == "pump" and name == "associated_quote_bonding_curve"
+                and accounts.get("quote_mint") == "So11111111111111111111111111111111111111112"):
+            continue
         if value not in BUILTINS and value not in addresses:
             addresses.append(value)
     if not addresses:
