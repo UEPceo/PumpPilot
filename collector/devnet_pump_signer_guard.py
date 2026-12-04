@@ -14,6 +14,32 @@ PUMPSWAP_PROGRAM_ID = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
 PUMP_FEE_PROGRAM_ID = "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojZV"
 TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+BUYBACK_FEE_RECIPIENTS = (
+    "5YxQFdt3Tr9zJLvkFccqXVUwhdTWJQc1fFg2YPbxvxeD",
+    "9M4giFFMxmFGXtc3feFzRai56WbBqehoSeRE5GK7gf7",
+    "GXPFM2caqTtQYC2cJ5yJRi9VDkpsYZXzYdwYpGnLmtDL",
+    "3BpXnfJaUTiwXnJNe7Ej1rcbzqTTQUvLShZaWazebsVR",
+    "5cjcW9wExnJJiqgLjq7DEG75Pm6JBgE1hNv4B2vHXUW6",
+    "EHAAiTxcdDwQ3U4bU6YcMsQGaekdzLS3B5SmYo46kJtL",
+    "5eHhjP8JaYkz83CWwvGU2uMUXefd3AazWGx4gpcuEEYD",
+    "A7hAgCzFw14fejgCp387JUJRMNyz4j89JKnhtKU8piqW",
+)
+WSOL_MINT = "So11111111111111111111111111111111111111112"
+
+
+def _pda(seeds: list[bytes], program_id: str) -> str:
+    from solders.pubkey import Pubkey
+    return str(Pubkey.find_program_address(seeds, Pubkey.from_string(program_id))[0])
+
+
+def _ata(owner: str, mint: str, token_program: str) -> str:
+    from solders.pubkey import Pubkey
+    associated_program = Pubkey.from_string(ASSOCIATED_TOKEN_PROGRAM_ID)
+    return str(Pubkey.find_program_address(
+        [bytes(Pubkey.from_string(owner)), bytes(Pubkey.from_string(token_program)),
+         bytes(Pubkey.from_string(mint))],
+        associated_program,
+    )[0])
 SYSTEM_PROGRAM_ID = "11111111111111111111111111111111"
 ASSOCIATED_TOKEN_PROGRAM_ID = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
 
@@ -81,6 +107,8 @@ def validate_pump_devnet_transaction(
     expected_limit_amount: int | str,
     venue: str,
     leg: str,
+    expected_pool_base_vault: str | None = None,
+    expected_pool_quote_vault: str | None = None,
 ) -> dict[str, Any]:
     """Validate one unsigned transaction with exactly one top-level swap instruction."""
     from solders.pubkey import Pubkey
@@ -146,10 +174,20 @@ def validate_pump_devnet_transaction(
             5: expected_curve_or_pool, 8: expected_wallet,
             3: (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID),
             4: (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID),
+            6: _ata(expected_curve_or_pool, expected_mint, keys[3]),
+            7: _ata(expected_curve_or_pool, expected_quote_mint, keys[4]),
+            9: _ata(expected_wallet, expected_mint, keys[3]),
+            10: _ata(expected_wallet, expected_quote_mint, keys[4]),
+            11: _pda([b"user_volume_accumulator", bytes(Pubkey.from_string(expected_wallet))], PUMP_PROGRAM_ID),
             12: str(Pubkey.find_program_address(
                 [b"fee_config", bytes(Pubkey.from_string(PUMP_PROGRAM_ID))],
                 Pubkey.from_string(PUMP_FEE_PROGRAM_ID),
             )[0]),
+            13: tuple(
+                recipient if expected_quote_mint == WSOL_MINT
+                else _ata(recipient, expected_quote_mint, keys[4])
+                for recipient in BUYBACK_FEE_RECIPIENTS
+            ),
             14: SYSTEM_PROGRAM_ID,
             15: str(Pubkey.find_program_address(
                 [b"__event_authority"], Pubkey.from_string(PUMP_PROGRAM_ID)
@@ -163,18 +201,28 @@ def validate_pump_devnet_transaction(
             0: expected_curve_or_pool, 1: expected_wallet,
             2: str(Pubkey.find_program_address([b"global_config"], Pubkey.from_string(PUMPSWAP_PROGRAM_ID))[0]),
             3: expected_mint, 4: expected_quote_mint,
+            5: _ata(expected_wallet, expected_mint, keys[9]),
+            6: _ata(expected_wallet, expected_quote_mint, keys[10]),
+            7: expected_pool_base_vault,
+            8: expected_pool_quote_vault,
             9: (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID),
             10: (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID),
             11: SYSTEM_PROGRAM_ID,
+            12: _pda([b"user_volume_accumulator", bytes(Pubkey.from_string(expected_wallet))], PUMPSWAP_PROGRAM_ID),
             13: str(Pubkey.find_program_address(
                 [b"fee_config", bytes(Pubkey.from_string(PUMPSWAP_PROGRAM_ID))],
                 Pubkey.from_string(PUMP_FEE_PROGRAM_ID),
             )[0]),
+            14: tuple(_ata(recipient, expected_quote_mint, keys[10]) for recipient in BUYBACK_FEE_RECIPIENTS),
             15: str(Pubkey.find_program_address(
                 [b"__event_authority"], Pubkey.from_string(PUMPSWAP_PROGRAM_ID)
             )[0]),
             16: PUMPSWAP_PROGRAM_ID,
         }
+    if venue == "pumpswap" and (not expected_pool_base_vault or not expected_pool_quote_vault):
+        raise PumpDevnetGuardError("pump_pool_vault_bindings_required")
+    if venue == "pump" and (expected_pool_base_vault is not None or expected_pool_quote_vault is not None):
+        raise PumpDevnetGuardError("pump_curve_must_not_include_pool_vault_bindings")
     for index, value in expected.items():
         actual = account_keys[index]
         if isinstance(value, tuple):
