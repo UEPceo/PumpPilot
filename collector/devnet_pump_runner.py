@@ -141,7 +141,7 @@ async def execute_devnet_pump_swap(conn, *, request:dict[str,Any], unsigned_plan
     expected_account_id:str, rpc_a:str, rpc_b:str, confirm_devnet_execution:bool=False) -> dict[str,Any]:
     required={"status","cluster","signed","simulated","broadcast","execution_ready","paper_fill_created",
       "unsigned_transaction_base64","wallet","mint","quote_mint","curve_or_pool","venue","leg",
-      "amount_raw","limit_amount_raw","input_mint","output_mint","input_amount_raw","minimum_output_raw"}
+      "amount_raw","limit_amount_raw","input_mint","output_mint","input_amount_raw","minimum_output_raw","account_evidence"}
     if not isinstance(unsigned_plan,dict) or not required.issubset(unsigned_plan):
         raise ValueError("devnet_pump_unsigned_plan_incomplete")
     if (unsigned_plan["cluster"]!="devnet" or unsigned_plan["status"]!="unsigned_dual_rpc_simulated_plan"
@@ -176,6 +176,10 @@ async def execute_devnet_pump_swap(conn, *, request:dict[str,Any], unsigned_plan
     if stored is None: raise RuntimeError("devnet_pump_journal_record_missing")
     signature=None
     try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as account_session:
+            account_quorum = await verify_pump_devnet_accounts_on_two_rpcs(
+                account_session, rpc_a, rpc_b, unsigned_plan,
+            )
         from .turnkey_signer import sign_devnet_pump_transaction
         signed=await sign_devnet_pump_transaction(unsigned_plan["unsigned_transaction_base64"],
           expected_account_id=expected_account_id,expected_public_key=unsigned_plan["wallet"],
@@ -191,7 +195,6 @@ async def execute_devnet_pump_swap(conn, *, request:dict[str,Any], unsigned_plan
             raise RuntimeError("devnet_pump_resumed_signature_conflict")
         await append_execution_event(conn,eid,"turnkey_signed","turnkey",{"cluster":"devnet","signed_hash":signed_hash,"broadcasted":False},signature=signature)
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
-            account_quorum = await verify_pump_devnet_accounts_on_two_rpcs(session, rpc_a, rpc_b, unsigned_plan)
             simulation=await simulate_signed_on_two_rpcs(session,rpc_a,rpc_b,signed_b64)
             if phase=="signed": await transition_execution(conn,eid,"signed","simulated"); phase="simulated"
             await append_execution_event(conn,eid,"dual_simulation_passed","dual_rpc",{"rpc_a":simulation["rpc_a"],"rpc_b":simulation["rpc_b"],"signature_verified":True,"account_quorum":account_quorum},signature=signature)
