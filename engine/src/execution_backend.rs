@@ -101,9 +101,9 @@ impl ExecutionIntent {
             || self.input_amount_raw == 0 || self.minimum_output_raw == 0
             || self.expected_program_ids.is_empty()
             || self.expected_program_ids.iter().any(|id| id.len() < 32 || id.len() > 44
-                || !id.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l)))
-            || !self.mint.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l))
-            || !self.owner.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l))
+                || !id.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l')))
+            || !self.mint.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l'))
+            || !self.owner.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l'))
             || self.recent_state_slot == 0 || self.expiry_slot < self.recent_state_slot
             || self.idempotency_key.trim().is_empty() {
             return Err(BackendError::InvalidIntent);
