@@ -76,6 +76,8 @@ class PumpFeeQuoteIntegrationTests(unittest.TestCase):
         self.assertTrue(schedule.token_transfer_fee_complete)
         self.assertIsNone(provenance["token_transfer_fee_config"])
         self.assertEqual(token_2022_transfer_fee_raw(token_ev, amount_raw=1000, epoch=10), 0)
+        with self.assertRaisesRegex(PumpFeeIntegrationError, "transfer_amount_invalid"):
+            token_2022_transfer_fee_raw(token_ev, amount_raw=-1, epoch=10)
 
     def test_verified_schedule_flows_into_shared_net_cost_calculator(self):
         amounts = RoundTripAmounts(
