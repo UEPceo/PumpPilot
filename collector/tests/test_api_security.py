@@ -22,6 +22,7 @@ class AuthTests(unittest.TestCase):
         self.assertIn("/v1/graph/stream", paths)
         self.assertIn("/internal/v1/devnet/orca/swap", paths)
         self.assertIn("/internal/v1/devnet/orca/executions/{execution_id}/recover", paths)
+        self.assertIn("/internal/v1/paper/runtime-heartbeat", paths)
         self.assertIn("/internal/v1/paper/observation", paths)
         self.assertIn("/internal/v1/paper/entry", paths)
         self.assertIn("/internal/v1/paper/exit", paths)
