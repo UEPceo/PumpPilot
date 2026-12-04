@@ -63,12 +63,21 @@ async def execute_devnet_orca_swap(
     are handled only by the read-only recovery function and are never re-broadcast.
     """
     required_plan = {
-        "unsigned_transaction_base64", "wallet", "pool", "input_mint", "output_mint",
-        "input_amount_raw", "minimum_output_raw", "token_mint_a", "token_mint_b",
-        "token_vault_a", "token_vault_b",
+        "status", "cluster", "signed", "simulated", "broadcast", "execution_ready",
+        "paper_fill_created", "unsigned_transaction_base64", "wallet", "pool",
+        "input_mint", "output_mint", "input_amount_raw", "minimum_output_raw",
+        "token_mint_a", "token_mint_b", "token_vault_a", "token_vault_b",
     }
     if not isinstance(unsigned_plan, dict) or not required_plan.issubset(unsigned_plan):
         raise ValueError("devnet_orca_unsigned_plan_incomplete")
+    if (unsigned_plan["cluster"] != "devnet"
+            or unsigned_plan["status"] != "unsigned_dual_rpc_simulated_plan"
+            or unsigned_plan["signed"] is not False
+            or unsigned_plan["simulated"] is not True
+            or unsigned_plan["broadcast"] is not False
+            or unsigned_plan["execution_ready"] is not False
+            or unsigned_plan["paper_fill_created"] is not False):
+        raise ValueError("devnet_orca_plan_state_contract_invalid")
     if (unsigned_plan["wallet"] != request.get("wallet")
             or unsigned_plan["pool"] != request.get("pool")
             or unsigned_plan["input_mint"] != request.get("input_mint")
