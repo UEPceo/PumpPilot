@@ -69,7 +69,6 @@ pub struct LocalAmmHarness {
     config: LocalPoolConfig,
     sol_reserve_lamports: u128,
     token_reserve_raw: u128,
-    next_slot: u64,
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -105,7 +104,6 @@ impl LocalAmmHarness {
             sol_reserve_lamports: config.sol_reserve_lamports,
             token_reserve_raw: config.token_reserve_raw,
             config,
-            next_slot: 1,
         })
     }
 
@@ -351,6 +349,7 @@ mod tests {
         let buy_result = amm.simulate(buy, 10).unwrap();
         let sell = amm.build_sell(buy_result.report.output_amount_raw, 1, 11, 100).unwrap();
         let sell_result = amm.simulate(sell, 11).unwrap();
+        let bought_tokens = buy_result.report.output_amount_raw;
         let round_trip = ValidatedRoundTrip::validate(
             buy_result.report.validate().unwrap(), sell_result.report.validate().unwrap()
         ).unwrap();
@@ -358,7 +357,7 @@ mod tests {
         let position = ledger.apply_round_trip("fixture-roundtrip-1", &round_trip).unwrap();
         assert!(position.closed);
         assert_eq!(position.remaining_token_amount_raw, 0);
-        assert_eq!(position.original_token_amount_raw, buy_result.report.output_amount_raw);
+        assert_eq!(position.original_token_amount_raw, bought_tokens);
     }
 
     #[test]
