@@ -1040,7 +1040,7 @@ fn run() -> Result<(), String> {
             Ok(count) => {
                 if count > 0 {
                     println!(
-                        "{{"service":"pumppilot-paper-runtime","event":"local_validator_roundtrips_imported","count":{},"origin":"localnet_finalized_reconciled"}}",
+                        "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"local_validator_roundtrips_imported\",\"count\":{},\"origin\":\"localnet_finalized_reconciled\"}}",
                         count
                     );
                 }
@@ -1064,7 +1064,7 @@ fn run() -> Result<(), String> {
         match runtime.refresh_learner_history(&client, &account_id) {
             Ok(outcomes) => {
                 println!(
-                    "{{"service":"pumppilot-paper-runtime","status":"healthy","cycle":{},"positions":{},"new_closed_outcomes":{},"directives_persisted":{},"entries_frozen":{},"strategy_paused":{},"reconcile_ms":{},"market_context_fetch_ms":{},"position_processing_ms":{},"cycle_ms":{},"market_context_concurrency":{},"market_adapter":"dexscreener_context_no_execution_quote"}}",
+                    "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"healthy\",\"cycle\":{},\"positions\":{},\"new_closed_outcomes\":{},\"directives_persisted\":{},\"entries_frozen\":{},\"strategy_paused\":{},\"reconcile_ms\":{},\"market_context_fetch_ms\":{},\"position_processing_ms\":{},\"cycle_ms\":{},\"market_context_concurrency\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
                     cycles, book.positions().len(), outcomes, directives, book.risk_state().new_entries_frozen,
                     book.risk_state().strategy_paused, reconcile_ms, market_fetch_ms, position_processing_ms,
                     cycle_started.elapsed().as_millis(), market_concurrency
