@@ -734,9 +734,9 @@ mod tests {
 
     #[test]
     fn rejects_tampered_strategy_input_manifest_digest() {
-        let raw = br#"{"schema_version":1,"mint":"11111111111111111111111111111111","generated_at_ms":10000,"components":{}}"#;
+        let raw = br#"{"schema_version":1,"mint":"11111111111111111111111111111111","generated_at_ms":10000,"components":{"token_snapshot":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"token_snapshot","data":null}}}"#;
         let mut manifested = with_valid_manifest(raw);
-        manifested = manifested.replace(r#""generated_at_ms":10000"#, r#""generated_at_ms":10001"#);
+        manifested = manifested.replace(r#""status":"missing""#, r#""status":"partial""#);
         assert_eq!(
             decode_collector_strategy_input_json(manifested.as_bytes(), "11111111111111111111111111111111").unwrap_err(),
             CollectorAdapterError::InvalidEvidenceManifest
