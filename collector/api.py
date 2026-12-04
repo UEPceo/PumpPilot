@@ -1767,6 +1767,7 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
                       sell_in_amount_raw::text,sell_out_amount_raw::text,sell_router,
                       sell_price_impact_pct::text,sell_network_fees,
                       network_fees_complete,transfer_fee_complete,
+                      token_decimals,token_decimals_verified,
                       quote_only,transaction_built,simulated,execution_ready,missing,
                       GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
                FROM collector_jupiter_route_quotes
@@ -1801,6 +1802,8 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
         "simulated": bool(row["simulated"]),
         "network_fees_complete": bool(row["network_fees_complete"]),
         "transfer_fee_complete": bool(row["transfer_fee_complete"]),
+        "token_decimals": row["token_decimals"],
+        "token_decimals_verified": bool(row["token_decimals_verified"]),
         "execution_ready": bool(row["execution_ready"]),
         "missing": row["missing"],
         "indicative_only": True,
