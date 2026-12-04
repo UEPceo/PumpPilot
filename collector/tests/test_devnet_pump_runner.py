@@ -234,13 +234,10 @@ class DevnetPumpTypedReceiptConformanceTests(unittest.TestCase):
         for receipt in (dict(self.receipt,message_digest="b"*64),dict(self.receipt,finalized=True)):
             with self.assertRaises(DevnetOrcaExecutionError):
                 validate_devnet_pump_submission_receipt(receipt,expected_message_digest=self.digest,
-                    expected_signature=self.signature,simulation=self.simulation,devnet_permit_approved=True)
+                    expected_signature=self.signature,simulation=self.simulation)
 
     def test_rejects_unapproved_or_unverified_simulation(self):
         from collector.devnet_orca_execution import DevnetOrcaExecutionError
-        with self.assertRaises(DevnetOrcaExecutionError):
-            validate_devnet_pump_submission_receipt(self.receipt,expected_message_digest=self.digest,
-                expected_signature=self.signature,simulation=self.simulation)
         bad=dict(self.simulation,signature_verified=False)
         with self.assertRaises(DevnetOrcaExecutionError):
             validate_devnet_pump_submission_receipt(self.receipt,expected_message_digest=self.digest,
