@@ -41,6 +41,7 @@ pub enum CollectorAdapterError {
     MissingComponents(Vec<&'static str>),
     InvalidJson,
     InvalidComponentData(&'static str),
+    InvalidEvidenceManifest,
 }
 
 fn valid_base58_pubkey(value: &str) -> bool {
@@ -69,7 +70,7 @@ fn provenance_for<'a>(
 enum JsonValue {
     Null,
     Bool(bool),
-    Number(f64),
+    Number(String),
     String(String),
     Array(Vec<JsonValue>),
     Object(std::collections::BTreeMap<String, JsonValue>),
@@ -177,9 +178,10 @@ impl<'a> JsonParser<'a> {
             b'-' | b'0'..=b'9' => {
                 let start = self.cursor;
                 while self.cursor < self.bytes.len() && matches!(self.bytes[self.cursor], b'-'|b'+'|b'.'|b'e'|b'E'|b'0'..=b'9') { self.cursor += 1; }
-                let number = std::str::from_utf8(&self.bytes[start..self.cursor]).map_err(|_| ())?.parse::<f64>().map_err(|_| ())?;
+                let raw = std::str::from_utf8(&self.bytes[start..self.cursor]).map_err(|_| ())?;
+                let number = raw.parse::<f64>().map_err(|_| ())?;
                 if !number.is_finite() { return Err(()); }
-                Ok(JsonValue::Number(number))
+                Ok(JsonValue::Number(raw.to_owned()))
             }
             _ => Err(()),
         }
@@ -200,10 +202,13 @@ impl JsonValue {
         match self { Self::String(value) => Some(value), _ => None }
     }
     fn as_u64(&self) -> Option<u64> {
-        match self { Self::Number(value) if *value >= 0.0 && value.fract() == 0.0 && *value <= u64::MAX as f64 => Some(*value as u64), _ => None }
+        match self { Self::Number(value) => value.parse::<u64>().ok(), _ => None }
     }
     fn as_f64(&self) -> Option<f64> {
-        match self { Self::Number(value) => Some(*value), _ => None }
+        match self { Self::Number(value) => value.parse::<f64>().ok(), _ => None }
+    }
+    fn as_object(&self) -> Option<&std::collections::BTreeMap<String, JsonValue>> {
+        match self { Self::Object(value) => Some(value), _ => None }
     }
     fn as_bool(&self) -> Option<bool> {
         match self { Self::Bool(value) => Some(*value), _ => None }
@@ -213,6 +218,88 @@ impl JsonValue {
     }
     fn is_null(&self) -> bool { matches!(self, Self::Null) }
     fn is_object(&self) -> bool { matches!(self, Self::Object(_)) }
+}
+
+
+fn canonical_json(value: &JsonValue, out: &mut String) {
+    use std::fmt::Write;
+    match value {
+        JsonValue::Null => out.push_str("null"),
+        JsonValue::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
+        JsonValue::Number(value) => out.push_str(value),
+        JsonValue::String(value) => {
+            out.push('"');
+            for ch in value.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\u{0008}' => out.push_str("\\b"),
+                    '\u{000c}' => out.push_str("\\f"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    ch if (ch as u32) < 0x20 => { let _ = write!(out, "\\u{:04x}", ch as u32); }
+                    ch => out.push(ch),
+                }
+            }
+            out.push('"');
+        }
+        JsonValue::Array(values) => {
+            out.push('[');
+            for (index, item) in values.iter().enumerate() {
+                if index > 0 { out.push(','); }
+                canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        JsonValue::Object(values) => {
+            out.push('{');
+            for (index, (key, item)) in values.iter().enumerate() {
+                if index > 0 { out.push(','); }
+                canonical_json(&JsonValue::String(key.clone()), out);
+                out.push(':');
+                canonical_json(item, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn verify_evidence_manifest(root: &JsonValue, components: &JsonValue) -> Result<(), CollectorAdapterError> {
+    if root.get("contract_id").and_then(JsonValue::as_str) != Some("pumppilot.strategy-input.v1") {
+        return Err(CollectorAdapterError::InvalidEvidenceManifest);
+    }
+    let supplied = root.get("evidence_digest").and_then(JsonValue::as_str)
+        .filter(|value| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+        .ok_or(CollectorAdapterError::InvalidEvidenceManifest)?;
+    let mut canonical = String::new();
+    canonical_json(components, &mut canonical);
+    if crate::paper_ledger_client::sha256_hex(canonical.as_bytes()) != supplied {
+        return Err(CollectorAdapterError::InvalidEvidenceManifest);
+    }
+    let component_map = components.as_object().ok_or(CollectorAdapterError::InvalidEvidenceManifest)?;
+    let status_map = root.get("component_statuses").and_then(JsonValue::as_object)
+        .ok_or(CollectorAdapterError::InvalidEvidenceManifest)?;
+    if status_map.len() != component_map.len() {
+        return Err(CollectorAdapterError::InvalidEvidenceManifest);
+    }
+    let mut expected_missing = Vec::new();
+    for (name, component) in component_map {
+        let status = component.get("status").and_then(JsonValue::as_str).unwrap_or("missing");
+        if status_map.get(name).and_then(JsonValue::as_str) != Some(status) {
+            return Err(CollectorAdapterError::InvalidEvidenceManifest);
+        }
+        if status != "available" { expected_missing.push(name.as_str()); }
+    }
+    expected_missing.sort_unstable();
+    let supplied_missing = root.get("missing_components").and_then(JsonValue::as_array)
+        .ok_or(CollectorAdapterError::InvalidEvidenceManifest)?;
+    if supplied_missing.len() != expected_missing.len()
+        || supplied_missing.iter().zip(expected_missing.iter())
+            .any(|(actual, expected)| actual.as_str() != Some(*expected)) {
+        return Err(CollectorAdapterError::InvalidEvidenceManifest);
+    }
+    Ok(())
 }
 
 fn json_u64(value: &JsonValue, key: &str) -> Option<u64> {
@@ -274,6 +361,7 @@ pub fn decode_collector_strategy_input_json(
         return Err(CollectorAdapterError::InvalidMint);
     }
     let components = root.get("components").ok_or(CollectorAdapterError::InvalidJson)?;
+    verify_evidence_manifest(&root, components)?;
 
     let snapshot = component_data(components, "token_snapshot")?.map(|data| crate::TokenSnapshot {
         age_seconds: json_u64(data, "age_seconds").unwrap_or(u64::MAX),
