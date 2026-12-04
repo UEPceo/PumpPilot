@@ -10,7 +10,7 @@ from collector.devnet_pump_journal import validate_execution_request, validate_s
 from collector.devnet_pump_runner import (
     _account_evidence_entries, execute_devnet_pump_swap,
     verify_pump_devnet_accounts_on_two_rpcs, _require_pump_broadcast_approval,
-    validate_devnet_pump_submission_receipt,
+    validate_devnet_pump_submission_receipt, DevnetSubmissionPermit,
     recover_devnet_pump_execution,
 )
 
@@ -224,10 +224,21 @@ class DevnetPumpTypedReceiptConformanceTests(unittest.TestCase):
                          "rpc_a":{"slot":100},"rpc_b":{"slot":101}}
         self.receipt={"cluster":"devnet","message_digest":self.digest,
                       "signature":self.signature,"accepted":True,"finalized":False}
+        self.permit=DevnetSubmissionPermit(operator_approved=True,
+            expected_genesis_hash="EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG")
+
+    def test_typed_permit_rejects_missing_approval_and_wrong_genesis(self):
+        from collector.devnet_orca_execution import DevnetOrcaExecutionError
+        with self.assertRaisesRegex(DevnetOrcaExecutionError, "explicit_confirmation_required"):
+            DevnetSubmissionPermit(operator_approved=False,
+                expected_genesis_hash="EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG").validate()
+        with self.assertRaisesRegex(DevnetOrcaExecutionError, "genesis_mismatch"):
+            DevnetSubmissionPermit(operator_approved=True,
+                expected_genesis_hash="mainnet-genesis").validate()
 
     def test_receipt_conforms_to_devnet_submission_contract(self):
         validate_devnet_pump_submission_receipt(self.receipt,expected_message_digest=self.digest,
-            expected_signature=self.signature,simulation=self.simulation)
+            expected_signature=self.signature,simulation=self.simulation,permit=self.permit)
 
     def test_rejects_digest_mismatch_and_premature_finality(self):
         from collector.devnet_orca_execution import DevnetOrcaExecutionError
@@ -241,4 +252,4 @@ class DevnetPumpTypedReceiptConformanceTests(unittest.TestCase):
         bad=dict(self.simulation,signature_verified=False)
         with self.assertRaises(DevnetOrcaExecutionError):
             validate_devnet_pump_submission_receipt(self.receipt,expected_message_digest=self.digest,
-                expected_signature=self.signature,simulation=bad)
+                expected_signature=self.signature,simulation=bad,permit=self.permit)
