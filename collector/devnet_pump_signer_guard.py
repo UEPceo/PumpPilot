@@ -137,7 +137,7 @@ def validate_pump_devnet_transaction(
             1: expected_mint, 2: expected_quote_mint,
             5: expected_curve_or_pool, 8: expected_wallet,
             3: (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID),
-            4: (TOKEN_PROGRAM_ID,),
+            4: (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID),
             16: PUMP_PROGRAM_ID,
         }
     else:
@@ -147,7 +147,7 @@ def validate_pump_devnet_transaction(
             0: expected_curve_or_pool, 1: expected_wallet,
             3: expected_mint, 4: expected_quote_mint,
             9: (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID),
-            10: (TOKEN_PROGRAM_ID,),
+            10: (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID),
             16: PUMPSWAP_PROGRAM_ID,
         }
     for index, value in expected.items():
