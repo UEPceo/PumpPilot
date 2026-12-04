@@ -1,8 +1,9 @@
 """Read-only, dual-RPC PumpSwap pool snapshot and fee-aware round-trip quotes.
 
-Only canonical SOL-quoted PumpSwap pools are accepted here. Boost pools with
-virtual quote reserves, non-SOL quote assets, unknown fee schedules and stale
-provider state fail closed. Quotes never authorize execution.
+Only canonical SOL-quoted PumpSwap pools are accepted here. Boost pools,
+non-SOL quote assets, unknown fee schedules and stale provider state fail
+closed. Plain pools use signed effective quote reserves so accrued v2 fees
+are not misclassified as liquidity. Quotes never authorize execution.
 """
 from __future__ import annotations
 
@@ -348,6 +349,16 @@ def quote_pumpswap_round_trip(
     quote_reserve = snapshot.quote_vault.amount_raw + snapshot.pool.virtual_quote_reserves
     if base_reserve <= 0 or quote_reserve <= 0:
         raise PumpSwapQuoteError("pumpswap_pool_effective_reserves_zero")
+    if (getattr(snapshot.pool, "is_mayhem_mode", False)
+            or getattr(snapshot.pool, "is_cashback_coin", False)):
+        raise PumpSwapQuoteError("pumpswap_special_fee_mode_not_supported")
+    boost_reserves = (
+        snapshot.pool.virtual_quote_reserves
+        + getattr(snapshot.pool, "protocol_fees", 0)
+        + getattr(snapshot.pool, "creator_fees", 0)
+    )
+    if boost_reserves != 0:
+        raise PumpSwapQuoteError("pumpswap_boost_pool_not_supported")
     rates = snapshot.fee_rates
     buy_protocol = _fee(quote_input_raw, rates.protocol_fee_bps)
     buy_lp = _fee(quote_input_raw, rates.lp_fee_bps)
