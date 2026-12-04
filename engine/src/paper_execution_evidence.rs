@@ -96,7 +96,7 @@ impl ExecutionEvidenceReport {
             return Err(EvidenceError::InvalidMint);
         }
         if self.quote_mint.len() < 32 || self.quote_mint.len() > 44
-            || !self.quote_mint.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l))
+            || !self.quote_mint.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l'))
             || self.quote_decimals > 18 {
             return Err(EvidenceError::UnsupportedQuoteAsset);
         }
