@@ -303,6 +303,54 @@ class PendingRetryBatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(peak, 2)
 
 
+class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pending_retry_query_includes_decoded_rows_missing_peer_source(self):
+        class FakeTransaction:
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+
+        class FakeConnection:
+            def __init__(self):
+                self.query = None
+                self.args = None
+            def transaction(self):
+                return FakeTransaction()
+            async def fetch(self, query, *args):
+                self.query, self.args = query, args
+                return []
+            async def execute(self, *args):
+                return None
+
+        class FakeAcquire:
+            def __init__(self, connection):
+                self.connection = connection
+            async def __aenter__(self):
+                return self.connection
+            async def __aexit__(self, *args):
+                return False
+
+        class FakePool:
+            def __init__(self):
+                self.connection = FakeConnection()
+            def acquire(self):
+                return FakeAcquire(self.connection)
+
+        providers = {
+            "alpha": Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc"),
+            "beta": Provider("beta", "wss://beta.example/ws", "https://beta.example/rpc"),
+        }
+        pool = FakePool()
+        with patch("collector.worker.asyncio.sleep", new=AsyncMock(side_effect=asyncio.CancelledError)):
+            with self.assertRaises(asyncio.CancelledError):
+                await reprocess_pending(pool, providers, object(), {}, asyncio.Semaphore(1))
+        self.assertIn("r.decode_status='decoded'", pool.connection.query)
+        self.assertIn("collector_decoded_event_sources", pool.connection.query)
+        self.assertIn("cardinality($2::text[])", pool.connection.query)
+        self.assertEqual(pool.connection.args[1], ["alpha", "beta"])
+
+
 class DecodeQueueShutdownTests(unittest.IsolatedAsyncioTestCase):
     async def test_drain_waits_for_queued_decode_work(self):
         queue = asyncio.Queue()
