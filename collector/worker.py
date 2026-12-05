@@ -42,6 +42,7 @@ PENDING_RETRY_BATCH_SIZE = int(os.getenv("COLLECTOR_PENDING_RETRY_BATCH_SIZE", "
 PENDING_RETRY_INTERVAL_SECONDS = float(os.getenv("COLLECTOR_PENDING_RETRY_INTERVAL_SECONDS", "5"))
 GET_TRANSACTION_MAX_ATTEMPTS = max(1, min(3, int(os.getenv("COLLECTOR_GET_TRANSACTION_MAX_ATTEMPTS", "2"))))
 RECONNECT_MAX_SECONDS = 30
+PROVIDER_IDLE_TIMEOUT_SECONDS = max(15, float(os.getenv("COLLECTOR_PROVIDER_IDLE_TIMEOUT_SECONDS", "30")) )
 TOKEN_RISK_REFRESH_SECONDS = max(30, int(os.getenv("TOKEN_RISK_REFRESH_SECONDS", "60")))
 TOKEN_RISK_BATCH_SIZE = max(1, min(10, int(os.getenv("TOKEN_RISK_BATCH_SIZE", "4"))))
 
@@ -714,7 +715,13 @@ async def consume_provider(
                         subscription_to_program[int(message["result"])] = request_to_program[request_id]
                         pending.remove(request_id)
                 delay = 1
-                async for raw_message in websocket:
+                while True:
+                    # A quiet-but-open websocket can leave `connected=true` forever
+                    # while slot heartbeats stop. Force reconnect when no slot/log
+                    # notification arrives within the bounded heartbeat window.
+                    raw_message = await asyncio.wait_for(
+                        websocket.recv(), timeout=PROVIDER_IDLE_TIMEOUT_SECONDS,
+                    )
                     message = json.loads(raw_message)
                     method = message.get("method")
                     params = message.get("params") or {}
