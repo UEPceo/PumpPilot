@@ -79,6 +79,16 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                           '{"source_slots":{"pool":{"provider_a":101,"provider_b":102}}}'::jsonb)""",
                 MINT, "44444444444444444444444444444444",
             )
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO paper_candidate_queue
+                   (mint,last_seen_at,candidate_state,preselection_score,missing_evidence,readiness_evidence)
+                   VALUES($1,$2,'blocked',100,'[\"quote_asset_not_candidate\"]'::jsonb,
+                          '{\"source\":\"collector_candidate_discovery\",\"reason\":\"quote_asset_not_candidate\"}'::jsonb)
+                   ON CONFLICT(mint) DO UPDATE SET candidate_state='blocked',
+                     readiness_evidence=EXCLUDED.readiness_evidence""",
+                "So11111111111111111111111111111111111111112", now,
+            )
         path = "/internal/v1/candidates/queue"
         timestamp = str(int(datetime.now(timezone.utc).timestamp()))
         nonce = uuid.uuid4().hex
@@ -93,6 +103,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         body = await response.json()
         candidate = next(item for item in body["candidates"] if item["mint"] == MINT)
+        self.assertNotIn("So11111111111111111111111111111111111111112", {item["mint"] for item in body["candidates"]})
         self.assertEqual(candidate["pumpfun_curve_quote"]["net_quote"]["net_pnl_lamports"], "-5000000")
         self.assertEqual(candidate["pumpfun_pumpswap_quote"]["quote"]["trading_net_pnl_raw"], "-4000000")
         self.assertFalse(candidate["pumpfun_pumpswap_quote"]["execution_ready"])
