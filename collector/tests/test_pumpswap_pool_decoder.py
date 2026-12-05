@@ -77,7 +77,7 @@ class PumpSwapPoolDecoderTests(unittest.TestCase):
         pool, base, quote, fields = self._pool_fixture()
         with self.assertRaisesRegex(AccountDecodeError, "unknown_nonzero_extension"):
             decode_pumpswap_pool(
-                PUMPSWAP_POOL_DISC + fields + bytes(13) + b"\\x01",
+                PUMPSWAP_POOL_DISC + fields + bytes(13) + b"\x01",
                 actual_owner=PUMPSWAP_PROGRAM_ID, address=str(pool),
                 expected_base_mint=str(base), expected_quote_mint=str(quote),
             )
