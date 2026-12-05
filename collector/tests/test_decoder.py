@@ -107,7 +107,7 @@ class DecoderTests(unittest.TestCase):
         creator_bytes = bytes(range(1, 33))
         args = b"".join(len(value).to_bytes(4, "little") + value
                         for value in (b"Example", b"EX", b"https://metadata.invalid"))
-        instruction_data = bytes(definition["discriminator"]) + args + creator_bytes + b"\x00\x00\\x01"
+        instruction_data = bytes(definition["discriminator"]) + args + creator_bytes + b"\x00\x00\x01"
         ix = {"programId": program, "accounts": keys, "data": b58encode(instruction_data)}
         tx = {"result": {"transaction": {"message": {"accountKeys": keys, "instructions": [ix]}},
                          "meta": {"err": None, "innerInstructions": []}}}
