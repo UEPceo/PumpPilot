@@ -11,6 +11,7 @@ from collector.pumpfun_net_quote import PumpFeeRates
 from collector.pumpswap_quotes import (
     PumpSwapSnapshot, PumpSwapQuoteError, quote_pumpswap_round_trip,
     derive_pump_pool_authority, derive_pumpswap_pool_address, PUMP_PROGRAM_ID, WSOL_MINT,
+    _pumpswap_quote_retry_delay,
 )
 
 
@@ -30,6 +31,13 @@ class PumpSwapNetQuoteTests(unittest.TestCase):
             quote_vault_digest="e"*64, mint_digest="f"*64, fee_epoch=20,
             source_slots={"pool": {"provider_a": 100, "provider_b": 101}},
         )
+
+    def test_market_snapshot_quote_scheduler_backoff_is_bounded(self):
+        self.assertEqual(_pumpswap_quote_retry_delay("ok", 0), 180)
+        self.assertEqual(_pumpswap_quote_retry_delay("rpc_http_429", 1), 30)
+        self.assertEqual(_pumpswap_quote_retry_delay("rpc_http_429", 2), 60)
+        self.assertEqual(_pumpswap_quote_retry_delay("pool_decode_failed", 1), 120)
+        self.assertEqual(_pumpswap_quote_retry_delay("pool_decode_failed", 4), 960 if 960 < 900 else 900)
 
     def test_migration_pool_pda_uses_pump_pool_authority_seed(self):
         mint = str(Pubkey.new_unique())
