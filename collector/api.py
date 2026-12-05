@@ -3080,6 +3080,7 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
                  WHERE from_entity_id=c.mint OR to_entity_id=c.mint
                ) g ON TRUE
                WHERE c.candidate_state<>'expired'
+                 AND c.readiness_evidence->>'reason' IS DISTINCT FROM 'quote_asset_not_candidate'
                ORDER BY c.preselection_score DESC,c.last_seen_at DESC LIMIT $1""",
             limit,
         )
