@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, patch
 
 from collector.worker import (
     is_slot_regression, load_providers, fetch_transaction, Provider,
-    process_pending_retry_batch, drain_decode_queue,
+    process_pending_retry_batch, drain_decode_queue, reprocess_pending,
     fetch_transactions_from_providers, decoded_event_fingerprint,
     persist_token_launch_record, mark_decode_attempt_started,
 )
