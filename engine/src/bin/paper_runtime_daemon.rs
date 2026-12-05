@@ -518,7 +518,9 @@ fn process_candidate_preselection(
             "{{\"base\":{},\"pumpfun_pumpswap_quote\":{}}}",
             readiness_evidence, pumpfun_pumpswap_quote
         );
-        if json_field(object, "strategy_input_ready") != Some("false")
+        let strategy_input_ready = json_field(object, "strategy_input_ready")
+            .ok_or("candidate_missing_strategy_input_readiness")?;
+        if !matches!(strategy_input_ready, "true" | "false")
             || json_field(object, "entry_authorized") != Some("false") {
             return Err("candidate_authorization_invariant_violation".into());
         }
