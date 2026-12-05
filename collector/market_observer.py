@@ -152,7 +152,7 @@ async def claim_tokens(pool: asyncpg.Pool) -> list[str]:
                    LEFT JOIN collector_market_poll_state p ON p.token_mint=c.mint
                    WHERE p.last_polled_at IS NULL
                       OR p.last_polled_at < now() - ($1::int * interval '1 second')
-                   ORDER BY c.priority ASC,p.last_polled_at ASC NULLS FIRST,c.last_seen DESC
+                   ORDER BY c.last_seen DESC,c.priority ASC,p.last_polled_at ASC NULLS FIRST
                    LIMIT $2""",
                 TOKEN_REFRESH_SECONDS, BATCH_SIZE,
             )
