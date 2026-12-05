@@ -730,13 +730,18 @@ async def reprocess_pending(
                                     AND s.program_id=r.program_id
                                     AND s.provider_id=ANY($2::text[])) < cardinality($2::text[])
                            )
+                           OR (
+                             r.decode_status IN ('decoded','no_matching_instruction')
+                             AND r.decoder_version IS DISTINCT FROM $3
+                             AND r.received_at>=now()-interval '24 hours'
+                           )
                          )
                          AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
                          AND (r.last_decode_attempt_at IS NULL
                               OR r.last_decode_attempt_at < now() - interval '30 seconds')
                        ORDER BY r.received_at
                        LIMIT $1 FOR UPDATE OF r SKIP LOCKED""",
-                    PENDING_RETRY_BATCH_SIZE, list(providers.keys()),
+                    PENDING_RETRY_BATCH_SIZE, list(providers.keys()), DECODER_VERSION,
                 )
                 for row in rows:
                     await conn.execute(
