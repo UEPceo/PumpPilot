@@ -16,6 +16,9 @@ HORIZONS_SECONDS = (300, 900, 3600)
 ENTRY_LOOKAHEAD_SECONDS = 120
 ENDPOINT_GRACE_SECONDS = 120
 MAX_GAP_SECONDS_BY_HORIZON = {300: 180, 900: 600, 3600: 1200}
+# One-minute OHLCV paths retain a strict two-minute maximum gap; the
+# horizon-scaled thresholds above apply only to DEX snapshot labels.
+MAX_OHLCV_GAP_SECONDS = 120
 MIN_SAMPLES = 3
 LOG = logging.getLogger("pumppilot.shadow_outcomes")
 
@@ -291,7 +294,7 @@ def build_shadow_ohlcv_label(observation: dict, candles: list[dict], horizon_sec
     timestamps = [row["candle_opened_at"] for row in path] + [exit_row["candle_opened_at"]]
     gaps = [(b - a).total_seconds() for a, b in zip(timestamps, timestamps[1:])]
     max_gap = math.ceil(max(gaps, default=0.0))
-    if max_gap > MAX_GAP_SECONDS:
+    if max_gap > MAX_OHLCV_GAP_SECONDS:
         return None
     highs = [_decimal(row["high_usd"]) for row in path] + [exit_price]
     lows = [_decimal(row["low_usd"]) for row in path] + [exit_price]
