@@ -1,7 +1,7 @@
 //! Persistent paper supervisor. Startup is fail-closed: restore and learner history
 //! must reconcile with PostgreSQL before the service reports ready. Market observations
 //! can request durable review/reduction directives, but no quote-backed exit is executed.
-use pumppilot_engine::paper_execution::{PaperBook, PaperOpenRequest};
+use pumppilot_engine::paper_execution::{PaperBook, PaperOpenRequest, PaperCloseRequest, PaperExitReason};
 use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
 use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, decode_collector_strategy_input_json, CollectorAdapterError};
 use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
@@ -365,8 +365,101 @@ fn process_local_validator_roundtrips(
     Ok(imported)
 }
 
+fn open_candidate_paper_position(
+    client: &PaperLedgerClient,
+    account_id: &str,
+    book: &mut PaperBook,
+    runtime: &mut AdaptiveNetEdgeRuntime,
+    mint: &str,
+    quote_size_lamports: u64,
+) -> Result<Option<String>, String> {
+    if book.risk_state().new_entries_frozen || book.risk_state().strategy_paused {
+        return Ok(None);
+    }
+    let quote = client.paper_round_trip_quote(mint, quote_size_lamports, 3)
+        .map_err(|error| format!("paper_entry_quote_fetch:{error}"))?;
+    let assessment = assess_jupiter_round_trip_quote(&quote)?;
+    if !assessment.paper_simulation_eligible || !assessment.entry_eligible {
+        return Ok(None);
+    }
+    let decimals = quote.token_decimals.ok_or("paper_entry_token_decimals_missing")?;
+    if decimals > 18 || !quote.token_decimals_verified || !quote.transfer_fee_complete
+        || !quote.network_fees_complete || quote.age_ms > 3_000
+        || quote.buy_output_raw == 0 || quote.sell_output_lamports == 0 {
+        return Ok(None);
+    }
+    let envelope = client.strategy_input_evidence(mint, account_id)
+        .map_err(|error| format!("paper_entry_strategy_input_fetch:{error}"))?;
+    let decoded = decode_collector_strategy_input_json(envelope.as_bytes(), mint)
+        .map_err(|error| format!("paper_entry_strategy_input_decode:{error:?}"))?;
+    let build = adapt_collector_strategy_input(decoded, mint, now_ms())
+        .map_err(|error| format!("paper_entry_strategy_input_rejected:{error:?}"))?;
+    if !build.missing_evidence.is_empty() {
+        return Ok(None);
+    }
+    let indicators = analyze_indicators(&build.input.candles)
+        .ok_or("paper_entry_indicator_history_invalid")?;
+    let regime = indicators.regime as u8;
+    let setup = match pumppilot_engine::market::detect_pattern(&build.input.candles, 20) {
+        pumppilot_engine::market::Pattern::BullishBreakout => 1,
+        pumppilot_engine::market::Pattern::BearishBreakdown => 2,
+        pumppilot_engine::market::Pattern::BullishPullback => 3,
+        pumppilot_engine::market::Pattern::BearishPullback => 4,
+        pumppilot_engine::market::Pattern::Range => 5,
+        pumppilot_engine::market::Pattern::InsufficientData
+        | pumppilot_engine::market::Pattern::InvalidData => 0,
+    };
+    let token_quantity = quote.buy_output_raw as f64 / 10_f64.powi(decimals as i32);
+    let entry_notional_sol = quote.buy_input_raw as f64 / 1_000_000_000.0;
+    if !token_quantity.is_finite() || token_quantity <= 0.0
+        || !entry_notional_sol.is_finite() || entry_notional_sol <= 0.0 {
+        return Err("paper_entry_quote_amount_invalid".into());
+    }
+    let entry_price = entry_notional_sol / token_quantity;
+    let buy_fees = [
+        quote.buy_signature_fee_lamports,
+        quote.buy_priority_fee_lamports,
+        quote.buy_rent_fee_lamports,
+    ].iter().try_fold(0u128, |sum, value| {
+        value.map(|fee| sum + fee as u128)
+    }).ok_or("paper_entry_buy_fees_incomplete")?;
+    let fee_fraction = buy_fees as f64 / quote.buy_input_raw as f64;
+    // The Jupiter output already includes route price impact. Add only a separate
+    // conservative 50 bps fill-variance reserve; do not double-charge route impact.
+    let slippage_fraction = 0.005;
+    let quote_id = quote.quote_id;
+    let idempotency_key = format!("paper-entry-{mint}-{quote_id}");
+    let request = PaperOpenRequest {
+        idempotency_key: idempotency_key.clone(),
+        mint: mint.to_string(),
+        decision: build.evaluate(),
+        entry_quote_price: entry_price,
+        quote_age_ms: quote.age_ms,
+        quote_fresh: quote.age_ms <= 3_000,
+        fill_fraction: 1.0,
+        fee_fraction,
+        slippage_fraction,
+    };
+    let evidence = format!(
+        "{{\\"source\\":\\"collector_validated_simulated_round_trip\\",\\"quote_id\\":{},\\"quote_age_ms\\":{},\\"quote_size_lamports\\":{},\\"buy_output_raw\\":{},\\"sell_output_lamports\\":{},\\"buy_router\\":\\"{}\\",\\"sell_router\\":\\"{}\\",\\"network_fees_complete\\":true,\\"transfer_fee_complete\\":true,\\"execution_ready\\":true,\\"simulated\\":true,\\"slippage_reserve_bps\\":50}}",
+        quote.quote_id, quote.age_ms, quote.quote_size_lamports,
+        quote.buy_output_raw, quote.sell_output_lamports,
+        quote.buy_router, quote.sell_router,
+    );
+    match book.open_adaptive_persisted(
+        runtime, &build.input, SetupKey { regime, setup }, client, account_id,
+        request, &evidence, env!("CARGO_PKG_VERSION"),
+    ) {
+        Ok(fill) => Ok(Some(fill.position_id)),
+        Err(error) if error.contains("adaptive_strategy_did_not_authorize_entry") => Ok(None),
+        Err(error) if error.contains("strategy_input_missing_components") => Ok(None),
+        Err(error) => Err(format!("paper_entry_persist_or_gate:{error}")),
+    }
+}
+
 fn process_candidate_preselection(
-    client: &PaperLedgerClient, account_id: &str, runtime: &AdaptiveNetEdgeRuntime,
+    client: &PaperLedgerClient, account_id: &str, book: &mut PaperBook,
+    runtime: &mut AdaptiveNetEdgeRuntime,
 ) -> Result<(usize, Option<String>), String> {
     let candidate_batch_size: usize = env::var("PAPER_CANDIDATE_BATCH_SIZE")
         .unwrap_or_else(|_| "20".into()).parse()
@@ -610,6 +703,28 @@ fn process_candidate_preselection(
         client.record_candidate_strategy_decision(
             account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
         ).map_err(|e| format!("candidate_decision_persist:{e}"))?;
+        // A candidate can enter the persistent PAPER book only after the learner,
+        // full typed StrategyInput, on-chain flow, strategy-health and execution-model
+        // gates all pass again at the persisted entry boundary.
+        if quote_assessment_json.contains("\\"paper_simulation_eligible\\":true")
+            && (decision_json.contains("\\"action\\":\\"EnterPaper\\"")
+                || decision_json.contains("\\"action\\":\\"EnterPaperResearch\\"")) {
+            match open_candidate_paper_position(
+                client, account_id, book, runtime, mint, quote_size_lamports,
+            ) {
+                Ok(Some(position_id)) => eprintln!(
+                    "paper_runtime_candidate_position_opened position_id={}", position_id
+                ),
+                Ok(None) => {},
+                Err(error) => {
+                    eprintln!(
+                        "paper_runtime_candidate_entry_deferred mint={} error={}",
+                        &mint[..mint.len().min(10)], safe_heartbeat_error(&error)
+                    );
+                    if first_error.is_none() { first_error = Some(error); }
+                }
+            }
+        }
         Ok(())
         })();
         match candidate_result {
@@ -1151,7 +1266,7 @@ fn run() -> Result<(), String> {
         }
 
         let (candidate_observations, candidate_error) =
-            match process_candidate_preselection(&client, &account_id, &runtime) {
+            match process_candidate_preselection(&client, &account_id, &mut book, &mut runtime) {
                 Ok((count, error)) => (count, error),
                 Err(error) => {
                     // Candidate ingestion is advisory only. Existing positions continue to be
