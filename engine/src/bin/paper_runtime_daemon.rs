@@ -1,6 +1,6 @@
-//! Persistent paper supervisor. Startup is fail-closed: restore and learner history
-//! must reconcile with PostgreSQL before the service reports ready. Market observations
-//! can request durable review/reduction directives, but no quote-backed exit is executed.
+//! Persistent PAPER supervisor. Startup restores positions and reconciled closed-trade
+//! learning before readiness. Entries require complete typed evidence and a simulated,
+//! fee-complete execution quote; exits require an exact-quantity simulated sell quote.
 use pumppilot_engine::paper_execution::{PaperBook, PaperOpenRequest, PaperCloseRequest, PaperExitReason};
 use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
 use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, decode_collector_strategy_input_json, CollectorAdapterError};
@@ -373,7 +373,8 @@ fn open_candidate_paper_position(
     mint: &str,
     quote_size_lamports: u64,
 ) -> Result<Option<String>, String> {
-    if book.risk_state().new_entries_frozen || book.risk_state().strategy_paused {
+    if book.risk_state().new_entries_frozen || book.risk_state().strategy_paused
+        || book.positions().iter().any(|position| !position.closed && position.mint == mint) {
         return Ok(None);
     }
     let quote = client.paper_round_trip_quote(mint, quote_size_lamports, 3)
