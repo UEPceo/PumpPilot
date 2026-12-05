@@ -64,6 +64,24 @@ class PumpSwapPoolDecoderTests(unittest.TestCase):
                 address=str(pool),
             )
 
+    def test_accepts_observed_zero_filled_allocation_padding_without_decoding_it(self):
+        pool, base, quote, fields = self._pool_fixture()
+        decoded = decode_pumpswap_pool(
+            PUMPSWAP_POOL_DISC + fields + bytes(14),
+            actual_owner=PUMPSWAP_PROGRAM_ID, address=str(pool),
+            expected_base_mint=str(base), expected_quote_mint=str(quote),
+        )
+        self.assertEqual(decoded.index, 0)
+
+    def test_rejects_nonzero_unknown_pool_extension(self):
+        pool, base, quote, fields = self._pool_fixture()
+        with self.assertRaisesRegex(AccountDecodeError, "unknown_nonzero_extension"):
+            decode_pumpswap_pool(
+                PUMPSWAP_POOL_DISC + fields + bytes(13) + b"\\x01",
+                actual_owner=PUMPSWAP_PROGRAM_ID, address=str(pool),
+                expected_base_mint=str(base), expected_quote_mint=str(quote),
+            )
+
     def test_vault_requires_exact_mint_and_pool_authority(self):
         mint, pool = Pubkey.new_unique(), Pubkey.new_unique()
         raw = (bytes(mint) + bytes(pool) + (1234).to_bytes(8, "little")
