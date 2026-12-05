@@ -96,6 +96,10 @@ class ProviderConfigTests(unittest.TestCase):
 
 
 class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from collector.worker import _PROVIDER_RATE_STATES
+        _PROVIDER_RATE_STATES.clear()
+
     async def test_retries_rate_limit_then_returns_transaction(self):
         provider = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
         session = FakeSession([
