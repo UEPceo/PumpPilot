@@ -29,6 +29,7 @@ from .pumpfun_curve_quotes import start_quote_task
 from .mint_authorities import observe_mint_with_quorum
 from .holder_samples import observe_holder_sample_with_quorum
 from .jupiter_route_quotes import start_quote_task as start_jupiter_quote_task
+from .pumpswap_quotes import start_pumpswap_quote_task
 
 LOG = logging.getLogger("pumppilot.collector")
 COMMITMENT = os.getenv("COLLECTOR_COMMITMENT", "confirmed")
@@ -900,6 +901,7 @@ async def main() -> None:
         tasks.append(asyncio.create_task(pumpfun_readonly_loop(pool)))
         tasks.append(asyncio.create_task(token_risk_observer_loop(pool, session, providers)))
         tasks.append(await start_quote_task(pool))
+        tasks.append(await start_pumpswap_quote_task(pool))
         tasks.append(await start_jupiter_quote_task(pool, providers))
         try:
             if COLLECTOR_RUN_SECONDS > 0:
