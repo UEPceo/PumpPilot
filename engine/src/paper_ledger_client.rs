@@ -37,6 +37,11 @@ pub struct PaperLedgerClient {
 }
 
 impl PaperLedgerClient {
+    /// Evaluate and persist the temporary runtime learning-calibration gate.
+    pub fn runtime_calibration_status(&self) -> Result<String, PaperLedgerClientError> {
+        self.send("GET", "/internal/v1/runtime/calibration", b"")
+    }
+
     /// Configure an internal Docker-network URL such as http://api:8080.
     /// TLS is intentionally not implemented here: this client must stay on a
     /// private service network, never a public or mobile-facing route.
