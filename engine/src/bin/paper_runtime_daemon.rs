@@ -536,8 +536,8 @@ fn process_candidate_preselection(
         persisted += 1;
         // Pull the versioned source envelope and decode it through the typed Rust boundary.
         // Missing behaviour/rug/authority/exit/account data is preserved as missing.
-        // Complete inputs are evaluated by the restored learner; decisions are audited
-        // only and this candidate observer never creates an order.
+        // This preselection observation records the decision; the separately gated
+        // PaperBook entry boundary below owns any actual persisted PAPER position.
         let paper_entry_submitted = false;
         // A single malformed/missing candidate envelope must not abort the whole
         // batch before any WATCH decisions reach Neon. Convert source/adapter errors
