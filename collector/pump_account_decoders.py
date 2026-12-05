@@ -279,11 +279,19 @@ def decode_pumpswap_pool(
     data: bytes, *, actual_owner: str, address: str, expected_base_mint: str | None = None,
     expected_quote_mint: str | None = None,
 ) -> PumpSwapPoolState:
-    """Decode the pinned PumpSwap Pool account layout (official IDL 0.1.0, 287 bytes)."""
+    """Decode the pinned 287-byte Pool layout, allowing only observed zero-filled allocation padding.
+
+    The decoded schema ends at byte 287. Some live accounts have a 301-byte allocation
+    with fourteen zero bytes after that schema. Those bytes are accepted only as inert
+    zero padding; no meaning is assigned to them. Any other length or non-zero tail
+    remains rejected until a versioned on-chain layout is verified.
+    """
     _owner(data, actual_owner, PUMPSWAP_PROGRAM_ID)
     _disc(data, PUMPSWAP_POOL_DISC, "pumpswap_pool")
-    if len(data) != 287:
+    if len(data) not in (287, 301):
         raise AccountDecodeError("pumpswap_pool_layout_length_unrecognized")
+    if len(data) == 301 and any(data[287:]):
+        raise AccountDecodeError("pumpswap_pool_unknown_nonzero_extension")
     bump = _u(data, 8, 1, "pool_bump")
     index = _u(data, 9, 2, "pool_index")
     creator = _pubkey(data, 11, "pool_creator")
