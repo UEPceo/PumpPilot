@@ -430,22 +430,30 @@ fn open_candidate_paper_position(
     let slippage_fraction = 0.005;
     let quote_id = quote.quote_id;
     let idempotency_key = format!("paper-entry-{mint}-{quote_id}");
+    let initial_decision = build.evaluate();
+    if !initial_decision.estimated_position_sol.is_finite()
+        || initial_decision.estimated_position_sol <= 0.0 {
+        return Ok(None);
+    }
+    // Never simulate a notional larger than the exact-size quote. The adaptive
+    // learner/health gates may reduce this further at the persisted entry boundary.
+    let quote_capacity_sol = quote.quote_size_lamports as f64 / 1_000_000_000.0;
+    let fill_fraction = (quote_capacity_sol / initial_decision.estimated_position_sol).min(1.0);
     let request = PaperOpenRequest {
         idempotency_key: idempotency_key.clone(),
         mint: mint.to_string(),
-        decision: build.evaluate(),
+        decision: initial_decision,
         entry_quote_price: entry_price,
         quote_age_ms: quote.age_ms,
         quote_fresh: quote.age_ms <= 3_000,
-        fill_fraction: 1.0,
+        fill_fraction,
         fee_fraction,
         slippage_fraction,
     };
     let evidence = format!(
-        "{{\"source\":\"collector_validated_simulated_round_trip\",\"quote_id\":{},\"quote_age_ms\":{},\"quote_size_lamports\":{},\"buy_output_raw\":{},\"sell_output_lamports\":{},\"buy_router\":\"{}\",\"sell_router\":\"{}\",\"network_fees_complete\":true,\"transfer_fee_complete\":true,\"execution_ready\":true,\"simulated\":true,\"slippage_reserve_bps\":50}}",
+        "{{\\"source\\":\\"collector_validated_simulated_round_trip\\",\\"quote_id\\":{},\\"quote_age_ms\\":{},\\"quote_size_lamports\\":{},\\"buy_output_raw\\":{},\\"sell_output_lamports\\":{},\\"network_fees_complete\\":true,\\"transfer_fee_complete\\":true,\\"execution_ready\\":true,\\"simulated\\":true,\\"slippage_reserve_bps\\":50}}",
         quote.quote_id, quote.age_ms, quote.quote_size_lamports,
         quote.buy_output_raw, quote.sell_output_lamports,
-        quote.buy_router, quote.sell_router,
     );
     match book.open_adaptive_persisted(
         runtime, &build.input, SetupKey { regime, setup }, client, account_id,
