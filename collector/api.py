@@ -47,6 +47,12 @@ def _json_value(value):
     return value
 
 
+def _json_object(value) -> dict:
+    """Decode a JSON object column consistently across asyncpg codecs."""
+    decoded = _json_value(value)
+    return decoded if isinstance(decoded, dict) else {}
+
+
 def _sol_market_metrics(market: dict | None, authority_data: dict | None) -> dict:
     """Derive SOL-denominated screening metrics only for a verified wrapped-SOL quote pair."""
     empty = {"liquidity_sol": None, "market_cap_sol": None, "price_sol": None}
@@ -2017,13 +2023,13 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
             "in_amount": row["buy_in_amount_raw"], "out_amount": row["buy_out_amount_raw"],
             "router": row["buy_router"],
             "price_impact_pct": row["buy_price_impact_pct"],
-            **(row["buy_network_fees"] or {}),
+            **_json_object(row["buy_network_fees"]),
         },
         "sell": {
             "in_amount": row["sell_in_amount_raw"], "out_amount": row["sell_out_amount_raw"],
             "router": row["sell_router"],
             "price_impact_pct": row["sell_price_impact_pct"],
-            **(row["sell_network_fees"] or {}),
+            **_json_object(row["sell_network_fees"]),
         },
         "quote_only": bool(row["quote_only"]),
         "transaction_built": bool(row["transaction_built"]),
