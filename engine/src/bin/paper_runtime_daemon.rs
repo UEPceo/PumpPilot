@@ -57,6 +57,32 @@ fn safe_heartbeat_error(value: &str) -> String {
         "candidate_observation_http_429"
     } else if value.contains("HTTP 500") || value.contains("HTTP 502") || value.contains("HTTP 503") {
         "candidate_observation_api_unavailable"
+    } else if value.contains("invalid strategy observation payload") {
+        "candidate_observation_payload_invalid"
+    } else if value.contains("internal runtime DNS") {
+        "candidate_api_dns_failure"
+    } else if value.contains("internal runtime connect") {
+        "candidate_api_connect_failure"
+    } else if value.contains("internal runtime read timeout") {
+        "candidate_api_read_timeout"
+    } else if value.contains("internal runtime write") {
+        "candidate_api_write_failure"
+    } else if value.contains("internal runtime read:") {
+        "candidate_api_read_failure"
+    } else if value.contains("internal runtime response too large") {
+        "candidate_api_response_too_large"
+    } else if value.contains("malformed internal HTTP response") {
+        "candidate_api_malformed_response"
+    } else if value.contains("invalid internal HTTP headers") {
+        "candidate_api_invalid_headers"
+    } else if value.contains("missing internal HTTP status") {
+        "candidate_api_missing_status"
+    } else if value.contains("invalid internal response length") {
+        "candidate_api_invalid_content_length"
+    } else if value.contains("truncated internal HTTP response") {
+        "candidate_api_truncated_response"
+    } else if value.contains("internal response is not UTF-8") {
+        "candidate_api_invalid_utf8"
     } else {
         value.split(':').next().unwrap_or("runtime_degraded")
     };
@@ -1315,6 +1341,26 @@ mod candidate_queue_json_tests {
         assert_eq!(
             super::safe_heartbeat_error("candidate_watch_observation_persist:internal paper API returned HTTP 400: invalid_internal_strategy_observation"),
             "candidate_observation_http_400",
+        );
+    }
+
+    #[test]
+    fn heartbeat_error_classifies_candidate_persistence_transport_failures() {
+        assert_eq!(
+            super::safe_heartbeat_error("candidate_decision_persist:internal runtime connect: private-host:443"),
+            "candidate_api_connect_failure",
+        );
+        assert_eq!(
+            super::safe_heartbeat_error("candidate_decision_persist:internal runtime read timeout: sensitive detail"),
+            "candidate_api_read_timeout",
+        );
+        assert_eq!(
+            super::safe_heartbeat_error("candidate_decision_persist:malformed internal HTTP response"),
+            "candidate_api_malformed_response",
+        );
+        assert_eq!(
+            super::safe_heartbeat_error("candidate_decision_persist:invalid strategy observation payload"),
+            "candidate_observation_payload_invalid",
         );
     }
 
