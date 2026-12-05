@@ -28,8 +28,8 @@ Scope: repository implementation and latest available Neon evidence. A merged PR
 **Acceptance still missing**
 - A fresh eligible pool must be cloned into the isolated local validator and the acceptance script must complete its controlled BUY → process kill/restart → exact SELL → second restart sequence.
 - Neon must show exactly two localnet-origin fills, one closed outcome and one score, with no duplicates after replay. No such runtime evidence has been observed yet.
-- A recent read-only Neon snapshot showed 721 paper_strategy_observations, 700 paper_decisions, 1,198 candidates, but zero paper_strategy_shadow_outcomes, paper_fills, paper_edge_outcomes and paper_trade_scores. The decisions were all collector-bootstrap-v1; this does not prove that the Rust runtime daemon evaluated and persisted decisions.
-- The runtime heartbeat table was not present in that Neon schema snapshot. A running Compose definition is not proof that paper-runtime is healthy.
+- Current Neon snapshot (2026-12-05 02:39 UTC) shows 1,642 strategy observations, 1,234 decisions and 1,240 matured shadow labels, but still zero `paper_fills`, zero `paper_edge_outcomes` and zero `paper_trade_scores`. This proves the counterfactual market labeler is active, not that the PAPER execution ledger or realized-profit learner is working.
+- The heartbeat table is now present. Its latest instance is `degraded` with `candidate_decision_persist`, `restored_closed_outcomes=0`, `learner_samples=0` and `local_roundtrips_imported=0`. A healthy Compose process is not sufficient acceptance; the persisted heartbeat and ledger rows must agree.
 
 P0 remains **code integrated / runtime acceptance pending**. No VPS deployment or localnet round trip is claimed.
 
