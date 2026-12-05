@@ -698,10 +698,12 @@ fn process_candidate_preselection(
                 )
             }
         };
+        // Store the source envelope once at the evidence root below. Duplicating it
+        // inside readiness_evidence can exceed the 48 KiB API evidence / 64 KiB
+        // authenticated request limits for otherwise valid candidate observations.
         let readiness_evidence = format!(
-            "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"pumpfun_pumpswap_quote\":{}}}",
-            candidate_readiness_evidence, adapter_status,
-            audit_safe_collector_envelope(&source_envelope), pumpfun_pumpswap_quote
+            "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"pumpfun_pumpswap_quote\":{}}}",
+            candidate_readiness_evidence, adapter_status, pumpfun_pumpswap_quote
         );
         let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote, decision_json, quote_assessment_json);
         let observation_id = candidate_observation_id_from_fingerprint(&fingerprint);
