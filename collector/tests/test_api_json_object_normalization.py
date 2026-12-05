@@ -24,3 +24,23 @@ class JsonObjectNormalizationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_fee_object_requires_all_nonnegative_integer_components(self):
+        from collector.api import _network_fee_object_complete
+        self.assertTrue(_network_fee_object_complete({
+            "signature_fee_lamports": 5000,
+            "priority_fee_lamports": "1000",
+            "rent_fee_lamports": 0,
+        }))
+        self.assertFalse(_network_fee_object_complete({"signature_fee_lamports": 5000}))
+        self.assertFalse(_network_fee_object_complete({
+            "signature_fee_lamports": 5000,
+            "priority_fee_lamports": -1,
+            "rent_fee_lamports": 0,
+        }))
+        self.assertFalse(_network_fee_object_complete({
+            "signature_fee_lamports": True,
+            "priority_fee_lamports": 0,
+            "rent_fee_lamports": 0,
+        }))
+        self.assertFalse(_network_fee_object_complete("not-json"))
