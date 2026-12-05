@@ -345,10 +345,14 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         with patch("collector.worker.asyncio.sleep", new=AsyncMock(side_effect=asyncio.CancelledError)):
             with self.assertRaises(asyncio.CancelledError):
                 await reprocess_pending(pool, providers, object(), {}, asyncio.Semaphore(1))
+        from collector.decoder import DECODER_VERSION
         self.assertIn("r.decode_status='decoded'", pool.connection.query)
+        self.assertIn("no_matching_instruction", pool.connection.query)
+        self.assertIn("r.decoder_version IS DISTINCT FROM $3", pool.connection.query)
         self.assertIn("collector_decoded_event_sources", pool.connection.query)
         self.assertIn("cardinality($2::text[])", pool.connection.query)
         self.assertEqual(pool.connection.args[1], ["alpha", "beta"])
+        self.assertEqual(pool.connection.args[2], DECODER_VERSION)
 
 
 class DecodeQueueShutdownTests(unittest.IsolatedAsyncioTestCase):
