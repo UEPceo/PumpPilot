@@ -76,6 +76,29 @@ fn audit_safe_collector_envelope(raw: &str) -> String {
     raw.replace("\"entry_authorization_supported\"", "\"entry_gate_supported\"")
 }
 
+fn record_degraded_heartbeat(
+    client: &PaperLedgerClient, account_id: &str, instance_id: &str,
+    started_at_ms: u64, cycle: u64, book: &PaperBook,
+    runtime: &AdaptiveNetEdgeRuntime, restored: u64,
+    candidate_observations: usize, local_roundtrips_imported: usize,
+    new_closed_outcomes: u64, directives_persisted: usize, reason: &str,
+) {
+    // A failed reconcile/market cycle must not leave a stale "healthy" heartbeat.
+    // Store only a stable sanitized error class; never forward raw provider/API text.
+    let safe_error = safe_heartbeat_error(reason);
+    let result = client.record_runtime_heartbeat(
+        account_id, instance_id, "degraded", started_at_ms, now_ms(), cycle,
+        book.positions().len().min(u32::MAX as usize) as u32,
+        restored, runtime.learner.recorded_count() as u64,
+        candidate_observations as u64, local_roundtrips_imported as u64,
+        new_closed_outcomes, directives_persisted as u64, Some(&safe_error),
+    );
+    if result.is_err() {
+        eprintln!("paper_runtime_degraded_heartbeat_persist_failed");
+    }
+}
+
+
 fn json_field<'a>(object: &'a str, key: &str) -> Option<&'a str> {
     let needle = format!("\"{}\":", key);
     let start = object.find(&needle)? + needle.len();
@@ -1044,7 +1067,13 @@ fn run() -> Result<(), String> {
         let reconcile_started = Instant::now();
         if let Err(error) = book.reconcile_persisted(&client, &account_id) {
             let reconcile_ms = reconcile_started.elapsed().as_millis();
-            eprintln!("paper_runtime_integrity_failure={error};reconcile_ms={reconcile_ms}");
+            let _ = client.freeze_account(&account_id, "paper_runtime_reconciliation_failed");
+            record_degraded_heartbeat(
+                &client, &account_id, &instance_id, started_at_ms, cycles, &book,
+                &runtime, restored as u64, 0, 0, 0, 0, &error,
+            );
+            eprintln!("paper_runtime_integrity_failure={};reconcile_ms={reconcile_ms}",
+                     safe_heartbeat_error(&error));
             if max_cycles > 0 && cycles >= max_cycles { break Err(error); }
             continue;
         }
@@ -1105,7 +1134,13 @@ fn run() -> Result<(), String> {
                 Ok(result) => result,
                 Err(error) => {
                     let _ = client.freeze_account(&account_id, "market_observation_or_directive_persistence_failed");
-                    eprintln!("paper_runtime_market_observation_failure={error}");
+                    record_degraded_heartbeat(
+                        &client, &account_id, &instance_id, started_at_ms, cycles, &book,
+                        &runtime, restored as u64, candidate_observations,
+                        local_roundtrips_imported, 0, 0, &error,
+                    );
+                    eprintln!("paper_runtime_market_observation_failure={}",
+                             safe_heartbeat_error(&error));
                     return Err(error);
                 }
             };
@@ -1135,7 +1170,13 @@ fn run() -> Result<(), String> {
             },
             Err(error) => {
                 let _ = client.freeze_account(&account_id, "periodic_edge_history_recovery_failed");
-                eprintln!("paper_runtime_edge_history_failure={error}");
+                record_degraded_heartbeat(
+                    &client, &account_id, &instance_id, started_at_ms, cycles, &book,
+                    &runtime, restored as u64, candidate_observations,
+                    local_roundtrips_imported, 0, directives, &error,
+                );
+                eprintln!("paper_runtime_edge_history_failure={}",
+                         safe_heartbeat_error(&error));
                 return Err(error);
             }
         }
