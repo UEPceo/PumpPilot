@@ -53,6 +53,21 @@ def _json_object(value) -> dict:
     return decoded if isinstance(decoded, dict) else {}
 
 
+def _network_fee_object_complete(value) -> bool:
+    """Require every externally charged fee component before advertising completeness."""
+    fees = _json_object(value)
+    for key in ("signature_fee_lamports", "priority_fee_lamports", "rent_fee_lamports"):
+        amount = fees.get(key)
+        if isinstance(amount, bool) or not isinstance(amount, (int, str)):
+            return False
+        try:
+            if int(amount) < 0:
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
 def _sol_market_metrics(market: dict | None, authority_data: dict | None) -> dict:
     """Derive SOL-denominated screening metrics only for a verified wrapped-SOL quote pair."""
     empty = {"liquidity_sol": None, "market_cap_sol": None, "price_sol": None}
@@ -2013,6 +2028,13 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
         raise web.HTTPNotFound(text="exact_size_round_trip_quote_not_found")
     if row["age_ms"] > max_age * 1000:
         raise web.HTTPConflict(text="round_trip_quote_stale")
+    buy_network_fees = _json_object(row["buy_network_fees"])
+    sell_network_fees = _json_object(row["sell_network_fees"])
+    network_fees_complete = bool(
+        row["network_fees_complete"]
+        and _network_fee_object_complete(buy_network_fees)
+        and _network_fee_object_complete(sell_network_fees)
+    )
     return web.json_response({
         "quote_id": int(row["quote_id"]), "mint": row["mint"],
         "quote_provider": row["quote_provider"],
@@ -2023,18 +2045,18 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
             "in_amount": row["buy_in_amount_raw"], "out_amount": row["buy_out_amount_raw"],
             "router": row["buy_router"],
             "price_impact_pct": row["buy_price_impact_pct"],
-            **_json_object(row["buy_network_fees"]),
+            **buy_network_fees,
         },
         "sell": {
             "in_amount": row["sell_in_amount_raw"], "out_amount": row["sell_out_amount_raw"],
             "router": row["sell_router"],
             "price_impact_pct": row["sell_price_impact_pct"],
-            **_json_object(row["sell_network_fees"]),
+            **sell_network_fees,
         },
         "quote_only": bool(row["quote_only"]),
         "transaction_built": bool(row["transaction_built"]),
         "simulated": bool(row["simulated"]),
-        "network_fees_complete": bool(row["network_fees_complete"]),
+        "network_fees_complete": network_fees_complete,
         "transfer_fee_complete": transfer_fee_verified,
         "execution_ready": bool(row["execution_ready"]),
         "missing": row["missing"],
