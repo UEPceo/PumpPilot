@@ -1,6 +1,6 @@
 # PumpPilot P0–P4 closure status
 
-Date: 2026-12-04  
+Date: 2026-12-05  
 Scope: repository implementation and latest available Neon evidence. A merged PR or green CI proves code-level behavior, not a successful VPS runtime or profitable strategy.
 
 ## Executive status
@@ -21,6 +21,7 @@ Scope: repository implementation and latest available Neon evidence. A merged PR
 - PRs #169–#175 and the earlier local execution/importer work provide a loopback Agave validator path, Pump V3/PumpSwap V2 instruction builders, durable idempotent journal, exact BUY balance reconciliation, SELL of the exact net token amount received, finalized evidence, and Rust daemon import through PaperBook::persist_validated_round_trip.
 - Importer evidence is bound to the StrategyInput digest, signatures, mint, origin and account-state digests. Restart recovery is designed not to duplicate fills or re-run a committed BUY.
 - PR #175 corrected the PAPER decision constraint: Watch must persist with research_mode=false; only EnterPaperResearch may set it true.
+- PR #223 fixes a runtime persistence blocker: the full collector envelope contains `entry_authorization_supported=false`, which the recursive secret-field filter correctly rejects by key name. Rust now renames only that metadata key in the persisted audit copy; the original envelope remains unchanged for typed StrategyInput validation. The seven CI jobs for this correction passed.
 - Token-2022 remains fail-closed in the localnet importer until exact transfer-fee evidence is bound to the local execution path.
 
 **Acceptance still missing**
@@ -37,11 +38,13 @@ P0 remains **code integrated / runtime acceptance pending**. No VPS deployment o
 - PRs #176, #179, #185, #186, #189, #190 and #195 integrate independent RPC account evidence, strict Pump Global/FeeConfig and Token-2022 decoding, epoch-aware transfer fees, dynamic Pump fee tiers, PumpSwap pool/vault decoding and reserve math, net round-trip payloads and provenance.
 - PR #190 corrected a valid Pump FeeConfig layout: reserved zero-filled account capacity is accepted; non-zero unparsed trailing bytes, truncation, invalid owners and discriminators remain rejected.
 - PR #195 adds durable per-mint quote scheduling. It prevents the observer repeatedly selecting the newest launch batch, reduces the default batch to 8, increases the poll cadence to 15 seconds, refreshes successful quotes every 180 seconds and applies bounded exponential backoff to provider/epoch failures. It does not weaken dual-RPC quorum or invent missing fees.
+- PR #225 adds an independent PumpSwap quote worker driven by fresh SOL-quoted PumpSwap market snapshots. It uses its own durable per-mint retry state and re-reads pool, vault, mint, fee config and epoch through two independent RPC providers. It does not rely on complete `token_launches` rows to discover graduated pools; priority fee, Jito tip and rent remain unknown, so all-in PnL stays unavailable.
 - Quotes deliberately remain execution_ready=false. Missing wallet-specific rent, transaction priority/tip or exact transaction simulation is not silently treated as zero.
 
 **Runtime evidence and remaining gates**
 - The latest available pre-deployment Neon snapshot (30-minute window) showed 467 Pump curve quote attempts, 74 fee-complete net payloads, 249 rpc_http_429 errors and 84 epoch HTTP errors. There were no PumpSwap quote rows in that window.
-- These figures predate deployment of PR #195's scheduler and must be rechecked after the deployment bundle is applied.
+- The latest available Neon snapshot before PR #225 deployment showed 520 Pump `token_launches` rows, all `partial`; only 3 of 110 recent PumpSwap market mints overlapped those launch rows. There were 210 PumpSwap market snapshots in the 30-minute window but still zero PumpSwap quote rows. This explains why the old nested observer never reached graduated pools.
+- PR #225's independent scheduler must be deployed and rechecked for fresh PumpSwap quote rows, dual-provider account agreement and fee provenance. The scheduler does not assume missing priority fees, rent or tips are zero.
 - Runtime acceptance requires fresh supported Pump curve and graduated PumpSwap samples, matching account digests/slots from both providers, correct fee epoch, and independent simulation comparisons. Unsupported pool modes, stale accounts, provider disagreement or incomplete cost evidence remain non-executable.
 
 ## P2 — canonical StrategyInput and adaptive evaluation
@@ -52,6 +55,7 @@ P0 remains **code integrated / runtime acceptance pending**. No VPS deployment o
 - PR #182 passes fee-aware Pump/PumpSwap quote evidence into the StrategyInput/WATCH audit trail. Missing evidence continues to force WATCH; the candidate queue does not authorize entries.
 - The Rust daemon restores learner history from closed, reconciled PAPER outcomes and refreshes it during its healthy cycle. It also evaluates candidate preselection using the canonical StrategyInput and on-chain flow gates.
 - PR #191 prioritizes mints with still-maturing 5m/15m/60m shadow horizons in the market observer and adds labeler coverage/rejection telemetry. It keeps the 3-sample minimum and 120-second maximum sample-gap requirement intact.
+- PR #223 also fixes the candidate decision audit-persistence HTTP 400 described under P0. After deployment, a fresh healthy PAPER heartbeat and new decision observations are still required to prove the corrected path end to end.
 
 **Learning loop and current truth**
 1. Candidate and on-chain evidence → canonical StrategyInput envelope → Rust typed validation and WATCH evaluation.
