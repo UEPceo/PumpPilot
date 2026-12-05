@@ -736,10 +736,11 @@ async def reprocess_pending(
                              AND r.received_at>=now()-interval '24 hours'
                            )
                          )
+                         AND r.received_at>=now()-interval '24 hours'
                          AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
                          AND (r.last_decode_attempt_at IS NULL
                               OR r.last_decode_attempt_at < now() - interval '30 seconds')
-                       ORDER BY r.received_at
+                       ORDER BY r.last_decode_attempt_at ASC NULLS FIRST,r.received_at DESC
                        LIMIT $1 FOR UPDATE OF r SKIP LOCKED""",
                     PENDING_RETRY_BATCH_SIZE, list(providers.keys()), DECODER_VERSION,
                 )
