@@ -1,7 +1,7 @@
-//! Persistent paper supervisor. Startup is fail-closed: restore and learner history
-//! must reconcile with PostgreSQL before the service reports ready. Market observations
-//! can request durable review/reduction directives, but no quote-backed exit is executed.
-use pumppilot_engine::paper_execution::{PaperBook, PaperOpenRequest};
+//! Persistent PAPER supervisor. Startup restores positions and reconciled closed-trade
+//! learning before readiness. Entries require complete typed evidence and a simulated,
+//! fee-complete execution quote; exits require an exact-quantity simulated sell quote.
+use pumppilot_engine::paper_execution::{PaperBook, PaperOpenRequest, PaperCloseRequest, PaperExitReason};
 use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
 use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, decode_collector_strategy_input_json, CollectorAdapterError};
 use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
@@ -365,8 +365,110 @@ fn process_local_validator_roundtrips(
     Ok(imported)
 }
 
+fn open_candidate_paper_position(
+    client: &PaperLedgerClient,
+    account_id: &str,
+    book: &mut PaperBook,
+    runtime: &mut AdaptiveNetEdgeRuntime,
+    mint: &str,
+    quote_size_lamports: u64,
+) -> Result<Option<String>, String> {
+    if book.risk_state().new_entries_frozen || book.risk_state().strategy_paused
+        || book.positions().iter().any(|position| !position.closed && position.mint == mint) {
+        return Ok(None);
+    }
+    let quote = client.paper_round_trip_quote(mint, quote_size_lamports, 3)
+        .map_err(|error| format!("paper_entry_quote_fetch:{error}"))?;
+    let assessment = assess_jupiter_round_trip_quote(&quote)?;
+    if !assessment.paper_simulation_eligible {
+        return Ok(None);
+    }
+    let decimals = quote.token_decimals.ok_or("paper_entry_token_decimals_missing")?;
+    if decimals > 18 || !quote.token_decimals_verified || !quote.transfer_fee_complete
+        || !quote.network_fees_complete || quote.age_ms > 3_000
+        || quote.buy_output_raw == 0 || quote.sell_output_lamports == 0 {
+        return Ok(None);
+    }
+    let envelope = client.strategy_input_evidence(mint, account_id)
+        .map_err(|error| format!("paper_entry_strategy_input_fetch:{error}"))?;
+    let decoded = decode_collector_strategy_input_json(envelope.as_bytes(), mint)
+        .map_err(|error| format!("paper_entry_strategy_input_decode:{error:?}"))?;
+    let build = adapt_collector_strategy_input(decoded, mint, now_ms())
+        .map_err(|error| format!("paper_entry_strategy_input_rejected:{error:?}"))?;
+    if !build.missing_evidence.is_empty() {
+        return Ok(None);
+    }
+    let indicators = analyze_indicators(&build.input.candles)
+        .ok_or("paper_entry_indicator_history_invalid")?;
+    let regime = indicators.regime as u8;
+    let setup = match pumppilot_engine::market::detect_pattern(&build.input.candles, 20) {
+        pumppilot_engine::market::Pattern::BullishBreakout => 1,
+        pumppilot_engine::market::Pattern::BearishBreakdown => 2,
+        pumppilot_engine::market::Pattern::BullishPullback => 3,
+        pumppilot_engine::market::Pattern::BearishPullback => 4,
+        pumppilot_engine::market::Pattern::Range => 5,
+        pumppilot_engine::market::Pattern::InsufficientData
+        | pumppilot_engine::market::Pattern::InvalidData => 0,
+    };
+    let token_quantity = quote.buy_output_raw as f64 / 10_f64.powi(decimals as i32);
+    let entry_notional_sol = quote.buy_input_raw as f64 / 1_000_000_000.0;
+    if !token_quantity.is_finite() || token_quantity <= 0.0
+        || !entry_notional_sol.is_finite() || entry_notional_sol <= 0.0 {
+        return Err("paper_entry_quote_amount_invalid".into());
+    }
+    let entry_price = entry_notional_sol / token_quantity;
+    let buy_fees = [
+        quote.buy_signature_fee_lamports,
+        quote.buy_priority_fee_lamports,
+        quote.buy_rent_fee_lamports,
+    ].iter().try_fold(0u128, |sum, value| {
+        value.map(|fee| sum + fee as u128)
+    }).ok_or("paper_entry_buy_fees_incomplete")?;
+    let fee_fraction = buy_fees as f64 / quote.buy_input_raw as f64;
+    // The Jupiter output already includes route price impact. Add only a separate
+    // conservative 50 bps fill-variance reserve; do not double-charge route impact.
+    let slippage_fraction = 0.005;
+    let quote_id = quote.quote_id;
+    let idempotency_key = format!("paper-entry-{mint}-{quote_id}");
+    let initial_decision = build.evaluate();
+    if !initial_decision.estimated_position_sol.is_finite()
+        || initial_decision.estimated_position_sol <= 0.0 {
+        return Ok(None);
+    }
+    // Never simulate a notional larger than the exact-size quote. The adaptive
+    // learner/health gates may reduce this further at the persisted entry boundary.
+    let quote_capacity_sol = quote.quote_size_lamports as f64 / 1_000_000_000.0;
+    let fill_fraction = (quote_capacity_sol / initial_decision.estimated_position_sol).min(1.0);
+    let request = PaperOpenRequest {
+        idempotency_key: idempotency_key.clone(),
+        mint: mint.to_string(),
+        decision: initial_decision,
+        entry_quote_price: entry_price,
+        quote_age_ms: quote.age_ms,
+        quote_fresh: quote.age_ms <= 3_000,
+        fill_fraction,
+        fee_fraction,
+        slippage_fraction,
+    };
+    let evidence = format!(
+        "{{\"source\":\"collector_validated_simulated_round_trip\",\"quote_id\":{},\"quote_age_ms\":{},\"quote_size_lamports\":{},\"buy_output_raw\":{},\"sell_output_lamports\":{},\"network_fees_complete\":true,\"transfer_fee_complete\":true,\"execution_ready\":true,\"simulated\":true,\"slippage_reserve_bps\":50}}",
+        quote.quote_id, quote.age_ms, quote.quote_size_lamports,
+        quote.buy_output_raw, quote.sell_output_lamports,
+    );
+    match book.open_adaptive_persisted(
+        runtime, &build.input, SetupKey { regime, setup }, client, account_id,
+        request, &evidence, env!("CARGO_PKG_VERSION"),
+    ) {
+        Ok(fill) => Ok(Some(fill.position_id)),
+        Err(error) if error.contains("adaptive_strategy_did_not_authorize_entry") => Ok(None),
+        Err(error) if error.contains("strategy_input_missing_components") => Ok(None),
+        Err(error) => Err(format!("paper_entry_persist_or_gate:{error}")),
+    }
+}
+
 fn process_candidate_preselection(
-    client: &PaperLedgerClient, account_id: &str, runtime: &AdaptiveNetEdgeRuntime,
+    client: &PaperLedgerClient, account_id: &str, book: &mut PaperBook,
+    runtime: &mut AdaptiveNetEdgeRuntime,
 ) -> Result<(usize, Option<String>), String> {
     let candidate_batch_size: usize = env::var("PAPER_CANDIDATE_BATCH_SIZE")
         .unwrap_or_else(|_| "20".into()).parse()
@@ -424,7 +526,9 @@ fn process_candidate_preselection(
             "{{\"base\":{},\"pumpfun_pumpswap_quote\":{}}}",
             readiness_evidence, pumpfun_pumpswap_quote
         );
-        if json_field(object, "strategy_input_ready") != Some("false")
+        let strategy_input_ready = json_field(object, "strategy_input_ready")
+            .ok_or("candidate_missing_strategy_input_readiness")?;
+        if !matches!(strategy_input_ready, "true" | "false")
             || json_field(object, "entry_authorized") != Some("false") {
             return Err("candidate_authorization_invariant_violation".into());
         }
@@ -442,8 +546,8 @@ fn process_candidate_preselection(
         persisted += 1;
         // Pull the versioned source envelope and decode it through the typed Rust boundary.
         // Missing behaviour/rug/authority/exit/account data is preserved as missing.
-        // Complete inputs are evaluated by the restored learner; decisions are audited
-        // only and this candidate observer never creates an order.
+        // This preselection observation records the decision; the separately gated
+        // PaperBook entry boundary below owns any actual persisted PAPER position.
         let paper_entry_submitted = false;
         // A single malformed/missing candidate envelope must not abort the whole
         // batch before any WATCH decisions reach Neon. Convert source/adapter errors
@@ -601,7 +705,7 @@ fn process_candidate_preselection(
         // quote-only simulated entry was durably recorded. No live authorization is emitted.
         let audit_source_envelope = audit_safe_collector_envelope(&source_envelope);
         let evidence_json = format!(
-            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"entry_gate_supported\":false,\"paper_entry_submitted\":{}}}",
+            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
             state, score, flow, buyers, sellers, candles,
             age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             readiness_evidence, adapter_status, audit_source_envelope, missing_evidence, pumpfun_curve_quote,
@@ -610,6 +714,28 @@ fn process_candidate_preselection(
         client.record_candidate_strategy_decision(
             account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
         ).map_err(|e| format!("candidate_decision_persist:{e}"))?;
+        // A candidate can enter the persistent PAPER book only after the learner,
+        // full typed StrategyInput, on-chain flow, strategy-health and execution-model
+        // gates all pass again at the persisted entry boundary.
+        if quote_assessment_json.contains("\"paper_simulation_eligible\":true")
+            && (decision_json.contains("\"action\":\"EnterPaper\"")
+                || decision_json.contains("\"action\":\"EnterPaperResearch\"")) {
+            match open_candidate_paper_position(
+                client, account_id, book, runtime, mint, quote_size_lamports,
+            ) {
+                Ok(Some(position_id)) => eprintln!(
+                    "paper_runtime_candidate_position_opened position_id={}", position_id
+                ),
+                Ok(None) => {},
+                Err(error) => {
+                    eprintln!(
+                        "paper_runtime_candidate_entry_deferred mint={} error={}",
+                        &mint[..mint.len().min(10)], safe_heartbeat_error(&error)
+                    );
+                    if first_error.is_none() { first_error = Some(error); }
+                }
+            }
+        }
         Ok(())
         })();
         match candidate_result {
@@ -701,6 +827,67 @@ where F: Fn(&str) -> OhlcvHistory + Sync {
     histories
 }
 
+fn execute_review_exit_if_ready(
+    client: &PaperLedgerClient,
+    account_id: &str,
+    book: &mut PaperBook,
+    position: &pumppilot_engine::paper_execution::PaperPosition,
+    reasons: &[&str],
+) -> Result<bool, String> {
+    let decimals_quote = client.paper_round_trip_quote(&position.mint, 100_000_000, 3)
+        .map_err(|error| format!("review_exit_metadata_quote:{error}"))?;
+    if !decimals_quote.token_decimals_verified || !decimals_quote.transfer_fee_complete
+        || !decimals_quote.network_fees_complete || decimals_quote.age_ms > 3_000 {
+        return Ok(false);
+    }
+    let decimals = match decimals_quote.token_decimals {
+        Some(value) if value <= 18 => value,
+        _ => return Ok(false),
+    };
+    let token_amount_raw = exact_token_amount_raw(position.remaining_token_quantity, decimals)?;
+    let quote = client.paper_position_exit_quote(&position.mint, token_amount_raw)
+        .map_err(|error| format!("review_exit_sell_quote:{error}"))?;
+    if quote.mint != position.mint || quote.token_amount_raw != token_amount_raw
+        || quote.token_decimals != decimals || quote.age_ms > 3_000
+        || !quote.network_fees_complete || !quote.transfer_fee_complete
+        || !paper_exit_quote_execution_ready(&quote)
+        || !quote.price_impact_pct.is_finite() || quote.price_impact_pct.abs() > 2.0
+        || quote.out_amount_lamports == 0 {
+        return Ok(false);
+    }
+    let quantity = position.remaining_token_quantity;
+    if !quantity.is_finite() || quantity <= 0.0 { return Ok(false); }
+    let proceeds_sol = quote.out_amount_lamports as f64 / 1_000_000_000.0;
+    let exit_price = proceeds_sol / quantity;
+    let fees = quote.signature_fee_lamports as u128
+        + quote.priority_fee_lamports as u128 + quote.rent_fee_lamports as u128;
+    let fee_fraction = fees as f64 / quote.out_amount_lamports as f64;
+    // The quoted proceeds already include route impact. Keep a separate 50 bps
+    // execution-variance reserve without charging route impact a second time.
+    let slippage_fraction = 0.005;
+    let exit_reason = if reasons.iter().any(|reason| reason.contains("liquidity") || reason.contains("creator")) {
+        PaperExitReason::LiquidityRisk
+    } else {
+        PaperExitReason::SignalReversal
+    };
+    let suffix = now_ms();
+    let prefix = position.position_id.chars().take(72).collect::<String>();
+    let request = PaperCloseRequest {
+        idempotency_key: format!("review-exit-{prefix}-{suffix}"),
+        position_id: position.position_id.clone(),
+        exit_reason: Some(exit_reason),
+        exit_quote_price: exit_price,
+        quote_age_ms: quote.age_ms,
+        quote_fresh: quote.age_ms <= 3_000,
+        close_fraction: 1.0,
+        fee_fraction,
+        slippage_fraction,
+    };
+    book.close_persisted(client, account_id, request)
+        .map_err(|error| format!("review_exit_ledger_persist:{error}"))?;
+    Ok(true)
+}
+
 fn persist_and_apply_market_directives(
     client: &PaperLedgerClient, account_id: &str, book: &mut PaperBook,
     runtime: &mut AdaptiveNetEdgeRuntime, market_concurrency: usize,
@@ -787,6 +974,25 @@ fn persist_and_apply_market_directives(
             directives_written += 1;
         }
         book.apply_adaptive_decision_for_position(&position_id, &decision).map_err(str::to_string)?;
+
+        // ExitReview is an explicit full-close intent. Persist the close only when an
+        // exact-quantity, fresh, fee-complete and transaction-simulated sell quote exists.
+        let review_position = book.position(&position_id).cloned();
+        if let Some(position) = review_position.filter(|position| position.exit_review_required && !position.closed) {
+            match execute_review_exit_if_ready(client, account_id, book, &position, &decision.reasons) {
+                Ok(true) => {
+                    directives_written += 1;
+                    eprintln!("paper_runtime_review_exit_reconciled position_id={}", position_id);
+                }
+                Ok(false) => {
+                    eprintln!("paper_runtime_review_exit_waiting_for_execution_ready_sell position_id={}", position_id);
+                }
+                Err(error) => {
+                    let _ = client.freeze_account(account_id, "paper_runtime_review_exit_persistence_failed");
+                    return Err(format!("paper_runtime_review_exit:{error}"));
+                }
+            }
+        }
 
         // An adaptive ReduceExposure directive is an explicit partial-exit intent.
         // Execute it only after a fresh round-trip quote confirms decimals and a new
@@ -1151,7 +1357,7 @@ fn run() -> Result<(), String> {
         }
 
         let (candidate_observations, candidate_error) =
-            match process_candidate_preselection(&client, &account_id, &runtime) {
+            match process_candidate_preselection(&client, &account_id, &mut book, &mut runtime) {
                 Ok((count, error)) => (count, error),
                 Err(error) => {
                     // Candidate ingestion is advisory only. Existing positions continue to be
@@ -1196,6 +1402,19 @@ fn run() -> Result<(), String> {
                     return Err(error);
                 }
             };
+        // Reconcile the just-persisted entries/exits before exposing any newly closed
+        // outcomes to the learner. The learner refresh below reads only the server's
+        // reconciled closed-outcome projection; open positions never become samples.
+        if let Err(error) = book.reconcile_persisted(&client, &account_id) {
+            let _ = client.freeze_account(&account_id, "post_execution_paper_reconciliation_failed");
+            record_degraded_heartbeat(
+                &client, &account_id, &instance_id, started_at_ms, cycles, &book,
+                &runtime, restored as u64, candidate_observations,
+                local_roundtrips_imported, 0, directives, &error,
+            );
+            return Err(format!("post_execution_paper_reconciliation:{}", safe_heartbeat_error(&error)));
+        }
+
         // Append only newly committed outcomes after the full position snapshot reconciles.
         match runtime.refresh_learner_history(&client, &account_id) {
             Ok(outcomes) => {

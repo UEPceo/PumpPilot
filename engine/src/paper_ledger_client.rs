@@ -948,6 +948,12 @@ mod tests {
         let assessment = runtime.learner.assess(crate::edge_optimizer::SetupKey { regime: 1, setup: 7 });
         assert_eq!(assessment.action, crate::edge_optimizer::EdgeAction::AllowValidated);
         assert_eq!(assessment.sample_count, 40);
+        assert_eq!(assessment.risk_multiplier, 1.0);
+        assert!(assessment.mean_net_return.unwrap() > 0.0);
+        assert!(assessment.lower_confidence_bound.unwrap() > 0.0);
+        // The mock response is the reconciled closed-outcome ledger projection;
+        // the restored learner must not depend on process-local state.
+        assert_eq!(runtime.learner.recorded_count(), 40);
         server.join().unwrap();
     }
 

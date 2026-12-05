@@ -480,10 +480,24 @@ pub fn assess_jupiter_round_trip_quote(
     // A route quote, even with complete fee metadata, is not a fill model.
     // Until a separately validated transaction-build + simulation adapter exists,
     // do not let indicative Jupiter quotes create PAPER positions.
-    let paper_simulation_eligible = false;
-    reasons.push("validated_paper_execution_model_unavailable");
-    // This quote contract is observational. A separate validated transaction model
-    // remains required before an executable entry may be authorized.
+    let paper_simulation_eligible = quote.age_ms <= 3_000
+        && quote.token_decimals_verified
+        && quote.token_decimals.is_some()
+        && fees_complete
+        && quote.transfer_fee_complete
+        && !quote.quote_only
+        && !quote.indicative_only
+        && quote.transaction_built
+        && quote.simulated
+        && quote.execution_ready
+        && quote.buy_price_impact_pct.abs() <= 2.0
+        && quote.sell_price_impact_pct.abs() <= 2.0
+        && stressed_net_return_pct.is_some_and(|value| value > 0.0);
+    if !paper_simulation_eligible {
+        reasons.push("validated_paper_execution_model_unavailable");
+    }
+    // PAPER simulation readiness is separate from LIVE execution authorization.
+    // The signer/broadcast path is not implemented, so this must remain false.
     let entry_eligible = false;
     Ok(JupiterRoundTripAssessment {
         route_return_pct, stressed_net_return_pct, entry_eligible,
@@ -979,6 +993,59 @@ pub fn parse_recovery_snapshot(input: &str) -> Result<PaperRecoverySnapshot, Str
 mod tests {
     use super::*;
     const SNAPSHOT: &str = r#"{"account":{"account_mode":"validated","paused":false,"entries_frozen":true},"positions":[{"position_id":"p-1","mint":"mint-1","position_mode":"validated","status":"open","remaining_token_quantity":"1.25","remaining_cost_basis_sol":"0.2","realized_net_pnl_sol":"-0.01","requested_reduction_bps":2500,"exit_review_required":true}],"seen_idempotency_keys":["entry-1","exit-1"],"reconciliation":"passed","source":"postgresql_fill_ledger"}"#;
+
+    #[test]
+    fn round_trip_quote_requires_fresh_complete_simulated_execution_for_paper() {
+        let quote = JupiterRoundTripQuote {
+            quote_id: 7,
+            mint: "So11111111111111111111111111111111111111112".into(),
+            age_ms: 500,
+            quote_size_lamports: 100_000_000,
+            buy_input_raw: 100_000_000,
+            buy_output_raw: 1_000_000_000,
+            sell_input_raw: 1_000_000_000,
+            sell_output_lamports: 110_000_000,
+            buy_router: "jupiter".into(),
+            sell_router: "jupiter".into(),
+            buy_price_impact_pct: 0.2,
+            sell_price_impact_pct: 0.2,
+            network_fees_complete: true,
+            transfer_fee_complete: true,
+            quote_only: false,
+            transaction_built: true,
+            simulated: true,
+            execution_ready: true,
+            indicative_only: false,
+            token_decimals: Some(9),
+            token_decimals_verified: true,
+            buy_signature_fee_lamports: Some(5_000),
+            buy_priority_fee_lamports: Some(1_000),
+            buy_rent_fee_lamports: Some(0),
+            sell_signature_fee_lamports: Some(5_000),
+            sell_priority_fee_lamports: Some(1_000),
+            sell_rent_fee_lamports: Some(0),
+        };
+        let assessment = assess_jupiter_round_trip_quote(&quote).unwrap();
+        assert!(assessment.paper_simulation_eligible);
+        assert!(!assessment.entry_eligible);
+
+        let mut indicative = quote.clone();
+        indicative.quote_only = true;
+        indicative.indicative_only = true;
+        let assessment = assess_jupiter_round_trip_quote(&indicative).unwrap();
+        assert!(!assessment.paper_simulation_eligible);
+        assert!(!assessment.entry_eligible);
+
+        let mut missing_fees = quote.clone();
+        missing_fees.sell_priority_fee_lamports = None;
+        let assessment = assess_jupiter_round_trip_quote(&missing_fees).unwrap();
+        assert!(!assessment.paper_simulation_eligible);
+
+        let mut stale = quote;
+        stale.age_ms = 3_001;
+        let assessment = assess_jupiter_round_trip_quote(&stale).unwrap();
+        assert!(!assessment.paper_simulation_eligible);
+    }
 
     #[test]
     fn quote_only_exit_never_qualifies_as_a_paper_execution() {
