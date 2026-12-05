@@ -496,9 +496,9 @@ pub fn assess_jupiter_round_trip_quote(
     if !paper_simulation_eligible {
         reasons.push("validated_paper_execution_model_unavailable");
     }
-    // A PAPER fill is permitted only from a fresh, fee-complete, transaction-built
-    // and RPC-simulated round trip. Indicative quotes remain observation-only.
-    let entry_eligible = paper_simulation_eligible;
+    // PAPER simulation readiness is separate from LIVE execution authorization.
+    // The signer/broadcast path is not implemented, so this must remain false.
+    let entry_eligible = false;
     Ok(JupiterRoundTripAssessment {
         route_return_pct, stressed_net_return_pct, entry_eligible,
         paper_simulation_eligible, reasons,
@@ -1027,7 +1027,7 @@ mod tests {
         };
         let assessment = assess_jupiter_round_trip_quote(&quote).unwrap();
         assert!(assessment.paper_simulation_eligible);
-        assert!(assessment.entry_eligible);
+        assert!(!assessment.entry_eligible);
 
         let mut indicative = quote.clone();
         indicative.quote_only = true;
