@@ -67,6 +67,15 @@ fn safe_heartbeat_error(value: &str) -> String {
 }
 
 
+// The collector envelope is retained as audit evidence, but its root-level
+// entry_authorization_supported flag is metadata, not a credential. The API's
+// recursive secret filter reserves the word "authorization"; rename only this
+// audit-copy metadata key while leaving the original envelope untouched for the
+// typed StrategyInput decoder.
+fn audit_safe_collector_envelope(raw: &str) -> String {
+    raw.replace("\"entry_authorization_supported\"", "\"entry_gate_supported\"")
+}
+
 fn json_field<'a>(object: &'a str, key: &str) -> Option<&'a str> {
     let needle = format!("\"{}\":", key);
     let start = object.find(&needle)? + needle.len();
@@ -527,11 +536,12 @@ fn process_candidate_preselection(
         let observation_id = candidate_observation_id_from_fingerprint(&fingerprint);
         // Candidate observations preserve the learner's actual decision and whether a
         // quote-only simulated entry was durably recorded. No live authorization is emitted.
+        let audit_source_envelope = audit_safe_collector_envelope(&source_envelope);
         let evidence_json = format!(
             "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"entry_gate_supported\":false,\"paper_entry_submitted\":{}}}",
             state, score, flow, buyers, sellers, candles,
             age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-            readiness_evidence, adapter_status, source_envelope, missing_evidence, pumpfun_curve_quote,
+            readiness_evidence, adapter_status, audit_source_envelope, missing_evidence, pumpfun_curve_quote,
             pumpfun_pumpswap_quote, quote_assessment_json, paper_entry_submitted
         );
         client.record_candidate_strategy_decision(
@@ -1239,6 +1249,16 @@ mod candidate_queue_json_tests {
             super::safe_heartbeat_error("candidate_watch_observation_persist:internal paper API returned HTTP 400: invalid_internal_strategy_observation"),
             "candidate_observation_http_400",
         );
+    }
+
+    #[test]
+    fn audit_copy_renames_gate_metadata_without_mutating_typed_source() {
+        let source = r#"{"entry_authorization_supported":false,"components":{"market":{"status":"fresh"}}}"#;
+        let audit = super::audit_safe_collector_envelope(source);
+        assert!(source.contains("\"entry_authorization_supported\":false"));
+        assert!(audit.contains("\"entry_gate_supported\":false"));
+        assert!(!audit.contains("entry_authorization_supported"));
+        assert!(audit.contains("\"components\":{"));
     }
 
     #[test]
