@@ -1051,7 +1051,7 @@ fn run() -> Result<(), String> {
             let _ = client.freeze_account(&account_id, "startup_adaptive_controller_state_recovery_failed");
             record_degraded_heartbeat(
                 &client, &account_id, &instance_id, started_at_ms, 0, &book,
-                &runtime, restored as u64, 0, 0, 0, 0, &error,
+                &runtime, 0, 0, 0, 0, 0, &error,
             );
             return Err(format!("startup_adaptive_controller_state_recovery_failed:{}:{}",
                                position.position_id, safe_heartbeat_error(&error)));
