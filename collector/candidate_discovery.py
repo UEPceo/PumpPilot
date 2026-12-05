@@ -147,7 +147,7 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
     async with pool.acquire() as conn:
         await block_stale_quote_asset_candidates(conn)
         rows = await conn.fetch(
-            """WITH recent AS (
+            """WITH recent AS MATERIALIZED (
                  SELECT mint,max(COALESCE(observed_at,received_at)) AS last_seen,
                         max(slot) AS last_slot
                  FROM collector_decoded_events
@@ -155,60 +155,45 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                    AND mint <> ALL($2::text[])
                  GROUP BY mint
                ),
-               market AS (
-                 SELECT DISTINCT ON (token_mint) token_mint,snapshot_id,price_usd,
-                        liquidity_usd,observed_at
-                 FROM collector_market_snapshots
-                 WHERE target_is_base=TRUE
-                 ORDER BY token_mint,observed_at DESC,snapshot_id DESC
-               ),
                flow AS (
                  SELECT e.token_mint,count(*) AS event_count,
                         count(DISTINCT e.actor_wallet) FILTER (WHERE e.direction='inflow_to_token') AS buyers,
                         count(DISTINCT e.actor_wallet) FILTER (WHERE e.direction='outflow_from_token') AS sellers
-                 FROM collector_capital_flow_events e
-                 JOIN LATERAL (
-                   SELECT count(DISTINCT s.provider_id) AS providers
-                   FROM collector_decoded_event_sources s
-                   WHERE s.signature=e.signature AND s.event_index=e.event_index
-                     AND s.program_id=e.program_id
-                 ) src ON src.providers>=2
+                 FROM recent r
+                 JOIN collector_capital_flow_events e ON e.token_mint=r.mint
                  WHERE e.attribution_status IN (
                          'single_swap_quote_reconciled',
                          'single_swap_instruction_quote_exact'
                        )
                    AND e.observed_at >= now()-interval '5 minutes'
+                   AND (SELECT count(DISTINCT s.provider_id)
+                        FROM collector_decoded_event_sources s
+                        WHERE s.signature=e.signature AND s.event_index=e.event_index
+                          AND s.program_id=e.program_id) >= 2
                  GROUP BY e.token_mint
                ),
                candles AS (
-                 SELECT token_mint,count(*) AS candle_count
-                 FROM collector_ohlcv_candles
-                 WHERE timeframe_seconds=60 AND candle_opened_at >= now()-interval '30 minutes'
-                 GROUP BY token_mint
+                 SELECT c.token_mint,count(*) AS candle_count
+                 FROM recent r
+                 JOIN collector_ohlcv_candles c ON c.token_mint=r.mint
+                 WHERE c.timeframe_seconds=60
+                   AND c.candle_opened_at >= now()-interval '30 minutes'
+                 GROUP BY c.token_mint
                ),
                graph AS (
-                 SELECT CASE WHEN g.from_entity_id IN (SELECT mint FROM recent)
-                             THEN g.from_entity_id ELSE g.to_entity_id END AS mint,
+                 SELECT r.mint,
                         COUNT(DISTINCT g.id) AS edge_count,
-                        COUNT(DISTINCT CASE WHEN g.from_entity_id IN (SELECT mint FROM recent)
+                        COUNT(DISTINCT CASE WHEN g.from_entity_id=r.mint
                                             THEN g.to_entity_id ELSE g.from_entity_id END) AS connected_wallets,
                         COALESCE(SUM(g.event_count),0) AS event_count,
                         COUNT(DISTINCT g.relation) AS relation_types,
                         MAX(g.last_seen_at) AS latest_event_at,
                         COUNT(DISTINCT e.id) AS evidence_count
-                 FROM wallet_graph_edges g
+                 FROM recent r
+                 JOIN wallet_graph_edges g
+                   ON g.from_entity_id=r.mint OR g.to_entity_id=r.mint
                  LEFT JOIN wallet_graph_evidence e ON e.edge_id=g.id
-                 WHERE g.from_entity_id IN (SELECT mint FROM recent)
-                    OR g.to_entity_id IN (SELECT mint FROM recent)
-                 GROUP BY 1
-               ),
-               checkpoints AS (
-                 SELECT DISTINCT ON (mint) mint,completeness,sell_quote_available,
-                        sell_quote_age_ms,sell_depth_to_position_ratio,sell_price_impact_pct,
-                        creator_sold_supply_pct,related_wallet_sold_supply_pct,
-                        top1_holder_pct,top5_holder_pct,top10_holder_pct
-                 FROM launch_checkpoints
-                 ORDER BY mint,captured_at DESC,checkpoint_name DESC
+                 GROUP BY r.mint
                )
                SELECT r.mint,r.last_seen,r.last_slot,
                       m.snapshot_id,m.price_usd::text,m.liquidity_usd::text,
@@ -232,12 +217,25 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                       k.creator_sold_supply_pct,k.related_wallet_sold_supply_pct,
                       k.top1_holder_pct,k.top5_holder_pct,k.top10_holder_pct
                FROM recent r
-               LEFT JOIN market m ON m.token_mint=r.mint
+               LEFT JOIN LATERAL (
+                 SELECT snapshot_id,price_usd,liquidity_usd,observed_at
+                 FROM collector_market_snapshots m0
+                 WHERE m0.token_mint=r.mint AND m0.target_is_base=TRUE
+                 ORDER BY m0.observed_at DESC,m0.snapshot_id DESC LIMIT 1
+               ) m ON TRUE
                LEFT JOIN flow f ON f.token_mint=r.mint
                LEFT JOIN candles c ON c.token_mint=r.mint
                LEFT JOIN graph g ON g.mint=r.mint
                LEFT JOIN token_launches t ON t.mint=r.mint
-               LEFT JOIN checkpoints k ON k.mint=r.mint
+               LEFT JOIN LATERAL (
+                 SELECT completeness,sell_quote_available,sell_quote_age_ms,
+                        sell_depth_to_position_ratio,sell_price_impact_pct,
+                        creator_sold_supply_pct,related_wallet_sold_supply_pct,
+                        top1_holder_pct,top5_holder_pct,top10_holder_pct
+                 FROM launch_checkpoints k0
+                 WHERE k0.mint=r.mint
+                 ORDER BY k0.captured_at DESC,k0.checkpoint_name DESC LIMIT 1
+               ) k ON TRUE
                ORDER BY r.last_seen DESC LIMIT $3""",
             CANDIDATE_LOOKBACK_MINUTES, list(EXCLUDED_QUOTE_MINTS), limit,
         )
