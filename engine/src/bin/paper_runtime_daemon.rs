@@ -76,6 +76,20 @@ fn audit_safe_collector_envelope(raw: &str) -> String {
     raw.replace("\"entry_authorization_supported\"", "\"entry_gate_supported\"")
 }
 
+fn record_startup_failure_heartbeat(
+    client: &PaperLedgerClient, account_id: &str, instance_id: &str,
+    started_at_ms: u64, reason: &str,
+) {
+    let safe_error = safe_heartbeat_error(reason);
+    if client.record_runtime_heartbeat(
+        account_id, instance_id, "degraded", started_at_ms, now_ms(), 0,
+        0, 0, 0, 0, 0, 0, 0, Some(&safe_error),
+    ).is_err() {
+        eprintln!("paper_runtime_startup_degraded_heartbeat_persist_failed");
+    }
+}
+
+
 fn record_degraded_heartbeat(
     client: &PaperLedgerClient, account_id: &str, instance_id: &str,
     started_at_ms: u64, cycle: u64, book: &PaperBook,
@@ -1025,21 +1039,33 @@ fn run() -> Result<(), String> {
         Ok(book) => book,
         Err(error) => {
             let _ = client.freeze_account(&account_id, "startup_position_recovery_failed");
-            return Err(format!("startup_position_recovery_failed:{error}"));
+            record_startup_failure_heartbeat(
+                &client, &account_id, &instance_id, started_at_ms, &error,
+            );
+            return Err(format!("startup_position_recovery_failed:{}", safe_heartbeat_error(&error)));
         }
     };
     let mut runtime = AdaptiveNetEdgeRuntime::default();
     for position in book.positions().into_iter().filter(|position| !position.closed) {
         if let Err(error) = runtime.restore_position_controller_state(&client, &account_id, &position.position_id) {
             let _ = client.freeze_account(&account_id, "startup_adaptive_controller_state_recovery_failed");
-            return Err(format!("startup_adaptive_controller_state_recovery_failed:{}:{error}", position.position_id));
+            record_degraded_heartbeat(
+                &client, &account_id, &instance_id, started_at_ms, 0, &book,
+                &runtime, 0, 0, 0, 0, 0, &error,
+            );
+            return Err(format!("startup_adaptive_controller_state_recovery_failed:{}:{}",
+                               position.position_id, safe_heartbeat_error(&error)));
         }
     }
     let restored = match runtime.restore_learner_history(&client, &account_id) {
         Ok(count) => count,
         Err(error) => {
             let _ = client.freeze_account(&account_id, "startup_edge_history_recovery_failed");
-            return Err(format!("startup_edge_history_recovery_failed:{error}"));
+            record_degraded_heartbeat(
+                &client, &account_id, &instance_id, started_at_ms, 0, &book,
+                &runtime, 0, 0, 0, 0, 0, &error,
+            );
+            return Err(format!("startup_edge_history_recovery_failed:{}", safe_heartbeat_error(&error)));
         }
     };
     if let Ok(mint) = env::var("PAPER_RUNTIME_PREFLIGHT_MINT") {
