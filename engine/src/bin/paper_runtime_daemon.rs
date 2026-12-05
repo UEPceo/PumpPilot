@@ -816,6 +816,67 @@ where F: Fn(&str) -> OhlcvHistory + Sync {
     histories
 }
 
+fn execute_review_exit_if_ready(
+    client: &PaperLedgerClient,
+    account_id: &str,
+    book: &mut PaperBook,
+    position: &pumppilot_engine::paper_execution::PaperPosition,
+    reasons: &[&str],
+) -> Result<bool, String> {
+    let decimals_quote = client.paper_round_trip_quote(&position.mint, 100_000_000, 3)
+        .map_err(|error| format!("review_exit_metadata_quote:{error}"))?;
+    if !decimals_quote.token_decimals_verified || !decimals_quote.transfer_fee_complete
+        || !decimals_quote.network_fees_complete || decimals_quote.age_ms > 3_000 {
+        return Ok(false);
+    }
+    let decimals = match decimals_quote.token_decimals {
+        Some(value) if value <= 18 => value,
+        _ => return Ok(false),
+    };
+    let token_amount_raw = exact_token_amount_raw(position.remaining_token_quantity, decimals)?;
+    let quote = client.paper_position_exit_quote(&position.mint, token_amount_raw)
+        .map_err(|error| format!("review_exit_sell_quote:{error}"))?;
+    if quote.mint != position.mint || quote.token_amount_raw != token_amount_raw
+        || quote.token_decimals != decimals || quote.age_ms > 3_000
+        || !quote.network_fees_complete || !quote.transfer_fee_complete
+        || !paper_exit_quote_execution_ready(&quote)
+        || !quote.price_impact_pct.is_finite() || quote.price_impact_pct.abs() > 2.0
+        || quote.out_amount_lamports == 0 {
+        return Ok(false);
+    }
+    let quantity = position.remaining_token_quantity;
+    if !quantity.is_finite() || quantity <= 0.0 { return Ok(false); }
+    let proceeds_sol = quote.out_amount_lamports as f64 / 1_000_000_000.0;
+    let exit_price = proceeds_sol / quantity;
+    let fees = quote.signature_fee_lamports as u128
+        + quote.priority_fee_lamports as u128 + quote.rent_fee_lamports as u128;
+    let fee_fraction = fees as f64 / quote.out_amount_lamports as f64;
+    // The quoted proceeds already include route impact. Keep a separate 50 bps
+    // execution-variance reserve without charging route impact a second time.
+    let slippage_fraction = 0.005;
+    let exit_reason = if reasons.iter().any(|reason| reason.contains("liquidity") || reason.contains("creator")) {
+        PaperExitReason::LiquidityRisk
+    } else {
+        PaperExitReason::SignalReversal
+    };
+    let suffix = now_ms();
+    let prefix = position.position_id.chars().take(72).collect::<String>();
+    let request = PaperCloseRequest {
+        idempotency_key: format!("review-exit-{prefix}-{suffix}"),
+        position_id: position.position_id.clone(),
+        exit_reason: Some(exit_reason),
+        exit_quote_price: exit_price,
+        quote_age_ms: quote.age_ms,
+        quote_fresh: quote.age_ms <= 3_000,
+        close_fraction: 1.0,
+        fee_fraction,
+        slippage_fraction,
+    };
+    book.close_persisted(client, account_id, request)
+        .map_err(|error| format!("review_exit_ledger_persist:{error}"))?;
+    Ok(true)
+}
+
 fn persist_and_apply_market_directives(
     client: &PaperLedgerClient, account_id: &str, book: &mut PaperBook,
     runtime: &mut AdaptiveNetEdgeRuntime, market_concurrency: usize,
@@ -902,6 +963,25 @@ fn persist_and_apply_market_directives(
             directives_written += 1;
         }
         book.apply_adaptive_decision_for_position(&position_id, &decision).map_err(str::to_string)?;
+
+        // ExitReview is an explicit full-close intent. Persist the close only when an
+        // exact-quantity, fresh, fee-complete and transaction-simulated sell quote exists.
+        let review_position = book.position(&position_id).cloned();
+        if let Some(position) = review_position.filter(|position| position.exit_review_required && !position.closed) {
+            match execute_review_exit_if_ready(client, account_id, book, &position, &decision.reasons) {
+                Ok(true) => {
+                    directives_written += 1;
+                    eprintln!("paper_runtime_review_exit_reconciled position_id={}", position_id);
+                }
+                Ok(false) => {
+                    eprintln!("paper_runtime_review_exit_waiting_for_execution_ready_sell position_id={}", position_id);
+                }
+                Err(error) => {
+                    let _ = client.freeze_account(account_id, "paper_runtime_review_exit_persistence_failed");
+                    return Err(format!("paper_runtime_review_exit:{error}"));
+                }
+            }
+        }
 
         // An adaptive ReduceExposure directive is an explicit partial-exit intent.
         // Execute it only after a fresh round-trip quote confirms decimals and a new
@@ -1311,6 +1391,19 @@ fn run() -> Result<(), String> {
                     return Err(error);
                 }
             };
+        // Reconcile the just-persisted entries/exits before exposing any newly closed
+        // outcomes to the learner. The learner refresh below reads only the server's
+        // reconciled closed-outcome projection; open positions never become samples.
+        if let Err(error) = book.reconcile_persisted(&client, &account_id) {
+            let _ = client.freeze_account(&account_id, "post_execution_paper_reconciliation_failed");
+            record_degraded_heartbeat(
+                &client, &account_id, &instance_id, started_at_ms, cycles, &book,
+                &runtime, restored as u64, candidate_observations,
+                local_roundtrips_imported, 0, directives, &error,
+            );
+            return Err(format!("post_execution_paper_reconciliation:{}", safe_heartbeat_error(&error)));
+        }
+
         // Append only newly committed outcomes after the full position snapshot reconciles.
         match runtime.refresh_learner_history(&client, &account_id) {
             Ok(outcomes) => {
