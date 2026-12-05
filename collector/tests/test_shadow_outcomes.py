@@ -49,7 +49,9 @@ class ShadowOutcomeTests(unittest.TestCase):
         self.assertIsNotNone(build_shadow_label(self.observation, accepted_5m, 300))
         rejected_5m = self.rows(gaps=(60, 60, 60, 121, 60, 60))
         self.assertIsNone(build_shadow_label(self.observation, rejected_5m, 300))
-        rejected_15m = self.rows(gaps=(120, 120, 120, 120))
+        accepted_15m = self.rows(gaps=(120, 120, 120, 120, 120, 120, 120, 120))
+        self.assertIsNotNone(build_shadow_label(self.observation, accepted_15m, 900))
+        rejected_15m = self.rows(gaps=(121, 121, 121, 121, 121, 121, 121, 121))
         self.assertIsNone(build_shadow_label(self.observation, rejected_15m, 900))
 
     def test_does_not_label_without_mature_horizon_endpoint(self):
