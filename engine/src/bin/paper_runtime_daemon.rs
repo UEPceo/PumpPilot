@@ -442,7 +442,7 @@ fn open_candidate_paper_position(
         slippage_fraction,
     };
     let evidence = format!(
-        "{{\\"source\\":\\"collector_validated_simulated_round_trip\\",\\"quote_id\\":{},\\"quote_age_ms\\":{},\\"quote_size_lamports\\":{},\\"buy_output_raw\\":{},\\"sell_output_lamports\\":{},\\"buy_router\\":\\"{}\\",\\"sell_router\\":\\"{}\\",\\"network_fees_complete\\":true,\\"transfer_fee_complete\\":true,\\"execution_ready\\":true,\\"simulated\\":true,\\"slippage_reserve_bps\\":50}}",
+        "{{\"source\":\"collector_validated_simulated_round_trip\",\"quote_id\":{},\"quote_age_ms\":{},\"quote_size_lamports\":{},\"buy_output_raw\":{},\"sell_output_lamports\":{},\"buy_router\":\"{}\",\"sell_router\":\"{}\",\"network_fees_complete\":true,\"transfer_fee_complete\":true,\"execution_ready\":true,\"simulated\":true,\"slippage_reserve_bps\":50}}",
         quote.quote_id, quote.age_ms, quote.quote_size_lamports,
         quote.buy_output_raw, quote.sell_output_lamports,
         quote.buy_router, quote.sell_router,
@@ -709,9 +709,9 @@ fn process_candidate_preselection(
         // A candidate can enter the persistent PAPER book only after the learner,
         // full typed StrategyInput, on-chain flow, strategy-health and execution-model
         // gates all pass again at the persisted entry boundary.
-        if quote_assessment_json.contains("\\"paper_simulation_eligible\\":true")
-            && (decision_json.contains("\\"action\\":\\"EnterPaper\\"")
-                || decision_json.contains("\\"action\\":\\"EnterPaperResearch\\"")) {
+        if quote_assessment_json.contains("\"paper_simulation_eligible\":true")
+            && (decision_json.contains("\"action\":\"EnterPaper\"")
+                || decision_json.contains("\"action\":\"EnterPaperResearch\"")) {
             match open_candidate_paper_position(
                 client, account_id, book, runtime, mint, quote_size_lamports,
             ) {
