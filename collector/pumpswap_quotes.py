@@ -24,7 +24,7 @@ from .pump_account_decoders import (
     decode_token2022_transfer_fee_config,
 )
 from .pump_fee_evidence import (
-    _rpc_account, _validate_rpc_pair,
+    PumpFeeEvidenceError, _rpc_account, _validate_rpc_pair, fetch_dual_rpc_epoch,
 )
 from .pumpfun_net_quote import (
     FeeTier, PumpFeeRates, pump_swap_fee_rates,
@@ -220,12 +220,13 @@ async def fetch_pumpswap_snapshot(
         raise PumpSwapQuoteError("pumpswap_base_mint_program_unknown")
     if base_vault.token_program != mint_a.owner:
         raise PumpSwapQuoteError("pumpswap_base_vault_token_program_mismatch")
-    epoch_a, epoch_b = await asyncio.gather(
-        _read_epoch(session, rpc_a, bearer_a), _read_epoch(session, rpc_b, bearer_b),
-    )
-    if epoch_a != epoch_b:
-        raise PumpSwapQuoteError("pumpswap_epoch_provider_disagreement")
-    fee_epoch = epoch_a
+    try:
+        fee_epoch = await fetch_dual_rpc_epoch(
+            session, rpc_a=rpc_a, rpc_b=rpc_b,
+            bearer_a=bearer_a, bearer_b=bearer_b,
+        )
+    except PumpFeeEvidenceError as exc:
+        raise PumpSwapQuoteError(str(exc)) from None
     if mint_a.owner == TOKEN_PROGRAM_ID:
         if len(mint_a.data) != 82 or mint_a.data[45] != 1:
             raise PumpSwapQuoteError("pumpswap_spl_mint_layout_invalid")
