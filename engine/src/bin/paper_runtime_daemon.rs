@@ -451,7 +451,7 @@ fn open_candidate_paper_position(
         slippage_fraction,
     };
     let evidence = format!(
-        "{{\\"source\\":\\"collector_validated_simulated_round_trip\\",\\"quote_id\\":{},\\"quote_age_ms\\":{},\\"quote_size_lamports\\":{},\\"buy_output_raw\\":{},\\"sell_output_lamports\\":{},\\"network_fees_complete\\":true,\\"transfer_fee_complete\\":true,\\"execution_ready\\":true,\\"simulated\\":true,\\"slippage_reserve_bps\\":50}}",
+        "{{\"source\":\"collector_validated_simulated_round_trip\",\"quote_id\":{},\"quote_age_ms\":{},\"quote_size_lamports\":{},\"buy_output_raw\":{},\"sell_output_lamports\":{},\"network_fees_complete\":true,\"transfer_fee_complete\":true,\"execution_ready\":true,\"simulated\":true,\"slippage_reserve_bps\":50}}",
         quote.quote_id, quote.age_ms, quote.quote_size_lamports,
         quote.buy_output_raw, quote.sell_output_lamports,
     );
