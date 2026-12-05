@@ -4,7 +4,8 @@ from unittest.mock import AsyncMock, patch
 
 from collector.worker import (
     is_slot_regression, load_providers, fetch_transaction, Provider,
-    process_pending_retry_batch, drain_decode_queue,
+    process_pending_retry_batch, drain_decode_queue, reprocess_pending,
+    fetch_transactions_from_providers, decoded_event_fingerprint,
     persist_token_launch_record, mark_decode_attempt_started,
 )
 
@@ -125,6 +126,26 @@ class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
         session = FakeSession([FakeResponse(200, {"result": None})])
         result = await fetch_transaction(session, provider, "signature")
         self.assertIsNone(result)
+
+    async def test_transaction_hydration_reads_both_independent_providers(self):
+        primary = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
+        peer = Provider("beta", "wss://beta.example/ws", "https://beta.example/rpc")
+        session = FakeSession([
+            FakeResponse(200, {"result": {"slot": 456, "meta": {"err": None}}}),
+            FakeResponse(200, {"result": {"slot": 456, "meta": {"err": None}}}),
+        ])
+        results = await fetch_transactions_from_providers(
+            session, primary, {"alpha": primary, "beta": peer}, "signature",
+        )
+        self.assertEqual([source.provider_id for source, _ in results], ["alpha", "beta"])
+        self.assertEqual(len(session.requests), 2)
+
+    def test_decoded_event_fingerprint_detects_provider_account_disagreement(self):
+        event = {"event_index": 1, "program_id": "Pump", "account_map": {"user": "WalletA"}}
+        same = {"event_index": 1, "program_id": "Pump", "account_map": {"user": "WalletA"}}
+        different = {"event_index": 1, "program_id": "Pump", "account_map": {"user": "WalletB"}}
+        self.assertEqual(decoded_event_fingerprint([event]), decoded_event_fingerprint([same]))
+        self.assertNotEqual(decoded_event_fingerprint([event]), decoded_event_fingerprint([different]))
 
     async def test_transaction_hydration_falls_back_to_independent_provider(self):
         from collector.worker import fetch_transaction_with_fallback
@@ -280,6 +301,58 @@ class PendingRetryBatchTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(completed, 3)
         self.assertEqual(peak, 2)
+
+
+class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pending_retry_query_includes_decoded_rows_missing_peer_source(self):
+        class FakeTransaction:
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+
+        class FakeConnection:
+            def __init__(self):
+                self.query = None
+                self.args = None
+            def transaction(self):
+                return FakeTransaction()
+            async def fetch(self, query, *args):
+                self.query, self.args = query, args
+                return []
+            async def execute(self, *args):
+                return None
+
+        class FakeAcquire:
+            def __init__(self, connection):
+                self.connection = connection
+            async def __aenter__(self):
+                return self.connection
+            async def __aexit__(self, *args):
+                return False
+
+        class FakePool:
+            def __init__(self):
+                self.connection = FakeConnection()
+            def acquire(self):
+                return FakeAcquire(self.connection)
+
+        providers = {
+            "alpha": Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc"),
+            "beta": Provider("beta", "wss://beta.example/ws", "https://beta.example/rpc"),
+        }
+        pool = FakePool()
+        with patch("collector.worker.asyncio.sleep", new=AsyncMock(side_effect=asyncio.CancelledError)):
+            with self.assertRaises(asyncio.CancelledError):
+                await reprocess_pending(pool, providers, object(), {}, asyncio.Semaphore(1))
+        from collector.decoder import DECODER_VERSION
+        self.assertIn("r.decode_status='decoded'", pool.connection.query)
+        self.assertIn("no_matching_instruction", pool.connection.query)
+        self.assertIn("r.decoder_version IS DISTINCT FROM $3", pool.connection.query)
+        self.assertIn("collector_decoded_event_sources", pool.connection.query)
+        self.assertIn("cardinality($2::text[])", pool.connection.query)
+        self.assertEqual(pool.connection.args[1], ["alpha", "beta"])
+        self.assertEqual(pool.connection.args[2], DECODER_VERSION)
 
 
 class DecodeQueueShutdownTests(unittest.IsolatedAsyncioTestCase):

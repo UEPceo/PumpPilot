@@ -495,6 +495,28 @@ async def fetch_transaction_with_fallback(
     return None
 
 
+async def fetch_transactions_from_providers(
+    session: aiohttp.ClientSession, preferred: Provider,
+    providers: dict[str, Provider] | None, signature: str,
+) -> list[tuple[Provider, dict]]:
+    """Fetch the same signature from each independent provider, preserving provenance."""
+    ordered = [preferred]
+    if providers:
+        ordered.extend(
+            item for item in providers.values()
+            if item.provider_id != preferred.provider_id
+        )
+    async def fetch(item: Provider):
+        return item, await fetch_transaction(session, item, signature)
+    results = await asyncio.gather(*(fetch(item) for item in ordered))
+    return [(item, transaction) for item, transaction in results if transaction is not None]
+
+
+def decoded_event_fingerprint(events: list[dict]) -> str:
+    """Canonical decoded instruction projection used to compare provider views."""
+    return json.dumps(events, sort_keys=True, separators=(",", ":"))
+
+
 async def mark_decode_attempt_started(pool: asyncpg.Pool, raw_id: int) -> int | None:
     """Count an attempt when work actually starts, not only after slow RPC completion."""
     async with pool.acquire() as conn:
@@ -519,75 +541,118 @@ async def decode_and_persist(
         return
     LOG.debug("decode attempt started provider=%s signature=%s attempt=%s",
               provider.provider_id, signature[:10], attempt_number)
-    transaction = (
-        await fetch_transaction_with_fallback(session, provider, providers, signature)
-        if providers else await fetch_transaction(session, provider, signature)
+
+    # A notification from one websocket is only candidate discovery. Hydrate
+    # the signature independently from both configured HTTP RPC providers so
+    # event-source provenance does not depend on both websocket filters working.
+    provider_transactions = await fetch_transactions_from_providers(
+        session, provider, providers, signature,
     )
-    if transaction is not None:
-        # Keep the complete fetched transaction before any decoder touches it.
-        async with pool.acquire() as conn:
-            await conn.execute(
-                """UPDATE collector_raw_notifications SET
-                   raw_transaction=$2::jsonb, transaction_fetched_at=now()
-                   WHERE id=$1""",
-                raw_id, json.dumps(transaction),
-            )
-    if transaction is None:
-        status = "transaction_unavailable"
-        events = []
-        observed_at = None
-    elif (transaction.get("meta") or {}).get("err") is not None:
-        status = "failed_transaction"
-        events = []
-        observed_at = transaction_observed_at(transaction)
-    else:
-        observed_at = transaction_observed_at(transaction)
-        try:
-            await persist_transfer_observations(
-                pool, provider.provider_id, signature, slot, observed_at, received_at, transaction,
-            )
-            events = decode_transaction(transaction, registry)
-            status = "decoded" if events else "no_matching_instruction"
-            swap_counts = {}
-            for decoded_event in events:
-                if decoded_event["relation"] in {"bought", "sold"}:
-                    key = (decoded_event["actor_wallet"], decoded_event["mint"])
-                    swap_counts[key] = swap_counts.get(key, 0) + 1
-            for event in events:
-                await persist_decoded_event(
-                    pool, provider.provider_id, signature, slot,
-                    observed_at, received_at, event, transaction,
-                    swap_counts.get((event["actor_wallet"], event["mint"]), 1),
+    status = "transaction_unavailable"
+    if provider_transactions:
+        preferred_transaction = next(
+            (tx for source, tx in provider_transactions
+             if source.provider_id == provider.provider_id),
+            None,
+        )
+        if preferred_transaction is not None:
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    """UPDATE collector_raw_notifications SET
+                       raw_transaction=$2::jsonb, transaction_fetched_at=now()
+                       WHERE id=$1""",
+                    raw_id, json.dumps(preferred_transaction),
                 )
-                if event.get("relation") == "created":
-                    try:
-                        authority_evidence = await observe_mint_with_quorum(
-                            pool, session, load_providers(), event["mint"],
+
+        failure_states = [
+            (transaction.get("meta") or {}).get("err") is not None
+            for _, transaction in provider_transactions
+        ]
+        expected_sources = len(providers) if providers else 1
+        slots_match = all(
+            not isinstance(transaction.get("slot"), int)
+            or transaction.get("slot") == slot
+            for _, transaction in provider_transactions
+        )
+        if not slots_match or len(set(failure_states)) > 1:
+            status = "pending"
+            LOG.warning("provider_transaction_conflict signature=%s providers=%s slot_match=%s",
+                        signature[:10],
+                        ",".join(source.provider_id for source, _ in provider_transactions),
+                        slots_match)
+        elif all(failure_states) and len(provider_transactions) == expected_sources:
+            status = "failed_transaction"
+        else:
+            decoded_views = []
+            for source, transaction in provider_transactions:
+                if (transaction.get("meta") or {}).get("err") is not None:
+                    continue
+                observed_at = transaction_observed_at(transaction)
+                events = decode_transaction(transaction, registry)
+                decoded_views.append((source, transaction, observed_at, events))
+
+            fingerprints = {decoded_event_fingerprint(events) for _, _, _, events in decoded_views}
+            if len(fingerprints) > 1:
+                status = "pending"
+                LOG.warning("provider_decode_conflict signature=%s providers=%s",
+                            signature[:10],
+                            ",".join(source.provider_id for source, _, _, _ in decoded_views))
+            elif decoded_views:
+                # Persist provider-specific transfer observations only after the
+                # decoded instruction views agree. A lone provider is retained as
+                # single-source evidence and remains pending for bounded peer retry.
+                for source, transaction, observed_at, _ in decoded_views:
+                    await persist_transfer_observations(
+                        pool, source.provider_id, signature, slot,
+                        observed_at, received_at, transaction,
+                    )
+
+                for source, transaction, observed_at, events in decoded_views:
+                    swap_counts = {}
+                    for decoded_event in events:
+                        if decoded_event["relation"] in {"bought", "sold"}:
+                            key = (decoded_event["actor_wallet"], decoded_event["mint"])
+                            swap_counts[key] = swap_counts.get(key, 0) + 1
+                    for event in events:
+                        inserted = await persist_decoded_event(
+                            pool, source.provider_id, signature, slot,
+                            observed_at, received_at, event, transaction,
+                            swap_counts.get((event["actor_wallet"], event["mint"]), 1),
                         )
-                        LOG.info(
-                            "mint authority observation mint=%s status=%s providers=%s",
-                            event["mint"][:10], authority_evidence.get("status"),
-                            authority_evidence.get("provider_count", 0),
-                        )
-                        if authority_evidence.get("status") == "available":
-                            holder_evidence = await observe_holder_sample_with_quorum(
-                                pool, session, load_providers(), event["mint"],
-                                authority_evidence["owner_program"],
-                                authority_evidence["supply_raw"],
-                            )
-                            LOG.info(
-                                "holder sample mint=%s status=%s providers=%s",
-                                event["mint"][:10], holder_evidence.get("status"),
-                                holder_evidence.get("provider_count", 0),
-                            )
-                    except Exception as authority_error:
-                        LOG.warning(
-                            "mint authority observation incomplete mint=%s error_type=%s",
-                            event["mint"][:10], type(authority_error).__name__,
-                        )
-        except (KeyError, TypeError, ValueError, IndexError) as exc:
-            LOG.exception("decode error provider=%s signature=%s", provider.provider_id, signature[:10])
-            status = "decode_error"
+                        if inserted and event.get("relation") == "created":
+                            try:
+                                authority_evidence = await observe_mint_with_quorum(
+                                    pool, session, list((providers or {source.provider_id: source}).values()),
+                                    event["mint"],
+                                )
+                                LOG.info(
+                                    "mint authority observation mint=%s status=%s providers=%s",
+                                    event["mint"][:10], authority_evidence.get("status"),
+                                    authority_evidence.get("provider_count", 0),
+                                )
+                                if authority_evidence.get("status") == "available":
+                                    holder_evidence = await observe_holder_sample_with_quorum(
+                                        pool, session,
+                                        list((providers or {source.provider_id: source}).values()),
+                                        event["mint"], authority_evidence["owner_program"],
+                                        authority_evidence["supply_raw"],
+                                    )
+                                    LOG.info(
+                                        "holder sample mint=%s status=%s providers=%s",
+                                        event["mint"][:10], holder_evidence.get("status"),
+                                        holder_evidence.get("provider_count", 0),
+                                    )
+                            except Exception as authority_error:
+                                LOG.warning(
+                                    "mint authority observation incomplete mint=%s error_type=%s",
+                                    event["mint"][:10], type(authority_error).__name__,
+                                )
+                status = (
+                    "decoded" if events else "no_matching_instruction"
+                ) if len(provider_transactions) == expected_sources else "pending"
+            else:
+                status = "pending" if len(provider_transactions) < expected_sources else "failed_transaction"
+
     async with pool.acquire() as conn:
         await conn.execute(
             """UPDATE collector_raw_notifications SET decode_status=$2,
@@ -652,15 +717,31 @@ async def reprocess_pending(
         async with pool.acquire() as conn:
             async with conn.transaction():
                 rows = await conn.fetch(
-                    """SELECT id,provider_id,signature,slot,received_at
-                       FROM collector_raw_notifications
-                       WHERE decode_status IN ('pending','transaction_unavailable')
-                         AND retry_exhausted=FALSE AND decode_attempts < 20
-                         AND (last_decode_attempt_at IS NULL
-                              OR last_decode_attempt_at < now() - interval '30 seconds')
-                       ORDER BY received_at
-                       LIMIT $1 FOR UPDATE SKIP LOCKED""",
-                    PENDING_RETRY_BATCH_SIZE,
+                    """SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
+                       FROM collector_raw_notifications r
+                       WHERE r.provider_id=ANY($2::text[])
+                         AND (
+                           r.decode_status IN ('pending','transaction_unavailable')
+                           OR (
+                             r.decode_status='decoded'
+                             AND (SELECT count(DISTINCT s.provider_id)
+                                  FROM collector_decoded_event_sources s
+                                  WHERE s.signature=r.signature
+                                    AND s.program_id=r.program_id
+                                    AND s.provider_id=ANY($2::text[])) < cardinality($2::text[])
+                           )
+                           OR (
+                             r.decode_status IN ('decoded','no_matching_instruction')
+                             AND r.decoder_version IS DISTINCT FROM $3
+                             AND r.received_at>=now()-interval '24 hours'
+                           )
+                         )
+                         AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
+                         AND (r.last_decode_attempt_at IS NULL
+                              OR r.last_decode_attempt_at < now() - interval '30 seconds')
+                       ORDER BY r.received_at
+                       LIMIT $1 FOR UPDATE OF r SKIP LOCKED""",
+                    PENDING_RETRY_BATCH_SIZE, list(providers.keys()), DECODER_VERSION,
                 )
                 for row in rows:
                     await conn.execute(
