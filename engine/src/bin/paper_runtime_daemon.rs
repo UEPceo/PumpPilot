@@ -522,9 +522,12 @@ fn process_candidate_preselection(
         let pumpfun_pumpswap_quote = json_raw_value(object, "pumpfun_pumpswap_quote")
             .filter(|value| value.starts_with('{') && value.ends_with('}'))
             .unwrap_or("null");
+        // Keep the raw envelope untouched for typed decoding. Persist an audit-safe
+        // copy because the API recursively rejects keys containing "authorization".
+        let audit_readiness_evidence = audit_safe_collector_envelope(readiness_evidence);
         let candidate_readiness_evidence = format!(
             "{{\"base\":{},\"pumpfun_pumpswap_quote\":{}}}",
-            readiness_evidence, pumpfun_pumpswap_quote
+            audit_readiness_evidence, pumpfun_pumpswap_quote
         );
         let strategy_input_ready = json_field(object, "strategy_input_ready")
             .ok_or("candidate_missing_strategy_input_readiness")?;
@@ -695,9 +698,12 @@ fn process_candidate_preselection(
                 )
             }
         };
+        // Store the source envelope once at the evidence root below. Duplicating it
+        // inside readiness_evidence can exceed the 48 KiB API evidence / 64 KiB
+        // authenticated request limits for otherwise valid candidate observations.
         let readiness_evidence = format!(
-            "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"pumpfun_pumpswap_quote\":{}}}",
-            candidate_readiness_evidence, adapter_status, source_envelope, pumpfun_pumpswap_quote
+            "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"pumpfun_pumpswap_quote\":{}}}",
+            candidate_readiness_evidence, adapter_status, pumpfun_pumpswap_quote
         );
         let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote, decision_json, quote_assessment_json);
         let observation_id = candidate_observation_id_from_fingerprint(&fingerprint);
@@ -1591,6 +1597,17 @@ mod candidate_queue_json_tests {
         assert!(audit.contains("\"entry_gate_supported\":false"));
         assert!(!audit.contains("entry_authorization_supported"));
         assert!(audit.contains("\"components\":{"));
+    }
+
+    #[test]
+    fn nested_readiness_audit_copy_renames_non_secret_authorization_metadata() {
+        let source = r#"{"entry_authorization_supported":false,"nested":{"market":"fresh"}}"#;
+        let audit = super::audit_safe_collector_envelope(source);
+        let wrapped = format!(r#"{{"base":{},"collector_envelope":{}}}"#, audit, audit);
+        assert!(source.contains("entry_authorization_supported"));
+        assert!(!wrapped.contains("entry_authorization_supported"));
+        assert!(wrapped.contains("entry_gate_supported"));
+        assert!(wrapped.contains("\"collector_envelope\""));
     }
 
     #[test]
