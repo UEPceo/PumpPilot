@@ -136,6 +136,8 @@ async def claim_tokens(pool: asyncpg.Pool) -> list[str]:
                      SELECT e.mint, max(COALESCE(e.observed_at,e.received_at)) AS last_seen, 1 AS priority
                      FROM collector_decoded_events e
                      WHERE e.relation IN ('created','bought','sold')
+                       AND COALESCE(e.observed_at,e.received_at) >= now()-interval '62 minutes'
+                       AND COALESCE(e.observed_at,e.received_at) <= now()
                      GROUP BY e.mint
                      UNION ALL
                      SELECT q.mint, max(q.last_seen_at) AS last_seen, 2 AS priority
@@ -152,7 +154,7 @@ async def claim_tokens(pool: asyncpg.Pool) -> list[str]:
                    LEFT JOIN collector_market_poll_state p ON p.token_mint=c.mint
                    WHERE p.last_polled_at IS NULL
                       OR p.last_polled_at < now() - ($1::int * interval '1 second')
-                   ORDER BY c.priority ASC,p.last_polled_at ASC NULLS FIRST,c.last_seen DESC
+                   ORDER BY c.last_seen DESC,c.priority ASC,p.last_polled_at ASC NULLS FIRST
                    LIMIT $2""",
                 TOKEN_REFRESH_SECONDS, BATCH_SIZE,
             )
