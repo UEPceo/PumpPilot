@@ -134,7 +134,7 @@ services:
       PUMPPILOT_INTERNAL_API_URL: http://api:8080
       PUMPPILOT_INTERNAL_PAPER_SECRET: ${PUMPPILOT_INTERNAL_PAPER_SECRET:?Set PUMPPILOT_INTERNAL_PAPER_SECRET}
       PAPER_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:?Set an existing PAPER_ACCOUNT_ID}
-      PUMP_LOCALNET_SOURCE_RPC: ${PUMP_LOCALNET_SOURCE_RPC:-https://api.mainnet-beta.solana.com}
+      PUMP_LOCALNET_SOURCE_RPC: ${PUMP_LOCALNET_SOURCE_RPC:-${SOLANA_PROVIDER_A_HTTP:-https://api.mainnet-beta.solana.com}}
     depends_on:
       migrate:
         condition: service_completed_successfully
