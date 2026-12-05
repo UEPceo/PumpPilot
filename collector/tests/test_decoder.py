@@ -63,6 +63,56 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(events[0]["actor_wallet"], b58encode(creator_bytes))
         self.assertNotEqual(events[0]["actor_wallet"], keys[7])
 
+    def test_create_v2_uses_creator_argument_and_decodes_current_instruction(self):
+        program = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+        definition = next(v for v in self.registry.values()
+                          if v["program_id"] == program and v["name"] == "create_v2")
+        keys = [f"key-{i}" for i in range(len(definition["accounts"]))]
+        creator_bytes = bytes(range(1, 33))
+        args = b"".join(len(value).to_bytes(4, "little") + value
+                        for value in (b"Example V2", b"EX2", b"https://metadata.invalid/v2"))
+        trailing = b"\x00" + b"\x00" + (0).to_bytes(8, "little") + b"\x00"
+        instruction_data = bytes(definition["discriminator"]) + args + creator_bytes + trailing
+        ix = {"programId": program, "accounts": keys, "data": b58encode(instruction_data)}
+        tx = {"result": {"transaction": {"message": {"accountKeys": keys, "instructions": [ix]}},
+                         "meta": {"err": None, "innerInstructions": []}}}
+        events = decode_transaction(tx, self.registry)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["instruction_name"], "create_v2")
+        self.assertEqual(events[0]["relation"], "created")
+        self.assertEqual(events[0]["mint"], keys[0])
+        self.assertEqual(events[0]["actor_wallet"], b58encode(creator_bytes))
+        self.assertNotEqual(events[0]["actor_wallet"], keys[5])
+
+    def test_create_v2_accepts_eof_tolerant_optional_tail(self):
+        program = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+        definition = next(v for v in self.registry.values()
+                          if v["program_id"] == program and v["name"] == "create_v2")
+        keys = [f"key-{i}" for i in range(len(definition["accounts"]))]
+        creator_bytes = bytes(range(1, 33))
+        args = b"".join(len(value).to_bytes(4, "little") + value
+                        for value in (b"Example", b"EX", b"https://metadata.invalid"))
+        instruction_data = bytes(definition["discriminator"]) + args + creator_bytes + b"\x00"
+        ix = {"programId": program, "accounts": keys, "data": b58encode(instruction_data)}
+        tx = {"result": {"transaction": {"message": {"accountKeys": keys, "instructions": [ix]}},
+                         "meta": {"err": None, "innerInstructions": []}}}
+        self.assertEqual(decode_transaction(tx, self.registry)[0]["actor_wallet"],
+                         b58encode(creator_bytes))
+
+    def test_create_v2_rejects_truncated_optional_fields(self):
+        program = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+        definition = next(v for v in self.registry.values()
+                          if v["program_id"] == program and v["name"] == "create_v2")
+        keys = [f"key-{i}" for i in range(len(definition["accounts"]))]
+        creator_bytes = bytes(range(1, 33))
+        args = b"".join(len(value).to_bytes(4, "little") + value
+                        for value in (b"Example", b"EX", b"https://metadata.invalid"))
+        instruction_data = bytes(definition["discriminator"]) + args + creator_bytes + b"\x00\x00\x01"
+        ix = {"programId": program, "accounts": keys, "data": b58encode(instruction_data)}
+        tx = {"result": {"transaction": {"message": {"accountKeys": keys, "instructions": [ix]}},
+                         "meta": {"err": None, "innerInstructions": []}}}
+        self.assertEqual(decode_transaction(tx, self.registry), [])
+
     def test_decodes_pump_v2_account_roles(self):
         program = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
         definition = next(v for v in self.registry.values()

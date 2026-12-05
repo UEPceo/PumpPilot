@@ -5,9 +5,10 @@ import json
 from pathlib import Path
 from typing import Any
 
-DECODER_VERSION = "pump-public-docs@e244b35ba70864c029411e81ed1bbd4dee4d2926"
+DECODER_VERSION = "pump-public-docs@e244b35ba70864c029411e81ed1bbd4dee4d2926+create_v2-v1"
 SUPPORTED_RELATIONS = {
     "create": "created",
+    "create_v2": "created",
     "buy": "bought",
     "buy_v2": "bought",
     "buy_exact_quote_in_v2": "bought",
@@ -97,18 +98,56 @@ def _read_borsh_string(data: bytes, offset: int) -> int:
 
 
 def _create_creator_argument(instruction_data: bytes, definition: dict[str, Any]) -> str:
-    """Read create(name,symbol,uri,creator) according to the pinned Pump IDL."""
+    """Read creator from legacy create or current create_v2 without decoding trade amounts."""
     args = definition.get("args") or []
-    if [arg.get("name") for arg in args] != ["name", "symbol", "uri", "creator"]:
-        raise ValueError("unexpected create argument layout")
+    names = [arg.get("name") for arg in args]
+    if names[:4] != ["name", "symbol", "uri", "creator"]:
+        raise ValueError("unexpected create argument prefix")
+    name = definition.get("name")
+    if name == "create" and len(names) != 4:
+        raise ValueError("unexpected legacy create argument layout")
+    if name == "create_v2" and names[4:] != [
+        "is_mayhem_mode", "is_cashback_enabled", "creator_fee_bps", "is_holder_reward",
+    ]:
+        raise ValueError("unexpected create_v2 argument layout")
+    if name not in {"create", "create_v2"}:
+        raise ValueError("unsupported create instruction")
+
     offset = 8
     for _ in ("name", "symbol", "uri"):
         offset = _read_borsh_string(instruction_data, offset)
     creator = instruction_data[offset:offset + 32]
     if len(creator) != 32:
         raise ValueError("truncated creator public key")
-    if offset + 32 != len(instruction_data):
-        raise ValueError("unexpected trailing create instruction bytes")
+    offset += 32
+
+    if name == "create":
+        if offset != len(instruction_data):
+            raise ValueError("unexpected trailing create instruction bytes")
+        return b58encode(creator)
+
+    # create_v2 has a required mayhem bool followed by EOF-tolerant wrapper
+    # arguments: cashback bool, creator_fee_bps u64, holder-reward bool.
+    # Accept only complete trailing fields; never infer absent values.
+    if offset >= len(instruction_data):
+        raise ValueError("missing create_v2 mayhem flag")
+    if instruction_data[offset] not in (0, 1):
+        raise ValueError("invalid create_v2 mayhem flag")
+    offset += 1
+    if offset < len(instruction_data):
+        if instruction_data[offset] not in (0, 1):
+            raise ValueError("invalid create_v2 cashback flag")
+        offset += 1
+    if offset < len(instruction_data):
+        if len(instruction_data) - offset < 8:
+            raise ValueError("truncated create_v2 creator fee")
+        offset += 8
+    if offset < len(instruction_data):
+        if instruction_data[offset] not in (0, 1):
+            raise ValueError("invalid create_v2 holder reward flag")
+        offset += 1
+    if offset != len(instruction_data):
+        raise ValueError("unexpected trailing create_v2 instruction bytes")
     return b58encode(creator)
 
 
@@ -219,7 +258,7 @@ def decode_transaction(transaction: dict[str, Any], registry: dict[str, dict[str
             elif isinstance(account_index, str):
                 account_map[account_name] = account_index
         quote_mint = None
-        if name == "create":
+        if name in {"create", "create_v2"}:
             mint = account_map.get("mint")
         elif "mint" in account_map:
             mint = account_map.get("mint")
@@ -231,7 +270,7 @@ def decode_transaction(transaction: dict[str, Any], registry: dict[str, dict[str
             mint = account_map.get("base_mint")
         if quote_mint:
             account_map["resolved_quote_mint"] = quote_mint
-        if name == "create":
+        if name in {"create", "create_v2"}:
             try:
                 actor = _create_creator_argument(raw, definition)
             except (ValueError, UnicodeDecodeError):
