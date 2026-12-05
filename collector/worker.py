@@ -45,6 +45,50 @@ RECONNECT_MAX_SECONDS = 30
 PROVIDER_IDLE_TIMEOUT_SECONDS = max(15, float(os.getenv("COLLECTOR_PROVIDER_IDLE_TIMEOUT_SECONDS", "30")) )
 TOKEN_RISK_REFRESH_SECONDS = max(30, int(os.getenv("TOKEN_RISK_REFRESH_SECONDS", "60")))
 TOKEN_RISK_BATCH_SIZE = max(1, min(10, int(os.getenv("TOKEN_RISK_BATCH_SIZE", "4"))))
+RPC_MIN_INTERVAL_SECONDS = max(0.05, float(os.getenv("COLLECTOR_RPC_MIN_INTERVAL_SECONDS", "1.0")))
+RPC_429_COOLDOWN_SECONDS = max(1.0, float(os.getenv("COLLECTOR_RPC_429_COOLDOWN_SECONDS", "30")))
+
+
+@dataclass
+class ProviderRateState:
+    lock: asyncio.Lock
+    next_request_at: float = 0.0
+    cooldown_until: float = 0.0
+
+
+_PROVIDER_RATE_STATES: dict[str, ProviderRateState] = {}
+
+
+def _provider_rate_state(provider_id: str) -> ProviderRateState:
+    state = _PROVIDER_RATE_STATES.get(provider_id)
+    if state is None:
+        state = ProviderRateState(asyncio.Lock())
+        _PROVIDER_RATE_STATES[provider_id] = state
+    return state
+
+
+async def _wait_for_provider_slot(provider_id: str) -> None:
+    state = _provider_rate_state(provider_id)
+    loop = asyncio.get_running_loop()
+    async with state.lock:
+        now = loop.time()
+        wait = max(state.next_request_at, state.cooldown_until) - now
+        if wait > 0:
+            await asyncio.sleep(wait)
+        state.next_request_at = loop.time() + RPC_MIN_INTERVAL_SECONDS
+
+
+def _record_provider_rate_limit(provider_id: str, retry_after: str | None) -> float:
+    delay = RPC_429_COOLDOWN_SECONDS
+    if retry_after:
+        try:
+            delay = max(delay, min(120.0, float(retry_after)))
+        except (TypeError, ValueError):
+            pass
+    state = _provider_rate_state(provider_id)
+    state.cooldown_until = max(state.cooldown_until, asyncio.get_running_loop().time() + delay)
+    return delay
+
 
 
 @dataclass(frozen=True)
@@ -197,12 +241,15 @@ async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, 
     for attempt in range(GET_TRANSACTION_MAX_ATTEMPTS):
         retry_delay = min(0.5 * (2 ** attempt), 2.0)
         try:
+            await _wait_for_provider_slot(provider.provider_id)
             headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
             async with session.post(provider.http_url, json=request, headers=headers) as response:
                 if response.status == 429 or response.status >= 500:
                     last_reason = f"http_{response.status}"
                     retry_after = response.headers.get("Retry-After")
-                    if retry_after:
+                    if response.status == 429:
+                        retry_delay = _record_provider_rate_limit(provider.provider_id, retry_after)
+                    elif retry_after:
                         try:
                             retry_delay = min(max(float(retry_after), 0.25), 3.0)
                         except ValueError:
