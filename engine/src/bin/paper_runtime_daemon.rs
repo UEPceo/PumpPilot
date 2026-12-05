@@ -380,7 +380,7 @@ fn open_candidate_paper_position(
     let quote = client.paper_round_trip_quote(mint, quote_size_lamports, 3)
         .map_err(|error| format!("paper_entry_quote_fetch:{error}"))?;
     let assessment = assess_jupiter_round_trip_quote(&quote)?;
-    if !assessment.paper_simulation_eligible || !assessment.entry_eligible {
+    if !assessment.paper_simulation_eligible {
         return Ok(None);
     }
     let decimals = quote.token_decimals.ok_or("paper_entry_token_decimals_missing")?;
