@@ -10,7 +10,7 @@ Scope: repository implementation and latest available Neon evidence. A merged PR
 | P0 — validated PAPER loop | Local-validator Pump/PumpSwap BUY→exact-quantity SELL, durable journal, sealed Rust importer, transactional ledger and restart acceptance harness are integrated. | **Pending.** No verified localnet round trip or imported Neon fills/outcome/score has been observed. |
 | P1 — Pump/PumpSwap net quotes | Dual-RPC account/fee decoding, fee-aware quotes, immutable evidence and durable per-mint retry scheduler are integrated. | **Pending.** Quotes remain non-executable. Current Neon snapshot still shows RPC throttling and no PumpSwap quote records; scheduler changes are not proven deployed. |
 | P2 — canonical StrategyInput | Collector HMAC envelope, canonical digest/status manifest, Rust verification and fee-aware Pump venue evidence in the WATCH audit trail are integrated. | **Pending.** Candidate evaluation is deliberately observation-only; runtime decisions have not been proven to come from the Rust daemon. |
-| P3 — typed execution contract | Rust execution backend, Devnet-only submission capability, exact transaction digest checks and validated submission receipts are integrated. | **Pending conformance against the concrete Devnet runner.** No Mainnet backend exists. |
+| P3 — typed execution contract | Rust execution backend, Devnet-only submission capability, exact transaction digest checks and validated submission receipts are integrated. | **Code-level receipt conformance is covered by runner tests and CI; actual Devnet execution/reconciliation remains pending.** No Mainnet backend exists. |
 | P4 — Pump/PumpSwap Devnet | Dedicated Pump Devnet Turnkey account binding, pinned instruction guard, dual-RPC account verification/simulation/finality, append-only journal and recovery are integrated. | **Pending.** No actual Devnet transaction has been authorized or run. All Devnet flags default off. |
 
 **No phase is a permission to activate Mainnet LIVE.** Code/CI completion is distinct from operational acceptance, strategy validation and a separate explicit Mainnet release.
@@ -82,10 +82,10 @@ P2 is **evidence contract integrated / runtime learning acceptance pending**.
 - The deterministic fixture backend cannot submit or broadcast. Mainnet is rejected by the contract.
 
 **Remaining acceptance**
-- Run the shared typed contract tests against the concrete Devnet Pump runner and verify that no quote-only, deterministic-fixture or local-validator evidence can be represented as Devnet execution.
-- The production Pump Devnet runner is currently implemented in the Python collector layer; the Rust trait is the typed boundary, not a claim that the Rust daemon autonomously submits transactions.
+- The concrete Python Pump runner now validates the Rust-compatible Devnet submission receipt against the exact message digest, signature, dual-RPC signature-verified simulation and explicit Devnet permit. Positive and negative conformance cases are present in `collector/tests/test_devnet_pump_runner.py` and pass CI.
+- Runtime acceptance still requires an explicitly approved disposable Devnet test and finalized reconciliation. The Rust trait is the typed boundary; it is not a claim that the Rust daemon autonomously submits transactions.
 
-P3 is **code integrated / concrete-backend conformance pending**.
+P3 is **code-level conformance integrated / Devnet runtime acceptance pending**.
 
 ## P4 — isolated Pump/PumpSwap Devnet lifecycle
 
