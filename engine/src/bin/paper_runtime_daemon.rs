@@ -695,7 +695,7 @@ fn process_candidate_preselection(
         // quote-only simulated entry was durably recorded. No live authorization is emitted.
         let audit_source_envelope = audit_safe_collector_envelope(&source_envelope);
         let evidence_json = format!(
-            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"entry_gate_supported\":false,\"paper_entry_submitted\":{}}}",
+            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
             state, score, flow, buyers, sellers, candles,
             age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             readiness_evidence, adapter_status, audit_source_envelope, missing_evidence, pumpfun_curve_quote,
