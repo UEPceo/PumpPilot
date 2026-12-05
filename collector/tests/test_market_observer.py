@@ -86,6 +86,7 @@ class MarketObserverShadowPriorityTests(unittest.IsolatedAsyncioTestCase):
         query = pool.conn.query
         self.assertIn("paper_strategy_observations", query)
         self.assertIn("paper_strategy_shadow_outcomes", query)
+        self.assertIn("COALESCE(e.observed_at,e.received_at) >= now()-interval '62 minutes'", query)
         self.assertIn("c.last_seen DESC,c.priority ASC,p.last_polled_at ASC NULLS FIRST", query)
         self.assertEqual(pool.conn.params[1], 30)
         self.assertTrue(any("collector_market_poll_state" in q for q, _ in pool.conn.executed))
