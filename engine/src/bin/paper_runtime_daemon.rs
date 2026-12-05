@@ -1317,6 +1317,18 @@ fn run() -> Result<(), String> {
         restored as u64, runtime.learner.recorded_count() as u64,
         0, 0, 0, 0, None,
     ).map_err(|error| format!("paper_runtime_startup_heartbeat_failed:{error}"))?;
+    match client.runtime_calibration_status() {
+        Ok(status) => {
+            let ready = json_field(&status, "ready") == Some("true");
+            let remaining = json_field(&status, "remaining_seconds").unwrap_or("unknown");
+            println!(
+                "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"learning_calibration_evaluated\",\"ready\":{},\"remaining_seconds\":\"{}\"}}",
+                ready, remaining,
+            );
+        }
+        Err(error) => eprintln!("paper_runtime_learning_calibration_refresh_failed={}", safe_heartbeat_error(&error.to_string())),
+    }
+    let mut last_calibration_refresh = Instant::now();
     println!(
         "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"ready\",\"mode\":\"paper_only\",\"restored_positions\":{},\"restored_closed_outcomes\":{},\"new_entries_frozen\":{},\"strategy_paused\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
         book.positions().len(), restored, book.risk_state().new_entries_frozen,
@@ -1327,6 +1339,20 @@ fn run() -> Result<(), String> {
     loop {
         thread::sleep(Duration::from_secs(interval));
         cycles += 1;
+        if last_calibration_refresh.elapsed() >= Duration::from_secs(60) {
+            match client.runtime_calibration_status() {
+                Ok(status) => {
+                    let ready = json_field(&status, "ready") == Some("true");
+                    let remaining = json_field(&status, "remaining_seconds").unwrap_or("unknown");
+                    println!(
+                        "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"learning_calibration_evaluated\",\"ready\":{},\"remaining_seconds\":\"{}\"}}",
+                        ready, remaining,
+                    );
+                }
+                Err(error) => eprintln!("paper_runtime_learning_calibration_refresh_failed={}", safe_heartbeat_error(&error.to_string())),
+            }
+            last_calibration_refresh = Instant::now();
+        }
         let cycle_started = Instant::now();
         let reconcile_started = Instant::now();
         if let Err(error) = book.reconcile_persisted(&client, &account_id) {
