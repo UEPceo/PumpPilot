@@ -15,7 +15,7 @@ from typing import Any
 HORIZONS_SECONDS = (300, 900, 3600)
 ENTRY_LOOKAHEAD_SECONDS = 120
 ENDPOINT_GRACE_SECONDS = 120
-MAX_GAP_SECONDS = 120
+MAX_GAP_SECONDS_BY_HORIZON = {300: 180, 900: 600, 3600: 1200}
 MIN_SAMPLES = 3
 LOG = logging.getLogger("pumppilot.shadow_outcomes")
 
@@ -35,6 +35,10 @@ def _decimal(value: Any) -> Decimal | None:
     except Exception:
         return None
     return result if result.is_finite() and result > 0 else None
+
+
+def _max_gap_seconds(horizon_seconds: int) -> int:
+    return MAX_GAP_SECONDS_BY_HORIZON[horizon_seconds]
 
 
 def build_shadow_label(observation: dict, snapshots: list[dict], horizon_seconds: int) -> dict | None:
@@ -76,7 +80,7 @@ def build_shadow_label(observation: dict, snapshots: list[dict], horizon_seconds
         for a, b in zip(path, path[1:])
     ]
     max_gap = math.ceil(max(gaps, default=0.0))
-    if max_gap > MAX_GAP_SECONDS:
+    if max_gap > _max_gap_seconds(horizon_seconds):
         return None
     prices = [_decimal(row["price_usd"]) for row in path]
     if any(price is None for price in prices):
@@ -175,7 +179,7 @@ async def label_matured_observations(pool, *, limit: int = 200) -> int:
                    SELECT account_id,observation_id,mint,action,score,evidence,observed_at_ms,
                           array_agg(horizon_seconds ORDER BY horizon_seconds) AS missing_horizons
                    FROM eligible
-                   WHERE sample_count >= 3 AND max_gap <= interval '120 seconds'
+                   WHERE sample_count >= 3 AND max_gap <= make_interval(secs => CASE horizon_seconds WHEN 300 THEN 180 WHEN 900 THEN 600 WHEN 3600 THEN 1200 END)
                    GROUP BY account_id,observation_id,mint,action,score,evidence,observed_at_ms
                    ORDER BY observed_at_ms ASC
                    LIMIT $3""",

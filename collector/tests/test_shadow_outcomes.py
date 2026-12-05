@@ -41,8 +41,18 @@ class ShadowOutcomeTests(unittest.TestCase):
 
     def test_rejects_insufficient_samples_and_stale_gaps(self):
         self.assertIsNone(build_shadow_label(self.observation, self.rows(gaps=(60,)), 300))
-        stale = self.rows(gaps=(60, 60, 60, 180, 60, 60))
+        stale = self.rows(gaps=(60, 60, 60, 181, 60, 60))
         self.assertIsNone(build_shadow_label(self.observation, stale, 300))
+
+    def test_gap_threshold_scales_with_horizon_without_weakening_short_horizon(self):
+        accepted_5m = self.rows(gaps=(60, 60, 60, 180, 60, 60))
+        self.assertIsNotNone(build_shadow_label(self.observation, accepted_5m, 300))
+        rejected_5m = self.rows(gaps=(60, 60, 60, 181, 60, 60))
+        self.assertIsNone(build_shadow_label(self.observation, rejected_5m, 300))
+        accepted_15m = self.rows(gaps=(300, 300, 300, 300))
+        self.assertIsNotNone(build_shadow_label(self.observation, accepted_15m, 900))
+        rejected_15m = self.rows(gaps=(300, 601, 60))
+        self.assertIsNone(build_shadow_label(self.observation, rejected_15m, 900))
 
     def test_does_not_label_without_mature_horizon_endpoint(self):
         short = self.rows(gaps=(30, 30))
@@ -122,7 +132,10 @@ class ShadowLabelerQueryTests(unittest.IsolatedAsyncioTestCase):
         query = pool.conn.query
         self.assertIn("JOIN LATERAL", query)
         self.assertIn("endpoint_at", query)
-        self.assertIn("max_gap <= interval '120 seconds'", query)
+        self.assertIn("max_gap <= make_interval", query)
+        self.assertIn("WHEN 300 THEN 180", query)
+        self.assertIn("WHEN 900 THEN 600", query)
+        self.assertIn("WHEN 3600 THEN 1200", query)
         self.assertIn("sample_count >= 3", query)
         self.assertIn("ORDER BY observed_at_ms ASC", query)
         self.assertEqual(pool.conn.args[2], 17)
