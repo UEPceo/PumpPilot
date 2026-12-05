@@ -601,18 +601,11 @@ async def decode_and_persist(
                 # Persist provider-specific transfer observations only after the
                 # decoded instruction views agree. A lone provider is retained as
                 # single-source evidence and remains pending for bounded peer retry.
-                if len(provider_transactions) == expected_sources:
-                    for source, transaction, observed_at, _ in decoded_views:
-                        await persist_transfer_observations(
-                            pool, source.provider_id, signature, slot,
-                            observed_at, received_at, transaction,
-                        )
-                else:
-                    for source, transaction, observed_at, _ in decoded_views:
-                        await persist_transfer_observations(
-                            pool, source.provider_id, signature, slot,
-                            observed_at, received_at, transaction,
-                        )
+                for source, transaction, observed_at, _ in decoded_views:
+                    await persist_transfer_observations(
+                        pool, source.provider_id, signature, slot,
+                        observed_at, received_at, transaction,
+                    )
 
                 for source, transaction, observed_at, events in decoded_views:
                     swap_counts = {}
@@ -724,15 +717,26 @@ async def reprocess_pending(
         async with pool.acquire() as conn:
             async with conn.transaction():
                 rows = await conn.fetch(
-                    """SELECT id,provider_id,signature,slot,received_at
-                       FROM collector_raw_notifications
-                       WHERE decode_status IN ('pending','transaction_unavailable')
-                         AND retry_exhausted=FALSE AND decode_attempts < 20
-                         AND (last_decode_attempt_at IS NULL
-                              OR last_decode_attempt_at < now() - interval '30 seconds')
-                       ORDER BY received_at
-                       LIMIT $1 FOR UPDATE SKIP LOCKED""",
-                    PENDING_RETRY_BATCH_SIZE,
+                    """SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
+                       FROM collector_raw_notifications r
+                       WHERE r.provider_id=ANY($2::text[])
+                         AND (
+                           r.decode_status IN ('pending','transaction_unavailable')
+                           OR (
+                             r.decode_status='decoded'
+                             AND (SELECT count(DISTINCT s.provider_id)
+                                  FROM collector_decoded_event_sources s
+                                  WHERE s.signature=r.signature
+                                    AND s.program_id=r.program_id
+                                    AND s.provider_id=ANY($2::text[])) < cardinality($2::text[])
+                           )
+                         )
+                         AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
+                         AND (r.last_decode_attempt_at IS NULL
+                              OR r.last_decode_attempt_at < now() - interval '30 seconds')
+                       ORDER BY r.received_at
+                       LIMIT $1 FOR UPDATE OF r SKIP LOCKED""",
+                    PENDING_RETRY_BATCH_SIZE, list(providers.keys()),
                 )
                 for row in rows:
                     await conn.execute(
