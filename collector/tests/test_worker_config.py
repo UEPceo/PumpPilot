@@ -109,6 +109,26 @@ class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
             session.requests[-1]["params"][1]["maxSupportedTransactionVersion"], 1,
         )
 
+    async def test_429_sets_shared_provider_cooldown(self):
+        from collector.worker import _PROVIDER_RATE_STATES, _record_provider_rate_limit
+        provider_id = "rate-gate-test"
+        _PROVIDER_RATE_STATES.pop(provider_id, None)
+        delay = _record_provider_rate_limit(provider_id, "45")
+        state = _PROVIDER_RATE_STATES[provider_id]
+        self.assertEqual(delay, 45.0)
+        self.assertGreater(state.cooldown_until, asyncio.get_running_loop().time())
+        _PROVIDER_RATE_STATES.pop(provider_id, None)
+
+    async def test_provider_gate_spaces_requests(self):
+        from collector.worker import _PROVIDER_RATE_STATES, _wait_for_provider_slot
+        provider_id = "spacing-test"
+        _PROVIDER_RATE_STATES.pop(provider_id, None)
+        with patch("collector.worker.RPC_MIN_INTERVAL_SECONDS", 0.5):
+            await _wait_for_provider_slot(provider_id)
+            state = _PROVIDER_RATE_STATES[provider_id]
+            self.assertGreater(state.next_request_at, asyncio.get_running_loop().time())
+        _PROVIDER_RATE_STATES.pop(provider_id, None)
+
     async def test_rate_limit_retry_budget_is_bounded(self):
         provider = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
         session = FakeSession([
