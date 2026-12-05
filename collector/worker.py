@@ -806,6 +806,32 @@ async def reprocess_pending(
         await asyncio.sleep(PENDING_RETRY_INTERVAL_SECONDS)
 
 
+_DECODE_QUEUE_FULL_COUNTS: dict[str, int] = {}
+
+
+def enqueue_persisted_notification(
+    decode_queue: asyncio.Queue, notification: tuple, provider_id: str,
+) -> bool:
+    """Enqueue a notification already persisted in Postgres without blocking WSS intake.
+
+    If the in-memory queue is full, the raw row remains pending and is recovered by
+    reprocess_pending. Blocking here would stop slotSubscribe processing and make a
+    healthy websocket look stale while the decoder catches up.
+    """
+    try:
+        decode_queue.put_nowait(notification)
+        return True
+    except asyncio.QueueFull:
+        count = _DECODE_QUEUE_FULL_COUNTS.get(provider_id, 0) + 1
+        _DECODE_QUEUE_FULL_COUNTS[provider_id] = count
+        if count == 1 or count % 100 == 0:
+            LOG.warning(
+                "decode_queue_saturated provider=%s deferred_persisted_notifications=%s recovery=persistent_retry",
+                provider_id, count,
+            )
+        return False
+
+
 async def consume_provider(
     pool: asyncpg.Pool, provider: Provider, registry: dict,
     http_session: aiohttp.ClientSession, decode_queue: asyncio.Queue,
@@ -879,8 +905,13 @@ async def consume_provider(
                     )
                     if raw_id is None:
                         continue
-                    # Persist raw first, then apply bounded queue backpressure.
-                    await decode_queue.put((provider, raw_id, signature, slot, received_at))
+                    # Persist raw first. Never block websocket intake on a saturated
+                    # in-memory decoder queue: slot heartbeats must keep flowing, while
+                    # reprocess_pending recovers this durable row after its retry delay.
+                    enqueue_persisted_notification(
+                        decode_queue, (provider, raw_id, signature, slot, received_at),
+                        provider.provider_id,
+                    )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
