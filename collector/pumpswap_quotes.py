@@ -10,6 +10,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
+import os
+from decimal import Decimal, ROUND_CEILING
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
@@ -29,6 +32,14 @@ from .pump_fee_evidence import (
 from .pumpfun_net_quote import (
     FeeTier, PumpFeeRates, pump_swap_fee_rates,
 )
+
+LOG = logging.getLogger("pumppilot.pumpswap_quotes")
+PUMPSWAP_QUOTE_SIZE_SOL = Decimal(os.getenv("PUMPSWAP_QUOTE_SIZE_SOL", "0.1"))
+PUMPSWAP_QUOTE_POLL_SECONDS = max(15, int(os.getenv("PUMPSWAP_QUOTE_POLL_SECONDS", "30")))
+PUMPSWAP_QUOTE_BATCH = max(1, min(4, int(os.getenv("PUMPSWAP_QUOTE_BATCH", "2"))))
+PUMPSWAP_QUOTE_REFRESH_SECONDS = max(60, int(os.getenv("PUMPSWAP_QUOTE_REFRESH_SECONDS", "180")))
+PUMPSWAP_QUOTE_RETRY_BASE_SECONDS = max(15, int(os.getenv("PUMPSWAP_QUOTE_RETRY_BASE_SECONDS", "120")))
+PUMPSWAP_QUOTE_RETRY_MAX_SECONDS = max(120, int(os.getenv("PUMPSWAP_QUOTE_RETRY_MAX_SECONDS", "900")))
 
 WSOL_MINT = "So11111111111111111111111111111111111111112"
 PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
@@ -479,3 +490,129 @@ async def persist_pumpswap_quote(conn, snapshot: PumpSwapSnapshot, quote: PumpSw
         snapshot.mint, snapshot.pool_address, now,
     )
     return int(row["quote_id"])
+
+
+def _pumpswap_quote_retry_delay(result: str, failures: int) -> int:
+    """Bound retries; 429s start sooner but still back off exponentially."""
+    if result == "ok":
+        return PUMPSWAP_QUOTE_REFRESH_SECONDS
+    base = 30 if "429" in result or "rate_limit" in result else PUMPSWAP_QUOTE_RETRY_BASE_SECONDS
+    exponent = min(max(failures - 1, 0), 3)
+    return min(PUMPSWAP_QUOTE_RETRY_MAX_SECONDS, base * (2 ** exponent))
+
+
+def _safe_pumpswap_error(exc: Exception) -> str:
+    import re
+    value = str(exc).strip().lower()
+    if 1 <= len(value) <= 96 and re.fullmatch(r"[a-z0-9_]+", value):
+        return value
+    return type(exc).__name__.lower()
+
+
+async def _record_pumpswap_quote_poll_result(pool, mint: str, result: str) -> None:
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            previous = await conn.fetchval(
+                "SELECT consecutive_failures FROM pumpswap_quote_poll_state WHERE mint=$1 FOR UPDATE",
+                mint,
+            )
+            failures = 0 if result == "ok" else min(int(previous or 0) + 1, 8)
+            delay = _pumpswap_quote_retry_delay(result, failures)
+            await conn.execute(
+                """INSERT INTO pumpswap_quote_poll_state
+                   (mint,last_attempt_at,next_attempt_at,consecutive_failures,last_result)
+                   VALUES($1,now(),now()+$2*interval '1 second',$3,$4)
+                   ON CONFLICT(mint) DO UPDATE SET
+                     last_attempt_at=EXCLUDED.last_attempt_at,
+                     next_attempt_at=EXCLUDED.next_attempt_at,
+                     consecutive_failures=EXCLUDED.consecutive_failures,
+                     last_result=EXCLUDED.last_result,updated_at=now()""",
+                mint, delay, failures, result,
+            )
+
+
+async def pumpswap_quote_loop(pool) -> None:
+    """Quote graduated PumpSwap SOL pools discovered from live market snapshots.
+
+    This is deliberately separate from the bonding-curve launch scheduler:
+    graduated pool mints often have no complete token_launches row, so deriving
+    the PumpSwap universe only from token_launches silently starves this path.
+    Market snapshots select candidates only; all quote state and fees are then
+    re-read from two independent RPC providers.
+    """
+    if (not PUMPSWAP_QUOTE_SIZE_SOL.is_finite()
+            or not Decimal("0.001") <= PUMPSWAP_QUOTE_SIZE_SOL <= Decimal("5")):
+        raise RuntimeError("PUMPSWAP_QUOTE_SIZE_SOL_must_be_between_0.001_and_5")
+    timeout = aiohttp.ClientTimeout(total=15)
+    connector = aiohttp.TCPConnector(limit=8, ttl_dns_cache=300)
+    semaphore = asyncio.Semaphore(1)
+    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+        while True:
+            try:
+                rpc_a = os.getenv("SOLANA_PROVIDER_A_HTTP", "").strip()
+                rpc_b = os.getenv("SOLANA_PROVIDER_B_HTTP", "").strip()
+                if not rpc_a or not rpc_b:
+                    LOG.error("pumpswap_quote_rpc_configuration_missing")
+                    await asyncio.sleep(PUMPSWAP_QUOTE_POLL_SECONDS)
+                    continue
+                async with pool.acquire() as conn:
+                    rows = await conn.fetch(
+                        """WITH eligible AS (
+                             SELECT token_mint,MAX(observed_at) AS latest
+                             FROM collector_market_snapshots
+                             WHERE dex_id='pumpswap' AND target_is_base=TRUE
+                               AND quote_token_address=$1
+                               AND liquidity_quote>=0.05 AND liquidity_usd>=50
+                               AND observed_at>=now()-interval '180 seconds'
+                             GROUP BY token_mint
+                           )
+                           SELECT e.token_mint AS mint
+                           FROM eligible e
+                           LEFT JOIN pumpswap_quote_poll_state p ON p.mint=e.token_mint
+                           WHERE p.mint IS NULL OR p.next_attempt_at<=now()
+                           ORDER BY p.last_attempt_at ASC NULLS FIRST,e.latest DESC
+                           LIMIT $2""",
+                        WSOL_MINT, PUMPSWAP_QUOTE_BATCH,
+                    )
+
+                async def observe(mint: str) -> None:
+                    async with semaphore:
+                        outcome = "ok"
+                        try:
+                            snapshot = await fetch_pumpswap_snapshot(
+                                session, mint=mint, rpc_a=rpc_a, rpc_b=rpc_b,
+                                bearer_a=os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip(),
+                                bearer_b=os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip(),
+                            )
+                            quote_input_raw = int(
+                                (PUMPSWAP_QUOTE_SIZE_SOL * Decimal(1_000_000_000)).to_integral_value(
+                                    rounding=ROUND_CEILING
+                                )
+                            )
+                            # Network base fee is known; priority, tip and rent are not.
+                            # Keep all-in PnL unavailable until those costs are observed.
+                            quote = quote_pumpswap_round_trip(
+                                snapshot, quote_input_raw,
+                                buy_network_fee_raw=5_000, sell_network_fee_raw=5_000,
+                            )
+                            async with pool.acquire() as conn:
+                                async with conn.transaction():
+                                    await persist_pumpswap_quote(conn, snapshot, quote)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            outcome = _safe_pumpswap_error(exc)
+                            LOG.warning("pumpswap_quote_unavailable mint=%s reason=%s",
+                                        mint[:10], outcome)
+                        await _record_pumpswap_quote_poll_result(pool, mint, outcome)
+
+                await asyncio.gather(*(observe(row["mint"]) for row in rows))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOG.warning("pumpswap_quote_cycle_failed error=%s", _safe_pumpswap_error(exc))
+            await asyncio.sleep(PUMPSWAP_QUOTE_POLL_SECONDS)
+
+
+async def start_pumpswap_quote_task(pool) -> asyncio.Task:
+    return asyncio.create_task(pumpswap_quote_loop(pool), name="pumpfun-pumpswap-quotes")
