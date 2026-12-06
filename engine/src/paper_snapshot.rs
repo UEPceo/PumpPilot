@@ -505,6 +505,106 @@ pub fn assess_jupiter_round_trip_quote(
     })
 }
 
+/// Conservative PAPER-only model for a fresh indicative Jupiter quote pair.
+/// This is a deterministic stress model, not an RPC transaction simulation or LIVE permission.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JupiterPaperQuoteModelAssessment {
+    pub route_return_pct: f64,
+    pub stressed_net_return_pct: Option<f64>,
+    pub slippage_reserve_bps_per_leg: u16,
+    pub paper_model_eligible: bool,
+    pub reasons: Vec<&'static str>,
+}
+
+pub fn assess_jupiter_round_trip_quote_model(
+    quote: &JupiterRoundTripQuote,
+) -> Result<JupiterPaperQuoteModelAssessment, String> {
+    if quote.mint.len() < 32 || quote.mint.len() > 44
+        || quote.quote_size_lamports == 0
+        || quote.buy_input_raw != quote.quote_size_lamports
+        || quote.buy_output_raw == 0
+        || quote.sell_input_raw != quote.buy_output_raw
+        || quote.sell_output_lamports == 0
+        || quote.buy_router.trim().is_empty() || quote.sell_router.trim().is_empty()
+        || !quote.buy_price_impact_pct.is_finite()
+        || !quote.sell_price_impact_pct.is_finite()
+        || quote.buy_price_impact_pct.abs() > 100.0
+        || quote.sell_price_impact_pct.abs() > 100.0 {
+        return Err("invalid_jupiter_round_trip_quote".into());
+    }
+    let route_return_pct =
+        (quote.sell_output_lamports as f64 / quote.buy_input_raw as f64 - 1.0) * 100.0;
+    if !route_return_pct.is_finite() {
+        return Err("invalid_jupiter_round_trip_return".into());
+    }
+    let fees = [
+        quote.buy_signature_fee_lamports, quote.buy_priority_fee_lamports,
+        quote.buy_rent_fee_lamports, quote.sell_signature_fee_lamports,
+        quote.sell_priority_fee_lamports, quote.sell_rent_fee_lamports,
+    ];
+    let fees_complete = fees.iter().all(Option::is_some) && quote.network_fees_complete;
+    let mut reasons = Vec::new();
+    if quote.age_ms > 3_000 { reasons.push("quote_stale"); }
+    if !quote.token_decimals_verified || quote.token_decimals.is_none()
+        || quote.token_decimals.is_some_and(|decimals| decimals > 18) {
+        reasons.push("token_decimals_unverified");
+    }
+    if !fees_complete { reasons.push("network_fees_incomplete"); }
+    if !quote.transfer_fee_complete { reasons.push("transfer_fee_incomplete"); }
+    // This model accepts only the expected read-only quote contract. It never
+    // relabels a built or simulated transaction as an indicative model.
+    if !quote.quote_only || quote.transaction_built || quote.simulated
+        || quote.execution_ready || !quote.indicative_only {
+        reasons.push("quote_model_source_contract_mismatch");
+    }
+    if quote.buy_price_impact_pct.abs() > 2.0 || quote.sell_price_impact_pct.abs() > 2.0 {
+        reasons.push("route_impact_exceeds_limit");
+    }
+    // Jupiter's quoted outputs already include route price impact and route fees.
+    // Charge explicit network fees once, then add a separate 50 bps adverse
+    // fill reserve to each leg. Never subtract reported price impact a second time.
+    let stressed_net_return_pct = if fees_complete {
+        let fee_lamports: u128 = fees.iter().map(|value| value.unwrap() as u128).sum();
+        let fee_drag = fee_lamports as f64 / quote.buy_input_raw as f64 * 100.0;
+        Some(route_return_pct - fee_drag - 1.0)
+    } else { None };
+    if stressed_net_return_pct.is_some_and(|value| value <= 0.0) {
+        reasons.push("stressed_net_edge_non_positive");
+    }
+    let paper_model_eligible = reasons.is_empty()
+        && stressed_net_return_pct.is_some_and(|value| value > 0.0);
+    if !paper_model_eligible {
+        reasons.push("conservative_quote_paper_model_gate_closed");
+    }
+    Ok(JupiterPaperQuoteModelAssessment {
+        route_return_pct,
+        stressed_net_return_pct,
+        slippage_reserve_bps_per_leg: 50,
+        paper_model_eligible,
+        reasons,
+    })
+}
+
+/// Validate a quote-only exact-quantity sell for the conservative PAPER model.
+/// This function is deliberately separate from the strict simulated-execution gate.
+pub fn paper_exit_quote_model_eligible(
+    quote: &JupiterPositionExitQuote,
+    expected_mint: &str,
+    expected_token_amount_raw: u128,
+) -> bool {
+    quote.mint == expected_mint
+        && quote.token_amount_raw == expected_token_amount_raw
+        && quote.token_decimals <= 18
+        && quote.age_ms <= 3_000
+        && quote.network_fees_complete
+        && quote.transfer_fee_complete
+        && quote.quote_only
+        && !quote.execution_ready
+        && quote.price_impact_pct.is_finite()
+        && quote.price_impact_pct.abs() <= 2.0
+        && quote.out_amount_lamports > 0
+}
+
 #[derive(Clone, Debug)]
 pub struct OhlcvHistory {
     pub pair_address: Option<String>,
