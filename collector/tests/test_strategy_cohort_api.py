@@ -1,6 +1,4 @@
 import unittest
-from decimal import Decimal
-
 from collector.api import _derive_paper_strategy_cohort
 
 
