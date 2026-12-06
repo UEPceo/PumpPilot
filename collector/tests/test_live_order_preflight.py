@@ -13,15 +13,16 @@ from solders.transaction import VersionedTransaction
 from collector.live_order_preflight import (
     LiveOrderPreflightError, check_dual_rpc_blockhash_expiry, parse_execution_order,
 )
+from collector.live_jupiter_transaction_guard import JupiterTransactionGuardError, validate_jupiter_unsigned_transaction
 
 MEMO_PROGRAM = Pubkey.from_string("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr")
 TAKER = str(Pubkey.new_unique())
 
 
-def _unsigned_jupiter_transaction(*, payer=None, extra_signer=None, signature=None):
+def _unsigned_jupiter_transaction(*, payer=None, extra_signer=None, signature=None, program=None):
     payer = payer or Pubkey.from_string(TAKER)
     accounts = [AccountMeta(extra_signer, True, False)] if extra_signer else []
-    instruction = Instruction(MEMO_PROGRAM, b"jupiter structural preflight fixture", accounts)
+    instruction = Instruction(program or MEMO_PROGRAM, b"jupiter structural preflight fixture", accounts)
     message = MessageV0.try_compile(payer, [instruction], [], Hash.default())
     signatures = [Signature.default()] * message.header.num_required_signatures
     if signature is not None:
@@ -31,6 +32,13 @@ def _unsigned_jupiter_transaction(*, payer=None, extra_signer=None, signature=No
 
 
 class LiveOrderPreflightParserTests(unittest.TestCase):
+    def setUp(self):
+        self.allowlist = patch.dict(os.environ, {
+            "PUMPPILOT_LIVE_ALLOWED_PROGRAM_IDS": str(MEMO_PROGRAM),
+        })
+        self.allowlist.start()
+        self.addCleanup(self.allowlist.stop)
+
     def payload(self):
         return {
             "inputMint": "So11111111111111111111111111111111111111112",
@@ -73,6 +81,28 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
         self.assertTrue(parsed["transaction_bytes"])
         self.assertTrue(parsed["transaction_integrity"]["unsigned"])
         self.assertFalse(parsed["transaction_integrity"]["signing_permitted"])
+
+    def test_transaction_guard_reports_allowlisted_program_identity(self):
+        raw = base64.b64decode(_unsigned_jupiter_transaction())
+        report = validate_jupiter_unsigned_transaction(
+            raw, expected_taker=TAKER, allowed_program_ids={str(MEMO_PROGRAM)},
+        )
+        self.assertEqual(report["invoked_program_ids"], [str(MEMO_PROGRAM)])
+        self.assertTrue(report["program_allowlist_enforced"])
+
+    def test_transaction_guard_rejects_unlisted_program(self):
+        raw = base64.b64decode(_unsigned_jupiter_transaction(program=Pubkey.new_unique()))
+        with self.assertRaisesRegex(
+            JupiterTransactionGuardError, "jupiter_instruction_program_not_allowlisted"
+        ):
+            validate_jupiter_unsigned_transaction(
+                raw, expected_taker=TAKER, allowed_program_ids={str(MEMO_PROGRAM)},
+            )
+
+    def test_order_preflight_requires_explicit_program_allowlist(self):
+        os.environ.pop("PUMPPILOT_LIVE_ALLOWED_PROGRAM_IDS", None)
+        with self.assertRaisesRegex(LiveOrderPreflightError, "jupiter_program_allowlist_missing"):
+            self.parse(self.payload())
 
     def test_rejects_malformed_serialized_transaction(self):
         payload = self.payload()
