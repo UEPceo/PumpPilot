@@ -116,6 +116,8 @@ services:
       PUMPPILOT_INTERNAL_PAPER_SECRET: ${PUMPPILOT_INTERNAL_PAPER_SECRET:?Set PUMPPILOT_INTERNAL_PAPER_SECRET}
       PAPER_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:?Set an existing PAPER_ACCOUNT_ID}
       PAPER_RECONCILE_INTERVAL_SECONDS: ${PAPER_RECONCILE_INTERVAL_SECONDS:-15}
+      # Production supervisor is continuous; bounded observation windows are for explicit local diagnostics only.
+      PAPER_OBSERVATION_MINUTES: "0"
       PAPER_MARKET_CONTEXT_CONCURRENCY: ${PAPER_MARKET_CONTEXT_CONCURRENCY:-8}
     depends_on:
       api:
