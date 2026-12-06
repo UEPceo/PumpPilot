@@ -578,14 +578,15 @@ async def fetch_transactions_from_providers(
             task = asyncio.create_task(hydrate())
             _SIGNATURE_HYDRATION_TASKS[signature] = task
 
-    try:
-        # Shield shared work from cancellation of one notification consumer.
-        return list(await asyncio.shield(task))
-    finally:
-        if task.done():
-            async with _SIGNATURE_HYDRATION_LOCK:
-                if _SIGNATURE_HYDRATION_TASKS.get(signature) is task:
+            def forget_completed(completed: asyncio.Task) -> None:
+                # A cancelled waiter must not leave a completed task cached forever.
+                if _SIGNATURE_HYDRATION_TASKS.get(signature) is completed:
                     _SIGNATURE_HYDRATION_TASKS.pop(signature, None)
+
+            task.add_done_callback(forget_completed)
+
+    # Shield shared work from cancellation of one notification consumer.
+    return list(await asyncio.shield(task))
 
 
 def decoded_event_fingerprint(events: list[dict]) -> str:
