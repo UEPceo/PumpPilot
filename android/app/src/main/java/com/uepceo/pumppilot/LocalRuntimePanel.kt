@@ -56,10 +56,10 @@ fun LocalRuntimePanel() {
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text("CONTROL PRINCIPAL DEL BOT · ANDROID", color = RuntimeCyan)
+            Text("OBSERVACIÓN LOCAL · ANDROID", color = RuntimeCyan)
             Text(
                 when (snapshot.status) {
-                    LocalRuntimeStore.ACTIVE -> "ACTIVADO · OBSERVACIÓN ON-CHAIN"
+                    LocalRuntimeStore.ACTIVE -> "FEED LOCAL ACTIVO · SOLO LECTURA"
                     LocalRuntimeStore.PAUSED -> "PAUSADO · SIN INGESTA"
                     else -> "DESACTIVADO"
                 },
@@ -78,10 +78,10 @@ fun LocalRuntimePanel() {
                 enabled = configReady || snapshot.status == LocalRuntimeStore.ACTIVE,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text(if (snapshot.status == LocalRuntimeStore.ACTIVE) "DESACTIVAR BOT" else "ACTIVAR BOT")
+                Text(if (snapshot.status == LocalRuntimeStore.ACTIVE) "DETENER FEED LOCAL" else "INICIAR FEED LOCAL")
             }
             Text(
-                "Al activarlo se inicia el feed local de Solana y la observación de mercado. Esta versión no firma ni envía transacciones: el modo de ejecución LIVE permanece bloqueado hasta superar sus verificaciones.",
+                "Este control solo inicia o detiene la observación local de Solana en el teléfono. No controla el runtime VPS ni autoriza operaciones. Esta versión no firma ni envía transacciones: el modo de ejecución LIVE permanece bloqueado hasta superar sus verificaciones.",
                 color = RuntimeMuted,
             )
             OutlinedButton(onClick = { expanded = !expanded }, modifier = Modifier.fillMaxWidth()) {
