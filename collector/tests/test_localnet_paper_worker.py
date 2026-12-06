@@ -76,7 +76,7 @@ class LocalnetPaperWorkerTests(unittest.IsolatedAsyncioTestCase):
         queued = await worker._enqueue_latest_authorized(_Pool(connection), account_id)
         self.assertEqual(queued, 0)
         query = connection.last_query
-        self.assertIn("DISTINCT ON (mint)", query)
+        self.assertIn("DISTINCT ON (d.mint)", query)
         self.assertIn("ORDER BY d.mint,d.created_at DESC,d.decision_id DESC", query)
         self.assertIn("a.paused=FALSE AND a.entries_frozen=FALSE", query)
         self.assertIn("WHERE action IN ('EnterPaper','EnterPaperResearch')", query)
