@@ -44,7 +44,7 @@ SOLANA_PROVIDER_B_HTTP="<provider B HTTPS RPC>" \
 python -m collector.live_sell_preflight
 ```
 
-The raw amount is an integer in the token's smallest units; it is not a floating-point UI amount. The preflight reports Jupiter's quoted output and minimum output threshold separately, along with signature, priority and rent fees. It still fails closed for execution: the caller must independently prove a fresh dual-RPC owner token balance, Token-2022 transfer-fee state, exact instruction-account identity, complete net proceeds/costs, signer policy, finality and durable idempotent reconciliation. A simulation failure is not bypassed and a successful simulation does not sign or broadcast.
+The raw amount is an integer in the token's smallest units; it is not a floating-point UI amount. Before requesting the Jupiter order, the preflight queries `getTokenAccountsByOwner` on both independent HTTPS RPCs and requires matching parsed account sets, token programs, decimals and balances within a two-slot window. It rejects frozen or mismatched accounts and refuses any sell quantity above the reconciled wallet balance. The preflight reports Jupiter's quoted output and minimum output threshold separately, along with signature, priority and rent fees. It still fails closed for execution: Token-2022 transfer-fee state, exact transaction instruction-account identity, complete net proceeds/costs, signer policy, finality and durable idempotent reconciliation remain blockers. A simulation failure is not bypassed and a successful simulation does not sign or broadcast.
 
 ## Safety boundary
 
