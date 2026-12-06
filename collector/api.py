@@ -2004,7 +2004,7 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
     )
     authority = {
         "status": "available" if decimals_verified else "partial",
-        "provider_count": 2 if decimals_verified else int(decimals["provider_count"] or 0),
+        "provider_count": int(decimals["provider_count"] or 0) if decimals is not None else 0,
         "agreement": decimals_verified,
         "initialized": bool(decimals["initialized"]) if decimals is not None else False,
         "decimals": int(decimals["min_decimals"]) if decimals_verified else None,
