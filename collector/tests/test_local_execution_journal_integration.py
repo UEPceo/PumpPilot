@@ -82,6 +82,11 @@ class LocalExecutionJournalIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await conn.execute(
                     "DELETE FROM paper_localnet_worker_jobs WHERE account_id=$1", account_id,
                 )
+                # Account creation also provisions a control row through the
+                # existing account trigger; remove dependents before the account.
+                await conn.execute(
+                    "DELETE FROM live_execution_controls WHERE account_id=$1", account_id,
+                )
                 await conn.execute("DELETE FROM paper_decisions WHERE account_id=$1", account_id)
                 await conn.execute("DELETE FROM paper_accounts WHERE account_id=$1", account_id)
 
