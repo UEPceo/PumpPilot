@@ -1619,7 +1619,12 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod candidate_queue_json_tests {
-    use super::{candidate_objects, json_field, stale_strategy_input_observation};
+    use super::{adaptive_setup_bucket, candidate_objects, json_field, stale_strategy_input_observation};
+
+    #[test]
+    fn adaptive_setup_bucket_fails_to_pooled_bucket_on_insufficient_candles() {
+        assert_eq!(adaptive_setup_bucket(&[]), 0);
+    }
 
     #[test]
     fn accepts_json_serializer_whitespace_around_colons() {
