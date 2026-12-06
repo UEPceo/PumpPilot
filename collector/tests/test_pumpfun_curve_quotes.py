@@ -71,6 +71,7 @@ class PumpFunCurveQuoteTests(unittest.TestCase):
                                  base64.b64encode(b"bad").decode())
 
 
+class PumpQuotePollSchedulerTests(unittest.IsolatedAsyncioTestCase):
     async def test_rpc_curve_uses_shared_rate_limiter_and_records_429(self):
         class Response:
             status = 429
@@ -87,7 +88,6 @@ class PumpFunCurveQuoteTests(unittest.TestCase):
         wait.assert_awaited_once_with("helius")
         record.assert_called_once_with("helius", "3")
 
-class PumpQuotePollSchedulerTests(unittest.IsolatedAsyncioTestCase):
     async def test_rate_limit_failure_uses_durable_backoff(self):
         class Connection:
             def __init__(self):
