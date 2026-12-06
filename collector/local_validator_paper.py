@@ -231,6 +231,33 @@ def validate_simulated_lamport_quote_deltas(*, before: dict[str, Any], simulated
         "pre_slot": pre_slot, "simulation_slot": post_slot}
 
 
+async def _attest_transaction_lookup_tables(
+    *, encoded_transaction: str, expected_signer: str, rpc_url: str,
+    supplied: dict[str, list[str]] | None,
+) -> dict[str, list[str]]:
+    """Require dual-RPC plus exact loopback-byte attestation for every v0 ALT."""
+    from solders.transaction import VersionedTransaction
+    try:
+        raw = base64.b64decode(encoded_transaction, validate=True)
+        transaction = VersionedTransaction.from_bytes(raw)
+        has_lookups = bool(list(getattr(transaction.message, "address_table_lookups", ()) or ()))
+    except Exception:
+        raise LocalValidatorError("transaction_decode_failed") from None
+    if not has_lookups:
+        if supplied:
+            raise LocalValidatorError("unexpected_address_lookup_table_resolution")
+        return {}
+    from .localnet_jupiter_alt import resolve_and_attest_localnet_jupiter_alts
+    verified, _evidence = await resolve_and_attest_localnet_jupiter_alts(
+        encoded_transaction=encoded_transaction,
+        expected_signer=expected_signer,
+        localnet_rpc_url=rpc_url,
+    )
+    if supplied is not None and supplied != verified:
+        raise LocalValidatorError("caller_lookup_table_mapping_differs_from_attested_state")
+    return verified
+
+
 class LocalValidatorSimulationBackend:
     """Simulate a pre-built unsigned transaction against a loopback validator."""
     def __init__(self, rpc_url: str, *, timeout_seconds: float = 10.0):
@@ -254,6 +281,10 @@ class LocalValidatorSimulationBackend:
         token_account: str, quote_account: str, leg: str,
         expected_input_raw: int, minimum_output_raw: int,
         resolved_lookup_tables: dict[str, list[str]] | None = None) -> dict[str, Any]:
+        resolved_lookup_tables = await _attest_transaction_lookup_tables(
+            encoded_transaction=encoded_transaction, expected_signer=expected_signer,
+            rpc_url=self.rpc_url, supplied=resolved_lookup_tables,
+        )
         raw, invoked, account_keys = _transaction_programs(
             encoded_transaction, expected_signer, resolved_lookup_tables=resolved_lookup_tables)
         if not expected_program_ids:
@@ -350,6 +381,10 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
 
         if self.journal_pool is None:
             raise LocalValidatorError("local_validator_journal_required")
+        resolved_lookup_tables = await _attest_transaction_lookup_tables(
+            encoded_transaction=encoded_transaction, expected_signer=self.payer_pubkey,
+            rpc_url=self.rpc_url, supplied=resolved_lookup_tables,
+        )
         raw, invoked, account_keys = _transaction_programs(
             encoded_transaction, self.payer_pubkey, resolved_lookup_tables=resolved_lookup_tables)
         if not expected_program_ids:
