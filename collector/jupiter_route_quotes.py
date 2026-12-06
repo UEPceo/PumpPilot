@@ -151,7 +151,13 @@ async def fetch_order_quote(session: aiohttp.ClientSession, input_mint: str,
         payload = await response.json(content_type=None)
     if payload.get("errorCode") or payload.get("error"):
         raise JupiterQuoteError("jupiter_no_route_or_quote_error")
-    if payload.get("inputMint") != input_mint or payload.get("outputMint") != output_mint:
+    # Some /order response versions omit inputMint/outputMint. When present,
+    # bind them strictly to the request; the exact input amount is always checked
+    # by parse_order_quote and the request itself fixes the pair.
+    if (
+        payload.get("inputMint") not in (None, input_mint)
+        or payload.get("outputMint") not in (None, output_mint)
+    ):
         raise JupiterQuoteError("jupiter_quote_mint_pair_mismatch")
     quote = parse_order_quote(payload, amount)
     if throttle_after:
