@@ -429,11 +429,19 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stale_payload["components"]["ohlcv_history"]["missing_reason"], "stale_candle_provider_provenance")
         self.assertEqual(payload["components"]["execution_readiness"]["status"], "missing")
         account_risk = payload["components"]["account_risk_snapshot"]
-        self.assertEqual(account_risk["status"], "partial")
+        self.assertEqual(account_risk["status"], "available")
         self.assertEqual(account_risk["data"]["reconciliation"], "passed")
+        self.assertAlmostEqual(float(account_risk["data"]["risk_fraction"]), 0.005)
+        self.assertAlmostEqual(float(account_risk["data"]["stop_distance_fraction"]), 0.15)
+        self.assertGreater(float(account_risk["data"]["max_position_sol"]), 0)
+        self.assertGreater(float(account_risk["data"]["max_exposure_sol"]), 0)
         self.assertEqual(account_risk["data"]["snapshot_scope"], "fictitious_paper_account_only")
         self.assertFalse(account_risk["data"]["mark_to_market_available"])
         self.assertEqual(account_risk["data"]["open_position_count"], 0)
+        cohort = payload["components"]["strategy_cohort"]
+        self.assertEqual(cohort["status"], "available")
+        self.assertEqual(cohort["data"]["cohort"], "unproven")
+        self.assertEqual(cohort["data"]["closed_trades"], 0)
         self.assertEqual(payload["decision"], "WATCH_ONLY_UNTIL_ALL_TYPED_COMPONENTS_AND_PROVENANCE_VALIDATE")
 
     async def test_authenticated_entry_snapshot_exit_and_idempotent_retry(self):
