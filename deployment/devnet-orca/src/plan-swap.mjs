@@ -71,7 +71,16 @@ if (DEVNET_RPC_HOSTS.size === 2 && !globalThis.__pumppilotDevnetRpcTransportInst
       try {
         const requestInput = typeof Request !== "undefined" && input instanceof Request
           ? input.clone() : input;
-        response = await nativeFetch(requestInput, init);
+        let requestInit = init;
+        if (host === "solana-devnet.gateway.tatum.io") {
+          const apiKey = process.env.TATUM_API_KEY?.trim();
+          if (!apiKey) throw new Error("tatum_devnet_rpc_api_key_missing");
+          const headers = new Headers(init?.headers ??
+            (typeof Request !== "undefined" && input instanceof Request ? input.headers : undefined));
+          headers.set("x-api-key", apiKey);
+          requestInit = { ...init, headers };
+        }
+        response = await nativeFetch(requestInput, requestInit);
       } finally {
         release();
         if (hostQueues.get(host) === tail) hostQueues.delete(host);
