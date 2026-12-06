@@ -3078,13 +3078,29 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             else "no_fresh_size_specific_buy_sell_route_quote"
         ),
     }
+    account_risk_has_mark_to_market = bool(
+        account_risk_data and account_risk_data.get("mark_to_market_available")
+    )
+    account_risk_has_open_positions = bool(
+        account_risk_data and int(account_risk_data.get("open_position_count", 0)) > 0
+    )
+    account_risk_status = (
+        "available" if account_risk_data is not None
+        and (not account_risk_has_open_positions or account_risk_has_mark_to_market)
+        else "partial" if account_risk_data is not None else "missing"
+    )
+    account_risk_reason = (
+        "mark_to_market_required_for_open_exposure"
+        if account_risk_status == "partial" else
+        None if account_risk_data is not None else account_risk_missing_reason
+    )
     components["account_risk_snapshot"] = {
-        "status": "available" if account_risk_data is not None else "missing",
+        "status": account_risk_status,
         "source": "postgresql_reconciled_paper_fill_ledger" if account_risk_data is not None else None,
         "observed_at_ms": now_ms if account_risk_data is not None else None,
         "field_path": "account_risk_snapshot",
         "data": account_risk_data,
-        "missing_reason": None if account_risk_data is not None else account_risk_missing_reason,
+        "missing_reason": account_risk_reason,
     }
     cohort_data = _derive_paper_strategy_cohort([dict(row) for row in cohort_rows])
     components["strategy_cohort"] = {
