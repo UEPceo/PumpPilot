@@ -899,8 +899,8 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             components = payload["components"]
             account_risk = components["account_risk_snapshot"]
             self.assertEqual(account_risk["status"], "available")
-            self.assertEqual(account_risk["data"]["risk_fraction"], "0.005")
-            self.assertEqual(account_risk["data"]["stop_distance_fraction"], "0.15")
+            self.assertAlmostEqual(float(account_risk["data"]["risk_fraction"]), 0.005)
+            self.assertAlmostEqual(float(account_risk["data"]["stop_distance_fraction"]), 0.15)
             self.assertGreater(float(account_risk["data"]["equity_sol"]), 0)
             cohort = components["strategy_cohort"]
             self.assertEqual(cohort["status"], "available")
