@@ -132,7 +132,7 @@ services:
     image: pumppilot-localnet-runner:latest
     entrypoint: ["python", "-m", "collector.localnet_paper_worker"]
     command: []
-    restart: unless-stopped
+    restart: "on-failure:3"
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-pumppilot}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pumppilot}}
       PAPER_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:?Set an existing PAPER_ACCOUNT_ID}
@@ -146,6 +146,8 @@ services:
         condition: service_completed_successfully
       api:
         condition: service_healthy
+      paper-runtime:
+        condition: service_started
     volumes:
       - pumppilot-localnet:/data/localnet
     security_opt:
