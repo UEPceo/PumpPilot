@@ -26,6 +26,19 @@ openssl rand -hex 32
 
 Set independent random values for `PUMPPILOT_JWT_SECRET` and `PUMPPILOT_INTERNAL_PAPER_SECRET`; set a long URL-safe database password, both independent RPC endpoint pairs, and an existing `PAPER_ACCOUNT_ID`. Do not reuse provider hosts. Do not put private keys, seed phrases or Turnkey API credentials in this file. For production, inject secrets from the VPS secret manager rather than storing them in the checkout.
 
+## Free RPC provider setup
+
+For the primary Mainnet read-only endpoint, the repository is configured for Chainstack Developer (free) plus PublicNode as the independent comparison provider.
+
+1. Create a Chainstack account at https://console.chainstack.com/.
+2. Create one Solana Mainnet Global Node on the Developer plan.
+3. Copy the exact HTTPS and WSS endpoints shown by Chainstack. Do not construct endpoint URLs manually.
+4. In `deployment/.env`, set `SOLANA_PROVIDER_A_ID=chainstack`, `SOLANA_PROVIDER_A_HTTP` and `SOLANA_PROVIDER_A_WS` to those endpoints. Leave `SOLANA_PROVIDER_A_BEARER_TOKEN` empty unless Chainstack explicitly instructs otherwise.
+5. Keep PublicNode as provider B. The two endpoint hostnames must remain independent.
+6. In GitHub repository Settings → Secrets and variables → Actions, update `SOLANA_PROVIDER_A_HTTP` and `SOLANA_PROVIDER_A_WS` to the same Chainstack endpoints, and set the repository workflow's primary provider ID to `chainstack` in the workflow configuration. Never paste endpoint credentials into commits, issues or logs.
+
+The Developer plan currently advertises 3M request units/month, 25 requests/second and WebSocket support. This is a bounded free tier, not an unlimited production SLA. PumpPilot applies conservative HTTP pacing and caches complete dual-provider transaction hydration; monitor actual usage in the Chainstack console. Do not treat free shared RPC capacity as a guarantee of uninterrupted trading.
+
 ## Start
 
 ```bash
