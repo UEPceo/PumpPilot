@@ -112,7 +112,7 @@ jobs:
           async def main():
               conn = await asyncpg.connect(os.environ["DATABASE_URL"])
               try:
-                  feeds = await conn.fetch("SELECT provider_id, connected, integrity_blocked, last_slot FROM collector_feeds ORDER BY provider_id")
+                  feeds = await conn.fetch("SELECT provider_id, connected, integrity_blocked, last_slot, last_heartbeat_at, last_error FROM collector_feeds ORDER BY provider_id")
                   counts = {}
                   for table in ("collector_raw_notifications", "collector_decoded_events", "collector_market_snapshots", "collector_ohlcv_candles"):
                       counts[table] = await conn.fetchval(f'SELECT count(*) FROM "{table}"')

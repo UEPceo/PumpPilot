@@ -68,6 +68,17 @@ def is_slot_regression(previous_slot: int, current_slot: int) -> bool:
     return previous_slot > 0 and current_slot < previous_slot
 
 
+def provider_disconnect_reason(exc: Exception) -> str:
+    """Return a credential-safe transport reason, including HTTP handshake status."""
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if status is None:
+        status = getattr(response, "status", None)
+    if isinstance(status, int) and 100 <= status <= 599:
+        return f"{type(exc).__name__}_{status}"
+    return type(exc).__name__
+
+
 def load_providers() -> list[Provider]:
     providers = []
     for suffix in ("A", "B"):
@@ -928,9 +939,10 @@ async def consume_provider(
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            LOG.warning("provider disconnected id=%s host=%s error_type=%s retry_in=%ss",
-                        provider.provider_id, provider.label, type(exc).__name__, delay)
-            await mark_provider_disconnected(pool, provider.provider_id, type(exc).__name__)
+            reason = provider_disconnect_reason(exc)
+            LOG.warning("provider disconnected id=%s host=%s reason=%s retry_in=%ss",
+                        provider.provider_id, provider.label, reason, delay)
+            await mark_provider_disconnected(pool, provider.provider_id, reason)
             await asyncio.sleep(delay)
             delay = min(delay * 2, RECONNECT_MAX_SECONDS)
 
