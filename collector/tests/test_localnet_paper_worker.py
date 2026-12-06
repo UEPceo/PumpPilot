@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -67,6 +68,9 @@ class _Process:
 
     async def communicate(self):
         return self._stdout, self._stderr
+
+    def kill(self):
+        self.killed = True
 
 
 class LocalnetPaperWorkerTests(unittest.IsolatedAsyncioTestCase):
@@ -141,6 +145,25 @@ class LocalnetPaperWorkerTests(unittest.IsolatedAsyncioTestCase):
             await worker._run_job(_Pool(connection), job)
         self.assertEqual(connection.executed[1][1], "failed")
         self.assertEqual(connection.executed[1][3], "localnet_runner_result_identity_or_cluster_mismatch")
+
+    async def test_timed_out_runner_is_killed_and_terminal(self):
+        job = {"job_id": uuid4(), "decision_id": uuid4(), "account_id": uuid4(),
+               "mint": "M" * 32, "round_trip_id": "p0-test"}
+        process = _Process(0, b"", b"")
+        communicate = AsyncMock(side_effect=[asyncio.TimeoutError(), (b"", b"")])
+        process.communicate = communicate
+        connection = _Connection()
+        with patch(
+            "collector.localnet_paper_worker.asyncio.create_subprocess_exec",
+            new=AsyncMock(return_value=process),
+        ), patch(
+            "collector.localnet_paper_worker.asyncio.wait_for",
+            new=AsyncMock(side_effect=asyncio.TimeoutError()),
+        ):
+            await worker._run_job(_Pool(connection), job)
+        self.assertTrue(process.killed)
+        self.assertEqual(connection.executed[1][1], "failed")
+        self.assertIn("timeout_after_420_seconds", connection.executed[1][3])
 
     async def test_failed_runner_is_terminal_and_not_retried(self):
         job = {"job_id": uuid4(), "decision_id": uuid4(), "account_id": uuid4(),
