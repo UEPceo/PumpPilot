@@ -133,21 +133,16 @@ class PaperRoundTripQuoteApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_position_exit_quote_fails_closed_without_dual_provider_authority(self):
         path = f"/internal/v1/market/{self.mint}/paper-position-exit-quote?token_amount_raw=2000000000"
+        response = await self.client.get(path, headers=self.headers("GET", path))
+        self.assertEqual(response.status, 409)
+        self.assertIn("transfer_fee_unverified", await response.text())
+
+    async def test_rejects_stale_quote(self):
         stale = self.quote_observation(observed_at=datetime.now(timezone.utc)-timedelta(minutes=2))
+        path = f"/internal/v1/market/{self.mint}/paper-round-trip-quote?size_lamports=100000000&max_age_seconds=20"
         with patch(
             "collector.jupiter_route_quotes.fetch_round_trip_quote",
             new=AsyncMock(return_value=stale),
         ):
             response = await self.client.get(path, headers=self.headers("GET", path))
-        self.assertEqual(response.status, 409)
-        self.assertIn("transfer_fee_unverified", await response.text())
-
-    async def test_rejects_stale_quote(self):
-        async with self.pool.acquire() as conn:
-            await conn.execute(
-                "UPDATE collector_jupiter_route_quotes SET observed_at=now()-interval '2 minutes' WHERE mint=$1",
-                self.mint,
-            )
-        path = f"/internal/v1/market/{self.mint}/paper-round-trip-quote?size_lamports=100000000&max_age_seconds=20"
-        response = await self.client.get(path, headers=self.headers("GET", path))
         self.assertEqual(response.status, 409)
