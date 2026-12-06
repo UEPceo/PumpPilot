@@ -117,7 +117,8 @@ class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
             FakeResponse(429, headers={"Retry-After": "0"}),
             FakeResponse(200, {"result": {"slot": 123}}),
         ])
-        with patch("collector.worker.asyncio.sleep", new=AsyncMock()):
+        with patch("collector.worker._wait_for_provider_slot", new=AsyncMock()), \
+             patch("collector.worker.asyncio.sleep", new=AsyncMock()):
             result = await fetch_transaction(session, provider, "signature")
         self.assertEqual(result, {"slot": 123})
         self.assertEqual(
@@ -151,7 +152,8 @@ class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
             FakeResponse(429),
             FakeResponse(200, {"result": {"slot": 999}}),
         ])
-        with patch("collector.worker.asyncio.sleep", new=AsyncMock()):
+        with patch("collector.worker._wait_for_provider_slot", new=AsyncMock()), \
+             patch("collector.worker.asyncio.sleep", new=AsyncMock()):
             result = await fetch_transaction(session, provider, "signature")
         self.assertIsNone(result)
         self.assertEqual(len(session.requests), 2)
