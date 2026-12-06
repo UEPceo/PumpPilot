@@ -1,7 +1,8 @@
 import unittest
+from unittest.mock import AsyncMock, patch
 
 from collector.jupiter_route_quotes import (JupiterQuoteError, parse_order_quote,
-                                             apply_mint_authority_assessment)
+                                             apply_mint_authority_assessment, fetch_order_quote)
 from collector.mint_authorities import TOKEN_PROGRAM, TOKEN_2022_PROGRAM
 
 
@@ -110,6 +111,52 @@ class JupiterOrderQuoteTests(unittest.TestCase):
         payload["priceImpact"] = "101"
         with self.assertRaisesRegex(JupiterQuoteError, "price_impact_out_of_range"):
             parse_order_quote(payload, "100000000")
+
+
+class _FakeResponse:
+    status = 200
+
+    def __init__(self, payload):
+        self.payload = payload
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
+
+    async def json(self):
+        return self.payload
+
+
+class _FakeSession:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def get(self, *_args, **_kwargs):
+        return _FakeResponse(self.payload)
+
+
+class JupiterFetchIdentityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fetch_order_quote_rejects_response_for_another_mint_pair(self):
+        payload = JupiterOrderQuoteTests().payload()
+        with patch("collector.jupiter_route_quotes.asyncio.sleep", new=AsyncMock()):
+            quote = await fetch_order_quote(
+                _FakeSession(payload),
+                "So11111111111111111111111111111111111111112",
+                "TokenMint1111111111111111111111111111111111",
+                "100000000",
+            )
+            self.assertEqual(quote["out_amount"], "123456789")
+            wrong = dict(payload)
+            wrong["outputMint"] = "AnotherMint111111111111111111111111111111"
+            with self.assertRaisesRegex(JupiterQuoteError, "mint_pair_mismatch"):
+                await fetch_order_quote(
+                    _FakeSession(wrong),
+                    "So11111111111111111111111111111111111111112",
+                    "TokenMint1111111111111111111111111111111111",
+                    "100000000",
+                )
 
 
 if __name__ == "__main__":
