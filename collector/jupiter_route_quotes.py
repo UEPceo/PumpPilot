@@ -300,6 +300,7 @@ async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> int
                 sell_in_amount_raw,sell_out_amount_raw,sell_router,sell_route_labels,
                 sell_price_impact_pct,sell_fee_bps,sell_fee_mint,sell_platform_fee,sell_network_fees,
                 round_trip_route_return_pct,quote_only,transaction_built,simulated,
+                buy_transaction_sha256,sell_transaction_sha256,
                 signature_fee_lamports,priority_fee_estimate_lamports,rent_and_ata_cost_lamports,
                 network_fee_total_lamports,network_fees_complete,
                 transfer_fee_complete,execution_ready,missing)
