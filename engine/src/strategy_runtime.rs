@@ -561,6 +561,27 @@ mod tests {
     }
 
     #[test]
+    fn position_controller_receives_only_reconciled_setup_expectancy() {
+        let key = SetupKey { regime: 1, setup: 0 };
+        let mut runtime = AdaptiveNetEdgeRuntime::default();
+        for index in 0..25u64 {
+            runtime.learner.record_closed(ClosedTradeOutcome {
+                key,
+                position_id: format!("closed-paper-{index}"),
+                net_return_fraction: -0.02,
+                closed_at_ms: 1_000 + index,
+            }).unwrap();
+        }
+        let decision = runtime.evaluate_position_market_with_edge(
+            "open-position",
+            &healthy_observation(),
+            key,
+        );
+        assert!(decision.actions.contains(&PositionAction::PauseStrategy));
+        assert!(decision.reasons.contains(&"rolling_net_expectancy_below_threshold"));
+    }
+
+    #[test]
     fn missing_signal_family_gets_zero_allocation_and_blocks_paper_entry() {
         let state = PortfolioState {
             allocations: vec![],
