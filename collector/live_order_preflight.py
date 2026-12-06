@@ -90,7 +90,9 @@ def parse_execution_order(
         JupiterTransactionGuardError, validate_jupiter_unsigned_transaction,
     )
     try:
-        validate_jupiter_unsigned_transaction(tx_bytes, expected_taker=taker)
+        transaction_integrity = validate_jupiter_unsigned_transaction(
+            tx_bytes, expected_taker=taker,
+        )
     except JupiterTransactionGuardError as exc:
         raise LiveOrderPreflightError(str(exc)) from None
     request_id = payload.get("requestId")
@@ -149,6 +151,7 @@ def parse_execution_order(
         "missing_network_fees": missing_fees,
         "transaction": transaction,
         "transaction_bytes": tx_bytes,
+        "transaction_integrity": transaction_integrity,
         "request_id": request_id,
         "last_valid_block_height": last_valid_block_height,
         "transaction_version": int(version),
@@ -405,6 +408,7 @@ async def run_live_order_preflight(
         },
         "round_trip_route_return_pct": str(round_trip_return),
         "simulation": simulation,
+        "transaction_integrity": buy["transaction_integrity"],
         "blockhash_expiry": blockhash_expiry,
         "unsigned_transaction_assembled": True,
         "transaction_simulated": True,
