@@ -31,6 +31,7 @@ POLL_SECONDS = max(15, int(os.getenv("JUPITER_QUOTE_POLL_SECONDS", "60")))
 BATCH_LIMIT = max(1, min(25, int(os.getenv("JUPITER_QUOTE_BATCH", "10"))))
 KEYLESS_INTERVAL_SECONDS = 2.1
 API_KEY_INTERVAL_SECONDS = max(0.1, float(os.getenv("JUPITER_REQUEST_INTERVAL_SECONDS", "1.1")))
+JUPITER_PAIR_LOCK = asyncio.Lock()
 
 
 def _request_interval() -> float:
@@ -131,7 +132,8 @@ def parse_order_quote(payload: dict, expected_input: str) -> dict:
 
 
 async def fetch_order_quote(session: aiohttp.ClientSession, input_mint: str,
-                            output_mint: str, amount: str) -> dict:
+                            output_mint: str, amount: str, *,
+                            throttle_after: bool = True) -> dict:
     if not amount.isdigit() or int(amount) <= 0:
         raise JupiterQuoteError("quote_amount_invalid")
     params = {"inputMint": input_mint, "outputMint": output_mint, "amount": amount}
@@ -149,8 +151,17 @@ async def fetch_order_quote(session: aiohttp.ClientSession, input_mint: str,
         payload = await response.json(content_type=None)
     if payload.get("errorCode") or payload.get("error"):
         raise JupiterQuoteError("jupiter_no_route_or_quote_error")
+    # Some /order response versions omit inputMint/outputMint. When present,
+    # bind them strictly to the request; the exact input amount is always checked
+    # by parse_order_quote and the request itself fixes the pair.
+    if (
+        payload.get("inputMint") not in (None, input_mint)
+        or payload.get("outputMint") not in (None, output_mint)
+    ):
+        raise JupiterQuoteError("jupiter_quote_mint_pair_mismatch")
     quote = parse_order_quote(payload, amount)
-    await asyncio.sleep(_request_interval())
+    if throttle_after:
+        await asyncio.sleep(_request_interval())
     return quote
 
 
@@ -158,7 +169,8 @@ def apply_mint_authority_assessment(observation: dict, authority: dict) -> dict:
     """Only classic SPL Token mints with fresh dual-provider agreement have known zero transfer tax."""
     verified = (
         authority.get("status") == "available"
-        and authority.get("provider_count") == 2
+        and isinstance(authority.get("provider_count"), int)
+        and authority.get("provider_count") >= 2
         and authority.get("agreement") is True
         and authority.get("initialized") is True
         and isinstance(authority.get("decimals"), int)
@@ -185,9 +197,18 @@ def apply_mint_authority_assessment(observation: dict, authority: dict) -> dict:
 
 async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
                                  quote_size_lamports: int) -> dict:
-    observed_at = datetime.now(timezone.utc)
-    buy = await fetch_order_quote(session, SOL_MINT, mint, str(quote_size_lamports))
-    sell = await fetch_order_quote(session, mint, SOL_MINT, buy["out_amount"])
+    # Serialize quote pairs in this process and wait before starting the next
+    # pair. The wait is outside observed_at, so the 3-second freshness budget
+    # measures the actual BUY/SELL acquisition rather than rate-limit spacing.
+    async with JUPITER_PAIR_LOCK:
+        await asyncio.sleep(_request_interval())
+        observed_at = datetime.now(timezone.utc)
+        buy = await fetch_order_quote(session, SOL_MINT, mint, str(quote_size_lamports))
+        # Keep the provider throttle between legs, but do not sleep after the final
+        # request: the caller's quote-age budget starts before the BUY request.
+        sell = await fetch_order_quote(
+            session, mint, SOL_MINT, buy["out_amount"], throttle_after=False,
+        )
     sell_out = int(sell["out_amount"])
     round_trip_return = (Decimal(sell_out) / Decimal(quote_size_lamports) - 1) * Decimal(100)
     network_fee_fields = ("signature_fee_lamports", "priority_fee_lamports", "rent_fee_lamports")
@@ -211,7 +232,7 @@ async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
     }
 
 
-async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> None:
+async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> int:
     buy, sell = observation["buy"], observation["sell"]
     buy_network_fees = {key: buy[key] for key in (
         "signature_fee_lamports", "priority_fee_lamports", "rent_fee_lamports",
@@ -222,7 +243,7 @@ async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> Non
         "gasless", "signature_fee_payer", "priority_fee_payer", "rent_fee_payer",
     )}
     async with pool.acquire() as conn:
-        await conn.execute(
+        quote_id = await conn.fetchval(
             """INSERT INTO collector_jupiter_route_quotes
                (mint,quote_provider,observed_at,quote_size_lamports,
                 buy_in_amount_raw,buy_out_amount_raw,buy_router,buy_route_labels,
@@ -236,7 +257,8 @@ async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> Non
                VALUES($1,$2,$3,$4,$5::numeric,$6::numeric,$7,$8::jsonb,
                       $9::numeric,$10,$11,$12::jsonb,$13::jsonb,
                       $14::numeric,$15::numeric,$16,$17::jsonb,$18::numeric,$19,$20,$21::jsonb,$22::jsonb,
-                      $23::numeric,TRUE,FALSE,FALSE,$24,$25,$26,$27,$28,$29,FALSE,$30::jsonb)""",
+                      $23::numeric,TRUE,FALSE,FALSE,$24,$25,$26,$27,$28,$29,FALSE,$30::jsonb)
+               RETURNING quote_id""",
             observation["mint"], observation["quote_provider"], observation["observed_at"],
             observation["quote_size_lamports"], buy["in_amount"], buy["out_amount"],
             buy["router"], json.dumps(buy["route_labels"]), buy["price_impact_pct"],
@@ -262,6 +284,7 @@ async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> Non
             observation["network_fee_total_lamports"], observation["network_fees_complete"],
             observation.get("transfer_fee_complete", False), json.dumps(observation["missing"]),
         )
+    return int(quote_id)
 
 
 async def quote_loop(pool: asyncpg.Pool, providers) -> None:

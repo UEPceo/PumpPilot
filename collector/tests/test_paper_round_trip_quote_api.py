@@ -3,7 +3,8 @@ import os
 import time
 import unittest
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from unittest.mock import AsyncMock, patch
 
 import asyncpg
 from aiohttp.test_utils import TestClient, TestServer
@@ -61,6 +62,29 @@ class PaperRoundTripQuoteApiTests(unittest.IsolatedAsyncioTestCase):
         await self.client.close()
         await self.pool.close()
 
+    def quote_observation(self, size=100_000_000, observed_at=None):
+        buy = {
+            "in_amount": str(size), "out_amount": "2000000000", "router": "metis",
+            "route_labels": ["raydium"], "price_impact_pct": "0.2",
+            "fee_bps": None, "fee_mint": None, "platform_fee": None,
+            "signature_fee_lamports": 5000, "priority_fee_lamports": 10000,
+            "rent_fee_lamports": 0, "gasless": False,
+            "signature_fee_payer": None, "priority_fee_payer": None, "rent_fee_payer": None,
+        }
+        sell = dict(buy)
+        sell["in_amount"] = "2000000000"
+        sell["out_amount"] = "102000000"
+        return {
+            "mint": self.mint, "quote_provider": "jupiter_swap_v2_order",
+            "observed_at": observed_at or datetime.now(timezone.utc),
+            "quote_size_lamports": size, "buy": buy, "sell": sell,
+            "round_trip_route_return_pct": "2",
+            "quote_only": True, "transaction_built": False, "simulated": False,
+            "network_fees_complete": True, "network_fee_total_lamports": 30000,
+            "transfer_fee_complete": False, "execution_ready": False,
+            "status": "partial", "missing": ["token_2022_transfer_fee_verification"],
+        }
+
     def headers(self, method, path, body=b""):
         timestamp = str(int(time.time()))
         nonce = "quote-api-" + uuid.uuid4().hex
@@ -75,7 +99,11 @@ class PaperRoundTripQuoteApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_returns_exact_size_quote_pair_as_indicative_only(self):
         path = f"/internal/v1/market/{self.mint}/paper-round-trip-quote?size_lamports=100000000&max_age_seconds=20"
-        response = await self.client.get(path, headers=self.headers("GET", path))
+        with patch(
+            "collector.jupiter_route_quotes.fetch_round_trip_quote",
+            new=AsyncMock(return_value=self.quote_observation()),
+        ):
+            response = await self.client.get(path, headers=self.headers("GET", path))
         self.assertEqual(response.status, 200)
         body = await response.json()
         self.assertEqual(body["buy"]["in_amount"], "100000000")
@@ -91,8 +119,12 @@ class PaperRoundTripQuoteApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_rejects_different_notional_and_missing_quote(self):
         path = f"/internal/v1/market/{self.mint}/paper-round-trip-quote?size_lamports=200000000&max_age_seconds=20"
-        response = await self.client.get(path, headers=self.headers("GET", path))
-        self.assertEqual(response.status, 404)
+        with patch(
+            "collector.jupiter_route_quotes.fetch_round_trip_quote",
+            new=AsyncMock(side_effect=RuntimeError("no exact-size route")),
+        ):
+            response = await self.client.get(path, headers=self.headers("GET", path))
+        self.assertEqual(response.status, 502)
 
     async def test_position_exit_quote_requires_exact_positive_raw_quantity(self):
         path = f"/internal/v1/market/{self.mint}/paper-position-exit-quote?token_amount_raw=0"
@@ -106,11 +138,11 @@ class PaperRoundTripQuoteApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("transfer_fee_unverified", await response.text())
 
     async def test_rejects_stale_quote(self):
-        async with self.pool.acquire() as conn:
-            await conn.execute(
-                "UPDATE collector_jupiter_route_quotes SET observed_at=now()-interval '2 minutes' WHERE mint=$1",
-                self.mint,
-            )
+        stale = self.quote_observation(observed_at=datetime.now(timezone.utc)-timedelta(minutes=2))
         path = f"/internal/v1/market/{self.mint}/paper-round-trip-quote?size_lamports=100000000&max_age_seconds=20"
-        response = await self.client.get(path, headers=self.headers("GET", path))
+        with patch(
+            "collector.jupiter_route_quotes.fetch_round_trip_quote",
+            new=AsyncMock(return_value=stale),
+        ):
+            response = await self.client.get(path, headers=self.headers("GET", path))
         self.assertEqual(response.status, 409)

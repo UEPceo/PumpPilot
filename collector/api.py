@@ -1913,19 +1913,24 @@ async def internal_paper_position_exit_quote(request: web.Request) -> web.Respon
     classic_spl = bool(
         verified
         and decimals["owner_program"] == "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
-        and not decimals["token_2022_extensions_present"]
+        and decimals["token_2022_extensions_present"] is False
     )
     if not classic_spl:
         raise web.HTTPConflict(text="position_exit_quote_transfer_fee_unverified")
 
-    from .jupiter_route_quotes import fetch_order_quote
+    from .jupiter_route_quotes import JUPITER_PAIR_LOCK, _request_interval, fetch_order_quote
     timeout = ClientTimeout(total=10)
-    # Measure quote age from before the provider request. This is conservative:
-    # network latency is counted rather than incorrectly reporting every quote as age zero.
-    quote_started_at = datetime.now(timezone.utc)
     try:
-        async with ClientSession(timeout=timeout) as session:
-            quote = await fetch_order_quote(session, mint, WRAPPED_SOL_MINT, str(token_amount_raw))
+        async with JUPITER_PAIR_LOCK:
+            # Rate-limit before measuring freshness; count only the actual provider
+            # request and do not spend the exit quote's 3-second budget sleeping after it.
+            await asyncio.sleep(_request_interval())
+            quote_started_at = datetime.now(timezone.utc)
+            async with ClientSession(timeout=timeout) as session:
+                quote = await fetch_order_quote(
+                    session, mint, WRAPPED_SOL_MINT, str(token_amount_raw),
+                    throttle_after=False,
+                )
     except Exception as exc:
         raise web.HTTPBadGateway(text=f"position_exit_quote_unavailable:{type(exc).__name__}") from exc
     quote_age_ms = max(0, int((datetime.now(timezone.utc) - quote_started_at).total_seconds() * 1000))
@@ -1959,7 +1964,7 @@ async def internal_paper_position_exit_quote(request: web.Request) -> web.Respon
     })
 
 async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
-    """Return one fresh exact-notional Jupiter quote and dual-provider mint metadata."""
+    """Fetch a fresh exact-notional Jupiter pair and attach current dual-provider mint metadata."""
     raw = await request.read()
     await authenticate_internal_paper(request, raw)
     mint = request.match_info.get("mint", "")
@@ -1973,24 +1978,10 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
         max_age = int(request.query.get("max_age_seconds", "20"))
     except ValueError:
         raise web.HTTPBadRequest(text="invalid_quote_size_or_age")
-    if expected_size <= 0 or not 1 <= max_age <= 30:
-        raise web.HTTPBadRequest(text="quote_size_positive_and_age_1_to_30_required")
+    if not 1_000_000 <= expected_size <= 5_000_000_000 or not 1 <= max_age <= 30:
+        raise web.HTTPBadRequest(text="quote_size_must_be_0_001_to_5_sol_and_age_1_to_30_required")
+
     async with request.app[POOL_KEY].acquire() as conn:
-        row = await conn.fetchrow(
-            """SELECT quote_id,mint,quote_provider,observed_at,
-                      quote_size_lamports::text,
-                      buy_in_amount_raw::text,buy_out_amount_raw::text,buy_router,
-                      buy_price_impact_pct::text,buy_network_fees,
-                      sell_in_amount_raw::text,sell_out_amount_raw::text,sell_router,
-                      sell_price_impact_pct::text,sell_network_fees,
-                      network_fees_complete,transfer_fee_complete,
-                      quote_only,transaction_built,simulated,execution_ready,missing,
-                      GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
-               FROM collector_jupiter_route_quotes
-               WHERE mint=$1 AND quote_size_lamports=$2 AND observed_at<=now()
-               ORDER BY observed_at DESC,quote_id DESC LIMIT 1""",
-            mint, expected_size,
-        )
         decimals = await conn.fetchrow(
             """SELECT COUNT(DISTINCT provider_id) AS provider_count,
                       MIN(decimals) AS min_decimals, MAX(decimals) AS max_decimals,
@@ -2016,16 +2007,55 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
         and decimals["initialized"] is True
         and 0 <= int(decimals["min_decimals"]) <= 18
     )
-    transfer_fee_verified = bool(
-        row is not None
-        and row["transfer_fee_complete"]
-        and decimals_verified
-        and decimals is not None
-        and decimals["owner_program"] == "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
-        and not decimals["token_2022_extensions_present"]
+    authority = {
+        "status": "available" if decimals_verified else "partial",
+        "provider_count": int(decimals["provider_count"] or 0) if decimals is not None else 0,
+        "agreement": decimals_verified,
+        "initialized": bool(decimals["initialized"]) if decimals is not None else False,
+        "decimals": int(decimals["min_decimals"]) if decimals_verified else None,
+        "owner_program": decimals["owner_program"] if decimals is not None else None,
+        "token_2022_extensions_present": (
+            decimals["token_2022_extensions_present"] if decimals is not None else None
+        ),
+    }
+
+    # Fetch a fresh pair at the decision boundary. A periodic database snapshot
+    # is not fresh enough to authorize a modelled PAPER entry. The quote remains
+    # indicative; the Rust model applies explicit adverse slippage and fee stress.
+    from .jupiter_route_quotes import (
+        apply_mint_authority_assessment, fetch_round_trip_quote, persist_round_trip_quote,
     )
+    try:
+        timeout = ClientTimeout(total=10)
+        async with ClientSession(timeout=timeout) as session:
+            observation = await fetch_round_trip_quote(session, mint, expected_size)
+        apply_mint_authority_assessment(observation, authority)
+        quote_id = await persist_round_trip_quote(request.app[POOL_KEY], observation)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        raise web.HTTPBadGateway(
+            text=f"fresh_round_trip_quote_unavailable:{type(exc).__name__}"
+        ) from exc
+
+    async with request.app[POOL_KEY].acquire() as conn:
+        row = await conn.fetchrow(
+            """SELECT quote_id,mint,quote_provider,observed_at,
+                      quote_size_lamports::text,
+                      buy_in_amount_raw::text,buy_out_amount_raw::text,buy_router,
+                      buy_price_impact_pct::text,buy_network_fees,
+                      sell_in_amount_raw::text,sell_out_amount_raw::text,sell_router,
+                      sell_price_impact_pct::text,sell_network_fees,
+                      network_fees_complete,transfer_fee_complete,
+                      quote_only,transaction_built,simulated,execution_ready,missing,
+                      GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
+               FROM collector_jupiter_route_quotes
+               WHERE quote_id=$1 AND mint=$2 AND quote_size_lamports=$3
+                 AND observed_at<=now()""",
+            quote_id, mint, expected_size,
+        )
     if row is None:
-        raise web.HTTPNotFound(text="exact_size_round_trip_quote_not_found")
+        raise web.HTTPBadGateway(text="fresh_round_trip_quote_persist_failed")
     if row["age_ms"] > max_age * 1000:
         raise web.HTTPConflict(text="round_trip_quote_stale")
     buy_network_fees = _json_object(row["buy_network_fees"])
@@ -2034,6 +2064,12 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
         row["network_fees_complete"]
         and _network_fee_object_complete(buy_network_fees)
         and _network_fee_object_complete(sell_network_fees)
+    )
+    transfer_fee_verified = bool(
+        row["transfer_fee_complete"] and decimals_verified
+        and decimals is not None
+        and decimals["owner_program"] == "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        and decimals["token_2022_extensions_present"] is False
     )
     return web.json_response({
         "quote_id": int(row["quote_id"]), "mint": row["mint"],
@@ -2064,7 +2100,7 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
         "token_decimals": int(decimals["min_decimals"]) if decimals_verified else None,
         "token_decimals_verified": decimals_verified,
         "token_2022_extensions_present": (
-            bool(decimals["token_2022_extensions_present"]) if decimals is not None else None
+            decimals["token_2022_extensions_present"] if decimals is not None else None
         ),
     })
 

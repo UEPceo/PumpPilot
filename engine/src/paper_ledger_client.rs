@@ -225,11 +225,15 @@ impl PaperLedgerClient {
         let exit_reason_json = request.exit_reason
             .map(|reason| format!(",\"exit_reason\":\"{}\"", reason.as_str()))
             .unwrap_or_default();
+        // Persist the provenance of modelled PAPER exits separately from
+        // locally confirmed validator round trips.
+        let exit_context_json = "{\"source\":\"conservative_jupiter_quote_paper_model\",\"model_only\":true,\"quote_only\":true,\"transaction_built\":false,\"simulated\":false,\"execution_ready\":false,\"live_execution_authorized\":false,\"slippage_reserve_bps\":50}";
         let request_json = format!(
-            "{{\"idempotency_key\":\"{}\",\"exit_quote_price\":{},\"quote_age_ms\":{},\"quote_fresh\":{},\"close_fraction\":{},\"fee_fraction\":{},\"slippage_fraction\":{}{} }}",
+            "{{\"idempotency_key\":\"{}\",\"exit_quote_price\":{},\"quote_age_ms\":{},\"quote_fresh\":{},\"close_fraction\":{},\"fee_fraction\":{},\"slippage_fraction\":{},\"exit_context\":{}{} }}",
             escape_json(&request.idempotency_key), number(request.exit_quote_price)?,
             request.quote_age_ms, request.quote_fresh, number(request.close_fraction)?,
-            number(request.fee_fraction)?, number(request.slippage_fraction)?, exit_reason_json
+            number(request.fee_fraction)?, number(request.slippage_fraction)?,
+            exit_context_json, exit_reason_json
         );
         let fill_json = format!(
             "{{\"filled_size_sol\":{},\"token_quantity\":{},\"effective_price\":{},\"fee_sol\":{},\"slippage_fraction\":{},\"realized_net_pnl_sol\":{}}}",

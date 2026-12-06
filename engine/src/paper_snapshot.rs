@@ -404,7 +404,10 @@ pub struct JupiterPositionExitQuote {
     pub network_fees_complete: bool,
     pub transfer_fee_complete: bool,
     pub quote_only: bool,
+    pub transaction_built: bool,
+    pub simulated: bool,
     pub execution_ready: bool,
+    pub indicative_only: bool,
 }
 
 /// A route quote is not an executable PAPER exit. This stays false for the
@@ -503,6 +506,109 @@ pub fn assess_jupiter_round_trip_quote(
         route_return_pct, stressed_net_return_pct, entry_eligible,
         paper_simulation_eligible, reasons,
     })
+}
+
+/// Conservative PAPER-only model for a fresh indicative Jupiter quote pair.
+/// This is a deterministic stress model, not an RPC transaction simulation or LIVE permission.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JupiterPaperQuoteModelAssessment {
+    pub route_return_pct: f64,
+    pub stressed_net_return_pct: Option<f64>,
+    pub slippage_reserve_bps_per_leg: u16,
+    pub paper_model_eligible: bool,
+    pub reasons: Vec<&'static str>,
+}
+
+pub fn assess_jupiter_round_trip_quote_model(
+    quote: &JupiterRoundTripQuote,
+) -> Result<JupiterPaperQuoteModelAssessment, String> {
+    if quote.mint.len() < 32 || quote.mint.len() > 44
+        || quote.quote_size_lamports == 0
+        || quote.buy_input_raw != quote.quote_size_lamports
+        || quote.buy_output_raw == 0
+        || quote.sell_input_raw != quote.buy_output_raw
+        || quote.sell_output_lamports == 0
+        || quote.buy_router.trim().is_empty() || quote.sell_router.trim().is_empty()
+        || !quote.buy_price_impact_pct.is_finite()
+        || !quote.sell_price_impact_pct.is_finite()
+        || quote.buy_price_impact_pct.abs() > 100.0
+        || quote.sell_price_impact_pct.abs() > 100.0 {
+        return Err("invalid_jupiter_round_trip_quote".into());
+    }
+    let route_return_pct =
+        (quote.sell_output_lamports as f64 / quote.buy_input_raw as f64 - 1.0) * 100.0;
+    if !route_return_pct.is_finite() {
+        return Err("invalid_jupiter_round_trip_return".into());
+    }
+    let fees = [
+        quote.buy_signature_fee_lamports, quote.buy_priority_fee_lamports,
+        quote.buy_rent_fee_lamports, quote.sell_signature_fee_lamports,
+        quote.sell_priority_fee_lamports, quote.sell_rent_fee_lamports,
+    ];
+    let fees_complete = fees.iter().all(Option::is_some) && quote.network_fees_complete;
+    let mut reasons = Vec::new();
+    if quote.age_ms > 3_000 { reasons.push("quote_stale"); }
+    if !quote.token_decimals_verified || quote.token_decimals.is_none()
+        || quote.token_decimals.is_some_and(|decimals| decimals > 18) {
+        reasons.push("token_decimals_unverified");
+    }
+    if !fees_complete { reasons.push("network_fees_incomplete"); }
+    if !quote.transfer_fee_complete { reasons.push("transfer_fee_incomplete"); }
+    // This model accepts only the expected read-only quote contract. It never
+    // relabels a built or simulated transaction as an indicative model.
+    if !quote.quote_only || quote.transaction_built || quote.simulated
+        || quote.execution_ready || !quote.indicative_only {
+        reasons.push("quote_model_source_contract_mismatch");
+    }
+    if quote.buy_price_impact_pct.abs() > 2.0 || quote.sell_price_impact_pct.abs() > 2.0 {
+        reasons.push("route_impact_exceeds_limit");
+    }
+    // Jupiter's quoted outputs already include route price impact and route fees.
+    // Charge explicit network fees once, then add a separate 50 bps adverse
+    // fill reserve to each leg. Never subtract reported price impact a second time.
+    let stressed_net_return_pct = if fees_complete {
+        let fee_lamports: u128 = fees.iter().map(|value| value.unwrap() as u128).sum();
+        let fee_drag = fee_lamports as f64 / quote.buy_input_raw as f64 * 100.0;
+        Some(route_return_pct - fee_drag - 1.0)
+    } else { None };
+    if stressed_net_return_pct.is_some_and(|value| value <= 0.0) {
+        reasons.push("stressed_net_edge_non_positive");
+    }
+    let paper_model_eligible = reasons.is_empty()
+        && stressed_net_return_pct.is_some_and(|value| value > 0.0);
+    if !paper_model_eligible {
+        reasons.push("conservative_quote_paper_model_gate_closed");
+    }
+    Ok(JupiterPaperQuoteModelAssessment {
+        route_return_pct,
+        stressed_net_return_pct,
+        slippage_reserve_bps_per_leg: 50,
+        paper_model_eligible,
+        reasons,
+    })
+}
+
+/// Validate a quote-only exact-quantity sell for the conservative PAPER model.
+/// This function is deliberately separate from the strict simulated-execution gate.
+pub fn paper_exit_quote_model_eligible(
+    quote: &JupiterPositionExitQuote,
+    expected_mint: &str,
+    expected_token_amount_raw: u128,
+) -> bool {
+    quote.mint == expected_mint
+        && quote.token_amount_raw == expected_token_amount_raw
+        && quote.token_decimals <= 18
+        && quote.age_ms <= 3_000
+        && quote.network_fees_complete
+        && quote.transfer_fee_complete
+        && quote.quote_only
+        && !quote.transaction_built
+        && !quote.simulated
+        && !quote.execution_ready
+        && quote.indicative_only
+        && quote.price_impact_pct.is_finite()
+        && quote.price_impact_pct.abs() <= 2.0
+        && quote.out_amount_lamports > 0
 }
 
 #[derive(Clone, Debug)]
@@ -724,14 +830,18 @@ pub fn parse_jupiter_position_exit_quote(input: &str) -> Result<JupiterPositionE
         network_fees_complete: boolean(root, "network_fees_complete")?,
         transfer_fee_complete: boolean(root, "transfer_fee_complete")?,
         quote_only: boolean(root, "quote_only")?,
+        transaction_built: boolean(root, "transaction_built")?,
+        simulated: boolean(root, "simulated")?,
         execution_ready: boolean(root, "execution_ready")?,
+        indicative_only: boolean(root, "indicative_only")?,
     };
     if quote.mint.len() < 32 || quote.mint.len() > 44
         || quote.out_amount_lamports == 0 || quote.age_ms > 3_000
         || !quote.price_impact_pct.is_finite()
         || quote.price_impact_pct < 0.0 || quote.price_impact_pct > 2.0
         || !quote.network_fees_complete || !quote.transfer_fee_complete
-        || !quote.quote_only || quote.execution_ready
+        || !quote.quote_only || quote.transaction_built || quote.simulated
+        || quote.execution_ready || !quote.indicative_only
         || quote.token_decimals > 18 {
         return Err("position_exit_quote_not_eligible_for_paper_model".into());
     }
@@ -1083,6 +1193,81 @@ mod tests {
         assert!(parse_jupiter_position_exit_quote(&mismatch).is_err());
         let incomplete_fees = body.replace("\"network_fees_complete\":true", "\"network_fees_complete\":false");
         assert!(parse_jupiter_position_exit_quote(&incomplete_fees).is_err());
+    }
+
+    #[test]
+    fn conservative_quote_model_accepts_only_fresh_complete_indicative_round_trips() {
+        let mut quote = JupiterRoundTripQuote {
+            quote_id: 7,
+            mint: "So11111111111111111111111111111111111111112".into(),
+            age_ms: 500,
+            quote_size_lamports: 100_000_000,
+            buy_input_raw: 100_000_000,
+            buy_output_raw: 1_000_000_000,
+            sell_input_raw: 1_000_000_000,
+            sell_output_lamports: 110_000_000,
+            buy_router: "jupiter".into(),
+            sell_router: "jupiter".into(),
+            buy_price_impact_pct: 0.2,
+            sell_price_impact_pct: 0.2,
+            network_fees_complete: true,
+            transfer_fee_complete: true,
+            quote_only: true,
+            transaction_built: false,
+            simulated: false,
+            execution_ready: false,
+            indicative_only: true,
+            token_decimals: Some(9),
+            token_decimals_verified: true,
+            buy_signature_fee_lamports: Some(5_000),
+            buy_priority_fee_lamports: Some(1_000),
+            buy_rent_fee_lamports: Some(0),
+            sell_signature_fee_lamports: Some(5_000),
+            sell_priority_fee_lamports: Some(1_000),
+            sell_rent_fee_lamports: Some(0),
+        };
+        let model = assess_jupiter_round_trip_quote_model(&quote).unwrap();
+        assert!(model.paper_model_eligible);
+        assert_eq!(model.slippage_reserve_bps_per_leg, 50);
+        assert!(model.stressed_net_return_pct.unwrap() > 0.0);
+        // The same indicative quote remains ineligible for the strict transaction-simulation gate.
+        assert!(!assess_jupiter_round_trip_quote(&quote).unwrap().paper_simulation_eligible);
+
+        quote.age_ms = 3_001;
+        assert!(!assess_jupiter_round_trip_quote_model(&quote).unwrap().paper_model_eligible);
+        quote.age_ms = 500;
+        quote.sell_priority_fee_lamports = None;
+        assert!(!assess_jupiter_round_trip_quote_model(&quote).unwrap().paper_model_eligible);
+        quote.sell_priority_fee_lamports = Some(1_000);
+        quote.transfer_fee_complete = false;
+        assert!(!assess_jupiter_round_trip_quote_model(&quote).unwrap().paper_model_eligible);
+        quote.transfer_fee_complete = true;
+        quote.sell_output_lamports = 100_000_000;
+        assert!(!assess_jupiter_round_trip_quote_model(&quote).unwrap().paper_model_eligible);
+    }
+
+    #[test]
+    fn quote_only_exit_model_requires_exact_mint_quantity_and_complete_costs() {
+        let body = r#"{"mint":"So11111111111111111111111111111111111111112",
+            "token_amount_raw":"2000000000","token_decimals":9,
+            "token_decimals_verified":true,"transfer_fee_complete":true,
+            "age_ms":100,"network_fees_complete":true,"quote_only":true,
+            "transaction_built":false,"simulated":false,"execution_ready":false,
+            "indicative_only":true,
+            "sell":{"in_amount":"2000000000","out_amount":"102000000",
+                "router":"jupiter","price_impact_pct":0.2,
+                "signature_fee_lamports":5000,"priority_fee_lamports":1000,
+                "rent_fee_lamports":0}}"#;
+        let quote = parse_jupiter_position_exit_quote(body).unwrap();
+        assert!(paper_exit_quote_model_eligible(
+            &quote, "So11111111111111111111111111111111111111112", 2_000_000_000,
+        ));
+        assert!(!paper_exit_quote_model_eligible(
+            &quote, "11111111111111111111111111111111", 2_000_000_000,
+        ));
+        assert!(!paper_exit_quote_model_eligible(
+            &quote, "So11111111111111111111111111111111111111112", 1_000_000_000,
+        ));
     }
 
     #[test] fn parses_reconciled_snapshot_and_negative_pnl() {
