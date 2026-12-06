@@ -12,6 +12,7 @@ import os
 import hashlib
 
 import aiohttp
+from .rpc_rate_limit import wait_for_rpc_url, record_rpc_rate_limit
 
 
 ALT_PROGRAM_ID = "AddressLookupTab1e1111111111111111111111111"
@@ -31,8 +32,12 @@ async def _fetch_lookup_table_account(
         "jsonrpc": "2.0", "id": 1, "method": "getAccountInfo",
         "params": [table_key, {"encoding": "base64", "commitment": "confirmed"}],
     }
+    await wait_for_rpc_url(url)
     async with session.post(url, json=request, headers=headers) as response:
-        if response.status == 429 or response.status >= 500:
+        if response.status == 429:
+            record_rpc_rate_limit(url, response.headers.get("Retry-After"))
+            raise LookupTableResolutionError("lookup_table_rpc_transient_http")
+        if response.status >= 500:
             raise LookupTableResolutionError("lookup_table_rpc_transient_http")
         response.raise_for_status()
         raw = await response.content.read(256_001)
