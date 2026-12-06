@@ -896,6 +896,14 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(response.status, 200)
             payload = await response.json()
+            self.assertEqual(payload["contract_id"], "pumppilot.strategy-input.v1")
+            self.assertEqual(len(payload["evidence_digest"]), 64)
+            self.assertEqual(payload["evidence_digest"], __import__("hashlib").sha256(
+                __import__("json").dumps(
+                    payload["components"], sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                ).encode("utf-8")
+            ).hexdigest())
+            self.assertTrue(payload["missing_components"])
             components = payload["components"]
             account_risk = components["account_risk_snapshot"]
             self.assertEqual(account_risk["status"], "available")
