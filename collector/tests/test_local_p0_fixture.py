@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from solders.pubkey import Pubkey
 
-from collector.local_p0_roundtrip import _auto_pumpswap_manifest
+from collector.local_p0_roundtrip import _auto_pumpswap_manifest, _require_recent_paper_entry
 from collector.local_pump_roundtrip import (
     PUMP_BONDING_CURVE_V3_ACCOUNT_SIZE,
     PUMP_USER_VOLUME_ACCOUNT_SIZE,
@@ -44,6 +44,9 @@ class _FakeConnection:
 
     async def fetch(self, *_args):
         return self.rows
+
+    async def fetchrow(self, *_args):
+        return self.rows[0] if self.rows else None
 
 
 class _FakeAcquire:
@@ -162,6 +165,16 @@ class LocalP0FixtureTests(unittest.TestCase):
                 asyncio.run(_auto_pumpswap_manifest(_FakePool([row])))
             with self.assertRaisesRegex(RuntimeError, "no_fresh_sol_quoted_pumpswap_pool"):
                 asyncio.run(_auto_pumpswap_manifest(_FakePool([])))
+
+    def test_localnet_trade_requires_recent_persisted_adaptive_entry(self):
+        from datetime import datetime, timezone
+        account_id = __import__("uuid").uuid4()
+        decision = {"action": "EnterPaperResearch", "score": 78,
+                    "reasons": ["validated"], "created_at": datetime.now(timezone.utc)}
+        accepted = asyncio.run(_require_recent_paper_entry(_FakePool([decision]), account_id, "A" * 32))
+        self.assertEqual(accepted["action"], "EnterPaperResearch")
+        with self.assertRaisesRegex(RuntimeError, "fresh_persisted_paper_entry_decision"):
+            asyncio.run(_require_recent_paper_entry(_FakePool([]), account_id, "A" * 32))
 
     def test_strategy_input_fetch_fails_closed_without_internal_hmac_secret(self):
         with self.assertRaisesRegex(LocalValidatorError, "internal_paper_secret_missing"):
