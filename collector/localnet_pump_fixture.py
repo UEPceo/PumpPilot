@@ -147,6 +147,18 @@ def _load_manifest(path: Path) -> tuple[str, dict[str, str], list[str]]:
         raise ValueError(f"manifest_static_accounts_mismatch:missing={missing}:extra={extra}")
 
     addresses: list[str] = []
+    lookup_tables = manifest.get("lookup_tables", [])
+    if not isinstance(lookup_tables, list) or len(lookup_tables) > 32:
+        raise ValueError("manifest_lookup_tables_invalid")
+    normalized_lookup_tables: list[str] = []
+    for table in lookup_tables:
+        try:
+            normalized = str(Pubkey.from_string(table))
+        except Exception:
+            raise ValueError("manifest_lookup_table_address_invalid") from None
+        if normalized in normalized_lookup_tables:
+            raise ValueError("manifest_lookup_table_duplicate")
+        normalized_lookup_tables.append(normalized)
     for name, value in accounts.items():
         try:
             Pubkey.from_string(value)
@@ -163,6 +175,12 @@ def _load_manifest(path: Path) -> tuple[str, dict[str, str], list[str]]:
             continue
         if value not in BUILTINS and value not in addresses:
             addresses.append(value)
+    # Jupiter v0 address lookup table accounts are cloned into the disposable
+    # local validator as accounts, never trusted from manifest-provided addresses
+    # alone: the caller must first resolve and compare table bytes over dual RPC.
+    for table in normalized_lookup_tables:
+        if table not in addresses:
+            addresses.append(table)
     if not addresses:
         raise ValueError("manifest_clone_account_set_empty")
     return venue, accounts, addresses
