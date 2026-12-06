@@ -37,6 +37,35 @@ docker compose --env-file deployment/.env -f deployment/docker-compose.yml logs 
 
 The first start applies ordered SQL migrations. API and collector wait for migration completion. The Rust paper runtime waits for API health and refuses readiness if account/ledger/learner recovery fails. A failed runtime must be investigated; do not bypass reconciliation.
 
+## PAPER localnet worker (opt-in, disabled by default)
+
+Migration 053 adds a durable queue keyed by the exact PAPER decision. The optional
+`localnet-paper-worker` service polls only the newest decision for each mint and
+queues it only when that decision is a fresh `EnterPaper` or
+`EnterPaperResearch` for the configured PAPER account. A newer `Watch` or
+`Reject` revokes an older entry. The runner also rechecks the exact decision ID
+immediately before launching the local validator and selects a PumpSwap pool for
+that exact mint; it never substitutes a higher-liquidity token.
+
+The worker is not part of normal startup. It is under the `localnet` Compose
+profile and additionally requires `PAPER_LOCALNET_WORKER_ENABLED=true`. Leave
+that variable false unless deliberately testing the isolated localnet harness.
+It signs with the fixture's ephemeral localnet payer and broadcasts only to
+`127.0.0.1`; the HTTPS source RPC is used only to clone public accounts into
+the local validator. It does not create Mainnet transactions or use a funded
+wallet.
+
+A job is terminal after one attempt. Failed or ambiguous BUY/SELL attempts are
+not automatically rebroadcast; inspect the local execution journal and recover
+manually. Successful jobs are imported by the existing PAPER runtime, which
+reconciles the closed round trip before learner refresh.
+
+Important current limitation: the market candidate daemon still downgrades
+Jupiter quote-only evidence to `Watch` because it does not have a validated
+BUY/SELL simulation contract. Therefore this worker will normally remain idle
+until a separate, valid PAPER entry decision exists. It does not manufacture
+entry decisions and must not be used to bypass that gate.
+
 ## Devnet Orca runner (opt-in, disabled by default)
 
 The API now has HMAC-authenticated internal endpoints for the Orca Devnet runner and restart recovery. They are not Android/public routes and are disabled unless all server-side gates are configured.
