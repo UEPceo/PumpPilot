@@ -100,10 +100,10 @@ const outputMint = args["output-mint"];
 const pool = args.pool;
 const inputAmount = validateRoundTripBuyAmount(args["input-lamports"] ?? "1000000");
 const slippageBps = Number(args["slippage-bps"] ?? "50");
-if (!outputMint || !pool) throw new Error("pool_and_output_mint_required");
+if (!outputMint) throw new Error("output_mint_required");
 if (outputMint === WSOL_MINT) throw new Error("roundtrip_output_mint_must_not_be_wsol");
 
-const shared = { rpcA, rpcB, wallet, pool, slippageBps };
+const shared = { rpcA, rpcB, wallet, ...(pool ? { pool } : {}), slippageBps };
 process.stdout.write(JSON.stringify({
   status: "planning_buy",
   cluster: "devnet",
@@ -143,9 +143,12 @@ process.stdout.write(JSON.stringify({
   sell_execution_id: sellResult.execution_id,
   sell_signature: sellResult.signature,
   exact_token_amount_sold_raw: exactTokenAmount.toString(),
+  input_lamports: inputAmount.toString(),
   actual_sol_out_lamports: actualSolOut.toString(),
   buy_fee_lamports: buyResult.network_fee_lamports,
   sell_fee_lamports: sellResult.network_fee_lamports,
+  realized_net_delta_lamports: (actualSolOut - inputAmount -
+    BigInt(buyResult.network_fee_lamports) - BigInt(sellResult.network_fee_lamports)).toString(),
   paper_fill_created: false,
   live_enabled: false,
 }) + "\n");
