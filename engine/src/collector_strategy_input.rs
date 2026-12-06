@@ -466,7 +466,12 @@ pub fn decode_collector_strategy_input_json(
 
     // Account risk is sourced from the reconciled fictitious PAPER ledger and
     // persisted account policy. Never synthesize missing risk fields.
-    let account_risk = if let Some(data) = component_data(components, "account_risk_snapshot")? {
+    let account_risk_component = component_data(components, "account_risk_snapshot")?;
+    let account_risk_is_complete = components.get("account_risk_snapshot")
+        .and_then(|component| component.get("status"))
+        .and_then(|status| status.as_str()) == Some("available");
+    let account_risk = if account_risk_is_complete {
+        if let Some(data) = account_risk_component {
         Some(crate::strategy::AccountRisk {
             equity_sol: json_f64(data, "equity_sol")
                 .ok_or(CollectorAdapterError::InvalidComponentData("account_risk_snapshot"))?,
@@ -483,6 +488,7 @@ pub fn decode_collector_strategy_input_json(
             daily_loss_fraction: json_f64(data, "daily_loss_fraction")
                 .ok_or(CollectorAdapterError::InvalidComponentData("account_risk_snapshot"))?,
         })
+        } else { None }
     } else { None };
 
     // No closed outcomes is a valid, explicit Unproven cohort; it is not the
@@ -800,6 +806,16 @@ mod tests {
         assert_eq!(risk.stop_distance_fraction, 0.15);
         assert_eq!(risk.max_exposure_sol, 6.0);
         assert_eq!(decoded.parts.strategy_cohort, Some(crate::behavior::TraderCohort::Unproven));
+
+        let partial_raw = String::from_utf8_lossy(raw).replace(
+            "\\"account_risk_snapshot\\":{\\"status\\":\\"available\\"",
+            "\\"account_risk_snapshot\\":{\\"status\\":\\"partial\\"",
+        );
+        let partial_manifest = with_valid_manifest(partial_raw.as_bytes());
+        let partial = decode_collector_strategy_input_json(
+            partial_manifest.as_bytes(), "11111111111111111111111111111111",
+        ).unwrap();
+        assert!(partial.parts.account.is_none());
     }
 
     #[test]
