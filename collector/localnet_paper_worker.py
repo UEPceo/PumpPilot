@@ -129,10 +129,17 @@ async def _run_job(pool: asyncpg.Pool, job: asyncpg.Record) -> None:
             error="localnet_runner_success_without_valid_result_json",
         )
         return
-    if result.get("status") != "P0_LOCALNET_LEDGER_ACCEPTED":
+    if (
+        result.get("status") != "P0_LOCALNET_LEDGER_ACCEPTED"
+        or result.get("round_trip_id") != job["round_trip_id"]
+        or result.get("account_id") != str(job["account_id"])
+        or result.get("mint") != job["mint"]
+        or result.get("cluster") != "localnet"
+        or result.get("broadcast_target") != "127.0.0.1"
+    ):
         await _finish(
             pool, job["job_id"], succeeded=False,
-            error="localnet_runner_result_not_ledger_accepted",
+            error="localnet_runner_result_identity_or_cluster_mismatch",
             result=result,
         )
         return
