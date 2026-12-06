@@ -603,31 +603,10 @@ fn process_candidate_preselection(
         let evaluation = (|| -> Result<(String, String, String, String), String> {
             let source_envelope = client.strategy_input_evidence(mint, account_id)
                 .map_err(|error| format!("strategy_input_evidence_fetch:{error}"))?;
-            // Assess the strict transaction-simulation gate and the separate conservative
-            // quote-only PAPER model. Only the latter may create fictitious PAPER fills.
+            // Do not spend Jupiter rate-limit capacity on candidates that the
+            // typed StrategyInput and on-chain flow gates already reject.
             let mut quote_paper_model_eligible = false;
-            let quote_assessment_json = match client.paper_round_trip_quote(mint, quote_size_lamports, 3) {
-                Ok(quote) => {
-                    let strict = assess_jupiter_round_trip_quote(&quote).ok();
-                    match assess_jupiter_round_trip_quote_model(&quote) {
-                        Ok(model) => {
-                            quote_paper_model_eligible = model.paper_model_eligible;
-                            let reasons = model.reasons.iter()
-                                .map(|reason| format!("\"{}\"", reason)).collect::<Vec<_>>().join(",");
-                            let stressed = model.stressed_net_return_pct
-                                .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
-                            format!(
-                                "{{\"status\":\"assessed\",\"quote_id\":{},\"age_ms\":{},\"route_return_pct\":{},\"model_stressed_net_return_pct\":{},\"strict_transaction_simulation_eligible\":{},\"quote_model_eligible\":{},\"slippage_reserve_bps_per_leg\":{},\"model_only\":true,\"live_execution_authorized\":false,\"reasons\":[{}]}}",
-                                quote.quote_id, quote.age_ms, model.route_return_pct, stressed,
-                                strict.map(|value| value.paper_simulation_eligible).unwrap_or(false),
-                                model.paper_model_eligible, model.slippage_reserve_bps_per_leg, reasons
-                            )
-                        }
-                        Err(_) => "{\"status\":\"invalid_quote_contract\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".into(),
-                    }
-                }
-                Err(_) => "{\"status\":\"quote_unavailable\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".into(),
-            };
+            let mut quote_assessment_json = "{\"status\":\"not_requested_strategy_watch\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".to_string();
             let decoded = decode_collector_strategy_input_json(source_envelope.as_bytes(), mint)
                 .map_err(|error| format!("strategy_input_evidence_decode:{error:?}"))?;
             let (adapter_status, decision_json) = match adapt_collector_strategy_input(decoded, mint, now_ms()) {
@@ -688,6 +667,41 @@ fn process_candidate_preselection(
                         (base_decision, "null".to_string())
                     };
                     let (mut decision, flow_json) = decision;
+                    if matches!(
+                        decision.action,
+                        pumppilot_engine::strategy::EntryAction::EnterPaper
+                            | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
+                    ) {
+                        // Only strategy-approved candidates pay for a fresh exact-notional
+                        // Jupiter pair. This keeps quote traffic bounded and preserves the
+                        // three-second freshness budget for candidates that may enter.
+                        quote_assessment_json = match client.paper_round_trip_quote(
+                            mint, quote_size_lamports, 3,
+                        ) {
+                            Ok(quote) => {
+                                let strict = assess_jupiter_round_trip_quote(&quote).ok();
+                                match assess_jupiter_round_trip_quote_model(&quote) {
+                                    Ok(model) => {
+                                        quote_paper_model_eligible = model.paper_model_eligible;
+                                        let reasons = model.reasons.iter()
+                                            .map(|reason| format!("\"{}\"", reason))
+                                            .collect::<Vec<_>>().join(",");
+                                        let stressed = model.stressed_net_return_pct
+                                            .map(|value| value.to_string())
+                                            .unwrap_or_else(|| "null".into());
+                                        format!(
+                                            "{{\"status\":\"assessed\",\"quote_id\":{},\"age_ms\":{},\"route_return_pct\":{},\"model_stressed_net_return_pct\":{},\"strict_transaction_simulation_eligible\":{},\"quote_model_eligible\":{},\"slippage_reserve_bps_per_leg\":{},\"model_only\":true,\"live_execution_authorized\":false,\"reasons\":[{}]}}",
+                                            quote.quote_id, quote.age_ms, model.route_return_pct, stressed,
+                                            strict.map(|value| value.paper_simulation_eligible).unwrap_or(false),
+                                            model.paper_model_eligible, model.slippage_reserve_bps_per_leg, reasons
+                                        )
+                                    }
+                                    Err(_) => "{\"status\":\"invalid_quote_contract\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".into(),
+                                }
+                            }
+                            Err(_) => "{\"status\":\"quote_unavailable\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".into(),
+                        };
+                    }
                     if matches!(
                         decision.action,
                         pumppilot_engine::strategy::EntryAction::EnterPaper
