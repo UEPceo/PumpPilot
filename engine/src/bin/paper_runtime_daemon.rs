@@ -38,6 +38,10 @@ fn exact_token_amount_raw(token_quantity: f64, decimals: u8) -> Result<u128, Str
     Ok(rounded as u128)
 }
 
+fn quote_age_with_elapsed_ms(age_ms: u64, received_at: Instant) -> u64 {
+    age_ms.saturating_add(received_at.elapsed().as_millis().min(u64::MAX as u128) as u64)
+}
+
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
@@ -377,8 +381,9 @@ fn open_candidate_paper_position(
         || book.positions().iter().any(|position| !position.closed && position.mint == mint) {
         return Ok(None);
     }
-    let quote = client.paper_round_trip_quote(mint, quote_size_lamports, 3)
+    let mut quote = client.paper_round_trip_quote(mint, quote_size_lamports, 3)
         .map_err(|error| format!("paper_entry_quote_fetch:{error}"))?;
+    let quote_received_at = Instant::now();
     let assessment = assess_jupiter_round_trip_quote_model(&quote)?;
     if !assessment.paper_model_eligible {
         return Ok(None);
@@ -454,6 +459,10 @@ fn open_candidate_paper_position(
         || !initial_decision.estimated_position_sol.is_finite()
         || initial_decision.estimated_position_sol <= 0.0
         || (initial_decision.action == EntryAction::EnterPaperResearch) != initial_decision.research_mode {
+        return Ok(None);
+    }
+    quote.age_ms = quote_age_with_elapsed_ms(quote.age_ms, quote_received_at);
+    if quote.age_ms > 3_000 {
         return Ok(None);
     }
     // Never simulate a notional larger than the exact-size quote. The adaptive
@@ -933,8 +942,9 @@ fn execute_review_exit_if_ready(
         _ => return Ok(false),
     };
     let token_amount_raw = exact_token_amount_raw(position.remaining_token_quantity, decimals)?;
-    let quote = client.paper_position_exit_quote(&position.mint, token_amount_raw)
+    let mut quote = client.paper_position_exit_quote(&position.mint, token_amount_raw)
         .map_err(|error| format!("review_exit_sell_quote:{error}"))?;
+    let quote_received_at = Instant::now();
     if quote.mint != position.mint || quote.token_amount_raw != token_amount_raw
         || quote.token_decimals != decimals || quote.age_ms > 3_000
         || !paper_exit_quote_model_eligible(&quote, &position.mint, token_amount_raw) {
@@ -957,6 +967,8 @@ fn execute_review_exit_if_ready(
     };
     let suffix = now_ms();
     let prefix = position.position_id.chars().take(72).collect::<String>();
+    quote.age_ms = quote_age_with_elapsed_ms(quote.age_ms, quote_received_at);
+    if quote.age_ms > 3_000 { return Ok(false); }
     let request = PaperCloseRequest {
         idempotency_key: format!("review-exit-{prefix}-{suffix}"),
         position_id: position.position_id.clone(),
@@ -1128,13 +1140,14 @@ fn persist_and_apply_market_directives(
                         continue;
                     }
                 };
-                let exit_quote = match client.paper_position_exit_quote(&mint, token_amount_raw) {
+                let mut exit_quote = match client.paper_position_exit_quote(&mint, token_amount_raw) {
                     Ok(quote) => quote,
                     Err(error) => {
                         eprintln!("paper_partial_exit_waiting_for_exact_sell_quote position_id={} error={}", position_id, error);
                         continue;
                     }
                 };
+                let exit_quote_received_at = Instant::now();
                 if exit_quote.mint != mint || exit_quote.token_amount_raw != token_amount_raw
                     || exit_quote.token_decimals != decimals || exit_quote.age_ms > 3_000
                     || !exit_quote.transfer_fee_complete {
@@ -1158,6 +1171,13 @@ fn persist_and_apply_market_directives(
                     / (exit_quote.out_amount_lamports as f64 * (1.0 - 0.005));
                 // The route output already embeds price impact; apply only the independent 50 bps reserve.
                 let slippage_fraction = 0.005;
+                exit_quote.age_ms = quote_age_with_elapsed_ms(
+                    exit_quote.age_ms, exit_quote_received_at,
+                );
+                if exit_quote.age_ms > 3_000 {
+                    eprintln!("paper_partial_exit_quote_stale position_id={}", position_id);
+                    continue;
+                }
                 let idempotency_key = format!(
                     "{}-reduce-{}-{}", position_id, basis_points, token_amount_raw
                 );
