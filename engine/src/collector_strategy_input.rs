@@ -808,8 +808,8 @@ mod tests {
         assert_eq!(decoded.parts.strategy_cohort, Some(crate::behavior::TraderCohort::Unproven));
 
         let partial_raw = String::from_utf8_lossy(raw).replace(
-            "\\"account_risk_snapshot\\":{\\"status\\":\\"available\\"",
-            "\\"account_risk_snapshot\\":{\\"status\\":\\"partial\\"",
+            "\"account_risk_snapshot\":{\"status\":\"available\"",
+            "\"account_risk_snapshot\":{\"status\":\"partial\""
         );
         let partial_manifest = with_valid_manifest(partial_raw.as_bytes());
         let partial = decode_collector_strategy_input_json(
