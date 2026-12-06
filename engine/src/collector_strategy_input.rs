@@ -766,6 +766,42 @@ mod tests {
     }
 
     #[test]
+    fn decodes_reconciled_account_risk_and_unproven_bootstrap_cohort() {
+        let raw = br#"{
+          "schema_version":1,
+          "mint":"11111111111111111111111111111111",
+          "generated_at_ms":10000,
+          "components":{
+            "token_snapshot":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"token_snapshot","data":null},
+            "onchain_graph":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"onchain_graph","data":null},
+            "launch_behaviour":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"launch_behaviour","data":null},
+            "token_control_and_ownership_risk":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"token_control_and_ownership_risk","data":null},
+            "ohlcv_history":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"ohlcv_history","data":null},
+            "execution_readiness":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"execution_readiness","data":null},
+            "account_risk_snapshot":{"status":"available","source":"postgresql_reconciled_paper_fill_ledger","observed_at_ms":9990,"field_path":"account_risk_snapshot","data":{
+              "equity_sol":"10","risk_fraction":"0.005","stop_distance_fraction":"0.15",
+              "max_position_sol":"1","current_exposure_sol":"0","max_exposure_sol":"6",
+              "daily_loss_fraction":"0"
+            }},
+            "strategy_cohort":{"status":"available","source":"postgresql_reconciled_paper_edge_outcomes","observed_at_ms":9990,"field_path":"strategy_cohort","data":{
+              "cohort":"unproven","closed_trades":0,"net_pnl_sol":"0",
+              "profit_factor":null,"active_30d_periods":0,"positive_30d_periods":0
+            }}
+          }
+        }"#;
+        let manifested = with_valid_manifest(raw);
+        let decoded = decode_collector_strategy_input_json(
+            manifested.as_bytes(), "11111111111111111111111111111111",
+        ).unwrap();
+        let risk = decoded.parts.account.unwrap();
+        assert_eq!(risk.equity_sol, 10.0);
+        assert_eq!(risk.risk_fraction, 0.005);
+        assert_eq!(risk.stop_distance_fraction, 0.15);
+        assert_eq!(risk.max_exposure_sol, 6.0);
+        assert_eq!(decoded.parts.strategy_cohort, Some(crate::behavior::TraderCohort::Unproven));
+    }
+
+    #[test]
     fn rejects_tampered_strategy_input_manifest_digest() {
         let raw = br#"{"schema_version":1,"mint":"11111111111111111111111111111111","generated_at_ms":10000,"components":{"token_snapshot":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"token_snapshot","data":null}}}"#;
         let mut manifested = with_valid_manifest(raw);
