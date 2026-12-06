@@ -3,7 +3,10 @@ import os
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from collector.live_order_preflight import (\n    LiveOrderPreflightError, check_dual_rpc_blockhash_expiry, parse_execution_order,\n)\n
+from collector.live_order_preflight import (
+    LiveOrderPreflightError, check_dual_rpc_blockhash_expiry, parse_execution_order,
+)
+
 
 class LiveOrderPreflightParserTests(unittest.TestCase):
     def payload(self):
