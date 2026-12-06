@@ -90,9 +90,7 @@ def parse_execution_order(
         JupiterTransactionGuardError, validate_jupiter_unsigned_transaction,
     )
     try:
-        transaction_integrity = validate_jupiter_unsigned_transaction(
-            tx_bytes, expected_taker=taker,
-        )
+        validate_jupiter_unsigned_transaction(tx_bytes, expected_taker=taker)
     except JupiterTransactionGuardError as exc:
         raise LiveOrderPreflightError(str(exc)) from None
     request_id = payload.get("requestId")
