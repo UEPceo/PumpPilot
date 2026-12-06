@@ -412,8 +412,11 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("no_matching_instruction", pool.connection.query)
         self.assertIn("r.decoder_version IS DISTINCT FROM $3", pool.connection.query)
         self.assertIn("r.received_at>=now()-interval '24 hours'", pool.connection.query)
-        self.assertIn("ORDER BY r.last_decode_attempt_at ASC NULLS FIRST,r.received_at DESC",
-                      pool.connection.query)
+        self.assertIn("row_number() OVER", pool.connection.query)
+        self.assertIn("PARTITION BY r.provider_id", pool.connection.query)
+        self.assertIn("provider_rank", pool.connection.query)
+        self.assertIn("make_interval", pool.connection.query)
+        self.assertIn("r.received_at>=now()-interval '24 hours'", pool.connection.query)
         self.assertIn("collector_decoded_event_sources", pool.connection.query)
         self.assertIn("cardinality($2::text[])", pool.connection.query)
         self.assertEqual(pool.connection.args[1], ["alpha", "beta"])
