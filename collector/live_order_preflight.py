@@ -252,6 +252,83 @@ async def simulate_dual_rpc(
     }
 
 
+async def _get_block_height(
+    session: aiohttp.ClientSession, *, url: str, bearer: str,
+) -> int:
+    headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
+    request = {
+        "jsonrpc": "2.0", "id": 1, "method": "getBlockHeight",
+        "params": [{"commitment": "confirmed"}],
+    }
+    async with session.post(url, json=request, headers=headers) as response:
+        if response.status == 429 or response.status >= 500:
+            raise LiveOrderPreflightError("block_height_provider_transient_http")
+        response.raise_for_status()
+        raw = await response.content.read(256_001)
+        if len(raw) > 256_000:
+            raise LiveOrderPreflightError("block_height_response_too_large")
+        payload = json.loads(raw)
+    if not isinstance(payload, dict) or payload.get("error"):
+        raise LiveOrderPreflightError("block_height_provider_rpc_error")
+    height = (payload.get("result"))
+    if isinstance(height, bool) or not isinstance(height, int) or height <= 0:
+        raise LiveOrderPreflightError("block_height_result_invalid")
+    return height
+
+
+async def check_dual_rpc_blockhash_expiry(
+    session: aiohttp.ClientSession, last_valid_block_height: int,
+) -> dict:
+    """Fail closed unless two independent RPCs agree the order blockhash is fresh.
+
+    This is a preflight freshness check only. A signer must repeat it immediately
+    before signing; this result must never be treated as a durable execution permit.
+    """
+    if (isinstance(last_valid_block_height, bool)
+            or not isinstance(last_valid_block_height, int)
+            or last_valid_block_height <= 0):
+        raise LiveOrderPreflightError("order_blockhash_expiry_missing_or_invalid")
+    try:
+        min_remaining = int(os.getenv("PUMPPILOT_MIN_BLOCK_HEIGHT_REMAINING", "5"))
+    except (TypeError, ValueError):
+        raise LiveOrderPreflightError("block_height_safety_margin_invalid") from None
+    if min_remaining < 1 or min_remaining > 32:
+        raise LiveOrderPreflightError("block_height_safety_margin_invalid")
+
+    configs = []
+    for suffix in ("A", "B"):
+        url = os.getenv(f"SOLANA_PROVIDER_{suffix}_HTTP", "").strip()
+        bearer = os.getenv(f"SOLANA_PROVIDER_{suffix}_BEARER_TOKEN", "").strip()
+        if not url.startswith("https://"):
+            raise LiveOrderPreflightError("two_https_solana_rpc_providers_required")
+        configs.append((url, bearer))
+    if configs[0][0] == configs[1][0]:
+        raise LiveOrderPreflightError("independent_solana_rpc_providers_required")
+
+    height_a, height_b = await asyncio.gather(
+        _get_block_height(session, url=configs[0][0], bearer=configs[0][1]),
+        _get_block_height(session, url=configs[1][0], bearer=configs[1][1]),
+    )
+    delta = abs(height_a - height_b)
+    if delta > 2:
+        raise LiveOrderPreflightError("block_height_provider_disagreement")
+    remaining = last_valid_block_height - max(height_a, height_b)
+    if remaining <= 0:
+        raise LiveOrderPreflightError("order_blockhash_expired")
+    if remaining < min_remaining:
+        raise LiveOrderPreflightError("order_blockhash_expiry_too_close")
+    return {
+        "checked": True,
+        "provider_a_block_height": height_a,
+        "provider_b_block_height": height_b,
+        "provider_delta": delta,
+        "last_valid_block_height": last_valid_block_height,
+        "remaining_blocks": remaining,
+        "minimum_remaining_blocks": min_remaining,
+        "signing_permitted": False,
+    }
+
+
 async def run_live_order_preflight(
     session: aiohttp.ClientSession, *, mint: str, amount_lamports: int, taker: str,
 ) -> dict:
@@ -272,11 +349,13 @@ async def run_live_order_preflight(
         amount=str(buy["out_amount"]),
     )
     simulation = await simulate_dual_rpc(session, buy["transaction"])
+    blockhash_expiry = await check_dual_rpc_blockhash_expiry(
+        session, buy["last_valid_block_height"],
+    )
     round_trip_return = (
         Decimal(sell["out_amount"]) / Decimal(amount_lamports) - Decimal(1)
     ) * Decimal(100)
     missing = [
-        "quote_blockhash_expiry_validation",
         "token_2022_transfer_fee_verification",
         "mint_decimals_and_token_program_verification",
         "instruction_program_and_account_allowlist",
@@ -319,6 +398,7 @@ async def run_live_order_preflight(
         },
         "round_trip_route_return_pct": str(round_trip_return),
         "simulation": simulation,
+        "blockhash_expiry": blockhash_expiry,
         "unsigned_transaction_assembled": True,
         "transaction_simulated": True,
         "signature_created": False, "network_broadcast": False,
