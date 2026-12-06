@@ -52,6 +52,17 @@ def parse_execution_order(
         raise LiveOrderPreflightError("order_payload_invalid")
     if payload.get("errorCode") or payload.get("error"):
         raise LiveOrderPreflightError("jupiter_order_rejected")
+    # Bind the assembled transaction to the exact request identity. A valid
+    # amount alone is insufficient: never accept a router response for another
+    # mint direction or wallet.
+    for field, expected, reason in (
+        ("inputMint", input_mint, "order_input_mint_mismatch"),
+        ("outputMint", output_mint, "order_output_mint_mismatch"),
+        ("taker", taker, "order_taker_mismatch"),
+    ):
+        actual = payload.get(field)
+        if not isinstance(actual, str) or actual != expected:
+            raise LiveOrderPreflightError(reason)
     if payload.get("inAmount") != str(amount):
         raise LiveOrderPreflightError("order_input_amount_mismatch")
     out_amount = payload.get("outAmount")
