@@ -2,7 +2,7 @@ name: PumpPilot Devnet real-swap operation battery
 
 on:
   push:
-    branches: [main, devnet/authorized-orca-operation-battery, fix/devnet-readonly-rpc-preflight]
+    branches: [main, devnet/authorized-orca-operation-battery, fix/devnet-readonly-rpc-preflight, fix/tatum-devnet-free-tier-account-info]
     paths:
       - '.github/workflows/devnet-orca-operation-battery.yml'
       - 'deployment/devnet-orca/**'
@@ -66,11 +66,14 @@ jobs:
             try {
               const genesis = await call(p, "getGenesisHash");
               if (genesis !== expected) throw new Error(`${p.name}_wrong_cluster_genesis`);
-              const balance = await call(p, "getBalance", [wallet]);
-              if (!Number.isSafeInteger(balance?.value) || !Number.isSafeInteger(balance?.context?.slot)) {
+              const balance = p.name === "provider_a_tatum"
+                ? await call(p, "getAccountInfo", [wallet, { encoding: "base64" }])
+                : await call(p, "getBalance", [wallet]);
+              const lamports = p.name === "provider_a_tatum" ? balance?.value?.lamports : balance?.value;
+              if (!Number.isSafeInteger(lamports) || !Number.isSafeInteger(balance?.context?.slot)) {
                 throw new Error(`${p.name}_balance_response_invalid`);
               }
-              return { provider: p.name, ok: true, slot: balance.context.slot, balance_lamports: balance.value };
+              return { provider: p.name, ok: true, slot: balance.context.slot, balance_lamports: lamports };
             } catch (error) {
               return { provider: p.name, ok: false, error: String(error?.message ?? "unknown_error") };
             }

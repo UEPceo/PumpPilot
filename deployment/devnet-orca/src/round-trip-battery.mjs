@@ -65,13 +65,13 @@ async function rpc(url, method, params = [], provider = "unknown") {
 
 async function walletSnapshot(rpcA, rpcB, wallet) {
   const [a, b] = await Promise.all([
-    // Omit the optional config object: Solana defaults to finalized, and Tatum rejects this second argument.
-    rpc(rpcA, "getBalance", [wallet], "provider_a"),
+    // Tatum Free blocks getBalance; getAccountInfo exposes the same lamports and finalized slot.
+    rpc(rpcA, "getAccountInfo", [wallet, { encoding: "base64" }], "provider_a"),
     rpc(rpcB, "getBalance", [wallet], "provider_b"),
   ]);
   const slotA = a?.context?.slot;
   const slotB = b?.context?.slot;
-  const balanceA = a?.value;
+  const balanceA = a?.value?.lamports;
   const balanceB = b?.value;
   if (!Number.isSafeInteger(slotA) || !Number.isSafeInteger(slotB) ||
       Math.abs(slotA - slotB) > 32 ||
