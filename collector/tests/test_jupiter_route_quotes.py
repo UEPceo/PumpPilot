@@ -151,6 +151,16 @@ class JupiterFetchIdentityTests(unittest.IsolatedAsyncioTestCase):
                 "100000000",
             )
             self.assertEqual(quote["out_amount"], "123456789")
+            legacy = dict(payload)
+            legacy.pop("inputMint")
+            legacy.pop("outputMint")
+            legacy_quote = await fetch_order_quote(
+                _FakeSession(legacy),
+                "So11111111111111111111111111111111111111112",
+                "TokenMint1111111111111111111111111111111111",
+                "100000000",
+            )
+            self.assertEqual(legacy_quote["out_amount"], "123456789")
             wrong = dict(payload)
             wrong["outputMint"] = "AnotherMint111111111111111111111111111111"
             with self.assertRaisesRegex(JupiterQuoteError, "mint_pair_mismatch"):
