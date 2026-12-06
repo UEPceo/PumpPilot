@@ -23,7 +23,13 @@ def _required_account_id() -> UUID:
 
 
 async def _enqueue_latest_authorized(pool: asyncpg.Pool, account_id: UUID) -> int:
-    """Queue only the newest decision per mint, and only if it is still an entry."""
+    """Queue only decisions explicitly bound to a verified PumpSwap execution route.
+
+    Jupiter-derived PAPER decisions must not be replayed through the separate
+    Pump/PumpSwap fixture: venue mismatch would invalidate the experiment.
+    Until the strategy decision persists this exact route-binding contract,
+    the worker fails closed and queues nothing.
+    """
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """WITH latest AS (
@@ -39,6 +45,9 @@ async def _enqueue_latest_authorized(pool: asyncpg.Pool, account_id: UUID) -> in
                    SELECT decision_id,account_id,mint
                    FROM latest
                    WHERE action IN ('EnterPaper','EnterPaperResearch')
+                     AND jsonb_typeof(reasons)='object'
+                     AND reasons->>'execution_venue'='pumpswap'
+                     AND reasons->>'execution_route_verified'='true'
                      AND created_at >= now()-interval '120 seconds'
                      AND created_at <= now()
                    ORDER BY created_at ASC
