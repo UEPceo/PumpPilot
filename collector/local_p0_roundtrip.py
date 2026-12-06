@@ -32,15 +32,19 @@ async def _require_recent_paper_entry(
         # Do not filter by action or age in SQL: a newer WATCH/Reject must revoke
         # any older entry decision for this account and mint.
         row = await conn.fetchrow(
-            """SELECT decision_id,action,score,reasons,created_at,
-                      (EXTRACT(EPOCH FROM (now()-created_at))*1000)::BIGINT AS age_ms
-               FROM paper_decisions
-               WHERE account_id=$1 AND mint=$2
-               ORDER BY created_at DESC,decision_id DESC LIMIT 1""",
+            """SELECT d.decision_id,d.action,d.score,d.reasons,d.created_at,
+                      (EXTRACT(EPOCH FROM (now()-d.created_at))*1000)::BIGINT AS age_ms,
+                      a.paused,a.entries_frozen
+               FROM paper_decisions d
+               JOIN paper_accounts a ON a.account_id=d.account_id
+               WHERE d.account_id=$1 AND d.mint=$2
+               ORDER BY d.created_at DESC,d.decision_id DESC LIMIT 1""",
             account_id, mint,
         )
     if row is None or row["action"] not in {"EnterPaper", "EnterPaperResearch"}:
         raise RuntimeError("localnet_execution_requires_fresh_persisted_paper_entry_decision")
+    if row["paused"] is not False or row["entries_frozen"] is not False:
+        raise RuntimeError("localnet_execution_paper_account_paused_or_frozen")
     age_ms = row["age_ms"]
     if age_ms is None or int(age_ms) < 0 or int(age_ms) > 120_000:
         raise RuntimeError("localnet_execution_requires_fresh_persisted_paper_entry_decision")
