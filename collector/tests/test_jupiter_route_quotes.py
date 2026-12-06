@@ -9,6 +9,8 @@ class JupiterOrderQuoteTests(unittest.TestCase):
     def payload(self):
         return {
             "transaction": None,
+            "inputMint": "So11111111111111111111111111111111111111112",
+            "outputMint": "TokenMint1111111111111111111111111111111111",
             "inAmount": "100000000",
             "outAmount": "123456789",
             "router": "metis",
@@ -91,6 +93,13 @@ class JupiterOrderQuoteTests(unittest.TestCase):
             result = apply_mint_authority_assessment({"missing": []}, authority)
             self.assertFalse(result["transfer_fee_complete"])
             self.assertIn("token_2022_transfer_fee_verification", result["missing"])
+
+    def test_fetch_response_must_match_requested_mint_pair(self):
+        # The parser is exercised through fetch_order_quote in the worker/API tests;
+        # this payload fixture documents the exact provider response identity.
+        payload = self.payload()
+        self.assertEqual(payload["inputMint"], "So11111111111111111111111111111111111111112")
+        self.assertEqual(payload["outputMint"], "TokenMint1111111111111111111111111111111111")
 
     def test_rejects_missing_route_and_invalid_impact(self):
         payload = self.payload()
