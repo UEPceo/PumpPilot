@@ -211,7 +211,8 @@ async function fetchAgreedAccountPair(rpcA, rpcB, accountAddress, errorCode) {
     const hashesEqual = Boolean(a?.value && b?.value &&
       rawAccountDigest(a.value) === rawAccountDigest(b.value));
     lastEvidence = `slots_${slotA}_${slotB}_delta_${delta}_hash_equal_${hashesEqual}`;
-    if (a?.value && b?.value && slotsValid && delta <= 2 && hashesEqual) {
+    // Finalized account bytes must match exactly; tolerate up to eight slots of provider lag.
+    if (a?.value && b?.value && slotsValid && delta <= 8 && hashesEqual) {
       return { a, b };
     }
     if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 500));
