@@ -44,14 +44,30 @@ class LocalExecutionJournalIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
 
             async def add_decision(mint, action, research_mode, age_sql):
+                observation_id = f"integration-{uuid4()}"
+                await conn.execute(
+                    f"""INSERT INTO paper_strategy_observations
+                           (observation_id,account_id,mint,action,score,research_mode,
+                            stages_passed,stages_total,reasons,evidence,engine_version,observed_at_ms,created_at)
+                         VALUES($1,$2,$3,$4,80,$5,7,7,'[]'::jsonb,'{{}}'::jsonb,
+                                'integration-test',
+                                (extract(epoch from now()-{age_sql})*1000)::bigint,
+                                now()-{age_sql})""",
+                    observation_id, account_id, mint, action, research_mode,
+                )
+                evidence = {
+                    "candidate_observation_id": observation_id,
+                    "strategy_route": {"venue": "pumpswap", "verified": True},
+                    "execution_route": {"venue": "pumpswap", "verified": True},
+                }
                 return await conn.fetchval(
                     f"""INSERT INTO paper_decisions
                            (account_id,mint,action,score,research_mode,stages_passed,
                             stages_total,reasons,evidence,engine_version,observed_at,created_at)
-                         VALUES($1,$2,$3,80,$4,7,7,'[]'::jsonb,'{{}}'::jsonb,
-                                'integration-test',now(),now()-{age_sql})
+                         VALUES($1,$2,$3,80,$4,7,7,'[]'::jsonb,$5::jsonb,
+                                'integration-test',now()-{age_sql},now()-{age_sql})
                          RETURNING decision_id""",
-                    account_id, mint, action, research_mode,
+                    account_id, mint, action, research_mode, json.dumps(evidence),
                 )
 
             revoked_mint = "LocalnetRevokedMint1111111111111111111111111"
@@ -88,6 +104,7 @@ class LocalExecutionJournalIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     "DELETE FROM live_execution_controls WHERE account_id=$1", account_id,
                 )
                 await conn.execute("DELETE FROM paper_decisions WHERE account_id=$1", account_id)
+                await conn.execute("DELETE FROM paper_strategy_observations WHERE account_id=$1", account_id)
                 await conn.execute("DELETE FROM paper_accounts WHERE account_id=$1", account_id)
 
     async def test_reservation_is_idempotent_and_intent_bound(self):

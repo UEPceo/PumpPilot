@@ -23,24 +23,47 @@ def _required_account_id() -> UUID:
 
 
 async def _enqueue_latest_authorized(pool: asyncpg.Pool, account_id: UUID) -> int:
-    """Queue only the newest decision per mint, and only if it is still an entry."""
+    """Queue only decisions explicitly bound to a verified PumpSwap execution route.
+
+    Jupiter-derived PAPER decisions must not be replayed through the separate
+    Pump/PumpSwap fixture: venue mismatch would invalidate the experiment.
+    Until the strategy decision persists this exact route-binding contract,
+    the worker fails closed and queues nothing.
+    """
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            """WITH latest AS (
-                   SELECT DISTINCT ON (d.mint)
-                          d.decision_id,d.account_id,d.mint,d.action,d.created_at
-                   FROM paper_decisions d
+            """WITH latest_observation AS (
+                   SELECT DISTINCT ON (o.mint)
+                          o.account_id,o.mint,o.observation_id,o.action,o.observed_at_ms
+                   FROM paper_strategy_observations o
+                   WHERE o.account_id=$1
+                   ORDER BY o.mint,o.observed_at_ms DESC,o.created_at DESC,o.observation_id DESC
+               ),
+               latest AS (
+                   SELECT d.decision_id,d.account_id,d.mint,d.action,d.created_at,d.evidence,
+                          o.observed_at_ms
+                   FROM latest_observation o
+                   JOIN paper_decisions d
+                     ON d.account_id=o.account_id AND d.mint=o.mint
+                    AND d.evidence->>'candidate_observation_id'=o.observation_id
+                    AND d.action=o.action
                    JOIN paper_accounts a ON a.account_id=d.account_id
                    WHERE d.account_id=$1
                      AND a.paused=FALSE AND a.entries_frozen=FALSE
-                   ORDER BY d.mint,d.created_at DESC,d.decision_id DESC
+                     AND o.action IN ('EnterPaper','EnterPaperResearch')
                ),
                eligible AS (
                    SELECT decision_id,account_id,mint
                    FROM latest
-                   WHERE action IN ('EnterPaper','EnterPaperResearch')
+                   WHERE jsonb_typeof(evidence)='object'
+                     AND evidence->'execution_route'->>'venue'='pumpswap'
+                     AND evidence->'execution_route'->>'verified'='true'
+                     AND evidence->'strategy_route'->>'venue'='pumpswap'
+                     AND evidence->'strategy_route'->>'verified'='true'
                      AND created_at >= now()-interval '120 seconds'
                      AND created_at <= now()
+                     AND to_timestamp(observed_at_ms / 1000.0) >= now()-interval '120 seconds'
+                     AND to_timestamp(observed_at_ms / 1000.0) <= now()
                    ORDER BY created_at ASC
                    LIMIT 5
                )
@@ -60,12 +83,41 @@ async def _claim_one(pool: asyncpg.Pool, account_id: UUID) -> asyncpg.Record | N
     async with pool.acquire() as conn:
         async with conn.transaction():
             return await conn.fetchrow(
-                """WITH next_job AS (
-                       SELECT job_id
-                       FROM paper_localnet_worker_jobs
-                       WHERE status='queued' AND account_id=$1
-                       ORDER BY created_at,job_id
-                       FOR UPDATE SKIP LOCKED
+                """WITH latest_observation AS (
+                       SELECT DISTINCT ON (o.mint)
+                              o.account_id,o.mint,o.observation_id,o.action,o.observed_at_ms
+                       FROM paper_strategy_observations o
+                       WHERE o.account_id=$1
+                       ORDER BY o.mint,o.observed_at_ms DESC,o.created_at DESC,o.observation_id DESC
+                   ),
+                   latest_entry AS (
+                       SELECT d.decision_id,d.account_id,d.mint,d.action,d.created_at,d.evidence,
+                              o.observed_at_ms
+                       FROM latest_observation o
+                       JOIN paper_decisions d
+                         ON d.account_id=o.account_id AND d.mint=o.mint
+                        AND d.evidence->>'candidate_observation_id'=o.observation_id
+                        AND d.action=o.action
+                       JOIN paper_accounts a ON a.account_id=d.account_id
+                       WHERE a.paused=FALSE AND a.entries_frozen=FALSE
+                         AND o.action IN ('EnterPaper','EnterPaperResearch')
+                   ),
+                   next_job AS (
+                       SELECT j.job_id
+                       FROM paper_localnet_worker_jobs j
+                       JOIN latest_entry d ON d.decision_id=j.decision_id
+                       WHERE j.status='queued' AND j.account_id=$1
+                         AND d.created_at >= now()-interval '120 seconds'
+                         AND d.created_at <= now()
+                         AND to_timestamp(d.observed_at_ms / 1000.0) >= now()-interval '120 seconds'
+                         AND to_timestamp(d.observed_at_ms / 1000.0) <= now()
+                         AND jsonb_typeof(d.evidence)='object'
+                         AND d.evidence->'execution_route'->>'venue'='pumpswap'
+                         AND d.evidence->'execution_route'->>'verified'='true'
+                         AND d.evidence->'strategy_route'->>'venue'='pumpswap'
+                         AND d.evidence->'strategy_route'->>'verified'='true'
+                       ORDER BY j.created_at,j.job_id
+                       FOR UPDATE OF j SKIP LOCKED
                        LIMIT 1
                    )
                    UPDATE paper_localnet_worker_jobs j
