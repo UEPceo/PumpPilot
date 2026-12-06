@@ -909,6 +909,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(payload["entry_authorization_supported"])
         finally:
             async with self.pool.acquire() as conn:
+                await conn.execute("DELETE FROM live_execution_controls WHERE account_id=$1", account_id)
                 await conn.execute("DELETE FROM paper_accounts WHERE account_id=$1", account_id)
 
 if __name__ == "__main__":
