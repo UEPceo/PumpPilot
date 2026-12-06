@@ -416,9 +416,9 @@ impl AdaptiveNetEdgeRuntime {
             .or_insert_with(AdaptiveController::default).evaluate(observation)
     }
 
-    /// Enrich market deterioration with the selected setup's reconciled closed-trade
-    /// expectancy before evaluating the per-position controller. Shadow outcomes and
-    /// quote-only observations never enter this learner; refresh_learner_history does.
+    /// Enrich market deterioration with reconciled closed-trade expectancy pooled across
+    /// the current regime. Position snapshots do not yet retain the entry pattern bucket.
+    /// Shadow outcomes and quote-only observations never enter this learner.
     pub fn evaluate_position_market_with_edge(
         &mut self,
         position_id: &str,
