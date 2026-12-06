@@ -113,13 +113,12 @@ async def _run_job(pool: asyncpg.Pool, job: asyncpg.Record) -> None:
         )
         return
     stdout_text = stdout.decode("utf-8", errors="replace")[-8000:]
-    stderr_text = stderr.decode("utf-8", errors="replace")[-2000:]
     if process.returncode != 0:
-        # A failed or ambiguous attempt is terminal. Never auto-rebroadcast a
-        # partially completed localnet BUY/SELL after a process restart.
+        # Do not persist raw process output: provider URLs may contain API keys.
+        # A failed or ambiguous attempt is terminal; never auto-rebroadcast it.
         await _finish(
             pool, job["job_id"], succeeded=False,
-            error=f"localnet_runner_exit_{process.returncode}:{stderr_text or stdout_text}",
+            error=f"localnet_runner_exit_{process.returncode}:stdout_bytes={len(stdout)}:stderr_bytes={len(stderr)}",
         )
         return
     try:
