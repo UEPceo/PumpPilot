@@ -125,6 +125,9 @@ class _FakeResponse:
     async def __aexit__(self, *_args):
         return False
 
+    def raise_for_status(self):
+        return None
+
     async def json(self):
         return self.payload
 
