@@ -73,10 +73,27 @@ async def _claim_one(pool: asyncpg.Pool, account_id: UUID) -> asyncpg.Record | N
             return await conn.fetchrow(
                 """WITH next_job AS (
                        SELECT job_id
-                       FROM paper_localnet_worker_jobs
-                       WHERE status='queued' AND account_id=$1
-                       ORDER BY created_at,job_id
-                       FOR UPDATE SKIP LOCKED
+                       FROM paper_localnet_worker_jobs j
+                       JOIN paper_decisions d ON d.decision_id=j.decision_id
+                       JOIN paper_accounts a ON a.account_id=j.account_id
+                       WHERE j.status='queued' AND j.account_id=$1
+                         AND a.paused=FALSE AND a.entries_frozen=FALSE
+                         AND d.action IN ('EnterPaper','EnterPaperResearch')
+                         AND d.created_at >= now()-interval '120 seconds'
+                         AND d.created_at <= now()
+                         AND jsonb_typeof(d.evidence)='object'
+                         AND d.evidence->'execution_route'->>'venue'='pumpswap'
+                         AND d.evidence->'execution_route'->>'verified'='true'
+                         AND d.evidence->'strategy_route'->>'venue'='pumpswap'
+                         AND d.evidence->'strategy_route'->>'verified'='true'
+                         AND NOT EXISTS (
+                           SELECT 1 FROM paper_decisions newer
+                           WHERE newer.account_id=d.account_id AND newer.mint=d.mint
+                             AND (newer.created_at,newer.decision_id) >
+                                 (d.created_at,d.decision_id)
+                         )
+                       ORDER BY j.created_at,j.job_id
+                       FOR UPDATE OF j SKIP LOCKED
                        LIMIT 1
                    )
                    UPDATE paper_localnet_worker_jobs j
