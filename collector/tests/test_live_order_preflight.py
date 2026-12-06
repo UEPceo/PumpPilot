@@ -72,6 +72,32 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
         self.assertEqual(parsed["route_labels"], ["PumpSwap"])
         self.assertTrue(parsed["transaction_bytes"])
 
+    def test_rejects_malformed_serialized_transaction(self):
+        payload = self.payload()
+        payload["transaction"] = base64.b64encode(b"not-a-solana-transaction").decode()
+        with self.assertRaisesRegex(LiveOrderPreflightError, "jupiter_transaction_decode_failed"):
+            self.parse(payload)
+
+    def test_rejects_transaction_for_different_fee_payer(self):
+        payload = self.payload()
+        payload["transaction"] = _unsigned_jupiter_transaction(payer=Pubkey.new_unique())
+        with self.assertRaisesRegex(LiveOrderPreflightError, "jupiter_fee_payer_mismatch"):
+            self.parse(payload)
+
+    def test_rejects_transaction_with_existing_signature(self):
+        payload = self.payload()
+        payload["transaction"] = _unsigned_jupiter_transaction(
+            signature=Signature.from_bytes(bytes([1]) * 64)
+        )
+        with self.assertRaisesRegex(LiveOrderPreflightError, "jupiter_transaction_must_be_unsigned"):
+            self.parse(payload)
+
+    def test_rejects_transaction_with_multiple_required_signers(self):
+        payload = self.payload()
+        payload["transaction"] = _unsigned_jupiter_transaction(extra_signer=Pubkey.new_unique())
+        with self.assertRaisesRegex(LiveOrderPreflightError, "jupiter_signer_count_invalid"):
+            self.parse(payload)
+
     def test_rejects_input_mint_mismatch(self):
         payload = self.payload()
         payload["inputMint"] = "UnexpectedInputMint"
