@@ -1042,7 +1042,7 @@ fn persist_and_apply_market_directives(
             // explicit pooled setup bucket 0 rather than guessing its entry pattern.
             runtime.evaluate_position_indicators(&position_id, &observation, &candles, setup_key)
         } else {
-            runtime.evaluate_position_market(&position_id, &observation)
+            runtime.evaluate_position_market_with_edge(&position_id, &observation, setup_key)
         };
         // Persist the updated hysteresis counter before persisting/applying any resulting directive.
         runtime.persist_position_controller_state(client, account_id, &position_id, now_ms())
@@ -1072,8 +1072,9 @@ fn persist_and_apply_market_directives(
         }
         book.apply_adaptive_decision_for_position(&position_id, &decision).map_err(str::to_string)?;
 
-        // ExitReview is an explicit full-close intent. Persist the close only when an
-        // exact-quantity, fresh, fee-complete and transaction-simulated sell quote exists.
+        // ExitReview is an explicit full-close intent. Persist a model-only PAPER close
+        // only when an exact-quantity, fresh, fee-complete conservative sell quote exists.
+        // This is not a transaction simulation or an on-chain fill.
         let review_position = book.position(&position_id).cloned();
         if let Some(position) = review_position.filter(|position| position.exit_review_required && !position.closed) {
             match execute_review_exit_if_ready(client, account_id, book, &position, &decision.reasons) {
@@ -1082,7 +1083,7 @@ fn persist_and_apply_market_directives(
                     eprintln!("paper_runtime_review_exit_reconciled position_id={}", position_id);
                 }
                 Ok(false) => {
-                    eprintln!("paper_runtime_review_exit_waiting_for_execution_ready_sell position_id={}", position_id);
+                    eprintln!("paper_runtime_review_exit_waiting_for_fresh_exact_quantity_sell_quote position_id={}", position_id);
                 }
                 Err(error) => {
                     let _ = client.freeze_account(account_id, "paper_runtime_review_exit_persistence_failed");
