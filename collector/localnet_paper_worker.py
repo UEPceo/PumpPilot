@@ -45,7 +45,7 @@ async def _enqueue_latest_authorized(pool: asyncpg.Pool, account_id: UUID) -> in
                SELECT decision_id,account_id,mint,
                       'p0-' || replace(decision_id::text,'-','')
                FROM eligible
-               ON CONFLICT (decision_id) DO NOTHING
+               ON CONFLICT DO NOTHING
                RETURNING job_id""",
             account_id,
         )
@@ -97,12 +97,19 @@ async def _run_job(pool: asyncpg.Pool, job: asyncpg.Record) -> None:
         "--decision-id", str(job["decision_id"]),
         "--round-trip-id", job["round_trip_id"],
     ]
-    process = await asyncio.create_subprocess_exec(
-        *command,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    stdout, stderr = await process.communicate()
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await process.communicate()
+    except Exception as error:
+        await _finish(
+            pool, job["job_id"], succeeded=False,
+            error=f"localnet_runner_start_or_wait_failed:{type(error).__name__}",
+        )
+        return
     stdout_text = stdout.decode("utf-8", errors="replace")[-8000:]
     stderr_text = stderr.decode("utf-8", errors="replace")[-2000:]
     if process.returncode != 0:
