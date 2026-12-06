@@ -204,6 +204,20 @@ class LocalP0FixtureTests(unittest.TestCase):
                 _FakePool([newer_watch, older_entry]), account_id, "A" * 32,
             ))
 
+    def test_localnet_entry_is_blocked_when_paper_account_is_paused_or_frozen(self):
+        from datetime import datetime, timezone
+        from uuid import uuid4
+        account_id = uuid4()
+        decision = {
+            "decision_id": uuid4(), "action": "EnterPaper",
+            "score": 90, "reasons": ["entry"], "created_at": datetime.now(timezone.utc),
+            "age_ms": 0, "paused": True, "entries_frozen": False,
+        }
+        with self.assertRaisesRegex(RuntimeError, "account_paused_or_frozen"):
+            asyncio.run(_require_recent_paper_entry(
+                _FakePool([decision]), account_id, "A" * 32, decision["decision_id"],
+            ))
+
     def test_localnet_rejects_a_superseded_decision_id(self):
         from datetime import datetime, timezone
         from uuid import uuid4
