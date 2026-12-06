@@ -36,11 +36,24 @@ class JupiterOrderQuoteTests(unittest.TestCase):
         self.assertEqual(quote["rent_fee_lamports"], 2039280)
         self.assertFalse(quote["gasless"])
 
-    def test_rejects_transaction_or_input_mismatch(self):
+    def test_rejects_transaction_without_taker_and_invalid_transaction_with_taker(self):
         payload = self.payload()
-        payload["transaction"] = "base64-unsigned-transaction"
+        payload["transaction"] = "bm90LWJhc2U2NA=="
         with self.assertRaisesRegex(JupiterQuoteError, "unexpected_transaction_without_taker"):
             parse_order_quote(payload, "100000000")
+        payload["requestId"] = "request-123"
+        payload["transaction"] = "not-base64!"
+        with self.assertRaisesRegex(JupiterQuoteError, "order_transaction_invalid_base64"):
+            parse_order_quote(payload, "100000000", require_transaction=True)
+        payload["transaction"] = "AQID"
+        quote = parse_order_quote(payload, "100000000", require_transaction=True)
+        self.assertEqual(len(quote["transaction_sha256"]), 64)
+        self.assertTrue(quote["request_id_present"])
+        payload["transaction"] = ""
+        payload["errorCode"] = 1
+        unbuildable = parse_order_quote(payload, "100000000", require_transaction=True)
+        self.assertIsNone(unbuildable["transaction_sha256"])
+        self.assertEqual(unbuildable["transaction_build_error_code"], 1)
         payload = self.payload()
         with self.assertRaisesRegex(JupiterQuoteError, "quote_input_amount_mismatch"):
             parse_order_quote(payload, "200000000")
@@ -135,12 +148,30 @@ class _FakeResponse:
 class _FakeSession:
     def __init__(self, payload):
         self.payload = payload
+        self.last_url = None
 
-    def get(self, *_args, **_kwargs):
+    def get(self, url, **_kwargs):
+        self.last_url = url
         return _FakeResponse(self.payload)
 
 
 class JupiterFetchIdentityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fetch_order_quote_adds_taker_and_requires_assembled_transaction(self):
+        payload = JupiterOrderQuoteTests().payload()
+        payload["transaction"] = "AQID"
+        payload["requestId"] = "request-123"
+        fake = _FakeSession(payload)
+        with patch("collector.jupiter_route_quotes.asyncio.sleep", new=AsyncMock()):
+            quote = await fetch_order_quote(
+                fake,
+                "So11111111111111111111111111111111111111112",
+                "TokenMint1111111111111111111111111111111111",
+                "100000000",
+                taker="11111111111111111111111111111111",
+            )
+        self.assertTrue(quote["transaction_sha256"])
+        self.assertIn("taker=11111111111111111111111111111111", fake.last_url)
+
     async def test_fetch_order_quote_rejects_response_for_another_mint_pair(self):
         payload = JupiterOrderQuoteTests().payload()
         with patch("collector.jupiter_route_quotes.asyncio.sleep", new=AsyncMock()):
