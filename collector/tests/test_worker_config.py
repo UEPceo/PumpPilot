@@ -122,7 +122,10 @@ class ProviderConfigTests(unittest.TestCase):
 class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         from collector.rpc_rate_limit import _PROVIDER_RATE_STATES
+        import collector.worker as worker
         _PROVIDER_RATE_STATES.clear()
+        worker._SIGNATURE_HYDRATION_TASKS.clear()
+        worker._SIGNATURE_HYDRATION_CACHE.clear()
 
     async def test_retries_rate_limit_then_returns_transaction(self):
         provider = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
@@ -188,6 +191,23 @@ class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
             session, primary, {"alpha": primary, "beta": peer}, "signature",
         )
         self.assertEqual([source.provider_id for source, _ in results], ["alpha", "beta"])
+        self.assertEqual(len(session.requests), 2)
+
+    async def test_complete_dual_provider_hydration_is_reused_for_duplicate_wss_notifications(self):
+        primary = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
+        peer = Provider("beta", "wss://beta.example/ws", "https://beta.example/rpc")
+        session = FakeSession([
+            FakeResponse(200, {"result": {"slot": 789, "meta": {"err": None}}}),
+            FakeResponse(200, {"result": {"slot": 789, "meta": {"err": None}}}),
+        ])
+        first = await fetch_transactions_from_providers(
+            session, primary, {"alpha": primary, "beta": peer}, "duplicate-signature",
+        )
+        second = await fetch_transactions_from_providers(
+            session, peer, {"alpha": primary, "beta": peer}, "duplicate-signature",
+        )
+        self.assertEqual(len(first), 2)
+        self.assertEqual([source.provider_id for source, _ in second], ["alpha", "beta"])
         self.assertEqual(len(session.requests), 2)
 
     def test_decoded_event_fingerprint_detects_provider_account_disagreement(self):
