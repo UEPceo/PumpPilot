@@ -116,6 +116,7 @@ async def recover_account_snapshot(pool, account_id: UUID) -> dict[str, Any]:
             account = await conn.fetchrow(
                 """SELECT account_id,account_mode,label,paused,entries_frozen,created_at,
                           starting_capital_sol::text,reserve_fraction::text,
+                          risk_fraction::text,stop_distance_fraction::text,
                           max_single_position_fraction::text,
                           max_aggregate_exposure_fraction::text,max_open_positions,
                           max_positions_per_mint
@@ -193,6 +194,8 @@ async def recover_account_snapshot(pool, account_id: UUID) -> dict[str, Any]:
             "created_at": account["created_at"].isoformat(),
             "starting_capital_sol": str(starting_capital),
             "reserve_fraction": str(account["reserve_fraction"]),
+            "risk_fraction": str(account["risk_fraction"]),
+            "stop_distance_fraction": str(account["stop_distance_fraction"]),
             "max_single_position_fraction": str(account["max_single_position_fraction"]),
             "max_aggregate_exposure_fraction": str(account["max_aggregate_exposure_fraction"]),
             "max_open_positions": int(account["max_open_positions"]),
@@ -205,6 +208,10 @@ async def recover_account_snapshot(pool, account_id: UUID) -> dict[str, Any]:
             "reserve_amount_sol": str(reserve_amount),
             "estimated_available_capital_sol": str(max(ZERO, equity_realized_only - open_exposure - reserve_amount)),
             "daily_realized_pnl_24h_sol": str(_decimal(daily_realized_pnl or "0", "daily_realized_pnl")),
+            "risk_fraction": str(account["risk_fraction"]),
+            "stop_distance_fraction": str(account["stop_distance_fraction"]),
+            "max_single_position_fraction": str(account["max_single_position_fraction"]),
+            "max_aggregate_exposure_fraction": str(account["max_aggregate_exposure_fraction"]),
             "consecutive_losing_closed_positions": consecutive_losses,
             "open_position_count": sum(item["status"] == "open" for item in recovered),
             "mark_to_market_available": False,
