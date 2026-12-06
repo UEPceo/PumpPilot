@@ -128,7 +128,7 @@ class _FakeResponse:
     def raise_for_status(self):
         return None
 
-    async def json(self):
+    async def json(self, **_kwargs):
         return self.payload
 
 
