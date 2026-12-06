@@ -16,25 +16,37 @@ function requiredEnv(name) {
   return value;
 }
 
-async function rpc(url, method, params = []) {
-  const response = await fetch(url, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!response.ok) throw new Error(`devnet_preflight_rpc_http_${response.status}`);
-  const payload = await response.json();
-  if (payload.error || !("result" in payload)) {
-    throw new Error(`devnet_preflight_${method}_failed`);
+async function rpc(url, method, params = [], provider = "unknown") {
+  let lastStatus = 0;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (response.ok) {
+      const payload = await response.json();
+      if (payload.error || !("result" in payload)) {
+        throw new Error(`devnet_preflight_${provider}_${method}_failed`);
+      }
+      return payload.result;
+    }
+    lastStatus = response.status;
+    if (![429, 500, 502, 503, 504].includes(response.status) || attempt === 4) break;
+    const retryAfter = Number(response.headers.get("retry-after"));
+    const delayMs = Number.isFinite(retryAfter) && retryAfter > 0
+      ? Math.min(20_000, retryAfter * 1000)
+      : Math.min(16_000, 1_000 * (2 ** attempt));
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
   }
-  return payload.result;
+  throw new Error(`devnet_preflight_${provider}_rpc_http_${lastStatus}_retries_exhausted`);
 }
 
 async function walletSnapshot(rpcA, rpcB, wallet) {
   const [a, b] = await Promise.all([
-    rpc(rpcA, "getBalance", [wallet, { commitment: "confirmed" }]),
-    rpc(rpcB, "getBalance", [wallet, { commitment: "confirmed" }]),
+    rpc(rpcA, "getBalance", [wallet, { commitment: "confirmed" }], "provider_a"),
+    rpc(rpcB, "getBalance", [wallet, { commitment: "confirmed" }], "provider_b"),
   ]);
   const slotA = a?.context?.slot;
   const slotB = b?.context?.slot;
@@ -118,8 +130,8 @@ async function main() {
   }
 
   const [genesisA, genesisB] = await Promise.all([
-    rpc(rpcA, "getGenesisHash"),
-    rpc(rpcB, "getGenesisHash"),
+    rpc(rpcA, "getGenesisHash", [], "provider_a"),
+    rpc(rpcB, "getGenesisHash", [], "provider_b"),
   ]);
   if (genesisA !== DEVNET_GENESIS || genesisB !== DEVNET_GENESIS) {
     throw new Error("devnet_battery_genesis_hash_mismatch");
