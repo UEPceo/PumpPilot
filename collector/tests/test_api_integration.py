@@ -874,6 +874,43 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             for edge in graph["edges"]
         ))
 
+    async def test_strategy_input_exposes_reconciled_account_risk_and_unproven_bootstrap_cohort(self):
+        account_id = await self.pool.fetchval(
+            """INSERT INTO paper_accounts(account_mode,label)
+               VALUES('research','strategy-input-cohort-test') RETURNING account_id"""
+        )
+        path = f"/internal/v1/market/{MINT}/strategy-input-evidence"
+        timestamp = str(int(time.time()))
+        nonce = secrets.token_urlsafe(24)
+        signature = internal_request_signature(
+            self.internal_secret, timestamp, nonce, "GET", path, b"",
+        )
+        try:
+            response = await self.client.get(
+                path, params={"account_id": str(account_id)},
+                headers={
+                    "X-PumpPilot-Timestamp": timestamp,
+                    "X-PumpPilot-Nonce": nonce,
+                    "X-PumpPilot-Signature": signature,
+                },
+            )
+            self.assertEqual(response.status, 200)
+            payload = await response.json()
+            components = payload["components"]
+            account_risk = components["account_risk_snapshot"]
+            self.assertEqual(account_risk["status"], "available")
+            self.assertEqual(account_risk["data"]["risk_fraction"], "0.005")
+            self.assertEqual(account_risk["data"]["stop_distance_fraction"], "0.15")
+            self.assertGreater(float(account_risk["data"]["equity_sol"]), 0)
+            cohort = components["strategy_cohort"]
+            self.assertEqual(cohort["status"], "available")
+            self.assertEqual(cohort["data"]["cohort"], "unproven")
+            self.assertEqual(cohort["data"]["closed_trades"], 0)
+            self.assertFalse(payload["entry_authorization_supported"])
+        finally:
+            async with self.pool.acquire() as conn:
+                await conn.execute("DELETE FROM paper_accounts WHERE account_id=$1", account_id)
+
 if __name__ == "__main__":
     unittest.main()
 
