@@ -108,7 +108,7 @@ class ProviderConfigTests(unittest.TestCase):
 
 class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        from collector.worker import _PROVIDER_RATE_STATES
+        from collector.rpc_rate_limit import _PROVIDER_RATE_STATES
         _PROVIDER_RATE_STATES.clear()
 
     async def test_retries_rate_limit_then_returns_transaction(self):
@@ -125,21 +125,21 @@ class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_429_sets_shared_provider_cooldown(self):
-        from collector.worker import _PROVIDER_RATE_STATES, _record_provider_rate_limit
+        from collector.rpc_rate_limit import _PROVIDER_RATE_STATES, record_provider_rate_limit
         provider_id = "rate-gate-test"
         _PROVIDER_RATE_STATES.pop(provider_id, None)
-        delay = _record_provider_rate_limit(provider_id, "45")
+        delay = record_provider_rate_limit(provider_id, "45")
         state = _PROVIDER_RATE_STATES[provider_id]
         self.assertEqual(delay, 45.0)
         self.assertGreater(state.cooldown_until, asyncio.get_running_loop().time())
         _PROVIDER_RATE_STATES.pop(provider_id, None)
 
     async def test_provider_gate_spaces_requests(self):
-        from collector.worker import _PROVIDER_RATE_STATES, _wait_for_provider_slot
+        from collector.rpc_rate_limit import _PROVIDER_RATE_STATES, wait_for_provider_slot
         provider_id = "spacing-test"
         _PROVIDER_RATE_STATES.pop(provider_id, None)
-        with patch("collector.worker.RPC_MIN_INTERVAL_SECONDS", 0.5):
-            await _wait_for_provider_slot(provider_id)
+        with patch.dict("os.environ", {"COLLECTOR_RPC_MIN_INTERVAL_SECONDS": "0.5"}):
+            await wait_for_provider_slot(provider_id)
             state = _PROVIDER_RATE_STATES[provider_id]
             self.assertGreater(state.next_request_at, asyncio.get_running_loop().time())
         _PROVIDER_RATE_STATES.pop(provider_id, None)
