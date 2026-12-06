@@ -89,9 +89,15 @@ def parse_execution_order(
     from .live_jupiter_transaction_guard import (
         JupiterTransactionGuardError, validate_jupiter_unsigned_transaction,
     )
+    raw_allowlist = os.getenv("PUMPPILOT_LIVE_ALLOWED_PROGRAM_IDS", "").strip()
+    allowed_program_ids = {
+        item.strip() for item in raw_allowlist.split(",") if item.strip()
+    }
+    if not allowed_program_ids:
+        raise LiveOrderPreflightError("jupiter_program_allowlist_missing")
     try:
         transaction_integrity = validate_jupiter_unsigned_transaction(
-            tx_bytes, expected_taker=taker,
+            tx_bytes, expected_taker=taker, allowed_program_ids=allowed_program_ids,
         )
     except JupiterTransactionGuardError as exc:
         raise LiveOrderPreflightError(str(exc)) from None
@@ -368,7 +374,6 @@ async def run_live_order_preflight(
     missing = [
         "token_2022_transfer_fee_verification",
         "mint_decimals_and_token_program_verification",
-        "instruction_program_and_account_allowlist",
         "complete_stressed_round_trip_cost_model",
         "fresh_sell_transaction_and_simulation_at_exit",
         "turnkey_signer_transaction_signing",
