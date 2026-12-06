@@ -82,6 +82,7 @@ def validate_orca_swap_v2_transaction(
     expected_token_vault_b: str,
     expected_tick_arrays: list[str] | tuple[str, str, str],
     expected_oracle: str,
+    expected_recent_blockhash: str,
 ) -> dict[str, Any]:
     """Validate a compiled transaction before Devnet Turnkey signing.
 
@@ -131,6 +132,13 @@ def validate_orca_swap_v2_transaction(
         raise ValueError("orca_expected_mints_must_differ")
 
     message = transaction.message
+    from solders.hash import Hash
+    try:
+        expected_hash = Hash.from_string(expected_recent_blockhash)
+    except Exception:
+        raise ValueError("orca_expected_recent_blockhash_invalid") from None
+    if message.recent_blockhash != expected_hash:
+        raise ValueError("orca_recent_blockhash_binding_mismatch")
     header = message.header
     account_keys = [str(key) for key in message.account_keys]
     if not account_keys or account_keys[0] != expected_wallet:
