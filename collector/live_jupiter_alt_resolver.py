@@ -9,6 +9,7 @@ import asyncio
 import base64
 import json
 import os
+import hashlib
 
 import aiohttp
 
@@ -127,7 +128,7 @@ async def resolve_jupiter_lookup_tables(
             "provider_b_slot": b["slot"],
             "slot_delta": abs(a["slot"] - b["slot"]),
             "address_count": len(addresses),
-            "account_sha256": __import__("hashlib").sha256(a["data"]).hexdigest(),
+            "account_sha256": hashlib.sha256(a["data"]).hexdigest(),
             "dual_provider_agreement": True,
         })
     return resolved, evidence
