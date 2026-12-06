@@ -8,6 +8,8 @@ the StrategyInput component therefore stays partial and cannot authorize entries
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 import logging
 import os
@@ -95,10 +97,26 @@ def _route_labels(route_plan) -> list[str]:
     return labels
 
 
-def parse_order_quote(payload: dict, expected_input: str) -> dict:
+def parse_order_quote(payload: dict, expected_input: str, *, require_transaction: bool = False) -> dict:
     if not isinstance(payload, dict):
         raise JupiterQuoteError("quote_payload_invalid")
-    if payload.get("transaction") is not None:
+    transaction_sha256 = None
+    request_id = payload.get("requestId")
+    transaction = payload.get("transaction")
+    if require_transaction:
+        if not isinstance(request_id, str) or not request_id.strip():
+            raise JupiterQuoteError("order_request_id_missing")
+        if not isinstance(transaction, str) or not transaction:
+            raise JupiterQuoteError("order_transaction_missing")
+        try:
+            raw_transaction = base64.b64decode(transaction, validate=True)
+        except (ValueError, TypeError):
+            raise JupiterQuoteError("order_transaction_invalid_base64") from None
+        # Solana transactions are single-packet messages; reject oversized or empty payloads.
+        if not raw_transaction or len(raw_transaction) > 1232:
+            raise JupiterQuoteError("order_transaction_size_invalid")
+        transaction_sha256 = hashlib.sha256(raw_transaction).hexdigest()
+    elif transaction is not None:
         raise JupiterQuoteError("unexpected_transaction_without_taker")
     in_amount = payload.get("inAmount")
     out_amount = payload.get("outAmount")
@@ -128,15 +146,25 @@ def parse_order_quote(payload: dict, expected_input: str) -> dict:
         "signature_fee_payer": payload.get("signatureFeePayer"),
         "priority_fee_payer": payload.get("prioritizationFeePayer"),
         "rent_fee_payer": payload.get("rentFeePayer"),
+        "transaction_sha256": transaction_sha256,
+        "request_id_present": bool(request_id),
     }
 
 
 async def fetch_order_quote(session: aiohttp.ClientSession, input_mint: str,
                             output_mint: str, amount: str, *,
+                            taker: str | None = None,
                             throttle_after: bool = True) -> dict:
     if not amount.isdigit() or int(amount) <= 0:
         raise JupiterQuoteError("quote_amount_invalid")
     params = {"inputMint": input_mint, "outputMint": output_mint, "amount": amount}
+    if taker:
+        if not 32 <= len(taker) <= 44 or any(
+            char not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+            for char in taker
+        ):
+            raise JupiterQuoteError("paper_taker_public_key_invalid")
+        params["taker"] = taker
     headers = {}
     api_key = os.getenv("JUPITER_API_KEY", "").strip()
     if api_key:
@@ -159,7 +187,7 @@ async def fetch_order_quote(session: aiohttp.ClientSession, input_mint: str,
         or payload.get("outputMint") not in (None, output_mint)
     ):
         raise JupiterQuoteError("jupiter_quote_mint_pair_mismatch")
-    quote = parse_order_quote(payload, amount)
+    quote = parse_order_quote(payload, amount, require_transaction=bool(taker))
     if throttle_after:
         await asyncio.sleep(_request_interval())
     return quote
@@ -200,14 +228,20 @@ async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
     # Serialize quote pairs in this process and wait before starting the next
     # pair. The wait is outside observed_at, so the 3-second freshness budget
     # measures the actual BUY/SELL acquisition rather than rate-limit spacing.
+    # A public key is sufficient to ask Jupiter to assemble an unsigned order.
+    # No private key, signing, /execute call or broadcast is performed here.
+    taker = os.getenv("PUMPPILOT_PAPER_TAKER_PUBKEY", "").strip() or None
     async with JUPITER_PAIR_LOCK:
         await asyncio.sleep(_request_interval())
         observed_at = datetime.now(timezone.utc)
-        buy = await fetch_order_quote(session, SOL_MINT, mint, str(quote_size_lamports))
+        buy = await fetch_order_quote(
+            session, SOL_MINT, mint, str(quote_size_lamports), taker=taker,
+        )
         # Keep the provider throttle between legs, but do not sleep after the final
         # request: the caller's quote-age budget starts before the BUY request.
         sell = await fetch_order_quote(
-            session, mint, SOL_MINT, buy["out_amount"], throttle_after=False,
+            session, mint, SOL_MINT, buy["out_amount"],
+            taker=taker, throttle_after=False,
         )
     sell_out = int(sell["out_amount"])
     round_trip_return = (Decimal(sell_out) / Decimal(quote_size_lamports) - 1) * Decimal(100)
@@ -217,14 +251,18 @@ async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
         sum(buy[key] + sell[key] for key in network_fee_fields)
         if network_fees_complete else None
     )
-    missing = ["token_2022_transfer_fee_verification", "transaction_simulation", "landing_confirmation"]
+    transactions_built = bool(buy.get("transaction_sha256") and sell.get("transaction_sha256"))
+    missing = ["transaction_simulation", "landing_confirmation"]
+    if not transactions_built:
+        missing.append("transaction_building_requires_paper_taker_public_key")
+    missing.append("token_2022_transfer_fee_verification")
     if not network_fees_complete:
         missing.append("network_fee_estimates")
     return {
         "mint": mint, "quote_provider": "jupiter_swap_v2_order",
         "observed_at": observed_at, "quote_size_lamports": quote_size_lamports,
         "buy": buy, "sell": sell, "round_trip_route_return_pct": str(round_trip_return),
-        "quote_only": True, "transaction_built": False, "simulated": False,
+        "quote_only": True, "transaction_built": transactions_built, "simulated": False,
         "network_fees_complete": network_fees_complete,
         "network_fee_total_lamports": network_fee_total,
         "transfer_fee_complete": False, "execution_ready": False,
@@ -257,7 +295,7 @@ async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> int
                VALUES($1,$2,$3,$4,$5::numeric,$6::numeric,$7,$8::jsonb,
                       $9::numeric,$10,$11,$12::jsonb,$13::jsonb,
                       $14::numeric,$15::numeric,$16,$17::jsonb,$18::numeric,$19,$20,$21::jsonb,$22::jsonb,
-                      $23::numeric,TRUE,FALSE,FALSE,$24,$25,$26,$27,$28,$29,FALSE,$30::jsonb)
+                      $23::numeric,TRUE,$24,FALSE,$25,$26,$27,$28,$29,$30,$31,$32,FALSE,$33::jsonb)
                RETURNING quote_id""",
             observation["mint"], observation["quote_provider"], observation["observed_at"],
             observation["quote_size_lamports"], buy["in_amount"], buy["out_amount"],
@@ -267,6 +305,8 @@ async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> int
             json.dumps(sell["route_labels"]), sell["price_impact_pct"], sell["fee_bps"],
             sell["fee_mint"], json.dumps(sell["platform_fee"]), json.dumps(sell_network_fees),
             observation["round_trip_route_return_pct"],
+            bool(observation.get("transaction_built")),
+            buy.get("transaction_sha256"), sell.get("transaction_sha256"),
             (
                 observation["network_fee_total_lamports"]
                 - buy["priority_fee_lamports"] - sell["priority_fee_lamports"]
