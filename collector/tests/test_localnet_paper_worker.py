@@ -150,15 +150,19 @@ class LocalnetPaperWorkerTests(unittest.IsolatedAsyncioTestCase):
         job = {"job_id": uuid4(), "decision_id": uuid4(), "account_id": uuid4(),
                "mint": "M" * 32, "round_trip_id": "p0-test"}
         process = _Process(0, b"", b"")
-        communicate = AsyncMock(side_effect=[asyncio.TimeoutError(), (b"", b"")])
-        process.communicate = communicate
+        process.communicate = AsyncMock(return_value=(b"", b""))
         connection = _Connection()
+
+        async def force_timeout(coroutine, timeout):
+            coroutine.close()
+            raise asyncio.TimeoutError()
+
         with patch(
             "collector.localnet_paper_worker.asyncio.create_subprocess_exec",
             new=AsyncMock(return_value=process),
         ), patch(
             "collector.localnet_paper_worker.asyncio.wait_for",
-            new=AsyncMock(side_effect=asyncio.TimeoutError()),
+            new=force_timeout,
         ):
             await worker._run_job(_Pool(connection), job)
         self.assertTrue(process.killed)
