@@ -67,7 +67,7 @@ async def execute_devnet_orca_swap(
         "paper_fill_created", "unsigned_transaction_base64", "wallet", "pool",
         "input_mint", "output_mint", "input_amount_raw", "minimum_output_raw",
         "token_mint_a", "token_mint_b", "token_vault_a", "token_vault_b",
-        "tick_array_accounts", "oracle_account", "last_valid_block_height",
+        "tick_array_accounts", "oracle_account", "last_valid_block_height", "latest_blockhash",
     }
     if not isinstance(unsigned_plan, dict) or not required_plan.issubset(unsigned_plan):
         raise ValueError("devnet_orca_unsigned_plan_incomplete")
@@ -126,6 +126,7 @@ async def execute_devnet_orca_swap(
             expected_token_vault_b=unsigned_plan["token_vault_b"],
             expected_tick_arrays=unsigned_plan["tick_array_accounts"],
             expected_oracle=unsigned_plan["oracle_account"],
+            expected_recent_blockhash=unsigned_plan["latest_blockhash"],
         )
         signed_b64 = signed_result["signed_transaction"]
         signature = verify_signed_transaction_pair(
