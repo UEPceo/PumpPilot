@@ -120,6 +120,39 @@ services:
     security_opt:
       - no-new-privileges:true
 
+  # Persistent opt-in worker. It consumes only fresh, latest EnterPaper decisions
+  # and invokes the loopback-only localnet runner. Disabled unless explicitly enabled.
+  localnet-paper-worker:
+    profiles: ["localnet"]
+    build:
+      context: ..
+      dockerfile: deployment/Dockerfile.localnet
+      args:
+        AGAVE_VERSION: ${AGAVE_VERSION:-v4.4.2}
+    image: pumppilot-localnet-runner:latest
+    entrypoint: ["python", "-m", "collector.localnet_paper_worker"]
+    command: []
+    restart: "on-failure:3"
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-pumppilot}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pumppilot}}
+      PAPER_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:?Set an existing PAPER_ACCOUNT_ID}
+      PAPER_LOCALNET_WORKER_ENABLED: ${PAPER_LOCALNET_WORKER_ENABLED:-false}
+      PAPER_LOCALNET_WORKER_POLL_SECONDS: ${PAPER_LOCALNET_WORKER_POLL_SECONDS:-10}
+      PUMPPILOT_INTERNAL_API_URL: http://api:8080
+      PUMPPILOT_INTERNAL_PAPER_SECRET: ${PUMPPILOT_INTERNAL_PAPER_SECRET:?Set PUMPPILOT_INTERNAL_PAPER_SECRET}
+      PUMP_LOCALNET_SOURCE_RPC: ${PUMP_LOCALNET_SOURCE_RPC:-${SOLANA_PROVIDER_A_HTTP:-https://api.mainnet-beta.solana.com}}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      api:
+        condition: service_healthy
+      paper-runtime:
+        condition: service_started
+    volumes:
+      - pumppilot-localnet:/data/localnet
+    security_opt:
+      - no-new-privileges:true
+
   # Explicitly opt-in, one-shot local validator. It is never part of normal
   # production startup and has no path to a remote transaction RPC.
   localnet-runner:
