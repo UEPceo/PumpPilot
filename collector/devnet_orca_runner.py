@@ -67,7 +67,7 @@ async def execute_devnet_orca_swap(
         "paper_fill_created", "unsigned_transaction_base64", "wallet", "pool",
         "input_mint", "output_mint", "input_amount_raw", "minimum_output_raw",
         "token_mint_a", "token_mint_b", "token_vault_a", "token_vault_b",
-        "tick_array_accounts", "oracle_account",
+        "tick_array_accounts", "oracle_account", "last_valid_block_height",
     }
     if not isinstance(unsigned_plan, dict) or not required_plan.issubset(unsigned_plan):
         raise ValueError("devnet_orca_unsigned_plan_incomplete")
@@ -102,6 +102,13 @@ async def execute_devnet_orca_swap(
         raise RuntimeError("devnet_orca_journal_record_missing")
     unsigned_hash = _sha256_b64(unsigned_plan["unsigned_transaction_base64"])
     try:
+        from .devnet_blockhash_guard import check_devnet_blockhash_freshness
+        freshness_timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(timeout=freshness_timeout) as freshness_session:
+            blockhash_evidence = await check_devnet_blockhash_freshness(
+                freshness_session, rpc_a, rpc_b,
+                unsigned_plan["last_valid_block_height"],
+            )
         from .turnkey_signer import sign_devnet_orca_transaction
 
         signed_result = await sign_devnet_orca_transaction(
