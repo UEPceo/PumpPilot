@@ -69,18 +69,58 @@ def _assert_associated_token_account(address: str, *, mint: str, owner: str, tok
     if actual != expected:
         raise LocalValidatorError("token_account_not_canonical_ata")
 
-def _transaction_programs(encoded: str, signer: str) -> tuple[bytes, tuple[str, ...], tuple[str, ...]]:
+def _transaction_programs(
+    encoded: str, signer: str, *,
+    resolved_lookup_tables: dict[str, list[str]] | None = None,
+) -> tuple[bytes, tuple[str, ...], tuple[str, ...]]:
+    """Decode an unsigned v0/legacy transaction and expand verified ALT addresses.
+
+    ALT account bytes must be resolved and dual-provider validated by the caller.
+    This function only binds each compiled index to the supplied table contents.
+    """
     try:
         raw = base64.b64decode(encoded, validate=True)
         tx = VersionedTransaction.from_bytes(raw)
     except Exception as exc:
         raise LocalValidatorError("transaction_decode_failed") from exc
     message = tx.message
-    keys = tuple(str(key) for key in message.account_keys)
-    if message.header.num_required_signatures != 1 or not keys or keys[0] != signer:
+    static_keys = [str(key) for key in message.account_keys]
+    if message.header.num_required_signatures != 1 or not static_keys or static_keys[0] != signer:
         raise LocalValidatorError("transaction_signer_set_invalid")
-    if getattr(message, "address_table_lookups", ()):
-        raise LocalValidatorError("address_lookup_tables_not_supported")
+    lookups = list(getattr(message, "address_table_lookups", ()) or ())
+    resolved = resolved_lookup_tables or {}
+    if len({str(item.account_key) for item in lookups}) != len(lookups):
+        raise LocalValidatorError("address_lookup_table_duplicate")
+    if set(resolved) != {str(item.account_key) for item in lookups}:
+        if lookups:
+            raise LocalValidatorError("address_lookup_table_resolution_incomplete")
+        if resolved:
+            raise LocalValidatorError("unexpected_address_lookup_table_resolution")
+    loaded_writable: list[str] = []
+    loaded_readonly: list[str] = []
+    for lookup in lookups:
+        table_key = str(lookup.account_key)
+        addresses = resolved.get(table_key)
+        if not isinstance(addresses, list) or not addresses or len(addresses) > 256:
+            raise LocalValidatorError("address_lookup_table_addresses_invalid")
+        for address in addresses:
+            try:
+                from solders.pubkey import Pubkey
+                Pubkey.from_string(address)
+            except Exception:
+                raise LocalValidatorError("address_lookup_table_address_invalid") from None
+        writable_indexes = list(bytes(lookup.writable_indexes))
+        readonly_indexes = list(bytes(lookup.readonly_indexes))
+        if (len(set(writable_indexes)) != len(writable_indexes)
+                or len(set(readonly_indexes)) != len(readonly_indexes)
+                or set(writable_indexes) & set(readonly_indexes)
+                or any(index >= len(addresses) for index in writable_indexes + readonly_indexes)):
+            raise LocalValidatorError("address_lookup_table_index_invalid")
+        loaded_writable.extend(addresses[index] for index in writable_indexes)
+        loaded_readonly.extend(addresses[index] for index in readonly_indexes)
+    keys = tuple(static_keys + loaded_writable + loaded_readonly)
+    if len(set(keys)) != len(keys):
+        raise LocalValidatorError("transaction_account_key_duplicate")
     if len(tx.signatures) != 1 or tx.signatures[0] != Signature.default():
         raise LocalValidatorError("signed_transaction_not_allowed")
     try:
@@ -93,9 +133,16 @@ def _transaction_programs(encoded: str, signer: str) -> tuple[bytes, tuple[str, 
     programs = []
     for instruction in message.instructions:
         try:
-            programs.append(keys[instruction.program_id_index])
+            # Program IDs must be static message keys; ALT-loaded accounts are
+            # account metas only and cannot expand the invoked-program allowlist.
+            if instruction.program_id_index >= len(static_keys):
+                raise IndexError()
+            programs.append(static_keys[instruction.program_id_index])
+            for account_index in instruction.accounts:
+                if account_index >= len(keys):
+                    raise IndexError()
         except (IndexError, TypeError) as exc:
-            raise LocalValidatorError("instruction_program_index_invalid") from exc
+            raise LocalValidatorError("instruction_program_or_account_index_invalid") from exc
     if not programs:
         raise LocalValidatorError("transaction_has_no_instructions")
     return raw, tuple(programs), keys
@@ -292,7 +339,8 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
         idempotency_key: str | None = None, decision_digest: str | None = None,
         strategy_input_envelope: str | None = None, rent_lamports: int = 0,
         additional_network_fees_lamports: int = 0, quote_mode: str = "token",
-        rent_in_execution_lamports: int = 0, paper_account_id: str | None = None) -> dict[str, Any]:
+        rent_in_execution_lamports: int = 0, paper_account_id: str | None = None,
+        resolved_lookup_tables: dict[str, list[str]] | None = None) -> dict[str, Any]:
         import asyncio
         from uuid import NAMESPACE_URL, UUID, uuid5
         from solders.transaction import VersionedTransaction
@@ -300,7 +348,8 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
 
         if self.journal_pool is None:
             raise LocalValidatorError("local_validator_journal_required")
-        raw, invoked, account_keys = _transaction_programs(encoded_transaction, self.payer_pubkey)
+        raw, invoked, account_keys = _transaction_programs(
+            encoded_transaction, self.payer_pubkey, resolved_lookup_tables=resolved_lookup_tables)
         if not expected_program_ids:
             raise LocalValidatorError("transaction_program_allowlist_empty")
         if token_account not in account_keys or quote_account not in account_keys:
