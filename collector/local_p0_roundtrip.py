@@ -24,30 +24,32 @@ from .localnet_pump_fixture import _load_manifest, _rpc, launch_fixture
 from .pump_instruction_builder import BUYBACK_FEE_RECIPIENT_WALLETS, PUMPSWAP_PROGRAM_ID, TOKEN_PROGRAM_ID, WSOL_MINT
 
 
-async def _require_recent_paper_entry(pool, account_id: UUID, mint: str) -> dict:
-    """Require a fresh, persisted PAPER entry decision before any localnet trade."""
+async def _require_recent_paper_entry(
+    pool, account_id: UUID, mint: str, expected_decision_id: UUID | None = None,
+) -> dict:
+    """Require the exact newest, fresh PAPER entry decision before localnet trade."""
     async with pool.acquire() as conn:
-        # Read the newest decision first, regardless of action or age. Filtering
-        # for entry actions in SQL would let an older EnterPaper survive a newer
-        # WATCH/Reject and incorrectly keep localnet execution authorized.
+        # Do not filter by action or age in SQL: a newer WATCH/Reject must revoke
+        # any older entry decision for this account and mint.
         row = await conn.fetchrow(
-            """SELECT action,score,reasons,created_at
-               FROM paper_decisions
-               WHERE account_id=$1 AND mint=$2
-               ORDER BY created_at DESC,decision_id DESC LIMIT 1""",
+            """SELECT d.decision_id,d.action,d.score,d.reasons,d.created_at,
+                      (EXTRACT(EPOCH FROM (now()-d.created_at))*1000)::BIGINT AS age_ms,
+                      a.paused,a.entries_frozen
+               FROM paper_decisions d
+               JOIN paper_accounts a ON a.account_id=d.account_id
+               WHERE d.account_id=$1 AND d.mint=$2
+               ORDER BY d.created_at DESC,d.decision_id DESC LIMIT 1""",
             account_id, mint,
         )
     if row is None or row["action"] not in {"EnterPaper", "EnterPaperResearch"}:
         raise RuntimeError("localnet_execution_requires_fresh_persisted_paper_entry_decision")
-    from datetime import datetime, timedelta, timezone
-    created_at = row["created_at"]
-    if not isinstance(created_at, datetime):
-        raise RuntimeError("localnet_execution_paper_entry_timestamp_invalid")
-    if created_at.tzinfo is None:
-        created_at = created_at.replace(tzinfo=timezone.utc)
-    now = datetime.now(timezone.utc)
-    if created_at < now - timedelta(seconds=120) or created_at > now:
+    if row["paused"] is not False or row["entries_frozen"] is not False:
+        raise RuntimeError("localnet_execution_paper_account_paused_or_frozen")
+    age_ms = row["age_ms"]
+    if age_ms is None or int(age_ms) < 0 or int(age_ms) > 120_000:
         raise RuntimeError("localnet_execution_requires_fresh_persisted_paper_entry_decision")
+    if expected_decision_id is not None and row["decision_id"] != expected_decision_id:
+        raise RuntimeError("localnet_execution_paper_entry_decision_superseded")
     return dict(row)
 
 
@@ -287,8 +289,8 @@ async def _verify_buy_committed(pool, account_id: UUID, round_trip_id: str) -> d
     }
 
 
-async def _auto_pumpswap_manifest(pool) -> tuple[Path, dict]:
-    """Select a fresh SOL-quoted PumpSwap pool and verify its on-chain program owners."""
+async def _auto_pumpswap_manifest(pool, mint: str | None = None) -> tuple[Path, dict]:
+    """Select a fresh SOL-quoted PumpSwap pool for the exact mint and verify owners."""
     source_rpc = os.environ.get("PUMP_LOCALNET_SOURCE_RPC", "").strip()
     if not source_rpc.startswith("https://"):
         raise RuntimeError("PUMP_LOCALNET_SOURCE_RPC_must_be_https_for_auto_manifest")
@@ -305,9 +307,10 @@ async def _auto_pumpswap_manifest(pool) -> tuple[Path, dict]:
                  AND observed_at <= now()
                  AND liquidity_quote >= 0.05
                  AND liquidity_usd >= 50
+                 AND ($2::text IS NULL OR token_mint=$2)
                ORDER BY liquidity_usd DESC,observed_at DESC
                LIMIT 20""",
-            str(WSOL_MINT),
+            str(WSOL_MINT), mint,
         )
     if not candidates:
         raise RuntimeError("no_fresh_sol_quoted_pumpswap_pool_in_neon_last_120s")
@@ -406,9 +409,13 @@ async def _run(args) -> dict:
                     await asyncio.sleep(2)
             raise TimeoutError("p0_restart_ledger_verification_timeout:" + last_error)
         if args.manifest:
+            if args.mint:
+                raise RuntimeError("--mint_is_supported_only_with_--auto-manifest")
             manifest_path = Path(args.manifest)
         elif args.auto_manifest:
-            manifest_path, selected_pool = await _auto_pumpswap_manifest(pool)
+            if args.mint is None:
+                raise RuntimeError("--mint_required_with_--auto-manifest_for_decision-bound_execution")
+            manifest_path, selected_pool = await _auto_pumpswap_manifest(pool, args.mint)
             temporary_manifest = True
             print(json.dumps({"event": "p0_auto_manifest_selected", **selected_pool}, sort_keys=True))
         else:
@@ -426,7 +433,15 @@ async def _run(args) -> dict:
             }
         # Never let a liquidity-selected pool become a trade candidate by itself.
         # The adaptive daemon must have persisted a fresh EnterPaper decision first.
-        entry_decision = await _require_recent_paper_entry(pool, account_id, mint)
+        expected_decision_id = None
+        if args.decision_id:
+            try:
+                expected_decision_id = UUID(args.decision_id)
+            except ValueError:
+                raise RuntimeError("--decision-id_must_be_a_UUID") from None
+        entry_decision = await _require_recent_paper_entry(
+            pool, account_id, mint, expected_decision_id,
+        )
         print(json.dumps({
             "event": "p0_recent_paper_entry_authorized",
             "mint": mint,
@@ -444,6 +459,11 @@ async def _run(args) -> dict:
             fresh=args.fresh, startup_timeout=args.startup_timeout,
         )
         try:
+            # Validator startup can take time. Revalidate the exact decision
+            # after startup so a superseding WATCH/Reject or expired gate blocks BUY.
+            await _require_recent_paper_entry(
+                pool, account_id, mint, expected_decision_id,
+            )
             backend = LocalValidatorExecutionBackend(
                 f"http://127.0.0.1:{args.rpc_port}", journal_pool=pool,
             )
@@ -510,7 +530,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run one isolated Pump/PumpSwap localnet P0 round trip.")
     parser.add_argument("--manifest", default=None, help="Pinned static pool/curve manifest JSON")
     parser.add_argument("--auto-manifest", action="store_true",
-                        help="Select the freshest eligible PumpSwap SOL pool from Neon and verify on-chain owners")
+                        help="Select the freshest eligible PumpSwap SOL pool for the exact mint and verify on-chain owners")
+    parser.add_argument("--mint", default=None,
+                        help="Exact token mint required with --auto-manifest; no liquidity-based substitution")
+    parser.add_argument("--decision-id", default=None,
+                        help="Require this exact persisted PAPER decision to remain the newest entry decision")
     parser.add_argument("--check-only", action="store_true",
                         help="Validate the selected manifest and exit without launching a validator")
     parser.add_argument("--ledger", default="/data/localnet", help="Local validator ledger directory")
