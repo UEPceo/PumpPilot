@@ -52,11 +52,31 @@ def parse_execution_order(
         raise LiveOrderPreflightError("order_payload_invalid")
     if payload.get("errorCode") or payload.get("error"):
         raise LiveOrderPreflightError("jupiter_order_rejected")
+    # Bind the assembled transaction to the exact request identity. A valid
+    # amount alone is insufficient: never accept a router response for another
+    # mint direction or wallet.
+    for field, expected, reason in (
+        ("inputMint", input_mint, "order_input_mint_mismatch"),
+        ("outputMint", output_mint, "order_output_mint_mismatch"),
+        ("taker", taker, "order_taker_mismatch"),
+    ):
+        actual = payload.get(field)
+        if not isinstance(actual, str) or actual != expected:
+            raise LiveOrderPreflightError(reason)
     if payload.get("inAmount") != str(amount):
         raise LiveOrderPreflightError("order_input_amount_mismatch")
     out_amount = payload.get("outAmount")
     if not isinstance(out_amount, str) or not out_amount.isdigit() or int(out_amount) <= 0:
         raise LiveOrderPreflightError("order_output_amount_invalid")
+    min_out_amount = payload.get("otherAmountThreshold")
+    if (not isinstance(min_out_amount, str) or not min_out_amount.isdigit()
+            or int(min_out_amount) <= 0 or int(min_out_amount) > int(out_amount)):
+        raise LiveOrderPreflightError("order_minimum_output_invalid")
+    last_valid_block_height = payload.get("lastValidBlockHeight")
+    if (isinstance(last_valid_block_height, bool)
+            or not isinstance(last_valid_block_height, int)
+            or last_valid_block_height <= 0):
+        raise LiveOrderPreflightError("order_blockhash_expiry_missing_or_invalid")
     transaction = payload.get("transaction")
     if not isinstance(transaction, str) or not transaction:
         raise LiveOrderPreflightError("assembled_transaction_missing")
@@ -123,7 +143,7 @@ def parse_execution_order(
         "transaction": transaction,
         "transaction_bytes": tx_bytes,
         "request_id": request_id,
-        "last_valid_block_height": payload.get("lastValidBlockHeight"),
+        "last_valid_block_height": last_valid_block_height,
         "transaction_version": int(version),
         "observed_at": datetime.now(timezone.utc),
     }
