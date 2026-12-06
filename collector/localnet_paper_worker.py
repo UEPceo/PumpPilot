@@ -34,7 +34,7 @@ async def _enqueue_latest_authorized(pool: asyncpg.Pool, account_id: UUID) -> in
         rows = await conn.fetch(
             """WITH latest AS (
                    SELECT DISTINCT ON (d.mint)
-                          d.decision_id,d.account_id,d.mint,d.action,d.created_at
+                          d.decision_id,d.account_id,d.mint,d.action,d.created_at,d.evidence
                    FROM paper_decisions d
                    JOIN paper_accounts a ON a.account_id=d.account_id
                    WHERE d.account_id=$1
