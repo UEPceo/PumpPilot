@@ -914,34 +914,3 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-    async def test_strategy_input_envelope_has_canonical_digest_and_never_authorizes_entry(self):
-        path = f"/internal/v1/market/{MINT}/strategy-input-evidence"
-        account_id = await self.pool.fetchval(
-            "SELECT account_id FROM paper_accounts WHERE account_mode='research' ORDER BY created_at LIMIT 1"
-        )
-        timestamp = str(int(time.time()))
-        nonce = secrets.token_urlsafe(24)
-        signature = internal_request_signature(
-            self.internal_secret, timestamp, nonce, "GET", path, b"",
-        )
-        response = await self.client.get(
-            path, params={"account_id": str(account_id)},
-            headers={
-                "X-PumpPilot-Timestamp": timestamp,
-                "X-PumpPilot-Nonce": nonce,
-                "X-PumpPilot-Signature": signature,
-            },
-        )
-        self.assertEqual(response.status, 200)
-        payload = await response.json()
-        self.assertEqual(payload["contract_id"], "pumppilot.strategy-input.v1")
-        self.assertEqual(len(payload["evidence_digest"]), 64)
-        self.assertEqual(payload["evidence_digest"], __import__("hashlib").sha256(
-            __import__("json").dumps(
-                payload["components"], sort_keys=True, separators=(",", ":"), ensure_ascii=False,
-            ).encode("utf-8")
-        ).hexdigest())
-        self.assertFalse(payload["entry_authorization_supported"])
-        self.assertTrue(payload["missing_components"])
