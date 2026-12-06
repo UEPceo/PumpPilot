@@ -3,9 +3,31 @@ import os
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from solders.hash import Hash
+from solders.instruction import AccountMeta, Instruction
+from solders.message import MessageV0
+from solders.pubkey import Pubkey
+from solders.signature import Signature
+from solders.transaction import VersionedTransaction
+
 from collector.live_order_preflight import (
     LiveOrderPreflightError, check_dual_rpc_blockhash_expiry, parse_execution_order,
 )
+
+MEMO_PROGRAM = Pubkey.from_string("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr")
+TAKER = str(Pubkey.new_unique())
+
+
+def _unsigned_jupiter_transaction(*, payer=None, extra_signer=None, signature=None):
+    payer = payer or Pubkey.from_string(TAKER)
+    accounts = [AccountMeta(extra_signer, True, False)] if extra_signer else []
+    instruction = Instruction(MEMO_PROGRAM, b"jupiter structural preflight fixture", accounts)
+    message = MessageV0.try_compile(payer, [instruction], [], Hash.default())
+    signatures = [Signature.default()] * message.header.num_required_signatures
+    if signature is not None:
+        signatures[0] = signature
+    transaction = VersionedTransaction.populate(message, signatures)
+    return base64.b64encode(bytes(transaction)).decode("ascii")
 
 
 class LiveOrderPreflightParserTests(unittest.TestCase):
@@ -13,14 +35,14 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
         return {
             "inputMint": "So11111111111111111111111111111111111111112",
             "outputMint": "TokenMint1111111111111111111111111111111111",
-            "taker": "Taker11111111111111111111111111111111111111",
+            "taker": TAKER,
             "inAmount": "10000000",
             "outAmount": "987654321",
             "otherAmountThreshold": "980000000",
             "lastValidBlockHeight": 123456,
             "router": "metis",
             "requestId": "req-123",
-            "transaction": base64.b64encode(b"unsigned-versioned-transaction").decode(),
+            "transaction": _unsigned_jupiter_transaction(),
             "transactionVersion": 0,
             "priceImpact": 0.75,
             "feeBps": 50,
@@ -37,7 +59,7 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
             input_mint="So11111111111111111111111111111111111111112",
             output_mint="TokenMint1111111111111111111111111111111111",
             amount=10_000_000,
-            taker="Taker11111111111111111111111111111111111111",
+            taker=TAKER,
         )
 
     def test_accepts_exact_size_unsigned_order_and_keeps_transaction_out_of_report(self):
