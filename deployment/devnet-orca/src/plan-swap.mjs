@@ -189,6 +189,31 @@ function accountDigest(account) {
   return createHash("sha256").update(account.data[0], "base64").digest("hex");
 }
 
+function rawAccountDigest(account) {
+  if (!account || typeof account.owner !== "string" || !Array.isArray(account.data) ||
+      typeof account.data[0] !== "string" || account.executable === true) {
+    throw new Error("devnet_account_missing_or_malformed");
+  }
+  return createHash("sha256").update(account.owner).update(":").update(account.data[0], "base64").digest("hex");
+}
+
+async function fetchAgreedAccountPair(rpcA, rpcB, accountAddress, errorCode) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const [a, b] = await Promise.all([
+      rpcCall(rpcA, "getAccountInfo", [accountAddress, { encoding: "base64", commitment: "finalized" }]),
+      rpcCall(rpcB, "getAccountInfo", [accountAddress, { encoding: "base64", commitment: "finalized" }]),
+    ]);
+    const slotA = a?.context?.slot;
+    const slotB = b?.context?.slot;
+    if (a?.value && b?.value && Number.isSafeInteger(slotA) && Number.isSafeInteger(slotB) &&
+        Math.abs(slotA - slotB) <= 2 && rawAccountDigest(a.value) === rawAccountDigest(b.value)) {
+      return { a, b };
+    }
+    if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  throw new Error(errorCode);
+}
+
 function rawAccountBytes(account, expectedOwner, code) {
   if (!account || account.owner !== expectedOwner || !Array.isArray(account.data) ||
       typeof account.data[0] !== "string" || account.executable === true) {
@@ -298,65 +323,46 @@ async function planDevnetExactInputSwap({
   const poolAddress = pool ? address(pool) : derivedPoolAddress;
   if (poolAddress !== derivedPoolAddress) throw new Error("orca_pool_address_mismatch");
   const configAddress = WhirlpoolDeployment.devnet.configAddress;
-  const [poolA, poolB, configA, configB] = await Promise.all([
-    rpcCall(rpcA, "getAccountInfo", [poolAddress, { encoding: "base64", commitment: "confirmed" }]),
-    rpcCall(rpcB, "getAccountInfo", [poolAddress, { encoding: "base64", commitment: "confirmed" }]),
-    rpcCall(rpcA, "getAccountInfo", [configAddress, { encoding: "base64", commitment: "confirmed" }]),
-    rpcCall(rpcB, "getAccountInfo", [configAddress, { encoding: "base64", commitment: "confirmed" }]),
+  const [poolPair, configPair] = await Promise.all([
+    fetchAgreedAccountPair(rpcA, rpcB, poolAddress, "devnet_pool_rpc_disagreement"),
+    fetchAgreedAccountPair(rpcA, rpcB, configAddress, "devnet_orca_config_rpc_disagreement"),
   ]);
-  const poolHashA = accountDigest(poolA.value);
-  const poolHashB = accountDigest(poolB.value);
-  if (poolHashA !== poolHashB) throw new Error("devnet_pool_rpc_disagreement");
+  const poolA = poolPair.a;
+  const poolB = poolPair.b;
+  const configA = configPair.a;
+  const configB = configPair.b;
+  accountDigest(poolA.value);
+  accountDigest(poolB.value);
   assertPoolOwner(configA.value?.owner);
   assertPoolOwner(configB.value?.owner);
-  if (accountDigest(configA.value) !== accountDigest(configB.value)) {
-    throw new Error("devnet_orca_config_rpc_disagreement");
-  }
+  accountDigest(configA.value);
+  accountDigest(configB.value);
 
   const stateA = assertPoolPair(poolInfoA, poolAddress, inputMint, outputMint);
   const stateB = assertPoolPair(poolInfoB, poolAddress, inputMint, outputMint);
   if (JSON.stringify(safeJson(stateA)) !== JSON.stringify(safeJson(stateB))) {
     throw new Error("devnet_decoded_pool_state_disagreement");
   }
-  const [mintA, mintB, vaultA, vaultB, mintA2, mintB2] = await Promise.all([
-    rpcCall(rpcA, "getAccountInfo", [inputMint, { encoding: "base64", commitment: "confirmed" }]),
-    rpcCall(rpcA, "getAccountInfo", [outputMint, { encoding: "base64", commitment: "confirmed" }]),
-    rpcCall(rpcA, "getAccountInfo", [stateA.tokenVaultA, { encoding: "base64", commitment: "confirmed" }]),
-    rpcCall(rpcA, "getAccountInfo", [stateA.tokenVaultB, { encoding: "base64", commitment: "confirmed" }]),
-    rpcCall(rpcB, "getAccountInfo", [inputMint, { encoding: "base64", commitment: "confirmed" }]),
-    rpcCall(rpcB, "getAccountInfo", [outputMint, { encoding: "base64", commitment: "confirmed" }]),
+  const [mintInputPair, mintOutputPair, vaultAPair, vaultBPair] = await Promise.all([
+    fetchAgreedAccountPair(rpcA, rpcB, inputMint, "devnet_input_mint_rpc_disagreement"),
+    fetchAgreedAccountPair(rpcA, rpcB, outputMint, "devnet_output_mint_rpc_disagreement"),
+    fetchAgreedAccountPair(rpcA, rpcB, stateA.tokenVaultA, "devnet_vault_a_rpc_disagreement"),
+    fetchAgreedAccountPair(rpcA, rpcB, stateA.tokenVaultB, "devnet_vault_b_rpc_disagreement"),
   ]);
-  const mintInput = verifyClassicMint(mintA.value, inputMint);
-  const mintOutput = verifyClassicMint(mintB.value, outputMint);
-  verifyClassicMint(mintA2.value, inputMint);
-  verifyClassicMint(mintB2.value, outputMint);
-  if (createHash("sha256").update(mintA.value.data[0], "base64").digest("hex") !==
-      createHash("sha256").update(mintA2.value.data[0], "base64").digest("hex") ||
-      createHash("sha256").update(mintB.value.data[0], "base64").digest("hex") !==
-      createHash("sha256").update(mintB2.value.data[0], "base64").digest("hex")) {
-    throw new Error("devnet_mint_rpc_disagreement");
-  }
-  const vaultAmountA = verifyVault(vaultA.value, stateA.tokenMintA, poolAddress);
-  const vaultAmountB = verifyVault(vaultB.value, stateA.tokenMintB, poolAddress);
+  const mintInput = verifyClassicMint(mintInputPair.a.value, inputMint);
+  const mintOutput = verifyClassicMint(mintOutputPair.a.value, outputMint);
+  verifyClassicMint(mintInputPair.b.value, inputMint);
+  verifyClassicMint(mintOutputPair.b.value, outputMint);
+  const vaultAmountA = verifyVault(vaultAPair.a.value, stateA.tokenMintA, poolAddress);
+  const vaultAmountB = verifyVault(vaultBPair.a.value, stateA.tokenMintB, poolAddress);
+  verifyVault(vaultAPair.b.value, stateB.tokenMintA, poolAddress);
+  verifyVault(vaultBPair.b.value, stateB.tokenMintB, poolAddress);
   if (stateA.tokenMintA !== inputMint && stateA.tokenMintB !== inputMint) {
     throw new Error("orca_input_mint_not_in_pool");
   }
   if (stateA.tokenMintA !== outputMint && stateA.tokenMintB !== outputMint) {
     throw new Error("orca_output_mint_not_in_pool");
   }
-  const rpcBVaults = await Promise.all([
-    rpcCall(rpcB, "getAccountInfo", [stateB.tokenVaultA, { encoding: "base64", commitment: "confirmed" }]),
-    rpcCall(rpcB, "getAccountInfo", [stateB.tokenVaultB, { encoding: "base64", commitment: "confirmed" }]),
-  ]);
-  verifyVault(rpcBVaults[0].value, stateB.tokenMintA, poolAddress);
-  verifyVault(rpcBVaults[1].value, stateB.tokenMintB, poolAddress);
-  if (createHash("sha256").update(vaultA.value.data[0], "base64").digest("hex") !==
-      createHash("sha256").update(rpcBVaults[0].value.data[0], "base64").digest("hex") ||
-      createHash("sha256").update(vaultB.value.data[0], "base64").digest("hex") !==
-      createHash("sha256").update(rpcBVaults[1].value.data[0], "base64").digest("hex")) {
-    throw new Error("devnet_vault_rpc_disagreement");
-  }
-
   setNativeMintWrappingStrategy("ata");
   const payer = createNoopSigner(address(wallet));
   const { instructions, quote, additionalSigners = [] } = await swapInstructions(
