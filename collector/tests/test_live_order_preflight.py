@@ -7,6 +7,9 @@ from collector.live_order_preflight import LiveOrderPreflightError, parse_execut
 class LiveOrderPreflightParserTests(unittest.TestCase):
     def payload(self):
         return {
+            "inputMint": "So11111111111111111111111111111111111111112",
+            "outputMint": "TokenMint1111111111111111111111111111111111",
+            "taker": "Taker11111111111111111111111111111111111111",
             "inAmount": "10000000",
             "outAmount": "987654321",
             "router": "metis",
@@ -40,6 +43,36 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
         self.assertEqual(parsed["missing_network_fees"], [])
         self.assertEqual(parsed["route_labels"], ["PumpSwap"])
         self.assertTrue(parsed["transaction_bytes"])
+
+    def test_rejects_input_mint_mismatch(self):
+        payload = self.payload()
+        payload["inputMint"] = "UnexpectedInputMint"
+        with self.assertRaisesRegex(LiveOrderPreflightError, "order_input_mint_mismatch"):
+            self.parse(payload)
+
+    def test_rejects_output_mint_mismatch(self):
+        payload = self.payload()
+        payload["outputMint"] = "UnexpectedOutputMint"
+        with self.assertRaisesRegex(LiveOrderPreflightError, "order_output_mint_mismatch"):
+            self.parse(payload)
+
+    def test_rejects_taker_mismatch(self):
+        payload = self.payload()
+        payload["taker"] = "UnexpectedTaker"
+        with self.assertRaisesRegex(LiveOrderPreflightError, "order_taker_mismatch"):
+            self.parse(payload)
+
+    def test_rejects_missing_request_identity_fields(self):
+        for field, reason in (
+            ("inputMint", "order_input_mint_mismatch"),
+            ("outputMint", "order_output_mint_mismatch"),
+            ("taker", "order_taker_mismatch"),
+        ):
+            payload = self.payload()
+            payload.pop(field)
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(LiveOrderPreflightError, reason):
+                    self.parse(payload)
 
     def test_rejects_input_amount_mismatch(self):
         payload = self.payload()
