@@ -112,7 +112,7 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
             MessageHeader(1, 0, 0),
             [payer, MEMO_PROGRAM],
             Hash.default(),
-            [CompiledInstruction(1, bytes([2]), b"lookup-table-test")],
+            [CompiledInstruction(program_id_index=1, accounts=bytes([2]), data=b"lookup-table-test")],
             [MessageAddressTableLookup(table_key, bytes([0]), bytes([]))],
         )
         raw = bytes(VersionedTransaction.populate(message, [Signature.default()]))
