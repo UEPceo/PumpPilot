@@ -64,7 +64,7 @@ class ExactQuantitySellPreflightTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("dual_rpc_owner_token_balance_reconciliation", result["missing"])
 
     async def test_rejects_non_positive_or_non_integer_raw_amount(self):
-        for amount in (0, -1, True, 1.5, "100"):
+        for amount in (0, -1, True, 1.5, "100", 2**64):
             with self.subTest(amount=amount):
                 with self.assertRaisesRegex(LiveOrderPreflightError, "sell_token_amount_raw_invalid"):
                     await run_live_sell_preflight(object(), mint=MINT, token_amount_raw=amount, taker=TAKER)
