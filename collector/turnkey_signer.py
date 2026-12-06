@@ -387,6 +387,7 @@ async def sign_devnet_orca_transaction(
     expected_token_vault_b: str,
     expected_tick_arrays: list[str] | tuple[str, str, str],
     expected_oracle: str,
+    expected_recent_blockhash: str,
 ) -> dict[str, Any]:
     """Validate one exact Orca SwapV2 Devnet transaction, then sign via Turnkey.
 
@@ -412,6 +413,7 @@ async def sign_devnet_orca_transaction(
         expected_token_vault_b=expected_token_vault_b,
         expected_tick_arrays=expected_tick_arrays,
         expected_oracle=expected_oracle,
+        expected_recent_blockhash=expected_recent_blockhash,
     )
     signed = await _sign_validated_devnet_transaction(
         unsigned_transaction_b64,
