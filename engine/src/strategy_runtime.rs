@@ -425,7 +425,9 @@ impl AdaptiveNetEdgeRuntime {
         observation: &RegimeObservation,
         key: SetupKey,
     ) -> AdaptiveDecision {
-        let edge = self.learner.assess(key);
+        // Position snapshots do not yet persist their original pattern bucket. Pool only
+        // reconciled outcomes from the same regime rather than querying synthetic setup=0.
+        let edge = self.learner.assess_regime(key.regime);
         let mut enriched = observation.clone();
         enriched.strategy_closed_trade_count = edge.sample_count.min(u32::MAX as usize) as u32;
         enriched.strategy_expectancy_bps = match edge.action {
@@ -565,8 +567,9 @@ mod tests {
         let key = SetupKey { regime: 1, setup: 0 };
         let mut runtime = AdaptiveNetEdgeRuntime::default();
         for index in 0..25u64 {
+            let outcome_key = SetupKey { regime: key.regime, setup: (index % 5) as u16 + 1 };
             runtime.learner.record_closed(ClosedTradeOutcome {
-                key,
+                key: outcome_key,
                 position_id: format!("closed-paper-{index}"),
                 net_return_fraction: -0.02,
                 closed_at_ms: 1_000 + index,
