@@ -55,6 +55,11 @@ def validate_jupiter_unsigned_transaction(
         addresses = resolved_lookup_tables.get(table_key)
         if not isinstance(addresses, list):
             raise JupiterTransactionGuardError("jupiter_address_lookup_table_not_resolved")
+        for address in addresses:
+            try:
+                Pubkey.from_string(address)
+            except Exception:
+                raise JupiterTransactionGuardError("jupiter_address_lookup_table_address_invalid") from None
         writable_indexes = list(bytes(lookup.writable_indexes))
         readonly_indexes = list(bytes(lookup.readonly_indexes))
         if any(index >= len(addresses) for index in writable_indexes + readonly_indexes):
