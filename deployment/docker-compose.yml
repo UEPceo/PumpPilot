@@ -120,8 +120,6 @@ services:
     security_opt:
       - no-new-privileges:true
 
-  # Explicitly opt-in, one-shot local validator. It is never part of normal
-  # production startup and has no path to a remote transaction RPC.
   # Persistent opt-in worker. It consumes only fresh, latest EnterPaper decisions
   # and invokes the loopback-only localnet runner. Disabled unless explicitly enabled.
   localnet-paper-worker:
@@ -153,6 +151,8 @@ services:
     security_opt:
       - no-new-privileges:true
 
+  # Explicitly opt-in, one-shot local validator. It is never part of normal
+  # production startup and has no path to a remote transaction RPC.
   localnet-runner:
     profiles: ["localnet"]
     build:
