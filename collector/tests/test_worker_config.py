@@ -59,6 +59,17 @@ class ProviderConfigTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 load_providers()
 
+    def test_requires_explicit_stable_provider_ids(self):
+        env = {
+            "SOLANA_PROVIDER_A_WS": "wss://alpha.example/ws",
+            "SOLANA_PROVIDER_A_HTTP": "https://alpha.example/rpc",
+            "SOLANA_PROVIDER_B_WS": "wss://beta.example/ws",
+            "SOLANA_PROVIDER_B_HTTP": "https://beta.example/rpc",
+        }
+        with patch.dict("os.environ", env, clear=True):
+            with self.assertRaises(RuntimeError):
+                load_providers()
+
     def test_accepts_two_distinct_secure_providers(self):
         env = {
             "SOLANA_PROVIDER_A_ID": "alpha",
