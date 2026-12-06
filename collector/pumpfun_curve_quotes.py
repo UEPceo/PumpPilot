@@ -22,6 +22,7 @@ from solders.pubkey import Pubkey
 from .pump_fee_quote_integration import (
     fetch_bonding_curve_fee_schedule, persist_fee_schedule_evidence,
 )
+from .rpc_rate_limit import wait_for_provider_slot, record_provider_rate_limit
 
 LOG = logging.getLogger("pumppilot.pumpfun_curve_quotes")
 PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
