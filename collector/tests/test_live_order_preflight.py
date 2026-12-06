@@ -74,6 +74,7 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
         parsed = self.parse(self.payload())
         self.assertEqual(parsed["in_amount"], 10_000_000)
         self.assertEqual(parsed["out_amount"], 987654321)
+        self.assertEqual(parsed["min_out_amount"], 980000000)
         self.assertEqual(parsed["transaction_version"], 0)
         self.assertEqual(parsed["network_fees"]["prioritizationFeeLamports"], 0)
         self.assertEqual(parsed["missing_network_fees"], [])

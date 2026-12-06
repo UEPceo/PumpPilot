@@ -28,6 +28,24 @@ The input amount is denominated in lamports because the input mint is wrapped SO
 - Exact-output sell route quote to estimate gross round-trip route return. The sell leg is quote-only because the wallet does not yet own the bought tokens.
 - Explicit fail-closed output for missing Token-2022 transfer-fee verification, mint decimals/token-program verification, program/account allowlist, complete stressed round-trip costs, a fresh sell transaction and simulation at exit, Turnkey signing, finalized reconciliation and durable arming/kill-switch.
 
+
+## Exact-quantity SELL preflight
+
+The companion `collector.live_sell_preflight` module builds a Jupiter Swap API v2 SELL order using the exact raw token quantity supplied by the caller, binds the request to the dedicated taker wallet, validates the unsigned transaction, simulates those exact bytes on both configured HTTPS RPC providers, and checks blockhash freshness against both providers.
+
+Run it with:
+
+```bash
+PUMPPILOT_SELL_MINT="<token mint>" \
+PUMPPILOT_SELL_TOKEN_AMOUNT_RAW="<exact raw token balance from a reconciled position>" \
+TURNKEY_SOLANA_PUBLIC_KEY="<dedicated wallet public key>" \
+SOLANA_PROVIDER_A_HTTP="<provider A HTTPS RPC>" \
+SOLANA_PROVIDER_B_HTTP="<provider B HTTPS RPC>" \
+python -m collector.live_sell_preflight
+```
+
+The raw amount is an integer in the token's smallest units; it is not a floating-point UI amount. The preflight reports Jupiter's quoted output and minimum output threshold separately, along with signature, priority and rent fees. It still fails closed for execution: the caller must independently prove a fresh dual-RPC owner token balance, Token-2022 transfer-fee state, exact instruction-account identity, complete net proceeds/costs, signer policy, finality and durable idempotent reconciliation. A simulation failure is not bypassed and a successful simulation does not sign or broadcast.
+
 ## Safety boundary
 
 This module never signs, broadcasts, calls Jupiter `/execute`, records a fill or changes wallet balances. The unsigned transaction is held in memory only and is not included in the output. A successful simulation does not make an order executable: `execution_ready` remains false until every missing control is implemented and independently validated.

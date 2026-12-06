@@ -154,6 +154,7 @@ def parse_execution_order(
         "taker": taker,
         "in_amount": amount,
         "out_amount": int(out_amount),
+        "min_out_amount": int(min_out_amount),
         "router": router,
         "route_labels": labels,
         "price_impact": str(impact),
