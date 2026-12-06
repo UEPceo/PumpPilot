@@ -103,19 +103,23 @@ def parse_order_quote(payload: dict, expected_input: str, *, require_transaction
     transaction_sha256 = None
     request_id = payload.get("requestId")
     transaction = payload.get("transaction")
+    transaction_build_error_code = payload.get("errorCode") if require_transaction else None
     if require_transaction:
-        if not isinstance(request_id, str) or not request_id.strip():
-            raise JupiterQuoteError("order_request_id_missing")
-        if not isinstance(transaction, str) or not transaction:
-            raise JupiterQuoteError("order_transaction_missing")
-        try:
-            raw_transaction = base64.b64decode(transaction, validate=True)
-        except (ValueError, TypeError):
-            raise JupiterQuoteError("order_transaction_invalid_base64") from None
-        # Solana transactions are single-packet messages; reject oversized or empty payloads.
-        if not raw_transaction or len(raw_transaction) > 1232:
-            raise JupiterQuoteError("order_transaction_size_invalid")
-        transaction_sha256 = hashlib.sha256(raw_transaction).hexdigest()
+        if transaction not in (None, ""):
+            if not isinstance(transaction, str):
+                raise JupiterQuoteError("order_transaction_invalid_type")
+            if not isinstance(request_id, str) or not request_id.strip():
+                raise JupiterQuoteError("order_request_id_missing")
+            try:
+                raw_transaction = base64.b64decode(transaction, validate=True)
+            except (ValueError, TypeError):
+                raise JupiterQuoteError("order_transaction_invalid_base64") from None
+            # Solana transactions are single-packet messages; reject oversized or empty payloads.
+            if not raw_transaction or len(raw_transaction) > 1232:
+                raise JupiterQuoteError("order_transaction_size_invalid")
+            transaction_sha256 = hashlib.sha256(raw_transaction).hexdigest()
+        elif transaction not in (None, ""):
+            raise JupiterQuoteError("order_transaction_invalid_type")
     elif transaction is not None:
         raise JupiterQuoteError("unexpected_transaction_without_taker")
     in_amount = payload.get("inAmount")
@@ -147,6 +151,7 @@ def parse_order_quote(payload: dict, expected_input: str, *, require_transaction
         "priority_fee_payer": payload.get("prioritizationFeePayer"),
         "rent_fee_payer": payload.get("rentFeePayer"),
         "transaction_sha256": transaction_sha256,
+        "transaction_build_error_code": transaction_build_error_code,
         "request_id_present": bool(request_id),
     }
 
@@ -177,7 +182,13 @@ async def fetch_order_quote(session: aiohttp.ClientSession, input_mint: str,
             raise JupiterQuoteError("jupiter_upstream_unavailable")
         response.raise_for_status()
         payload = await response.json(content_type=None)
-    if payload.get("errorCode") or payload.get("error"):
+    if payload.get("error") or (
+        payload.get("errorCode") and not (
+            isinstance(payload.get("inAmount"), str)
+            and isinstance(payload.get("outAmount"), str)
+            and payload.get("routePlan")
+        )
+    ):
         raise JupiterQuoteError("jupiter_no_route_or_quote_error")
     # Some /order response versions omit inputMint/outputMint. When present,
     # bind them strictly to the request; the exact input amount is always checked
@@ -254,7 +265,7 @@ async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
     transactions_built = bool(buy.get("transaction_sha256") and sell.get("transaction_sha256"))
     missing = ["transaction_simulation", "landing_confirmation"]
     if not transactions_built:
-        missing.append("transaction_building_requires_paper_taker_public_key")
+        missing.append("buy_sell_unsigned_transaction_pair_incomplete")
     missing.append("token_2022_transfer_fee_verification")
     if not network_fees_complete:
         missing.append("network_fee_estimates")
