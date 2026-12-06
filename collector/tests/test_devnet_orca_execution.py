@@ -1,5 +1,7 @@
 import base64
+import os
 import unittest
+from unittest.mock import patch
 
 from solders.hash import Hash
 from solders.instruction import Instruction
@@ -11,6 +13,7 @@ from solders.transaction import VersionedTransaction
 
 from collector.devnet_orca_execution import (
     DevnetOrcaExecutionError,
+    _rpc,
     verify_signed_transaction_pair,
     reconcile_dual_finalized_swaps,
     reconcile_finalized_swap,
@@ -151,6 +154,61 @@ class DevnetOrcaReconciliationTests(unittest.TestCase):
                 input_mint=WSOL, output_mint=TOKEN,
                 input_amount_raw="1000000", minimum_output_raw="900000",
             )
+
+
+
+class _FakeRpcResponse:
+    status = 200
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return None
+
+    async def json(self, content_type=None):
+        return {"jsonrpc": "2.0", "id": 1, "result": "devnet-genesis"}
+
+
+class _FakeRpcSession:
+    def __init__(self):
+        self.headers = None
+        self.url = None
+
+    def post(self, url, *, json, headers):
+        self.url = url
+        self.headers = headers
+        return _FakeRpcResponse()
+
+
+class DevnetOrcaRpcAuthenticationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tatum_devnet_rpc_uses_x_api_key_header(self):
+        session = _FakeRpcSession()
+        with patch.dict(os.environ, {"TATUM_API_KEY": "test-key"}):
+            result = await _rpc(
+                session, "https://solana-devnet.gateway.tatum.io",
+                "getGenesisHash", [],
+            )
+        self.assertEqual(result, "devnet-genesis")
+        self.assertEqual(session.headers, {"x-api-key": "test-key"})
+
+    async def test_tatum_devnet_rpc_fails_closed_without_api_key(self):
+        session = _FakeRpcSession()
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(DevnetOrcaExecutionError, "tatum_devnet_rpc_api_key_missing"):
+                await _rpc(
+                    session, "https://solana-devnet.gateway.tatum.io",
+                    "getGenesisHash", [],
+                )
+
+    async def test_non_tatum_devnet_rpc_does_not_receive_tatum_key(self):
+        session = _FakeRpcSession()
+        with patch.dict(os.environ, {"TATUM_API_KEY": "test-key"}):
+            await _rpc(
+                session, "https://api.devnet.solana.com",
+                "getGenesisHash", [],
+            )
+        self.assertEqual(session.headers, {})
 
 
 if __name__ == "__main__":

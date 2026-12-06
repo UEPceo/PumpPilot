@@ -1,0 +1,175 @@
+name: PumpPilot Devnet real-swap operation battery
+
+on:
+  push:
+    branches: [devnet/authorized-orca-operation-battery]
+    paths:
+      - '.github/workflows/devnet-orca-operation-battery.yml'
+      - 'deployment/devnet-orca/**'
+      - 'collector/**'
+  workflow_dispatch:
+    inputs:
+      confirm_devnet_battery:
+        description: "Authorize three 0.001 SOL WSOL/devUSDC round trips on Solana Devnet only"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pumppilot-devnet-orca-operation-battery
+  cancel-in-progress: true
+
+jobs:
+  devnet-operation-battery:
+    if: github.event_name == 'workflow_dispatch' && inputs.confirm_devnet_battery == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      DATABASE_URL: ${{ secrets.PUMPPILOT_RESEARCH_DATABASE_URL }}
+      TURNKEY_API_PUBLIC_KEY: ${{ secrets.TURNKEY_API_PUBLIC_KEY }}
+      TURNKEY_API_PRIVATE_KEY: ${{ secrets.TURNKEY_API_PRIVATE_KEY }}
+      TURNKEY_ORGANIZATION_ID: ${{ secrets.TURNKEY_ORGANIZATION_ID }}
+      TURNKEY_PRIVATE_KEY_ID: ${{ secrets.TURNKEY_PRIVATE_KEY_ID }}
+      TURNKEY_SOLANA_PUBLIC_KEY: ${{ secrets.TURNKEY_SOLANA_PUBLIC_KEY }}
+      TURNKEY_PAPER_ACCOUNT_ID: ${{ secrets.TURNKEY_PAPER_ACCOUNT_ID }}
+      TURNKEY_API_BASE_URL: ${{ secrets.TURNKEY_API_BASE_URL || 'https://api.turnkey.com' }}
+      PUMPPILOT_DEVNET_WALLET: ${{ secrets.TURNKEY_SOLANA_PUBLIC_KEY }}
+      PUMPPILOT_DEVNET_RPC_URL_A: https://solana-devnet.gateway.tatum.io
+      TATUM_API_KEY: ${{ secrets.TATUM_API_KEY }}
+      PUMPPILOT_DEVNET_RPC_URL_B: https://api.devnet.solana.com
+      PUMPPILOT_DEVNET_API_URL: http://127.0.0.1:8080
+      PUMPPILOT_EXECUTION_CLUSTER: devnet
+      PUMPPILOT_DEVNET_SIGNING_APPROVED: "true"
+      PUMPPILOT_DEVNET_ORCA_RUNNER_ENABLED: "true"
+      PUMPPILOT_DEVNET_ORCA_BROADCAST_APPROVED: "true"
+      COLLECTOR_API_HOST: 127.0.0.1
+      COLLECTOR_API_PORT: "8080"
+      LOG_LEVEL: INFO
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: collector/requirements.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: deployment/devnet-orca/package.json
+      - name: Install pinned collector and Orca planner dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install -r collector/requirements.txt
+          cd deployment/devnet-orca
+          npm install --no-audit --no-fund
+      - name: Validate Devnet-only configuration and Turnkey binding
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in DATABASE_URL TURNKEY_API_PUBLIC_KEY TURNKEY_API_PRIVATE_KEY TURNKEY_ORGANIZATION_ID TURNKEY_PRIVATE_KEY_ID TURNKEY_SOLANA_PUBLIC_KEY TURNKEY_PAPER_ACCOUNT_ID TATUM_API_KEY PUMPPILOT_DEVNET_RPC_URL_A PUMPPILOT_DEVNET_RPC_URL_B; do
+            value="${!name:-}"
+            if [[ -z "$value" ]]; then echo "::error::Missing required Actions secret/configuration: $name"; exit 1; fi
+          done
+          python - <<'PY'
+          import os
+          from urllib.parse import urlparse
+          a = urlparse(os.environ['PUMPPILOT_DEVNET_RPC_URL_A'])
+          b = urlparse(os.environ['PUMPPILOT_DEVNET_RPC_URL_B'])
+          assert a.scheme == 'https' and b.scheme == 'https', 'Devnet RPCs must use HTTPS'
+          assert a.hostname and b.hostname and a.hostname != b.hostname, 'Two independent Devnet RPC hosts required'
+          assert os.environ['TURNKEY_SOLANA_PUBLIC_KEY'].strip() == os.environ['PUMPPILOT_DEVNET_WALLET'].strip(), 'Turnkey wallet binding mismatch'
+          print('Two distinct HTTPS Devnet RPCs and the Turnkey public wallet binding are configured.')
+          PY
+      - name: Run Orca planner and round-trip policy tests
+        working-directory: deployment/devnet-orca
+        run: npm test
+      - name: Apply ordered database migrations
+        run: python -m collector.migrate
+      - name: Create ephemeral loopback API credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          jwt_secret="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+          paper_secret="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+          echo "::add-mask::$jwt_secret"
+          echo "::add-mask::$paper_secret"
+          printf 'PUMPPILOT_JWT_SECRET=%s\n' "$jwt_secret" >> "$GITHUB_ENV"
+          printf 'PUMPPILOT_INTERNAL_PAPER_SECRET=%s\n' "$paper_secret" >> "$GITHUB_ENV"
+          unset jwt_secret paper_secret
+      - name: Start private loopback collector API
+        shell: bash
+        run: |
+          set -euo pipefail
+          nohup python -m collector.api > devnet-collector-api.log 2>&1 &
+          echo "$!" > devnet-collector-api.pid
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:8080/health >/dev/null; then
+              echo 'Private collector API is healthy on loopback.'
+              exit 0
+            fi
+            sleep 2
+          done
+          cat devnet-collector-api.log
+          exit 1
+      - name: Execute three bounded Devnet Orca round trips
+        working-directory: deployment/devnet-orca
+        run: npm run round-trip-battery
+      - name: Verify six finalized and reconciled Devnet swaps in the journal
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import asyncio, json, os
+          import asyncpg
+          async def main():
+              conn = await asyncpg.connect(os.environ['DATABASE_URL'])
+              try:
+                  rows = await conn.fetch(
+                      "SELECT status, count(*) AS n FROM devnet_orca_executions "
+                      "WHERE wallet=$1 AND created_at >= now()-interval '45 minutes' GROUP BY status ORDER BY status",
+                      os.environ['TURNKEY_SOLANA_PUBLIC_KEY'],
+                  )
+                  counts = {row['status']: row['n'] for row in rows}
+                  signatures = await conn.fetchval(
+                      "SELECT count(*) FROM devnet_orca_executions WHERE wallet=$1 "
+                      "AND created_at >= now()-interval '45 minutes' AND status='reconciled' AND signature IS NOT NULL",
+                      os.environ['TURNKEY_SOLANA_PUBLIC_KEY'],
+                  )
+                  events = await conn.fetchval(
+                      "SELECT count(*) FROM devnet_orca_execution_events e "
+                      "JOIN devnet_orca_executions x USING (execution_id) "
+                      "WHERE x.wallet=$1 AND x.created_at >= now()-interval '45 minutes'",
+                      os.environ['TURNKEY_SOLANA_PUBLIC_KEY'],
+                  )
+                  print(json.dumps({'execution_status_counts': counts, 'reconciled_signatures': signatures, 'journal_events': events}, sort_keys=True))
+                  if counts.get('reconciled', 0) != 6 or signatures != 6 or events < 24:
+                      raise SystemExit('Devnet battery journal does not contain six fully reconciled swaps')
+              finally:
+                  await conn.close()
+          asyncio.run(main())
+          PY
+      - name: Clear ephemeral API credentials
+        if: always()
+        shell: bash
+        run: |
+          echo 'PUMPPILOT_JWT_SECRET=' >> "$GITHUB_ENV"
+          echo 'PUMPPILOT_INTERNAL_PAPER_SECRET=' >> "$GITHUB_ENV"
+      - name: Stop private collector API
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f devnet-collector-api.pid ]]; then kill "$(cat devnet-collector-api.pid)" 2>/dev/null || true; fi
+      - name: Upload Devnet operation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pumppilot-devnet-orca-operation-battery
+          path: devnet-collector-api.log
+          if-no-files-found: warn
+          retention-days: 14
+

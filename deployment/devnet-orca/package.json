@@ -8,7 +8,8 @@
   "scripts": {
     "test": "node --test",
     "plan": "node ./src/plan-swap.mjs",
-    "round-trip": "node src/round-trip.mjs"
+    "round-trip": "node src/round-trip.mjs",
+    "round-trip-battery": "node src/round-trip-battery.mjs"
   },
   "dependencies": {
     "@orca-so/whirlpools": "8.0.1",

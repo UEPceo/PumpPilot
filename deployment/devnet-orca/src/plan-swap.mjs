@@ -26,7 +26,79 @@ const MAX_INPUT_LAMPORTS = 5_000_000n;
 const MAX_SLIPPAGE_BPS = 100;
 const MAX_TX_BYTES = 1232;
 const WRAPPED_SOL_MINT = "So11111111111111111111111111111111111111112";
+
 const ADDRESS_ENCODER = getAddressEncoder();
+
+// @solana/kit and the planner share this process-wide transport. Pace every
+// request to the two configured Devnet hosts, including SDK-internal reads,
+// and retry only transient provider throttling/server responses.
+const DEVNET_RPC_HOSTS = new Set(
+  ["PUMPPILOT_DEVNET_RPC_URL_A", "PUMPPILOT_DEVNET_RPC_URL_B"]
+    .map((name) => process.env[name]?.trim())
+    .filter(Boolean)
+    .map((value) => {
+      try { return new URL(value).host; } catch { return ""; }
+    })
+    .filter(Boolean),
+);
+if (DEVNET_RPC_HOSTS.size === 2 && !globalThis.__pumppilotDevnetRpcTransportInstalled) {
+  const nativeFetch = globalThis.fetch.bind(globalThis);
+  const hostQueues = new Map();
+  const lastStartedAt = new Map();
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  globalThis.fetch = async (input, init) => {
+    let host;
+    try {
+      const rawUrl = typeof input === "string" || input instanceof URL ? input : input.url;
+      host = new URL(rawUrl).host;
+    } catch {
+      return nativeFetch(input, init);
+    }
+    if (!DEVNET_RPC_HOSTS.has(host)) return nativeFetch(input, init);
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const previous = hostQueues.get(host) ?? Promise.resolve();
+      let release;
+      const gate = new Promise((resolve) => { release = resolve; });
+      const tail = previous.then(() => gate);
+      hostQueues.set(host, tail);
+      await previous;
+      const elapsed = Date.now() - (lastStartedAt.get(host) ?? 0);
+      if (elapsed < 250) await sleep(250 - elapsed);
+      lastStartedAt.set(host, Date.now());
+
+      let response;
+      try {
+        const requestInput = typeof Request !== "undefined" && input instanceof Request
+          ? input.clone() : input;
+        let requestInit = init;
+        if (host === "solana-devnet.gateway.tatum.io") {
+          const apiKey = process.env.TATUM_API_KEY?.trim();
+          if (!apiKey) throw new Error("tatum_devnet_rpc_api_key_missing");
+          const headers = new Headers(init?.headers ??
+            (typeof Request !== "undefined" && input instanceof Request ? input.headers : undefined));
+          headers.set("x-api-key", apiKey);
+          requestInit = { ...init, headers };
+        }
+        response = await nativeFetch(requestInput, requestInit);
+      } finally {
+        release();
+        if (hostQueues.get(host) === tail) hostQueues.delete(host);
+      }
+
+      if (![429, 500, 502, 503, 504].includes(response.status) || attempt === 4) {
+        return response;
+      }
+      const retryAfter = Number(response.headers.get("retry-after"));
+      const delayMs = Number.isFinite(retryAfter) && retryAfter > 0
+        ? Math.min(20_000, retryAfter * 1000)
+        : Math.min(16_000, 1_000 * (2 ** attempt));
+      await sleep(delayMs);
+    }
+    throw new Error("devnet_rpc_transport_retry_exhausted");
+  };
+  globalThis.__pumppilotDevnetRpcTransportInstalled = true;
+}
 
 export function assertDevnetGenesis(genesis) {
   if (genesis !== DEVNET_GENESIS) throw new Error("devnet_genesis_hash_mismatch");
@@ -91,16 +163,28 @@ export function assertPoolPair(poolInfo, requestedPool, inputMint, outputMint) {
 }
 
 async function rpcCall(url, method, params = []) {
-  const response = await fetch(url, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!response.ok) throw new Error(`devnet_rpc_http_${response.status}`);
-  const payload = await response.json();
-  if (payload.error || !("result" in payload)) throw new Error(`devnet_rpc_${method}_failed`);
-  return payload.result;
+  let lastStatus = 0;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (response.ok) {
+      const payload = await response.json();
+      if (payload.error || !("result" in payload)) throw new Error(`devnet_rpc_${method}_failed`);
+      return payload.result;
+    }
+    lastStatus = response.status;
+    if (![429, 500, 502, 503, 504].includes(response.status) || attempt === 3) break;
+    const retryAfter = Number(response.headers.get("retry-after"));
+    const delayMs = Number.isFinite(retryAfter) && retryAfter > 0
+      ? Math.min(15_000, retryAfter * 1000)
+      : Math.min(8_000, 1_000 * (2 ** attempt));
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+  }
+  throw new Error(`devnet_rpc_http_${lastStatus}_retries_exhausted`);
 }
 
 function accountDigest(account) {
@@ -112,6 +196,37 @@ function accountDigest(account) {
     throw new Error("orca_pool_account_not_data_account");
   }
   return createHash("sha256").update(account.data[0], "base64").digest("hex");
+}
+
+function rawAccountDigest(account) {
+  if (!account || typeof account.owner !== "string" || !Array.isArray(account.data) ||
+      typeof account.data[0] !== "string" || account.executable === true) {
+    throw new Error("devnet_account_missing_or_malformed");
+  }
+  return createHash("sha256").update(account.owner).update(":").update(account.data[0], "base64").digest("hex");
+}
+
+async function fetchAgreedAccountPair(rpcA, rpcB, accountAddress, errorCode) {
+  let lastEvidence = "no_response";
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const [a, b] = await Promise.all([
+      rpcCall(rpcA, "getAccountInfo", [accountAddress, { encoding: "base64", commitment: "finalized" }]),
+      rpcCall(rpcB, "getAccountInfo", [accountAddress, { encoding: "base64", commitment: "finalized" }]),
+    ]);
+    const slotA = a?.context?.slot;
+    const slotB = b?.context?.slot;
+    const slotsValid = Number.isSafeInteger(slotA) && Number.isSafeInteger(slotB);
+    const delta = slotsValid ? Math.abs(slotA - slotB) : "invalid";
+    const hashesEqual = Boolean(a?.value && b?.value &&
+      rawAccountDigest(a.value) === rawAccountDigest(b.value));
+    lastEvidence = `slots_${slotA}_${slotB}_delta_${delta}_hash_equal_${hashesEqual}`;
+    // Finalized account bytes must match exactly; tolerate up to eight slots of provider lag.
+    if (a?.value && b?.value && slotsValid && delta <= 8 && hashesEqual) {
+      return { a, b };
+    }
+    if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  throw new Error(`${errorCode}_${lastEvidence}`);
 }
 
 function rawAccountBytes(account, expectedOwner, code) {
@@ -180,8 +295,8 @@ async function planDevnetExactInputSwap({
   tickSpacing = 64,
   slippageBps = 50,
 }, tradeSide = "buy") {
-  if (!wallet || !pool || !inputMint || !outputMint) {
-    throw new Error("wallet_pool_and_both_mints_required");
+  if (!wallet || !inputMint || !outputMint) {
+    throw new Error("wallet_and_both_mints_required");
   }
   assertIndependentHttpsRpcUrls(rpcA, rpcB);
   if (tradeSide === "buy") {
@@ -209,23 +324,6 @@ async function planDevnetExactInputSwap({
   assertDevnetGenesis(genesisA);
   assertDevnetGenesis(genesisB);
 
-  const poolAddress = address(pool);
-  const configAddress = WhirlpoolDeployment.devnet.configAddress;
-  const [poolA, poolB, configA, configB] = await Promise.all([
-    rpcCall(rpcA, "getAccountInfo", [pool, { encoding: "base64", commitment: "confirmed" }]),
-    rpcCall(rpcB, "getAccountInfo", [pool, { encoding: "base64", commitment: "confirmed" }]),
-    rpcCall(rpcA, "getAccountInfo", [configAddress, { encoding: "base64", commitment: "confirmed" }]),
-    rpcCall(rpcB, "getAccountInfo", [configAddress, { encoding: "base64", commitment: "confirmed" }]),
-  ]);
-  const poolHashA = accountDigest(poolA.value);
-  const poolHashB = accountDigest(poolB.value);
-  if (poolHashA !== poolHashB) throw new Error("devnet_pool_rpc_disagreement");
-  assertPoolOwner(configA.value?.owner);
-  assertPoolOwner(configB.value?.owner);
-  if (accountDigest(configA.value) !== accountDigest(configB.value)) {
-    throw new Error("devnet_orca_config_rpc_disagreement");
-  }
-
   const rpcClientA = createSolanaRpc(devnet(rpcA));
   const rpcClientB = createSolanaRpc(devnet(rpcB));
   const [poolInfoA, poolInfoB] = await Promise.all([
@@ -236,50 +334,50 @@ async function planDevnetExactInputSwap({
       rpcClientB, address(inputMint), address(outputMint), tickSpacing, WhirlpoolDeployment.devnet,
     ),
   ]);
+  const derivedPoolAddress = address(poolInfoA.address);
+  const poolAddress = pool ? address(pool) : derivedPoolAddress;
+  if (poolAddress !== derivedPoolAddress) throw new Error("orca_pool_address_mismatch");
+  const configAddress = WhirlpoolDeployment.devnet.configAddress;
+  const [poolPair, configPair] = await Promise.all([
+    fetchAgreedAccountPair(rpcA, rpcB, poolAddress, "devnet_pool_rpc_disagreement"),
+    fetchAgreedAccountPair(rpcA, rpcB, configAddress, "devnet_orca_config_rpc_disagreement"),
+  ]);
+  const poolA = poolPair.a;
+  const poolB = poolPair.b;
+  const configA = configPair.a;
+  const configB = configPair.b;
+  accountDigest(poolA.value);
+  accountDigest(poolB.value);
+  assertPoolOwner(configA.value?.owner);
+  assertPoolOwner(configB.value?.owner);
+  accountDigest(configA.value);
+  accountDigest(configB.value);
+
   const stateA = assertPoolPair(poolInfoA, poolAddress, inputMint, outputMint);
   const stateB = assertPoolPair(poolInfoB, poolAddress, inputMint, outputMint);
   if (JSON.stringify(safeJson(stateA)) !== JSON.stringify(safeJson(stateB))) {
     throw new Error("devnet_decoded_pool_state_disagreement");
   }
-  const [mintA, mintB, vaultA, vaultB, mintA2, mintB2] = await Promise.all([
-    rpcCall(rpcA, "getAccountInfo", [inputMint, { encoding: "base64", commitment: "confirmed" }]),
-    rpcCall(rpcA, "getAccountInfo", [outputMint, { encoding: "base64", commitment: "confirmed" }]),
-    rpcCall(rpcA, "getAccountInfo", [stateA.tokenVaultA, { encoding: "base64", commitment: "confirmed" }]),
-    rpcCall(rpcA, "getAccountInfo", [stateA.tokenVaultB, { encoding: "base64", commitment: "confirmed" }]),
-    rpcCall(rpcB, "getAccountInfo", [inputMint, { encoding: "base64", commitment: "confirmed" }]),
-    rpcCall(rpcB, "getAccountInfo", [outputMint, { encoding: "base64", commitment: "confirmed" }]),
+  const [mintInputPair, mintOutputPair, vaultAPair, vaultBPair] = await Promise.all([
+    fetchAgreedAccountPair(rpcA, rpcB, inputMint, "devnet_input_mint_rpc_disagreement"),
+    fetchAgreedAccountPair(rpcA, rpcB, outputMint, "devnet_output_mint_rpc_disagreement"),
+    fetchAgreedAccountPair(rpcA, rpcB, stateA.tokenVaultA, "devnet_vault_a_rpc_disagreement"),
+    fetchAgreedAccountPair(rpcA, rpcB, stateA.tokenVaultB, "devnet_vault_b_rpc_disagreement"),
   ]);
-  const mintInput = verifyClassicMint(mintA.value, inputMint);
-  const mintOutput = verifyClassicMint(mintB.value, outputMint);
-  verifyClassicMint(mintA2.value, inputMint);
-  verifyClassicMint(mintB2.value, outputMint);
-  if (createHash("sha256").update(mintA.value.data[0], "base64").digest("hex") !==
-      createHash("sha256").update(mintA2.value.data[0], "base64").digest("hex") ||
-      createHash("sha256").update(mintB.value.data[0], "base64").digest("hex") !==
-      createHash("sha256").update(mintB2.value.data[0], "base64").digest("hex")) {
-    throw new Error("devnet_mint_rpc_disagreement");
-  }
-  const vaultAmountA = verifyVault(vaultA.value, stateA.tokenMintA, pool);
-  const vaultAmountB = verifyVault(vaultB.value, stateA.tokenMintB, pool);
+  const mintInput = verifyClassicMint(mintInputPair.a.value, inputMint);
+  const mintOutput = verifyClassicMint(mintOutputPair.a.value, outputMint);
+  verifyClassicMint(mintInputPair.b.value, inputMint);
+  verifyClassicMint(mintOutputPair.b.value, outputMint);
+  const vaultAmountA = verifyVault(vaultAPair.a.value, stateA.tokenMintA, poolAddress);
+  const vaultAmountB = verifyVault(vaultBPair.a.value, stateA.tokenMintB, poolAddress);
+  verifyVault(vaultAPair.b.value, stateB.tokenMintA, poolAddress);
+  verifyVault(vaultBPair.b.value, stateB.tokenMintB, poolAddress);
   if (stateA.tokenMintA !== inputMint && stateA.tokenMintB !== inputMint) {
     throw new Error("orca_input_mint_not_in_pool");
   }
   if (stateA.tokenMintA !== outputMint && stateA.tokenMintB !== outputMint) {
     throw new Error("orca_output_mint_not_in_pool");
   }
-  const rpcBVaults = await Promise.all([
-    rpcCall(rpcB, "getAccountInfo", [stateB.tokenVaultA, { encoding: "base64", commitment: "confirmed" }]),
-    rpcCall(rpcB, "getAccountInfo", [stateB.tokenVaultB, { encoding: "base64", commitment: "confirmed" }]),
-  ]);
-  verifyVault(rpcBVaults[0].value, stateB.tokenMintA, pool);
-  verifyVault(rpcBVaults[1].value, stateB.tokenMintB, pool);
-  if (createHash("sha256").update(vaultA.value.data[0], "base64").digest("hex") !==
-      createHash("sha256").update(rpcBVaults[0].value.data[0], "base64").digest("hex") ||
-      createHash("sha256").update(vaultB.value.data[0], "base64").digest("hex") !==
-      createHash("sha256").update(rpcBVaults[1].value.data[0], "base64").digest("hex")) {
-    throw new Error("devnet_vault_rpc_disagreement");
-  }
-
   setNativeMintWrappingStrategy("ata");
   const payer = createNoopSigner(address(wallet));
   const { instructions, quote, additionalSigners = [] } = await swapInstructions(

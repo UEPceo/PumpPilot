@@ -73,9 +73,16 @@ async def _rpc(
     params: list[Any],
 ) -> Any:
     try:
+        headers: dict[str, str] = {}
+        if urlparse(url).hostname == "solana-devnet.gateway.tatum.io":
+            api_key = os.getenv("TATUM_API_KEY", "").strip()
+            if not api_key:
+                raise DevnetOrcaExecutionError("tatum_devnet_rpc_api_key_missing")
+            headers["x-api-key"] = api_key
         async with session.post(
             url,
             json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+            headers=headers,
         ) as response:
             if response.status != 200:
                 raise DevnetOrcaExecutionError(f"devnet_orca_rpc_http_{response.status}")
