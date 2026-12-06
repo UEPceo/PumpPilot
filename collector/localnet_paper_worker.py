@@ -27,11 +27,13 @@ async def _enqueue_latest_authorized(pool: asyncpg.Pool, account_id: UUID) -> in
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """WITH latest AS (
-                   SELECT DISTINCT ON (mint)
-                          decision_id,account_id,mint,action,created_at
-                   FROM paper_decisions
-                   WHERE account_id=$1
-                   ORDER BY mint,created_at DESC,decision_id DESC
+                   SELECT DISTINCT ON (d.mint)
+                          d.decision_id,d.account_id,d.mint,d.action,d.created_at
+                   FROM paper_decisions d
+                   JOIN paper_accounts a ON a.account_id=d.account_id
+                   WHERE d.account_id=$1
+                     AND a.paused=FALSE AND a.entries_frozen=FALSE
+                   ORDER BY d.mint,d.created_at DESC,d.decision_id DESC
                ),
                eligible AS (
                    SELECT decision_id,account_id,mint
