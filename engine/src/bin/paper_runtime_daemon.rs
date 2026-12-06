@@ -1,6 +1,6 @@
 //! Persistent PAPER supervisor. Startup restores positions and reconciled closed-trade
-//! learning before readiness. Entries require complete typed evidence and a simulated,
-//! fee-complete execution quote; exits require an exact-quantity simulated sell quote.
+//! learning before readiness. Quote-only candidates may enter only through the separately
+//! stressed conservative PAPER model; LIVE authorization remains unavailable.
 use pumppilot_engine::paper_execution::{PaperBook, PaperOpenRequest, PaperCloseRequest, PaperExitReason};
 use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
 use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, decode_collector_strategy_input_json, CollectorAdapterError};
@@ -674,7 +674,7 @@ fn process_candidate_preselection(
                         decision.action = pumppilot_engine::strategy::EntryAction::Watch;
                         decision.estimated_position_sol = 0.0;
                         decision.research_mode = false;
-                        decision.reasons.push("jupiter_round_trip_quote_not_paper_simulation_eligible");
+                        decision.reasons.push("jupiter_round_trip_quote_model_gate_closed");
                     }
                     // A fresh quote-only route may pass the separate conservative PAPER
                     // model, which applies measured network fees plus 50 bps adverse slippage
