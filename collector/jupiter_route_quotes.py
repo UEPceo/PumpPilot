@@ -161,7 +161,8 @@ def apply_mint_authority_assessment(observation: dict, authority: dict) -> dict:
     """Only classic SPL Token mints with fresh dual-provider agreement have known zero transfer tax."""
     verified = (
         authority.get("status") == "available"
-        and authority.get("provider_count") == 2
+        and isinstance(authority.get("provider_count"), int)
+        and authority.get("provider_count") >= 2
         and authority.get("agreement") is True
         and authority.get("initialized") is True
         and isinstance(authority.get("decimals"), int)
