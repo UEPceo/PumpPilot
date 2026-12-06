@@ -252,8 +252,10 @@ class LocalValidatorSimulationBackend:
     async def simulate(self, *, encoded_transaction: str, expected_signer: str,
         expected_program_ids: set[str], mint: str, quote_mint: str,
         token_account: str, quote_account: str, leg: str,
-        expected_input_raw: int, minimum_output_raw: int) -> dict[str, Any]:
-        raw, invoked, account_keys = _transaction_programs(encoded_transaction, expected_signer)
+        expected_input_raw: int, minimum_output_raw: int,
+        resolved_lookup_tables: dict[str, list[str]] | None = None) -> dict[str, Any]:
+        raw, invoked, account_keys = _transaction_programs(
+            encoded_transaction, expected_signer, resolved_lookup_tables=resolved_lookup_tables)
         if not expected_program_ids:
             raise LocalValidatorError("transaction_program_allowlist_empty")
         if token_account not in account_keys or quote_account not in account_keys:
