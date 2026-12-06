@@ -374,6 +374,7 @@ async def run_live_order_preflight(
     missing = [
         "token_2022_transfer_fee_verification",
         "mint_decimals_and_token_program_verification",
+        "instruction_account_identity_allowlist",
         "complete_stressed_round_trip_cost_model",
         "fresh_sell_transaction_and_simulation_at_exit",
         "turnkey_signer_transaction_signing",
