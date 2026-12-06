@@ -27,17 +27,26 @@ from .pump_instruction_builder import BUYBACK_FEE_RECIPIENT_WALLETS, PUMPSWAP_PR
 async def _require_recent_paper_entry(pool, account_id: UUID, mint: str) -> dict:
     """Require a fresh, persisted PAPER entry decision before any localnet trade."""
     async with pool.acquire() as conn:
+        # Read the newest decision first, regardless of action or age. Filtering
+        # for entry actions in SQL would let an older EnterPaper survive a newer
+        # WATCH/Reject and incorrectly keep localnet execution authorized.
         row = await conn.fetchrow(
             """SELECT action,score,reasons,created_at
                FROM paper_decisions
                WHERE account_id=$1 AND mint=$2
-                 AND action IN ('EnterPaper','EnterPaperResearch')
-                 AND created_at >= now()-interval '120 seconds'
-                 AND created_at <= now()
-               ORDER BY created_at DESC LIMIT 1""",
+               ORDER BY created_at DESC,decision_id DESC LIMIT 1""",
             account_id, mint,
         )
-    if row is None:
+    if row is None or row["action"] not in {"EnterPaper", "EnterPaperResearch"}:
+        raise RuntimeError("localnet_execution_requires_fresh_persisted_paper_entry_decision")
+    from datetime import datetime, timedelta, timezone
+    created_at = row["created_at"]
+    if not isinstance(created_at, datetime):
+        raise RuntimeError("localnet_execution_paper_entry_timestamp_invalid")
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
+    if created_at < now - timedelta(seconds=120) or created_at > now:
         raise RuntimeError("localnet_execution_requires_fresh_persisted_paper_entry_decision")
     return dict(row)
 
