@@ -744,48 +744,49 @@ fn process_candidate_preselection(
             readiness_evidence, adapter_status, audit_source_envelope, missing_evidence, pumpfun_curve_quote,
             pumpfun_pumpswap_quote, quote_assessment_json, paper_entry_submitted
         );
-        client.record_candidate_strategy_decision(
-            account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
-        ).map_err(|e| format!("candidate_decision_persist:{e}"))?;
-        // A candidate can enter the persistent PAPER book only after the learner,
-        // full typed StrategyInput, on-chain flow, strategy-health and execution-model
-        // gates all pass again at the persisted entry boundary.
-        if quote_assessment_json.contains("\"quote_model_eligible\":true")
+        // Do not publish an EnterPaper decision until the persistent PAPER
+        // position has actually been committed. The localnet worker consumes the
+        // newest decision, so a pending WATCH must remain authoritative across crashes.
+        let entry_candidate = quote_assessment_json.contains("\"quote_model_eligible\":true")
             && (decision_json.contains("\"action\":\"EnterPaper\"")
-                || decision_json.contains("\"action\":\"EnterPaperResearch\"")) {
-            let deferred_reason = match open_candidate_paper_position(
+                || decision_json.contains("\"action\":\"EnterPaperResearch\""));
+        if entry_candidate {
+            let pending_id = candidate_observation_id_from_fingerprint(
+                &format!("{}|paper_entry_pending|{}", fingerprint, now_ms()),
+            );
+            let pending_decision = "{\"action\":\"Watch\",\"score\":0,\"research_mode\":false,\"stages_passed\":0,\"stages_total\":7,\"reasons\":[\"paper_entry_pending_final_commit\"]}";
+            let pending_evidence = format!(
+                "{{\"source\":\"paper_entry_pending_final_commit\",\"candidate_observation_id\":\"{}\",\"quote_model_eligible\":true,\"model_only\":true,\"live_execution_authorized\":false}}",
+                observation_id,
+            );
+            client.record_candidate_strategy_decision(
+                account_id, mint, &pending_id, pending_decision, &pending_evidence, now_ms(),
+            ).map_err(|error| format!("candidate_entry_pending_watch_persist:{error}"))?;
+            match open_candidate_paper_position(
                 client, account_id, book, runtime, mint, quote_size_lamports,
             ) {
                 Ok(Some(position_id)) => {
+                    client.record_candidate_strategy_decision(
+                        account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
+                    ).map_err(|error| format!("candidate_decision_persist_after_entry:{error}"))?;
                     eprintln!("paper_runtime_candidate_position_opened position_id={}", position_id);
-                    None
                 }
-                Ok(None) => Some("paper_entry_revalidation_deferred".to_string()),
+                Ok(None) => {
+                    eprintln!("paper_runtime_candidate_entry_deferred mint={} reason=final_gate_closed",
+                        &mint[..mint.len().min(10)]);
+                }
                 Err(error) => {
                     eprintln!(
                         "paper_runtime_candidate_entry_deferred mint={} error={}",
                         &mint[..mint.len().min(10)], safe_heartbeat_error(&error)
                     );
-                    if first_error.is_none() { first_error = Some(error.clone()); }
-                    Some(safe_heartbeat_error(&error))
+                    if first_error.is_none() { first_error = Some(error); }
                 }
-            };
-            // The localnet worker consumes the newest persisted PAPER decision.
-            // If the second, authoritative entry check did not open a position,
-            // persist a newer WATCH so the earlier EnterPaper cannot remain queued.
-            if let Some(reason) = deferred_reason {
-                let deferred_id = candidate_observation_id_from_fingerprint(
-                    &format!("{}|paper_entry_deferred|{}|{}", fingerprint, reason, now_ms()),
-                );
-                let deferred_decision = "{\"action\":\"Watch\",\"score\":0,\"research_mode\":false,\"stages_passed\":0,\"stages_total\":7,\"reasons\":[\"paper_entry_revalidation_deferred\"]}";
-                let deferred_evidence = format!(
-                    "{{\"source\":\"paper_entry_revalidation\",\"prior_observation_id\":\"{}\",\"reason\":\"{}\",\"quote_model_eligible\":true,\"model_only\":true,\"live_execution_authorized\":false}}",
-                    observation_id, reason,
-                );
-                client.record_candidate_strategy_decision(
-                    account_id, mint, &deferred_id, deferred_decision, &deferred_evidence, now_ms(),
-                ).map_err(|error| format!("candidate_entry_deferred_watch_persist:{error}"))?;
             }
+        } else {
+            client.record_candidate_strategy_decision(
+                account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
+            ).map_err(|error| format!("candidate_decision_persist:{error}"))?;
         }
         Ok(())
         })();
