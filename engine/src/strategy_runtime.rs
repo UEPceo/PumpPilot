@@ -415,6 +415,27 @@ impl AdaptiveNetEdgeRuntime {
         self.position_controllers.entry(position_id.to_string())
             .or_insert_with(AdaptiveController::default).evaluate(observation)
     }
+
+    /// Enrich market deterioration with the selected setup's reconciled closed-trade
+    /// expectancy before evaluating the per-position controller. Shadow outcomes and
+    /// quote-only observations never enter this learner; refresh_learner_history does.
+    pub fn evaluate_position_market_with_edge(
+        &mut self,
+        position_id: &str,
+        observation: &RegimeObservation,
+        key: SetupKey,
+    ) -> AdaptiveDecision {
+        let edge = self.learner.assess(key);
+        let mut enriched = observation.clone();
+        enriched.strategy_closed_trade_count = edge.sample_count.min(u32::MAX as usize) as u32;
+        enriched.strategy_expectancy_bps = match edge.action {
+            EdgeAction::Block => Some(edge.mean_net_return.unwrap_or(-0.10) * 10_000.0),
+            EdgeAction::ReduceResearchOnly | EdgeAction::AllowValidated =>
+                edge.mean_net_return.map(|value| value * 10_000.0),
+        };
+        self.evaluate_position_market(position_id, &enriched)
+    }
+
     /// Combine the live position controller with chart-indicator deterioration.
     /// This emits risk directives only; it never submits a sell or relaxes existing risk.
     pub fn evaluate_position_indicators(
@@ -424,7 +445,7 @@ impl AdaptiveNetEdgeRuntime {
         candles: &[crate::market::Candle],
         key: SetupKey,
     ) -> AdaptiveDecision {
-        let mut decision = self.evaluate_position_market(position_id, observation);
+        let mut decision = self.evaluate_position_market_with_edge(position_id, observation, key);
         let Some(indicators) = analyze_indicators(candles) else {
             decision.actions.push(PositionAction::FreezeNewEntries);
             decision.actions.push(PositionAction::ExitReview);
