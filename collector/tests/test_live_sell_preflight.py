@@ -39,7 +39,8 @@ class ExactQuantitySellPreflightTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_builds_and_simulates_sell_for_exact_raw_token_quantity(self):
         amount = 123456789012
-        with patch("collector.live_sell_preflight.asyncio.sleep", new=AsyncMock()) as sleep, \
+        with patch("collector.live_sell_preflight.reconcile_dual_rpc_owner_token_balance", new=AsyncMock(return_value={"checked": True, "available_balance_raw": amount + 10})) as balance, \
+             patch("collector.live_sell_preflight.asyncio.sleep", new=AsyncMock()) as sleep, \
              patch("collector.live_sell_preflight.fetch_execution_order", new=AsyncMock(return_value=self.order(amount))) as fetch, \
              patch("collector.live_sell_preflight.simulate_dual_rpc", new=AsyncMock(return_value={"passed": True, "slot_delta": 1})) as simulate, \
              patch("collector.live_sell_preflight.check_dual_rpc_blockhash_expiry", new=AsyncMock(return_value={"checked": True, "signing_permitted": False})) as expiry:
