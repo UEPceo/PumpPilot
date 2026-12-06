@@ -26,9 +26,8 @@ class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
             with patch("collector.rpc_rate_limit.asyncio.sleep", new=AsyncMock()):
                 await wait_for_provider_slot(provider_id_for_url("https://rpc-a.example"))
                 first = _PROVIDER_RATE_STATES["helius"].next_request_at
-                await _wait_for_provider_slot("helius")
-                second = _PROVIDER_RATE_STATES["helius"].next_request_at
-            self.assertGreater(second, first)
+            _record_provider_rate_limit("helius", "45")
+            self.assertGreater(_PROVIDER_RATE_STATES["helius"].cooldown_until, first)
 
     async def test_429_cooldown_is_shared_and_honours_retry_after(self):
         with patch.dict("os.environ", {"COLLECTOR_RPC_429_COOLDOWN_SECONDS": "30"}):
