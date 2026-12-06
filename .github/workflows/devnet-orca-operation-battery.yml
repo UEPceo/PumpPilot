@@ -37,8 +37,7 @@ jobs:
       TURNKEY_PAPER_ACCOUNT_ID: ${{ secrets.TURNKEY_PAPER_ACCOUNT_ID }}
       TURNKEY_API_BASE_URL: ${{ secrets.TURNKEY_API_BASE_URL || 'https://api.turnkey.com' }}
       PUMPPILOT_DEVNET_WALLET: ${{ secrets.TURNKEY_SOLANA_PUBLIC_KEY }}
-      DEVNET_RPC_URL: ${{ secrets.DEVNET_RPC_URL }}
-      PUMPPILOT_DEVNET_RPC_URL_A: ${{ secrets.DEVNET_RPC_URL }}
+      PUMPPILOT_DEVNET_RPC_URL_A: https://solana-devnet.api.onfinality.io/public
       PUMPPILOT_DEVNET_RPC_URL_B: https://api.devnet.solana.com
       PUMPPILOT_DEVNET_API_URL: http://127.0.0.1:8080
       PUMPPILOT_EXECUTION_CLUSTER: devnet
@@ -71,7 +70,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for name in DATABASE_URL TURNKEY_API_PUBLIC_KEY TURNKEY_API_PRIVATE_KEY TURNKEY_ORGANIZATION_ID TURNKEY_PRIVATE_KEY_ID TURNKEY_SOLANA_PUBLIC_KEY TURNKEY_PAPER_ACCOUNT_ID DEVNET_RPC_URL PUMPPILOT_DEVNET_RPC_URL_A PUMPPILOT_DEVNET_RPC_URL_B; do
+          for name in DATABASE_URL TURNKEY_API_PUBLIC_KEY TURNKEY_API_PRIVATE_KEY TURNKEY_ORGANIZATION_ID TURNKEY_PRIVATE_KEY_ID TURNKEY_SOLANA_PUBLIC_KEY TURNKEY_PAPER_ACCOUNT_ID PUMPPILOT_DEVNET_RPC_URL_A PUMPPILOT_DEVNET_RPC_URL_B; do
             value="${!name:-}"
             if [[ -z "$value" ]]; then echo "::error::Missing required Actions secret/configuration: $name"; exit 1; fi
           done
