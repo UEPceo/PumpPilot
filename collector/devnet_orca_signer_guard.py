@@ -80,6 +80,8 @@ def validate_orca_swap_v2_transaction(
     expected_token_mint_b: str,
     expected_token_vault_a: str,
     expected_token_vault_b: str,
+    expected_tick_arrays: list[str] | tuple[str, str, str],
+    expected_oracle: str,
 ) -> dict[str, Any]:
     """Validate a compiled transaction before Devnet Turnkey signing.
 
@@ -88,6 +90,7 @@ def validate_orca_swap_v2_transaction(
     and any change to exact input/minimum output.
     """
     from solders.transaction import VersionedTransaction
+    from solders.signature import Signature
 
     if not isinstance(unsigned_transaction_b64, str) or not unsigned_transaction_b64:
         raise ValueError("orca_unsigned_transaction_missing")
@@ -105,12 +108,18 @@ def validate_orca_swap_v2_transaction(
             expected_wallet, expected_pool, expected_input_mint, expected_output_mint,
             expected_token_mint_a, expected_token_mint_b,
             expected_token_vault_a, expected_token_vault_b,
+            expected_oracle, *expected_tick_arrays,
         ):
             Pubkey.from_string(public_key)
     except Exception:
         raise ValueError("orca_expected_public_key_invalid") from None
     input_amount = _safe_int(expected_input_amount, "orca_expected_input_amount_invalid")
     minimum_output = _safe_int(expected_min_output, "orca_expected_min_output_invalid")
+    if (not isinstance(expected_tick_arrays, (list, tuple))
+            or len(expected_tick_arrays) != 3
+            or len(set(expected_tick_arrays)) != 3
+            or not expected_oracle):
+        raise ValueError("orca_tick_array_and_oracle_bindings_required")
     if input_amount <= 0 or minimum_output <= 0 or minimum_output > 18_446_744_073_709_551_615:
         raise ValueError("orca_expected_amount_out_of_bounds")
     if expected_input_mint == "So11111111111111111111111111111111111111112":
@@ -130,6 +139,8 @@ def validate_orca_swap_v2_transaction(
         raise ValueError("orca_expected_single_wallet_signer")
     if len(transaction.signatures) != 1:
         raise ValueError("orca_unsigned_signature_count_invalid")
+    if transaction.signatures[0] != Signature.default():
+        raise ValueError("orca_transaction_must_be_unsigned")
     lookups = getattr(message, "address_table_lookups", ())
     if lookups:
         raise ValueError("orca_address_lookup_tables_not_allowed")
@@ -144,6 +155,7 @@ def validate_orca_swap_v2_transaction(
         return account_keys[index]
 
     swap_instructions = []
+    referenced_indexes = set()
     compute_limit_seen = False
     compute_price_seen = False
     swap_seen = False
@@ -157,6 +169,8 @@ def validate_orca_swap_v2_transaction(
         data = bytes(instruction.data)
         account_indexes = list(bytes(instruction.accounts))
         accounts = [key_at(index) for index in account_indexes]
+        referenced_indexes.add(instruction.program_id_index)
+        referenced_indexes.update(account_indexes)
 
         if program_id == ORCA_PROGRAM_ID:
             if swap_seen:
@@ -242,13 +256,19 @@ def validate_orca_swap_v2_transaction(
 
         raise ValueError("orca_unapproved_top_level_program")
 
+    if referenced_indexes != set(range(len(account_keys))):
+        raise ValueError("orca_unreferenced_transaction_account_not_allowed")
     if len(swap_instructions) != 1:
         raise ValueError("orca_exactly_one_swap_v2_required")
 
     data, accounts = swap_instructions[0]
     parsed = parse_swap_v2_data(data)
-    if len(accounts) < 15:
-        raise ValueError("orca_swap_v2_account_list_truncated")
+    if len(accounts) != 15:
+        raise ValueError("orca_swap_v2_account_list_invalid")
+    if accounts[11:14] != list(expected_tick_arrays):
+        raise ValueError("orca_swap_tick_array_binding_mismatch")
+    if accounts[14] != expected_oracle:
+        raise ValueError("orca_swap_oracle_binding_mismatch")
     if parsed["amount_specified_is_input"] is not True:
         raise ValueError("orca_swap_must_be_exact_input")
     if parsed["amount"] != _safe_int(expected_input_amount, "orca_expected_input_amount_invalid"):
@@ -259,6 +279,8 @@ def validate_orca_swap_v2_transaction(
         raise ValueError("orca_swap_min_output_mismatch")
     if parsed["sqrt_price_limit"] != 0:
         raise ValueError("orca_swap_price_limit_not_default")
+    if parsed["remaining_accounts_option"] != 0:
+        raise ValueError("orca_swap_remaining_accounts_not_allowed")
 
     # SwapV2 fixed account order from Orca's generated IDL.
     token_program_a, token_program_b, memo_program = accounts[0:3]

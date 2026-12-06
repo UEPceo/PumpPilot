@@ -3,11 +3,32 @@ import os
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from solders.hash import Hash
+from solders.instruction import Instruction
+from solders.message import MessageV0
+from solders.pubkey import Pubkey
+from solders.signature import Signature
+from solders.transaction import VersionedTransaction
+
 from collector.turnkey_signer import (
     reset_turnkey_status_cache_for_tests,
     turnkey_connection_status,
     sign_devnet_transaction,
+    _sign_validated_devnet_transaction,
+    validate_devnet_memo_transaction,
 )
+
+
+MEMO_PROGRAM_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
+MEMO_PAYLOAD = b"PumpPilot Devnet Turnkey signer smoke test"
+
+
+def _unsigned_memo(wallet: Pubkey | None = None, payload: bytes = MEMO_PAYLOAD) -> tuple[str, str]:
+    wallet = wallet or Pubkey.new_unique()
+    instruction = Instruction(Pubkey.from_string(MEMO_PROGRAM_ID), payload, [])
+    message = MessageV0.try_compile(wallet, [instruction], [], Hash.default())
+    transaction = VersionedTransaction.populate(message, [Signature.default()])
+    return base64.b64encode(bytes(transaction)).decode("ascii"), str(wallet)
 
 
 class TurnkeyPreflightTests(unittest.IsolatedAsyncioTestCase):
@@ -92,6 +113,36 @@ class TurnkeyPreflightTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "turnkey_public_key_binding_mismatch"):
                 await sign_devnet_transaction("dHh4", expected_account_id="acct", expected_public_key="other-wallet")
 
+
+    async def test_generic_signer_rejects_unallowlisted_transaction_kind(self):
+        with patch.dict(os.environ, {
+            "PUMPPILOT_DEVNET_SIGNING_APPROVED": "true",
+            "PUMPPILOT_EXECUTION_CLUSTER": "devnet",
+            "TURNKEY_SOLANA_PUBLIC_KEY": "11111111111111111111111111111111",
+            "TURNKEY_PAPER_ACCOUNT_ID": "acct",
+        }, clear=False):
+            with self.assertRaisesRegex(
+                RuntimeError, "generic_signer_transaction_kind_not_allowlisted"
+            ):
+                await sign_devnet_transaction(
+                    "dHh4", expected_account_id="acct",
+                    expected_public_key="11111111111111111111111111111111",
+                )
+
+    def test_memo_guard_accepts_only_fixed_program_and_payload(self):
+        encoded, wallet = _unsigned_memo()
+        result = validate_devnet_memo_transaction(encoded, expected_wallet=wallet)
+        self.assertEqual(result["kind"], "memo_smoke")
+        self.assertFalse(result["value_transfer"])
+
+    def test_memo_guard_rejects_wrong_wallet_and_payload(self):
+        encoded, wallet = _unsigned_memo()
+        with self.assertRaisesRegex(RuntimeError, "devnet_memo_account_allowlist_mismatch"):
+            validate_devnet_memo_transaction(encoded, expected_wallet=str(Pubkey.new_unique()))
+        altered, _ = _unsigned_memo(wallet=Pubkey.from_string(wallet), payload=b"unexpected instruction")
+        with self.assertRaisesRegex(RuntimeError, "devnet_memo_payload_mismatch"):
+            validate_devnet_memo_transaction(altered, expected_wallet=wallet)
+
     async def test_devnet_signing_returns_signed_payload_without_broadcast(self):
         class FakeSigned:
             encoded_transaction = base64.b64encode(b"signed-transaction").decode()
@@ -107,6 +158,8 @@ class TurnkeyPreflightTests(unittest.IsolatedAsyncioTestCase):
                 return FakeSigned()
 
         fake_signer = FakeSigner()
+        unsigned_b64, wallet = _unsigned_memo()
+        fake_signer.pubkey = wallet
         with patch.dict(os.environ, {
             "PUMPPILOT_DEVNET_SIGNING_APPROVED": "true",
             "PUMPPILOT_EXECUTION_CLUSTER": "devnet",
@@ -114,18 +167,18 @@ class TurnkeyPreflightTests(unittest.IsolatedAsyncioTestCase):
             "TURNKEY_API_PRIVATE_KEY": "api-private",
             "TURNKEY_ORGANIZATION_ID": "org",
             "TURNKEY_PRIVATE_KEY_ID": "key",
-            "TURNKEY_SOLANA_PUBLIC_KEY": "wallet",
+            "TURNKEY_SOLANA_PUBLIC_KEY": wallet,
             "TURNKEY_PAPER_ACCOUNT_ID": "acct",
             "TURNKEY_API_BASE_URL": "https://api.turnkey.com",
         }, clear=False):
             with patch("collector.turnkey_signer.turnkey_connection_status", new=AsyncMock(return_value={
-                "available": True, "wallet_public_key": "wallet"
+                "available": True, "wallet_public_key": wallet
             })), patch("collector.turnkey_signer._decode_versioned_transaction", return_value="decoded-tx"), patch(
                 "collector.turnkey_signer._create_turnkey_signer", return_value=fake_signer
             ):
                 result = await sign_devnet_transaction(
-                    base64.b64encode(b"unsigned-transaction").decode(),
-                    expected_account_id="acct", expected_public_key="wallet",
+                    unsigned_b64, expected_account_id="acct",
+                    expected_public_key=wallet, transaction_kind="memo_smoke",
                 )
         self.assertEqual(result["signature"], "devnet-signature")
         self.assertTrue(result["is_complete"])
@@ -161,7 +214,7 @@ class TurnkeyPreflightTests(unittest.IsolatedAsyncioTestCase):
             })) as status, patch("collector.turnkey_signer._decode_versioned_transaction", return_value="decoded-tx"), patch(
                 "collector.turnkey_signer._create_turnkey_signer", return_value=FakeSigner()
             ):
-                result = await sign_devnet_transaction(
+                result = await _sign_validated_devnet_transaction(
                     base64.b64encode(b"unsigned-transaction").decode(),
                     expected_account_id="pump-devnet-account",
                     expected_public_key="wallet",

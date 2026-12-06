@@ -317,6 +317,14 @@ async function planDevnetExactInputSwap({
       setTransactionMessageFeePayer(address(wallet), createTransactionMessage({ version: 0 })),
     ),
   );
+  const orcaSwapInstruction = instructions.find(
+    (instruction) => instruction.programAddress === ORCA_PROGRAM,
+  );
+  const orcaSwapAccounts = orcaSwapInstruction?.accounts?.map((meta) => meta.address);
+  if (!Array.isArray(orcaSwapAccounts) || orcaSwapAccounts.length !== 15 ||
+      orcaSwapAccounts.some((account) => typeof account !== "string" || !account)) {
+    throw new Error("orca_swap_account_bindings_incomplete");
+  }
   const transaction = compileTransaction(txMessage);
   const unsignedTransaction = getBase64EncodedWireTransaction(transaction);
   const decodedSize = Buffer.from(unsignedTransaction, "base64").length;
@@ -354,6 +362,8 @@ async function planDevnetExactInputSwap({
     token_mint_b: stateA.tokenMintB,
     token_vault_a: stateA.tokenVaultA,
     token_vault_b: stateA.tokenVaultB,
+    tick_array_accounts: orcaSwapAccounts.slice(11, 14),
+    oracle_account: orcaSwapAccounts[14],
     pool_liquidity_raw: stateA.liquidity.toString(),
     pool_sqrt_price_x64: stateA.sqrtPrice.toString(),
     input_amount_raw: BigInt(inputAmount).toString(),

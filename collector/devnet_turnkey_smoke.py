@@ -247,6 +247,7 @@ async def run_turnkey_devnet_smoke(expected_account_id: str, expected_public_key
             unsigned_b64,
             expected_account_id=expected_account_id,
             expected_public_key=expected_public_key,
+            transaction_kind="memo_smoke",
         )
         signed = _decode_signed_transaction(signed_result, unsigned, expected_public_key)
         signature = str(signed.signatures[0])
