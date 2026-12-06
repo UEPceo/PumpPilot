@@ -45,7 +45,10 @@ async function rpc(url, method, params = [], provider = "unknown") {
         throw new Error(`devnet_preflight_${provider}_${method}_invalid_json`);
       }
       if (payload.error || !("result" in payload)) {
-        throw new Error(`devnet_preflight_${provider}_${method}_failed`);
+        const rpcCode = Number.isSafeInteger(payload.error?.code)
+          ? `_rpc_code_${payload.error.code}`
+          : "";
+        throw new Error(`devnet_preflight_${provider}_${method}_failed${rpcCode}`);
       }
       return payload.result;
     }
