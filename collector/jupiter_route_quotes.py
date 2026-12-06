@@ -195,8 +195,8 @@ async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
         await asyncio.sleep(_request_interval())
         observed_at = datetime.now(timezone.utc)
         buy = await fetch_order_quote(session, SOL_MINT, mint, str(quote_size_lamports))
-    # Keep the provider throttle between legs, but do not sleep after the final
-    # request: the caller's quote-age budget starts before the BUY request.
+        # Keep the provider throttle between legs, but do not sleep after the final
+        # request: the caller's quote-age budget starts before the BUY request.
         sell = await fetch_order_quote(
             session, mint, SOL_MINT, buy["out_amount"], throttle_after=False,
         )
