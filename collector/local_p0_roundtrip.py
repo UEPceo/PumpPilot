@@ -460,6 +460,11 @@ async def _run(args) -> dict:
             fresh=args.fresh, startup_timeout=args.startup_timeout,
         )
         try:
+            # Validator startup can take time. Revalidate the exact decision
+            # after startup so a superseding WATCH/Reject or expired gate blocks BUY.
+            await _require_recent_paper_entry(
+                pool, account_id, mint, expected_decision_id,
+            )
             backend = LocalValidatorExecutionBackend(
                 f"http://127.0.0.1:{args.rpc_port}", journal_pool=pool,
             )
