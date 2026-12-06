@@ -45,9 +45,12 @@ async def wait_for_provider_slot(provider_id: str) -> None:
     state = _provider_rate_state(provider_id)
     loop = asyncio.get_running_loop()
     async with state.lock:
-        now = loop.time()
-        wait = max(state.next_request_at, state.cooldown_until) - now
-        if wait > 0:
+        # Re-check after sleeping: another concurrent request may receive a 429
+        # while this task is waiting for its ordinary inter-request interval.
+        while True:
+            wait = max(state.next_request_at, state.cooldown_until) - loop.time()
+            if wait <= 0:
+                break
             await asyncio.sleep(wait)
         try:
             interval = max(0.05, float(os.getenv("COLLECTOR_RPC_MIN_INTERVAL_SECONDS", "1.0")))
