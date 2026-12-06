@@ -12,8 +12,15 @@ class JupiterTransactionGuardError(ValueError):
     pass
 
 
-def validate_jupiter_unsigned_transaction(raw: bytes, *, expected_taker: str) -> dict[str, Any]:
-    """Decode and bind a Jupiter transaction to one unsigned taker fee-payer."""
+def validate_jupiter_unsigned_transaction(
+    raw: bytes, *, expected_taker: str, allowed_program_ids: set[str],
+) -> dict[str, Any]:
+    """Decode and bind an unsigned transaction to the taker and explicit program allowlist.
+
+    Address lookup tables are rejected until their contents can be resolved and
+    independently verified against both RPC providers. Counting unresolved indexes
+    is not sufficient evidence of the accounts/programs a transaction will invoke.
+    """
     from solders.pubkey import Pubkey
     from solders.signature import Signature
     from solders.transaction import VersionedTransaction
@@ -40,19 +47,28 @@ def validate_jupiter_unsigned_transaction(raw: bytes, *, expected_taker: str) ->
         raise JupiterTransactionGuardError("jupiter_transaction_must_be_unsigned")
 
     lookups = list(getattr(message, "address_table_lookups", ()) or ())
-    loaded_count = sum(
-        len(lookup.writable_indexes) + len(lookup.readonly_indexes)
-        for lookup in lookups
-    )
-    total_key_count = len(keys) + loaded_count
+    if lookups:
+        raise JupiterTransactionGuardError("jupiter_address_lookup_tables_not_resolved")
+    if not isinstance(allowed_program_ids, set) or not allowed_program_ids:
+        raise JupiterTransactionGuardError("jupiter_program_allowlist_missing")
+    for program_id in allowed_program_ids:
+        try:
+            Pubkey.from_string(program_id)
+        except Exception:
+            raise JupiterTransactionGuardError("jupiter_program_allowlist_invalid") from None
     instructions = list(message.instructions)
+    invoked_program_ids = []
     if not instructions:
         raise JupiterTransactionGuardError("jupiter_transaction_instructions_missing")
     for instruction in instructions:
-        if instruction.program_id_index >= total_key_count:
-            raise JupiterTransactionGuardError("jupiter_program_index_out_of_bounds")
-        if any(index >= total_key_count for index in bytes(instruction.accounts)):
-            raise JupiterTransactionGuardError("jupiter_account_index_out_of_bounds")
+        if instruction.program_id_index >= len(keys):
+            raise JupiterTransactionGuardError("jupiter_program_id_not_static_or_resolved")
+        if any(index >= len(keys) for index in bytes(instruction.accounts)):
+            raise JupiterTransactionGuardError("jupiter_account_index_not_static_or_resolved")
+        program_id = str(keys[instruction.program_id_index])
+        if program_id not in allowed_program_ids:
+            raise JupiterTransactionGuardError("jupiter_instruction_program_not_allowlisted")
+        invoked_program_ids.append(program_id)
 
     return {
         "decoded": True,
@@ -60,6 +76,8 @@ def validate_jupiter_unsigned_transaction(raw: bytes, *, expected_taker: str) ->
         "required_signers": 1,
         "instruction_count": len(instructions),
         "address_lookup_table_count": len(lookups),
+        "invoked_program_ids": sorted(set(invoked_program_ids)),
+        "program_allowlist_enforced": True,
         "unsigned": True,
         "signing_permitted": False,
     }
