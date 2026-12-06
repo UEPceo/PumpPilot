@@ -259,15 +259,19 @@ def quote_curve_net_round_trip(
     }
 
 
-async def _rpc_curve(session: aiohttp.ClientSession, url: str, bearer: str, mint: str) -> CurveState:
+async def _rpc_curve(session: aiohttp.ClientSession, provider_id: str, url: str, bearer: str, mint: str) -> CurveState:
     address = derive_bonding_curve(mint)
     request = {
         "jsonrpc": "2.0", "id": 1, "method": "getAccountInfo",
         "params": [address, {"encoding": "base64", "commitment": "confirmed"}],
     }
     headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
+    await wait_for_provider_slot(provider_id)
     async with session.post(url, json=request, headers=headers) as response:
-        if response.status == 429 or response.status >= 500:
+        if response.status == 429:
+            record_provider_rate_limit(provider_id, response.headers.get("Retry-After"))
+            raise RuntimeError("pump_curve_rpc_transient_http_429")
+        if response.status >= 500:
             raise RuntimeError(f"pump_curve_rpc_transient_http_{response.status}")
         response.raise_for_status()
         raw = await response.content.read(MAX_RESPONSE_BYTES + 1)
@@ -294,8 +298,9 @@ async def fetch_quorum_curve(session: aiohttp.ClientSession, mint: str) -> Curve
         bearer = os.getenv(f"SOLANA_PROVIDER_{suffix}_BEARER_TOKEN", "").strip()
         if not url.startswith("https://"):
             raise RuntimeError("two_https_solana_rpc_providers_required")
-        configs.append((url, bearer))
-    if configs[0][0] == configs[1][0]:
+        provider_id = os.getenv(f"SOLANA_PROVIDER_{suffix}_ID", suffix.lower()).strip() or suffix.lower()
+        configs.append((provider_id, url, bearer))
+    if configs[0][1] == configs[1][1]:
         raise RuntimeError("independent_solana_rpc_providers_required")
     a, b = await asyncio.gather(
         _rpc_curve(session, *configs[0], mint),

@@ -15,6 +15,7 @@ from decimal import Decimal, InvalidOperation
 from urllib.parse import urlencode
 
 import aiohttp
+from .rpc_rate_limit import wait_for_rpc_url, record_rpc_rate_limit
 from .jupiter_route_quotes import fetch_order_quote
 
 ORDER_URL = "https://api.jup.ag/swap/v2/order"
@@ -210,8 +211,12 @@ async def _simulate_on_provider(
             "innerInstructions": False,
         }],
     }
+    await wait_for_rpc_url(url)
     async with session.post(url, json=request, headers=headers) as response:
-        if response.status == 429 or response.status >= 500:
+        if response.status == 429:
+            record_rpc_rate_limit(url, response.headers.get("Retry-After"))
+            raise LiveOrderPreflightError("simulation_provider_transient_http")
+        if response.status >= 500:
             raise LiveOrderPreflightError("simulation_provider_transient_http")
         response.raise_for_status()
         raw = await response.content.read(2_000_001)
@@ -276,8 +281,12 @@ async def _get_block_height(
         "jsonrpc": "2.0", "id": 1, "method": "getBlockHeight",
         "params": [{"commitment": "confirmed"}],
     }
+    await wait_for_rpc_url(url)
     async with session.post(url, json=request, headers=headers) as response:
-        if response.status == 429 or response.status >= 500:
+        if response.status == 429:
+            record_rpc_rate_limit(url, response.headers.get("Retry-After"))
+            raise LiveOrderPreflightError("block_height_provider_transient_http")
+        if response.status >= 500:
             raise LiveOrderPreflightError("block_height_provider_transient_http")
         response.raise_for_status()
         raw = await response.content.read(256_001)

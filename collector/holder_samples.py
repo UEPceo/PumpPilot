@@ -69,7 +69,10 @@ def parse_token_account(mint: str, expected_program: str, account_address: str, 
 async def _rpc(session, provider, method: str, params: list) -> dict:
     request = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
     headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
+    await wait_for_provider_slot(provider.provider_id)
     async with session.post(provider.http_url, json=request, headers=headers) as response:
+        if response.status == 429:
+            record_provider_rate_limit(provider.provider_id, response.headers.get("Retry-After"))
         response.raise_for_status()
         body = await response.json(content_type=None)
     if body.get("error"):

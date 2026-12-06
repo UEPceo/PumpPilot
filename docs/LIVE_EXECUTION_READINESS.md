@@ -2,6 +2,8 @@
 
 ## Current verified boundary (2026-12-03)
 
+The collector now shares one per-provider HTTP pacing and 429 cooldown across transaction hydration, Pump curve reads, mint-authority checks, holder samples, PumpSwap fee/account reads, historical backfill and LIVE preflight. This prevents independent subsystems from multiplying the configured request rate. It does not convert a disconnected provider into healthy evidence and does not relax the two-provider quorum.
+
 The Android local runtime can ingest Pump/PumpSwap events from two independent Solana RPC providers and persist on-device observations. Its start/stop service is read-only. The collector-to-Rust `live_strategy_input_adapter` validates a signed evidence envelope and emits a strategy decision report, with `transaction_built=false`, `signature_created=false`, and `network_broadcast=false`.
 
 `collector/live_order_preflight.py` now requires an explicit `PUMPPILOT_LIVE_ALLOWED_PROGRAM_IDS` list and rejects Jupiter transactions whose invoked program IDs are not on that list. It also rejects address-lookup-table transactions until lookup contents can be resolved and independently verified; static instruction account indexes are checked, but account identity allowlisting remains a blocker. This is a structural safety gate, not a signer or execution permit. Routes using unresolved ALTs remain blocked rather than being treated as safe.
