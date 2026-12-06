@@ -119,6 +119,27 @@ class LocalnetPaperWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("--auto-manifest", command)
         self.assertEqual(connection.executed[1][1], "succeeded")
 
+    async def test_worker_rejects_success_payload_for_another_mint(self):
+        job = {"job_id": uuid4(), "decision_id": uuid4(), "account_id": uuid4(),
+               "mint": "M" * 32, "round_trip_id": "p0-test"}
+        result = {
+            "status": "P0_LOCALNET_LEDGER_ACCEPTED",
+            "round_trip_id": job["round_trip_id"],
+            "account_id": str(job["account_id"]),
+            "mint": "N" * 32,
+            "cluster": "localnet",
+            "broadcast_target": "127.0.0.1",
+        }
+        process = _Process(0, json.dumps(result).encode(), b"")
+        connection = _Connection()
+        with patch(
+            "collector.localnet_paper_worker.asyncio.create_subprocess_exec",
+            new=AsyncMock(return_value=process),
+        ):
+            await worker._run_job(_Pool(connection), job)
+        self.assertEqual(connection.executed[1][1], "failed")
+        self.assertEqual(connection.executed[1][3], "localnet_runner_result_identity_or_cluster_mismatch")
+
     async def test_failed_runner_is_terminal_and_not_retried(self):
         job = {"job_id": uuid4(), "decision_id": uuid4(), "account_id": uuid4(),
                "mint": "M" * 32, "round_trip_id": "p0-test"}
