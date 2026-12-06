@@ -85,7 +85,7 @@ class LocalnetPaperWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("d.evidence->>'candidate_observation_id'=o.observation_id", query)
         self.assertIn("ORDER BY o.mint,o.observed_at_ms DESC,o.created_at DESC,o.observation_id DESC", query)
         self.assertIn("a.paused=FALSE AND a.entries_frozen=FALSE", query)
-        self.assertIn("WHERE action IN ('EnterPaper','EnterPaperResearch')", query)
+        self.assertIn("o.action IN ('EnterPaper','EnterPaperResearch')", query)
         self.assertIn("jsonb_typeof(evidence)='object'", query)
         self.assertIn("evidence->'execution_route'->>'venue'='pumpswap'", query)
         self.assertIn("evidence->'execution_route'->>'verified'='true'", query)
