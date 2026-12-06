@@ -2025,7 +2025,7 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
         async with ClientSession(timeout=timeout) as session:
             observation = await fetch_round_trip_quote(session, mint, expected_size)
         apply_mint_authority_assessment(observation, authority)
-        await persist_round_trip_quote(request.app[POOL_KEY], observation)
+        quote_id = await persist_round_trip_quote(request.app[POOL_KEY], observation)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -2045,9 +2045,9 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
                       quote_only,transaction_built,simulated,execution_ready,missing,
                       GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
                FROM collector_jupiter_route_quotes
-               WHERE mint=$1 AND quote_size_lamports=$2 AND observed_at<=now()
-               ORDER BY observed_at DESC,quote_id DESC LIMIT 1""",
-            mint, expected_size,
+               WHERE quote_id=$1 AND mint=$2 AND quote_size_lamports=$3
+                 AND observed_at<=now()""",
+            quote_id, mint, expected_size,
         )
     if row is None:
         raise web.HTTPBadGateway(text="fresh_round_trip_quote_persist_failed")
