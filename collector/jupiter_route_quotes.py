@@ -131,7 +131,8 @@ def parse_order_quote(payload: dict, expected_input: str) -> dict:
 
 
 async def fetch_order_quote(session: aiohttp.ClientSession, input_mint: str,
-                            output_mint: str, amount: str) -> dict:
+                            output_mint: str, amount: str, *,
+                            throttle_after: bool = True) -> dict:
     if not amount.isdigit() or int(amount) <= 0:
         raise JupiterQuoteError("quote_amount_invalid")
     params = {"inputMint": input_mint, "outputMint": output_mint, "amount": amount}
@@ -150,7 +151,8 @@ async def fetch_order_quote(session: aiohttp.ClientSession, input_mint: str,
     if payload.get("errorCode") or payload.get("error"):
         raise JupiterQuoteError("jupiter_no_route_or_quote_error")
     quote = parse_order_quote(payload, amount)
-    await asyncio.sleep(_request_interval())
+    if throttle_after:
+        await asyncio.sleep(_request_interval())
     return quote
 
 
@@ -187,7 +189,11 @@ async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
                                  quote_size_lamports: int) -> dict:
     observed_at = datetime.now(timezone.utc)
     buy = await fetch_order_quote(session, SOL_MINT, mint, str(quote_size_lamports))
-    sell = await fetch_order_quote(session, mint, SOL_MINT, buy["out_amount"])
+    # Keep the provider throttle between legs, but do not sleep after the final
+    # request: the caller's quote-age budget starts before the BUY request.
+    sell = await fetch_order_quote(
+        session, mint, SOL_MINT, buy["out_amount"], throttle_after=False,
+    )
     sell_out = int(sell["out_amount"])
     round_trip_return = (Decimal(sell_out) / Decimal(quote_size_lamports) - 1) * Decimal(100)
     network_fee_fields = ("signature_fee_lamports", "priority_fee_lamports", "rent_fee_lamports")
