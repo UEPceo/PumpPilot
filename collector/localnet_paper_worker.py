@@ -56,14 +56,14 @@ async def _enqueue_latest_authorized(pool: asyncpg.Pool, account_id: UUID) -> in
     return len(rows)
 
 
-async def _claim_one(pool: asyncpg.Pool) -> asyncpg.Record | None:
+async def _claim_one(pool: asyncpg.Pool, account_id: UUID) -> asyncpg.Record | None:
     async with pool.acquire() as conn:
         async with conn.transaction():
             return await conn.fetchrow(
                 """WITH next_job AS (
                        SELECT job_id
                        FROM paper_localnet_worker_jobs
-                       WHERE status='queued'
+                       WHERE status='queued' AND account_id=$1
                        ORDER BY created_at,job_id
                        FOR UPDATE SKIP LOCKED
                        LIMIT 1
@@ -74,6 +74,7 @@ async def _claim_one(pool: asyncpg.Pool) -> asyncpg.Record | None:
                    FROM next_job
                    WHERE j.job_id=next_job.job_id
                    RETURNING j.job_id,j.decision_id,j.account_id,j.mint,j.round_trip_id""",
+                account_id,
             )
 
 
@@ -176,7 +177,7 @@ async def main() -> None:
         while True:
             try:
                 await _enqueue_latest_authorized(pool, account_id)
-                job = await _claim_one(pool)
+                job = await _claim_one(pool, account_id)
                 if job is not None:
                     print(
                         "paper_localnet_worker_job_started "
