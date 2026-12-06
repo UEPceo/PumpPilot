@@ -16,6 +16,9 @@ from urllib.parse import urlencode
 
 import aiohttp
 from .jupiter_route_quotes import fetch_order_quote
+from .live_jupiter_alt_resolver import (
+    LookupTableResolutionError, resolve_jupiter_lookup_tables,
+)
 
 ORDER_URL = "https://api.jup.ag/swap/v2/order"
 SOL_MINT = "So11111111111111111111111111111111111111112"
@@ -47,6 +50,8 @@ def parse_execution_order(
     output_mint: str,
     amount: int,
     taker: str,
+    resolved_lookup_tables: dict[str, list[str]] | None = None,
+    lookup_table_evidence: list[dict] | None = None,
 ) -> dict:
     if not isinstance(payload, dict):
         raise LiveOrderPreflightError("order_payload_invalid")
@@ -98,6 +103,7 @@ def parse_execution_order(
     try:
         transaction_integrity = validate_jupiter_unsigned_transaction(
             tx_bytes, expected_taker=taker, allowed_program_ids=allowed_program_ids,
+            resolved_lookup_tables=resolved_lookup_tables,
         )
     except JupiterTransactionGuardError as exc:
         raise LiveOrderPreflightError(str(exc)) from None
@@ -158,6 +164,7 @@ def parse_execution_order(
         "transaction": transaction,
         "transaction_bytes": tx_bytes,
         "transaction_integrity": transaction_integrity,
+        "lookup_table_evidence": lookup_table_evidence or [],
         "request_id": request_id,
         "last_valid_block_height": last_valid_block_height,
         "transaction_version": int(version),
@@ -192,9 +199,27 @@ async def fetch_execution_order(
             raise LiveOrderPreflightError("jupiter_upstream_unavailable")
         response.raise_for_status()
         payload = await response.json(content_type=None)
+    resolved_lookup_tables: dict[str, list[str]] = {}
+    lookup_table_evidence: list[dict] = []
+    transaction_b64 = payload.get("transaction") if isinstance(payload, dict) else None
+    if isinstance(transaction_b64, str) and transaction_b64:
+        try:
+            raw_transaction = base64.b64decode(transaction_b64, validate=True)
+            from solders.transaction import VersionedTransaction
+            decoded_transaction = VersionedTransaction.from_bytes(raw_transaction)
+            resolved_lookup_tables, lookup_table_evidence = await resolve_jupiter_lookup_tables(
+                session, getattr(decoded_transaction.message, "address_table_lookups", ()),
+            )
+        except LookupTableResolutionError as exc:
+            raise LiveOrderPreflightError(str(exc)) from None
+        except Exception:
+            # Let parse_execution_order return the canonical framing/base64 error.
+            pass
     return parse_execution_order(
         payload, input_mint=input_mint, output_mint=output_mint,
         amount=amount, taker=taker,
+        resolved_lookup_tables=resolved_lookup_tables,
+        lookup_table_evidence=lookup_table_evidence,
     )
 
 
@@ -415,6 +440,7 @@ async def run_live_order_preflight(
         "round_trip_route_return_pct": str(round_trip_return),
         "simulation": simulation,
         "transaction_integrity": buy["transaction_integrity"],
+        "lookup_table_evidence": buy["lookup_table_evidence"],
         "blockhash_expiry": blockhash_expiry,
         "unsigned_transaction_assembled": True,
         "transaction_simulated": True,
