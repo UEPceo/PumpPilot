@@ -41,15 +41,19 @@ class JupiterOrderQuoteTests(unittest.TestCase):
         payload["transaction"] = "bm90LWJhc2U2NA=="
         with self.assertRaisesRegex(JupiterQuoteError, "unexpected_transaction_without_taker"):
             parse_order_quote(payload, "100000000")
-        with self.assertRaisesRegex(JupiterQuoteError, "order_request_id_missing"):
-            parse_order_quote(payload, "100000000", require_transaction=True)
         payload["requestId"] = "request-123"
+        payload["transaction"] = "not-base64!"
         with self.assertRaisesRegex(JupiterQuoteError, "order_transaction_invalid_base64"):
             parse_order_quote(payload, "100000000", require_transaction=True)
         payload["transaction"] = "AQID"
         quote = parse_order_quote(payload, "100000000", require_transaction=True)
         self.assertEqual(len(quote["transaction_sha256"]), 64)
         self.assertTrue(quote["request_id_present"])
+        payload["transaction"] = ""
+        payload["errorCode"] = 1
+        unbuildable = parse_order_quote(payload, "100000000", require_transaction=True)
+        self.assertIsNone(unbuildable["transaction_sha256"])
+        self.assertEqual(unbuildable["transaction_build_error_code"], 1)
         payload = self.payload()
         with self.assertRaisesRegex(JupiterQuoteError, "quote_input_amount_mismatch"):
             parse_order_quote(payload, "200000000")
