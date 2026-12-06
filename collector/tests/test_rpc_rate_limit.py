@@ -8,7 +8,7 @@ from collector.rpc_rate_limit import (
     record_provider_rate_limit,
     wait_for_provider_slot,
 )
-from collector.worker import _record_provider_rate_limit, _wait_for_provider_slot
+from collector.worker import _record_provider_rate_limit
 
 
 class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
