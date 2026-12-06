@@ -119,6 +119,85 @@ impl NetEdgeLearner {
 
     pub fn recorded_count(&self) -> usize { self.total_recorded }
 
+    /// Conservative pooled expectancy across all validated setups in one market regime.
+    /// Used for open-position supervision when the original setup label is not available
+    /// on the restored position snapshot. Outcomes remain ledger-reconciled and chronological.
+    pub fn assess_regime(&self, regime: u8) -> EdgeAssessment {
+        let mut outcomes = self.buckets.iter()
+            .filter(|bucket| bucket.key.regime == regime)
+            .flat_map(|bucket| bucket.outcomes.iter().copied())
+            .collect::<Vec<_>>();
+        outcomes.sort_by_key(|(closed_at_ms, _)| *closed_at_ms);
+        let n = outcomes.len();
+        if n == 0 {
+            return EdgeAssessment {
+                action: EdgeAction::ReduceResearchOnly, sample_count: 0,
+                mean_net_return: None, mean_profit_score: None, lower_confidence_bound: None,
+                risk_multiplier: 0.10, reason: "unproven_regime_research_only",
+            };
+        }
+        let mut consecutive_losses = 0u8;
+        for (_, value) in &outcomes {
+            if *value < 0.0 { consecutive_losses = consecutive_losses.saturating_add(1); }
+            else { consecutive_losses = 0; }
+        }
+        if consecutive_losses >= MAX_CONSECUTIVE_LOSSES {
+            return EdgeAssessment {
+                action: EdgeAction::Block, sample_count: n, mean_net_return: None,
+                mean_profit_score: None, lower_confidence_bound: None,
+                risk_multiplier: 0.0, reason: "five_consecutive_regime_net_losses_cooldown",
+            };
+        }
+        let mean_profit_score = outcomes.iter()
+            .map(|(_, value)| profit_score_from_net_return(*value).unwrap_or(0) as f64)
+            .sum::<f64>() / n as f64;
+        if n < MIN_SAMPLES {
+            return EdgeAssessment {
+                action: EdgeAction::ReduceResearchOnly, sample_count: n,
+                mean_net_return: None, mean_profit_score: Some(mean_profit_score),
+                lower_confidence_bound: None, risk_multiplier: 0.10,
+                reason: "insufficient_regime_closed_trade_sample",
+            };
+        }
+        let values = outcomes.iter().map(|(_, value)| *value).collect::<Vec<_>>();
+        let Some(estimate) = mean_hac_lower_bound_95(&values) else {
+            return EdgeAssessment {
+                action: EdgeAction::Block, sample_count: n, mean_net_return: None,
+                mean_profit_score: None, lower_confidence_bound: None,
+                risk_multiplier: 0.0, reason: "invalid_regime_hac_edge_statistics",
+            };
+        };
+        if !estimate.mean.is_finite() || !estimate.lower_bound_95.is_finite() {
+            return EdgeAssessment {
+                action: EdgeAction::Block, sample_count: n, mean_net_return: None,
+                mean_profit_score: None, lower_confidence_bound: None,
+                risk_multiplier: 0.0, reason: "non_finite_regime_edge_statistics",
+            };
+        }
+        if estimate.mean <= 0.0 {
+            EdgeAssessment {
+                action: EdgeAction::Block, sample_count: n,
+                mean_net_return: Some(estimate.mean), mean_profit_score: Some(mean_profit_score),
+                lower_confidence_bound: Some(estimate.lower_bound_95), risk_multiplier: 0.0,
+                reason: "negative_or_zero_regime_net_edge",
+            }
+        } else if estimate.lower_bound_95 <= 0.0 {
+            EdgeAssessment {
+                action: EdgeAction::ReduceResearchOnly, sample_count: n,
+                mean_net_return: Some(estimate.mean), mean_profit_score: Some(mean_profit_score),
+                lower_confidence_bound: Some(estimate.lower_bound_95), risk_multiplier: 0.25,
+                reason: "positive_regime_mean_but_edge_not_statistically_clear",
+            }
+        } else {
+            EdgeAssessment {
+                action: EdgeAction::AllowValidated, sample_count: n,
+                mean_net_return: Some(estimate.mean), mean_profit_score: Some(mean_profit_score),
+                lower_confidence_bound: Some(estimate.lower_bound_95), risk_multiplier: 1.0,
+                reason: "positive_regime_lower_bound_net_edge",
+            }
+        }
+    }
+
     pub fn assess(&self, key: SetupKey) -> EdgeAssessment {
         let Some(b) = self.buckets.iter().find(|b| b.key == key) else {
             return EdgeAssessment {
