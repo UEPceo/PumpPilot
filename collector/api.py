@@ -2832,8 +2832,8 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "snapshot_scope": "fictitious_paper_account_only",
             }
             account_risk_missing_reason = "mark_to_market_and_executable_exit_quote_unavailable"
-        except (PaperLedgerCorruption, PaperAccountUnavailable):
-            account_risk_missing_reason = "paper_ledger_recovery_or_reconciliation_failed"
+        except (PaperLedgerCorruption, PaperAccountUnavailable, ValueError, InvalidOperation):
+            account_risk_missing_reason = "paper_ledger_recovery_or_risk_policy_invalid"
 
     if market is not None:
         observed_ms = int(market["observed_at"].timestamp() * 1000)
