@@ -39,6 +39,8 @@ async def _enqueue_latest_authorized(pool: asyncpg.Pool, account_id: UUID) -> in
                    WHERE action IN ('EnterPaper','EnterPaperResearch')
                      AND created_at >= now()-interval '120 seconds'
                      AND created_at <= now()
+                   ORDER BY created_at ASC
+                   LIMIT 5
                )
                INSERT INTO paper_localnet_worker_jobs
                    (decision_id,account_id,mint,round_trip_id)
