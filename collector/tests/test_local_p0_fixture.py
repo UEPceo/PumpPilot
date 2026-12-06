@@ -178,7 +178,8 @@ class LocalP0FixtureTests(unittest.TestCase):
         account_id = __import__("uuid").uuid4()
         decision_id = __import__("uuid").uuid4()
         decision = {"decision_id": decision_id, "action": "EnterPaperResearch", "score": 78,
-                    "reasons": ["validated"], "created_at": datetime.now(timezone.utc), "age_ms": 0}
+                    "reasons": ["validated"], "created_at": datetime.now(timezone.utc), "age_ms": 0,
+                    "paused": False, "entries_frozen": False}
         accepted = asyncio.run(_require_recent_paper_entry(
             _FakePool([decision]), account_id, "A" * 32, decision_id,
         ))
@@ -211,6 +212,7 @@ class LocalP0FixtureTests(unittest.TestCase):
         newest_decision = {
             "decision_id": uuid4(), "action": "EnterPaper",
             "score": 90, "reasons": ["newer"], "created_at": datetime.now(timezone.utc), "age_ms": 0,
+            "paused": False, "entries_frozen": False,
         }
         with self.assertRaisesRegex(RuntimeError, "decision_superseded"):
             asyncio.run(_require_recent_paper_entry(
