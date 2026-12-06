@@ -88,9 +88,11 @@ class LocalnetPaperWorkerTests(unittest.IsolatedAsyncioTestCase):
         job = {"job_id": uuid4(), "decision_id": uuid4(), "account_id": uuid4(),
                "mint": "M" * 32, "round_trip_id": "p0-test"}
         connection = _Connection(fetch_row=job)
-        claimed = await worker._claim_one(_Pool(connection))
+        claimed = await worker._claim_one(_Pool(connection), job["account_id"])
         self.assertEqual(claimed, job)
         self.assertIn("FOR UPDATE SKIP LOCKED", connection.last_query)
+        self.assertIn("status='queued' AND account_id=$1", connection.last_query)
+        self.assertEqual(connection.last_args, (job["account_id"],))
         self.assertIn("status='running'", connection.last_query)
 
     async def test_runner_is_bound_to_exact_mint_account_and_decision(self):
