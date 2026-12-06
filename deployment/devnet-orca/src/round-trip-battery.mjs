@@ -18,15 +18,32 @@ function requiredEnv(name) {
 
 async function rpc(url, method, params = [], provider = "unknown") {
   let lastStatus = 0;
+  const headers = { "content-type": "application/json" };
+  if (new URL(url).hostname === "solana-devnet.gateway.tatum.io") {
+    const apiKey = process.env.TATUM_API_KEY?.trim();
+    if (!apiKey) throw new Error("tatum_devnet_rpc_api_key_missing");
+    headers["x-api-key"] = apiKey;
+  }
   for (let attempt = 0; attempt < 5; attempt++) {
-    const response = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-      signal: AbortSignal.timeout(15_000),
-    });
+    let response;
+    try {
+      response = await fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (error) {
+      const causeCode = typeof error?.cause?.code === "string" &&
+        /^[A-Z0-9_]+$/.test(error.cause.code) ? error.cause.code.toLowerCase() : "";
+      const errorName = typeof error?.name === "string" ? error.name.toLowerCase() : "error";
+      throw new Error(`devnet_preflight_${provider}_${method}_transport_${causeCode || errorName}`);
+    }
     if (response.ok) {
-      const payload = await response.json();
+      let payload;
+      try { payload = await response.json(); } catch {
+        throw new Error(`devnet_preflight_${provider}_${method}_invalid_json`);
+      }
       if (payload.error || !("result" in payload)) {
         throw new Error(`devnet_preflight_${provider}_${method}_failed`);
       }
@@ -199,8 +216,10 @@ async function main() {
 }
 
 main().catch((error) => {
-  const code = error instanceof Error && /^[a-z0-9_]+$/.test(error.message)
-    ? error.message : "devnet_battery_failed";
+  const message = error instanceof Error ? error.message : "unknown_error";
+  const code = /^[a-z0-9_]+$/.test(message)
+    ? message
+    : message.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 120) || "unknown_error";
   process.stderr.write(JSON.stringify({ status: "failed", error: code }) + "\n");
   process.exitCode = 1;
 });
