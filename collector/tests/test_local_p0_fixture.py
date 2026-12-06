@@ -176,6 +176,23 @@ class LocalP0FixtureTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "fresh_persisted_paper_entry_decision"):
             asyncio.run(_require_recent_paper_entry(_FakePool([]), account_id, "A" * 32))
 
+    def test_newer_watch_or_reject_revokes_older_entry_for_localnet(self):
+        from datetime import datetime, timezone, timedelta
+        account_id = __import__("uuid").uuid4()
+        now = datetime.now(timezone.utc)
+        older_entry = {
+            "action": "EnterPaper", "score": 82,
+            "reasons": ["previously_valid"], "created_at": now - timedelta(seconds=5),
+        }
+        newer_watch = {
+            "action": "Watch", "score": 40,
+            "reasons": ["evidence_degraded"], "created_at": now,
+        }
+        with self.assertRaisesRegex(RuntimeError, "fresh_persisted_paper_entry_decision"):
+            asyncio.run(_require_recent_paper_entry(
+                _FakePool([newer_watch, older_entry]), account_id, "A" * 32,
+            ))
+
     def test_strategy_input_fetch_fails_closed_without_internal_hmac_secret(self):
         with self.assertRaisesRegex(LocalValidatorError, "internal_paper_secret_missing"):
             asyncio.run(fetch_strategy_input_envelope(
