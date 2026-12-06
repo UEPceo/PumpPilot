@@ -5,6 +5,7 @@ import base64
 import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from .rpc_rate_limit import wait_for_provider_slot, record_provider_rate_limit
 
 TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"

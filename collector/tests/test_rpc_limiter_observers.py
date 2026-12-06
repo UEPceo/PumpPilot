@@ -1,0 +1,54 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from collector.holder_samples import HolderSampleError, _rpc as holder_rpc
+from collector.mint_authorities import MintAccountError, fetch_mint_account
+
+
+class _Response:
+    status = 429
+    headers = {"Retry-After": "4"}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    def raise_for_status(self):
+        raise RuntimeError("http_429")
+
+
+class _Session:
+    def post(self, *args, **kwargs):
+        return _Response()
+
+
+class SharedRpcLimiterObserverTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.provider = SimpleNamespace(
+            provider_id="helius",
+            http_url="https://rpc.example",
+            bearer_token="",
+        )
+
+    async def test_mint_authority_rpc_records_429_cooldown(self):
+        with patch("collector.mint_authorities.wait_for_provider_slot", new=AsyncMock()) as wait, \
+             patch("collector.mint_authorities.record_provider_rate_limit") as record:
+            with self.assertRaises(RuntimeError):
+                await fetch_mint_account(_Session(), self.provider, "mint")
+        wait.assert_awaited_once_with("helius")
+        record.assert_called_once_with("helius", "4")
+
+    async def test_holder_sample_rpc_records_429_cooldown(self):
+        with patch("collector.holder_samples.wait_for_provider_slot", new=AsyncMock()) as wait, \
+             patch("collector.holder_samples.record_provider_rate_limit") as record:
+            with self.assertRaises(RuntimeError):
+                await holder_rpc(_Session(), self.provider, "getTokenLargestAccounts", ["mint"])
+        wait.assert_awaited_once_with("helius")
+        record.assert_called_once_with("helius", "4")
+
+
+if __name__ == "__main__":
+    unittest.main()

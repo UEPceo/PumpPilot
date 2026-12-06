@@ -11,6 +11,7 @@ import base64
 import json
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from .rpc_rate_limit import wait_for_provider_slot, record_provider_rate_limit
 
 
 class HolderSampleError(ValueError):

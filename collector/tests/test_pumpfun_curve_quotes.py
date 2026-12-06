@@ -1,12 +1,13 @@
 import base64
 import unittest
+from unittest.mock import AsyncMock, patch
 
 from solders.pubkey import Pubkey
 
 from collector.pumpfun_curve_quotes import (
     BONDING_CURVE_DISCRIMINATOR, PUMP_PROGRAM_ID,
     CurveState, decode_curve_account, derive_bonding_curve, quote_curve_round_trip,
-    _record_quote_poll_result,
+    _record_quote_poll_result, _rpc_curve,
 )
 
 MINT = "So11111111111111111111111111111111111111112"
@@ -71,6 +72,22 @@ class PumpFunCurveQuoteTests(unittest.TestCase):
 
 
 class PumpQuotePollSchedulerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rpc_curve_uses_shared_rate_limiter_and_records_429(self):
+        class Response:
+            status = 429
+            headers = {"Retry-After": "3"}
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): return False
+        class Session:
+            def post(self, *args, **kwargs): return Response()
+
+        with patch("collector.pumpfun_curve_quotes.wait_for_provider_slot", new=AsyncMock()) as wait, \
+             patch("collector.pumpfun_curve_quotes.record_provider_rate_limit") as record:
+            with self.assertRaisesRegex(RuntimeError, "pump_curve_rpc_transient_http_429"):
+                await _rpc_curve(Session(), "helius", "https://rpc.example", "", MINT)
+        wait.assert_awaited_once_with("helius")
+        record.assert_called_once_with("helius", "3")
+
     async def test_rate_limit_failure_uses_durable_backoff(self):
         class Connection:
             def __init__(self):
