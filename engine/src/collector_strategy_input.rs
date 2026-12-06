@@ -463,6 +463,41 @@ pub fn decode_collector_strategy_input_json(
         }
     });
 
+    // Account risk is sourced from the reconciled fictitious PAPER ledger and
+    // persisted account policy. Never synthesize missing risk fields.
+    let account_risk = if let Some(data) = component_data(components, "account_risk_snapshot")? {
+        Some(crate::strategy::AccountRisk {
+            equity_sol: json_f64(data, "equity_sol")
+                .ok_or(CollectorAdapterError::InvalidComponentData("account_risk_snapshot"))?,
+            risk_fraction: json_f64(data, "risk_fraction")
+                .ok_or(CollectorAdapterError::InvalidComponentData("account_risk_snapshot"))?,
+            stop_distance_fraction: json_f64(data, "stop_distance_fraction")
+                .ok_or(CollectorAdapterError::InvalidComponentData("account_risk_snapshot"))?,
+            max_position_sol: json_f64(data, "max_position_sol")
+                .ok_or(CollectorAdapterError::InvalidComponentData("account_risk_snapshot"))?,
+            current_exposure_sol: json_f64(data, "current_exposure_sol")
+                .ok_or(CollectorAdapterError::InvalidComponentData("account_risk_snapshot"))?,
+            max_exposure_sol: json_f64(data, "max_exposure_sol")
+                .ok_or(CollectorAdapterError::InvalidComponentData("account_risk_snapshot"))?,
+            daily_loss_fraction: json_f64(data, "daily_loss_fraction")
+                .ok_or(CollectorAdapterError::InvalidComponentData("account_risk_snapshot"))?,
+        })
+    } else { None };
+
+    // No closed outcomes is a valid, explicit Unproven cohort; it is not the
+    // same as missing/untrusted cohort evidence. Only closed reconciled outcomes
+    // can ever promote this to ConsistentlyProfitable or Losing.
+    let strategy_cohort = if components.get("strategy_cohort").is_some() {
+        component_data(components, "strategy_cohort")?.map(|data| {
+            match data.get("cohort").and_then(|value| value.as_str()) {
+                Some("consistently_profitable") => Ok(crate::behavior::TraderCohort::ConsistentlyProfitable),
+                Some("losing") => Ok(crate::behavior::TraderCohort::Losing),
+                Some("unproven") => Ok(crate::behavior::TraderCohort::Unproven),
+                _ => Err(CollectorAdapterError::InvalidComponentData("strategy_cohort")),
+            }
+        }).transpose()?
+    } else { None };
+
     // Route quotes become a typed partial ExecutionReadiness record. A single
     // Jupiter quote is not a two-provider quorum; missing size-specific exit depth,
     // simulation and all-in costs remain None and are explicit blocking gates.
@@ -564,9 +599,7 @@ pub fn decode_collector_strategy_input_json(
         schema_version, mint, generated_at_ms,
         parts: StrategyInputParts {
             snapshot, onchain_graph, behaviour: launch_behaviour, rugpull, candles,
-            // AccountRisk still requires a reconciled policy, mark-to-market and
-            // stop-distance inputs; those are not inferred from a paper balance.
-            execution: execution_readiness, account: None, strategy_cohort: None,
+            execution: execution_readiness, account: account_risk, strategy_cohort,
         },
         provenance,
     })
