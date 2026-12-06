@@ -1,16 +1,16 @@
 name: PumpPilot real-data dual RPC observation
 
 on:
-  # Periodic bounded collection feeds Neon with real on-chain observations.
-  # This is intentionally not an always-on daemon; each run is short and read-only.
+  # The VPS is the continuous collector. This hourly bounded run is only a
+  # lightweight read-only health sample, not a second always-on ingestion worker.
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "0 * * * *"
   push:
     branches: [main]
   workflow_dispatch:
     inputs:
       observation_minutes:
-        description: "Minutes to collect confirmed on-chain notifications (1-8); scheduled and push smoke runs default to 2"
+        description: "Minutes to collect confirmed on-chain notifications (1-8); scheduled and push smoke runs default to 1"
         required: true
         default: "8"
 
@@ -68,7 +68,7 @@ jobs:
         run: |
           set -euo pipefail
           minutes="${{ inputs.observation_minutes }}"
-          if [ -z "$minutes" ]; then minutes=2; fi
+          if [ -z "$minutes" ]; then minutes=1; fi
           if ! [[ "$minutes" =~ ^[1-8]$ ]]; then
             echo "::error::observation_minutes must be an integer from 1 to 8."
             exit 1
