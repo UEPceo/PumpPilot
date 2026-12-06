@@ -6,6 +6,7 @@ from uuid import uuid4
 import asyncpg
 
 from collector import migrate
+from collector.localnet_paper_worker import _enqueue_latest_authorized
 from collector.local_execution_journal import (
     LocalExecutionJournalConflict, abandon_prebroadcast_execution, append_event,
     load_recoverable_executions, reserve_execution, transition_execution,
@@ -33,6 +34,56 @@ class LocalExecutionJournalIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.pool.close()
+
+    async def test_localnet_worker_queues_only_latest_fresh_entry_decisions(self):
+        async with self.pool.acquire() as conn:
+            account_id = await conn.fetchval(
+                """INSERT INTO paper_accounts(account_mode,label)
+                   VALUES('research','localnet-worker-integration-test')
+                   RETURNING account_id"""
+            )
+
+            async def add_decision(mint, action, research_mode, age_sql):
+                return await conn.fetchval(
+                    f"""INSERT INTO paper_decisions
+                           (account_id,mint,action,score,research_mode,stages_passed,
+                            stages_total,reasons,evidence,engine_version,observed_at,created_at)
+                         VALUES($1,$2,$3,80,$4,7,7,'[]'::jsonb,'{{}}'::jsonb,
+                                'integration-test',now(),now()-{age_sql})
+                         RETURNING decision_id""",
+                    account_id, mint, action, research_mode,
+                )
+
+            revoked_mint = "LocalnetRevokedMint1111111111111111111111111"
+            ready_mint = "LocalnetReadyMint111111111111111111111111111"
+            await add_decision(revoked_mint, "EnterPaperResearch", True, "interval '10 seconds'")
+            await add_decision(revoked_mint, "Watch", False, "interval '1 second'")
+            ready_decision = await add_decision(
+                ready_mint, "EnterPaperResearch", True, "interval '0 seconds'",
+            )
+
+        try:
+            queued = await _enqueue_latest_authorized(self.pool, account_id)
+            self.assertEqual(queued, 1)
+            async with self.pool.acquire() as conn:
+                jobs = await conn.fetch(
+                    """SELECT decision_id,mint,status,round_trip_id
+                       FROM paper_localnet_worker_jobs WHERE account_id=$1""",
+                    account_id,
+                )
+            self.assertEqual(len(jobs), 1)
+            self.assertEqual(jobs[0]["decision_id"], ready_decision)
+            self.assertEqual(jobs[0]["mint"], ready_mint)
+            self.assertEqual(jobs[0]["status"], "queued")
+            self.assertTrue(jobs[0]["round_trip_id"].startswith("p0-"))
+            self.assertEqual(await _enqueue_latest_authorized(self.pool, account_id), 0)
+        finally:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    "DELETE FROM paper_localnet_worker_jobs WHERE account_id=$1", account_id,
+                )
+                await conn.execute("DELETE FROM paper_decisions WHERE account_id=$1", account_id)
+                await conn.execute("DELETE FROM paper_accounts WHERE account_id=$1", account_id)
 
     async def test_reservation_is_idempotent_and_intent_bound(self):
         async with self.pool.acquire() as conn:
