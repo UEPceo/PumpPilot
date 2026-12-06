@@ -1,8 +1,9 @@
 import base64
+import os
 import unittest
+from unittest.mock import AsyncMock, patch
 
-from collector.live_order_preflight import LiveOrderPreflightError, parse_execution_order
-
+from collector.live_order_preflight import (\n    LiveOrderPreflightError, check_dual_rpc_blockhash_expiry, parse_execution_order,\n)\n
 
 class LiveOrderPreflightParserTests(unittest.TestCase):
     def payload(self):
@@ -141,6 +142,69 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
         payload.pop("rentFeeLamports")
         parsed = self.parse(payload)
         self.assertIn("rentFeeLamports", parsed["missing_network_fees"])
+
+
+class LiveBlockhashExpiryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.env = patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_HTTP": "https://rpc-a.example",
+            "SOLANA_PROVIDER_B_HTTP": "https://rpc-b.example",
+            "PUMPPILOT_MIN_BLOCK_HEIGHT_REMAINING": "5",
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    async def test_accepts_fresh_blockhash_only_when_both_providers_agree(self):
+        with patch(
+            "collector.live_order_preflight._get_block_height",
+            new=AsyncMock(side_effect=[1000, 1001]),
+        ):
+            result = await check_dual_rpc_blockhash_expiry(object(), 1010)
+        self.assertEqual(result["remaining_blocks"], 9)
+        self.assertEqual(result["provider_delta"], 1)
+        self.assertFalse(result["signing_permitted"])
+
+    async def test_rejects_expired_blockhash(self):
+        with patch(
+            "collector.live_order_preflight._get_block_height",
+            new=AsyncMock(side_effect=[1010, 1009]),
+        ):
+            with self.assertRaisesRegex(LiveOrderPreflightError, "order_blockhash_expired"):
+                await check_dual_rpc_blockhash_expiry(object(), 1010)
+
+    async def test_rejects_blockhash_inside_safety_margin(self):
+        with patch(
+            "collector.live_order_preflight._get_block_height",
+            new=AsyncMock(side_effect=[1006, 1006]),
+        ):
+            with self.assertRaisesRegex(
+                LiveOrderPreflightError, "order_blockhash_expiry_too_close"
+            ):
+                await check_dual_rpc_blockhash_expiry(object(), 1010)
+
+    async def test_rejects_provider_disagreement(self):
+        with patch(
+            "collector.live_order_preflight._get_block_height",
+            new=AsyncMock(side_effect=[1000, 1004]),
+        ):
+            with self.assertRaisesRegex(
+                LiveOrderPreflightError, "block_height_provider_disagreement"
+            ):
+                await check_dual_rpc_blockhash_expiry(object(), 1010)
+
+    async def test_rejects_duplicate_or_missing_rpc_providers(self):
+        os.environ["SOLANA_PROVIDER_B_HTTP"] = "https://rpc-a.example"
+        with self.assertRaisesRegex(
+            LiveOrderPreflightError, "independent_solana_rpc_providers_required"
+        ):
+            await check_dual_rpc_blockhash_expiry(object(), 1010)
+
+    async def test_rejects_invalid_safety_margin(self):
+        os.environ["PUMPPILOT_MIN_BLOCK_HEIGHT_REMAINING"] = "0"
+        with self.assertRaisesRegex(
+            LiveOrderPreflightError, "block_height_safety_margin_invalid"
+        ):
+            await check_dual_rpc_blockhash_expiry(object(), 1010)
 
 
 if __name__ == "__main__":
