@@ -144,7 +144,8 @@ async def execute_devnet_orca_swap(
             raise RuntimeError("devnet_orca_resumed_signature_binding_conflict")
         await append_execution_event(
             conn, execution_id, "turnkey_signed", "turnkey",
-            {"cluster": "devnet", "signed_hash": signed_hash, "broadcasted": False},
+            {"cluster": "devnet", "signed_hash": signed_hash, "broadcasted": False,
+             "blockhash_freshness": blockhash_evidence},
             signature=signature,
         )
 
