@@ -1,18 +1,15 @@
 name: PumpPilot real-data dual RPC observation
 
 on:
-  # The VPS is the continuous collector. This hourly bounded run is only a
-  # lightweight read-only health sample, not a second always-on ingestion worker.
-  schedule:
-    - cron: "0 * * * *"
-  push:
-    branches: [main]
+  # RPC observations are deliberately manual until the VPS collector is
+  # configured and the PAPER pipeline produces validated outcomes. This
+  # prevents routine pushes and hourly schedules from consuming free RPC quotas.
   workflow_dispatch:
     inputs:
       observation_minutes:
-        description: "Minutes to collect confirmed on-chain notifications (1-8); scheduled and push smoke runs default to 1"
+        description: "Minutes to collect confirmed on-chain notifications (1-8); use the shortest window needed"
         required: true
-        default: "8"
+        default: "1"
 
 permissions:
   contents: read
