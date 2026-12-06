@@ -15,9 +15,9 @@ from typing import Any
 HORIZONS_SECONDS = (300, 900, 3600)
 ENTRY_LOOKAHEAD_SECONDS = 120
 ENDPOINT_GRACE_SECONDS = 120
-MAX_GAP_SECONDS_BY_HORIZON = {300: 180, 900: 600, 3600: 1200}
-# One-minute OHLCV paths retain a strict two-minute maximum gap; the
-# horizon-scaled thresholds above apply only to DEX snapshot labels.
+# The database enforces max_gap_seconds <= 120 for every label source.
+# Keep DEX snapshot paths within that same bound before attempting persistence.
+MAX_DEX_SNAPSHOT_GAP_SECONDS = 120
 MAX_OHLCV_GAP_SECONDS = 120
 MIN_SAMPLES = 3
 LOG = logging.getLogger("pumppilot.shadow_outcomes")
@@ -41,7 +41,7 @@ def _decimal(value: Any) -> Decimal | None:
 
 
 def _max_gap_seconds(horizon_seconds: int) -> int:
-    return MAX_GAP_SECONDS_BY_HORIZON[horizon_seconds]
+    return MAX_DEX_SNAPSHOT_GAP_SECONDS
 
 
 def build_shadow_label(observation: dict, snapshots: list[dict], horizon_seconds: int) -> dict | None:
@@ -182,7 +182,7 @@ async def label_matured_observations(pool, *, limit: int = 200) -> int:
                    SELECT account_id,observation_id,mint,action,score,evidence,observed_at_ms,
                           array_agg(horizon_seconds ORDER BY horizon_seconds) AS missing_horizons
                    FROM eligible
-                   WHERE sample_count >= 3 AND max_gap <= make_interval(secs => CASE horizon_seconds WHEN 300 THEN 180 WHEN 900 THEN 600 WHEN 3600 THEN 1200 END)
+                   WHERE sample_count >= 3 AND max_gap <= interval '120 seconds'
                    GROUP BY account_id,observation_id,mint,action,score,evidence,observed_at_ms
                    ORDER BY observed_at_ms ASC
                    LIMIT $3""",
