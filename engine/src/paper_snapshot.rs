@@ -1185,6 +1185,81 @@ mod tests {
         assert!(parse_jupiter_position_exit_quote(&incomplete_fees).is_err());
     }
 
+    #[test]
+    fn conservative_quote_model_accepts_only_fresh_complete_indicative_round_trips() {
+        let mut quote = JupiterRoundTripQuote {
+            quote_id: 7,
+            mint: "So11111111111111111111111111111111111111112".into(),
+            age_ms: 500,
+            quote_size_lamports: 100_000_000,
+            buy_input_raw: 100_000_000,
+            buy_output_raw: 1_000_000_000,
+            sell_input_raw: 1_000_000_000,
+            sell_output_lamports: 110_000_000,
+            buy_router: "jupiter".into(),
+            sell_router: "jupiter".into(),
+            buy_price_impact_pct: 0.2,
+            sell_price_impact_pct: 0.2,
+            network_fees_complete: true,
+            transfer_fee_complete: true,
+            quote_only: true,
+            transaction_built: false,
+            simulated: false,
+            execution_ready: false,
+            indicative_only: true,
+            token_decimals: Some(9),
+            token_decimals_verified: true,
+            buy_signature_fee_lamports: Some(5_000),
+            buy_priority_fee_lamports: Some(1_000),
+            buy_rent_fee_lamports: Some(0),
+            sell_signature_fee_lamports: Some(5_000),
+            sell_priority_fee_lamports: Some(1_000),
+            sell_rent_fee_lamports: Some(0),
+        };
+        let model = assess_jupiter_round_trip_quote_model(&quote).unwrap();
+        assert!(model.paper_model_eligible);
+        assert_eq!(model.slippage_reserve_bps_per_leg, 50);
+        assert!(model.stressed_net_return_pct.unwrap() > 0.0);
+        // The same indicative quote remains ineligible for the strict transaction-simulation gate.
+        assert!(!assess_jupiter_round_trip_quote(&quote).unwrap().paper_simulation_eligible);
+
+        quote.age_ms = 3_001;
+        assert!(!assess_jupiter_round_trip_quote_model(&quote).unwrap().paper_model_eligible);
+        quote.age_ms = 500;
+        quote.sell_priority_fee_lamports = None;
+        assert!(!assess_jupiter_round_trip_quote_model(&quote).unwrap().paper_model_eligible);
+        quote.sell_priority_fee_lamports = Some(1_000);
+        quote.transfer_fee_complete = false;
+        assert!(!assess_jupiter_round_trip_quote_model(&quote).unwrap().paper_model_eligible);
+        quote.transfer_fee_complete = true;
+        quote.sell_output_lamports = 100_000_000;
+        assert!(!assess_jupiter_round_trip_quote_model(&quote).unwrap().paper_model_eligible);
+    }
+
+    #[test]
+    fn quote_only_exit_model_requires_exact_mint_quantity_and_complete_costs() {
+        let body = r#"{"mint":"So11111111111111111111111111111111111111112",
+            "token_amount_raw":"2000000000","token_decimals":9,
+            "token_decimals_verified":true,"transfer_fee_complete":true,
+            "age_ms":100,"network_fees_complete":true,"quote_only":true,
+            "transaction_built":false,"simulated":false,"execution_ready":false,
+            "indicative_only":true,
+            "sell":{"in_amount":"2000000000","out_amount":"102000000",
+                "router":"jupiter","price_impact_pct":0.2,
+                "signature_fee_lamports":5000,"priority_fee_lamports":1000,
+                "rent_fee_lamports":0}}"#;
+        let quote = parse_jupiter_position_exit_quote(body).unwrap();
+        assert!(paper_exit_quote_model_eligible(
+            &quote, "So11111111111111111111111111111111111111112", 2_000_000_000,
+        ));
+        assert!(!paper_exit_quote_model_eligible(
+            &quote, "11111111111111111111111111111111", 2_000_000_000,
+        ));
+        assert!(!paper_exit_quote_model_eligible(
+            &quote, "So11111111111111111111111111111111111111112", 1_000_000_000,
+        ));
+    }
+
     #[test] fn parses_reconciled_snapshot_and_negative_pnl() {
         let s = parse_recovery_snapshot(SNAPSHOT).unwrap();
         assert_eq!(s.positions.len(), 1);
