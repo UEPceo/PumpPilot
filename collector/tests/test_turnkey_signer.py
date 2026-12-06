@@ -139,7 +139,7 @@ class TurnkeyPreflightTests(unittest.IsolatedAsyncioTestCase):
         encoded, wallet = _unsigned_memo()
         with self.assertRaisesRegex(RuntimeError, "devnet_memo_account_allowlist_mismatch"):
             validate_devnet_memo_transaction(encoded, expected_wallet=str(Pubkey.new_unique()))
-        altered, _ = _unsigned_memo(payload=b"unexpected instruction")
+        altered, _ = _unsigned_memo(wallet=Pubkey.from_string(wallet), payload=b"unexpected instruction")
         with self.assertRaisesRegex(RuntimeError, "devnet_memo_payload_mismatch"):
             validate_devnet_memo_transaction(altered, expected_wallet=wallet)
 
@@ -172,7 +172,7 @@ class TurnkeyPreflightTests(unittest.IsolatedAsyncioTestCase):
             "TURNKEY_API_BASE_URL": "https://api.turnkey.com",
         }, clear=False):
             with patch("collector.turnkey_signer.turnkey_connection_status", new=AsyncMock(return_value={
-                "available": True, "wallet_public_key": "wallet"
+                "available": True, "wallet_public_key": wallet
             })), patch("collector.turnkey_signer._decode_versioned_transaction", return_value="decoded-tx"), patch(
                 "collector.turnkey_signer._create_turnkey_signer", return_value=fake_signer
             ):
