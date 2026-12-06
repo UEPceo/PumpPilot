@@ -24,6 +24,24 @@ from .localnet_pump_fixture import _load_manifest, _rpc, launch_fixture
 from .pump_instruction_builder import BUYBACK_FEE_RECIPIENT_WALLETS, PUMPSWAP_PROGRAM_ID, TOKEN_PROGRAM_ID, WSOL_MINT
 
 
+async def _require_recent_paper_entry(pool, account_id: UUID, mint: str) -> dict:
+    """Require a fresh, persisted PAPER entry decision before any localnet trade."""
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """SELECT action,score,reasons,created_at
+               FROM paper_decisions
+               WHERE account_id=$1 AND mint=$2
+                 AND action IN ('EnterPaper','EnterPaperResearch')
+                 AND created_at >= now()-interval '120 seconds'
+                 AND created_at <= now()
+               ORDER BY created_at DESC LIMIT 1""",
+            account_id, mint,
+        )
+    if row is None:
+        raise RuntimeError("localnet_execution_requires_fresh_persisted_paper_entry_decision")
+    return dict(row)
+
+
 async def _verify_ledger(pool, account_id: UUID, round_trip_id: str, mint: str,
                          expected_token_quantity: Decimal, timeout_seconds: int) -> dict:
     buy_key, sell_key = f"{round_trip_id}:buy", f"{round_trip_id}:sell"
@@ -397,6 +415,17 @@ async def _run(args) -> dict:
                 "manifest_source": "manual" if args.manifest else "fresh_neon_snapshot_and_onchain_owner_check",
                 "token_program": accounts["base_token_program"],
             }
+        # Never let a liquidity-selected pool become a trade candidate by itself.
+        # The adaptive daemon must have persisted a fresh EnterPaper decision first.
+        entry_decision = await _require_recent_paper_entry(pool, account_id, mint)
+        print(json.dumps({
+            "event": "p0_recent_paper_entry_authorized",
+            "mint": mint,
+            "action": entry_decision["action"],
+            "score": entry_decision["score"],
+            "created_at": entry_decision["created_at"].isoformat(),
+        }, sort_keys=True, default=str))
+
         round_trip_id = args.round_trip_id or f"p0-localnet-{uuid4().hex}"
         if not 16 <= len(round_trip_id) <= 90:
             raise ValueError("round_trip_id_length_invalid")
