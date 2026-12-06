@@ -206,3 +206,73 @@ class LocalValidatorPaperTests(unittest.TestCase):
                 quote_account="QuoteAccount11111111111111111111111111111",
                 leg="buy", expected_input_raw=100, minimum_output_raw=90,
             ))
+
+
+class LocalValidatorAltTransactionTests(unittest.TestCase):
+    def test_v0_transaction_expands_only_supplied_lookup_table_indexes(self):
+        import base64
+        from solders.address_lookup_table_account import AddressLookupTableAccount
+        from solders.hash import Hash
+        from solders.instruction import AccountMeta, Instruction
+        from solders.keypair import Keypair
+        from solders.message import MessageV0
+        from solders.pubkey import Pubkey
+        from solders.signature import Signature
+        from solders.transaction import VersionedTransaction
+        from collector.local_validator_paper import _transaction_programs, LocalValidatorError
+
+        payer = Keypair()
+        program = Pubkey.new_unique()
+        loaded = Pubkey.new_unique()
+        table_key = Pubkey.new_unique()
+        table = AddressLookupTableAccount(key=table_key, addresses=[loaded])
+        message = MessageV0.try_compile(
+            payer.pubkey(),
+            [Instruction(program, b"jupiter-swap", [AccountMeta(loaded, False, True)])],
+            [table],
+            Hash.default(),
+        )
+        unsigned = VersionedTransaction.populate(message, [Signature.default()])
+        encoded = base64.b64encode(bytes(unsigned)).decode("ascii")
+
+        with self.assertRaisesRegex(LocalValidatorError, "resolution_incomplete"):
+            _transaction_programs(encoded, str(payer.pubkey()))
+
+        raw, programs, keys = _transaction_programs(
+            encoded, str(payer.pubkey()),
+            resolved_lookup_tables={str(table_key): [str(loaded)]},
+        )
+        self.assertTrue(raw)
+        self.assertEqual(programs, (str(program),))
+        self.assertIn(str(loaded), keys)
+
+    def test_v0_transaction_rejects_unverified_or_incomplete_lookup_addresses(self):
+        import base64
+        from solders.address_lookup_table_account import AddressLookupTableAccount
+        from solders.hash import Hash
+        from solders.instruction import AccountMeta, Instruction
+        from solders.keypair import Keypair
+        from solders.message import MessageV0
+        from solders.pubkey import Pubkey
+        from solders.signature import Signature
+        from solders.transaction import VersionedTransaction
+        from collector.local_validator_paper import _transaction_programs, LocalValidatorError
+
+        payer = Keypair()
+        table_key, loaded, program = Pubkey.new_unique(), Pubkey.new_unique(), Pubkey.new_unique()
+        table = AddressLookupTableAccount(key=table_key, addresses=[loaded])
+        message = MessageV0.try_compile(
+            payer.pubkey(),
+            [Instruction(program, b"jupiter-swap", [AccountMeta(loaded, False, True)])],
+            [table],
+            Hash.default(),
+        )
+        encoded = base64.b64encode(bytes(
+            VersionedTransaction.populate(message, [Signature.default()])
+        )).decode("ascii")
+        with self.assertRaisesRegex(LocalValidatorError, "addresses_invalid"):
+            _transaction_programs(encoded, str(payer.pubkey()),
+                resolved_lookup_tables={str(table_key): []})
+        with self.assertRaisesRegex(LocalValidatorError, "address_invalid"):
+            _transaction_programs(encoded, str(payer.pubkey()),
+                resolved_lookup_tables={str(table_key): ["not-a-solana-address"]})
