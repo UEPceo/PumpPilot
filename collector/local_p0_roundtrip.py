@@ -32,7 +32,8 @@ async def _require_recent_paper_entry(
         # Do not filter by action or age in SQL: a newer WATCH/Reject must revoke
         # any older entry decision for this account and mint.
         row = await conn.fetchrow(
-            """SELECT decision_id,action,score,reasons,created_at
+            """SELECT decision_id,action,score,reasons,created_at,
+                      (EXTRACT(EPOCH FROM (now()-created_at))*1000)::BIGINT AS age_ms
                FROM paper_decisions
                WHERE account_id=$1 AND mint=$2
                ORDER BY created_at DESC,decision_id DESC LIMIT 1""",
@@ -40,14 +41,8 @@ async def _require_recent_paper_entry(
         )
     if row is None or row["action"] not in {"EnterPaper", "EnterPaperResearch"}:
         raise RuntimeError("localnet_execution_requires_fresh_persisted_paper_entry_decision")
-    from datetime import datetime, timedelta, timezone
-    created_at = row["created_at"]
-    if not isinstance(created_at, datetime):
-        raise RuntimeError("localnet_execution_paper_entry_timestamp_invalid")
-    if created_at.tzinfo is None:
-        created_at = created_at.replace(tzinfo=timezone.utc)
-    now = datetime.now(timezone.utc)
-    if created_at < now - timedelta(seconds=120) or created_at > now:
+    age_ms = row["age_ms"]
+    if age_ms is None or int(age_ms) < 0 or int(age_ms) > 120_000:
         raise RuntimeError("localnet_execution_requires_fresh_persisted_paper_entry_decision")
     if expected_decision_id is not None and row["decision_id"] != expected_decision_id:
         raise RuntimeError("localnet_execution_paper_entry_decision_superseded")
