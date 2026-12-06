@@ -26,7 +26,70 @@ const MAX_INPUT_LAMPORTS = 5_000_000n;
 const MAX_SLIPPAGE_BPS = 100;
 const MAX_TX_BYTES = 1232;
 const WRAPPED_SOL_MINT = "So11111111111111111111111111111111111111112";
+
 const ADDRESS_ENCODER = getAddressEncoder();
+
+// @solana/kit and the planner share this process-wide transport. Pace every
+// request to the two configured Devnet hosts, including SDK-internal reads,
+// and retry only transient provider throttling/server responses.
+const DEVNET_RPC_HOSTS = new Set(
+  ["PUMPPILOT_DEVNET_RPC_URL_A", "PUMPPILOT_DEVNET_RPC_URL_B"]
+    .map((name) => process.env[name]?.trim())
+    .filter(Boolean)
+    .map((value) => {
+      try { return new URL(value).host; } catch { return ""; }
+    })
+    .filter(Boolean),
+);
+if (DEVNET_RPC_HOSTS.size === 2 && !globalThis.__pumppilotDevnetRpcTransportInstalled) {
+  const nativeFetch = globalThis.fetch.bind(globalThis);
+  const hostQueues = new Map();
+  const lastStartedAt = new Map();
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  globalThis.fetch = async (input, init) => {
+    let host;
+    try {
+      const rawUrl = typeof input === "string" || input instanceof URL ? input : input.url;
+      host = new URL(rawUrl).host;
+    } catch {
+      return nativeFetch(input, init);
+    }
+    if (!DEVNET_RPC_HOSTS.has(host)) return nativeFetch(input, init);
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const previous = hostQueues.get(host) ?? Promise.resolve();
+      let release;
+      const gate = new Promise((resolve) => { release = resolve; });
+      const tail = previous.then(() => gate);
+      hostQueues.set(host, tail);
+      await previous;
+      const elapsed = Date.now() - (lastStartedAt.get(host) ?? 0);
+      if (elapsed < 250) await sleep(250 - elapsed);
+      lastStartedAt.set(host, Date.now());
+
+      let response;
+      try {
+        const requestInput = typeof Request !== "undefined" && input instanceof Request
+          ? input.clone() : input;
+        response = await nativeFetch(requestInput, init);
+      } finally {
+        release();
+        if (hostQueues.get(host) === tail) hostQueues.delete(host);
+      }
+
+      if (![429, 500, 502, 503, 504].includes(response.status) || attempt === 4) {
+        return response;
+      }
+      const retryAfter = Number(response.headers.get("retry-after"));
+      const delayMs = Number.isFinite(retryAfter) && retryAfter > 0
+        ? Math.min(20_000, retryAfter * 1000)
+        : Math.min(16_000, 1_000 * (2 ** attempt));
+      await sleep(delayMs);
+    }
+    throw new Error("devnet_rpc_transport_retry_exhausted");
+  };
+  globalThis.__pumppilotDevnetRpcTransportInstalled = true;
+}
 
 export function assertDevnetGenesis(genesis) {
   if (genesis !== DEVNET_GENESIS) throw new Error("devnet_genesis_hash_mismatch");
