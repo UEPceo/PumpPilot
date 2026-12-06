@@ -2,7 +2,7 @@ name: PumpPilot Devnet real-swap operation battery
 
 on:
   push:
-    branches: [main, devnet/authorized-orca-operation-battery, fix/devnet-readonly-rpc-preflight]
+    branches: [main, devnet/authorized-orca-operation-battery, fix/devnet-readonly-rpc-preflight, fix/tatum-devnet-free-tier-account-info]
     paths:
       - '.github/workflows/devnet-orca-operation-battery.yml'
       - 'deployment/devnet-orca/**'
