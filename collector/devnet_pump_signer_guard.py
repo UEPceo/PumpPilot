@@ -160,6 +160,9 @@ def validate_pump_devnet_transaction(
     account_keys = [keys[index] if index < len(keys) else None for index in accounts]
     if any(value is None for value in account_keys):
         raise PumpDevnetGuardError("pump_swap_account_index_invalid")
+    referenced_indexes = {instruction.program_id_index, *accounts}
+    if referenced_indexes != set(range(len(keys))):
+        raise PumpDevnetGuardError("pump_unreferenced_transaction_account_not_allowed")
 
     if venue == "pump":
         derived_curve = Pubkey.find_program_address(
