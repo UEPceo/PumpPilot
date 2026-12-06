@@ -1913,19 +1913,24 @@ async def internal_paper_position_exit_quote(request: web.Request) -> web.Respon
     classic_spl = bool(
         verified
         and decimals["owner_program"] == "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
-        and not decimals["token_2022_extensions_present"]
+        and decimals["token_2022_extensions_present"] is False
     )
     if not classic_spl:
         raise web.HTTPConflict(text="position_exit_quote_transfer_fee_unverified")
 
-    from .jupiter_route_quotes import fetch_order_quote
+    from .jupiter_route_quotes import JUPITER_PAIR_LOCK, _request_interval, fetch_order_quote
     timeout = ClientTimeout(total=10)
-    # Measure quote age from before the provider request. This is conservative:
-    # network latency is counted rather than incorrectly reporting every quote as age zero.
-    quote_started_at = datetime.now(timezone.utc)
     try:
-        async with ClientSession(timeout=timeout) as session:
-            quote = await fetch_order_quote(session, mint, WRAPPED_SOL_MINT, str(token_amount_raw))
+        async with JUPITER_PAIR_LOCK:
+            # Rate-limit before measuring freshness; count only the actual provider
+            # request and do not spend the exit quote's 3-second budget sleeping after it.
+            await asyncio.sleep(_request_interval())
+            quote_started_at = datetime.now(timezone.utc)
+            async with ClientSession(timeout=timeout) as session:
+                quote = await fetch_order_quote(
+                    session, mint, WRAPPED_SOL_MINT, str(token_amount_raw),
+                    throttle_after=False,
+                )
     except Exception as exc:
         raise web.HTTPBadGateway(text=f"position_exit_quote_unavailable:{type(exc).__name__}") from exc
     quote_age_ms = max(0, int((datetime.now(timezone.utc) - quote_started_at).total_seconds() * 1000))
