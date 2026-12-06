@@ -41,17 +41,21 @@ def ata(owner: Pubkey, mint: Pubkey, token_program: Pubkey = TOKEN_PROGRAM_ID) -
 class _FakeConnection:
     def __init__(self, rows):
         self.rows = rows
+        self.last_query = None
+        self.last_args = None
 
-    async def fetch(self, *_args):
+    async def fetch(self, query, *args):
+        self.last_query, self.last_args = query, args
         return self.rows
 
-    async def fetchrow(self, *_args):
+    async def fetchrow(self, query, *args):
+        self.last_query, self.last_args = query, args
         return self.rows[0] if self.rows else None
 
 
 class _FakeAcquire:
-    def __init__(self, rows):
-        self.connection = _FakeConnection(rows)
+    def __init__(self, connection):
+        self.connection = connection
 
     async def __aenter__(self):
         return self.connection
@@ -62,10 +66,10 @@ class _FakeAcquire:
 
 class _FakePool:
     def __init__(self, rows):
-        self.rows = rows
+        self.connection = _FakeConnection(rows)
 
     def acquire(self):
-        return _FakeAcquire(self.rows)
+        return _FakeAcquire(self.connection)
 
 
 class LocalP0FixtureTests(unittest.TestCase):
@@ -136,7 +140,8 @@ class LocalP0FixtureTests(unittest.TestCase):
             return {"value": {"owner": owner, "data": ["AQID", "base64"]}}
         with patch.dict("os.environ", {"PUMP_LOCALNET_SOURCE_RPC": "https://rpc.example"}), \
              patch("collector.local_p0_roundtrip._rpc", side_effect=rpc):
-            manifest_path, selected = asyncio.run(_auto_pumpswap_manifest(_FakePool([row])))
+            fake_pool = _FakePool([row])
+            manifest_path, selected = asyncio.run(_auto_pumpswap_manifest(fake_pool, mint))
         try:
             venue, accounts, clone_accounts = _load_manifest(manifest_path)
             self.assertEqual(venue, "pumpswap")
@@ -144,6 +149,8 @@ class LocalP0FixtureTests(unittest.TestCase):
             self.assertEqual(accounts["base_mint"], mint)
             self.assertEqual(selected["pool_owner_verified"], True)
             self.assertEqual(selected["legacy_spl_token_verified"], True)
+            self.assertIn("AND ($2::text IS NULL OR token_mint=$2)", fake_pool.connection.last_query)
+            self.assertEqual(fake_pool.connection.last_args[1], mint)
             self.assertIn(accounts["pool_base_token_account"], clone_accounts)
         finally:
             manifest_path.unlink(missing_ok=True)
@@ -169,9 +176,12 @@ class LocalP0FixtureTests(unittest.TestCase):
     def test_localnet_trade_requires_recent_persisted_adaptive_entry(self):
         from datetime import datetime, timezone
         account_id = __import__("uuid").uuid4()
-        decision = {"action": "EnterPaperResearch", "score": 78,
+        decision_id = __import__("uuid").uuid4()
+        decision = {"decision_id": decision_id, "action": "EnterPaperResearch", "score": 78,
                     "reasons": ["validated"], "created_at": datetime.now(timezone.utc)}
-        accepted = asyncio.run(_require_recent_paper_entry(_FakePool([decision]), account_id, "A" * 32))
+        accepted = asyncio.run(_require_recent_paper_entry(
+            _FakePool([decision]), account_id, "A" * 32, decision_id,
+        ))
         self.assertEqual(accepted["action"], "EnterPaperResearch")
         with self.assertRaisesRegex(RuntimeError, "fresh_persisted_paper_entry_decision"):
             asyncio.run(_require_recent_paper_entry(_FakePool([]), account_id, "A" * 32))
@@ -191,6 +201,20 @@ class LocalP0FixtureTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "fresh_persisted_paper_entry_decision"):
             asyncio.run(_require_recent_paper_entry(
                 _FakePool([newer_watch, older_entry]), account_id, "A" * 32,
+            ))
+
+    def test_localnet_rejects_a_superseded_decision_id(self):
+        from datetime import datetime, timezone
+        from uuid import uuid4
+        account_id = uuid4()
+        requested_decision = uuid4()
+        newest_decision = {
+            "decision_id": uuid4(), "action": "EnterPaper",
+            "score": 90, "reasons": ["newer"], "created_at": datetime.now(timezone.utc),
+        }
+        with self.assertRaisesRegex(RuntimeError, "decision_superseded"):
+            asyncio.run(_require_recent_paper_entry(
+                _FakePool([newest_decision]), account_id, "A" * 32, requested_decision,
             ))
 
     def test_strategy_input_fetch_fails_closed_without_internal_hmac_secret(self):
