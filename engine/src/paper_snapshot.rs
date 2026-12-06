@@ -404,7 +404,10 @@ pub struct JupiterPositionExitQuote {
     pub network_fees_complete: bool,
     pub transfer_fee_complete: bool,
     pub quote_only: bool,
+    pub transaction_built: bool,
+    pub simulated: bool,
     pub execution_ready: bool,
+    pub indicative_only: bool,
 }
 
 /// A route quote is not an executable PAPER exit. This stays false for the
@@ -599,7 +602,10 @@ pub fn paper_exit_quote_model_eligible(
         && quote.network_fees_complete
         && quote.transfer_fee_complete
         && quote.quote_only
+        && !quote.transaction_built
+        && !quote.simulated
         && !quote.execution_ready
+        && quote.indicative_only
         && quote.price_impact_pct.is_finite()
         && quote.price_impact_pct.abs() <= 2.0
         && quote.out_amount_lamports > 0
@@ -824,14 +830,18 @@ pub fn parse_jupiter_position_exit_quote(input: &str) -> Result<JupiterPositionE
         network_fees_complete: boolean(root, "network_fees_complete")?,
         transfer_fee_complete: boolean(root, "transfer_fee_complete")?,
         quote_only: boolean(root, "quote_only")?,
+        transaction_built: boolean(root, "transaction_built")?,
+        simulated: boolean(root, "simulated")?,
         execution_ready: boolean(root, "execution_ready")?,
+        indicative_only: boolean(root, "indicative_only")?,
     };
     if quote.mint.len() < 32 || quote.mint.len() > 44
         || quote.out_amount_lamports == 0 || quote.age_ms > 3_000
         || !quote.price_impact_pct.is_finite()
         || quote.price_impact_pct < 0.0 || quote.price_impact_pct > 2.0
         || !quote.network_fees_complete || !quote.transfer_fee_complete
-        || !quote.quote_only || quote.execution_ready
+        || !quote.quote_only || quote.transaction_built || quote.simulated
+        || quote.execution_ready || !quote.indicative_only
         || quote.token_decimals > 18 {
         return Err("position_exit_quote_not_eligible_for_paper_model".into());
     }
