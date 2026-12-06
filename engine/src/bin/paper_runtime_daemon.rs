@@ -5,7 +5,7 @@ use pumppilot_engine::paper_execution::{PaperBook, PaperOpenRequest, PaperCloseR
 use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
 use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, decode_collector_strategy_input_json, CollectorAdapterError};
 use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
-use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, JupiterRoundTripQuote, assess_jupiter_round_trip_quote, paper_exit_quote_execution_ready};
+use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, JupiterRoundTripQuote, assess_jupiter_round_trip_quote, assess_jupiter_round_trip_quote_model, paper_exit_quote_model_eligible};
 use pumppilot_engine::indicator_intelligence::{analyze as analyze_indicators, IndicatorAlignment};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -379,8 +379,8 @@ fn open_candidate_paper_position(
     }
     let quote = client.paper_round_trip_quote(mint, quote_size_lamports, 3)
         .map_err(|error| format!("paper_entry_quote_fetch:{error}"))?;
-    let assessment = assess_jupiter_round_trip_quote(&quote)?;
-    if !assessment.paper_simulation_eligible {
+    let assessment = assess_jupiter_round_trip_quote_model(&quote)?;
+    if !assessment.paper_model_eligible {
         return Ok(None);
     }
     let decimals = quote.token_decimals.ok_or("paper_entry_token_decimals_missing")?;
@@ -451,9 +451,10 @@ fn open_candidate_paper_position(
         slippage_fraction,
     };
     let evidence = format!(
-        "{{\"source\":\"collector_validated_simulated_round_trip\",\"quote_id\":{},\"quote_age_ms\":{},\"quote_size_lamports\":{},\"buy_output_raw\":{},\"sell_output_lamports\":{},\"network_fees_complete\":true,\"transfer_fee_complete\":true,\"execution_ready\":true,\"simulated\":true,\"slippage_reserve_bps\":50}}",
+        "{{\"source\":\"conservative_jupiter_quote_paper_model\",\"quote_id\":{},\"quote_age_ms\":{},\"quote_size_lamports\":{},\"buy_output_raw\":{},\"sell_output_lamports\":{},\"network_fees_complete\":true,\"transfer_fee_complete\":true,\"quote_only\":true,\"indicative_only\":true,\"transaction_built\":false,\"simulated\":false,\"execution_ready\":false,\"model_only\":true,\"live_execution_authorized\":false,\"slippage_reserve_bps_per_leg\":50,\"stressed_net_return_pct\":{}}}",
         quote.quote_id, quote.age_ms, quote.quote_size_lamports,
         quote.buy_output_raw, quote.sell_output_lamports,
+        assessment.stressed_net_return_pct.unwrap_or(0.0),
     );
     match book.open_adaptive_persisted(
         runtime, &build.input, SetupKey { regime, setup }, client, account_id,
@@ -558,26 +559,30 @@ fn process_candidate_preselection(
         let evaluation = (|| -> Result<(String, String, String, String), String> {
             let source_envelope = client.strategy_input_evidence(mint, account_id)
                 .map_err(|error| format!("strategy_input_evidence_fetch:{error}"))?;
-            // Attach the exact-notional Jupiter round-trip evidence to every candidate.
-            // This is an assessment only: quote_only observations can never authorize fills.
-            let mut quote_paper_simulation_eligible = false;
-            let quote_assessment_json = match client.paper_round_trip_quote(mint, quote_size_lamports, 20) {
-                Ok(quote) => match assess_jupiter_round_trip_quote(&quote) {
-                    Ok(assessment) => {
-                        quote_paper_simulation_eligible = assessment.paper_simulation_eligible;
-                        let reasons = assessment.reasons.iter()
-                            .map(|reason| format!("\"{}\"", reason)).collect::<Vec<_>>().join(",");
-                        let stressed = assessment.stressed_net_return_pct
-                            .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
-                        format!(
-                            "{{\"status\":\"assessed\",\"quote_id\":{},\"age_ms\":{},\"route_return_pct\":{},\"stressed_net_return_pct\":{},\"paper_simulation_eligible\":{},\"reasons\":[{}]}}",
-                            quote.quote_id, quote.age_ms, assessment.route_return_pct,
-                            stressed, assessment.paper_simulation_eligible, reasons
-                        )
+            // Assess the strict transaction-simulation gate and the separate conservative
+            // quote-only PAPER model. Only the latter may create fictitious PAPER fills.
+            let mut quote_paper_model_eligible = false;
+            let quote_assessment_json = match client.paper_round_trip_quote(mint, quote_size_lamports, 3) {
+                Ok(quote) => {
+                    let strict = assess_jupiter_round_trip_quote(&quote).ok();
+                    match assess_jupiter_round_trip_quote_model(&quote) {
+                        Ok(model) => {
+                            quote_paper_model_eligible = model.paper_model_eligible;
+                            let reasons = model.reasons.iter()
+                                .map(|reason| format!("\"{}\"", reason)).collect::<Vec<_>>().join(",");
+                            let stressed = model.stressed_net_return_pct
+                                .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
+                            format!(
+                                "{{\"status\":\"assessed\",\"quote_id\":{},\"age_ms\":{},\"route_return_pct\":{},\"model_stressed_net_return_pct\":{},\"strict_transaction_simulation_eligible\":{},\"quote_model_eligible\":{},\"slippage_reserve_bps_per_leg\":{},\"model_only\":true,\"live_execution_authorized\":false,\"reasons\":[{}]}}",
+                                quote.quote_id, quote.age_ms, model.route_return_pct, stressed,
+                                strict.map(|value| value.paper_simulation_eligible).unwrap_or(false),
+                                model.paper_model_eligible, model.slippage_reserve_bps_per_leg, reasons
+                            )
+                        }
+                        Err(_) => "{\"status\":\"invalid_quote_contract\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".into(),
                     }
-                    Err(_) => "{\"status\":\"invalid_quote_contract\",\"paper_simulation_eligible\":false}".into(),
-                },
-                Err(_) => "{\"status\":\"quote_unavailable\",\"entry_eligible\":false}".into(),
+                }
+                Err(_) => "{\"status\":\"quote_unavailable\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".into(),
             };
             let decoded = decode_collector_strategy_input_json(source_envelope.as_bytes(), mint)
                 .map_err(|error| format!("strategy_input_evidence_decode:{error:?}"))?;
@@ -643,16 +648,16 @@ fn process_candidate_preselection(
                         decision.action,
                         pumppilot_engine::strategy::EntryAction::EnterPaper
                             | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
-                    ) && !quote_paper_simulation_eligible {
+                    ) && !quote_paper_model_eligible {
                         decision.action = pumppilot_engine::strategy::EntryAction::Watch;
                         decision.estimated_position_sol = 0.0;
                         decision.research_mode = false;
                         decision.reasons.push("jupiter_round_trip_quote_not_paper_simulation_eligible");
                     }
-                    // Candidate evaluation is observation-only. The quote adapter does not
-                    // build and simulate an executable sell leg, so this daemon must not
-                    // turn a route quote into a synthetic fill. A future validated PAPER
-                    // execution adapter will own the entry boundary and ledger commit.
+                    // A fresh quote-only route may pass the separate conservative PAPER
+                    // model, which applies measured network fees plus 50 bps adverse slippage
+                    // on each leg. This is a modelled paper fill, never an RPC simulation,
+                    // transaction build, LIVE authorization, or evidence of an actual fill.
                     let reasons = decision.reasons.iter().map(|reason| format!("\"{}\"", reason))
                         .collect::<Vec<_>>().join(",");
                     let decision_json = format!(
@@ -855,10 +860,7 @@ fn execute_review_exit_if_ready(
         .map_err(|error| format!("review_exit_sell_quote:{error}"))?;
     if quote.mint != position.mint || quote.token_amount_raw != token_amount_raw
         || quote.token_decimals != decimals || quote.age_ms > 3_000
-        || !quote.network_fees_complete || !quote.transfer_fee_complete
-        || !paper_exit_quote_execution_ready(&quote)
-        || !quote.price_impact_pct.is_finite() || quote.price_impact_pct.abs() > 2.0
-        || quote.out_amount_lamports == 0 {
+        || !paper_exit_quote_model_eligible(&quote, &position.mint, token_amount_raw) {
         return Ok(false);
     }
     let quantity = position.remaining_token_quantity;
@@ -1062,12 +1064,10 @@ fn persist_and_apply_market_directives(
                     eprintln!("paper_partial_exit_blocked=exit_quote_contract_mismatch position_id={}", position_id);
                     continue;
                 }
-                // A fresh Jupiter sell quote is still only indicative. It is not a
-                // simulated transaction result and must never be persisted as a fill.
-                // Keep the reduction directive pending until an exact-quantity,
-                // transaction-built and RPC-simulated sell adapter is available.
-                if !paper_exit_quote_execution_ready(&exit_quote) {
-                    eprintln!("paper_partial_exit_blocked=validated_paper_execution_model_unavailable position_id={}", position_id);
+                // Persist only a modelled PAPER exit: exact quantity, fresh quote,
+                // complete fees/transfer-fee metadata and the separate 50 bps haircut.
+                if !paper_exit_quote_model_eligible(&exit_quote, &mint, token_amount_raw) {
+                    eprintln!("paper_partial_exit_blocked=conservative_paper_exit_quote_model_gate_closed position_id={}", position_id);
                     continue;
                 }
                 let gross_proceeds_sol = exit_quote.out_amount_lamports as f64 / 1_000_000_000.0;
