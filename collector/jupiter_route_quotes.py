@@ -223,7 +223,7 @@ async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
     }
 
 
-async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> None:
+async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> int:
     buy, sell = observation["buy"], observation["sell"]
     buy_network_fees = {key: buy[key] for key in (
         "signature_fee_lamports", "priority_fee_lamports", "rent_fee_lamports",
@@ -234,7 +234,7 @@ async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> Non
         "gasless", "signature_fee_payer", "priority_fee_payer", "rent_fee_payer",
     )}
     async with pool.acquire() as conn:
-        await conn.execute(
+        quote_id = await conn.fetchval(
             """INSERT INTO collector_jupiter_route_quotes
                (mint,quote_provider,observed_at,quote_size_lamports,
                 buy_in_amount_raw,buy_out_amount_raw,buy_router,buy_route_labels,
@@ -248,7 +248,8 @@ async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> Non
                VALUES($1,$2,$3,$4,$5::numeric,$6::numeric,$7,$8::jsonb,
                       $9::numeric,$10,$11,$12::jsonb,$13::jsonb,
                       $14::numeric,$15::numeric,$16,$17::jsonb,$18::numeric,$19,$20,$21::jsonb,$22::jsonb,
-                      $23::numeric,TRUE,FALSE,FALSE,$24,$25,$26,$27,$28,$29,FALSE,$30::jsonb)""",
+                      $23::numeric,TRUE,FALSE,FALSE,$24,$25,$26,$27,$28,$29,FALSE,$30::jsonb)
+               RETURNING quote_id""",
             observation["mint"], observation["quote_provider"], observation["observed_at"],
             observation["quote_size_lamports"], buy["in_amount"], buy["out_amount"],
             buy["router"], json.dumps(buy["route_labels"]), buy["price_impact_pct"],
@@ -274,6 +275,7 @@ async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> Non
             observation["network_fee_total_lamports"], observation["network_fees_complete"],
             observation.get("transfer_fee_complete", False), json.dumps(observation["missing"]),
         )
+    return int(quote_id)
 
 
 async def quote_loop(pool: asyncpg.Pool, providers) -> None:
