@@ -30,6 +30,10 @@ from .mint_authorities import observe_mint_with_quorum
 from .holder_samples import observe_holder_sample_with_quorum
 from .jupiter_route_quotes import start_quote_task as start_jupiter_quote_task
 from .pumpswap_quotes import start_pumpswap_quote_task
+from .rpc_rate_limit import (
+    wait_for_provider_slot as _wait_for_provider_slot,
+    record_provider_rate_limit as _record_provider_rate_limit,
+)
 
 LOG = logging.getLogger("pumppilot.collector")
 COMMITMENT = os.getenv("COLLECTOR_COMMITMENT", "confirmed")
@@ -45,49 +49,6 @@ RECONNECT_MAX_SECONDS = 30
 PROVIDER_IDLE_TIMEOUT_SECONDS = max(15, float(os.getenv("COLLECTOR_PROVIDER_IDLE_TIMEOUT_SECONDS", "30")) )
 TOKEN_RISK_REFRESH_SECONDS = max(30, int(os.getenv("TOKEN_RISK_REFRESH_SECONDS", "60")))
 TOKEN_RISK_BATCH_SIZE = max(1, min(10, int(os.getenv("TOKEN_RISK_BATCH_SIZE", "4"))))
-RPC_MIN_INTERVAL_SECONDS = max(0.05, float(os.getenv("COLLECTOR_RPC_MIN_INTERVAL_SECONDS", "1.0")))
-RPC_429_COOLDOWN_SECONDS = max(1.0, float(os.getenv("COLLECTOR_RPC_429_COOLDOWN_SECONDS", "30")))
-
-
-@dataclass
-class ProviderRateState:
-    lock: asyncio.Lock
-    next_request_at: float = 0.0
-    cooldown_until: float = 0.0
-
-
-_PROVIDER_RATE_STATES: dict[str, ProviderRateState] = {}
-
-
-def _provider_rate_state(provider_id: str) -> ProviderRateState:
-    state = _PROVIDER_RATE_STATES.get(provider_id)
-    if state is None:
-        state = ProviderRateState(asyncio.Lock())
-        _PROVIDER_RATE_STATES[provider_id] = state
-    return state
-
-
-async def _wait_for_provider_slot(provider_id: str) -> None:
-    state = _provider_rate_state(provider_id)
-    loop = asyncio.get_running_loop()
-    async with state.lock:
-        now = loop.time()
-        wait = max(state.next_request_at, state.cooldown_until) - now
-        if wait > 0:
-            await asyncio.sleep(wait)
-        state.next_request_at = loop.time() + RPC_MIN_INTERVAL_SECONDS
-
-
-def _record_provider_rate_limit(provider_id: str, retry_after: str | None) -> float:
-    delay = RPC_429_COOLDOWN_SECONDS
-    if retry_after:
-        try:
-            delay = max(delay, min(120.0, float(retry_after)))
-        except (TypeError, ValueError):
-            pass
-    state = _provider_rate_state(provider_id)
-    state.cooldown_until = max(state.cooldown_until, asyncio.get_running_loop().time() + delay)
-    return delay
 
 
 
