@@ -1047,7 +1047,7 @@ pub fn parse_edge_history_page(input: &str) -> Result<PaperEdgeHistoryPage, Stri
                         closed_at_ms: closed_at_ms as u64,
                     };
                     indicator_samples.push(sample(setup as u16));
-                    if setup != 0 {
+                    if setup != 0.0 {
                         indicator_samples.push(sample(0));
                     }
                 }
