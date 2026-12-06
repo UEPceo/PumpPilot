@@ -7,6 +7,7 @@ from collector.worker import (
     process_pending_retry_batch, drain_decode_queue, reprocess_pending,
     fetch_transactions_from_providers, decoded_event_fingerprint,
     persist_token_launch_record, mark_decode_attempt_started,
+    provider_disconnect_reason,
 )
 
 
@@ -40,6 +41,18 @@ class FakeSession:
     def post(self, *args, **kwargs):
         self.requests.append(kwargs.get("json", {}))
         return next(self.responses)
+
+
+class ProviderDisconnectDiagnosticsTests(unittest.TestCase):
+    def test_includes_http_status_without_exposing_response_headers(self):
+        class Response:
+            status_code = 401
+        class HandshakeError(Exception):
+            response = Response()
+        self.assertEqual(provider_disconnect_reason(HandshakeError()), "HandshakeError_401")
+
+    def test_falls_back_to_exception_type_when_status_is_unavailable(self):
+        self.assertEqual(provider_disconnect_reason(ConnectionError()), "ConnectionError")
 
 
 class ProviderConfigTests(unittest.TestCase):
