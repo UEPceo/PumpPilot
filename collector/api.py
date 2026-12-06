@@ -3084,7 +3084,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         "observed_at_ms": now_ms if account_risk_data is not None else None,
         "field_path": "account_risk_snapshot",
         "data": account_risk_data,
-        "missing_reason": account_risk_missing_reason,
+        "missing_reason": None if account_risk_data is not None else account_risk_missing_reason,
     }
     cohort_data = _derive_paper_strategy_cohort([dict(row) for row in cohort_rows])
     components["strategy_cohort"] = {
