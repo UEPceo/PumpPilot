@@ -87,6 +87,8 @@ class LocalnetPaperWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("jsonb_typeof(evidence)='object'", query)
         self.assertIn("evidence->'execution_route'->>'venue'='pumpswap'", query)
         self.assertIn("evidence->'execution_route'->>'verified'='true'", query)
+        self.assertIn("evidence->'strategy_route'->>'venue'='pumpswap'", query)
+        self.assertIn("evidence->'strategy_route'->>'verified'='true'", query)
         self.assertIn("LIMIT 5", query)
         self.assertIn("ON CONFLICT DO NOTHING", query)
         self.assertEqual(connection.last_args, (account_id,))
