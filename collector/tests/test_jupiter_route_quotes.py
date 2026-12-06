@@ -67,6 +67,18 @@ class JupiterOrderQuoteTests(unittest.TestCase):
         self.assertNotIn("token_2022_transfer_fee_verification", result["missing"])
         self.assertIn("transaction_simulation", result["missing"])
 
+    def test_three_matching_independent_providers_still_meet_dual_provider_gate(self):
+        observation = {"missing": ["token_2022_transfer_fee_verification"]}
+        authority = {
+            "status": "available", "provider_count": 3, "agreement": True,
+            "initialized": True, "decimals": 9, "owner_program": TOKEN_PROGRAM,
+            "token_2022_extensions_present": False,
+        }
+        result = apply_mint_authority_assessment(observation, authority)
+        self.assertTrue(result["token_decimals_verified"])
+        self.assertTrue(result["transfer_fee_complete"])
+        self.assertNotIn("token_2022_transfer_fee_verification", result["missing"])
+
     def test_token_2022_or_provider_disagreement_keeps_transfer_fee_gate_closed(self):
         for authority in (
             {"status": "available", "provider_count": 2, "agreement": True,
