@@ -31,7 +31,8 @@ jobs:
       SOLANA_PROVIDER_A_ID: chainstack
       SOLANA_PROVIDER_A_HTTP: ${{ secrets.SOLANA_PROVIDER_A_HTTP }}
       SOLANA_PROVIDER_A_WS: ${{ secrets.SOLANA_PROVIDER_A_WS }}
-      SOLANA_PROVIDER_A_BEARER_TOKEN: ${{ secrets.SOLANA_PROVIDER_A_BEARER_TOKEN }}
+      # Chainstack authenticates in the HTTPS/WSS endpoint URL; do not attach a legacy Helius bearer token.
+      SOLANA_PROVIDER_A_BEARER_TOKEN: ""
       SOLANA_PROVIDER_B_ID: publicnode
       SOLANA_PROVIDER_B_HTTP: https://solana-rpc.publicnode.com
       SOLANA_PROVIDER_B_WS: wss://solana-rpc.publicnode.com
@@ -98,7 +99,7 @@ jobs:
         run: |
           set -euo pipefail
           minutes="${{ inputs.observation_minutes }}"
-          if [ -z "$minutes" ]; then minutes=2; fi
+          if [ -z "$minutes" ]; then minutes=1; fi
           if ! [[ "$minutes" =~ ^[1-8]$ ]]; then
             echo "::error::observation_minutes must be an integer from 1 to 8."
             exit 1
