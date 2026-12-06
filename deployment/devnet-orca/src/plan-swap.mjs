@@ -180,8 +180,8 @@ async function planDevnetExactInputSwap({
   tickSpacing = 64,
   slippageBps = 50,
 }, tradeSide = "buy") {
-  if (!wallet || !pool || !inputMint || !outputMint) {
-    throw new Error("wallet_pool_and_both_mints_required");
+  if (!wallet || !inputMint || !outputMint) {
+    throw new Error("wallet_and_both_mints_required");
   }
   assertIndependentHttpsRpcUrls(rpcA, rpcB);
   if (tradeSide === "buy") {
@@ -209,11 +209,23 @@ async function planDevnetExactInputSwap({
   assertDevnetGenesis(genesisA);
   assertDevnetGenesis(genesisB);
 
-  const poolAddress = address(pool);
+  const rpcClientA = createSolanaRpc(devnet(rpcA));
+  const rpcClientB = createSolanaRpc(devnet(rpcB));
+  const [poolInfoA, poolInfoB] = await Promise.all([
+    fetchConcentratedLiquidityPool(
+      rpcClientA, address(inputMint), address(outputMint), tickSpacing, WhirlpoolDeployment.devnet,
+    ),
+    fetchConcentratedLiquidityPool(
+      rpcClientB, address(inputMint), address(outputMint), tickSpacing, WhirlpoolDeployment.devnet,
+    ),
+  ]);
+  const derivedPoolAddress = address(poolInfoA.address);
+  const poolAddress = pool ? address(pool) : derivedPoolAddress;
+  if (poolAddress !== derivedPoolAddress) throw new Error("orca_pool_address_mismatch");
   const configAddress = WhirlpoolDeployment.devnet.configAddress;
   const [poolA, poolB, configA, configB] = await Promise.all([
-    rpcCall(rpcA, "getAccountInfo", [pool, { encoding: "base64", commitment: "confirmed" }]),
-    rpcCall(rpcB, "getAccountInfo", [pool, { encoding: "base64", commitment: "confirmed" }]),
+    rpcCall(rpcA, "getAccountInfo", [poolAddress, { encoding: "base64", commitment: "confirmed" }]),
+    rpcCall(rpcB, "getAccountInfo", [poolAddress, { encoding: "base64", commitment: "confirmed" }]),
     rpcCall(rpcA, "getAccountInfo", [configAddress, { encoding: "base64", commitment: "confirmed" }]),
     rpcCall(rpcB, "getAccountInfo", [configAddress, { encoding: "base64", commitment: "confirmed" }]),
   ]);
@@ -226,16 +238,6 @@ async function planDevnetExactInputSwap({
     throw new Error("devnet_orca_config_rpc_disagreement");
   }
 
-  const rpcClientA = createSolanaRpc(devnet(rpcA));
-  const rpcClientB = createSolanaRpc(devnet(rpcB));
-  const [poolInfoA, poolInfoB] = await Promise.all([
-    fetchConcentratedLiquidityPool(
-      rpcClientA, address(inputMint), address(outputMint), tickSpacing, WhirlpoolDeployment.devnet,
-    ),
-    fetchConcentratedLiquidityPool(
-      rpcClientB, address(inputMint), address(outputMint), tickSpacing, WhirlpoolDeployment.devnet,
-    ),
-  ]);
   const stateA = assertPoolPair(poolInfoA, poolAddress, inputMint, outputMint);
   const stateB = assertPoolPair(poolInfoB, poolAddress, inputMint, outputMint);
   if (JSON.stringify(safeJson(stateA)) !== JSON.stringify(safeJson(stateB))) {
@@ -259,8 +261,8 @@ async function planDevnetExactInputSwap({
       createHash("sha256").update(mintB2.value.data[0], "base64").digest("hex")) {
     throw new Error("devnet_mint_rpc_disagreement");
   }
-  const vaultAmountA = verifyVault(vaultA.value, stateA.tokenMintA, pool);
-  const vaultAmountB = verifyVault(vaultB.value, stateA.tokenMintB, pool);
+  const vaultAmountA = verifyVault(vaultA.value, stateA.tokenMintA, poolAddress);
+  const vaultAmountB = verifyVault(vaultB.value, stateA.tokenMintB, poolAddress);
   if (stateA.tokenMintA !== inputMint && stateA.tokenMintB !== inputMint) {
     throw new Error("orca_input_mint_not_in_pool");
   }
@@ -271,8 +273,8 @@ async function planDevnetExactInputSwap({
     rpcCall(rpcB, "getAccountInfo", [stateB.tokenVaultA, { encoding: "base64", commitment: "confirmed" }]),
     rpcCall(rpcB, "getAccountInfo", [stateB.tokenVaultB, { encoding: "base64", commitment: "confirmed" }]),
   ]);
-  verifyVault(rpcBVaults[0].value, stateB.tokenMintA, pool);
-  verifyVault(rpcBVaults[1].value, stateB.tokenMintB, pool);
+  verifyVault(rpcBVaults[0].value, stateB.tokenMintA, poolAddress);
+  verifyVault(rpcBVaults[1].value, stateB.tokenMintB, poolAddress);
   if (createHash("sha256").update(vaultA.value.data[0], "base64").digest("hex") !==
       createHash("sha256").update(rpcBVaults[0].value.data[0], "base64").digest("hex") ||
       createHash("sha256").update(vaultB.value.data[0], "base64").digest("hex") !==
