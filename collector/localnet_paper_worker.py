@@ -108,7 +108,18 @@ async def _run_job(pool: asyncpg.Pool, job: asyncpg.Record) -> None:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, stderr = await process.communicate()
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=420)
+        except asyncio.TimeoutError:
+            # The runner may have broadcast one or both localnet legs. Kill it,
+            # mark the attempt terminal, and require journal-based manual recovery.
+            process.kill()
+            await process.communicate()
+            await _finish(
+                pool, job["job_id"], succeeded=False,
+                error="localnet_runner_timeout_after_420_seconds_no_automatic_retry",
+            )
+            return
     except Exception as error:
         await _finish(
             pool, job["job_id"], succeeded=False,
