@@ -430,9 +430,31 @@ fn open_candidate_paper_position(
     let slippage_fraction = 0.005;
     let quote_id = quote.quote_id;
     let idempotency_key = format!("paper-entry-{mint}-{quote_id}");
-    let initial_decision = build.evaluate();
-    if !initial_decision.estimated_position_sol.is_finite()
-        || initial_decision.estimated_position_sol <= 0.0 {
+    // Revalidate the dual-provider flow gate immediately before the PAPER ledger
+    // boundary; the earlier candidate observation is not a reusable authorization.
+    let context = client.market_context(mint).unwrap_or_else(|_| unhealthy_context());
+    let flow = OnchainFlowEvidence {
+        age_ms: if context.onchain_evidence_fresh { 0 } else { u64::MAX },
+        provider_coverage_pct: context.onchain_provider_agreement_coverage_pct,
+        event_count_5m: context.onchain_event_count_5m,
+        unique_buyers_30s: context.onchain_unique_buyers_30s,
+        unique_sellers_30s: context.onchain_unique_sellers_30s,
+        net_flow_ratio_pct: context.onchain_net_flow_ratio_pct,
+        top_wallet_share_pct: context.onchain_top_wallet_share_pct,
+        buyer_change_pct: context.onchain_buyer_change_pct,
+        creator_sold_60s: context.onchain_creator_sold_60s,
+        price_change_pct: context.price_change_pct,
+    };
+    if !context.feed_healthy || !context.market_data_fresh || !context.onchain_evidence_fresh {
+        return Ok(None);
+    }
+    let initial_decision = runtime.evaluate_entry_with_onchain_flow(
+        &build.input, SetupKey { regime, setup }, &flow,
+    );
+    if !matches!(initial_decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch)
+        || !initial_decision.estimated_position_sol.is_finite()
+        || initial_decision.estimated_position_sol <= 0.0
+        || (initial_decision.action == EntryAction::EnterPaperResearch) != initial_decision.research_mode {
         return Ok(None);
     }
     // Never simulate a notional larger than the exact-size quote. The adaptive
@@ -1079,7 +1101,8 @@ fn persist_and_apply_market_directives(
                     + exit_quote.rent_fee_lamports as u128;
                 let fee_fraction = network_fee_lamports as f64
                     / exit_quote.out_amount_lamports as f64;
-                let slippage_fraction = exit_quote.price_impact_pct / 100.0 + 0.005;
+                // The route output already embeds price impact; apply only the independent 50 bps reserve.
+                let slippage_fraction = 0.005;
                 let idempotency_key = format!(
                     "{}-reduce-{}-{}", position_id, basis_points, token_amount_raw
                 );
