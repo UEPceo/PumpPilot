@@ -375,6 +375,7 @@ fn open_candidate_paper_position(
     book: &mut PaperBook,
     runtime: &mut AdaptiveNetEdgeRuntime,
     mint: &str,
+    candidate_observation_id: &str,
     quote_size_lamports: u64,
 ) -> Result<Option<String>, String> {
     if book.risk_state().new_entries_frozen || book.risk_state().strategy_paused
@@ -504,8 +505,8 @@ fn open_candidate_paper_position(
         slippage_fraction,
     };
     let evidence = format!(
-        "{{\"source\":\"conservative_jupiter_quote_paper_model\",\"quote_id\":{},\"quote_age_ms\":{},\"quote_size_lamports\":{},\"buy_output_raw\":{},\"sell_output_lamports\":{},\"network_fees_complete\":true,\"transfer_fee_complete\":true,\"quote_only\":true,\"indicative_only\":true,\"transaction_built\":false,\"simulated\":false,\"execution_ready\":false,\"model_only\":true,\"live_execution_authorized\":false,\"slippage_reserve_bps_per_leg\":50,\"stressed_net_return_pct\":{}}}",
-        quote.quote_id, quote.age_ms, quote.quote_size_lamports,
+        "{{\"source\":\"conservative_jupiter_quote_paper_model\",\"candidate_observation_id\":\"{}\",\"quote_id\":{},\"quote_age_ms\":{},\"quote_size_lamports\":{},\"buy_output_raw\":{},\"sell_output_lamports\":{},\"network_fees_complete\":true,\"transfer_fee_complete\":true,\"quote_only\":true,\"indicative_only\":true,\"transaction_built\":false,\"simulated\":false,\"execution_ready\":false,\"model_only\":true,\"live_execution_authorized\":false,\"slippage_reserve_bps_per_leg\":50,\"stressed_net_return_pct\":{}}}",
+        candidate_observation_id, quote.quote_id, quote.age_ms, quote.quote_size_lamports,
         quote.buy_output_raw, quote.sell_output_lamports,
         actual_stressed_net_return_pct,
     );
@@ -808,7 +809,7 @@ fn process_candidate_preselection(
                 account_id, mint, &pending_id, pending_decision, &pending_evidence, now_ms(),
             ).map_err(|error| format!("candidate_entry_pending_watch_persist:{error}"))?;
             match open_candidate_paper_position(
-                client, account_id, book, runtime, mint, quote_size_lamports,
+                client, account_id, book, runtime, mint, &observation_id, quote_size_lamports,
             ) {
                 Ok(Some(position_id)) => {
                     client.record_candidate_strategy_decision(
