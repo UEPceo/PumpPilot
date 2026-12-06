@@ -542,21 +542,50 @@ async def fetch_transaction_with_fallback(
     return None
 
 
+_SIGNATURE_HYDRATION_TASKS: dict[str, asyncio.Task] = {}
+_SIGNATURE_HYDRATION_LOCK = asyncio.Lock()
+
+
 async def fetch_transactions_from_providers(
     session: aiohttp.ClientSession, preferred: Provider,
     providers: dict[str, Provider] | None, signature: str,
 ) -> list[tuple[Provider, dict]]:
-    """Fetch the same signature from each independent provider, preserving provenance."""
-    ordered = [preferred]
-    if providers:
-        ordered.extend(
-            item for item in providers.values()
-            if item.provider_id != preferred.provider_id
-        )
-    async def fetch(item: Provider):
-        return item, await fetch_transaction(session, item, signature)
-    results = await asyncio.gather(*(fetch(item) for item in ordered))
-    return [(item, transaction) for item, transaction in results if transaction is not None]
+    """Hydrate a signature once per concurrent burst, retaining each RPC's provenance.
+
+    Multiple websocket notifications can represent the same signature (one per
+    provider/program). Share only the in-flight RPC hydration; each raw row still
+    independently validates slot, transaction status and provider agreement.
+    Failed/missing provider responses remain missing and are retried by the
+    durable raw-notification scheduler on a later pass.
+    """
+    async with _SIGNATURE_HYDRATION_LOCK:
+        task = _SIGNATURE_HYDRATION_TASKS.get(signature)
+        if task is None:
+            ordered = [preferred]
+            if providers:
+                ordered.extend(
+                    item for item in providers.values()
+                    if item.provider_id != preferred.provider_id
+                )
+
+            async def hydrate():
+                async def fetch(item: Provider):
+                    return item, await fetch_transaction(session, item, signature)
+                results = await asyncio.gather(*(fetch(item) for item in ordered))
+                return [(item, transaction) for item, transaction in results
+                        if transaction is not None]
+
+            task = asyncio.create_task(hydrate())
+            _SIGNATURE_HYDRATION_TASKS[signature] = task
+
+    try:
+        # Shield shared work from cancellation of one notification consumer.
+        return list(await asyncio.shield(task))
+    finally:
+        if task.done():
+            async with _SIGNATURE_HYDRATION_LOCK:
+                if _SIGNATURE_HYDRATION_TASKS.get(signature) is task:
+                    _SIGNATURE_HYDRATION_TASKS.pop(signature, None)
 
 
 def decoded_event_fingerprint(events: list[dict]) -> str:
@@ -571,6 +600,9 @@ async def mark_decode_attempt_started(pool: asyncpg.Pool, raw_id: int) -> int | 
             """UPDATE collector_raw_notifications SET
                  decode_attempts=decode_attempts+1,
                  retry_exhausted=(decode_attempts+1 >= 20),
+                 retry_exhaustion_reason=CASE
+                   WHEN decode_attempts+1 >= 20 THEN 'max_decode_attempts'
+                   ELSE NULL END,
                  last_decode_attempt_at=now()
                WHERE id=$1 RETURNING decode_attempts""",
             raw_id,
