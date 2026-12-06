@@ -153,7 +153,88 @@ def _create_turnkey_signer(config: dict[str, str]):
     return TurnkeySigner(TurnkeySignerConfig(**signer_config))
 
 
+
+def validate_devnet_memo_transaction(
+    unsigned_transaction_b64: str, *, expected_wallet: str,
+) -> dict[str, Any]:
+    """Allow only the zero-value, one-instruction memo used by the Devnet smoke test."""
+    memo_program_id = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
+    expected_memo = b"PumpPilot Devnet Turnkey signer smoke test"
+    if not isinstance(unsigned_transaction_b64, str) or not unsigned_transaction_b64:
+        raise RuntimeError("devnet_memo_transaction_missing")
+    try:
+        raw = base64.b64decode(unsigned_transaction_b64, validate=True)
+        from solders.transaction import VersionedTransaction
+        transaction = VersionedTransaction.from_bytes(raw)
+    except Exception:
+        raise RuntimeError("devnet_memo_transaction_decode_failed") from None
+    if not raw or len(raw) > 1232:
+        raise RuntimeError("devnet_memo_transaction_size_invalid")
+    message = transaction.message
+    keys = [str(key) for key in message.account_keys]
+    if keys != [expected_wallet, memo_program_id]:
+        raise RuntimeError("devnet_memo_account_allowlist_mismatch")
+    if (message.header.num_required_signatures != 1
+            or len(transaction.signatures) != 1):
+        raise RuntimeError("devnet_memo_signer_count_invalid")
+    from solders.signature import Signature
+    if transaction.signatures[0] != Signature.default():
+        raise RuntimeError("devnet_memo_transaction_must_be_unsigned")
+    if getattr(message, "address_table_lookups", ()):
+        raise RuntimeError("devnet_memo_address_lookup_tables_not_allowed")
+    instructions = list(message.instructions)
+    if len(instructions) != 1:
+        raise RuntimeError("devnet_memo_instruction_count_invalid")
+    instruction = instructions[0]
+    if instruction.program_id_index != 1:
+        raise RuntimeError("devnet_memo_program_not_allowlisted")
+    if list(bytes(instruction.accounts)):
+        raise RuntimeError("devnet_memo_instruction_accounts_not_allowed")
+    if bytes(instruction.data) != expected_memo:
+        raise RuntimeError("devnet_memo_payload_mismatch")
+    return {
+        "kind": "memo_smoke", "wallet": expected_wallet,
+        "program_id": memo_program_id, "instruction_count": 1,
+        "account_count": 2, "value_transfer": False,
+    }
+
+
 async def sign_devnet_transaction(
+    unsigned_transaction_b64: str,
+    *,
+    expected_account_id: str,
+    expected_public_key: str,
+    transaction_kind: str | None = None,
+    account_binding: str = "paper_account_id",
+) -> dict[str, Any]:
+    """Public generic entry point; only the fixed no-value Devnet memo is accepted."""
+    if os.getenv("PUMPPILOT_DEVNET_SIGNING_APPROVED", "").strip().lower() != "true":
+        raise RuntimeError("devnet_signing_not_approved")
+    if os.getenv("PUMPPILOT_EXECUTION_CLUSTER", "").strip().lower() != "devnet":
+        raise RuntimeError("signing_cluster_must_be_devnet")
+    if not expected_account_id or not expected_public_key:
+        raise RuntimeError("expected_wallet_binding_required")
+    if account_binding not in {"paper_account_id", "devnet_pump_account_id"}:
+        raise RuntimeError("turnkey_account_binding_field_invalid")
+    config = _configuration()
+    if config["public_key"] != expected_public_key:
+        raise RuntimeError("turnkey_public_key_binding_mismatch")
+    if config[account_binding] != expected_account_id:
+        raise RuntimeError("turnkey_account_binding_mismatch")
+    if transaction_kind != "memo_smoke":
+        raise RuntimeError("generic_signer_transaction_kind_not_allowlisted")
+    validate_devnet_memo_transaction(
+        unsigned_transaction_b64, expected_wallet=expected_public_key,
+    )
+    return await _sign_validated_devnet_transaction(
+        unsigned_transaction_b64,
+        expected_account_id=expected_account_id,
+        expected_public_key=expected_public_key,
+        account_binding=account_binding,
+    )
+
+
+async def _sign_validated_devnet_transaction(
     unsigned_transaction_b64: str,
     *,
     expected_account_id: str,
@@ -267,7 +348,7 @@ async def sign_devnet_pump_transaction(
         expected_base_token_program=expected_base_token_program,
         expected_quote_token_program=expected_quote_token_program,
     )
-    signed = await sign_devnet_transaction(
+    signed = await _sign_validated_devnet_transaction(
         unsigned_transaction_b64,
         expected_account_id=expected_account_id,
         expected_public_key=expected_public_key,
@@ -328,7 +409,7 @@ async def sign_devnet_orca_transaction(
         expected_token_vault_a=expected_token_vault_a,
         expected_token_vault_b=expected_token_vault_b,
     )
-    signed = await sign_devnet_transaction(
+    signed = await _sign_validated_devnet_transaction(
         unsigned_transaction_b64,
         expected_account_id=expected_account_id,
         expected_public_key=expected_public_key,
