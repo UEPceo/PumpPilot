@@ -71,6 +71,8 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
         self.assertEqual(parsed["missing_network_fees"], [])
         self.assertEqual(parsed["route_labels"], ["PumpSwap"])
         self.assertTrue(parsed["transaction_bytes"])
+        self.assertTrue(parsed["transaction_integrity"]["unsigned"])
+        self.assertFalse(parsed["transaction_integrity"]["signing_permitted"])
 
     def test_rejects_malformed_serialized_transaction(self):
         payload = self.payload()
