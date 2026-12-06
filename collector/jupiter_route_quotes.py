@@ -31,6 +31,7 @@ POLL_SECONDS = max(15, int(os.getenv("JUPITER_QUOTE_POLL_SECONDS", "60")))
 BATCH_LIMIT = max(1, min(25, int(os.getenv("JUPITER_QUOTE_BATCH", "10"))))
 KEYLESS_INTERVAL_SECONDS = 2.1
 API_KEY_INTERVAL_SECONDS = max(0.1, float(os.getenv("JUPITER_REQUEST_INTERVAL_SECONDS", "1.1")))
+JUPITER_PAIR_LOCK = asyncio.Lock()
 
 
 def _request_interval() -> float:
@@ -187,13 +188,18 @@ def apply_mint_authority_assessment(observation: dict, authority: dict) -> dict:
 
 async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
                                  quote_size_lamports: int) -> dict:
-    observed_at = datetime.now(timezone.utc)
-    buy = await fetch_order_quote(session, SOL_MINT, mint, str(quote_size_lamports))
+    # Serialize quote pairs in this process and wait before starting the next
+    # pair. The wait is outside observed_at, so the 3-second freshness budget
+    # measures the actual BUY/SELL acquisition rather than rate-limit spacing.
+    async with JUPITER_PAIR_LOCK:
+        await asyncio.sleep(_request_interval())
+        observed_at = datetime.now(timezone.utc)
+        buy = await fetch_order_quote(session, SOL_MINT, mint, str(quote_size_lamports))
     # Keep the provider throttle between legs, but do not sleep after the final
     # request: the caller's quote-age budget starts before the BUY request.
-    sell = await fetch_order_quote(
-        session, mint, SOL_MINT, buy["out_amount"], throttle_after=False,
-    )
+        sell = await fetch_order_quote(
+            session, mint, SOL_MINT, buy["out_amount"], throttle_after=False,
+        )
     sell_out = int(sell["out_amount"])
     round_trip_return = (Decimal(sell_out) / Decimal(quote_size_lamports) - 1) * Decimal(100)
     network_fee_fields = ("signature_fee_lamports", "priority_fee_lamports", "rent_fee_lamports")
