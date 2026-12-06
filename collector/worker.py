@@ -797,30 +797,49 @@ async def reprocess_pending(
         async with pool.acquire() as conn:
             async with conn.transaction():
                 rows = await conn.fetch(
-                    """SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
-                       FROM collector_raw_notifications r
-                       WHERE r.provider_id=ANY($2::text[])
-                         AND (
-                           r.decode_status IN ('pending','transaction_unavailable')
-                           OR (
-                             r.decode_status='decoded'
-                             AND (SELECT count(DISTINCT s.provider_id)
-                                  FROM collector_decoded_event_sources s
-                                  WHERE s.signature=r.signature
-                                    AND s.program_id=r.program_id
-                                    AND s.provider_id=ANY($2::text[])) < cardinality($2::text[])
+                    """WITH eligible AS (
+                         SELECT r.id,
+                                row_number() OVER (
+                                  PARTITION BY r.provider_id
+                                  ORDER BY (r.received_at >= now()-interval '10 minutes') DESC,
+                                           r.decode_attempts ASC,
+                                           r.last_decode_attempt_at ASC NULLS FIRST,
+                                           r.received_at DESC
+                                ) AS provider_rank
+                         FROM collector_raw_notifications r
+                         WHERE r.provider_id=ANY($2::text[])
+                           AND (
+                             r.decode_status IN ('pending','transaction_unavailable')
+                             OR (
+                               r.decode_status='decoded'
+                               AND (SELECT count(DISTINCT s.provider_id)
+                                    FROM collector_decoded_event_sources s
+                                    WHERE s.signature=r.signature
+                                      AND s.program_id=r.program_id
+                                      AND s.provider_id=ANY($2::text[])) < cardinality($2::text[])
+                             )
+                             OR (
+                               r.decode_status IN ('decoded','no_matching_instruction')
+                               AND r.decoder_version IS DISTINCT FROM $3
+                               AND r.received_at>=now()-interval '24 hours'
+                             )
                            )
-                           OR (
-                             r.decode_status IN ('decoded','no_matching_instruction')
-                             AND r.decoder_version IS DISTINCT FROM $3
-                             AND r.received_at>=now()-interval '24 hours'
+                           AND r.received_at>=now()-interval '24 hours'
+                           AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
+                           AND (
+                             r.last_decode_attempt_at IS NULL
+                             OR r.last_decode_attempt_at < now() - make_interval(
+                                  secs => LEAST(300.0, 30.0 * power(2.0, LEAST(r.decode_attempts, 4)))
+                                )
                            )
-                         )
-                         AND r.received_at>=now()-interval '24 hours'
-                         AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
-                         AND (r.last_decode_attempt_at IS NULL
-                              OR r.last_decode_attempt_at < now() - interval '30 seconds')
-                       ORDER BY r.last_decode_attempt_at ASC NULLS FIRST,r.received_at DESC
+                       )
+                       SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
+                       FROM eligible e
+                       JOIN collector_raw_notifications r ON r.id=e.id
+                       ORDER BY e.provider_rank,
+                                (r.received_at >= now()-interval '10 minutes') DESC,
+                                r.decode_attempts ASC,
+                                r.received_at DESC
                        LIMIT $1 FOR UPDATE OF r SKIP LOCKED""",
                     PENDING_RETRY_BATCH_SIZE, list(providers.keys()), DECODER_VERSION,
                 )
