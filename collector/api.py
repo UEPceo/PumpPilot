@@ -2010,7 +2010,7 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
         "decimals": int(decimals["min_decimals"]) if decimals_verified else None,
         "owner_program": decimals["owner_program"] if decimals is not None else None,
         "token_2022_extensions_present": (
-            bool(decimals["token_2022_extensions_present"]) if decimals is not None else None
+            decimals["token_2022_extensions_present"] if decimals is not None else None
         ),
     }
 
@@ -2064,7 +2064,7 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
         row["transfer_fee_complete"] and decimals_verified
         and decimals is not None
         and decimals["owner_program"] == "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
-        and not decimals["token_2022_extensions_present"]
+        and decimals["token_2022_extensions_present"] is False
     )
     return web.json_response({
         "quote_id": int(row["quote_id"]), "mint": row["mint"],
@@ -2095,7 +2095,7 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
         "token_decimals": int(decimals["min_decimals"]) if decimals_verified else None,
         "token_decimals_verified": decimals_verified,
         "token_2022_extensions_present": (
-            bool(decimals["token_2022_extensions_present"]) if decimals is not None else None
+            decimals["token_2022_extensions_present"] if decimals is not None else None
         ),
     })
 
