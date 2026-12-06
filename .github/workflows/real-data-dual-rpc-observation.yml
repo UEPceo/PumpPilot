@@ -23,12 +23,12 @@ concurrency:
 
 jobs:
   observe:
-    name: Helius + PublicNode read-only observation
+    name: Primary RPC + PublicNode read-only observation
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       DATABASE_URL: ${{ secrets.PUMPPILOT_RESEARCH_DATABASE_URL }}
-      SOLANA_PROVIDER_A_ID: helius
+      SOLANA_PROVIDER_A_ID: primary-rpc
       SOLANA_PROVIDER_A_HTTP: ${{ secrets.SOLANA_PROVIDER_A_HTTP }}
       SOLANA_PROVIDER_A_WS: ${{ secrets.SOLANA_PROVIDER_A_WS }}
       SOLANA_PROVIDER_A_BEARER_TOKEN: ${{ secrets.SOLANA_PROVIDER_A_BEARER_TOKEN }}
@@ -39,9 +39,11 @@ jobs:
       COLLECTOR_COMMITMENT: confirmed
       LOG_LEVEL: INFO
       COLLECTOR_MAX_HTTP_CONCURRENCY: "2"
+      COLLECTOR_RPC_MIN_INTERVAL_SECONDS: "1.5"
+      COLLECTOR_RPC_429_COOLDOWN_SECONDS: "60"
       COLLECTOR_MAX_PENDING_DECODE: "200"
-      TOKEN_RISK_BATCH_SIZE: "2"
-      TOKEN_RISK_REFRESH_SECONDS: "60"
+      TOKEN_RISK_BATCH_SIZE: "1"
+      TOKEN_RISK_REFRESH_SECONDS: "180"
       COLLECTOR_PENDING_RETRY_BATCH_SIZE: "20"
       COLLECTOR_PENDING_RETRY_INTERVAL_SECONDS: "5"
       GECKO_MIN_REQUEST_INTERVAL_SECONDS: "30"
@@ -84,7 +86,7 @@ jobs:
           assert urlparse(os.environ["SOLANA_PROVIDER_A_WS"]).scheme == "wss"
           assert urlparse(os.environ["SOLANA_PROVIDER_A_HTTP"]).hostname != "solana-rpc.publicnode.com"
           assert urlparse(os.environ["SOLANA_PROVIDER_A_WS"]).hostname != "solana-rpc.publicnode.com"
-          print("Helius and PublicNode are configured on distinct RPC hosts.")
+          print("Primary RPC and PublicNode are configured on distinct RPC hosts.")
           PY
       - uses: dtolnay/rust-toolchain@stable
       - name: Build Rust StrategyInput/PAPER observer
@@ -127,7 +129,7 @@ jobs:
                   )
                   print(json.dumps({"providers": [dict(x) for x in feeds], "row_counts": counts,
                                     "recent_decoded_tokens_2h": recent_tokens}, default=str, sort_keys=True))
-                  required = {"helius", "publicnode"}
+                  required = {"primary-rpc", "publicnode"}
                   selected = [x for x in feeds if x["provider_id"] in required]
                   if {x["provider_id"] for x in selected} != required:
                       raise SystemExit("Both provider registrations are not present")
