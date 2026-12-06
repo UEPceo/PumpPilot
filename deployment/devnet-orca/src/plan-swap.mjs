@@ -198,6 +198,7 @@ function rawAccountDigest(account) {
 }
 
 async function fetchAgreedAccountPair(rpcA, rpcB, accountAddress, errorCode) {
+  let lastEvidence = "no_response";
   for (let attempt = 0; attempt < 4; attempt++) {
     const [a, b] = await Promise.all([
       rpcCall(rpcA, "getAccountInfo", [accountAddress, { encoding: "base64", commitment: "finalized" }]),
@@ -205,13 +206,17 @@ async function fetchAgreedAccountPair(rpcA, rpcB, accountAddress, errorCode) {
     ]);
     const slotA = a?.context?.slot;
     const slotB = b?.context?.slot;
-    if (a?.value && b?.value && Number.isSafeInteger(slotA) && Number.isSafeInteger(slotB) &&
-        Math.abs(slotA - slotB) <= 2 && rawAccountDigest(a.value) === rawAccountDigest(b.value)) {
+    const slotsValid = Number.isSafeInteger(slotA) && Number.isSafeInteger(slotB);
+    const delta = slotsValid ? Math.abs(slotA - slotB) : "invalid";
+    const hashesEqual = Boolean(a?.value && b?.value &&
+      rawAccountDigest(a.value) === rawAccountDigest(b.value));
+    lastEvidence = `slots_${slotA}_${slotB}_delta_${delta}_hash_equal_${hashesEqual}`;
+    if (a?.value && b?.value && slotsValid && delta <= 2 && hashesEqual) {
       return { a, b };
     }
     if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 500));
   }
-  throw new Error(errorCode);
+  throw new Error(`${errorCode}_${lastEvidence}`);
 }
 
 function rawAccountBytes(account, expectedOwner, code) {
