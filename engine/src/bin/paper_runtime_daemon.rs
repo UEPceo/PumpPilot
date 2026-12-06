@@ -38,6 +38,18 @@ fn exact_token_amount_raw(token_quantity: f64, decimals: u8) -> Result<u128, Str
     Ok(rounded as u128)
 }
 
+fn adaptive_setup_bucket(candles: &[pumppilot_engine::market::Candle]) -> u16 {
+    match pumppilot_engine::market::detect_pattern(candles, 20) {
+        pumppilot_engine::market::Pattern::BullishBreakout => 1,
+        pumppilot_engine::market::Pattern::BearishBreakdown => 2,
+        pumppilot_engine::market::Pattern::BullishPullback => 3,
+        pumppilot_engine::market::Pattern::BearishPullback => 4,
+        pumppilot_engine::market::Pattern::Range => 5,
+        pumppilot_engine::market::Pattern::InsufficientData
+        | pumppilot_engine::market::Pattern::InvalidData => 0,
+    }
+}
+
 fn quote_age_with_elapsed_ms(age_ms: u64, received_at: Instant) -> u64 {
     age_ms.saturating_add(received_at.elapsed().as_millis().min(u64::MAX as u128) as u64)
 }
@@ -348,7 +360,7 @@ fn process_local_validator_roundtrips(
         };
         let regime = analyze_indicators(&build.input.candles)
             .map(|analysis| analysis.regime as u8).unwrap_or(0);
-        let key = SetupKey { regime, setup: 0 };
+        let key = SetupKey { regime, setup: adaptive_setup_bucket(&build.input.candles) };
         let strategy_evidence = format!(
             "{{\"decision_digest\":\"{}\",\"strategy_input_envelope\":{},\"buy_signature\":\"{}\",\"sell_signature\":\"{}\"}}",
             pair.decision_digest, pair.strategy_input_envelope,
@@ -406,15 +418,7 @@ fn open_candidate_paper_position(
     let indicators = analyze_indicators(&build.input.candles)
         .ok_or("paper_entry_indicator_history_invalid")?;
     let regime = indicators.regime as u8;
-    let setup = match pumppilot_engine::market::detect_pattern(&build.input.candles, 20) {
-        pumppilot_engine::market::Pattern::BullishBreakout => 1,
-        pumppilot_engine::market::Pattern::BearishBreakdown => 2,
-        pumppilot_engine::market::Pattern::BullishPullback => 3,
-        pumppilot_engine::market::Pattern::BearishPullback => 4,
-        pumppilot_engine::market::Pattern::Range => 5,
-        pumppilot_engine::market::Pattern::InsufficientData
-        | pumppilot_engine::market::Pattern::InvalidData => 0,
-    };
+    let setup = adaptive_setup_bucket(&build.input.candles) as u16;
     let token_quantity = quote.buy_output_raw as f64 / 10_f64.powi(decimals as i32);
     let entry_notional_sol = quote.buy_input_raw as f64 / 1_000_000_000.0;
     if !token_quantity.is_finite() || token_quantity <= 0.0
@@ -624,15 +628,7 @@ fn process_candidate_preselection(
                     // Regime is inferred from validated candles; setup IDs are stable pattern buckets.
                     let indicators = analyze_indicators(&build.input.candles);
                     let regime = indicators.as_ref().map(|value| value.regime as u8).unwrap_or(0);
-                    let setup = match pumppilot_engine::market::detect_pattern(&build.input.candles, 20) {
-                        pumppilot_engine::market::Pattern::BullishBreakout => 1,
-                        pumppilot_engine::market::Pattern::BearishBreakdown => 2,
-                        pumppilot_engine::market::Pattern::BullishPullback => 3,
-                        pumppilot_engine::market::Pattern::BearishPullback => 4,
-                        pumppilot_engine::market::Pattern::Range => 5,
-                        pumppilot_engine::market::Pattern::InsufficientData => 0,
-                        pumppilot_engine::market::Pattern::InvalidData => 0,
-                    };
+                    let setup = adaptive_setup_bucket(&build.input.candles);
                     // The builder's missing-evidence gate is authoritative. Never bypass it
                     // by invoking the learner directly on a partially populated StrategyInput.
                     let base_decision = build.evaluate();
