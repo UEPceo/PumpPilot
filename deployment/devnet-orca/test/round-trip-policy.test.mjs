@@ -39,10 +39,12 @@ test("round-trip is complete only after reconciled sell with no PAPER or LIVE si
     /devnet_orca_sell_not_reconciled/);
 });
 
-test("round-trip HMAC secret is only sent to a valid HTTPS API origin", () => {
+test("round-trip HMAC secret is sent only to HTTPS or local loopback API origins", () => {
   assert.equal(assertHttpsApiUrl("https://pumpilot.example").protocol, "https:");
-  assert.throws(() => assertHttpsApiUrl("http://pumpilot.example"), /devnet_api_https_url_required/);
+  assert.equal(assertHttpsApiUrl("http://127.0.0.1:8080").hostname, "127.0.0.1");
+  assert.equal(assertHttpsApiUrl("http://localhost:8080").hostname, "localhost");
+  assert.throws(() => assertHttpsApiUrl("http://pumpilot.example"), /devnet_api_https_or_loopback_http_required/);
   assert.throws(() => assertHttpsApiUrl("https://user:pass@pumpilot.example"),
-    /devnet_api_https_url_required/);
+    /devnet_api_https_or_loopback_http_required/);
   assert.throws(() => assertHttpsApiUrl("not a url"), /devnet_api_url_invalid/);
 });
