@@ -98,6 +98,8 @@ class LocalnetPaperWorkerTests(unittest.IsolatedAsyncioTestCase):
         result = {
             "status": "P0_LOCALNET_LEDGER_ACCEPTED",
             "round_trip_id": "p0-test",
+            "account_id": str(job["account_id"]),
+            "mint": job["mint"],
             "cluster": "localnet",
             "broadcast_target": "127.0.0.1",
         }
