@@ -86,6 +86,15 @@ def parse_execution_order(
         raise LiveOrderPreflightError("assembled_transaction_base64_invalid") from None
     if not tx_bytes or len(tx_bytes) > MAX_TX_BYTES:
         raise LiveOrderPreflightError("assembled_transaction_size_invalid")
+    from .live_jupiter_transaction_guard import (
+        JupiterTransactionGuardError, validate_jupiter_unsigned_transaction,
+    )
+    try:
+        transaction_integrity = validate_jupiter_unsigned_transaction(
+            tx_bytes, expected_taker=taker,
+        )
+    except JupiterTransactionGuardError as exc:
+        raise LiveOrderPreflightError(str(exc)) from None
     request_id = payload.get("requestId")
     if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 128:
         raise LiveOrderPreflightError("jupiter_request_id_missing")
