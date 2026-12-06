@@ -151,6 +151,8 @@ async def fetch_order_quote(session: aiohttp.ClientSession, input_mint: str,
         payload = await response.json(content_type=None)
     if payload.get("errorCode") or payload.get("error"):
         raise JupiterQuoteError("jupiter_no_route_or_quote_error")
+    if payload.get("inputMint") != input_mint or payload.get("outputMint") != output_mint:
+        raise JupiterQuoteError("jupiter_quote_mint_pair_mismatch")
     quote = parse_order_quote(payload, amount)
     if throttle_after:
         await asyncio.sleep(_request_interval())
