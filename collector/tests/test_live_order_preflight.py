@@ -12,6 +12,8 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
             "taker": "Taker11111111111111111111111111111111111111",
             "inAmount": "10000000",
             "outAmount": "987654321",
+            "otherAmountThreshold": "980000000",
+            "lastValidBlockHeight": 123456,
             "router": "metis",
             "requestId": "req-123",
             "transaction": base64.b64encode(b"unsigned-versioned-transaction").decode(),
@@ -72,6 +74,30 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
             payload.pop(field)
             with self.subTest(field=field):
                 with self.assertRaisesRegex(LiveOrderPreflightError, reason):
+                    self.parse(payload)
+
+    def test_rejects_missing_or_invalid_minimum_output(self):
+        for value in (None, "0", "987654322", 100):
+            payload = self.payload()
+            if value is None:
+                payload.pop("otherAmountThreshold")
+            else:
+                payload["otherAmountThreshold"] = value
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(LiveOrderPreflightError, "order_minimum_output_invalid"):
+                    self.parse(payload)
+
+    def test_rejects_missing_or_invalid_blockhash_expiry(self):
+        for value in (None, 0, -1, "123456", True):
+            payload = self.payload()
+            if value is None:
+                payload.pop("lastValidBlockHeight")
+            else:
+                payload["lastValidBlockHeight"] = value
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(
+                    LiveOrderPreflightError, "order_blockhash_expiry_missing_or_invalid"
+                ):
                     self.parse(payload)
 
     def test_rejects_input_amount_mismatch(self):
