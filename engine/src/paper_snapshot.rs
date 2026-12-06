@@ -1036,11 +1036,20 @@ pub fn parse_edge_history_page(input: &str) -> Result<PaperEdgeHistoryPage, Stri
                         }
                         values[index] = value;
                     }
-                    indicator_samples.push(crate::indicator_intelligence::IndicatorTrainingSample {
-                        key: crate::edge_optimizer::SetupKey { regime: indicator_regime as u8, setup: setup as u16 },
+                    // Keep both the entry-pattern cohort and the pooled regime cohort.
+                    // Entry gates query the exact pattern bucket, while open-position
+                    // supervision deliberately queries setup=0 because positions do not
+                    // persist a mutable/reclassified pattern label.
+                    let indicator_regime = indicator_regime as u8;
+                    let sample = |setup: u16| crate::indicator_intelligence::IndicatorTrainingSample {
+                        key: crate::edge_optimizer::SetupKey { regime: indicator_regime, setup },
                         position_id: position_id.clone(), values, net_return_fraction,
                         closed_at_ms: closed_at_ms as u64,
-                    });
+                    };
+                    indicator_samples.push(sample(setup as u16));
+                    if setup != 0.0 {
+                        indicator_samples.push(sample(0));
+                    }
                 }
                 _ => return Err("invalid_indicator_features_object".into()),
             }
@@ -1309,8 +1318,11 @@ mod tests {
             values
         );
         let page = parse_edge_history_page(&body).unwrap();
-        assert_eq!(page.indicator_samples.len(), 1);
+        assert_eq!(page.indicator_samples.len(), 2);
         assert_eq!(page.indicator_samples[0].key.regime, 2);
+        assert_eq!(page.indicator_samples[0].key.setup, 17);
+        assert_eq!(page.indicator_samples[1].key.regime, 2);
+        assert_eq!(page.indicator_samples[1].key.setup, 0);
         assert_eq!(page.indicator_samples[0].values[0], 0.25);
         assert_eq!(page.indicator_samples[0].net_return_fraction, 0.0125);
     }
