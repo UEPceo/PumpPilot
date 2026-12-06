@@ -1,16 +1,16 @@
 name: PumpPilot real-data dual RPC observation
 
 on:
-  # Periodic bounded collection feeds Neon with real on-chain observations.
-  # This is intentionally not an always-on daemon; each run is short and read-only.
+  # The VPS is the continuous collector. This hourly bounded run is only a
+  # lightweight read-only health sample, not a second always-on ingestion worker.
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "0 * * * *"
   push:
     branches: [main]
   workflow_dispatch:
     inputs:
       observation_minutes:
-        description: "Minutes to collect confirmed on-chain notifications (1-8); scheduled and push smoke runs default to 2"
+        description: "Minutes to collect confirmed on-chain notifications (1-8); scheduled and push smoke runs default to 1"
         required: true
         default: "8"
 
@@ -23,15 +23,16 @@ concurrency:
 
 jobs:
   observe:
-    name: Helius + PublicNode read-only observation
+    name: Chainstack + PublicNode read-only observation
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       DATABASE_URL: ${{ secrets.PUMPPILOT_RESEARCH_DATABASE_URL }}
-      SOLANA_PROVIDER_A_ID: helius
+      SOLANA_PROVIDER_A_ID: chainstack
       SOLANA_PROVIDER_A_HTTP: ${{ secrets.SOLANA_PROVIDER_A_HTTP }}
       SOLANA_PROVIDER_A_WS: ${{ secrets.SOLANA_PROVIDER_A_WS }}
-      SOLANA_PROVIDER_A_BEARER_TOKEN: ${{ secrets.SOLANA_PROVIDER_A_BEARER_TOKEN }}
+      # Chainstack authenticates in the HTTPS/WSS endpoint URL; do not attach a legacy Helius bearer token.
+      SOLANA_PROVIDER_A_BEARER_TOKEN: ""
       SOLANA_PROVIDER_B_ID: publicnode
       SOLANA_PROVIDER_B_HTTP: https://solana-rpc.publicnode.com
       SOLANA_PROVIDER_B_WS: wss://solana-rpc.publicnode.com
@@ -39,9 +40,11 @@ jobs:
       COLLECTOR_COMMITMENT: confirmed
       LOG_LEVEL: INFO
       COLLECTOR_MAX_HTTP_CONCURRENCY: "2"
+      COLLECTOR_RPC_MIN_INTERVAL_SECONDS: "1.5"
+      COLLECTOR_RPC_429_COOLDOWN_SECONDS: "60"
       COLLECTOR_MAX_PENDING_DECODE: "200"
-      TOKEN_RISK_BATCH_SIZE: "2"
-      TOKEN_RISK_REFRESH_SECONDS: "60"
+      TOKEN_RISK_BATCH_SIZE: "1"
+      TOKEN_RISK_REFRESH_SECONDS: "180"
       COLLECTOR_PENDING_RETRY_BATCH_SIZE: "20"
       COLLECTOR_PENDING_RETRY_INTERVAL_SECONDS: "5"
       GECKO_MIN_REQUEST_INTERVAL_SECONDS: "30"
@@ -66,7 +69,7 @@ jobs:
         run: |
           set -euo pipefail
           minutes="${{ inputs.observation_minutes }}"
-          if [ -z "$minutes" ]; then minutes=2; fi
+          if [ -z "$minutes" ]; then minutes=1; fi
           if ! [[ "$minutes" =~ ^[1-8]$ ]]; then
             echo "::error::observation_minutes must be an integer from 1 to 8."
             exit 1
@@ -84,7 +87,7 @@ jobs:
           assert urlparse(os.environ["SOLANA_PROVIDER_A_WS"]).scheme == "wss"
           assert urlparse(os.environ["SOLANA_PROVIDER_A_HTTP"]).hostname != "solana-rpc.publicnode.com"
           assert urlparse(os.environ["SOLANA_PROVIDER_A_WS"]).hostname != "solana-rpc.publicnode.com"
-          print("Helius and PublicNode are configured on distinct RPC hosts.")
+          print("Chainstack and PublicNode are configured on distinct RPC hosts.")
           PY
       - uses: dtolnay/rust-toolchain@stable
       - name: Build Rust StrategyInput/PAPER observer
@@ -96,7 +99,7 @@ jobs:
         run: |
           set -euo pipefail
           minutes="${{ inputs.observation_minutes }}"
-          if [ -z "$minutes" ]; then minutes=2; fi
+          if [ -z "$minutes" ]; then minutes=1; fi
           if ! [[ "$minutes" =~ ^[1-8]$ ]]; then
             echo "::error::observation_minutes must be an integer from 1 to 8."
             exit 1
@@ -127,7 +130,7 @@ jobs:
                   )
                   print(json.dumps({"providers": [dict(x) for x in feeds], "row_counts": counts,
                                     "recent_decoded_tokens_2h": recent_tokens}, default=str, sort_keys=True))
-                  required = {"helius", "publicnode"}
+                  required = {"chainstack", "publicnode"}
                   selected = [x for x in feeds if x["provider_id"] in required]
                   if {x["provider_id"] for x in selected} != required:
                       raise SystemExit("Both provider registrations are not present")

@@ -515,6 +515,13 @@ async def fetch_transaction_with_fallback(
 
 
 _SIGNATURE_HYDRATION_TASKS: dict[str, asyncio.Task] = {}
+# A Solana transaction signature is immutable. Keep complete dual-provider
+# hydration results briefly so the same transaction observed by both WSS feeds
+# (or multiple subscribed programs) does not trigger another pair of HTTP calls.
+# Partial results are never cached: missing provider evidence must be retried.
+_SIGNATURE_HYDRATION_CACHE: dict[str, tuple[float, list[tuple[Provider, dict]]]] = {}
+_SIGNATURE_HYDRATION_CACHE_TTL_SECONDS = 300.0
+_SIGNATURE_HYDRATION_CACHE_MAX_ENTRIES = 10_000
 _SIGNATURE_HYDRATION_LOCK = asyncio.Lock()
 
 
@@ -522,15 +529,24 @@ async def fetch_transactions_from_providers(
     session: aiohttp.ClientSession, preferred: Provider,
     providers: dict[str, Provider] | None, signature: str,
 ) -> list[tuple[Provider, dict]]:
-    """Hydrate a signature once per concurrent burst, retaining each RPC's provenance.
+    """Hydrate a signature once per burst and short cache window, retaining provenance.
 
     Multiple websocket notifications can represent the same signature (one per
-    provider/program). Share only the in-flight RPC hydration; each raw row still
-    independently validates slot, transaction status and provider agreement.
-    Failed/missing provider responses remain missing and are retried by the
-    durable raw-notification scheduler on a later pass.
+    provider/program). Share in-flight and recently completed dual-provider reads;
+    each raw row still independently validates slot, transaction status and
+    provider agreement. Failed/missing provider responses are never cached and
+    remain eligible for durable retry.
     """
+    loop = asyncio.get_running_loop()
     async with _SIGNATURE_HYDRATION_LOCK:
+        now = loop.time()
+        cached = _SIGNATURE_HYDRATION_CACHE.get(signature)
+        if cached is not None:
+            expires_at, transactions = cached
+            if expires_at > now:
+                return list(transactions)
+            _SIGNATURE_HYDRATION_CACHE.pop(signature, None)
+
         task = _SIGNATURE_HYDRATION_TASKS.get(signature)
         if task is None:
             ordered = [preferred]
@@ -544,8 +560,19 @@ async def fetch_transactions_from_providers(
                 async def fetch(item: Provider):
                     return item, await fetch_transaction(session, item, signature)
                 results = await asyncio.gather(*(fetch(item) for item in ordered))
-                return [(item, transaction) for item, transaction in results
-                        if transaction is not None]
+                hydrated = [(item, transaction) for item, transaction in results
+                            if transaction is not None]
+                if len(ordered) >= 2 and len(hydrated) == len(ordered):
+                    cache_now = loop.time()
+                    for key, (expiry, _) in list(_SIGNATURE_HYDRATION_CACHE.items()):
+                        if expiry <= cache_now:
+                            _SIGNATURE_HYDRATION_CACHE.pop(key, None)
+                    if len(_SIGNATURE_HYDRATION_CACHE) >= _SIGNATURE_HYDRATION_CACHE_MAX_ENTRIES:
+                        _SIGNATURE_HYDRATION_CACHE.pop(next(iter(_SIGNATURE_HYDRATION_CACHE)))
+                    _SIGNATURE_HYDRATION_CACHE[signature] = (
+                        cache_now + _SIGNATURE_HYDRATION_CACHE_TTL_SECONDS, hydrated,
+                    )
+                return hydrated
 
             task = asyncio.create_task(hydrate())
             _SIGNATURE_HYDRATION_TASKS[signature] = task

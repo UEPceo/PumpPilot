@@ -122,7 +122,10 @@ class ProviderConfigTests(unittest.TestCase):
 class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         from collector.rpc_rate_limit import _PROVIDER_RATE_STATES
+        import collector.worker as worker
         _PROVIDER_RATE_STATES.clear()
+        worker._SIGNATURE_HYDRATION_TASKS.clear()
+        worker._SIGNATURE_HYDRATION_CACHE.clear()
 
     async def test_retries_rate_limit_then_returns_transaction(self):
         provider = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
@@ -189,6 +192,48 @@ class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual([source.provider_id for source, _ in results], ["alpha", "beta"])
         self.assertEqual(len(session.requests), 2)
+
+    async def test_complete_dual_provider_hydration_is_reused_for_duplicate_wss_notifications(self):
+        primary = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
+        peer = Provider("beta", "wss://beta.example/ws", "https://beta.example/rpc")
+        session = FakeSession([
+            FakeResponse(200, {"result": {"slot": 789, "meta": {"err": None}}}),
+            FakeResponse(200, {"result": {"slot": 789, "meta": {"err": None}}}),
+        ])
+        first = await fetch_transactions_from_providers(
+            session, primary, {"alpha": primary, "beta": peer}, "duplicate-signature",
+        )
+        second = await fetch_transactions_from_providers(
+            session, peer, {"alpha": primary, "beta": peer}, "duplicate-signature",
+        )
+        self.assertEqual(len(first), 2)
+        self.assertEqual([source.provider_id for source, _ in second], ["alpha", "beta"])
+        self.assertEqual(len(session.requests), 2)
+
+    async def test_partial_dual_provider_hydration_is_not_cached(self):
+        from unittest.mock import AsyncMock
+        primary = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
+        peer = Provider("beta", "wss://beta.example/ws", "https://beta.example/rpc")
+        attempts = {"beta": 0}
+
+        async def fake_fetch(_session, provider, _signature):
+            if provider.provider_id == "alpha":
+                return {"slot": 900, "meta": {"err": None}}
+            attempts["beta"] += 1
+            if attempts["beta"] == 1:
+                return None
+            return {"slot": 900, "meta": {"err": None}}
+
+        with patch("collector.worker.fetch_transaction", new=AsyncMock(side_effect=fake_fetch)):
+            first = await fetch_transactions_from_providers(
+                object(), primary, {"alpha": primary, "beta": peer}, "partial-signature",
+            )
+            second = await fetch_transactions_from_providers(
+                object(), primary, {"alpha": primary, "beta": peer}, "partial-signature",
+            )
+        self.assertEqual(len(first), 1)
+        self.assertEqual(len(second), 2)
+        self.assertEqual(attempts["beta"], 2)
 
     def test_decoded_event_fingerprint_detects_provider_account_disagreement(self):
         event = {"event_index": 1, "program_id": "Pump", "account_map": {"user": "WalletA"}}
