@@ -80,6 +80,7 @@ def _build_transaction(amount=1_000_000, min_out=500_000, extra_instructions=Non
         "expected_token_vault_b": str(vault_b),
         "expected_tick_arrays": [str(key) for key in tick_arrays],
         "expected_oracle": str(oracle),
+        "expected_recent_blockhash": str(Hash.default()),
     }
     return encoded, expected
 
@@ -127,6 +128,12 @@ class OrcaSwapV2GuardTests(unittest.TestCase):
     def test_enforces_signer_level_wsol_amount_cap(self):
         encoded, expected = _build_transaction(amount=5_000_001)
         with self.assertRaisesRegex(ValueError, "orca_wsol_input_exceeds_devnet_cap"):
+            validate_orca_swap_v2_transaction(encoded, **expected)
+
+    def test_rejects_recent_blockhash_binding_mismatch(self):
+        encoded, expected = _build_transaction()
+        expected["expected_recent_blockhash"] = str(Hash.new_unique())
+        with self.assertRaisesRegex(ValueError, "orca_recent_blockhash_binding_mismatch"):
             validate_orca_swap_v2_transaction(encoded, **expected)
 
     def test_rejects_tick_array_and_oracle_binding_mismatch(self):
