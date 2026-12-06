@@ -256,7 +256,45 @@ class DecodeAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attempt, 1)
         self.assertIn("decode_attempts=decode_attempts+1", pool.connection.sql)
         self.assertIn("retry_exhausted=(decode_attempts+1 >= 20)", pool.connection.sql)
+        self.assertIn("retry_exhaustion_reason=CASE", pool.connection.sql)
+        self.assertIn("'max_decode_attempts'", pool.connection.sql)
         self.assertEqual(pool.connection.args, (42,))
+
+    async def test_concurrent_notifications_share_one_signature_hydration(self):
+        from collector.worker import _SIGNATURE_HYDRATION_TASKS
+        from unittest.mock import AsyncMock, patch
+
+        primary = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
+        peer = Provider("beta", "wss://beta.example/ws", "https://beta.example/rpc")
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls = []
+
+        async def fake_fetch(session, provider, signature):
+            calls.append(provider.provider_id)
+            started.set()
+            await release.wait()
+            return {"slot": 456, "meta": {"err": None}}
+
+        _SIGNATURE_HYDRATION_TASKS.clear()
+        with patch("collector.worker.fetch_transaction", new=AsyncMock(side_effect=fake_fetch)):
+            first = asyncio.create_task(fetch_transactions_from_providers(
+                object(), primary, {"alpha": primary, "beta": peer}, "shared-signature",
+            ))
+            await started.wait()
+            second = asyncio.create_task(fetch_transactions_from_providers(
+                object(), peer, {"alpha": primary, "beta": peer}, "shared-signature",
+            ))
+            await asyncio.sleep(0)
+            release.set()
+            first_result, second_result = await asyncio.gather(first, second)
+
+        self.assertEqual(calls.count("alpha"), 1)
+        self.assertEqual(calls.count("beta"), 1)
+        self.assertEqual([p.provider_id for p, _ in first_result], ["alpha", "beta"])
+        self.assertEqual([p.provider_id for p, _ in second_result], ["alpha", "beta"])
+        await asyncio.sleep(0)
+        self.assertNotIn("shared-signature", _SIGNATURE_HYDRATION_TASKS)
 
 
 class PendingRetryBatchTests(unittest.IsolatedAsyncioTestCase):
