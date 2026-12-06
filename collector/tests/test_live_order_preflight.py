@@ -4,8 +4,8 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from solders.hash import Hash
-from solders.instruction import AccountMeta, Instruction
-from solders.message import MessageV0
+from solders.instruction import AccountMeta, CompiledInstruction, Instruction
+from solders.message import MessageAddressTableLookup, MessageHeader, MessageV0
 from solders.pubkey import Pubkey
 from solders.signature import Signature
 from solders.transaction import VersionedTransaction
@@ -103,6 +103,45 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
         os.environ.pop("PUMPPILOT_LIVE_ALLOWED_PROGRAM_IDS", None)
         with self.assertRaisesRegex(LiveOrderPreflightError, "jupiter_program_allowlist_missing"):
             self.parse(self.payload())
+
+    def test_transaction_guard_accepts_only_resolved_lookup_table_accounts(self):
+        payer = Pubkey.from_string(TAKER)
+        table_key = Pubkey.new_unique()
+        loaded_account = Pubkey.new_unique()
+        message = MessageV0(
+            MessageHeader(1, 0, 0),
+            [payer, MEMO_PROGRAM],
+            Hash.default(),
+            [CompiledInstruction(1, bytes([2]), b"lookup-table-test")],
+            [MessageAddressTableLookup(table_key, bytes([0]), bytes([]))],
+        )
+        raw = bytes(VersionedTransaction.populate(message, [Signature.default()]))
+        report = validate_jupiter_unsigned_transaction(
+            raw,
+            expected_taker=TAKER,
+            allowed_program_ids={str(MEMO_PROGRAM)},
+            resolved_lookup_tables={str(table_key): [str(loaded_account)]},
+        )
+        self.assertEqual(report["resolved_lookup_table_count"], 1)
+        self.assertEqual(report["loaded_writable_account_count"], 1)
+
+    def test_transaction_guard_rejects_unresolved_lookup_table_accounts(self):
+        payer = Pubkey.from_string(TAKER)
+        table_key = Pubkey.new_unique()
+        message = MessageV0(
+            MessageHeader(1, 0, 0),
+            [payer, MEMO_PROGRAM],
+            Hash.default(),
+            [CompiledInstruction(1, bytes([2]), b"lookup-table-test")],
+            [MessageAddressTableLookup(table_key, bytes([0]), bytes([]))],
+        )
+        raw = bytes(VersionedTransaction.populate(message, [Signature.default()]))
+        with self.assertRaisesRegex(
+            JupiterTransactionGuardError, "jupiter_address_lookup_table_not_resolved"
+        ):
+            validate_jupiter_unsigned_transaction(
+                raw, expected_taker=TAKER, allowed_program_ids={str(MEMO_PROGRAM)},
+            )
 
     def test_rejects_malformed_serialized_transaction(self):
         payload = self.payload()
