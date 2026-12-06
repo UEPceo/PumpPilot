@@ -116,7 +116,7 @@ def load_providers() -> list[Provider]:
             continue
         if not ws_url.startswith("wss://") or not http_url.startswith("https://"):
             raise RuntimeError(f"Provider {suffix} must use WSS and HTTPS endpoints")
-        provider_id = os.getenv(f"SOLANA_PROVIDER_{suffix}_ID", f"solana-{suffix.lower()}").strip()
+        provider_id = os.getenv(f"SOLANA_PROVIDER_{suffix}_ID", "").strip()
         if not provider_id:
             raise RuntimeError(f"Provider {suffix} ID is empty")
         bearer_token = os.getenv(f"SOLANA_PROVIDER_{suffix}_BEARER_TOKEN", "").strip()
