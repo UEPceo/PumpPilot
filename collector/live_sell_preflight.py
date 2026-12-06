@@ -25,7 +25,7 @@ from .live_order_preflight import (
 
 
 def _validate_sell_identity(mint: str, token_amount_raw: int, taker: str) -> None:
-    if isinstance(token_amount_raw, bool) or not isinstance(token_amount_raw, int) or token_amount_raw <= 0:
+    if isinstance(token_amount_raw, bool) or not isinstance(token_amount_raw, int) or token_amount_raw <= 0 or token_amount_raw > (2**64 - 1):
         raise LiveOrderPreflightError("sell_token_amount_raw_invalid")
     try:
         Pubkey.from_string(mint)
@@ -131,6 +131,14 @@ async def main() -> None:
             "status": "blocked", "execution_ready": False,
             "signature_created": False, "network_broadcast": False,
             "reason": str(exc),
+        }, sort_keys=True))
+        raise SystemExit(1)
+    except Exception:
+        import json
+        print(json.dumps({
+            "status": "blocked", "execution_ready": False,
+            "signature_created": False, "network_broadcast": False,
+            "reason": "sell_preflight_unexpected_error",
         }, sort_keys=True))
         raise SystemExit(1)
 
