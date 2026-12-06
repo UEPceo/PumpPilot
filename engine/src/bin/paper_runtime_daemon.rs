@@ -467,6 +467,22 @@ fn open_candidate_paper_position(
     // Signature/priority/rent costs contain fixed components. Normalize them
     // against the actual modeled fill size, not the larger reference quote.
     let fee_fraction = buy_fees as f64 / (filled_size_sol * 1_000_000_000.0);
+    let sell_fees = [
+        quote.sell_signature_fee_lamports,
+        quote.sell_priority_fee_lamports,
+        quote.sell_rent_fee_lamports,
+    ].iter().try_fold(0u128, |sum, value| {
+        value.map(|fee| sum + fee as u128)
+    }).ok_or("paper_entry_sell_fees_incomplete")?;
+    // If strategy sizing is below the reference quote size, keep the full
+    // fixed network-fee estimate while scaling the notional down. The larger
+    // quote's route return is retained as a conservative price-impact bound.
+    let actual_stressed_net_return_pct = assessment.route_return_pct
+        - (buy_fees + sell_fees) as f64 / (filled_size_sol * 1_000_000_000.0) * 100.0
+        - 1.0;
+    if !actual_stressed_net_return_pct.is_finite() || actual_stressed_net_return_pct <= 0.0 {
+        return Ok(None);
+    }
     let request = PaperOpenRequest {
         idempotency_key: idempotency_key.clone(),
         mint: mint.to_string(),
@@ -482,7 +498,7 @@ fn open_candidate_paper_position(
         "{{\"source\":\"conservative_jupiter_quote_paper_model\",\"quote_id\":{},\"quote_age_ms\":{},\"quote_size_lamports\":{},\"buy_output_raw\":{},\"sell_output_lamports\":{},\"network_fees_complete\":true,\"transfer_fee_complete\":true,\"quote_only\":true,\"indicative_only\":true,\"transaction_built\":false,\"simulated\":false,\"execution_ready\":false,\"model_only\":true,\"live_execution_authorized\":false,\"slippage_reserve_bps_per_leg\":50,\"stressed_net_return_pct\":{}}}",
         quote.quote_id, quote.age_ms, quote.quote_size_lamports,
         quote.buy_output_raw, quote.sell_output_lamports,
-        assessment.stressed_net_return_pct.unwrap_or(0.0),
+        actual_stressed_net_return_pct,
     );
     match book.open_adaptive_persisted(
         runtime, &build.input, SetupKey { regime, setup }, client, account_id,
