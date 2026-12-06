@@ -424,7 +424,6 @@ fn open_candidate_paper_position(
     ].iter().try_fold(0u128, |sum, value| {
         value.map(|fee| sum + fee as u128)
     }).ok_or("paper_entry_buy_fees_incomplete")?;
-    let fee_fraction = buy_fees as f64 / quote.buy_input_raw as f64;
     // The Jupiter output already includes route price impact. Add only a separate
     // conservative 50 bps fill-variance reserve; do not double-charge route impact.
     let slippage_fraction = 0.005;
@@ -461,6 +460,13 @@ fn open_candidate_paper_position(
     // learner/health gates may reduce this further at the persisted entry boundary.
     let quote_capacity_sol = quote.quote_size_lamports as f64 / 1_000_000_000.0;
     let fill_fraction = (quote_capacity_sol / initial_decision.estimated_position_sol).min(1.0);
+    let filled_size_sol = initial_decision.estimated_position_sol * fill_fraction;
+    if !filled_size_sol.is_finite() || filled_size_sol <= 0.0 {
+        return Ok(None);
+    }
+    // Signature/priority/rent costs contain fixed components. Normalize them
+    // against the actual modeled fill size, not the larger reference quote.
+    let fee_fraction = buy_fees as f64 / (filled_size_sol * 1_000_000_000.0);
     let request = PaperOpenRequest {
         idempotency_key: idempotency_key.clone(),
         mint: mint.to_string(),
@@ -910,7 +916,7 @@ fn execute_review_exit_if_ready(
     let exit_price = proceeds_sol / quantity;
     let fees = quote.signature_fee_lamports as u128
         + quote.priority_fee_lamports as u128 + quote.rent_fee_lamports as u128;
-    let fee_fraction = fees as f64 / quote.out_amount_lamports as f64;
+    let fee_fraction = fees as f64 / (quote.out_amount_lamports as f64 * (1.0 - 0.005));
     // The quoted proceeds already include route impact. Keep a separate 50 bps
     // execution-variance reserve without charging route impact a second time.
     let slippage_fraction = 0.005;
@@ -1119,7 +1125,7 @@ fn persist_and_apply_market_directives(
                     + exit_quote.priority_fee_lamports as u128
                     + exit_quote.rent_fee_lamports as u128;
                 let fee_fraction = network_fee_lamports as f64
-                    / exit_quote.out_amount_lamports as f64;
+                    / (exit_quote.out_amount_lamports as f64 * (1.0 - 0.005));
                 // The route output already embeds price impact; apply only the independent 50 bps reserve.
                 let slippage_fraction = 0.005;
                 let idempotency_key = format!(
