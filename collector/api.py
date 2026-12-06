@@ -1973,8 +1973,8 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
         max_age = int(request.query.get("max_age_seconds", "20"))
     except ValueError:
         raise web.HTTPBadRequest(text="invalid_quote_size_or_age")
-    if expected_size <= 0 or not 1 <= max_age <= 30:
-        raise web.HTTPBadRequest(text="quote_size_positive_and_age_1_to_30_required")
+    if not 1_000_000 <= expected_size <= 5_000_000_000 or not 1 <= max_age <= 30:
+        raise web.HTTPBadRequest(text="quote_size_must_be_0_001_to_5_sol_and_age_1_to_30_required")
 
     async with request.app[POOL_KEY].acquire() as conn:
         decimals = await conn.fetchrow(
