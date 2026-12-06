@@ -45,9 +45,9 @@ async def _enqueue_latest_authorized(pool: asyncpg.Pool, account_id: UUID) -> in
                    SELECT decision_id,account_id,mint
                    FROM latest
                    WHERE action IN ('EnterPaper','EnterPaperResearch')
-                     AND jsonb_typeof(reasons)='object'
-                     AND reasons->>'execution_venue'='pumpswap'
-                     AND reasons->>'execution_route_verified'='true'
+                     AND jsonb_typeof(evidence)='object'
+                     AND evidence->'execution_route'->>'venue'='pumpswap'
+                     AND evidence->'execution_route'->>'verified'='true'
                      AND created_at >= now()-interval '120 seconds'
                      AND created_at <= now()
                    ORDER BY created_at ASC
