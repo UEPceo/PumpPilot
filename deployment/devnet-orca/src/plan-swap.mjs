@@ -91,16 +91,28 @@ export function assertPoolPair(poolInfo, requestedPool, inputMint, outputMint) {
 }
 
 async function rpcCall(url, method, params = []) {
-  const response = await fetch(url, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!response.ok) throw new Error(`devnet_rpc_http_${response.status}`);
-  const payload = await response.json();
-  if (payload.error || !("result" in payload)) throw new Error(`devnet_rpc_${method}_failed`);
-  return payload.result;
+  let lastStatus = 0;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (response.ok) {
+      const payload = await response.json();
+      if (payload.error || !("result" in payload)) throw new Error(`devnet_rpc_${method}_failed`);
+      return payload.result;
+    }
+    lastStatus = response.status;
+    if (![429, 500, 502, 503, 504].includes(response.status) || attempt === 3) break;
+    const retryAfter = Number(response.headers.get("retry-after"));
+    const delayMs = Number.isFinite(retryAfter) && retryAfter > 0
+      ? Math.min(15_000, retryAfter * 1000)
+      : Math.min(8_000, 1_000 * (2 ** attempt));
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+  }
+  throw new Error(`devnet_rpc_http_${lastStatus}_retries_exhausted`);
 }
 
 function accountDigest(account) {
