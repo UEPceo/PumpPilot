@@ -48,6 +48,8 @@ async def _enqueue_latest_authorized(pool: asyncpg.Pool, account_id: UUID) -> in
                      AND jsonb_typeof(evidence)='object'
                      AND evidence->'execution_route'->>'venue'='pumpswap'
                      AND evidence->'execution_route'->>'verified'='true'
+                     AND evidence->'strategy_route'->>'venue'='pumpswap'
+                     AND evidence->'strategy_route'->>'verified'='true'
                      AND created_at >= now()-interval '120 seconds'
                      AND created_at <= now()
                    ORDER BY created_at ASC
