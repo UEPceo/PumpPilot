@@ -2,6 +2,8 @@
 
 ## Current verified boundary (2026-12-03)
 
+The collector now shares one per-provider HTTP pacing and 429 cooldown across transaction hydration, Pump curve reads, mint-authority checks, holder samples, PumpSwap fee/account reads, historical backfill and LIVE preflight. This prevents independent subsystems from multiplying the configured request rate. It does not convert a disconnected provider into healthy evidence and does not relax the two-provider quorum.
+
 The Android local runtime can ingest Pump/PumpSwap events from two independent Solana RPC providers and persist on-device observations. Its start/stop service is read-only. The collector-to-Rust `live_strategy_input_adapter` validates a signed evidence envelope and emits a strategy decision report, with `transaction_built=false`, `signature_created=false`, and `network_broadcast=false`.
 
 `collector/live_runtime_adapter.py` is an observe-only bridge. `collector/turnkey_signer.py` performs Turnkey connectivity and key-match preflight. It now also contains an isolated Devnet-only `sign_devnet_transaction` primitive gated by `PUMPPILOT_DEVNET_SIGNING_APPROVED=true` and `PUMPPILOT_EXECUTION_CLUSTER=devnet`; it signs a supplied versioned transaction and returns it without broadcasting. The function is not yet wired to an execution endpoint or order lifecycle. There is still no implemented end-to-end LIVE transaction builder, execution submission, confirmation, or fill reconciliation path. The current Android app therefore must not present the observer toggle as real-money trading activation.
