@@ -14,12 +14,12 @@ class JupiterTransactionGuardError(ValueError):
 
 def validate_jupiter_unsigned_transaction(
     raw: bytes, *, expected_taker: str, allowed_program_ids: set[str],
+    resolved_lookup_tables: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
     """Decode and bind an unsigned transaction to the taker and explicit program allowlist.
 
-    Address lookup tables are rejected until their contents can be resolved and
-    independently verified against both RPC providers. Counting unresolved indexes
-    is not sufficient evidence of the accounts/programs a transaction will invoke.
+    Address lookup tables must be supplied as exact resolved address arrays from the
+    dual-RPC resolver. Counting unresolved indexes is not sufficient evidence.
     """
     from solders.pubkey import Pubkey
     from solders.signature import Signature
@@ -47,8 +47,26 @@ def validate_jupiter_unsigned_transaction(
         raise JupiterTransactionGuardError("jupiter_transaction_must_be_unsigned")
 
     lookups = list(getattr(message, "address_table_lookups", ()) or ())
-    if lookups:
-        raise JupiterTransactionGuardError("jupiter_address_lookup_tables_not_resolved")
+    resolved_lookup_tables = resolved_lookup_tables or {}
+    loaded_writable = []
+    loaded_readonly = []
+    for lookup in lookups:
+        table_key = str(lookup.account_key)
+        addresses = resolved_lookup_tables.get(table_key)
+        if not isinstance(addresses, list):
+            raise JupiterTransactionGuardError("jupiter_address_lookup_table_not_resolved")
+        for address in addresses:
+            try:
+                Pubkey.from_string(address)
+            except Exception:
+                raise JupiterTransactionGuardError("jupiter_address_lookup_table_address_invalid") from None
+        writable_indexes = list(bytes(lookup.writable_indexes))
+        readonly_indexes = list(bytes(lookup.readonly_indexes))
+        if any(index >= len(addresses) for index in writable_indexes + readonly_indexes):
+            raise JupiterTransactionGuardError("jupiter_address_lookup_index_out_of_bounds")
+        loaded_writable.extend(addresses[index] for index in writable_indexes)
+        loaded_readonly.extend(addresses[index] for index in readonly_indexes)
+    all_keys = [str(key) for key in keys] + loaded_writable + loaded_readonly
     if not isinstance(allowed_program_ids, set) or not allowed_program_ids:
         raise JupiterTransactionGuardError("jupiter_program_allowlist_missing")
     for program_id in allowed_program_ids:
@@ -63,7 +81,7 @@ def validate_jupiter_unsigned_transaction(
     for instruction in instructions:
         if instruction.program_id_index >= len(keys):
             raise JupiterTransactionGuardError("jupiter_program_id_not_static_or_resolved")
-        if any(index >= len(keys) for index in bytes(instruction.accounts)):
+        if any(index >= len(all_keys) for index in bytes(instruction.accounts)):
             raise JupiterTransactionGuardError("jupiter_account_index_not_static_or_resolved")
         program_id = str(keys[instruction.program_id_index])
         if program_id not in allowed_program_ids:
@@ -76,6 +94,9 @@ def validate_jupiter_unsigned_transaction(
         "required_signers": 1,
         "instruction_count": len(instructions),
         "address_lookup_table_count": len(lookups),
+        "loaded_writable_account_count": len(loaded_writable),
+        "loaded_readonly_account_count": len(loaded_readonly),
+        "resolved_lookup_table_count": len(lookups),
         "invoked_program_ids": sorted(set(invoked_program_ids)),
         "program_allowlist_enforced": True,
         "unsigned": True,
