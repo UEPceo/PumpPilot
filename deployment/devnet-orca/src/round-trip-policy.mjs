@@ -38,8 +38,10 @@ export function assertSellReconciled(result) {
 export function assertHttpsApiUrl(value) {
   let parsed;
   try { parsed = new URL(value); } catch { throw new Error("devnet_api_url_invalid"); }
-  if (parsed.protocol !== "https:" || !parsed.hostname || parsed.username || parsed.password) {
-    throw new Error("devnet_api_https_url_required");
+  const loopback = ["127.0.0.1", "localhost", "[::1]"].includes(parsed.hostname);
+  if ((parsed.protocol !== "https:" && !(parsed.protocol === "http:" && loopback)) ||
+      !parsed.hostname || parsed.username || parsed.password) {
+    throw new Error("devnet_api_https_or_loopback_http_required");
   }
   return parsed;
 }
