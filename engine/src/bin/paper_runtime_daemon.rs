@@ -753,20 +753,38 @@ fn process_candidate_preselection(
         if quote_assessment_json.contains("\"quote_model_eligible\":true")
             && (decision_json.contains("\"action\":\"EnterPaper\"")
                 || decision_json.contains("\"action\":\"EnterPaperResearch\"")) {
-            match open_candidate_paper_position(
+            let deferred_reason = match open_candidate_paper_position(
                 client, account_id, book, runtime, mint, quote_size_lamports,
             ) {
-                Ok(Some(position_id)) => eprintln!(
-                    "paper_runtime_candidate_position_opened position_id={}", position_id
-                ),
-                Ok(None) => {},
+                Ok(Some(position_id)) => {
+                    eprintln!("paper_runtime_candidate_position_opened position_id={}", position_id);
+                    None
+                }
+                Ok(None) => Some("paper_entry_revalidation_deferred".to_string()),
                 Err(error) => {
                     eprintln!(
                         "paper_runtime_candidate_entry_deferred mint={} error={}",
                         &mint[..mint.len().min(10)], safe_heartbeat_error(&error)
                     );
-                    if first_error.is_none() { first_error = Some(error); }
+                    if first_error.is_none() { first_error = Some(error.clone()); }
+                    Some(safe_heartbeat_error(&error))
                 }
+            };
+            // The localnet worker consumes the newest persisted PAPER decision.
+            // If the second, authoritative entry check did not open a position,
+            // persist a newer WATCH so the earlier EnterPaper cannot remain queued.
+            if let Some(reason) = deferred_reason {
+                let deferred_id = candidate_observation_id_from_fingerprint(
+                    &format!("{}|paper_entry_deferred|{}|{}", fingerprint, reason, now_ms()),
+                );
+                let deferred_decision = "{\"action\":\"Watch\",\"score\":0,\"research_mode\":false,\"stages_passed\":0,\"stages_total\":7,\"reasons\":[\"paper_entry_revalidation_deferred\"]}";
+                let deferred_evidence = format!(
+                    "{{\"source\":\"paper_entry_revalidation\",\"prior_observation_id\":\"{}\",\"reason\":\"{}\",\"quote_model_eligible\":true,\"model_only\":true,\"live_execution_authorized\":false}}",
+                    observation_id, reason,
+                );
+                client.record_candidate_strategy_decision(
+                    account_id, mint, &deferred_id, deferred_decision, &deferred_evidence, now_ms(),
+                ).map_err(|error| format!("candidate_entry_deferred_watch_persist:{error}"))?;
             }
         }
         Ok(())
