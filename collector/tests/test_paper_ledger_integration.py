@@ -23,7 +23,10 @@ from collector.paper_ledger import (
     record_exit,
 )
 from collector.paper_recovery import PaperLedgerCorruption, recover_account_snapshot
-from collector.worker import Provider, register_provider, mark_provider_connected, update_heartbeat
+from collector.worker import (
+    Provider, register_provider, mark_provider_connected,
+    mark_provider_disconnected, update_heartbeat,
+)
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 
@@ -298,6 +301,48 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(body["outcomes"][0]["setup"], 17)
         finally:
             await client.close()
+
+    async def test_provider_slot_heartbeat_advances_after_reconnect(self):
+        provider = Provider(
+            f"heartbeat-reconnect-{self.account_id.hex}",
+            "wss://heartbeat.example/ws",
+            "https://heartbeat.example/rpc",
+        )
+        await register_provider(self.pool, provider)
+        await mark_provider_connected(self.pool, provider.provider_id)
+        await update_heartbeat(self.pool, provider.provider_id, 1000)
+
+        async with self.pool.acquire() as conn:
+            first = await conn.fetchrow(
+                """SELECT last_slot,last_heartbeat_at,connected
+                   FROM collector_feeds WHERE provider_id=$1""",
+                provider.provider_id,
+            )
+        self.assertIsNotNone(first)
+        self.assertEqual(first["last_slot"], 1000)
+        self.assertTrue(first["connected"])
+
+        await mark_provider_disconnected(self.pool, provider.provider_id, "websocket_timeout")
+        await register_provider(self.pool, provider)
+        await mark_provider_connected(self.pool, provider.provider_id)
+        await update_heartbeat(self.pool, provider.provider_id, 1007)
+
+        async with self.pool.acquire() as conn:
+            current = await conn.fetchrow(
+                """SELECT f.last_slot,f.last_heartbeat_at,f.connected,
+                          c.latest_seen_slot,c.last_observed_slot,c.last_notification_at
+                   FROM collector_feeds f
+                   JOIN collector_provider_checkpoints c USING(provider_id)
+                   WHERE f.provider_id=$1""",
+                provider.provider_id,
+            )
+        self.assertIsNotNone(current)
+        self.assertTrue(current["connected"])
+        self.assertEqual(current["last_slot"], 1007)
+        self.assertEqual(current["latest_seen_slot"], 1007)
+        self.assertEqual(current["last_observed_slot"], 1007)
+        self.assertGreater(current["last_heartbeat_at"], first["last_heartbeat_at"])
+        self.assertGreater(current["last_notification_at"], first["last_heartbeat_at"])
 
     async def test_authenticated_market_context_uses_fresh_pair_snapshots_and_rpc_health(self):
         mint = "TokenMint111111111111111111111111111111111"
