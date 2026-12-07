@@ -44,6 +44,7 @@ COLLECTOR_RUN_SECONDS = int(os.getenv("COLLECTOR_RUN_SECONDS", "0"))
 SHUTDOWN_GRACE_SECONDS = float(os.getenv("COLLECTOR_SHUTDOWN_GRACE_SECONDS", "10"))
 PENDING_RETRY_BATCH_SIZE = int(os.getenv("COLLECTOR_PENDING_RETRY_BATCH_SIZE", "20"))
 PENDING_RETRY_INTERVAL_SECONDS = float(os.getenv("COLLECTOR_PENDING_RETRY_INTERVAL_SECONDS", "5"))
+PENDING_MAX_AGE_SECONDS = int(os.getenv("COLLECTOR_PENDING_MAX_AGE_SECONDS", "86400"))
 GET_TRANSACTION_MAX_ATTEMPTS = max(1, min(3, int(os.getenv("COLLECTOR_GET_TRANSACTION_MAX_ATTEMPTS", "2"))))
 RECONNECT_MAX_SECONDS = 30
 PROVIDER_IDLE_TIMEOUT_SECONDS = max(15, float(os.getenv("COLLECTOR_PROVIDER_IDLE_TIMEOUT_SECONDS", "30")) )
@@ -791,6 +792,8 @@ async def reprocess_pending(
     """Retry raw-first notifications in bounded concurrent batches."""
     if not 1 <= PENDING_RETRY_BATCH_SIZE <= 100 or PENDING_RETRY_INTERVAL_SECONDS <= 0:
         raise RuntimeError("collector pending retry batch/interval configuration is invalid")
+    if not 60 <= PENDING_MAX_AGE_SECONDS <= 604800:
+        raise RuntimeError("collector pending retry max age must be between 60 and 604800 seconds")
     while True:
         claimed = []
         async with pool.acquire() as conn:
@@ -820,10 +823,10 @@ async def reprocess_pending(
                              OR (
                                r.decode_status IN ('decoded','no_matching_instruction')
                                AND r.decoder_version IS DISTINCT FROM $3
-                               AND r.received_at>=now()-interval '24 hours'
+                               AND r.received_at >= now() - ($4::int * interval '1 second')
                              )
                            )
-                           AND r.received_at>=now()-interval '24 hours'
+                           AND r.received_at >= now() - ($4::int * interval '1 second')
                            AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
                            AND (
                              r.last_decode_attempt_at IS NULL
@@ -841,6 +844,7 @@ async def reprocess_pending(
                                 r.received_at DESC
                        LIMIT $1 FOR UPDATE OF r SKIP LOCKED""",
                     PENDING_RETRY_BATCH_SIZE, list(providers.keys()), DECODER_VERSION,
+                    PENDING_MAX_AGE_SECONDS,
                 )
                 for row in rows:
                     await conn.execute(
