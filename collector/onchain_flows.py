@@ -57,7 +57,10 @@ def classify_capital_flow_event(
         source = instruction_quote.get("source") or ""
         if (quote_mint in SUPPORTED_QUOTE_MINTS and amount_raw is not None
                 and decimals == SUPPORTED_QUOTE_DECIMALS.get(quote_mint)
-                and source == "pump_idl_buy_exact_quote_in_v2"):
+                and source in {
+                    "pump_idl_buy_exact_quote_in_v2",
+                    "pumpswap_idl_buy_exact_quote_in_v2",
+                }):
             return {
                 "attribution_status": "single_swap_instruction_quote_exact",
                 "quote_mint": quote_mint,
