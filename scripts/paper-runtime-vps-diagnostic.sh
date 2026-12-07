@@ -20,7 +20,7 @@ section "SERVICE DEFINITIONS"
 "${COMPOSE[@]}" config --services
 section "CONFIGURATION PRESENCE ONLY (NO VALUES)"
 for key in DATABASE_URL POSTGRES_PASSWORD PUMPPILOT_JWT_SECRET PUMPPILOT_INTERNAL_PAPER_SECRET PAPER_ACCOUNT_ID SOLANA_PROVIDER_A_ID SOLANA_PROVIDER_A_WS SOLANA_PROVIDER_A_HTTP SOLANA_PROVIDER_B_ID SOLANA_PROVIDER_B_WS SOLANA_PROVIDER_B_HTTP; do
-  if grep -Eq "^\${key}=.+" .env 2>/dev/null; then printf '%s: present in root .env\n' "$key"
+  if awk -v k="$key" 'index($0,k"=")==1 && length($0)>length(k)+1 {found=1} END {exit !found}' .env 2>/dev/null; then printf '%s: present in root .env\n' "$key"
   elif printenv "$key" >/dev/null 2>&1; then printf '%s: present in process environment\n' "$key"
   else printf '%s: NOT CONFIRMED (may be injected elsewhere)\n' "$key"; fi
 done
