@@ -67,7 +67,7 @@ jobs:
         run: |
           set -euo pipefail
           minutes="${{ inputs.observation_minutes }}"
-          if [ -z "$minutes" ]; then minutes=1; fi
+          if [ -z "$minutes" ]; then minutes=2; fi
           if ! [[ "$minutes" =~ ^[1-8]$ ]]; then
             echo "::error::observation_minutes must be an integer from 1 to 8."
             exit 1
@@ -97,26 +97,47 @@ jobs:
         run: |
           python - <<'PY'
           import asyncio, json, os, asyncpg
+          from collector.decoder import DECODER_VERSION
           async def main():
               age = int(os.environ["COLLECTOR_PENDING_MAX_AGE_SECONDS"])
               conn = await asyncpg.connect(os.environ["DATABASE_URL"])
               try:
                   rows = await conn.fetch(
-                      """SELECT provider_id,count(*) AS pending,
-                                min(received_at) AS oldest,max(received_at) AS newest
-                         FROM collector_raw_notifications
-                         WHERE provider_id=ANY($1::text[])
-                           AND decode_status IN ('pending','transaction_unavailable')
-                           AND retry_exhausted=FALSE
-                           AND received_at >= now()-($2::int * interval '1 second')
-                         GROUP BY provider_id ORDER BY provider_id""",
-                      ["chainstack", "publicnode"], age,
+                      """SELECT r.provider_id,count(*) AS eligible,
+                                min(r.received_at) AS oldest,max(r.received_at) AS newest
+                         FROM collector_raw_notifications r
+                         WHERE r.provider_id=ANY($1::text[])
+                           AND r.received_at >= now()-($2::int * interval '1 second')
+                           AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
+                           AND (
+                             r.decode_status IN ('pending','transaction_unavailable')
+                             OR (
+                               r.decode_status='decoded'
+                               AND (SELECT count(DISTINCT s.provider_id)
+                                    FROM collector_decoded_event_sources s
+                                    WHERE s.signature=r.signature
+                                      AND s.program_id=r.program_id
+                                      AND s.provider_id=ANY($1::text[])) < cardinality($1::text[])
+                             )
+                             OR (
+                               r.decode_status IN ('decoded','no_matching_instruction')
+                               AND r.decoder_version IS DISTINCT FROM $3
+                             )
+                           )
+                           AND (
+                             r.last_decode_attempt_at IS NULL
+                             OR r.last_decode_attempt_at < now() - make_interval(
+                                  secs => LEAST(300.0, 30.0 * power(2.0, LEAST(r.decode_attempts, 4)))
+                                )
+                           )
+                         GROUP BY r.provider_id ORDER BY r.provider_id""",
+                      ["chainstack", "publicnode"], age, DECODER_VERSION,
                   )
-                  total = sum(int(row["pending"]) for row in rows)
-                  print(json.dumps({"max_age_seconds": age, "pending_by_provider": [dict(row) for row in rows],
-                                    "eligible_pending_total": total}, default=str, sort_keys=True))
+                  total = sum(int(row["eligible"]) for row in rows)
+                  print(json.dumps({"max_age_seconds": age, "eligible_by_provider": [dict(row) for row in rows],
+                                    "eligible_retry_total": total, "decoder_version": DECODER_VERSION}, default=str, sort_keys=True))
                   if total > 1000:
-                      raise SystemExit("pending_decode_backlog_exceeds_bounded_observation_limit")
+                      raise SystemExit("eligible_decode_retry_backlog_exceeds_bounded_observation_limit")
               finally:
                   await conn.close()
           asyncio.run(main())
