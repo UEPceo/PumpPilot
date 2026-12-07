@@ -8,7 +8,7 @@ from collector.worker import (
     fetch_transactions_from_providers, decoded_event_fingerprint,
     persist_token_launch_record, mark_decode_attempt_started,
     provider_disconnect_reason, enqueue_persisted_notification,
-    classify_notification_before_hydration,
+    classify_notification_before_hydration, should_pause_pending_retries,
 )
 
 
@@ -497,7 +497,7 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("r.id = ANY($5::bigint[])", pool.connection.query)
         self.assertEqual(pool.connection.args[1], ["alpha", "beta"])
         self.assertEqual(pool.connection.args[2], DECODER_VERSION)
-        self.assertEqual(pool.connection.args[3], 86400)
+        self.assertEqual(pool.connection.args[3], 900)
         self.assertEqual(pool.connection.args[4], [42])
         worker._DECODE_QUEUE_ACTIVE_IDS.clear()
 
@@ -572,6 +572,31 @@ class DecodeQueueClaimDedupTests(unittest.IsolatedAsyncioTestCase):
         queue.get_nowait()
         worker._DECODE_QUEUE_ACTIVE_IDS.discard(501)
         queue.task_done()
+
+
+class PendingRetryBackpressureTests(unittest.TestCase):
+    def test_retry_pauses_at_high_watermark(self):
+        queue = asyncio.Queue(maxsize=10)
+        for item in range(6):
+            queue.put_nowait(item)
+        self.assertTrue(should_pause_pending_retries(queue, False, 0.60, 0.25))
+
+    def test_retry_stays_paused_until_low_watermark(self):
+        queue = asyncio.Queue(maxsize=10)
+        for item in range(4):
+            queue.put_nowait(item)
+        self.assertTrue(should_pause_pending_retries(queue, True, 0.60, 0.25))
+        queue.get_nowait()
+        queue.get_nowait()
+        self.assertFalse(should_pause_pending_retries(queue, True, 0.60, 0.25))
+
+    def test_unbounded_or_missing_queue_does_not_pause_retry(self):
+        self.assertFalse(should_pause_pending_retries(None, False, 0.60, 0.25))
+        self.assertFalse(should_pause_pending_retries(asyncio.Queue(), False, 0.60, 0.25))
+
+    def test_invalid_watermarks_are_rejected(self):
+        with self.assertRaises(ValueError):
+            should_pause_pending_retries(asyncio.Queue(maxsize=10), False, 0.25, 0.60)
 
 
 class DecodeQueueShutdownTests(unittest.IsolatedAsyncioTestCase):
