@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import time
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from .rpc_rate_limit import wait_for_provider_slot, record_provider_rate_limit
@@ -16,6 +17,22 @@ from .rpc_rate_limit import wait_for_provider_slot, record_provider_rate_limit
 
 class HolderSampleError(ValueError):
     pass
+
+
+_HOLDER_PROVIDER_FORBIDDEN_UNTIL: dict[str, float] = {}
+_HOLDER_PROVIDER_FORBIDDEN_FAILURES: dict[str, int] = {}
+_HOLDER_PROVIDER_FORBIDDEN_BASE_SECONDS = 900
+_HOLDER_PROVIDER_FORBIDDEN_MAX_SECONDS = 3600
+
+
+def _record_holder_provider_forbidden(provider_id: str) -> None:
+    failures = min(_HOLDER_PROVIDER_FORBIDDEN_FAILURES.get(provider_id, 0) + 1, 3)
+    _HOLDER_PROVIDER_FORBIDDEN_FAILURES[provider_id] = failures
+    delay = min(
+        _HOLDER_PROVIDER_FORBIDDEN_MAX_SECONDS,
+        _HOLDER_PROVIDER_FORBIDDEN_BASE_SECONDS * (2 ** (failures - 1)),
+    )
+    _HOLDER_PROVIDER_FORBIDDEN_UNTIL[provider_id] = time.monotonic() + delay
 
 
 def _safe_failure_reason(error: Exception) -> str:
@@ -77,19 +94,34 @@ def parse_token_account(mint: str, expected_program: str, account_address: str, 
 
 
 async def _rpc(session, provider, method: str, params: list) -> dict:
+    now = time.monotonic()
+    denied_until = _HOLDER_PROVIDER_FORBIDDEN_UNTIL.get(provider.provider_id)
+    if denied_until is not None:
+        if now < denied_until:
+            raise HolderSampleError("holder_provider_http_403_cooldown")
+        _HOLDER_PROVIDER_FORBIDDEN_UNTIL.pop(provider.provider_id, None)
     request = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
     headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
     await wait_for_provider_slot(provider.provider_id)
     async with session.post(provider.http_url, json=request, headers=headers) as response:
+        if response.status == 403:
+            _record_holder_provider_forbidden(provider.provider_id)
+            raise HolderSampleError("holder_provider_http_403")
         if response.status == 429:
             record_provider_rate_limit(provider.provider_id, response.headers.get("Retry-After"))
         response.raise_for_status()
         body = await response.json(content_type=None)
     if body.get("error"):
+        error = body.get("error")
+        if isinstance(error, dict) and error.get("code") == -32601:
+            _record_holder_provider_forbidden(provider.provider_id)
+            raise HolderSampleError("holder_provider_method_unsupported")
         raise HolderSampleError("rpc_" + method + "_error")
     result = body.get("result")
     if not isinstance(result, dict) or not isinstance(result.get("context"), dict):
         raise HolderSampleError("missing_rpc_context")
+    if method == "getTokenLargestAccounts":
+        _HOLDER_PROVIDER_FORBIDDEN_FAILURES.pop(provider.provider_id, None)
     return result
 
 
