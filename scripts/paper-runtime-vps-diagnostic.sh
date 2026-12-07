@@ -20,7 +20,7 @@ section "SERVICE DEFINITIONS"
 "${COMPOSE[@]}" config --services
 section "CONFIGURATION PRESENCE ONLY (NO VALUES)"
 for key in DATABASE_URL POSTGRES_PASSWORD PUMPPILOT_JWT_SECRET PUMPPILOT_INTERNAL_PAPER_SECRET PAPER_ACCOUNT_ID SOLANA_PROVIDER_A_ID SOLANA_PROVIDER_A_WS SOLANA_PROVIDER_A_HTTP SOLANA_PROVIDER_B_ID SOLANA_PROVIDER_B_WS SOLANA_PROVIDER_B_HTTP; do
-  if awk -v k="$key" 'index($0,k"=")==1 && length($0)>length(k)+1 {found=1} END {exit !found}' .env 2>/dev/null; then printf '%s: present in root .env\n' "$key"
+  if awk -v k="$key" 'index($0,k"=")==1 && length($0)>length(k)+1 {found=1} END {exit !found}' deployment/.env 2>/dev/null; then printf '%s: present in deployment/.env\n' "$key"
   elif printenv "$key" >/dev/null 2>&1; then printf '%s: present in process environment\n' "$key"
   else printf '%s: NOT CONFIRMED (may be injected elsewhere)\n' "$key"; fi
 done
@@ -41,7 +41,6 @@ QUERIES = {
  "heartbeat": "SELECT max(last_seen_at) latest_heartbeat, count(*) FILTER (WHERE last_seen_at > now()-interval '10 minutes') fresh_instances, count(*) total_instances FROM paper_runtime_heartbeats",
  "ledger": "SELECT (SELECT count(*) FROM paper_positions) positions, (SELECT count(*) FROM paper_fills) fills, (SELECT count(*) FROM paper_edge_outcomes) closed_outcomes",
  "candidate_queue": "SELECT candidate_state,count(*) rows,max(last_seen_at) latest_seen FROM paper_candidate_queue GROUP BY candidate_state ORDER BY candidate_state",
- "launch_checkpoints": "SELECT count(*) rows, max(captured_at) latest FROM launch_checkpoints",
  "curve_quotes": "SELECT count(*) rows, max(observed_at) latest, count(*) FILTER (WHERE execution_ready) execution_ready FROM pumpfun_curve_quotes",
  "pumpswap_quotes": "SELECT count(*) rows, max(observed_at) latest FROM pumpfun_pumpswap_quotes",
  "jupiter_quotes": "SELECT count(*) rows, max(observed_at) latest, count(*) FILTER (WHERE execution_ready) execution_ready FROM collector_jupiter_route_quotes",
