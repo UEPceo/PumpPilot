@@ -329,11 +329,14 @@ async def persist_decoded_event(
                    (signature,slot,event_index,program_id,instruction_name,relation,
                     actor_wallet,mint,provider_id,observed_at,received_at,decoder_version,account_map)
                    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb)
-                   ON CONFLICT(signature,event_index,program_id) DO NOTHING
+                   ON CONFLICT(signature,event_index,program_id) DO UPDATE SET
+                     slot=EXCLUDED.slot,instruction_name=EXCLUDED.instruction_name,
+                     relation=EXCLUDED.relation,actor_wallet=EXCLUDED.actor_wallet,
+                     mint=EXCLUDED.mint,provider_id=EXCLUDED.provider_id,
+                     observed_at=COALESCE(EXCLUDED.observed_at,collector_decoded_events.observed_at),
+                     received_at=GREATEST(collector_decoded_events.received_at,EXCLUDED.received_at),
+                     decoder_version=EXCLUDED.decoder_version,account_map=EXCLUDED.account_map
                    RETURNING id""",
-                signature, slot, event_index, event["program_id"], event["instruction_name"],
-                relation, actor, mint, provider_id, observed_at, received_at,
-                event["decoder_version"], json.dumps(event["account_map"]),
             )
             # Preserve each provider's independent view even when the canonical
             # decoded event already exists from the other feed.
@@ -342,7 +345,13 @@ async def persist_decoded_event(
                    (signature,slot,event_index,program_id,provider_id,instruction_name,
                     relation,actor_wallet,mint,decoder_version,observed_at,received_at,account_map)
                    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb)
-                   ON CONFLICT(provider_id,signature,event_index,program_id) DO NOTHING""",
+                   ON CONFLICT(provider_id,signature,event_index,program_id) DO UPDATE SET
+                     slot=EXCLUDED.slot,instruction_name=EXCLUDED.instruction_name,
+                     relation=EXCLUDED.relation,actor_wallet=EXCLUDED.actor_wallet,
+                     mint=EXCLUDED.mint,decoder_version=EXCLUDED.decoder_version,
+                     observed_at=COALESCE(EXCLUDED.observed_at,collector_decoded_event_sources.observed_at),
+                     received_at=GREATEST(collector_decoded_event_sources.received_at,EXCLUDED.received_at),
+                     account_map=EXCLUDED.account_map""",
                 signature, slot, event_index, event["program_id"], provider_id,
                 event["instruction_name"], relation, actor, mint,
                 event["decoder_version"], observed_at, received_at,
@@ -373,20 +382,46 @@ async def persist_decoded_event(
                    RETURNING id""",
                 actor, mint, relation, evidence_time, confidence,
             )
-            evidence = await conn.fetchrow(
-                """INSERT INTO wallet_graph_evidence
-                   (edge_id,provider_id,signature,slot,event_index,observed_at,confidence,note)
-                   VALUES($1,$2,$3,$4,$5,$6,$7,$8)
-                   ON CONFLICT(signature,event_index) DO NOTHING
-                   RETURNING id""",
-                edge["id"], provider_id, signature, slot, event_index,
-                evidence_time, confidence, note,
+            existing_evidence = await conn.fetchrow(
+                """SELECT id,edge_id FROM wallet_graph_evidence
+                   WHERE signature=$1 AND event_index=$2 FOR UPDATE""",
+                signature, event_index,
             )
-            if evidence:
+            if existing_evidence is None:
+                await conn.execute(
+                    """INSERT INTO wallet_graph_evidence
+                       (edge_id,provider_id,signature,slot,event_index,observed_at,confidence,note)
+                       VALUES($1,$2,$3,$4,$5,$6,$7,$8)""",
+                    edge["id"], provider_id, signature, slot, event_index,
+                    evidence_time, confidence, note,
+                )
                 await conn.execute(
                     """UPDATE wallet_graph_edges SET event_count=event_count+1,
                        last_seen_at=GREATEST(last_seen_at,$2) WHERE id=$1""",
                     edge["id"], evidence_time,
+                )
+            elif existing_evidence["edge_id"] != edge["id"]:
+                await conn.execute(
+                    """UPDATE wallet_graph_edges SET event_count=GREATEST(0,event_count-1)
+                       WHERE id=$1""", existing_evidence["edge_id"],
+                )
+                await conn.execute(
+                    """UPDATE wallet_graph_evidence SET edge_id=$2,provider_id=$3,slot=$4,
+                       observed_at=$5,confidence=$6,note=$7 WHERE id=$1""",
+                    existing_evidence["id"], edge["id"], provider_id, slot,
+                    evidence_time, confidence, note,
+                )
+                await conn.execute(
+                    """UPDATE wallet_graph_edges SET event_count=event_count+1,
+                       last_seen_at=GREATEST(last_seen_at,$2) WHERE id=$1""",
+                    edge["id"], evidence_time,
+                )
+            else:
+                await conn.execute(
+                    """UPDATE wallet_graph_evidence SET provider_id=$2,slot=$3,
+                       observed_at=$4,confidence=$5,note=$6 WHERE id=$1""",
+                    existing_evidence["id"], provider_id, slot, evidence_time,
+                    confidence, note,
                 )
             if balance_delta is not None:
                 await conn.execute(
@@ -398,7 +433,22 @@ async def persist_decoded_event(
                         quote_direction_consistent,balance_status,details,observed_at,received_at)
                        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,
                               $18,$19,$20,$21,$22::jsonb,$23,$24)
-                       ON CONFLICT(signature,event_index,program_id) DO NOTHING""",
+                       ON CONFLICT(signature,event_index,program_id) DO UPDATE SET
+                         provider_id=EXCLUDED.provider_id,actor_wallet=EXCLUDED.actor_wallet,
+                         mint=EXCLUDED.mint,relation=EXCLUDED.relation,
+                         token_delta_raw=EXCLUDED.token_delta_raw,token_decimals=EXCLUDED.token_decimals,
+                         quote_mint=EXCLUDED.quote_mint,quote_delta_raw=EXCLUDED.quote_delta_raw,
+                         quote_decimals=EXCLUDED.quote_decimals,
+                         quote_delta_attribution=EXCLUDED.quote_delta_attribution,
+                         wallet_lamport_delta_raw=EXCLUDED.wallet_lamport_delta_raw,
+                         transaction_fee_lamports=EXCLUDED.transaction_fee_lamports,
+                         actor_paid_fee_lamports=EXCLUDED.actor_paid_fee_lamports,
+                         fee_payer_wallet=EXCLUDED.fee_payer_wallet,
+                         direction_consistent=EXCLUDED.direction_consistent,
+                         quote_direction_consistent=EXCLUDED.quote_direction_consistent,
+                         balance_status=EXCLUDED.balance_status,details=EXCLUDED.details,
+                         observed_at=COALESCE(EXCLUDED.observed_at,collector_event_balance_deltas.observed_at),
+                         received_at=GREATEST(collector_event_balance_deltas.received_at,EXCLUDED.received_at)""",
                     signature, slot, event_index, event["program_id"], provider_id,
                     actor, mint, relation, balance_delta["token_delta_raw"],
                     balance_delta["token_decimals"], balance_delta["quote_mint"],
@@ -428,7 +478,15 @@ async def persist_decoded_event(
                         token_mint,quote_mint,direction,quote_amount_raw,quote_decimals,
                         attribution_status,source_attribution,observed_at,decoder_version,details)
                        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb)
-                       ON CONFLICT(signature,event_index,program_id) DO NOTHING""",
+                       ON CONFLICT(signature,event_index,program_id) DO UPDATE SET
+                         provider_id=EXCLUDED.provider_id,actor_wallet=EXCLUDED.actor_wallet,
+                         token_mint=EXCLUDED.token_mint,quote_mint=EXCLUDED.quote_mint,
+                         direction=EXCLUDED.direction,quote_amount_raw=EXCLUDED.quote_amount_raw,
+                         quote_decimals=EXCLUDED.quote_decimals,
+                         attribution_status=EXCLUDED.attribution_status,
+                         source_attribution=EXCLUDED.source_attribution,
+                         observed_at=GREATEST(collector_capital_flow_events.observed_at,EXCLUDED.observed_at),
+                         decoder_version=EXCLUDED.decoder_version,details=EXCLUDED.details""",
                     signature, slot, event_index, event["program_id"], provider_id,
                     actor, mint, flow["quote_mint"], flow["direction"],
                     flow["quote_amount_raw"], flow["quote_decimals"],
