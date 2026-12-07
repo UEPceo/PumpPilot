@@ -18,6 +18,15 @@ class HolderSampleError(ValueError):
     pass
 
 
+def _safe_failure_reason(error: Exception) -> str:
+    if isinstance(error, HolderSampleError):
+        return str(error)[:96]
+    status = getattr(error, "status", None)
+    if isinstance(status, int) and 100 <= status <= 599:
+        return f"http_{status}"
+    return type(error).__name__
+
+
 def _b58encode(raw: bytes) -> str:
     alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
     number = int.from_bytes(raw, "big")
@@ -170,7 +179,7 @@ async def observe_holder_sample_with_quorum(pool, session, providers, mint: str,
     for provider, result in zip(providers, results):
         if isinstance(result, Exception):
             # Keep diagnostics useful without ever logging endpoint URLs or credentials.
-            reason = str(result)[:96] if isinstance(result, HolderSampleError) else type(result).__name__
+            reason = _safe_failure_reason(result)
             failures.append({"provider_id": provider.provider_id, "reason": reason})
             continue
         await persist_holder_sample(pool, result)

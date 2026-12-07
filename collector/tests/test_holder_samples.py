@@ -3,9 +3,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from collector.holder_samples import (HolderSampleError, _b58decode, _b58encode,
+from collector.holder_samples import (HolderSampleError, _b58decode, _b58encode, _safe_failure_reason as holder_failure_reason,
                                        observe_holder_sample_with_quorum, parse_token_account)
-from collector.mint_authorities import TOKEN_PROGRAM, TOKEN_2022_PROGRAM
+from collector.mint_authorities import TOKEN_PROGRAM, TOKEN_2022_PROGRAM, _safe_failure_reason as mint_failure_reason
 
 
 class HolderSampleParserTests(unittest.TestCase):
@@ -52,6 +52,15 @@ class HolderSampleParserTests(unittest.TestCase):
 
 
 class HolderSampleQuorumDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
+    def test_http_status_is_reported_without_endpoint_or_credentials(self):
+        class HttpFailure(Exception):
+            status = 429
+        self.assertEqual(holder_failure_reason(HttpFailure("sensitive response text")), "http_429")
+        self.assertEqual(mint_failure_reason(HttpFailure("sensitive response text")), "http_429")
+        HttpFailure.status = 403
+        self.assertEqual(holder_failure_reason(HttpFailure("sensitive response text")), "http_403")
+        self.assertEqual(holder_failure_reason(TimeoutError()), "TimeoutError")
+
     async def test_partial_quorum_reports_safe_provider_failure_reasons(self):
         providers = [SimpleNamespace(provider_id="chainstack"), SimpleNamespace(provider_id="publicnode")]
         failures = [HolderSampleError("holder_mapping_slot_mismatch"), TimeoutError()]
