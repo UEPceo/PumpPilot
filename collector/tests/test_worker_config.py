@@ -696,5 +696,43 @@ class DecodeQueueShutdownTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(queue.qsize(), 1)
 
 
+
+class PendingRetryFailureResilienceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_database_timeout_does_not_escape_retry_background_task(self):
+        class FakeTransaction:
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+
+        class FakeConnection:
+            def transaction(self):
+                return FakeTransaction()
+
+            async def fetch(self, *args):
+                raise asyncio.TimeoutError()
+
+        class FakeAcquire:
+            async def __aenter__(self):
+                return FakeConnection()
+
+            async def __aexit__(self, *args):
+                return False
+
+        class FakePool:
+            def acquire(self):
+                return FakeAcquire()
+
+        providers = {
+            "alpha": Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc"),
+            "beta": Provider("beta", "wss://beta.example/ws", "https://beta.example/rpc"),
+        }
+        with patch("collector.worker.asyncio.sleep", new=AsyncMock(side_effect=asyncio.CancelledError)):
+            with self.assertRaises(asyncio.CancelledError):
+                await reprocess_pending(
+                    FakePool(), providers, object(), {}, asyncio.Semaphore(1),
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
