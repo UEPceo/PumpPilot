@@ -173,16 +173,16 @@ jobs:
                   for table in ("collector_raw_notifications", "collector_decoded_events", "collector_market_snapshots", "collector_ohlcv_candles"):
                       counts[table] = await conn.fetchval(f'SELECT count(*) FROM "{table}"')
                   counts["raw_notifications_in_window"] = await conn.fetchval(
-                      "SELECT count(*) FROM collector_raw_notifications WHERE received_at >= $1::timestamptz", started_at
+                      "SELECT count(*) FROM collector_raw_notifications WHERE received_at >= $1::timestamptz", window_start
                   )
                   counts["decoded_events_in_window"] = await conn.fetchval(
-                      "SELECT count(*) FROM collector_decoded_events WHERE received_at >= $1::timestamptz", started_at
+                      "SELECT count(*) FROM collector_decoded_events WHERE received_at >= $1::timestamptz", window_start
                   )
                   counts["market_snapshots_in_window"] = await conn.fetchval(
-                      "SELECT count(*) FROM collector_market_snapshots WHERE observed_at >= $1::timestamptz", started_at
+                      "SELECT count(*) FROM collector_market_snapshots WHERE observed_at >= $1::timestamptz", window_start
                   )
                   counts["ohlcv_candles_in_window"] = await conn.fetchval(
-                      "SELECT count(*) FROM collector_ohlcv_candles WHERE candle_opened_at >= $1::timestamptz", started_at
+                      "SELECT count(*) FROM collector_ohlcv_candles WHERE candle_opened_at >= $1::timestamptz", window_start
                   )
                   counts["mint_authority_observations_10m"] = await conn.fetchval(
                       "SELECT count(*) FROM collector_mint_authority_observations WHERE observed_at >= now()-interval '10 minutes'"
@@ -191,7 +191,7 @@ jobs:
                       "SELECT count(*) FROM collector_holder_sample_observations WHERE observed_at >= now()-interval '10 minutes'"
                   )
                   recent_tokens = await conn.fetchval(
-                      "SELECT count(DISTINCT mint) FROM collector_decoded_events WHERE received_at >= $1::timestamptz", started_at
+                      "SELECT count(DISTINCT mint) FROM collector_decoded_events WHERE received_at >= $1::timestamptz", window_start
                   )
                   print(json.dumps({"providers": [dict(x) for x in feeds], "row_counts": counts,
                                     "observation_started_at": started_at, "decoded_tokens_in_window": recent_tokens}, default=str, sort_keys=True))
@@ -297,6 +297,7 @@ jobs:
         run: |
           python - <<'PY'
           import asyncio, json, os
+          from datetime import datetime
           from uuid import UUID
           import asyncpg
 
@@ -304,10 +305,13 @@ jobs:
               pool = await asyncpg.create_pool(os.environ["DATABASE_URL"], min_size=1, max_size=2)
               try:
                   account = UUID(os.environ["PAPER_ACCOUNT_ID"])
+                  window_start = datetime.fromisoformat(
+                      os.environ["OBSERVATION_STARTED_AT"].replace("Z", "+00:00")
+                  )
                   async with pool.acquire() as conn:
                       observations = await conn.fetchval(
                           "SELECT count(*) FROM paper_strategy_observations WHERE account_id=$1 AND created_at >= $2::timestamptz",
-                          account, os.environ["OBSERVATION_STARTED_AT"]
+                          account, window_start
                       )
                       fills = await conn.fetchval(
                           """SELECT count(*) FROM paper_fills f
