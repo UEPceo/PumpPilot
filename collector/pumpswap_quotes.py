@@ -157,7 +157,7 @@ def _protocol_fee_bps_for_quote(global_cfg) -> int:
 async def fetch_pumpswap_snapshot(
     session: aiohttp.ClientSession, *, mint: str,
     rpc_a: str, rpc_b: str, bearer_a: str = "", bearer_b: str = "",
-    pool_index: int = 0, max_slot_age: int = 2,
+    pool_index: int = 0, max_slot_age: int = 4,
 ) -> PumpSwapSnapshot:
     """Read pool, vaults, mint and fee accounts twice; require byte-identical state."""
     _validate_rpc_pair(rpc_a, rpc_b)
