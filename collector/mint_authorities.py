@@ -118,13 +118,16 @@ async def observe_mint_with_quorum(pool, session, providers, mint: str) -> dict:
         return_exceptions=True,
     )
     observations = []
-    for result in results:
+    failures = []
+    for provider, result in zip(providers, results):
         if isinstance(result, Exception):
+            reason = str(result)[:96] if isinstance(result, MintAccountError) else type(result).__name__
+            failures.append({"provider_id": provider.provider_id, "reason": reason})
             continue
         await persist_mint_observation(pool, result)
         observations.append(result)
     if len(observations) != 2:
-        return {"status": "partial", "provider_count": len(observations)}
+        return {"status": "partial", "provider_count": len(observations), "failure_reasons": failures}
     a, b = observations
     agreement = all(a[key] == b[key] for key in (
         "owner_program", "mint_authority", "freeze_authority", "supply_raw", "decimals", "initialized"
@@ -138,4 +141,5 @@ async def observe_mint_with_quorum(pool, session, providers, mint: str) -> dict:
             "supply_raw": a["supply_raw"] if agreement else None,
             "decimals": a["decimals"] if agreement else None,
             "initialized": a["initialized"] if agreement else None,
-            "token_2022_extensions_present": any(x["token_2022_extensions_present"] for x in observations)}
+            "token_2022_extensions_present": any(x["token_2022_extensions_present"] for x in observations),
+            "failure_reasons": failures}
