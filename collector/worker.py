@@ -332,13 +332,16 @@ async def persist_token_launch_record(
     if relation not in {"created", "bought", "sold"}:
         return
     is_create = relation == "created"
-    creator = event.get("actor_wallet") if is_create else None
-    if is_create and event.get("instruction_name") == "create_pool":
+    is_pool_create = is_create and event.get("instruction_name") == "create_pool"
+    creator = event.get("actor_wallet") if is_create and not is_pool_create else None
+    if is_pool_create:
         creator = (event.get("account_map") or {}).get("coin_creator_argument")
         if creator == "11111111111111111111111111111111":
             creator = None
-    created_slot = slot if is_create else None
-    created_at = evidence_time if is_create and launch_time_verified else None
+    # PumpSwap create_pool creates a liquidity pool, not the original token.
+    # Record the coin creator, but never mislabel pool creation time as token launch time.
+    created_slot = slot if is_create and not is_pool_create else None
+    created_at = evidence_time if is_create and not is_pool_create and launch_time_verified else None
     await conn.execute(
         """INSERT INTO token_launches
            (mint,creator,created_slot,created_at,program_id,decoder_version,
@@ -350,7 +353,8 @@ async def persist_token_launch_record(
              creator=COALESCE(token_launches.creator,EXCLUDED.creator),
              created_slot=COALESCE(token_launches.created_slot,EXCLUDED.created_slot),
              created_at=COALESCE(token_launches.created_at,EXCLUDED.created_at),
-             program_id=CASE WHEN EXCLUDED.creator IS NOT NULL
+             program_id=CASE WHEN $8::boolean THEN token_launches.program_id
+                             WHEN EXCLUDED.creator IS NOT NULL
                              THEN EXCLUDED.program_id ELSE token_launches.program_id END,
              completeness=CASE
                WHEN COALESCE(token_launches.creator,EXCLUDED.creator) IS NOT NULL
@@ -359,7 +363,7 @@ async def persist_token_launch_record(
                THEN 'complete' ELSE token_launches.completeness END,
              decoder_version=EXCLUDED.decoder_version""",
         event["mint"], creator, created_slot, created_at,
-        event["program_id"], event["decoder_version"], provider_id,
+        event["program_id"], event["decoder_version"], provider_id, is_pool_create,
     )
 
 
