@@ -56,6 +56,10 @@ class HolderSampleParserTests(unittest.TestCase):
 
 
 class HolderSampleQuorumDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        _HOLDER_PROVIDER_FORBIDDEN_UNTIL.clear()
+        _HOLDER_PROVIDER_FORBIDDEN_FAILURES.clear()
+
     def test_http_status_is_reported_without_endpoint_or_credentials(self):
         class HttpFailure(Exception):
             status = 429
