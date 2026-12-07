@@ -1016,7 +1016,8 @@ async def reprocess_pending(
                                     secs => LEAST(300.0, 30.0 * power(2.0, LEAST(r.decode_attempts, 4)))
                                   )
                              )
-                           ORDER BY r.received_at DESC, r.decode_attempts ASC
+                           ORDER BY r.provider_id, r.last_decode_attempt_at ASC NULLS FIRST,
+                                    r.received_at DESC, r.id
                            LIMIT $1 FOR UPDATE SKIP LOCKED""",
                         PENDING_RETRY_BATCH_SIZE, list(providers.keys()), DECODER_VERSION,
                         PENDING_MAX_AGE_SECONDS, list(_DECODE_QUEUE_ACTIVE_IDS),
