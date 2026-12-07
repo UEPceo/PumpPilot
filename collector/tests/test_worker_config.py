@@ -406,7 +406,8 @@ class DecodeAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("retry_exhausted=(decode_attempts+1 >= 20)", pool.connection.sql)
         self.assertIn("retry_exhaustion_reason=CASE", pool.connection.sql)
         self.assertIn("'max_decode_attempts'", pool.connection.sql)
-        self.assertEqual(pool.connection.args, (42,))
+        self.assertIn("decoder_version IS DISTINCT FROM $2", pool.connection.sql)
+        self.assertEqual(pool.connection.args, (42, DECODER_VERSION))
 
     async def test_concurrent_notifications_share_one_signature_hydration(self):
         from collector.worker import _SIGNATURE_HYDRATION_TASKS
