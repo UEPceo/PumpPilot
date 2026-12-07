@@ -495,7 +495,6 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("cardinality($2::text[])", pool.connection.query)
         self.assertIn("r.id = ANY($5::bigint[])", pool.connection.query)
         self.assertEqual(pool.connection.args[1], ["alpha", "beta"])
-        self.assertEqual(pool.connection.args[4], [])
         self.assertEqual(pool.connection.args[2], DECODER_VERSION)
         self.assertEqual(pool.connection.args[3], 86400)
         self.assertEqual(pool.connection.args[4], [42])
