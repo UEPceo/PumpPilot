@@ -231,13 +231,6 @@ async def fetch_pumpswap_snapshot(
         raise PumpSwapQuoteError("pumpswap_base_mint_program_unknown")
     if base_vault.token_program != mint_a.owner:
         raise PumpSwapQuoteError("pumpswap_base_vault_token_program_mismatch")
-    try:
-        fee_epoch = await fetch_dual_rpc_epoch(
-            session, rpc_a=rpc_a, rpc_b=rpc_b,
-            bearer_a=bearer_a, bearer_b=bearer_b,
-        )
-    except PumpFeeEvidenceError as exc:
-        raise PumpSwapQuoteError(str(exc)) from None
     if mint_a.owner == TOKEN_PROGRAM_ID:
         if len(mint_a.data) != 82 or mint_a.data[45] != 1:
             raise PumpSwapQuoteError("pumpswap_spl_mint_layout_invalid")
@@ -263,6 +256,17 @@ async def fetch_pumpswap_snapshot(
     supply = int.from_bytes(mint_a.data[36:44], "little")
     if not 0 <= decimals <= 18 or supply <= 0:
         raise PumpSwapQuoteError("pumpswap_base_mint_supply_invalid")
+
+    # Only Token-2022 mints with an active transfer-fee extension need epoch data.
+    fee_epoch = 0
+    if transfer_cfg is not None:
+        try:
+            fee_epoch = await fetch_dual_rpc_epoch(
+                session, rpc_a=rpc_a, rpc_b=rpc_b,
+                bearer_a=bearer_a, bearer_b=bearer_b,
+            )
+        except PumpFeeEvidenceError as exc:
+            raise PumpSwapQuoteError(str(exc)) from None
 
     # Pool index zero is the canonical Pump migration pool and uses Pump's
     # dynamic FeeConfig tiers. Other pools use explicit GlobalConfig flat fees.
