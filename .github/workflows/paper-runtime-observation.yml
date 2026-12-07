@@ -121,6 +121,7 @@ jobs:
           PAPER_OBSERVATION_MINUTES: ${{ inputs.observation_minutes }}
         run: |
           set -euo pipefail
+          echo "OBSERVATION_STARTED_AT=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_ENV"
           ./engine/target/release/paper_runtime_daemon 2>&1 | tee paper-runtime.log
           echo "Bounded observation completed cleanly."
 
@@ -145,16 +146,30 @@ jobs:
               try:
                   async with pool.acquire() as conn:
                       account = UUID(os.environ["PAPER_ACCOUNT_ID"])
+                      started_at = os.environ["OBSERVATION_STARTED_AT"]
                       counts = {}
                       for table in ("paper_strategy_observations", "paper_decisions", "paper_fills", "paper_positions", "paper_edge_outcomes"):
                           counts[table] = await conn.fetchval(
-                              f"SELECT count(*) FROM {table} WHERE account_id=$1", account
-                          ) if table != "paper_fills" else await conn.fetchval(
+                              f"SELECT count(*) FROM {table} WHERE account_id=$1 AND created_at >= $2::timestamptz",
+                              account, started_at
+                          ) if table not in ("paper_fills", "paper_positions") else await conn.fetchval(
                               """SELECT count(*) FROM paper_fills f
                                  JOIN paper_positions p ON p.position_id=f.position_id
                                  WHERE p.account_id=$1""", account
+                          ) if table == "paper_fills" else await conn.fetchval(
+                              "SELECT count(*) FROM paper_positions WHERE account_id=$1", account
                           )
-                      print(json.dumps({"account_id": account, "counts": counts}, sort_keys=True))
+                      heartbeat = await conn.fetchval(
+                          "SELECT count(*) FROM paper_runtime_heartbeats WHERE account_id=$1 AND last_seen_at >= $2::timestamptz",
+                          account, started_at
+                      )
+                      print(json.dumps({"account_id": account, "started_at": started_at,
+                                        "new_observations": counts["paper_strategy_observations"],
+                                        "recent_runtime_heartbeats": heartbeat, "counts": counts}, sort_keys=True))
+                      if heartbeat < 1:
+                          raise SystemExit("runtime_observation_missing_fresh_heartbeat")
+                      if counts["paper_strategy_observations"] < 1:
+                          raise SystemExit("runtime_observation_produced_no_new_candidate_decisions")
                       if counts["paper_fills"] != 0 or counts["paper_positions"] != 0:
                           raise SystemExit("observer_only_workflow_must_not_create_fills_or_positions")
               finally:
