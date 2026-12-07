@@ -170,6 +170,32 @@ async def claim_next_pair(pool: asyncpg.Pool) -> tuple[str, str] | None:
                      WHERE d.observed_at >= now()-interval '24 hours'
                      GROUP BY d.mint,s.pair_address,d.action
                      UNION ALL
+                     -- Keep actively evaluated candidates' candle history fresh
+                     -- even after their last decoded swap ages out of the 15m
+                     -- event-discovery window. Require a recent market pair so
+                     -- stale or abandoned candidates do not trigger API traffic.
+                     SELECT q.mint,s.pair_address,
+                            CASE WHEN q.candidate_state='awaiting_evidence' THEN 1 ELSE 2 END,
+                            max(q.last_seen_at) AS relevance
+                     FROM paper_candidate_queue q
+                     JOIN LATERAL (
+                       SELECT pair_address FROM (
+                         SELECT s.pair_address,s.liquidity_usd,s.observed_at,
+                                row_number() OVER (PARTITION BY s.pair_address
+                                  ORDER BY s.observed_at DESC) AS rn
+                         FROM collector_market_snapshots s
+                         WHERE s.token_mint=q.mint AND s.target_is_base=TRUE
+                           AND s.price_usd>0 AND s.liquidity_usd>0
+                           AND s.observed_at>=now()-interval '30 minutes'
+                       ) latest
+                       WHERE rn=1
+                       ORDER BY liquidity_usd DESC NULLS LAST,observed_at DESC
+                       LIMIT 1
+                     ) s ON TRUE
+                     WHERE q.candidate_state IN ('awaiting_evidence','awaiting_engine_input')
+                       AND q.last_seen_at>=now()-interval '2 hours'
+                     GROUP BY q.mint,s.pair_address,q.candidate_state
+                     UNION ALL
                      -- Newly decoded launches/swaps are queued for market history
                      -- even before the strategy has emitted a paper decision.
                      SELECT e.mint,s.pair_address,
