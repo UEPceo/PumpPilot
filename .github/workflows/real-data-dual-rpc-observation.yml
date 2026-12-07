@@ -216,7 +216,7 @@ jobs:
           nohup bash -c 'set -o pipefail
           python -m collector.worker 2>&1 | tee collector-observation.log
           status=$?
-          printf "%s\\n" "$status" > collector-worker.exit
+          printf "%s\n" "$status" > collector-worker.exit
           exit "$status"' >/dev/null 2>&1 &
           echo "$!" > collector-worker.pid
           sleep 5
