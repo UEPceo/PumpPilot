@@ -417,7 +417,10 @@ impl PaperLedgerClient {
             "/internal/v1/market/{}/strategy-input-evidence?account_id={}",
             mint, account_id,
         );
-        self.send("GET", &path, b"")
+        // Evidence assembly spans several bounded database reads. Keep this
+        // read-only request isolated from the shorter execution/ledger timeout so
+        // transient database latency does not discard an otherwise valid candidate.
+        self.send_with_timeout("GET", &path, b"", Duration::from_secs(15))
     }
 
     /// Fetch the latest exact-notional Jupiter buy/sell quote pair through the
@@ -539,6 +542,12 @@ impl PaperLedgerClient {
     }
 
     fn send(&self, method: &str, path: &str, body: &[u8]) -> Result<String, PaperLedgerClientError> {
+        self.send_with_timeout(method, path, body, self.timeout)
+    }
+
+    fn send_with_timeout(
+        &self, method: &str, path: &str, body: &[u8], timeout: Duration,
+    ) -> Result<String, PaperLedgerClientError> {
         let allowed_path = path.starts_with("/internal/v1/paper/")
             || path.starts_with("/internal/v1/market/")
             || path.starts_with("/internal/v1/candidates/")
@@ -565,11 +574,11 @@ impl PaperLedgerClient {
         let address = (self.host.as_str(), self.port).to_socket_addrs()
             .map_err(|e| PaperLedgerClientError(format!("internal runtime DNS: {e}")))?
             .next().ok_or_else(|| PaperLedgerClientError("internal runtime host did not resolve".into()))?;
-        let mut stream = TcpStream::connect_timeout(&address, self.timeout)
+        let mut stream = TcpStream::connect_timeout(&address, timeout)
             .map_err(|e| PaperLedgerClientError(format!("internal runtime connect: {e}")))?;
-        stream.set_read_timeout(Some(self.timeout))
+        stream.set_read_timeout(Some(timeout))
             .map_err(|e| PaperLedgerClientError(format!("internal runtime read timeout: {e}")))?;
-        stream.set_write_timeout(Some(self.timeout))
+        stream.set_write_timeout(Some(timeout))
             .map_err(|e| PaperLedgerClientError(format!("internal runtime write timeout: {e}")))?;
         let header = format!(
             "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-PumpPilot-Timestamp: {}\r\nX-PumpPilot-Nonce: {}\r\nX-PumpPilot-Signature: {}\r\n\r\n",
@@ -579,8 +588,30 @@ impl PaperLedgerClient {
             .and_then(|_| stream.write_all(body))
             .map_err(|e| PaperLedgerClientError(format!("internal runtime write: {e}")))?;
         let mut response = Vec::new();
-        stream.take((MAX_RESPONSE_BYTES + 1) as u64).read_to_end(&mut response)
-            .map_err(|e| PaperLedgerClientError(format!("internal runtime read: {e}")))?;
+        let mut read_result = None;
+        for attempt in 0..=2 {
+            let mut limited = (&mut stream).take((MAX_RESPONSE_BYTES + 1) as u64);
+            match limited.read_to_end(&mut response) {
+                Ok(_) => { read_result = Some(Ok(())); break; }
+                Err(error) if attempt < 2 && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                ) => {
+                    // A read timeout does not invalidate the TCP stream. Retry the
+                    // same response read; never resend a potentially mutating request.
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => { read_result = Some(Err(error)); break; }
+            }
+        }
+        if let Some(Err(error)) = read_result {
+            return Err(PaperLedgerClientError(format!("internal runtime read: {error}")));
+        }
+        if read_result.is_none() {
+            return Err(PaperLedgerClientError("internal runtime read retry limit reached".into()));
+        }
         if response.len() > MAX_RESPONSE_BYTES {
             return Err(PaperLedgerClientError("internal runtime response too large".into()));
         }
