@@ -588,11 +588,12 @@ impl PaperLedgerClient {
             .and_then(|_| stream.write_all(body))
             .map_err(|e| PaperLedgerClientError(format!("internal runtime write: {e}")))?;
         let mut response = Vec::new();
-        let mut read_result = None;
+        let mut read_succeeded = false;
+        let mut last_read_error = None;
         for attempt in 0..=2 {
             let mut limited = (&mut stream).take((MAX_RESPONSE_BYTES + 1) as u64);
             match limited.read_to_end(&mut response) {
-                Ok(_) => { read_result = Some(Ok(())); break; }
+                Ok(_) => { read_succeeded = true; break; }
                 Err(error) if attempt < 2 && matches!(
                     error.kind(),
                     std::io::ErrorKind::Interrupted
@@ -601,16 +602,19 @@ impl PaperLedgerClient {
                 ) => {
                     // A read timeout does not invalidate the TCP stream. Retry the
                     // same response read; never resend a potentially mutating request.
+                    last_read_error = Some(error);
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                Err(error) => { read_result = Some(Err(error)); break; }
+                Err(error) => {
+                    return Err(PaperLedgerClientError(format!("internal runtime read: {error}")));
+                }
             }
         }
-        if let Some(Err(error)) = read_result {
-            return Err(PaperLedgerClientError(format!("internal runtime read: {error}")));
-        }
-        if read_result.is_none() {
-            return Err(PaperLedgerClientError("internal runtime read retry limit reached".into()));
+        if !read_succeeded {
+            let reason = last_read_error
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "transient read retry limit reached".into());
+            return Err(PaperLedgerClientError(format!("internal runtime read: {reason}")));
         }
         if response.len() > MAX_RESPONSE_BYTES {
             return Err(PaperLedgerClientError("internal runtime response too large".into()));
