@@ -44,6 +44,8 @@ COLLECTOR_RUN_SECONDS = int(os.getenv("COLLECTOR_RUN_SECONDS", "0"))
 SHUTDOWN_GRACE_SECONDS = float(os.getenv("COLLECTOR_SHUTDOWN_GRACE_SECONDS", "10"))
 PENDING_RETRY_BATCH_SIZE = int(os.getenv("COLLECTOR_PENDING_RETRY_BATCH_SIZE", "20"))
 PENDING_RETRY_INTERVAL_SECONDS = float(os.getenv("COLLECTOR_PENDING_RETRY_INTERVAL_SECONDS", "5"))
+PENDING_RETRY_QUEUE_HIGH_WATERMARK = float(os.getenv("COLLECTOR_PENDING_RETRY_QUEUE_HIGH_WATERMARK", "0.60"))
+PENDING_RETRY_QUEUE_LOW_WATERMARK = float(os.getenv("COLLECTOR_PENDING_RETRY_QUEUE_LOW_WATERMARK", "0.25"))
 PENDING_MAX_AGE_SECONDS = int(os.getenv("COLLECTOR_PENDING_MAX_AGE_SECONDS", "86400"))
 GET_TRANSACTION_MAX_ATTEMPTS = max(1, min(3, int(os.getenv("COLLECTOR_GET_TRANSACTION_MAX_ATTEMPTS", "2"))))
 RECONNECT_MAX_SECONDS = 30
@@ -890,17 +892,53 @@ async def process_pending_retry_batch(
     return sum(1 for result in results if result)
 
 
+def should_pause_pending_retries(
+    decode_queue: asyncio.Queue | None, paused: bool,
+    high_watermark: float, low_watermark: float,
+) -> bool:
+    """Yield retry/backfill capacity to fresh websocket work using queue hysteresis."""
+    if not 0 <= low_watermark < high_watermark <= 1:
+        raise ValueError("pending_retry_queue_watermarks_invalid")
+    if decode_queue is None or decode_queue.maxsize <= 0:
+        return False
+    occupancy = decode_queue.qsize() / decode_queue.maxsize
+    if paused:
+        return occupancy > low_watermark
+    return occupancy >= high_watermark
+
+
 async def reprocess_pending(
     pool: asyncpg.Pool, providers: dict[str, Provider],
     session: aiohttp.ClientSession, registry: dict,
-    semaphore: asyncio.Semaphore,
+    semaphore: asyncio.Semaphore, decode_queue: asyncio.Queue | None = None,
 ) -> None:
-    """Retry raw-first notifications in bounded concurrent batches."""
+    """Retry raw-first notifications in bounded batches without starving live intake."""
     if not 1 <= PENDING_RETRY_BATCH_SIZE <= 100 or PENDING_RETRY_INTERVAL_SECONDS <= 0:
         raise RuntimeError("collector pending retry batch/interval configuration is invalid")
     if not 60 <= PENDING_MAX_AGE_SECONDS <= 604800:
         raise RuntimeError("collector pending retry max age must be between 60 and 604800 seconds")
+    if not 0 <= PENDING_RETRY_QUEUE_LOW_WATERMARK < PENDING_RETRY_QUEUE_HIGH_WATERMARK <= 1:
+        raise RuntimeError("collector pending retry queue watermarks are invalid")
+    retry_paused = False
+    last_backpressure_log = 0.0
     while True:
+        if decode_queue is not None:
+            retry_paused = should_pause_pending_retries(
+                decode_queue, retry_paused,
+                PENDING_RETRY_QUEUE_HIGH_WATERMARK, PENDING_RETRY_QUEUE_LOW_WATERMARK,
+            )
+            if retry_paused:
+                now = asyncio.get_running_loop().time()
+                if now - last_backpressure_log >= 30:
+                    LOG.info(
+                        "pending_retry_yielded_to_live_queue queue_depth=%s queue_capacity=%s "
+                        "high_watermark=%.2f low_watermark=%.2f",
+                        decode_queue.qsize(), decode_queue.maxsize,
+                        PENDING_RETRY_QUEUE_HIGH_WATERMARK, PENDING_RETRY_QUEUE_LOW_WATERMARK,
+                    )
+                    last_backpressure_log = now
+                await asyncio.sleep(PENDING_RETRY_INTERVAL_SECONDS)
+                continue
         claimed = []
         try:
             async with pool.acquire() as conn:
@@ -1267,7 +1305,7 @@ async def main() -> None:
             for _ in range(MAX_HTTP_CONCURRENCY)
         )
         tasks.append(asyncio.create_task(
-            reprocess_pending(pool, provider_map, session, registry, semaphore)
+            reprocess_pending(pool, provider_map, session, registry, semaphore, decode_queue)
         ))
         tasks.append(asyncio.create_task(monitor_loop(pool)))
         tasks.append(asyncio.create_task(discovery_loop(pool)))
