@@ -32,6 +32,7 @@ jobs:
       PUMPPILOT_ORDER_MINT: ${{ inputs.mint }}
       PUMPPILOT_ORDER_AMOUNT_LAMPORTS: ${{ inputs.amount_lamports }}
       TURNKEY_SOLANA_PUBLIC_KEY: ${{ inputs.taker_public_key }}
+      PUMPPILOT_EXPECTED_LIVE_TAKER_PUBKEY: ${{ secrets.TURNKEY_SOLANA_PUBLIC_KEY }}
       SOLANA_PROVIDER_A_HTTP: ${{ secrets.SOLANA_PROVIDER_A_HTTP }}
       SOLANA_PROVIDER_A_BEARER_TOKEN: ${{ secrets.SOLANA_PROVIDER_A_BEARER_TOKEN }}
       SOLANA_PROVIDER_B_HTTP: https://api.mainnet-beta.solana.com
@@ -54,6 +55,7 @@ jobs:
           import os
           mint = os.environ["PUMPPILOT_ORDER_MINT"]
           taker = os.environ["TURNKEY_SOLANA_PUBLIC_KEY"]
+          expected_taker = os.environ.get("PUMPPILOT_EXPECTED_LIVE_TAKER_PUBKEY", "").strip()
           amount = os.environ["PUMPPILOT_ORDER_AMOUNT_LAMPORTS"]
           allowlist_raw = os.environ.get("PUMPPILOT_LIVE_ALLOWED_PROGRAM_IDS", "").strip()
           alphabet = set("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
@@ -61,6 +63,8 @@ jobs:
               raise SystemExit("mint_must_be_a_valid_solana_base58_public_key")
           if not 32 <= len(taker) <= 44 or not set(taker) <= alphabet:
               raise SystemExit("taker_must_be_a_valid_solana_base58_public_key")
+          if not expected_taker or taker != expected_taker:
+              raise SystemExit("taker_must_match_configured_turnkey_wallet")
           if not amount.isdigit() or not 1 <= int(amount) <= 1_000_000_000:
               raise SystemExit("amount_lamports_must_be_between_1_and_1_SOL")
           if not allowlist_raw:
