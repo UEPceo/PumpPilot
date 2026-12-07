@@ -267,6 +267,7 @@ class TokenLaunchTrackingTests(unittest.IsolatedAsyncioTestCase):
 
         class FakeConnection:
             async def execute(self, sql, *args):
+                self.sql = sql
                 self.args = args
 
         connection = FakeConnection()
@@ -281,13 +282,16 @@ class TokenLaunchTrackingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(connection.args[1])
         self.assertIsNone(connection.args[2])
         self.assertIsNone(connection.args[3])
-        self.assertEqual(connection.args[6], "helius")
+        self.assertEqual(connection.args[6], "partial")
+        self.assertEqual(connection.args[7], "helius")
+        self.assertIn("received_at is not a launch timestamp", connection.sql)
 
-    async def test_create_event_fills_creator_and_actual_launch_slot(self):
+    async def test_create_event_completes_metadata_only_with_actual_block_time(self):
         from datetime import datetime, timezone
 
         class FakeConnection:
             async def execute(self, sql, *args):
+                self.sql = sql
                 self.args = args
 
         connection = FakeConnection()
@@ -301,6 +305,26 @@ class TokenLaunchTrackingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(connection.args[1], "Creator")
         self.assertEqual(connection.args[2], 456)
         self.assertEqual(connection.args[3], observed_at)
+        self.assertEqual(connection.args[6], "complete")
+        self.assertEqual(connection.args[7], "helius")
+        self.assertIn("EXCLUDED.completeness='complete'", connection.sql)
+
+    async def test_create_event_without_block_time_remains_partial(self):
+        class FakeConnection:
+            async def execute(self, sql, *args):
+                self.args = args
+
+        connection = FakeConnection()
+        event = {
+            "relation": "created", "mint": "TradeMint", "actor_wallet": "Creator",
+            "program_id": "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
+            "decoder_version": "test",
+        }
+        await persist_token_launch_record(connection, "helius", 456, None, event)
+        self.assertEqual(connection.args[1], "Creator")
+        self.assertEqual(connection.args[2], 456)
+        self.assertIsNone(connection.args[3])
+        self.assertEqual(connection.args[6], "partial")
 
 
 class DecodeAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
