@@ -859,9 +859,10 @@ async def reprocess_pending(
         raise RuntimeError("collector pending retry max age must be between 60 and 604800 seconds")
     while True:
         claimed = []
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                rows = await conn.fetch(
+        try:
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    rows = await conn.fetch(
                     """WITH eligible AS (
                          SELECT r.id,
                                 row_number() OVER (
@@ -891,6 +892,7 @@ async def reprocess_pending(
                            )
                            AND r.received_at >= now() - ($4::int * interval '1 second')
                            AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
+                           AND NOT (r.id = ANY($5::bigint[]))
                            AND (
                              r.last_decode_attempt_at IS NULL
                              OR r.last_decode_attempt_at < now() - make_interval(
@@ -907,22 +909,36 @@ async def reprocess_pending(
                                 r.received_at DESC
                        LIMIT $1 FOR UPDATE OF r SKIP LOCKED""",
                     PENDING_RETRY_BATCH_SIZE, list(providers.keys()), DECODER_VERSION,
-                    PENDING_MAX_AGE_SECONDS,
+                    PENDING_MAX_AGE_SECONDS, list(_DECODE_QUEUE_ACTIVE_IDS),
                 )
-                for row in rows:
-                    await conn.execute(
-                        "UPDATE collector_raw_notifications SET last_decode_attempt_at=now() WHERE id=$1",
-                        row["id"],
-                    )
-                    claimed.append(dict(row))
-        if claimed:
-            completed = await process_pending_retry_batch(
-                pool, providers, session, registry, semaphore, claimed,
+                    for row in rows:
+                        raw_id = int(row["id"])
+                        # A notification can enter the in-memory queue while the
+                        # SELECT is in flight. Re-check before claiming it here.
+                        if raw_id in _DECODE_QUEUE_ACTIVE_IDS:
+                            continue
+                        _DECODE_QUEUE_ACTIVE_IDS.add(raw_id)
+                        claimed.append(dict(row))
+                        await conn.execute(
+                            "UPDATE collector_raw_notifications SET last_decode_attempt_at=now() WHERE id=$1",
+                            raw_id,
+                        )
+            if claimed:
+                completed = await process_pending_retry_batch(
+                    pool, providers, session, registry, semaphore, claimed,
+                )
+                LOG.info("pending retry batch claimed=%s completed=%s",
+                         len(claimed), completed)
+        finally:
+            _DECODE_QUEUE_ACTIVE_IDS.difference_update(
+                int(row["id"]) for row in claimed
             )
-            LOG.info("pending retry batch claimed=%s completed=%s",
-                     len(claimed), completed)
         await asyncio.sleep(PENDING_RETRY_INTERVAL_SECONDS)
 
+
+# Raw notification IDs stay registered while queued or being decoded/retried.
+# This prevents the DB retry loop from racing the in-memory queue for the same row.
+_DECODE_QUEUE_ACTIVE_IDS: set[int] = set()
 
 _DECODE_QUEUE_FULL_COUNTS: dict[str, int] = {}
 
@@ -936,8 +952,12 @@ def enqueue_persisted_notification(
     reprocess_pending. Blocking here would stop slotSubscribe processing and make a
     healthy websocket look stale while the decoder catches up.
     """
+    raw_id = int(notification[1])
+    if raw_id in _DECODE_QUEUE_ACTIVE_IDS:
+        return True
     try:
         decode_queue.put_nowait(notification)
+        _DECODE_QUEUE_ACTIVE_IDS.add(raw_id)
         return True
     except asyncio.QueueFull:
         count = _DECODE_QUEUE_FULL_COUNTS.get(provider_id, 0) + 1
@@ -1062,6 +1082,7 @@ async def decode_worker(
 ) -> None:
     while True:
         provider, raw_id, signature, slot, received_at = await queue.get()
+        _DECODE_QUEUE_ACTIVE_IDS.add(int(raw_id))
         try:
             async with semaphore:
                 await decode_and_persist(
@@ -1073,6 +1094,7 @@ async def decode_worker(
         except Exception:
             LOG.exception("decode worker failure signature=%s", signature[:10])
         finally:
+            _DECODE_QUEUE_ACTIVE_IDS.discard(int(raw_id))
             queue.task_done()
 
 

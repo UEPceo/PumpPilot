@@ -7,7 +7,7 @@ from collector.worker import (
     process_pending_retry_batch, drain_decode_queue, reprocess_pending,
     fetch_transactions_from_providers, decoded_event_fingerprint,
     persist_token_launch_record, mark_decode_attempt_started,
-    provider_disconnect_reason,
+    provider_disconnect_reason, enqueue_persisted_notification,
 )
 
 
@@ -126,6 +126,7 @@ class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
         _PROVIDER_RATE_STATES.clear()
         worker._SIGNATURE_HYDRATION_TASKS.clear()
         worker._SIGNATURE_HYDRATION_CACHE.clear()
+        worker._DECODE_QUEUE_ACTIVE_IDS.clear()
 
     async def test_retries_rate_limit_then_returns_transaction(self):
         provider = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
@@ -475,6 +476,8 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
             "beta": Provider("beta", "wss://beta.example/ws", "https://beta.example/rpc"),
         }
         pool = FakePool()
+        import collector.worker as worker
+        worker._DECODE_QUEUE_ACTIVE_IDS.add(42)
         with patch("collector.worker.asyncio.sleep", new=AsyncMock(side_effect=asyncio.CancelledError)):
             with self.assertRaises(asyncio.CancelledError):
                 await reprocess_pending(pool, providers, object(), {}, asyncio.Semaphore(1))
@@ -490,9 +493,30 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("r.received_at >= now() - ($4::int * interval '1 second')", pool.connection.query)
         self.assertIn("collector_decoded_event_sources", pool.connection.query)
         self.assertIn("cardinality($2::text[])", pool.connection.query)
+        self.assertIn("r.id = ANY($5::bigint[])", pool.connection.query)
         self.assertEqual(pool.connection.args[1], ["alpha", "beta"])
         self.assertEqual(pool.connection.args[2], DECODER_VERSION)
         self.assertEqual(pool.connection.args[3], 86400)
+        self.assertEqual(pool.connection.args[4], [42])
+        worker._DECODE_QUEUE_ACTIVE_IDS.clear()
+
+
+class DecodeQueueClaimDedupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_duplicate_raw_id_is_not_enqueued_twice(self):
+        import collector.worker as worker
+        worker._DECODE_QUEUE_ACTIVE_IDS.clear()
+        provider = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
+        queue = asyncio.Queue(maxsize=2)
+        notification = (provider, 501, "same-signature", 900, None)
+
+        self.assertTrue(enqueue_persisted_notification(queue, notification, "alpha"))
+        self.assertTrue(enqueue_persisted_notification(queue, notification, "alpha"))
+        self.assertEqual(queue.qsize(), 1)
+        self.assertIn(501, worker._DECODE_QUEUE_ACTIVE_IDS)
+
+        queue.get_nowait()
+        worker._DECODE_QUEUE_ACTIVE_IDS.discard(501)
+        queue.task_done()
 
 
 class DecodeQueueShutdownTests(unittest.IsolatedAsyncioTestCase):
