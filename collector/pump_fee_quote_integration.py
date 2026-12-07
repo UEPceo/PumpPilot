@@ -7,18 +7,19 @@ the exact schedule consumed by a quote assessment.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from dataclasses import asdict
 from typing import Any
 
 from .pump_account_decoders import (
     PUMP_FEES_PROGRAM_ID, PUMP_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, Token2022TransferFeeConfig,
-    calculate_transfer_fee,
+    calculate_transfer_fee, decode_pump_global_fees, decode_pump_fee_config,
+    decode_token2022_transfer_fee_config,
 )
 from .pump_fee_evidence import (
     DualRpcFeeEvidence, derive_pump_fee_account_addresses,
-    fetch_dual_rpc_epoch, fetch_dual_rpc_fee_evidence,
-    fetch_dual_rpc_mint_fee_evidence,
+    fetch_dual_rpc_account_batch, fetch_dual_rpc_epoch,
 )
 from .pumpfun_net_quote import (
     FeeScheduleEvidence, FeeTier, NetQuoteError, PumpFeeRates, TokenProgram,
@@ -46,35 +47,86 @@ def _require_evidence(value: DualRpcFeeEvidence | None, kind: str) -> DualRpcFee
     return value
 
 
+def _dual_rpc_evidence_from_batch(kind: str, address: str, pair, expected_owner: str, decoder):
+    account_a, account_b = pair
+    if account_a.owner != expected_owner or account_b.owner != expected_owner:
+        raise PumpFeeIntegrationError("fee_account_owner_mismatch")
+    if account_a.owner != account_b.owner or account_a.data != account_b.data:
+        raise PumpFeeIntegrationError("fee_account_provider_state_conflict")
+    digest = hashlib.sha256(account_a.owner.encode() + b"\\0" + account_a.data).hexdigest()
+    decoded = decoder(account_a.data, actual_owner=account_a.owner)
+    return DualRpcFeeEvidence(
+        kind, address, account_a.slot, account_b.slot,
+        min(account_a.slot, account_b.slot), digest, decoded,
+    )
+
+
+def _mint_evidence_from_batch(address: str, pair):
+    account_a, account_b = pair
+    if account_a.owner != account_b.owner or account_a.data != account_b.data:
+        raise PumpFeeIntegrationError("mint_provider_state_conflict")
+    raw, owner = account_a.data, account_a.owner
+    if owner == SPL_TOKEN_PROGRAM_ID:
+        if len(raw) != 82 or raw[45] != 1:
+            raise PumpFeeIntegrationError("spl_mint_layout_invalid")
+        decoded = {
+            "supply_raw": int.from_bytes(raw[36:44], "little"),
+            "decimals": raw[44],
+            "initialized": True,
+            "account_data_len": len(raw),
+        }
+        kind = "spl_token_mint"
+    elif owner == TOKEN_2022_PROGRAM_ID:
+        if len(raw) < 82 or raw[45] != 1 or raw[44] > 18:
+            raise PumpFeeIntegrationError("token_2022_mint_base_layout_invalid")
+        if len(raw) == 82:
+            decoded = None
+        else:
+            try:
+                decoded = decode_token2022_transfer_fee_config(raw, actual_owner=owner)
+            except Exception as exc:
+                if "extension_missing" not in str(exc):
+                    raise PumpFeeIntegrationError("token_2022_transfer_fee_config_invalid") from None
+                decoded = None
+        kind = "token_2022_mint"
+    else:
+        raise PumpFeeIntegrationError("mint_token_program_unknown")
+    digest = hashlib.sha256(owner.encode() + b"\\0" + raw).hexdigest()
+    evidence = DualRpcFeeEvidence(
+        kind, address, account_a.slot, account_b.slot,
+        min(account_a.slot, account_b.slot), digest, decoded,
+    )
+    return owner, evidence
+
+
 async def fetch_bonding_curve_fee_schedule(session, *, curve_state: Any):
-    """Fetch fee, mint-program and epoch evidence from the configured independent RPCs."""
+    """Fetch Pump fee and mint evidence in one coherent dual-RPC account batch."""
     import os
     rpc_a = os.getenv("SOLANA_PROVIDER_A_HTTP", "").strip()
     rpc_b = os.getenv("SOLANA_PROVIDER_B_HTTP", "").strip()
     bearer_a = os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip()
     bearer_b = os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip()
     addresses = derive_pump_fee_account_addresses(curve_state.mint)
-    global_ev, config_ev, mint_result = await asyncio.gather(
-        fetch_dual_rpc_fee_evidence(
-            session, kind="pump_global", address=addresses["global"],
-            rpc_a=rpc_a, rpc_b=rpc_b, bearer_a=bearer_a, bearer_b=bearer_b,
-        ),
-        fetch_dual_rpc_fee_evidence(
-            session, kind="pump_fee_config", address=addresses["fee_config"],
-            rpc_a=rpc_a, rpc_b=rpc_b, bearer_a=bearer_a, bearer_b=bearer_b,
-        ),
-        fetch_dual_rpc_mint_fee_evidence(
-            session, mint=curve_state.mint, rpc_a=rpc_a, rpc_b=rpc_b,
-            bearer_a=bearer_a, bearer_b=bearer_b,
-        ),
+    account_pairs = await fetch_dual_rpc_account_batch(
+        session, addresses=[addresses["global"], addresses["fee_config"], addresses["mint"]],
+        rpc_a=rpc_a, rpc_b=rpc_b, bearer_a=bearer_a, bearer_b=bearer_b,
+        min_context_slot=curve_state.slot, max_slot_gap=2,
     )
-    mint_owner, token_evidence = mint_result
-    epoch = None
-    if token_evidence is not None:
-        epoch = await fetch_dual_rpc_epoch(
-            session, rpc_a=rpc_a, rpc_b=rpc_b,
-            bearer_a=bearer_a, bearer_b=bearer_b,
-        )
+    global_ev = _dual_rpc_evidence_from_batch(
+        "pump_global", addresses["global"], account_pairs[addresses["global"]],
+        PUMP_PROGRAM_ID, decode_pump_global_fees,
+    )
+    config_ev = _dual_rpc_evidence_from_batch(
+        "pump_fee_config", addresses["fee_config"], account_pairs[addresses["fee_config"]],
+        PUMP_FEES_PROGRAM_ID, decode_pump_fee_config,
+    )
+    mint_owner, token_evidence = _mint_evidence_from_batch(
+        addresses["mint"], account_pairs[addresses["mint"]],
+    )
+    epoch = await fetch_dual_rpc_epoch(
+        session, rpc_a=rpc_a, rpc_b=rpc_b,
+        bearer_a=bearer_a, bearer_b=bearer_b,
+    )
     return build_bonding_curve_fee_schedule_for_state(
         curve_state=curve_state, global_evidence=global_ev,
         fee_config_evidence=config_ev, mint_owner=mint_owner,
