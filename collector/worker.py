@@ -1027,43 +1027,55 @@ async def observe_token_risk_for_mint(pool, session, providers: list[Provider], 
             "holder_status": holders.get("status", "partial")}
 
 
+TOKEN_RISK_CANDIDATE_SQL = """WITH authority AS (
+    SELECT mint,COUNT(DISTINCT provider_id) AS provider_count,
+           MAX(observed_at) AS latest_at
+    FROM collector_mint_authority_observations
+    GROUP BY mint
+), holders AS (
+    SELECT mint,COUNT(DISTINCT provider_id) AS provider_count,
+           MAX(observed_at) AS latest_at
+    FROM collector_holder_sample_observations
+    GROUP BY mint
+), recent_sources AS (
+    SELECT mint,2 AS priority,MAX(COALESCE(observed_at,received_at)) AS last_seen
+    FROM collector_decoded_events
+    WHERE received_at >= now()-interval '2 hours'
+      AND mint <> ALL($2::text[])
+    GROUP BY mint
+    UNION ALL
+    SELECT mint,1 AS priority,last_seen_at AS last_seen
+    FROM paper_candidate_queue
+    WHERE last_seen_at >= now()-interval '2 hours'
+      AND candidate_state IN ('awaiting_evidence','awaiting_engine_input')
+      AND mint <> ALL($2::text[])
+), recent AS (
+    SELECT mint,MIN(priority) AS priority,MAX(last_seen) AS last_seen
+    FROM recent_sources
+    GROUP BY mint
+)
+SELECT r.mint
+FROM recent r
+LEFT JOIN authority a ON a.mint=r.mint
+LEFT JOIN holders h ON h.mint=r.mint
+WHERE (
+    COALESCE(a.provider_count,0)<2
+    OR a.latest_at < now()-interval '90 seconds'
+    OR COALESCE(h.provider_count,0)<2
+    OR h.latest_at < now()-interval '90 seconds'
+)
+ORDER BY r.priority ASC,md5(r.mint || date_trunc('minute',now())::text)
+LIMIT $1"""
+
+
 async def token_risk_observer_loop(pool, session, providers: list[Provider]) -> None:
-    """Backfill and refresh token-control evidence for active launches, not only new creates."""
+    """Prioritize active strategy candidates, then backfill other recently traded mints."""
     semaphore = asyncio.Semaphore(2)
     while True:
         try:
             async with pool.acquire() as conn:
                 rows = await conn.fetch(
-                    """WITH authority AS (
-                         SELECT mint,COUNT(DISTINCT provider_id) AS provider_count,
-                                MAX(observed_at) AS latest_at
-                         FROM collector_mint_authority_observations
-                         GROUP BY mint
-                       ), holders AS (
-                         SELECT mint,COUNT(DISTINCT provider_id) AS provider_count,
-                                MAX(observed_at) AS latest_at
-                         FROM collector_holder_sample_observations
-                         GROUP BY mint
-                       )
-                       , recent AS (
-                         SELECT mint,MAX(COALESCE(observed_at,received_at)) AS last_seen
-                         FROM collector_decoded_events
-                         WHERE received_at >= now()-interval '2 hours'
-                           AND mint <> ALL($2::text[])
-                         GROUP BY mint
-                       )
-                       SELECT r.mint
-                       FROM recent r
-                       LEFT JOIN authority a ON a.mint=r.mint
-                       LEFT JOIN holders h ON h.mint=r.mint
-                       WHERE (
-                         COALESCE(a.provider_count,0)<2
-                         OR a.latest_at < now()-interval '90 seconds'
-                         OR COALESCE(h.provider_count,0)<2
-                         OR h.latest_at < now()-interval '90 seconds'
-                       )
-                       ORDER BY md5(r.mint || date_trunc('minute',now())::text)
-                       LIMIT $1""",
+                    TOKEN_RISK_CANDIDATE_SQL,
                     TOKEN_RISK_BATCH_SIZE, list(QUOTE_MINTS),
                 )
             async def refresh(mint: str) -> None:
