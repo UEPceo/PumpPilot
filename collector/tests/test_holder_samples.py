@@ -3,8 +3,12 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from collector.holder_samples import (HolderSampleError, _b58decode, _b58encode, _safe_failure_reason as holder_failure_reason,
-                                       observe_holder_sample_with_quorum, parse_token_account)
+from collector.holder_samples import (
+    HolderSampleError, _HOLDER_PROVIDER_FORBIDDEN_FAILURES,
+    _HOLDER_PROVIDER_FORBIDDEN_UNTIL, _b58decode, _b58encode, _rpc,
+    _safe_failure_reason as holder_failure_reason,
+    observe_holder_sample_with_quorum, parse_token_account,
+)
 from collector.mint_authorities import TOKEN_PROGRAM, TOKEN_2022_PROGRAM, _safe_failure_reason as mint_failure_reason
 
 
@@ -60,6 +64,57 @@ class HolderSampleQuorumDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         HttpFailure.status = 403
         self.assertEqual(holder_failure_reason(HttpFailure("sensitive response text")), "http_403")
         self.assertEqual(holder_failure_reason(TimeoutError()), "TimeoutError")
+
+    async def test_http_403_enters_provider_cooldown_without_repeating_request(self):
+        class Response:
+            status = 403
+            headers = {}
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): return False
+        class Session:
+            def __init__(self): self.calls = 0
+            def post(self, *args, **kwargs):
+                self.calls += 1
+                return Response()
+        provider = SimpleNamespace(
+            provider_id="chainstack", http_url="https://rpc.example", bearer_token="",
+        )
+        session = Session()
+        _HOLDER_PROVIDER_FORBIDDEN_UNTIL.clear()
+        _HOLDER_PROVIDER_FORBIDDEN_FAILURES.clear()
+        with patch("collector.holder_samples.time.monotonic", return_value=1000), patch(
+            "collector.holder_samples.wait_for_provider_slot", new=AsyncMock()
+        ):
+            with self.assertRaisesRegex(HolderSampleError, "holder_provider_http_403"):
+                await _rpc(session, provider, "getTokenLargestAccounts", ["mint", {"commitment": "confirmed"}])
+            with self.assertRaisesRegex(HolderSampleError, "holder_provider_http_403_cooldown"):
+                await _rpc(session, provider, "getTokenLargestAccounts", ["mint", {"commitment": "confirmed"}])
+        self.assertEqual(session.calls, 1)
+        self.assertEqual(_HOLDER_PROVIDER_FORBIDDEN_FAILURES["chainstack"], 1)
+        self.assertEqual(_HOLDER_PROVIDER_FORBIDDEN_UNTIL["chainstack"], 1900)
+
+    async def test_holder_provider_cooldown_expires_and_success_resets_failure_count(self):
+        class Response:
+            status = 200
+            headers = {}
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): return False
+            async def json(self, content_type=None):
+                return {"result": {"context": {"slot": 100}, "value": []}}
+        class Session:
+            def post(self, *args, **kwargs): return Response()
+        provider = SimpleNamespace(
+            provider_id="publicnode", http_url="https://rpc.example", bearer_token="",
+        )
+        _HOLDER_PROVIDER_FORBIDDEN_UNTIL["publicnode"] = 1500
+        _HOLDER_PROVIDER_FORBIDDEN_FAILURES["publicnode"] = 2
+        with patch("collector.holder_samples.time.monotonic", return_value=1600), patch(
+            "collector.holder_samples.wait_for_provider_slot", new=AsyncMock()
+        ):
+            result = await _rpc(Session(), provider, "getTokenLargestAccounts", ["mint", {"commitment": "confirmed"}])
+        self.assertEqual(result["context"]["slot"], 100)
+        self.assertNotIn("publicnode", _HOLDER_PROVIDER_FORBIDDEN_UNTIL)
+        self.assertNotIn("publicnode", _HOLDER_PROVIDER_FORBIDDEN_FAILURES)
 
     async def test_partial_quorum_reports_safe_provider_failure_reasons(self):
         providers = [SimpleNamespace(provider_id="chainstack"), SimpleNamespace(provider_id="publicnode")]
