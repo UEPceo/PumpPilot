@@ -82,6 +82,21 @@ def provider_disconnect_reason(exc: Exception) -> str:
     return type(exc).__name__
 
 
+def provider_reconnect_delay(
+    exc: Exception, provider_id: str, fallback_delay: float,
+) -> float:
+    """Honor provider Retry-After on WebSocket handshake throttling."""
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if status is None:
+        status = getattr(response, "status", None)
+    if status != 429:
+        return fallback_delay
+    headers = getattr(response, "headers", None)
+    retry_after = headers.get("Retry-After") if headers is not None else None
+    return _record_provider_rate_limit(provider_id, retry_after)
+
+
 def load_providers() -> list[Provider]:
     providers = []
     for suffix in ("A", "B"):
@@ -1158,6 +1173,7 @@ async def consume_provider(
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            delay = provider_reconnect_delay(exc, provider.provider_id, delay)
             reason = provider_disconnect_reason(exc)
             LOG.warning("provider disconnected id=%s host=%s reason=%s retry_in=%ss",
                         provider.provider_id, provider.label, reason, delay)

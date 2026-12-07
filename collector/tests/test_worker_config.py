@@ -7,7 +7,7 @@ from collector.worker import (
     process_pending_retry_batch, drain_decode_queue, reprocess_pending,
     fetch_transactions_from_providers, decoded_event_fingerprint,
     persist_token_launch_record, mark_decode_attempt_started,
-    provider_disconnect_reason, enqueue_persisted_notification,
+    provider_disconnect_reason, provider_reconnect_delay, enqueue_persisted_notification,
     classify_notification_before_hydration, should_pause_pending_retries,
 )
 
@@ -45,6 +45,38 @@ class FakeSession:
 
 
 class ProviderDisconnectDiagnosticsTests(unittest.TestCase):
+    def test_websocket_429_honors_retry_after_header(self):
+        from unittest.mock import patch
+        class Response:
+            status_code = 429
+            headers = {"Retry-After": "120"}
+        class HandshakeError(Exception):
+            response = Response()
+        with patch("collector.worker._record_provider_rate_limit", return_value=120) as record:
+            delay = provider_reconnect_delay(HandshakeError(), "helius", 1)
+        self.assertEqual(delay, 120)
+        record.assert_called_once_with("helius", "120")
+
+    def test_non_429_disconnect_keeps_exponential_fallback(self):
+        class Response:
+            status_code = 503
+            headers = {"Retry-After": "120"}
+        class HandshakeError(Exception):
+            response = Response()
+        self.assertEqual(provider_reconnect_delay(HandshakeError(), "helius", 8), 8)
+
+    def test_429_without_retry_after_uses_shared_provider_cooldown(self):
+        from unittest.mock import patch
+        class Response:
+            status_code = 429
+            headers = {}
+        class HandshakeError(Exception):
+            response = Response()
+        with patch("collector.worker._record_provider_rate_limit", return_value=60) as record:
+            delay = provider_reconnect_delay(HandshakeError(), "helius", 1)
+        self.assertEqual(delay, 60)
+        record.assert_called_once_with("helius", None)
+
     def test_includes_http_status_without_exposing_response_headers(self):
         class Response:
             status_code = 401
