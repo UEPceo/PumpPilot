@@ -43,6 +43,7 @@ class DualRpcWorkflowTimestampTests(unittest.TestCase):
         self.assertIn('OHLCV_PAIR_REFRESH_SECONDS: "90"', self.workflow)
         self.assertIn('TOKEN_RISK_REFRESH_SECONDS: "30"', self.workflow)
         self.assertIn('TOKEN_RISK_BATCH_SIZE: "1"', self.workflow)
+        self.assertIn('COLLECTOR_PENDING_MAX_AGE_SECONDS: "900"', self.workflow)
         self.assertIn('PAPER_RECONCILE_INTERVAL_SECONDS: "30"', self.workflow)
 
     def test_strategy_observer_verification_binds_aware_datetime(self):
