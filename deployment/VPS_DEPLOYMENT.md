@@ -39,6 +39,8 @@ For the primary Mainnet read-only endpoint, the repository is configured for Cha
 
 The Developer plan currently advertises 3M request units/month, 25 requests/second and WebSocket support. This is a bounded free tier, not an unlimited production SLA. PumpPilot applies conservative HTTP pacing and caches complete dual-provider transaction hydration; monitor actual usage in the Chainstack console. Do not treat free shared RPC capacity as a guarantee of uninterrupted trading.
 
+The collector Compose defaults are deliberately conservative: two HTTP workers, a 200-item in-memory decode queue, durable retry batches of two every 15 seconds, a 15-minute retry age, and a 60%/25% queue high/low watermark. Durable retries pause while fresh websocket work is backlogged. Token-risk sampling is limited to one mint per refresh cycle. Shutdown allows up to 180 seconds to drain queued work. These values preserve RPC headroom; do not increase concurrency or shorten provider pacing until observed request-unit and 429 telemetry justifies it. Raw notifications remain persisted even when they are not hydrated immediately.
+
 ## Start
 
 ```bash
