@@ -105,6 +105,9 @@ async def fetch_bonding_curve_fee_schedule(session, *, curve_state: Any):
     rpc_b = os.getenv("SOLANA_PROVIDER_B_HTTP", "").strip()
     bearer_a = os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip()
     bearer_b = os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip()
+    if (isinstance(curve_state.slot, bool) or not isinstance(curve_state.slot, int)
+            or curve_state.slot <= 0):
+        raise PumpFeeIntegrationError("pump_curve_slot_invalid")
     addresses = derive_pump_fee_account_addresses(curve_state.mint)
     account_pairs = await fetch_dual_rpc_account_batch(
         session, addresses=[addresses["global"], addresses["fee_config"], addresses["mint"]],
