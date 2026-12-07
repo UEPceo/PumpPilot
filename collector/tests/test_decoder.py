@@ -63,6 +63,48 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(events[0]["actor_wallet"], b58encode(creator_bytes))
         self.assertNotEqual(events[0]["actor_wallet"], keys[7])
 
+    def test_pumpswap_create_pool_uses_coin_creator_argument(self):
+        program = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+        definition = next(v for v in self.registry.values()
+                          if v["program_id"] == program and v["name"] == "create_pool")
+        keys = [f"key-{i}" for i in range(len(definition["accounts"]))]
+        keys[2] = "pool-creator"
+        keys[3] = "TokenMintpump"
+        keys[4] = "So11111111111111111111111111111111111111112"
+        coin_creator_bytes = bytes(range(1, 33))
+        args = (
+            (7).to_bytes(2, "little")
+            + (1000).to_bytes(8, "little")
+            + (2000).to_bytes(8, "little")
+            + coin_creator_bytes
+            + b"\\x00"
+        )
+        instruction_data = bytes(definition["discriminator"]) + args
+        ix = {"programId": program, "accounts": keys, "data": b58encode(instruction_data)}
+        tx = {"result": {"transaction": {"message": {"accountKeys": keys, "instructions": [ix]}},
+                         "meta": {"err": None, "innerInstructions": []}, "slot": 123}}
+        events = decode_transaction(tx, self.registry)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["instruction_name"], "create_pool")
+        self.assertEqual(events[0]["relation"], "created")
+        self.assertEqual(events[0]["actor_wallet"], "pool-creator")
+        self.assertEqual(events[0]["mint"], "TokenMintpump")
+        self.assertEqual(events[0]["quote_mint"], keys[4])
+        self.assertEqual(events[0]["account_map"]["coin_creator_argument"], b58encode(coin_creator_bytes))
+
+    def test_pumpswap_create_pool_rejects_truncated_coin_creator(self):
+        program = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+        definition = next(v for v in self.registry.values()
+                          if v["program_id"] == program and v["name"] == "create_pool")
+        keys = [f"key-{i}" for i in range(len(definition["accounts"]))]
+        keys[3] = "TokenMintpump"
+        keys[4] = "So11111111111111111111111111111111111111112"
+        truncated = bytes(definition["discriminator"]) + (1).to_bytes(2, "little") + bytes(8) + bytes(8) + bytes(31) + b"\\x00"
+        ix = {"programId": program, "accounts": keys, "data": b58encode(truncated)}
+        tx = {"result": {"transaction": {"message": {"accountKeys": keys, "instructions": [ix]}},
+                         "meta": {"err": None, "innerInstructions": []}}}
+        self.assertEqual(decode_transaction(tx, self.registry), [])
+
     def test_create_v2_uses_creator_argument_and_decodes_current_instruction(self):
         program = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
         definition = next(v for v in self.registry.values()
