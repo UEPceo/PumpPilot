@@ -33,6 +33,10 @@ due AS MATERIALIZED (
     WHERE l.completeness = 'complete'
       AND l.created_at IS NOT NULL
       AND l.created_at + make_interval(secs => o.delay_seconds) <= now()
+      AND NOT EXISTS (
+          SELECT 1 FROM launch_checkpoints k
+          WHERE k.mint = l.mint AND k.checkpoint_name = o.checkpoint_name
+      )
     ORDER BY l.created_at, o.delay_seconds
     LIMIT $1
 ),
