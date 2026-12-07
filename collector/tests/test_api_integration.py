@@ -568,7 +568,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.pool, "integration-provider-b", signature, 500, now, now, event, transaction
         )
         self.assertTrue(first)
-        self.assertFalse(second)
+        self.assertTrue(second)  # Existing canonical rows are refreshed idempotently on replay.
         async with self.pool.acquire() as conn:
             canonical_count = await conn.fetchval(
                 "SELECT COUNT(*) FROM collector_decoded_events WHERE signature=$1", signature
