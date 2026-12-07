@@ -547,6 +547,14 @@ class NotificationPreHydrationFilterTests(unittest.TestCase):
             self.notification({"err": None}), self.PROGRAM,
         ))
 
+    def test_truncated_or_near_limit_logs_fail_open_to_full_hydration(self):
+        self.assertIsNone(classify_notification_before_hydration(
+            self.notification({"err": None, "logs": ["Log truncated"]}), self.PROGRAM,
+        ))
+        self.assertIsNone(classify_notification_before_hydration(
+            self.notification({"err": None, "logs": ["x" * 9000]}), self.PROGRAM,
+        ))
+
 
 class DecodeQueueClaimDedupTests(unittest.IsolatedAsyncioTestCase):
     async def test_duplicate_raw_id_is_not_enqueued_twice(self):
