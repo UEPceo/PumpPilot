@@ -6,6 +6,22 @@ COMPOSE = Path(__file__).resolve().parents[2] / "deployment" / "docker-compose.y
 
 
 class CollectorComposeBackpressureTests(unittest.TestCase):
+    def test_standalone_collector_compose_and_env_example_use_safe_limits(self):
+        root = Path(__file__).resolve().parents[2]
+        compose = (root / "docker-compose.collector.yml").read_text(encoding="utf-8")
+        env = (root / ".env.collector.example").read_text(encoding="utf-8")
+        for setting in (
+            "COLLECTOR_MAX_HTTP_CONCURRENCY: ${COLLECTOR_MAX_HTTP_CONCURRENCY:-2}",
+            "COLLECTOR_MAX_PENDING_DECODE: ${COLLECTOR_MAX_PENDING_DECODE:-200}",
+            "COLLECTOR_PENDING_RETRY_BATCH_SIZE: ${COLLECTOR_PENDING_RETRY_BATCH_SIZE:-2}",
+            "COLLECTOR_PENDING_MAX_AGE_SECONDS: ${COLLECTOR_PENDING_MAX_AGE_SECONDS:-900}",
+        ):
+            with self.subTest(setting=setting):
+                self.assertIn(setting, compose)
+        self.assertIn("COLLECTOR_MAX_HTTP_CONCURRENCY=2", env)
+        self.assertIn("COLLECTOR_MAX_PENDING_DECODE=200", env)
+        self.assertIn("COLLECTOR_PENDING_RETRY_BATCH_SIZE=2", env)
+
     def test_vps_collector_uses_bounded_quota_conscious_defaults(self):
         compose = COMPOSE.read_text(encoding="utf-8")
         start = compose.index("  collector:\n")
