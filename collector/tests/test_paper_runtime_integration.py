@@ -194,6 +194,33 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         claimed = await claim_next_pair(self.pool)
         self.assertEqual(claimed, (mint, pair))
 
+    async def test_gecko_refreshes_active_candidate_after_last_swap_ages_out(self):
+        mint = b58encode(bytes([6] * 32))
+        pair = "ActiveCandidatePool111"
+        now = datetime.now(timezone.utc)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO paper_candidate_queue
+                   (mint,last_seen_at,candidate_state,preselection_score,
+                    missing_evidence,readiness_evidence,updated_at)
+                   VALUES($1,$2,'awaiting_evidence',75,
+                          '["ohlcv_history"]'::jsonb,'{}'::jsonb,$3)
+                   ON CONFLICT(mint) DO UPDATE SET
+                     last_seen_at=EXCLUDED.last_seen_at,
+                     candidate_state=EXCLUDED.candidate_state,
+                     updated_at=EXCLUDED.updated_at""",
+                mint, now - __import__("datetime").timedelta(minutes=45), now,
+            )
+            await conn.execute(
+                """INSERT INTO collector_market_snapshots
+                   (token_mint,pair_address,target_is_base,price_usd,liquidity_usd,
+                    observed_at,raw_payload)
+                   VALUES($1,$2,TRUE,0.00002,18000,$3,'{}'::jsonb)""",
+                mint, pair, now,
+            )
+        claimed = await claim_next_pair(self.pool)
+        self.assertEqual(claimed, (mint, pair))
+
     async def test_internal_ohlcv_endpoint_requires_hmac_and_returns_only_closed_contiguous_candles(self):
         mint = b58encode(bytes([2] * 32))
         pair = "GeckoTerminalPair111"
