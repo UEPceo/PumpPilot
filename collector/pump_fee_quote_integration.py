@@ -123,10 +123,12 @@ async def fetch_bonding_curve_fee_schedule(session, *, curve_state: Any):
     mint_owner, token_evidence = _mint_evidence_from_batch(
         addresses["mint"], account_pairs[addresses["mint"]],
     )
-    epoch = await fetch_dual_rpc_epoch(
-        session, rpc_a=rpc_a, rpc_b=rpc_b,
-        bearer_a=bearer_a, bearer_b=bearer_b,
-    )
+    epoch = None
+    if mint_owner == TOKEN_2022_PROGRAM_ID:
+        epoch = await fetch_dual_rpc_epoch(
+            session, rpc_a=rpc_a, rpc_b=rpc_b,
+            bearer_a=bearer_a, bearer_b=bearer_b,
+        )
     return build_bonding_curve_fee_schedule_for_state(
         curve_state=curve_state, global_evidence=global_ev,
         fee_config_evidence=config_ev, mint_owner=mint_owner,
