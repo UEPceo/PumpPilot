@@ -24,7 +24,7 @@ def ev(kind, owner, decoded, slot=100, digest="a" * 64):
     return DualRpcFeeEvidence(kind, "address-" + kind, slot, slot, slot, digest, decoded)
 
 
-class PumpFeeQuoteIntegrationTests(unittest.TestCase):
+class PumpFeeQuoteIntegrationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.global_ev = ev("pump_global", PUMP_PROGRAM_ID,
                             PumpGlobalFees(100, 50, 25, True, 1))
