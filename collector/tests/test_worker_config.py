@@ -476,6 +476,8 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
             "beta": Provider("beta", "wss://beta.example/ws", "https://beta.example/rpc"),
         }
         pool = FakePool()
+        import collector.worker as worker
+        worker._DECODE_QUEUE_ACTIVE_IDS.add(42)
         with patch("collector.worker.asyncio.sleep", new=AsyncMock(side_effect=asyncio.CancelledError)):
             with self.assertRaises(asyncio.CancelledError):
                 await reprocess_pending(pool, providers, object(), {}, asyncio.Semaphore(1))
@@ -496,6 +498,8 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pool.connection.args[4], [])
         self.assertEqual(pool.connection.args[2], DECODER_VERSION)
         self.assertEqual(pool.connection.args[3], 86400)
+        self.assertEqual(pool.connection.args[4], [42])
+        worker._DECODE_QUEUE_ACTIVE_IDS.clear()
 
 
 class DecodeQueueClaimDedupTests(unittest.IsolatedAsyncioTestCase):
