@@ -27,7 +27,7 @@ from .pump_account_decoders import (
     decode_token2022_transfer_fee_config,
 )
 from .pump_fee_evidence import (
-    PumpFeeEvidenceError, _rpc_account, _validate_rpc_pair, fetch_dual_rpc_epoch,
+    PumpFeeEvidenceError, _validate_rpc_pair, fetch_dual_rpc_account_batch, fetch_dual_rpc_epoch,
 )
 from .pumpfun_net_quote import (
     FeeTier, PumpFeeRates, pump_swap_fee_rates,
@@ -113,19 +113,6 @@ def _digest(owner: str, data: bytes) -> str:
     return hashlib.sha256(owner.encode() + b"\\0" + data).hexdigest()
 
 
-async def _dual_account(session: aiohttp.ClientSession, address: str, rpc_a: str,
-                        rpc_b: str, bearer_a: str, bearer_b: str):
-    a, b = await asyncio.gather(
-        _rpc_account(session, rpc_a, bearer_a, address),
-        _rpc_account(session, rpc_b, bearer_b, address),
-    )
-    if a.owner != b.owner or a.data != b.data:
-        raise PumpSwapQuoteError("pumpswap_provider_account_conflict")
-    if abs(a.slot - b.slot) > 2:
-        raise PumpSwapQuoteError("pumpswap_provider_slot_gap")
-    return a, b
-
-
 def derive_pump_pool_authority(mint: str) -> str:
     """Derive Pump's migration pool-authority PDA from the canonical Pump IDL."""
     from solders.pubkey import Pubkey
@@ -171,14 +158,14 @@ async def fetch_pumpswap_snapshot(
         PUMP_FEES_PROGRAM_ID,
     )
     addresses = (pool_address, global_address, fee_address, mint)
-    pairs = await asyncio.gather(*(
-        _dual_account(session, address, rpc_a, rpc_b, bearer_a, bearer_b)
-        for address in addresses
-    ))
-    pool_a, pool_b = pairs[0]
-    global_a, global_b = pairs[1]
-    fee_a, fee_b = pairs[2]
-    mint_a, mint_b = pairs[3]
+    account_pairs = await fetch_dual_rpc_account_batch(
+        session, addresses=list(addresses), rpc_a=rpc_a, rpc_b=rpc_b,
+        bearer_a=bearer_a, bearer_b=bearer_b, max_slot_gap=max_slot_age,
+    )
+    pool_a, pool_b = account_pairs[pool_address]
+    global_a, global_b = account_pairs[global_address]
+    fee_a, fee_b = account_pairs[fee_address]
+    mint_a, mint_b = account_pairs[mint]
     if pool_a.owner != PUMPSWAP_PROGRAM_ID:
         raise PumpSwapQuoteError("pumpswap_pool_owner_mismatch")
     pool = decode_pumpswap_pool(
@@ -201,20 +188,20 @@ async def fetch_pumpswap_snapshot(
     global_cfg = decode_pumpswap_global_config(global_a.data, actual_owner=global_a.owner)
     if global_cfg.disable_flags & (1 << 3) or global_cfg.disable_flags & (1 << 4):
         raise PumpSwapQuoteError("pumpswap_trading_disabled")
-    # The current quote model does not yet allocate the protocol buyback slice
-    # to its dedicated recipient. Never silently omit a non-zero component.
-    if global_cfg.buyback_basis_points:
-        raise PumpSwapQuoteError("pumpswap_buyback_fee_not_supported")
+    # buyback_basis_points allocates a slice of the aggregate protocol fee;
+    # it is not an additional fee. This read-only quote prices the full
+    # protocol_fee_basis_points and does not build recipient-account instructions.
     if fee_a.owner != PUMP_FEES_PROGRAM_ID:
         raise PumpSwapQuoteError("pumpswap_fee_config_owner_mismatch")
     fee_cfg = decode_pump_fee_config(fee_a.data, actual_owner=fee_a.owner)
 
-    base_vault_pair, quote_vault_pair = await asyncio.gather(
-        _dual_account(session, pool.base_vault, rpc_a, rpc_b, bearer_a, bearer_b),
-        _dual_account(session, pool.quote_vault, rpc_a, rpc_b, bearer_a, bearer_b),
+    vault_pairs = await fetch_dual_rpc_account_batch(
+        session, addresses=[pool.base_vault, pool.quote_vault],
+        rpc_a=rpc_a, rpc_b=rpc_b, bearer_a=bearer_a, bearer_b=bearer_b,
+        min_context_slot=max(pool_a.slot, pool_b.slot), max_slot_gap=max_slot_age,
     )
-    base_a, base_b = base_vault_pair
-    quote_a, quote_b = quote_vault_pair
+    base_a, base_b = vault_pairs[pool.base_vault]
+    quote_a, quote_b = vault_pairs[pool.quote_vault]
     base_vault = decode_pumpswap_vault(
         base_a.data, actual_owner=base_a.owner, expected_mint=mint,
         expected_authority=pool_address,
