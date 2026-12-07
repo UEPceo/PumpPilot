@@ -27,7 +27,7 @@ from .pump_account_decoders import (
     decode_token2022_transfer_fee_config,
 )
 from .pump_fee_evidence import (
-    PumpFeeEvidenceError, _rpc_account, _validate_rpc_pair, fetch_dual_rpc_epoch,
+    PumpFeeEvidenceError, _validate_rpc_pair, fetch_dual_rpc_account_batch, fetch_dual_rpc_epoch,
 )
 from .pumpfun_net_quote import (
     FeeTier, PumpFeeRates, pump_swap_fee_rates,
@@ -113,19 +113,6 @@ def _digest(owner: str, data: bytes) -> str:
     return hashlib.sha256(owner.encode() + b"\\0" + data).hexdigest()
 
 
-async def _dual_account(session: aiohttp.ClientSession, address: str, rpc_a: str,
-                        rpc_b: str, bearer_a: str, bearer_b: str):
-    a, b = await asyncio.gather(
-        _rpc_account(session, rpc_a, bearer_a, address),
-        _rpc_account(session, rpc_b, bearer_b, address),
-    )
-    if a.owner != b.owner or a.data != b.data:
-        raise PumpSwapQuoteError("pumpswap_provider_account_conflict")
-    if abs(a.slot - b.slot) > 2:
-        raise PumpSwapQuoteError("pumpswap_provider_slot_gap")
-    return a, b
-
-
 def derive_pump_pool_authority(mint: str) -> str:
     """Derive Pump's migration pool-authority PDA from the canonical Pump IDL."""
     from solders.pubkey import Pubkey
@@ -153,10 +140,24 @@ def derive_pumpswap_pool_address(*, index: int, creator: str, base_mint: str,
         raise PumpSwapQuoteError("pumpswap_pool_pda_input_invalid") from None
 
 
+def _protocol_fee_bps_for_quote(global_cfg) -> int:
+    """Return the aggregate protocol rate; buyback is a slice, not an extra fee."""
+    if global_cfg.disable_flags & (1 << 3) or global_cfg.disable_flags & (1 << 4):
+        raise PumpSwapQuoteError("pumpswap_trading_disabled")
+    if (isinstance(global_cfg.protocol_fee_basis_points, bool)
+            or not isinstance(global_cfg.protocol_fee_basis_points, int)
+            or not 0 <= global_cfg.protocol_fee_basis_points <= 10_000
+            or isinstance(global_cfg.buyback_basis_points, bool)
+            or not isinstance(global_cfg.buyback_basis_points, int)
+            or not 0 <= global_cfg.buyback_basis_points <= 10_000):
+        raise PumpSwapQuoteError("pumpswap_fee_rate_invalid")
+    return global_cfg.protocol_fee_basis_points
+
+
 async def fetch_pumpswap_snapshot(
     session: aiohttp.ClientSession, *, mint: str,
     rpc_a: str, rpc_b: str, bearer_a: str = "", bearer_b: str = "",
-    pool_index: int = 0, max_slot_age: int = 2,
+    pool_index: int = 0, max_slot_age: int = 4,
 ) -> PumpSwapSnapshot:
     """Read pool, vaults, mint and fee accounts twice; require byte-identical state."""
     _validate_rpc_pair(rpc_a, rpc_b)
@@ -171,14 +172,14 @@ async def fetch_pumpswap_snapshot(
         PUMP_FEES_PROGRAM_ID,
     )
     addresses = (pool_address, global_address, fee_address, mint)
-    pairs = await asyncio.gather(*(
-        _dual_account(session, address, rpc_a, rpc_b, bearer_a, bearer_b)
-        for address in addresses
-    ))
-    pool_a, pool_b = pairs[0]
-    global_a, global_b = pairs[1]
-    fee_a, fee_b = pairs[2]
-    mint_a, mint_b = pairs[3]
+    account_pairs = await fetch_dual_rpc_account_batch(
+        session, addresses=list(addresses), rpc_a=rpc_a, rpc_b=rpc_b,
+        bearer_a=bearer_a, bearer_b=bearer_b, max_slot_gap=max_slot_age,
+    )
+    pool_a, pool_b = account_pairs[pool_address]
+    global_a, global_b = account_pairs[global_address]
+    fee_a, fee_b = account_pairs[fee_address]
+    mint_a, mint_b = account_pairs[mint]
     if pool_a.owner != PUMPSWAP_PROGRAM_ID:
         raise PumpSwapQuoteError("pumpswap_pool_owner_mismatch")
     pool = decode_pumpswap_pool(
@@ -199,22 +200,21 @@ async def fetch_pumpswap_snapshot(
     if global_a.owner != PUMPSWAP_PROGRAM_ID:
         raise PumpSwapQuoteError("pumpswap_global_config_owner_mismatch")
     global_cfg = decode_pumpswap_global_config(global_a.data, actual_owner=global_a.owner)
-    if global_cfg.disable_flags & (1 << 3) or global_cfg.disable_flags & (1 << 4):
-        raise PumpSwapQuoteError("pumpswap_trading_disabled")
-    # The current quote model does not yet allocate the protocol buyback slice
-    # to its dedicated recipient. Never silently omit a non-zero component.
-    if global_cfg.buyback_basis_points:
-        raise PumpSwapQuoteError("pumpswap_buyback_fee_not_supported")
+    protocol_fee_bps = _protocol_fee_bps_for_quote(global_cfg)
+    # buyback_basis_points allocates a slice of the aggregate protocol fee;
+    # it is not an additional fee. This read-only quote prices the full
+    # protocol_fee_basis_points and does not build recipient-account instructions.
     if fee_a.owner != PUMP_FEES_PROGRAM_ID:
         raise PumpSwapQuoteError("pumpswap_fee_config_owner_mismatch")
     fee_cfg = decode_pump_fee_config(fee_a.data, actual_owner=fee_a.owner)
 
-    base_vault_pair, quote_vault_pair = await asyncio.gather(
-        _dual_account(session, pool.base_vault, rpc_a, rpc_b, bearer_a, bearer_b),
-        _dual_account(session, pool.quote_vault, rpc_a, rpc_b, bearer_a, bearer_b),
+    vault_pairs = await fetch_dual_rpc_account_batch(
+        session, addresses=[pool.base_vault, pool.quote_vault],
+        rpc_a=rpc_a, rpc_b=rpc_b, bearer_a=bearer_a, bearer_b=bearer_b,
+        min_context_slot=max(pool_a.slot, pool_b.slot), max_slot_gap=max_slot_age,
     )
-    base_a, base_b = base_vault_pair
-    quote_a, quote_b = quote_vault_pair
+    base_a, base_b = vault_pairs[pool.base_vault]
+    quote_a, quote_b = vault_pairs[pool.quote_vault]
     base_vault = decode_pumpswap_vault(
         base_a.data, actual_owner=base_a.owner, expected_mint=mint,
         expected_authority=pool_address,
@@ -231,13 +231,6 @@ async def fetch_pumpswap_snapshot(
         raise PumpSwapQuoteError("pumpswap_base_mint_program_unknown")
     if base_vault.token_program != mint_a.owner:
         raise PumpSwapQuoteError("pumpswap_base_vault_token_program_mismatch")
-    try:
-        fee_epoch = await fetch_dual_rpc_epoch(
-            session, rpc_a=rpc_a, rpc_b=rpc_b,
-            bearer_a=bearer_a, bearer_b=bearer_b,
-        )
-    except PumpFeeEvidenceError as exc:
-        raise PumpSwapQuoteError(str(exc)) from None
     if mint_a.owner == TOKEN_PROGRAM_ID:
         if len(mint_a.data) != 82 or mint_a.data[45] != 1:
             raise PumpSwapQuoteError("pumpswap_spl_mint_layout_invalid")
@@ -264,6 +257,17 @@ async def fetch_pumpswap_snapshot(
     if not 0 <= decimals <= 18 or supply <= 0:
         raise PumpSwapQuoteError("pumpswap_base_mint_supply_invalid")
 
+    # Only Token-2022 mints with an active transfer-fee extension need epoch data.
+    fee_epoch = 0
+    if transfer_cfg is not None:
+        try:
+            fee_epoch = await fetch_dual_rpc_epoch(
+                session, rpc_a=rpc_a, rpc_b=rpc_b,
+                bearer_a=bearer_a, bearer_b=bearer_b,
+            )
+        except PumpFeeEvidenceError as exc:
+            raise PumpSwapQuoteError(str(exc)) from None
+
     # Pool index zero is the canonical Pump migration pool and uses Pump's
     # dynamic FeeConfig tiers. Other pools use explicit GlobalConfig flat fees.
     effective_quote_reserves = quote_vault.amount_raw + pool.virtual_quote_reserves
@@ -277,13 +281,13 @@ async def fetch_pumpswap_snapshot(
         lp_fee_bps=t.fees.lp_fee_bps,
     ) for t in fee_cfg.fee_tiers)
     flat = PumpFeeRates(
-        protocol_fee_bps=global_cfg.protocol_fee_basis_points,
+        protocol_fee_bps=protocol_fee_bps,
         creator_fee_bps=pool.creator_fee_bps,
         lp_fee_bps=global_cfg.lp_fee_basis_points,
     )
     try:
         rates = pump_swap_fee_rates(
-            global_cfg.protocol_fee_basis_points, pool.creator_fee_bps,
+            protocol_fee_bps, pool.creator_fee_bps,
             global_cfg.lp_fee_basis_points, tiers if tiers else None, flat,
             pool_index == 0, market_cap,
         )
