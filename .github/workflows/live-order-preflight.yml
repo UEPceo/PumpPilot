@@ -32,10 +32,12 @@ jobs:
       PUMPPILOT_ORDER_MINT: ${{ inputs.mint }}
       PUMPPILOT_ORDER_AMOUNT_LAMPORTS: ${{ inputs.amount_lamports }}
       TURNKEY_SOLANA_PUBLIC_KEY: ${{ inputs.taker_public_key }}
+      PUMPPILOT_EXPECTED_LIVE_TAKER_PUBKEY: ${{ secrets.TURNKEY_SOLANA_PUBLIC_KEY }}
       SOLANA_PROVIDER_A_HTTP: ${{ secrets.SOLANA_PROVIDER_A_HTTP }}
       SOLANA_PROVIDER_A_BEARER_TOKEN: ${{ secrets.SOLANA_PROVIDER_A_BEARER_TOKEN }}
       SOLANA_PROVIDER_B_HTTP: https://api.mainnet-beta.solana.com
       JUPITER_API_KEY: ${{ secrets.JUPITER_API_KEY }}
+      PUMPPILOT_LIVE_ALLOWED_PROGRAM_IDS: ${{ secrets.PUMPPILOT_LIVE_ALLOWED_PROGRAM_IDS }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -53,14 +55,26 @@ jobs:
           import os
           mint = os.environ["PUMPPILOT_ORDER_MINT"]
           taker = os.environ["TURNKEY_SOLANA_PUBLIC_KEY"]
+          expected_taker = os.environ.get("PUMPPILOT_EXPECTED_LIVE_TAKER_PUBKEY", "").strip()
           amount = os.environ["PUMPPILOT_ORDER_AMOUNT_LAMPORTS"]
+          allowlist_raw = os.environ.get("PUMPPILOT_LIVE_ALLOWED_PROGRAM_IDS", "").strip()
           alphabet = set("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
           if not 32 <= len(mint) <= 44 or not set(mint) <= alphabet:
               raise SystemExit("mint_must_be_a_valid_solana_base58_public_key")
           if not 32 <= len(taker) <= 44 or not set(taker) <= alphabet:
               raise SystemExit("taker_must_be_a_valid_solana_base58_public_key")
+          if not expected_taker or taker != expected_taker:
+              raise SystemExit("taker_must_match_configured_turnkey_wallet")
           if not amount.isdigit() or not 1 <= int(amount) <= 1_000_000_000:
               raise SystemExit("amount_lamports_must_be_between_1_and_1_SOL")
+          if not allowlist_raw:
+              raise SystemExit("PUMPPILOT_LIVE_ALLOWED_PROGRAM_IDS_secret_required")
+          program_ids = [item.strip() for item in allowlist_raw.split(",") if item.strip()]
+          if not 1 <= len(program_ids) <= 32 or len(program_ids) != len(set(program_ids)):
+              raise SystemExit("program_allowlist_must_contain_1_to_32_unique_ids")
+          if any(not 32 <= len(item) <= 44 or not set(item) <= alphabet for item in program_ids):
+              raise SystemExit("program_allowlist_contains_invalid_base58_public_key")
+          print(f"Explicit transaction program allowlist present: {len(program_ids)} IDs.")
           provider_a = os.environ["SOLANA_PROVIDER_A_HTTP"].strip()
           provider_b = os.environ["SOLANA_PROVIDER_B_HTTP"].strip()
           if not provider_a.startswith("https://") or provider_a == provider_b:
