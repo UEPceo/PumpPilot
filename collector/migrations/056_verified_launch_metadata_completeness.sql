@@ -4,6 +4,7 @@
 UPDATE token_launches AS launch
 SET completeness = 'complete'
 WHERE launch.completeness = 'partial'
+  AND launch.program_id = '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P'
   AND launch.creator IS NOT NULL
   AND launch.created_slot IS NOT NULL
   AND launch.created_at IS NOT NULL
