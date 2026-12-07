@@ -566,7 +566,7 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("r.received_at >= now() - ($4::int * interval '1 second')", pool.connection.query)
         self.assertNotIn("row_number() OVER", pool.connection.query)
         self.assertNotIn("collector_decoded_event_sources", pool.connection.query)
-        self.assertIn("ORDER BY r.received_at DESC", pool.connection.query)
+        self.assertIn("ORDER BY r.provider_id, r.last_decode_attempt_at ASC NULLS FIRST", pool.connection.query)
         self.assertIn("make_interval", pool.connection.query)
         self.assertIn("r.received_at >= now() - ($4::int * interval '1 second')", pool.connection.query)
         self.assertIn("r.signature = ANY($6::text[])", pool.connection.query)
