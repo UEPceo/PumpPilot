@@ -278,6 +278,23 @@ export function assertSimulationSlotAgreement(a, b) {
   if (Math.abs(a.slot - b.slot) > 32) throw new Error("devnet_simulation_slot_spread_too_large");
 }
 
+export function extractOrcaSwapAccountAddresses(instruction) {
+  if (!instruction || instruction.programAddress !== ORCA_PROGRAM ||
+      !Array.isArray(instruction.accounts)) {
+    throw new Error("orca_swap_instruction_accounts_missing");
+  }
+  // Kit account metas may be represented as bare Address strings or as
+  // { address, role } objects depending on the generated SDK instruction.
+  const accounts = instruction.accounts.map((meta) =>
+    typeof meta === "string" ? meta : meta?.address
+  );
+  if (accounts.length !== 15 ||
+      accounts.some((account) => typeof account !== "string" || account.length < 32)) {
+    throw new Error("orca_swap_account_bindings_incomplete");
+  }
+  return accounts;
+}
+
 /**
  * Builds an unsigned exact-input WSOL buy or exact-raw-token sell plan.
  * Pool pair, mint program, vault mint/authority, liquidity and two-RPC state are checked.
@@ -346,8 +363,9 @@ async function planDevnetExactInputSwap({
   const poolB = poolPair.b;
   const configA = configPair.a;
   const configB = configPair.b;
-  accountDigest(poolA.value);
-  accountDigest(poolB.value);
+  const poolHashA = accountDigest(poolA.value);
+  const poolHashB = accountDigest(poolB.value);
+  if (poolHashA !== poolHashB) throw new Error("devnet_pool_account_hash_disagreement");
   assertPoolOwner(configA.value?.owner);
   assertPoolOwner(configB.value?.owner);
   accountDigest(configA.value);
@@ -418,11 +436,7 @@ async function planDevnetExactInputSwap({
   const orcaSwapInstruction = instructions.find(
     (instruction) => instruction.programAddress === ORCA_PROGRAM,
   );
-  const orcaSwapAccounts = orcaSwapInstruction?.accounts?.map((meta) => meta.address);
-  if (!Array.isArray(orcaSwapAccounts) || orcaSwapAccounts.length !== 15 ||
-      orcaSwapAccounts.some((account) => typeof account !== "string" || !account)) {
-    throw new Error("orca_swap_account_bindings_incomplete");
-  }
+  const orcaSwapAccounts = extractOrcaSwapAccountAddresses(orcaSwapInstruction);
   const transaction = compileTransaction(txMessage);
   const unsignedTransaction = getBase64EncodedWireTransaction(transaction);
   const decodedSize = Buffer.from(unsignedTransaction, "base64").length;
