@@ -6,12 +6,12 @@ from types import SimpleNamespace
 
 from solders.pubkey import Pubkey
 
-from collector.pump_account_decoders import TransferFee, Token2022TransferFeeConfig
+from collector.pump_account_decoders import TransferFee, Token2022TransferFeeConfig, PumpSwapGlobalFees
 from collector.pumpfun_net_quote import PumpFeeRates
 from collector.pumpswap_quotes import (
     PumpSwapSnapshot, PumpSwapQuoteError, quote_pumpswap_round_trip,
     derive_pump_pool_authority, derive_pumpswap_pool_address, PUMP_PROGRAM_ID, WSOL_MINT,
-    _pumpswap_quote_retry_delay,
+    _pumpswap_quote_retry_delay, _protocol_fee_bps_for_quote,
 )
 
 
@@ -31,6 +31,19 @@ class PumpSwapNetQuoteTests(unittest.TestCase):
             quote_vault_digest="e"*64, mint_digest="f"*64, fee_epoch=20,
             source_slots={"pool": {"provider_a": 100, "provider_b": 101}},
         )
+
+    def test_buyback_basis_points_are_a_protocol_fee_slice_not_an_extra_rate(self):
+        config = PumpSwapGlobalFees(
+            lp_fee_basis_points=20, protocol_fee_basis_points=95,
+            coin_creator_fee_basis_points=30, disable_flags=0,
+            buyback_basis_points=5000,
+        )
+        self.assertEqual(_protocol_fee_bps_for_quote(config), 95)
+
+    def test_disabled_pumpswap_trade_flags_still_block_quote_readiness(self):
+        config = PumpSwapGlobalFees(20, 95, 30, 1 << 3, 5000)
+        with self.assertRaisesRegex(PumpSwapQuoteError, "trading_disabled"):
+            _protocol_fee_bps_for_quote(config)
 
     def test_market_snapshot_quote_scheduler_backoff_is_bounded(self):
         self.assertEqual(_pumpswap_quote_retry_delay("ok", 0), 180)
