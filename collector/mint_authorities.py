@@ -16,6 +16,15 @@ class MintAccountError(ValueError):
     pass
 
 
+def _safe_failure_reason(error: Exception) -> str:
+    if isinstance(error, MintAccountError):
+        return str(error)[:96]
+    status = getattr(error, "status", None)
+    if isinstance(status, int) and 100 <= status <= 599:
+        return f"http_{status}"
+    return type(error).__name__
+
+
 @dataclass(frozen=True)
 class MintAuthority:
     owner_program: str
@@ -121,7 +130,7 @@ async def observe_mint_with_quorum(pool, session, providers, mint: str) -> dict:
     failures = []
     for provider, result in zip(providers, results):
         if isinstance(result, Exception):
-            reason = str(result)[:96] if isinstance(result, MintAccountError) else type(result).__name__
+            reason = _safe_failure_reason(result)
             failures.append({"provider_id": provider.provider_id, "reason": reason})
             continue
         await persist_mint_observation(pool, result)
