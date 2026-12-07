@@ -12,8 +12,8 @@ class DualRpcWorkflowTimestampTests(unittest.TestCase):
 
     def test_provider_verification_binds_aware_datetime(self):
         start = self.workflow.index("- name: Verify provider registration and persisted observations")
-        end = self.workflow.index("- name: Create ephemeral internal API credentials", start)
-        block = self.workflow[start:end]
+        end = self.workflow.find("\n      - name:", start + 1)
+        block = self.workflow[start:end if end >= 0 else None]
         self.assertIn('window_start = datetime.fromisoformat(started_at.replace("Z", "+00:00"))', block)
         for marker in (
             'WHERE received_at >= $1::timestamptz", window_start',
