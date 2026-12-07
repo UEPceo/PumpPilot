@@ -1018,13 +1018,15 @@ async def observe_token_risk_for_mint(pool, session, providers: list[Provider], 
     authority = await observe_mint_with_quorum(pool, session, providers, mint)
     if authority.get("status") != "available":
         return {"mint": mint, "authority_status": authority.get("status", "partial"),
-                "holder_status": "blocked_by_authority_quorum"}
+                "holder_status": "blocked_by_authority_quorum",
+                "authority_failure_reasons": authority.get("failure_reasons", [])}
     holders = await observe_holder_sample_with_quorum(
         pool, session, providers, mint,
         authority["owner_program"], authority["supply_raw"],
     )
     return {"mint": mint, "authority_status": authority.get("status"),
-            "holder_status": holders.get("status", "partial")}
+            "holder_status": holders.get("status", "partial"),
+            "holder_failure_reasons": holders.get("failure_reasons", [])}
 
 
 TOKEN_RISK_CANDIDATE_SQL = """WITH authority AS (
@@ -1082,8 +1084,10 @@ async def token_risk_observer_loop(pool, session, providers: list[Provider]) -> 
                 async with semaphore:
                     try:
                         result = await observe_token_risk_for_mint(pool, session, providers, mint)
-                        LOG.info("token risk refresh mint=%s authority=%s holders=%s",
-                                 mint[:10], result["authority_status"], result["holder_status"])
+                        LOG.info("token risk refresh mint=%s authority=%s holders=%s authority_failures=%s holder_failures=%s",
+                                 mint[:10], result["authority_status"], result["holder_status"],
+                                 result.get("authority_failure_reasons", []),
+                                 result.get("holder_failure_reasons", []))
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
