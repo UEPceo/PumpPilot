@@ -166,13 +166,17 @@ async def observe_holder_sample_with_quorum(pool, session, providers, mint: str,
         *(fetch_holder_sample(session, provider, mint, owner_program, supply_raw)
           for provider in providers), return_exceptions=True)
     samples = []
-    for result in results:
+    failures = []
+    for provider, result in zip(providers, results):
         if isinstance(result, Exception):
+            # Keep diagnostics useful without ever logging endpoint URLs or credentials.
+            reason = str(result)[:96] if isinstance(result, HolderSampleError) else type(result).__name__
+            failures.append({"provider_id": provider.provider_id, "reason": reason})
             continue
         await persist_holder_sample(pool, result)
         samples.append(result)
     if len(samples) != 2:
-        return {"status": "partial", "provider_count": len(samples)}
+        return {"status": "partial", "provider_count": len(samples), "failure_reasons": failures}
     a, b = samples
     same_accounts = a["accounts"] == b["accounts"]
     same_supply = a["supply_raw"] == b["supply_raw"]
@@ -189,4 +193,5 @@ async def observe_holder_sample_with_quorum(pool, session, providers, mint: str,
         "owner_mapping_coverage_pct": a["owner_mapping_coverage_pct"] if agreement else None,
         "sample_scope": "top_20_token_accounts_only_not_complete_holder_distribution",
         "accounts": a["accounts"] if agreement else [],
+        "failure_reasons": failures,
     }
