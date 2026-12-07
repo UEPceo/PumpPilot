@@ -998,6 +998,45 @@ mod tests {
     }
 
     #[test]
+    fn strategy_evidence_read_retries_transient_timeout_without_resending_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut received = Vec::new();
+            let mut chunk = [0u8; 512];
+            loop {
+                let count = socket.read(&mut chunk).unwrap();
+                if count == 0 { break; }
+                received.extend_from_slice(&chunk[..count]);
+                if received.windows(4).any(|window| window == b"\\r\\n\\r\\n") {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+            let body = r#"{"evidence":"ready"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\\r\\nContent-Length: {}\\r\\nConnection: close\\r\\n\\r\\n{}",
+                body.len(), body
+            );
+            socket.write_all(response.as_bytes()).unwrap();
+        });
+        let client = PaperLedgerClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            "runtime-client-secret-long-enough-for-hmac",
+            Duration::from_millis(50),
+        ).unwrap();
+        let response = client.send_with_timeout(
+            "GET",
+            "/internal/v1/market/11111111111111111111111111111111/strategy-input-evidence",
+            b"",
+            Duration::from_millis(50),
+        ).unwrap();
+        assert_eq!(response, r#"{"evidence":"ready"}"#);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn json_string_escaping_handles_control_characters() {
         assert_eq!(escape_json("a\"b\nc"), "a\\\"b\\nc");
     }
