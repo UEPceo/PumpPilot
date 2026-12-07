@@ -953,6 +953,7 @@ async def reprocess_pending(
         raise RuntimeError("collector pending retry queue watermarks are invalid")
     retry_paused = False
     last_backpressure_log = 0.0
+    failure_delay = 5.0
     while True:
         if decode_queue is not None:
             retry_paused = should_pause_pending_retries(
@@ -1042,10 +1043,24 @@ async def reprocess_pending(
                 )
                 LOG.info("pending retry batch claimed=%s completed=%s",
                          len(claimed), completed)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # A transient PostgreSQL timeout must not escape this background task:
+            # main() gathers all tasks, so an uncaught retry-query error would stop
+            # both live WebSocket consumers and every observer.
+            LOG.warning(
+                "pending_retry_query_failed error_type=%s retry_in=%.1fs",
+                type(exc).__name__, failure_delay,
+            )
+            await asyncio.sleep(failure_delay)
+            failure_delay = min(failure_delay * 2, 60.0)
+            continue
         finally:
             _DECODE_QUEUE_ACTIVE_IDS.difference_update(
                 int(row["id"]) for row in claimed
             )
+        failure_delay = 5.0
         await asyncio.sleep(PENDING_RETRY_INTERVAL_SECONDS)
 
 
