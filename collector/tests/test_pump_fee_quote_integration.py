@@ -1,16 +1,18 @@
 from __future__ import annotations
 
+import os
 import unittest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from collector.pump_account_decoders import (
     PUMP_PROGRAM_ID, PUMP_FEES_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
     PumpGlobalFees, PumpFeeConfig, DecodedFees, DecodedFeeTier,
     Token2022TransferFeeConfig, TransferFee,
 )
-from collector.pump_fee_evidence import DualRpcFeeEvidence
+from collector.pump_fee_evidence import DualRpcFeeEvidence, RpcAccountEvidence
 from collector.pump_fee_quote_integration import (
-    PumpFeeIntegrationError, build_bonding_curve_fee_schedule_for_state,
+    PumpFeeIntegrationError, build_bonding_curve_fee_schedule_for_state, fetch_bonding_curve_fee_schedule,
     token_2022_transfer_fee_raw, calculate_pump_net_round_trip,
 )
 from collector.pumpfun_net_quote import TokenProgram, RoundTripAmounts
@@ -22,7 +24,7 @@ def ev(kind, owner, decoded, slot=100, digest="a" * 64):
     return DualRpcFeeEvidence(kind, "address-" + kind, slot, slot, slot, digest, decoded)
 
 
-class PumpFeeQuoteIntegrationTests(unittest.TestCase):
+class PumpFeeQuoteIntegrationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.global_ev = ev("pump_global", PUMP_PROGRAM_ID,
                             PumpGlobalFees(100, 50, 25, True, 1))
@@ -34,6 +36,49 @@ class PumpFeeQuoteIntegrationTests(unittest.TestCase):
                           {"supply_raw": 1_000_000, "decimals": 6, "initialized": True})
         self.curve = SimpleNamespace(token_total_supply=1_000_000,
             virtual_quote_reserves=1_000, virtual_token_reserves=1_000, slot=101)
+
+    async def test_fetch_schedule_batches_fee_and_spl_mint_accounts_without_epoch_call(self):
+        addresses = {"global": "global", "fee_config": "fee-config", "mint": "mint"}
+        mint_raw = bytearray(82)
+        mint_raw[36:44] = (1_000_000).to_bytes(8, "little")
+        mint_raw[44] = 6
+        mint_raw[45] = 1
+        pairs = {
+            "global": (
+                RpcAccountEvidence("global", PUMP_PROGRAM_ID, b"global", 101),
+                RpcAccountEvidence("global", PUMP_PROGRAM_ID, b"global", 102),
+            ),
+            "fee-config": (
+                RpcAccountEvidence("fee-config", PUMP_FEES_PROGRAM_ID, b"fee", 101),
+                RpcAccountEvidence("fee-config", PUMP_FEES_PROGRAM_ID, b"fee", 102),
+            ),
+            "mint": (
+                RpcAccountEvidence("mint", SPL_TOKEN, bytes(mint_raw), 101),
+                RpcAccountEvidence("mint", SPL_TOKEN, bytes(mint_raw), 102),
+            ),
+        }
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_HTTP": "https://a.example",
+            "SOLANA_PROVIDER_B_HTTP": "https://b.example",
+        }), patch("collector.pump_fee_quote_integration.derive_pump_fee_account_addresses",
+                  return_value=addresses), \
+             patch("collector.pump_fee_quote_integration.fetch_dual_rpc_account_batch",
+                   new=AsyncMock(return_value=pairs)) as batch, \
+             patch("collector.pump_fee_quote_integration.decode_pump_global_fees",
+                   return_value=self.global_ev.decoded), \
+             patch("collector.pump_fee_quote_integration.decode_pump_fee_config",
+                   return_value=self.config_ev.decoded), \
+             patch("collector.pump_fee_quote_integration.fetch_dual_rpc_epoch",
+                   new=AsyncMock(side_effect=AssertionError("legacy SPL mint must not request epoch"))):
+            schedule, rates, provenance = await fetch_bonding_curve_fee_schedule(
+                object(), curve_state=self.curve,
+            )
+        batch.assert_awaited_once()
+        self.assertEqual(batch.await_args.kwargs["addresses"], ["global", "fee-config", "mint"])
+        self.assertEqual(batch.await_args.kwargs["min_context_slot"], self.curve.slot)
+        self.assertTrue(schedule.token_transfer_fee_complete)
+        self.assertEqual(rates.protocol_fee_bps, 50)
+        self.assertEqual(provenance["source_slots"]["conservative"], 101)
 
     def test_legacy_spl_schedule_is_complete_zero_transfer_tax(self):
         schedule, rates, provenance = build_bonding_curve_fee_schedule_for_state(
