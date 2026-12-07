@@ -303,6 +303,55 @@ class TokenLaunchTrackingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(connection.args[3], observed_at)
 
 
+    async def test_pumpswap_create_pool_tracks_coin_creator_not_pool_signer(self):
+        from datetime import datetime, timezone
+
+        class FakeConnection:
+            async def execute(self, sql, *args):
+                self.sql = sql
+                self.args = args
+
+        connection = FakeConnection()
+        observed_at = datetime(2026, 12, 7, tzinfo=timezone.utc)
+        event = {
+            "relation": "created", "instruction_name": "create_pool",
+            "mint": "PoolMint", "actor_wallet": "PoolSigner",
+            "account_map": {"coin_creator_argument": "CoinCreator"},
+            "program_id": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+            "decoder_version": "test",
+        }
+        await persist_token_launch_record(connection, "chainstack", 456, observed_at, event)
+        self.assertEqual(connection.args[1], "CoinCreator")
+        self.assertEqual(connection.args[2], 456)
+        self.assertEqual(connection.args[3], observed_at)
+        self.assertIn("THEN 'complete' ELSE 'partial' END", connection.sql)
+
+    async def test_create_event_without_block_time_does_not_claim_verified_launch_time(self):
+        from datetime import datetime, timezone
+
+        class FakeConnection:
+            async def execute(self, sql, *args):
+                self.sql = sql
+                self.args = args
+
+        connection = FakeConnection()
+        received_at = datetime(2026, 12, 7, tzinfo=timezone.utc)
+        event = {
+            "relation": "created", "instruction_name": "create_v2",
+            "mint": "MintWithoutBlockTime", "actor_wallet": "Creator",
+            "program_id": "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
+            "decoder_version": "test",
+        }
+        await persist_token_launch_record(
+            connection, "chainstack", 789, received_at, event,
+            launch_time_verified=False,
+        )
+        self.assertEqual(connection.args[1], "Creator")
+        self.assertEqual(connection.args[2], 789)
+        self.assertIsNone(connection.args[3])
+        self.assertIn("THEN 'complete' ELSE 'partial' END", connection.sql)
+
+
 class DecodeAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
     async def test_attempt_is_counted_before_slow_rpc_work(self):
         class FakeConnection:
