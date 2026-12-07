@@ -288,6 +288,7 @@ mod tests {
             strategy_cohort: Some(TraderCohort::Unproven),
         };
         let built = build_strategy_input(parts.clone(), 10_000).unwrap();
+        assert!(!built.missing_evidence.contains(&"closed_trade_strategy_cohort"));
         assert!(built.missing_evidence.contains(&"fresh_evidence_backed_onchain_graph"));
         assert!(built.missing_evidence.contains(&"complete_launch_behaviour_evidence"));
         assert!(built.missing_evidence.contains(&"complete_token_control_ownership_and_exit_risk"));

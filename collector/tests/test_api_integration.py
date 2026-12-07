@@ -874,36 +874,51 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             for edge in graph["edges"]
         ))
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-    async def test_strategy_input_envelope_has_canonical_digest_and_never_authorizes_entry(self):
-        path = f"/internal/v1/market/{MINT}/strategy-input-evidence"
+    async def test_strategy_input_exposes_reconciled_account_risk_and_unproven_bootstrap_cohort(self):
         account_id = await self.pool.fetchval(
-            "SELECT account_id FROM paper_accounts WHERE account_mode='research' ORDER BY created_at LIMIT 1"
+            """INSERT INTO paper_accounts(account_mode,label)
+               VALUES('research','strategy-input-cohort-test') RETURNING account_id"""
         )
+        path = f"/internal/v1/market/{MINT}/strategy-input-evidence"
         timestamp = str(int(time.time()))
         nonce = secrets.token_urlsafe(24)
         signature = internal_request_signature(
             self.internal_secret, timestamp, nonce, "GET", path, b"",
         )
-        response = await self.client.get(
-            path, params={"account_id": str(account_id)},
-            headers={
-                "X-PumpPilot-Timestamp": timestamp,
-                "X-PumpPilot-Nonce": nonce,
-                "X-PumpPilot-Signature": signature,
-            },
-        )
-        self.assertEqual(response.status, 200)
-        payload = await response.json()
-        self.assertEqual(payload["contract_id"], "pumppilot.strategy-input.v1")
-        self.assertEqual(len(payload["evidence_digest"]), 64)
-        self.assertEqual(payload["evidence_digest"], __import__("hashlib").sha256(
-            __import__("json").dumps(
-                payload["components"], sort_keys=True, separators=(",", ":"), ensure_ascii=False,
-            ).encode("utf-8")
-        ).hexdigest())
-        self.assertFalse(payload["entry_authorization_supported"])
-        self.assertTrue(payload["missing_components"])
+        try:
+            response = await self.client.get(
+                path, params={"account_id": str(account_id)},
+                headers={
+                    "X-PumpPilot-Timestamp": timestamp,
+                    "X-PumpPilot-Nonce": nonce,
+                    "X-PumpPilot-Signature": signature,
+                },
+            )
+            self.assertEqual(response.status, 200)
+            payload = await response.json()
+            self.assertEqual(payload["contract_id"], "pumppilot.strategy-input.v1")
+            self.assertEqual(len(payload["evidence_digest"]), 64)
+            self.assertEqual(payload["evidence_digest"], __import__("hashlib").sha256(
+                __import__("json").dumps(
+                    payload["components"], sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                ).encode("utf-8")
+            ).hexdigest())
+            self.assertTrue(payload["missing_components"])
+            components = payload["components"]
+            account_risk = components["account_risk_snapshot"]
+            self.assertEqual(account_risk["status"], "available")
+            self.assertAlmostEqual(float(account_risk["data"]["risk_fraction"]), 0.005)
+            self.assertAlmostEqual(float(account_risk["data"]["stop_distance_fraction"]), 0.15)
+            self.assertGreater(float(account_risk["data"]["equity_sol"]), 0)
+            cohort = components["strategy_cohort"]
+            self.assertEqual(cohort["status"], "available")
+            self.assertEqual(cohort["data"]["cohort"], "unproven")
+            self.assertEqual(cohort["data"]["closed_trades"], 0)
+            self.assertFalse(payload["entry_authorization_supported"])
+        finally:
+            async with self.pool.acquire() as conn:
+                await conn.execute("DELETE FROM live_execution_controls WHERE account_id=$1", account_id)
+                await conn.execute("DELETE FROM paper_accounts WHERE account_id=$1", account_id)
+
+if __name__ == "__main__":
+    unittest.main()

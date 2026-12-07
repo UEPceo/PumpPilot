@@ -68,6 +68,51 @@ def _network_fee_object_complete(value) -> bool:
     return True
 
 
+def _derive_paper_strategy_cohort(rows: list[dict]) -> dict:
+    """Mirror Rust's closed-trade cohort policy; no history is explicitly Unproven."""
+    trades = []
+    for row in rows:
+        try:
+            pnl = Decimal(str(row["net_pnl_sol"]))
+            closed_at_ms = int(row["closed_at_ms"])
+        except (KeyError, ValueError, TypeError, InvalidOperation):
+            raise ValueError("invalid_reconciled_closed_trade_cohort")
+        if not pnl.is_finite() or closed_at_ms <= 0:
+            raise ValueError("invalid_reconciled_closed_trade_cohort")
+        trades.append((closed_at_ms, pnl))
+    trades.sort(key=lambda item: item[0])
+    if not trades:
+        return {
+            "cohort": "unproven", "closed_trades": 0, "net_pnl_sol": "0",
+            "profit_factor": None, "active_30d_periods": 0, "positive_30d_periods": 0,
+        }
+    net = sum((pnl for _, pnl in trades), Decimal(0))
+    gross_profit = sum((pnl for _, pnl in trades if pnl > 0), Decimal(0))
+    gross_loss = -sum((pnl for _, pnl in trades if pnl < 0), Decimal(0))
+    profit_factor = gross_profit / gross_loss if gross_loss > 0 else None
+    periods: dict[int, Decimal] = {}
+    for closed_at_ms, pnl in trades:
+        period = closed_at_ms // (30 * 24 * 60 * 60 * 1000)
+        periods[period] = periods.get(period, Decimal(0)) + pnl
+    positive_periods = sum(1 for pnl in periods.values() if pnl > 0)
+    enough_history = len(trades) >= 30 and len(periods) >= 2
+    profitable = (
+        enough_history and net > 0
+        and ((profit_factor is not None and profit_factor >= Decimal("1.15"))
+             or (profit_factor is None and gross_profit > 0))
+        and positive_periods * 2 >= len(periods)
+    )
+    losing = enough_history and (
+        net < 0 or (profit_factor is not None and profit_factor < 1)
+    )
+    cohort = "consistently_profitable" if profitable else "losing" if losing else "unproven"
+    return {
+        "cohort": cohort, "closed_trades": len(trades), "net_pnl_sol": str(net),
+        "profit_factor": str(profit_factor) if profit_factor is not None else None,
+        "active_30d_periods": len(periods), "positive_30d_periods": positive_periods,
+    }
+
+
 def _sol_market_metrics(market: dict | None, authority_data: dict | None) -> dict:
     """Derive SOL-denominated screening metrics only for a verified wrapped-SOL quote pair."""
     empty = {"liquidity_sol": None, "market_cap_sol": None, "price_sol": None}
@@ -2619,6 +2664,15 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         )
         if paper_account is None:
             raise web.HTTPNotFound(text="paper account not found")
+        cohort_rows = await conn.fetch(
+            """SELECT p.realized_net_pnl_sol::text AS net_pnl_sol,
+                      (EXTRACT(EPOCH FROM p.closed_at)*1000)::BIGINT AS closed_at_ms
+               FROM paper_positions p
+               JOIN paper_edge_outcomes o ON o.position_id=p.position_id
+               WHERE p.account_id=$1 AND p.status='closed' AND p.closed_at IS NOT NULL
+               ORDER BY p.closed_at,p.position_id LIMIT 5000""",
+            requested_account_id,
+        )
         route_quote = await conn.fetchrow(
             """SELECT quote_provider,observed_at,quote_size_lamports,
                       buy_out_amount_raw::text,buy_router,buy_route_labels,
@@ -2750,6 +2804,15 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             recovered_account = await recover_account_snapshot(
                 request.app[POOL_KEY], paper_account["account_id"],
             )
+            recovered_risk = recovered_account["risk"]
+            recovered_policy = recovered_account["account"]
+            equity = Decimal(recovered_risk["equity_realized_only_sol"])
+            daily_pnl = Decimal(recovered_risk["daily_realized_pnl_24h_sol"])
+            if not equity.is_finite() or equity <= 0:
+                raise ValueError("paper_account_equity_not_positive")
+            max_position = equity * Decimal(recovered_policy["max_single_position_fraction"])
+            max_exposure = equity * Decimal(recovered_policy["max_aggregate_exposure_fraction"])
+            daily_loss_fraction = max(Decimal(0), -daily_pnl / equity)
             account_risk_data = {
                 "account_id": recovered_account["account"]["account_id"],
                 "account_mode": recovered_account["account"]["account_mode"],
@@ -2757,12 +2820,20 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "entries_frozen": recovered_account["account"]["entries_frozen"],
                 "reconciliation": recovered_account["reconciliation"],
                 "source": recovered_account["source"],
-                **recovered_account["risk"],
+                **recovered_risk,
+                "equity_sol": str(equity),
+                "risk_fraction": recovered_risk["risk_fraction"],
+                "stop_distance_fraction": recovered_risk["stop_distance_fraction"],
+                "max_position_sol": str(max_position),
+                "current_exposure_sol": recovered_risk["open_cost_basis_exposure_sol"],
+                "max_exposure_sol": str(max_exposure),
+                "daily_loss_fraction": str(daily_loss_fraction),
+                "mark_to_market_available": False,
                 "snapshot_scope": "fictitious_paper_account_only",
             }
             account_risk_missing_reason = "mark_to_market_and_executable_exit_quote_unavailable"
-        except (PaperLedgerCorruption, PaperAccountUnavailable):
-            account_risk_missing_reason = "paper_ledger_recovery_or_reconciliation_failed"
+        except (PaperLedgerCorruption, PaperAccountUnavailable, ValueError, InvalidOperation):
+            account_risk_missing_reason = "paper_ledger_recovery_or_risk_policy_invalid"
 
     if market is not None:
         observed_ms = int(market["observed_at"].timestamp() * 1000)
@@ -3007,13 +3078,37 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             else "no_fresh_size_specific_buy_sell_route_quote"
         ),
     }
+    account_risk_has_mark_to_market = bool(
+        account_risk_data and account_risk_data.get("mark_to_market_available")
+    )
+    account_risk_has_open_positions = bool(
+        account_risk_data and int(account_risk_data.get("open_position_count", 0)) > 0
+    )
+    account_risk_status = (
+        "available" if account_risk_data is not None
+        and (not account_risk_has_open_positions or account_risk_has_mark_to_market)
+        else "partial" if account_risk_data is not None else "missing"
+    )
+    account_risk_reason = (
+        "mark_to_market_required_for_open_exposure"
+        if account_risk_status == "partial" else
+        None if account_risk_data is not None else account_risk_missing_reason
+    )
     components["account_risk_snapshot"] = {
-        "status": "partial" if account_risk_data is not None else "missing",
-        "source": "postgresql_paper_fill_ledger" if account_risk_data is not None else None,
+        "status": account_risk_status,
+        "source": "postgresql_reconciled_paper_fill_ledger" if account_risk_data is not None else None,
         "observed_at_ms": now_ms if account_risk_data is not None else None,
         "field_path": "account_risk_snapshot",
         "data": account_risk_data,
-        "missing_reason": account_risk_missing_reason,
+        "missing_reason": account_risk_reason,
+    }
+    cohort_data = _derive_paper_strategy_cohort([dict(row) for row in cohort_rows])
+    components["strategy_cohort"] = {
+        "status": "available",
+        "source": "postgresql_reconciled_paper_edge_outcomes",
+        "observed_at_ms": now_ms,
+        "field_path": "strategy_cohort",
+        "data": cohort_data,
     }
 
     # Content-address every component and its provenance. Downstream Rust

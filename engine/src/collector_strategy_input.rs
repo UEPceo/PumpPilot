@@ -341,7 +341,8 @@ fn component_data<'a>(
 /// Decode collector JSON into typed Rust evidence. Only safe semantic/unit mappings are used.
 /// USD liquidity/volume never populate SOL-denominated fields. Partial launch and token-control
 /// observations become typed Option-rich components; unknown values remain None and block review.
-/// Execution readiness and account risk remain absent until their complete sources exist.
+/// Execution readiness remains partial until a size-specific, dual-provider executable quote is proven.
+/// Account risk is decoded only from a reconciled PAPER ledger plus persisted risk policy.
 pub fn decode_collector_strategy_input_json(
     raw: &[u8],
     expected_mint: &str,
@@ -463,6 +464,47 @@ pub fn decode_collector_strategy_input_json(
         }
     });
 
+    // Account risk is sourced from the reconciled fictitious PAPER ledger and
+    // persisted account policy. Never synthesize missing risk fields.
+    let account_risk_component = component_data(components, "account_risk_snapshot")?;
+    let account_risk_is_complete = components.get("account_risk_snapshot")
+        .and_then(|component| component.get("status"))
+        .and_then(|status| status.as_str()) == Some("available");
+    let account_risk = if account_risk_is_complete {
+        if let Some(data) = account_risk_component {
+        Some(crate::strategy::AccountRisk {
+            equity_sol: json_f64(data, "equity_sol")
+                .ok_or(CollectorAdapterError::InvalidComponentData("account_risk_snapshot"))?,
+            risk_fraction: json_f64(data, "risk_fraction")
+                .ok_or(CollectorAdapterError::InvalidComponentData("account_risk_snapshot"))?,
+            stop_distance_fraction: json_f64(data, "stop_distance_fraction")
+                .ok_or(CollectorAdapterError::InvalidComponentData("account_risk_snapshot"))?,
+            max_position_sol: json_f64(data, "max_position_sol")
+                .ok_or(CollectorAdapterError::InvalidComponentData("account_risk_snapshot"))?,
+            current_exposure_sol: json_f64(data, "current_exposure_sol")
+                .ok_or(CollectorAdapterError::InvalidComponentData("account_risk_snapshot"))?,
+            max_exposure_sol: json_f64(data, "max_exposure_sol")
+                .ok_or(CollectorAdapterError::InvalidComponentData("account_risk_snapshot"))?,
+            daily_loss_fraction: json_f64(data, "daily_loss_fraction")
+                .ok_or(CollectorAdapterError::InvalidComponentData("account_risk_snapshot"))?,
+        })
+        } else { None }
+    } else { None };
+
+    // No closed outcomes is a valid, explicit Unproven cohort; it is not the
+    // same as missing/untrusted cohort evidence. Only closed reconciled outcomes
+    // can ever promote this to ConsistentlyProfitable or Losing.
+    let strategy_cohort = if components.get("strategy_cohort").is_some() {
+        component_data(components, "strategy_cohort")?.map(|data| {
+            match data.get("cohort").and_then(|value| value.as_str()) {
+                Some("consistently_profitable") => Ok(crate::behavior::TraderCohort::ConsistentlyProfitable),
+                Some("losing") => Ok(crate::behavior::TraderCohort::Losing),
+                Some("unproven") => Ok(crate::behavior::TraderCohort::Unproven),
+                _ => Err(CollectorAdapterError::InvalidComponentData("strategy_cohort")),
+            }
+        }).transpose()?
+    } else { None };
+
     // Route quotes become a typed partial ExecutionReadiness record. A single
     // Jupiter quote is not a two-provider quorum; missing size-specific exit depth,
     // simulation and all-in costs remain None and are explicit blocking gates.
@@ -564,9 +606,7 @@ pub fn decode_collector_strategy_input_json(
         schema_version, mint, generated_at_ms,
         parts: StrategyInputParts {
             snapshot, onchain_graph, behaviour: launch_behaviour, rugpull, candles,
-            // AccountRisk still requires a reconciled policy, mark-to-market and
-            // stop-distance inputs; those are not inferred from a paper balance.
-            execution: execution_readiness, account: None, strategy_cohort: None,
+            execution: execution_readiness, account: account_risk, strategy_cohort,
         },
         provenance,
     })
@@ -730,6 +770,52 @@ mod tests {
         );
         let source = std::str::from_utf8(raw).unwrap();
         source.replacen(r#""components":"#, &format!("{prefix}\"components\":"), 1)
+    }
+
+    #[test]
+    fn decodes_reconciled_account_risk_and_unproven_bootstrap_cohort() {
+        let raw = br#"{
+          "schema_version":1,
+          "mint":"11111111111111111111111111111111",
+          "generated_at_ms":10000,
+          "components":{
+            "token_snapshot":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"token_snapshot","data":null},
+            "onchain_graph":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"onchain_graph","data":null},
+            "launch_behaviour":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"launch_behaviour","data":null},
+            "token_control_and_ownership_risk":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"token_control_and_ownership_risk","data":null},
+            "ohlcv_history":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"ohlcv_history","data":null},
+            "execution_readiness":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"execution_readiness","data":null},
+            "account_risk_snapshot":{"status":"available","source":"postgresql_reconciled_paper_fill_ledger","observed_at_ms":9990,"field_path":"account_risk_snapshot","data":{
+              "equity_sol":"10","risk_fraction":"0.005","stop_distance_fraction":"0.15",
+              "max_position_sol":"1","current_exposure_sol":"0","max_exposure_sol":"6",
+              "daily_loss_fraction":"0"
+            }},
+            "strategy_cohort":{"status":"available","source":"postgresql_reconciled_paper_edge_outcomes","observed_at_ms":9990,"field_path":"strategy_cohort","data":{
+              "cohort":"unproven","closed_trades":0,"net_pnl_sol":"0",
+              "profit_factor":null,"active_30d_periods":0,"positive_30d_periods":0
+            }}
+          }
+        }"#;
+        let manifested = with_valid_manifest(raw);
+        let decoded = decode_collector_strategy_input_json(
+            manifested.as_bytes(), "11111111111111111111111111111111",
+        ).unwrap();
+        let risk = decoded.parts.account.unwrap();
+        assert_eq!(risk.equity_sol, 10.0);
+        assert_eq!(risk.risk_fraction, 0.005);
+        assert_eq!(risk.stop_distance_fraction, 0.15);
+        assert_eq!(risk.max_exposure_sol, 6.0);
+        assert_eq!(decoded.parts.strategy_cohort, Some(crate::behavior::TraderCohort::Unproven));
+
+        let partial_raw = String::from_utf8_lossy(raw).replace(
+            "\"account_risk_snapshot\":{\"status\":\"available\"",
+            "\"account_risk_snapshot\":{\"status\":\"partial\""
+        );
+        let partial_manifest = with_valid_manifest(partial_raw.as_bytes());
+        let partial = decode_collector_strategy_input_json(
+            partial_manifest.as_bytes(), "11111111111111111111111111111111",
+        ).unwrap();
+        assert!(partial.parts.account.is_none());
     }
 
     #[test]
