@@ -58,11 +58,11 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
-fn runtime_observation_health(
+fn runtime_observation_health<'a>(
     candidate_observations: usize,
-    candidate_error: Option<&str>,
-    local_roundtrip_error: Option<&str>,
-) -> (&'static str, Option<&str>) {
+    candidate_error: Option<&'a str>,
+    local_roundtrip_error: Option<&'a str>,
+) -> (&'static str, Option<&'a str>) {
     if let Some(error) = candidate_error.or(local_roundtrip_error) {
         ("degraded", Some(error))
     } else if candidate_observations == 0 {
