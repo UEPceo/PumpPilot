@@ -106,6 +106,7 @@ class HolderSampleQuorumDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             def raise_for_status(self): return None
             async def json(self, content_type=None):
                 return {"result": {"context": {"slot": 100}, "value": []}}
+            def raise_for_status(self): return None
         class Session:
             def post(self, *args, **kwargs): return Response()
         provider = SimpleNamespace(
