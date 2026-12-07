@@ -57,6 +57,8 @@ class HolderSampleQuorumDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             status = 429
         self.assertEqual(holder_failure_reason(HttpFailure("sensitive response text")), "http_429")
         self.assertEqual(mint_failure_reason(HttpFailure("sensitive response text")), "http_429")
+        HttpFailure.status = 403
+        self.assertEqual(holder_failure_reason(HttpFailure("sensitive response text")), "http_403")
         self.assertEqual(holder_failure_reason(TimeoutError()), "TimeoutError")
 
     async def test_partial_quorum_reports_safe_provider_failure_reasons(self):
