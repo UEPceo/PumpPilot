@@ -894,9 +894,9 @@ async def decode_and_persist(
                 """UPDATE collector_raw_notifications
                    SET decode_status=$2, decoder_version=$3,
                        last_decode_attempt_at=now()
-                   WHERE signature=$1 AND id<>$4
+                   WHERE signature=$1 AND id<>$4 AND slot=$5
                      AND decode_status IN ('pending','transaction_unavailable')""",
-                signature, status, DECODER_VERSION, raw_id,
+                signature, status, DECODER_VERSION, raw_id, slot,
             )
     LOG.debug("decode attempt completed provider=%s signature=%s status=%s attempt=%s",
               provider.provider_id, signature[:10], status, attempt_number)
