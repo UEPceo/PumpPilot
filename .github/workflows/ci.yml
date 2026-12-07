@@ -68,6 +68,17 @@ jobs:
           for n in 10000 50000 100000; do
             cargo run --locked --release --bin adaptive_soak -- --transactions "$n" | tee "adaptive-soak-$n-summary.json"
           done
+          python - <<'PY'
+          import json
+          for n in (10000, 50000, 100000):
+              with open(f"adaptive-soak-{n}-summary.json", encoding="utf-8") as handle:
+                  report = json.load(handle)
+              assert report.get("mode") == "synthetic_delayed_regime_signal_not_market_data"
+              assert report.get("market_data_backed") is False
+              assert report.get("production_learning_validated") is False
+              assert report.get("profitability_gate_adaptive_oos") == "diagnostic_only_not_promotable"
+          print("Synthetic adaptive soak is diagnostic only; it cannot pass a production profitability gate.")
+          PY
       - name: Publish virtual-lab and scaled paper-soak evidence
         uses: actions/upload-artifact@v4
         with:
