@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, patch
 
 from collector.pump_fee_evidence import (
     PumpFeeEvidenceError, RpcAccountEvidence, fetch_dual_rpc_fee_evidence,
-    fetch_dual_rpc_mint_fee_evidence,
+    fetch_dual_rpc_mint_fee_evidence, fetch_dual_rpc_account_batch,
 )
 
 
@@ -54,6 +54,63 @@ class PumpFeeEvidenceTests(unittest.IsolatedAsyncioTestCase):
                 await fetch_dual_rpc_fee_evidence(
                     object(), kind="pump_global", address="addr",
                     rpc_a="https://a.example", rpc_b="https://b.example",
+                )
+
+
+    async def test_account_batch_uses_one_request_per_provider_and_min_context_slot(self):
+        import json
+        class Response:
+            status = 200
+            headers = {}
+            def __init__(self, payload): self.payload = payload
+            async def json(self, content_type=None): return self.payload
+        class Context:
+            def __init__(self, response): self.response = response
+            async def __aenter__(self): return self.response
+            async def __aexit__(self, *args): return False
+        class Session:
+            def __init__(self): self.calls = []
+            def post(self, url, *, headers, json):
+                self.calls.append((url, json))
+                slot = 101 if url.endswith("a.example") else 102
+                values = [
+                    {"owner": "owner", "data": [base64.b64encode(address.encode()).decode(), "base64"]}
+                    for address in json["params"][0]
+                ]
+                return Context(Response({"result": {"context": {"slot": slot}, "value": values}}))
+        session = Session()
+        with patch("collector.pump_fee_evidence.wait_for_rpc_url", new=AsyncMock()):
+            result = await fetch_dual_rpc_account_batch(
+                session, addresses=["global", "fee_config", "mint"],
+                rpc_a="https://a.example", rpc_b="https://b.example",
+                min_context_slot=100,
+            )
+        self.assertEqual(len(session.calls), 2)
+        self.assertEqual(set(result), {"global", "fee_config", "mint"})
+        self.assertEqual(result["global"][0].slot, 101)
+        self.assertEqual(result["global"][1].slot, 102)
+        for _, request in session.calls:
+            self.assertEqual(request["method"], "getMultipleAccounts")
+            self.assertEqual(request["params"][1]["minContextSlot"], 100)
+
+    async def test_account_batch_rejects_context_behind_minimum(self):
+        class Response:
+            status = 200
+            headers = {}
+            async def json(self, content_type=None):
+                return {"result": {"context": {"slot": 99}, "value": [
+                    {"owner": "owner", "data": [base64.b64encode(b"account").decode(), "base64"]}
+                ]}}
+        class Context:
+            async def __aenter__(self): return Response()
+            async def __aexit__(self, *args): return False
+        class Session:
+            def post(self, *args, **kwargs): return Context()
+        with patch("collector.pump_fee_evidence.wait_for_rpc_url", new=AsyncMock()):
+            with self.assertRaisesRegex(PumpFeeEvidenceError, "context_behind_minimum"):
+                await fetch_dual_rpc_account_batch(
+                    Session(), addresses=["mint"], rpc_a="https://a.example",
+                    rpc_b="https://b.example", min_context_slot=100,
                 )
 
 
