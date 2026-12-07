@@ -326,6 +326,26 @@ class TokenLaunchTrackingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(connection.args[6], "partial")
 
 
+    async def test_non_pump_create_instruction_cannot_complete_pump_metadata(self):
+        from datetime import datetime, timezone
+
+        class FakeConnection:
+            async def execute(self, sql, *args):
+                self.args = args
+
+        connection = FakeConnection()
+        event = {
+            "relation": "created", "mint": "TradeMint", "actor_wallet": "Creator",
+            "program_id": "OtherProgram1111111111111111111111111111111",
+            "decoder_version": "test",
+        }
+        await persist_token_launch_record(
+            connection, "helius", 456, datetime(2026, 12, 3, tzinfo=timezone.utc), event,
+        )
+        self.assertEqual(connection.args[6], "partial")
+        self.assertIsNone(connection.args[3])
+
+
 class DecodeAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
     async def test_attempt_is_counted_before_slow_rpc_work(self):
         class FakeConnection:
