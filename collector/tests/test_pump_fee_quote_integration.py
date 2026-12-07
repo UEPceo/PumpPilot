@@ -34,7 +34,7 @@ class PumpFeeQuoteIntegrationTests(unittest.IsolatedAsyncioTestCase):
                                 (), DecodedFees(100, 50, 25)))
         self.mint_ev = ev("spl_token_mint", SPL_TOKEN,
                           {"supply_raw": 1_000_000, "decimals": 6, "initialized": True})
-        self.curve = SimpleNamespace(token_total_supply=1_000_000,
+        self.curve = SimpleNamespace(mint="mint", token_total_supply=1_000_000,
             virtual_quote_reserves=1_000, virtual_token_reserves=1_000, slot=101)
 
     async def test_fetch_schedule_batches_fee_and_spl_mint_accounts_without_epoch_call(self):
