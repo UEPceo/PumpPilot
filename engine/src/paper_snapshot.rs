@@ -1584,7 +1584,7 @@ mod tests {
             "mint":"{mint}","quote_mint":"{quote}","leg":"sell",
             "transaction_signature":"{sell_sig}","quote_decimals":9,
             "transaction_digest":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-            "pre_state_digest":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "pre_state_digest":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
             "post_state_digest":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
             "slot":102,"simulation_slot":101,"blockhash_valid":true,"transaction_built":true,
             "simulation_succeeded":true,"exact_account_delta_verified":true,
