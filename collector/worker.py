@@ -324,28 +324,45 @@ def transaction_observed_at(transaction: dict) -> datetime | None:
 
 
 async def persist_token_launch_record(
-    conn, provider_id: str, slot: int, evidence_time: datetime, event: dict,
+    conn, provider_id: str, slot: int, observed_at: datetime | None, event: dict,
 ) -> None:
-    """Track a Pump mint from first trade without inventing creator or launch time."""
+    """Track first trades as partial; complete metadata only from a timed create instruction."""
     relation = event.get("relation")
     if relation not in {"created", "bought", "sold"}:
         return
     is_create = relation == "created"
+    creator = event["actor_wallet"] if is_create else None
+    created_slot = slot if is_create else None
+    # received_at is not a launch timestamp. Only a Pump create instruction
+    # with a real, timezone-aware on-chain blockTime may complete metadata.
+    metadata_complete = bool(
+        is_create
+        and event.get("program_id") == "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+        and isinstance(creator, str) and creator.strip()
+        and isinstance(slot, int) and not isinstance(slot, bool) and slot > 0
+        and isinstance(observed_at, datetime) and observed_at.tzinfo is not None
+    )
+    created_at = observed_at if metadata_complete else None
+    completeness = "complete" if metadata_complete else "partial"
     await conn.execute(
         """INSERT INTO token_launches
            (mint,creator,created_slot,created_at,program_id,decoder_version,
             completeness,first_seen_provider)
-           VALUES($1,$2,$3,$4,$5,$6,'partial',$7)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8)
            ON CONFLICT(mint) DO UPDATE SET
              creator=COALESCE(token_launches.creator,EXCLUDED.creator),
              created_slot=COALESCE(token_launches.created_slot,EXCLUDED.created_slot),
-             created_at=COALESCE(token_launches.created_at,EXCLUDED.created_at),
+             created_at=CASE WHEN EXCLUDED.completeness='complete'
+                             THEN EXCLUDED.created_at ELSE token_launches.created_at END,
              program_id=CASE WHEN EXCLUDED.creator IS NOT NULL
                              THEN EXCLUDED.program_id ELSE token_launches.program_id END,
-             decoder_version=EXCLUDED.decoder_version""",
-        event["mint"], event["actor_wallet"] if is_create else None,
-        slot if is_create else None, evidence_time if is_create else None,
-        event["program_id"], event["decoder_version"], provider_id,
+             decoder_version=EXCLUDED.decoder_version,
+             completeness=CASE
+               WHEN token_launches.completeness='complete'
+                 OR EXCLUDED.completeness='complete' THEN 'complete'
+               ELSE 'partial' END""",
+        event["mint"], creator, created_slot, created_at,
+        event["program_id"], event["decoder_version"], completeness, provider_id,
     )
 
 
@@ -408,7 +425,7 @@ async def persist_decoded_event(
             if not decoded:
                 return False
 
-            await persist_token_launch_record(conn, provider_id, slot, evidence_time, event)
+            await persist_token_launch_record(conn, provider_id, slot, observed_at, event)
 
             for entity_id, kind in ((actor, "wallet"), (mint, "token")):
                 await conn.execute(
