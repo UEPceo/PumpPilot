@@ -133,6 +133,19 @@ async def record_entry(
         raise ValueError("decision_not_authorized_for_paper_entry")
     if not isinstance(evidence, dict) or not isinstance(position, dict) or not isinstance(fill, dict):
         raise ValueError("invalid_paper_payload")
+    # Every persisted position must carry an immutable learner cohort key.
+    # Otherwise a later close can be scored financially but silently omitted
+    # from paper_edge_outcomes, leaving the adaptive learner blind to the trade.
+    adaptive_edge = evidence.get("adaptive_edge")
+    if not isinstance(adaptive_edge, dict):
+        raise ValueError("adaptive_edge_metadata_missing")
+    regime = adaptive_edge.get("regime")
+    setup = adaptive_edge.get("setup")
+    if (not isinstance(regime, int) or isinstance(regime, bool)
+            or not 0 <= regime <= 255
+            or not isinstance(setup, int) or isinstance(setup, bool)
+            or not 0 <= setup <= 65535):
+        raise ValueError("adaptive_edge_metadata_invalid")
     if not isinstance(engine_version, str) or not 1 <= len(engine_version) <= 64:
         raise ValueError("invalid_engine_version")
     _number(fill.get("filled_size_sol"), "filled_size_sol")
