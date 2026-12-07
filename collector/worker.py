@@ -202,6 +202,49 @@ async def store_raw_notification(
         return int(row["id"]) if row else None
 
 
+def classify_notification_before_hydration(notification: dict, program_id: str) -> str | None:
+    """Classify notifications that cannot contain a successful invocation of the watched program.
+
+    logsSubscribe mentions are account-key matches, not proof that the program executed.
+    Keep the raw row durable, but avoid an expensive dual-RPC getTransaction for unrelated
+    account mentions and already-failed transactions. Missing/empty logs fail open.
+    """
+    params = notification.get("params")
+    result = params.get("result") if isinstance(params, dict) else None
+    value = result.get("value") if isinstance(result, dict) else None
+    if not isinstance(value, dict):
+        return None
+    if value.get("err") is not None:
+        return "failed_transaction"
+    logs = value.get("logs")
+    if not isinstance(logs, list) or not logs:
+        return None
+    # Solana may truncate oversized transaction logs. Never infer absence of an
+    # invocation from a payload that advertises truncation or approaches the cap.
+    if any(isinstance(line, str) and "log truncated" in line.lower() for line in logs):
+        return None
+    if sum(len(line.encode("utf-8")) for line in logs if isinstance(line, str)) >= 9000:
+        return None
+    invoke_prefix = f"Program {program_id} invoke ["
+    if any(isinstance(line, str) and line.startswith(invoke_prefix) for line in logs):
+        return None
+    return "no_matching_instruction"
+
+
+async def mark_raw_notification_classified(
+    pool: asyncpg.Pool, raw_id: int, decode_status: str,
+) -> None:
+    if decode_status not in {"failed_transaction", "no_matching_instruction"}:
+        raise ValueError("unsupported_raw_notification_prefilter_status")
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """UPDATE collector_raw_notifications
+               SET decode_status=$2, decoder_version=$3, last_decode_attempt_at=now()
+               WHERE id=$1 AND decode_status='pending'""",
+            raw_id, decode_status, DECODER_VERSION,
+        )
+
+
 async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, signature: str):
     request = {
         "jsonrpc": "2.0", "id": 1, "method": "getTransaction",
@@ -1042,6 +1085,13 @@ async def consume_provider(
                         program_id, message,
                     )
                     if raw_id is None:
+                        continue
+                    # logsSubscribe "mentions" matches account keys, not only actual
+                    # program invocations. Classify obvious non-events from the durable
+                    # notification before spending dual-RPC hydration capacity.
+                    prefilter_status = classify_notification_before_hydration(message, program_id)
+                    if prefilter_status is not None:
+                        await mark_raw_notification_classified(pool, raw_id, prefilter_status)
                         continue
                     # Persist raw first. Never block websocket intake on a saturated
                     # in-memory decoder queue: slot heartbeats must keep flowing, while

@@ -8,6 +8,7 @@ from collector.worker import (
     fetch_transactions_from_providers, decoded_event_fingerprint,
     persist_token_launch_record, mark_decode_attempt_started,
     provider_disconnect_reason, enqueue_persisted_notification,
+    classify_notification_before_hydration,
 )
 
 
@@ -499,6 +500,60 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pool.connection.args[3], 86400)
         self.assertEqual(pool.connection.args[4], [42])
         worker._DECODE_QUEUE_ACTIVE_IDS.clear()
+
+
+class NotificationPreHydrationFilterTests(unittest.TestCase):
+    PROGRAM = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+
+    def notification(self, value):
+        return {"params": {"result": {"value": value}}}
+
+    def test_account_mention_without_program_invocation_is_skipped(self):
+        message = self.notification({
+            "err": None,
+            "logs": [
+                "Program ComputeBudget111111111111111111111111111111 invoke [1]",
+                "Program 9KGuApSJZmxHaFzk7pYM6W3feZvowVT1q6thnEGsTfzv success",
+            ],
+        })
+        self.assertEqual(
+            classify_notification_before_hydration(message, self.PROGRAM),
+            "no_matching_instruction",
+        )
+
+    def test_actual_target_program_invocation_requires_full_hydration(self):
+        message = self.notification({
+            "err": None,
+            "logs": [f"Program {self.PROGRAM} invoke [1]", "Program log: Instruction: Buy"],
+        })
+        self.assertIsNone(classify_notification_before_hydration(message, self.PROGRAM))
+
+    def test_failed_transaction_is_classified_without_hydration(self):
+        message = self.notification({
+            "err": {"InstructionError": [0, "Custom"]},
+            "logs": [f"Program {self.PROGRAM} invoke [1]", "Program failed"],
+        })
+        self.assertEqual(
+            classify_notification_before_hydration(message, self.PROGRAM),
+            "failed_transaction",
+        )
+
+    def test_missing_or_empty_logs_fail_open_to_full_hydration(self):
+        self.assertIsNone(classify_notification_before_hydration({}, self.PROGRAM))
+        self.assertIsNone(classify_notification_before_hydration(
+            self.notification({"err": None, "logs": []}), self.PROGRAM,
+        ))
+        self.assertIsNone(classify_notification_before_hydration(
+            self.notification({"err": None}), self.PROGRAM,
+        ))
+
+    def test_truncated_or_near_limit_logs_fail_open_to_full_hydration(self):
+        self.assertIsNone(classify_notification_before_hydration(
+            self.notification({"err": None, "logs": ["Log truncated"]}), self.PROGRAM,
+        ))
+        self.assertIsNone(classify_notification_before_hydration(
+            self.notification({"err": None, "logs": ["x" * 9000]}), self.PROGRAM,
+        ))
 
 
 class DecodeQueueClaimDedupTests(unittest.IsolatedAsyncioTestCase):
