@@ -448,7 +448,8 @@ async def persist_decoded_event(
                          quote_direction_consistent=EXCLUDED.quote_direction_consistent,
                          balance_status=EXCLUDED.balance_status,details=EXCLUDED.details,
                          observed_at=COALESCE(EXCLUDED.observed_at,collector_event_balance_deltas.observed_at),
-                         received_at=GREATEST(collector_event_balance_deltas.received_at,EXCLUDED.received_at)""",
+                         received_at=GREATEST(collector_event_balance_deltas.received_at,EXCLUDED.received_at)
+                       WHERE collector_event_balance_deltas.provider_id=EXCLUDED.provider_id""",
                     signature, slot, event_index, event["program_id"], provider_id,
                     actor, mint, relation, balance_delta["token_delta_raw"],
                     balance_delta["token_decimals"], balance_delta["quote_mint"],
@@ -486,7 +487,8 @@ async def persist_decoded_event(
                          attribution_status=EXCLUDED.attribution_status,
                          source_attribution=EXCLUDED.source_attribution,
                          observed_at=GREATEST(collector_capital_flow_events.observed_at,EXCLUDED.observed_at),
-                         decoder_version=EXCLUDED.decoder_version,details=EXCLUDED.details""",
+                         decoder_version=EXCLUDED.decoder_version,details=EXCLUDED.details
+                       WHERE collector_capital_flow_events.provider_id=EXCLUDED.provider_id""",
                     signature, slot, event_index, event["program_id"], provider_id,
                     actor, mint, flow["quote_mint"], flow["direction"],
                     flow["quote_amount_raw"], flow["quote_decimals"],
