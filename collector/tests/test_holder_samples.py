@@ -3,7 +3,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from collector.holder_samples import (HolderSampleError, _b58decode, _b58encode, _safe_failure_reason as holder_failure_reason,\n                                       observe_holder_sample_with_quorum, parse_token_account)
+from collector.holder_samples import (HolderSampleError, _b58decode, _b58encode, _safe_failure_reason as holder_failure_reason,
+                                       observe_holder_sample_with_quorum, parse_token_account)
 from collector.mint_authorities import TOKEN_PROGRAM, TOKEN_2022_PROGRAM, _safe_failure_reason as mint_failure_reason
 
 
