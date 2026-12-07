@@ -126,6 +126,85 @@ async def _rpc_account(
     return RpcAccountEvidence(address, owner, raw, slot)
 
 
+async def _rpc_multiple_accounts(
+    session: aiohttp.ClientSession, url: str, bearer: str,
+    addresses: list[str], min_context_slot: int | None = None,
+) -> list[RpcAccountEvidence]:
+    """Fetch a bounded account set at one provider context slot."""
+    headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
+    config = {"encoding": "base64", "commitment": "confirmed"}
+    if min_context_slot is not None:
+        config["minContextSlot"] = min_context_slot
+    try:
+        payload = await _post_rpc_json(
+            session, url, headers,
+            {"jsonrpc": "2.0", "id": 1, "method": "getMultipleAccounts",
+             "params": [addresses, config]},
+            "rpc_multiple_accounts",
+        )
+    except PumpFeeEvidenceError:
+        raise
+    except Exception:
+        raise PumpFeeEvidenceError("rpc_multiple_accounts_transport_failed") from None
+    if not isinstance(payload, dict) or payload.get("error"):
+        raise PumpFeeEvidenceError("rpc_multiple_accounts_response_invalid")
+    result = payload.get("result")
+    context = result.get("context") if isinstance(result, dict) else None
+    values = result.get("value") if isinstance(result, dict) else None
+    slot = context.get("slot") if isinstance(context, dict) else None
+    if isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0:
+        raise PumpFeeEvidenceError("rpc_multiple_accounts_slot_invalid")
+    if min_context_slot is not None and slot < min_context_slot:
+        raise PumpFeeEvidenceError("rpc_multiple_accounts_context_behind_minimum")
+    if not isinstance(values, list) or len(values) != len(addresses):
+        raise PumpFeeEvidenceError("rpc_multiple_accounts_value_invalid")
+    rows = []
+    for address, value in zip(addresses, values):
+        if not isinstance(value, dict):
+            raise PumpFeeEvidenceError("rpc_account_missing")
+        owner, data = value.get("owner"), value.get("data")
+        if not isinstance(owner, str) or not isinstance(data, list) or len(data) != 2 or data[1] != "base64":
+            raise PumpFeeEvidenceError("rpc_account_encoding_invalid")
+        try:
+            raw = base64.b64decode(data[0], validate=True)
+        except Exception:
+            raise PumpFeeEvidenceError("rpc_account_base64_invalid") from None
+        if not raw:
+            raise PumpFeeEvidenceError("rpc_account_empty")
+        rows.append(RpcAccountEvidence(address, owner, raw, slot))
+    return rows
+
+
+async def fetch_dual_rpc_account_batch(
+    session: aiohttp.ClientSession, *, addresses: list[str], rpc_a: str, rpc_b: str,
+    bearer_a: str = "", bearer_b: str = "", min_context_slot: int | None = None,
+    max_slot_gap: int = 2,
+) -> dict[str, tuple[RpcAccountEvidence, RpcAccountEvidence]]:
+    """Fetch one account batch from each independent RPC and require byte-identical quorum."""
+    _validate_rpc_pair(rpc_a, rpc_b)
+    if (not isinstance(addresses, list) or not addresses or len(addresses) > 100
+            or any(not isinstance(address, str) or not address for address in addresses)
+            or len(set(addresses)) != len(addresses)
+            or isinstance(max_slot_gap, bool) or not isinstance(max_slot_gap, int) or max_slot_gap < 0
+            or (min_context_slot is not None and (
+                isinstance(min_context_slot, bool) or not isinstance(min_context_slot, int)
+                or min_context_slot <= 0
+            ))):
+        raise PumpFeeEvidenceError("rpc_account_batch_request_invalid")
+    rows_a, rows_b = await asyncio.gather(
+        _rpc_multiple_accounts(session, rpc_a, bearer_a, addresses, min_context_slot),
+        _rpc_multiple_accounts(session, rpc_b, bearer_b, addresses, min_context_slot),
+    )
+    if abs(rows_a[0].slot - rows_b[0].slot) > max_slot_gap:
+        raise PumpFeeEvidenceError("rpc_account_batch_provider_slot_gap")
+    result = {}
+    for address, account_a, account_b in zip(addresses, rows_a, rows_b):
+        if account_a.owner != account_b.owner or account_a.data != account_b.data:
+            raise PumpFeeEvidenceError("fee_account_provider_state_conflict")
+        result[address] = (account_a, account_b)
+    return result
+
+
 async def fetch_dual_rpc_fee_evidence(
     session: aiohttp.ClientSession,
     *,
