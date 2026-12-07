@@ -110,11 +110,13 @@ jobs:
         run: |
           python - <<'PY'
           import asyncio, json, os, asyncpg
+          from datetime import datetime
           async def main():
               conn = await asyncpg.connect(os.environ["DATABASE_URL"])
               try:
                   feeds = await conn.fetch("SELECT provider_id, connected, integrity_blocked, last_slot, last_heartbeat_at, last_error FROM collector_feeds ORDER BY provider_id")
                   started_at = os.environ["OBSERVATION_STARTED_AT"]
+                  window_start = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
                   counts = {}
                   for table in ("collector_raw_notifications", "collector_decoded_events", "collector_market_snapshots", "collector_ohlcv_candles"):
                       counts[table] = await conn.fetchval(f'SELECT count(*) FROM "{table}"')
@@ -145,7 +147,7 @@ jobs:
                   selected = [x for x in feeds if x["provider_id"] in required]
                   if {x["provider_id"] for x in selected} != required:
                       raise SystemExit("Both provider registrations are not present")
-                  if not all(x["connected"] and x["last_heartbeat_at"] and x["last_heartbeat_at"].isoformat() >= started_at for x in selected):
+                  if not all(x["connected"] and x["last_heartbeat_at"] and x["last_heartbeat_at"] >= window_start for x in selected):
                       raise SystemExit("Both RPC providers must heartbeat during this observation window")
                   if any(x["integrity_blocked"] for x in selected):
                       raise SystemExit("Provider integrity latch is active; do not use this dataset")
