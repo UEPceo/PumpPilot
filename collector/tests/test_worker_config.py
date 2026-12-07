@@ -733,5 +733,28 @@ class PendingRetryFailureResilienceTests(unittest.IsolatedAsyncioTestCase):
                 )
 
 
+    async def test_same_signature_from_peer_provider_is_not_enqueued_twice(self):
+        import collector.worker as worker
+        worker._DECODE_QUEUE_ACTIVE_IDS.clear()
+        worker._DECODE_QUEUE_ACTIVE_SIGNATURES.clear()
+        alpha = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
+        beta = Provider("beta", "wss://beta.example/ws", "https://beta.example/rpc")
+        queue = asyncio.Queue(maxsize=4)
+
+        self.assertTrue(enqueue_persisted_notification(
+            queue, (alpha, 601, "shared-signature", 901, None), "alpha",
+        ))
+        self.assertTrue(enqueue_persisted_notification(
+            queue, (beta, 602, "shared-signature", 901, None), "beta",
+        ))
+        self.assertEqual(queue.qsize(), 1)
+        self.assertIn("shared-signature", worker._DECODE_QUEUE_ACTIVE_SIGNATURES)
+
+        queued = queue.get_nowait()
+        queue.task_done()
+        worker._DECODE_QUEUE_ACTIVE_IDS.discard(queued[1])
+        worker._DECODE_QUEUE_ACTIVE_SIGNATURES.discard(queued[2])
+
+
 if __name__ == "__main__":
     unittest.main()
