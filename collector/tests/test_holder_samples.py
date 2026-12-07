@@ -1,7 +1,10 @@
 import base64
 import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
-from collector.holder_samples import HolderSampleError, _b58decode, _b58encode, parse_token_account
+from collector.holder_samples import (HolderSampleError, _b58decode, _b58encode,
+                                       observe_holder_sample_with_quorum, parse_token_account)
 from collector.mint_authorities import TOKEN_PROGRAM, TOKEN_2022_PROGRAM
 
 
@@ -46,6 +49,24 @@ class HolderSampleParserTests(unittest.TestCase):
         with self.assertRaisesRegex(HolderSampleError, "token_account_not_initialized"):
             parse_token_account(self.mint, TOKEN_PROGRAM, "token-account",
                                 self.account_value(state=0))
+
+
+class HolderSampleQuorumDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_partial_quorum_reports_safe_provider_failure_reasons(self):
+        providers = [SimpleNamespace(provider_id="chainstack"), SimpleNamespace(provider_id="publicnode")]
+        failures = [HolderSampleError("holder_mapping_slot_mismatch"), TimeoutError()]
+        with patch("collector.holder_samples.fetch_holder_sample", new=AsyncMock(side_effect=failures)), \
+             patch("collector.holder_samples.persist_holder_sample", new=AsyncMock()) as persist:
+            result = await observe_holder_sample_with_quorum(
+                object(), object(), providers, "mint", TOKEN_PROGRAM, "1000"
+            )
+        persist.assert_not_awaited()
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["provider_count"], 0)
+        self.assertEqual(result["failure_reasons"], [
+            {"provider_id": "chainstack", "reason": "holder_mapping_slot_mismatch"},
+            {"provider_id": "publicnode", "reason": "TimeoutError"},
+        ])
 
 
 if __name__ == "__main__":
