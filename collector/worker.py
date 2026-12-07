@@ -219,6 +219,12 @@ def classify_notification_before_hydration(notification: dict, program_id: str) 
     logs = value.get("logs")
     if not isinstance(logs, list) or not logs:
         return None
+    # Solana may truncate oversized transaction logs. Never infer absence of an
+    # invocation from a payload that advertises truncation or approaches the cap.
+    if any(isinstance(line, str) and "log truncated" in line.lower() for line in logs):
+        return None
+    if sum(len(line.encode("utf-8")) for line in logs if isinstance(line, str)) >= 9000:
+        return None
     invoke_prefix = f"Program {program_id} invoke ["
     if any(isinstance(line, str) and line.startswith(invoke_prefix) for line in logs):
         return None
