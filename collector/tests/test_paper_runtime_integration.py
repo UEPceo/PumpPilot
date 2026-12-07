@@ -71,6 +71,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "evidence": {
                 "provider_agreement_coverage_pct": 100.0,
                 "provider_count": 2, "slot_gap_detected": False, "synthetic": True,
+                "adaptive_edge": {"regime": 2, "setup": 17},
             },
             "request": {
                 "idempotency_key": self.key, "mint": "synthetic-runtime-mint",

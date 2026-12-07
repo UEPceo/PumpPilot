@@ -53,6 +53,7 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 "provider_agreement_coverage_pct": 100.0,
                 "provider_count": 2, "slot_gap_detected": False,
                 "synthetic": True, "fixture_id": "paper-ledger-integration",
+                "adaptive_edge": {"regime": 2, "setup": 17},
             },
             "request": {
                 "idempotency_key": key, "mint": "synthetic-mint-ledger",
@@ -77,6 +78,39 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             position=payload["position"], engine_version="integration-test",
             observed_at=datetime.now(timezone.utc),
         )
+
+    async def test_entry_rejects_missing_adaptive_cohort_before_mutation(self):
+        payload = self.entry_payload("missing-adaptive-cohort")
+        del payload["evidence"]["adaptive_edge"]
+        with self.assertRaisesRegex(ValueError, "adaptive_edge_metadata_missing"):
+            await self.persist_entry(payload)
+        async with self.pool.acquire() as conn:
+            positions = await conn.fetchval(
+                "SELECT COUNT(*) FROM paper_positions WHERE account_id=$1", self.account_id
+            )
+            decisions = await conn.fetchval(
+                "SELECT COUNT(*) FROM paper_decisions WHERE account_id=$1", self.account_id
+            )
+        self.assertEqual(positions, 0)
+        self.assertEqual(decisions, 0)
+
+    async def test_entry_rejects_invalid_adaptive_cohort_before_mutation(self):
+        for invalid in (
+            {"regime": True, "setup": 1},
+            {"regime": 256, "setup": 1},
+            {"regime": 1, "setup": -1},
+            {"regime": 1, "setup": 65536},
+            {"regime": "2", "setup": 1},
+        ):
+            payload = self.entry_payload(f"invalid-adaptive-{len(str(invalid))}-{invalid.get('regime')}")
+            payload["evidence"]["adaptive_edge"] = invalid
+            with self.assertRaisesRegex(ValueError, "adaptive_edge_metadata_invalid"):
+                await self.persist_entry(payload)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(
+                await conn.fetchval("SELECT COUNT(*) FROM paper_positions WHERE account_id=$1", self.account_id),
+                0,
+            )
 
     async def test_concurrent_distinct_entries_cannot_exceed_open_position_limit(self):
         async with self.pool.acquire() as conn:
