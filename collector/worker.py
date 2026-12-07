@@ -347,7 +347,8 @@ async def persist_token_launch_record(
            (mint,creator,created_slot,created_at,program_id,decoder_version,
             completeness,first_seen_provider)
            VALUES($1,$2,$3,$4,$5,$6,
-             CASE WHEN $2 IS NOT NULL AND $3 IS NOT NULL AND $4 IS NOT NULL
+             CASE WHEN $2::text IS NOT NULL AND $3::bigint IS NOT NULL
+                            AND $4::timestamptz IS NOT NULL
                   THEN 'complete' ELSE 'partial' END,$7)
            ON CONFLICT(mint) DO UPDATE SET
              creator=COALESCE(token_launches.creator,EXCLUDED.creator),
