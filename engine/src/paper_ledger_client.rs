@@ -1009,14 +1009,14 @@ mod tests {
                 let count = socket.read(&mut chunk).unwrap();
                 if count == 0 { break; }
                 received.extend_from_slice(&chunk[..count]);
-                if received.windows(4).any(|window| window == b"\\r\\n\\r\\n") {
+                if received.windows(4).any(|window| window == b"\r\n\r\n") {
                     break;
                 }
             }
             thread::sleep(Duration::from_millis(100));
             let body = r#"{"evidence":"ready"}"#;
             let response = format!(
-                "HTTP/1.1 200 OK\\r\\nContent-Length: {}\\r\\nConnection: close\\r\\n\\r\\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(), body
             );
             socket.write_all(response.as_bytes()).unwrap();
