@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-DECODER_VERSION = "pump-public-docs@e244b35ba70864c029411e81ed1bbd4dee4d2926+create_v2-pumpswap-side-v2"
+DECODER_VERSION = "pump-public-docs@e244b35ba70864c029411e81ed1bbd4dee4d2926+create_v2-pumpswap-side-v3-exact-quote"
 SUPPORTED_RELATIONS = {
     "create": "created",
     "create_v2": "created",
@@ -35,10 +35,12 @@ def _exact_quote_in_argument(instruction_data: bytes, definition: dict[str, Any]
     if definition.get("name") != "buy_exact_quote_in_v2":
         return None
     args = definition.get("args") or []
-    if not args or args[0].get("name") != "spendable_quote_in" or args[0].get("type") != "u64":
+    if (len(args) != 2
+            or args[0].get("name") != "spendable_quote_in" or args[0].get("type") != "u64"
+            or args[1].get("name") != "min_base_amount_out" or args[1].get("type") != "u64"):
         return None
-    if len(instruction_data) < 16:
-        raise ValueError("truncated exact quote-in instruction")
+    if len(instruction_data) != 24:
+        raise ValueError("invalid exact quote-in instruction length")
     amount = int.from_bytes(instruction_data[8:16], "little")
     return amount if amount > 0 else None
 
@@ -286,6 +288,24 @@ def decode_transaction(transaction: dict[str, Any], registry: dict[str, dict[str
             actor = account_map.get("user")
         if not actor or not mint:
             continue
+        exact_quote_amount = _exact_quote_in_argument(raw, definition)
+        # PumpSwap's exact quote-in amount is the pool quote-side input. It is
+        # only the traded token's buy notional when the target mint is base_mint.
+        # If the target token is quote_mint, this instruction is wallet-facing
+        # sell flow and the argument is token input, not quote notional.
+        exact_quote_is_quote_asset = not (
+            program_id == "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+            and mint == account_map.get("quote_mint")
+        )
+        if not exact_quote_is_quote_asset:
+            exact_quote_amount = None
+        exact_quote_source = (
+            "pumpswap_idl_buy_exact_quote_in_v2"
+            if exact_quote_amount is not None
+            and program_id == "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+            else "pump_idl_buy_exact_quote_in_v2"
+            if exact_quote_amount is not None else None
+        )
         events.append({
             "event_index": event_index,
             "outer_instruction_index": outer_index,
@@ -299,14 +319,16 @@ def decode_transaction(transaction: dict[str, Any], registry: dict[str, dict[str
             "mint": mint,
             "quote_mint": quote_mint,
             "instruction_quote_amount_raw": (
-                str(_exact_quote_in_argument(raw, definition))
-                if _exact_quote_in_argument(raw, definition) is not None else None
+                str(exact_quote_amount)
+                if exact_quote_amount is not None and quote_mint in QUOTE_MINT_DECIMALS else None
             ),
-            "instruction_quote_decimals": QUOTE_MINT_DECIMALS.get(quote_mint),
+            "instruction_quote_decimals": (
+                QUOTE_MINT_DECIMALS.get(quote_mint)
+                if exact_quote_amount is not None else None
+            ),
             "instruction_quote_source": (
-                "pump_idl_buy_exact_quote_in_v2"
-                if _exact_quote_in_argument(raw, definition) is not None
-                   and quote_mint in QUOTE_MINT_DECIMALS else None
+                exact_quote_source if exact_quote_amount is not None
+                and quote_mint in QUOTE_MINT_DECIMALS else None
             ),
             "account_map": account_map,
             "decoder_version": DECODER_VERSION,

@@ -47,6 +47,20 @@ class OnchainFlowsTests(unittest.TestCase):
         self.assertEqual(flow["quote_decimals"], 9)
         self.assertEqual(flow["source_attribution"], "pump_idl_buy_exact_quote_in_v2")
 
+    def test_pumpswap_exact_quote_in_provenance_is_accepted(self):
+        flow = classify_capital_flow_event(
+            "bought", None, 1,
+            {
+                "quote_mint": WSOL,
+                "quote_amount_raw": "125000000",
+                "quote_decimals": 9,
+                "source": "pumpswap_idl_buy_exact_quote_in_v2",
+            },
+        )
+        self.assertEqual(flow["attribution_status"], "single_swap_instruction_quote_exact")
+        self.assertEqual(flow["quote_amount_raw"], 125000000)
+        self.assertEqual(flow["source_attribution"], "pumpswap_idl_buy_exact_quote_in_v2")
+
     def test_exact_quote_in_is_rejected_for_ambiguous_or_unknown_quote(self):
         instruction_quote = {
             "quote_mint": WSOL, "quote_amount_raw": "125000000",

@@ -205,10 +205,11 @@ class DecoderTests(unittest.TestCase):
         from collector.decoder import _exact_quote_in_argument
         definition = {
             "name": "buy_exact_quote_in_v2",
-            "args": [{"name": "spendable_quote_in", "type": "u64"}],
+            "args": [{"name": "spendable_quote_in", "type": "u64"},
+                     {"name": "min_base_amount_out", "type": "u64"}],
         }
         amount = 125_000_000
-        raw = bytes([0] * 8) + amount.to_bytes(8, "little")
+        raw = bytes([0] * 8) + amount.to_bytes(8, "little") + (500).to_bytes(8, "little")
         self.assertEqual(_exact_quote_in_argument(raw, definition), amount)
         max_cost = {
             "name": "buy_v2",
@@ -217,6 +218,37 @@ class DecoderTests(unittest.TestCase):
         }
         self.assertIsNone(_exact_quote_in_argument(raw, max_cost))
 
+
+    def test_pumpswap_exact_quote_in_is_only_quote_notional_for_base_side_token(self):
+        program = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+        definition = next(v for v in self.registry.values()
+                          if v["program_id"] == program and v["name"] == "buy_exact_quote_in_v2")
+        amount = 125_000_000
+        raw = (bytes(definition["discriminator"]) + amount.to_bytes(8, "little")
+               + (500).to_bytes(8, "little"))
+        keys = [f"amm-{i}" for i in range(len(definition["accounts"]))]
+        keys[1] = "UserWallet111111111111111111111111111111"
+        keys[3] = "TradeTokenMint1111111111111111111111111111"
+        keys[4] = "So11111111111111111111111111111111111111112"
+        ix = {"programId": program, "accounts": keys, "data": b58encode(raw)}
+        tx = {"result": {"transaction": {"message": {"accountKeys": keys, "instructions": [ix]}},
+                         "meta": {"err": None}}}
+        event = decode_transaction(tx, self.registry)[0]
+        self.assertEqual(event["relation"], "bought")
+        self.assertEqual(event["instruction_quote_amount_raw"], str(amount))
+        self.assertEqual(event["instruction_quote_decimals"], 9)
+        self.assertEqual(event["instruction_quote_source"], "pumpswap_idl_buy_exact_quote_in_v2")
+
+        # If the launch token is the pool quote mint, the same argument is
+        # token input for a wallet-facing sell, not quote notional.
+        keys[3] = "So11111111111111111111111111111111111111112"
+        keys[4] = "TradeTokenMint1111111111111111111111111111"
+        ix = {"programId": program, "accounts": keys, "data": b58encode(raw)}
+        tx["result"]["transaction"]["message"]["instructions"] = [ix]
+        event = decode_transaction(tx, self.registry)[0]
+        self.assertEqual(event["relation"], "sold")
+        self.assertIsNone(event["instruction_quote_amount_raw"])
+        self.assertIsNone(event["instruction_quote_source"])
 
     def test_pumpswap_reverse_mint_order_is_normalized_and_ambiguous_pools_are_ignored(self):
         from collector.decoder import _resolve_trade_and_quote_mints
