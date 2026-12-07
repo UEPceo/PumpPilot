@@ -140,6 +140,20 @@ def derive_pumpswap_pool_address(*, index: int, creator: str, base_mint: str,
         raise PumpSwapQuoteError("pumpswap_pool_pda_input_invalid") from None
 
 
+def _protocol_fee_bps_for_quote(global_cfg) -> int:
+    """Return the aggregate protocol rate; buyback is a slice, not an extra fee."""
+    if global_cfg.disable_flags & (1 << 3) or global_cfg.disable_flags & (1 << 4):
+        raise PumpSwapQuoteError("pumpswap_trading_disabled")
+    if (isinstance(global_cfg.protocol_fee_basis_points, bool)
+            or not isinstance(global_cfg.protocol_fee_basis_points, int)
+            or not 0 <= global_cfg.protocol_fee_basis_points <= 10_000
+            or isinstance(global_cfg.buyback_basis_points, bool)
+            or not isinstance(global_cfg.buyback_basis_points, int)
+            or not 0 <= global_cfg.buyback_basis_points <= 10_000):
+        raise PumpSwapQuoteError("pumpswap_fee_rate_invalid")
+    return global_cfg.protocol_fee_basis_points
+
+
 async def fetch_pumpswap_snapshot(
     session: aiohttp.ClientSession, *, mint: str,
     rpc_a: str, rpc_b: str, bearer_a: str = "", bearer_b: str = "",
@@ -186,8 +200,7 @@ async def fetch_pumpswap_snapshot(
     if global_a.owner != PUMPSWAP_PROGRAM_ID:
         raise PumpSwapQuoteError("pumpswap_global_config_owner_mismatch")
     global_cfg = decode_pumpswap_global_config(global_a.data, actual_owner=global_a.owner)
-    if global_cfg.disable_flags & (1 << 3) or global_cfg.disable_flags & (1 << 4):
-        raise PumpSwapQuoteError("pumpswap_trading_disabled")
+    protocol_fee_bps = _protocol_fee_bps_for_quote(global_cfg)
     # buyback_basis_points allocates a slice of the aggregate protocol fee;
     # it is not an additional fee. This read-only quote prices the full
     # protocol_fee_basis_points and does not build recipient-account instructions.
@@ -264,13 +277,13 @@ async def fetch_pumpswap_snapshot(
         lp_fee_bps=t.fees.lp_fee_bps,
     ) for t in fee_cfg.fee_tiers)
     flat = PumpFeeRates(
-        protocol_fee_bps=global_cfg.protocol_fee_basis_points,
+        protocol_fee_bps=protocol_fee_bps,
         creator_fee_bps=pool.creator_fee_bps,
         lp_fee_bps=global_cfg.lp_fee_basis_points,
     )
     try:
         rates = pump_swap_fee_rates(
-            global_cfg.protocol_fee_basis_points, pool.creator_fee_bps,
+            protocol_fee_bps, pool.creator_fee_bps,
             global_cfg.lp_fee_basis_points, tiers if tiers else None, flat,
             pool_index == 0, market_cap,
         )
