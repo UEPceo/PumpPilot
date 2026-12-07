@@ -58,6 +58,22 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
+fn runtime_observation_health(
+    candidate_observations: usize,
+    candidate_error: Option<&str>,
+    local_roundtrip_error: Option<&str>,
+) -> (&'static str, Option<&str>) {
+    if let Some(error) = candidate_error.or(local_roundtrip_error) {
+        ("degraded", Some(error))
+    } else if candidate_observations == 0 {
+        // A healthy process with no fresh candidates is not a healthy market-data pipeline.
+        // Keep managing existing positions, but expose the missing intake as degraded.
+        ("degraded", Some("no_fresh_candidate_observations"))
+    } else {
+        ("healthy", None)
+    }
+}
+
 fn safe_heartbeat_error(value: &str) -> String {
     // Preserve only stable, non-sensitive failure classes from the internal API response.
     // The full response can contain implementation details and must never enter telemetry.
@@ -1546,13 +1562,12 @@ fn run() -> Result<(), String> {
         // Append only newly committed outcomes after the full position snapshot reconciles.
         match runtime.refresh_learner_history(&client, &account_id) {
             Ok(outcomes) => {
-                let heartbeat_status = if candidate_error.is_some() || local_roundtrip_error.is_some() {
-                    "degraded"
-                } else {
-                    "healthy"
-                };
-                let heartbeat_error = candidate_error.as_deref().or(local_roundtrip_error.as_deref())
-                    .map(safe_heartbeat_error);
+                let (heartbeat_status, heartbeat_error) = runtime_observation_health(
+                    candidate_observations,
+                    candidate_error.as_deref(),
+                    local_roundtrip_error.as_deref(),
+                );
+                let heartbeat_error = heartbeat_error.map(safe_heartbeat_error);
                 println!(
                     "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"{}\",\"cycle\":{},\"positions\":{},\"new_closed_outcomes\":{},\"directives_persisted\":{},\"entries_frozen\":{},\"strategy_paused\":{},\"reconcile_ms\":{},\"market_context_fetch_ms\":{},\"position_processing_ms\":{},\"cycle_ms\":{},\"market_context_concurrency\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
                     heartbeat_status, cycles, book.positions().len(), outcomes, directives, book.risk_state().new_entries_frozen,
@@ -1658,6 +1673,22 @@ mod candidate_queue_json_tests {
         assert!(decision.contains("\"action\":\"Watch\""));
         assert!(decision.contains("collector_strategy_input_unavailable"));
         assert!(!decision.contains("EnterPaper"));
+    }
+
+    #[test]
+    fn empty_candidate_intake_is_not_reported_as_healthy() {
+        assert_eq!(
+            super::runtime_observation_health(0, None, None),
+            ("degraded", Some("no_fresh_candidate_observations")),
+        );
+        assert_eq!(
+            super::runtime_observation_health(2, None, None),
+            ("healthy", None),
+        );
+        assert_eq!(
+            super::runtime_observation_health(2, Some("candidate_queue_unavailable"), None),
+            ("degraded", Some("candidate_queue_unavailable")),
+        );
     }
 
     #[test]
