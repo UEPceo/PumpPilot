@@ -143,8 +143,26 @@ class DecoderTests(unittest.TestCase):
         tx = {"result": {"transaction": {"message": {"accountKeys": keys, "instructions": [ix]}},
                          "meta": {"err": None}}}
         event = decode_transaction(tx, self.registry)[0]
-        self.assertEqual(event["relation"], "sold")
+        self.assertEqual(event["relation"], "bought")
         self.assertEqual(event["actor_wallet"], keys[1])
+        self.assertEqual(event["mint"], keys[4])
+        self.assertEqual(event["quote_mint"], keys[3])
+
+    def test_decodes_pumpswap_v2_buy_as_sell_when_launch_token_is_quote_side(self):
+        program = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+        definition = next(v for v in self.registry.values()
+                          if v["program_id"] == program and v["name"] == "buy_v2")
+        keys = [f"amm-{i}" for i in range(len(definition["accounts"]))]
+        keys[1] = "UserWallet111111111111111111111111111111"
+        keys[3] = "So11111111111111111111111111111111111111112"
+        keys[4] = "TradeTokenMint1111111111111111111111111111"
+        ix = {"programId": program, "accounts": keys,
+              "data": b58encode(bytes(definition["discriminator"]))}
+        tx = {"result": {"transaction": {"message": {"accountKeys": keys, "instructions": [ix]}},
+                         "meta": {"err": None}}
+        event = decode_transaction(tx, self.registry)[0]
+        self.assertEqual(event["instruction_name"], "buy_v2")
+        self.assertEqual(event["relation"], "sold")
         self.assertEqual(event["mint"], keys[4])
         self.assertEqual(event["quote_mint"], keys[3])
 
