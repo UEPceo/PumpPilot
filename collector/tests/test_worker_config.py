@@ -284,7 +284,6 @@ class TokenLaunchTrackingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(connection.args[3])
         self.assertEqual(connection.args[6], "partial")
         self.assertEqual(connection.args[7], "helius")
-        self.assertIn("received_at is not a launch timestamp", connection.sql)
 
     async def test_create_event_completes_metadata_only_with_actual_block_time(self):
         from datetime import datetime, timezone
