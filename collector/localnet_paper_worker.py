@@ -216,6 +216,12 @@ async def main() -> None:
     if os.environ.get("PAPER_LOCALNET_WORKER_ENABLED", "false").strip().lower() != "true":
         print("paper_localnet_worker_disabled", flush=True)
         return
+    # Fail closed: the current local_p0_roundtrip executor builds Pump/PumpSwap
+    # instructions, while PAPER candidate economics are assessed on Jupiter.
+    # Until a Jupiter /order BUY -> observed local balance -> fresh SELL runner
+    # exists, automatically executing this worker would validate a different
+    # venue from the strategy decision. Manual fixture tests remain available.
+    raise RuntimeError("paper_localnet_worker_blocked_jupiter_roundtrip_executor_not_implemented")
     database_url = os.environ.get("DATABASE_URL", "").strip()
     if not database_url:
         raise RuntimeError("DATABASE_URL_required")
