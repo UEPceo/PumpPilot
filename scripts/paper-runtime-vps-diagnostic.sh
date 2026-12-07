@@ -40,11 +40,17 @@ import asyncio, json, os, asyncpg
 QUERIES = {
  "heartbeat": "SELECT max(last_seen_at) latest_heartbeat, count(*) FILTER (WHERE last_seen_at > now()-interval '10 minutes') fresh_instances, count(*) total_instances FROM paper_runtime_heartbeats",
  "ledger": "SELECT (SELECT count(*) FROM paper_positions) positions, (SELECT count(*) FROM paper_fills) fills, (SELECT count(*) FROM paper_edge_outcomes) closed_outcomes",
- "candidate_queue": "SELECT candidate_state, count(*) rows FROM paper_candidate_queue GROUP BY candidate_state ORDER BY candidate_state",
+ "candidate_queue": "SELECT candidate_state,count(*) rows,max(last_seen_at) latest_seen FROM paper_candidate_queue GROUP BY candidate_state ORDER BY candidate_state",
  "launch_checkpoints": "SELECT count(*) rows, max(captured_at) latest FROM launch_checkpoints",
  "curve_quotes": "SELECT count(*) rows, max(observed_at) latest, count(*) FILTER (WHERE execution_ready) execution_ready FROM pumpfun_curve_quotes",
  "pumpswap_quotes": "SELECT count(*) rows, max(observed_at) latest FROM pumpfun_pumpswap_quotes",
  "jupiter_quotes": "SELECT count(*) rows, max(observed_at) latest, count(*) FILTER (WHERE execution_ready) execution_ready FROM collector_jupiter_route_quotes",
+ "provider_health": "SELECT f.provider_id,f.connected,f.last_heartbeat_at,f.last_slot,f.last_error,f.integrity_blocked,c.last_notification_at,c.latest_seen_slot,c.last_reconciled_slot FROM collector_feeds f LEFT JOIN collector_provider_checkpoints c USING(provider_id) ORDER BY f.provider_id",
+ "raw_ingestion": "SELECT count(*) total, max(received_at) latest_received, count(*) FILTER (WHERE received_at > now()-interval '10 minutes') received_10m, count(*) FILTER (WHERE decode_status IN ('pending','transaction_unavailable','decode_error')) pending_or_retry, count(*) FILTER (WHERE decode_status='decoded') decoded, count(*) FILTER (WHERE decode_status='no_matching_instruction') no_matching, count(*) FILTER (WHERE decode_status='failed_transaction') failed_tx FROM collector_raw_notifications",
+ "raw_decode_status": "SELECT decode_status,count(*) rows,max(received_at) latest FROM collector_raw_notifications GROUP BY decode_status ORDER BY decode_status",
+ "decoded_events": "SELECT count(*) total,max(received_at) latest_received,max(observed_at) latest_observed,count(*) FILTER (WHERE received_at > now()-interval '10 minutes') received_10m FROM collector_decoded_events",
+ "launch_metadata": "SELECT completeness,count(*) rows,max(created_record_at) latest_record FROM token_launches GROUP BY completeness ORDER BY completeness",
+ "launch_checkpoints": "SELECT count(*) rows,max(captured_at) latest,count(*) FILTER (WHERE completeness='complete') complete_rows,count(*) FILTER (WHERE completeness<>'complete') incomplete_rows FROM launch_checkpoints",
 }
 async def main():
  dsn=os.environ.get("DATABASE_URL")
