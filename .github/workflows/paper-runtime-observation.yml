@@ -148,7 +148,7 @@ jobs:
                       account = UUID(os.environ["PAPER_ACCOUNT_ID"])
                       started_at = os.environ["OBSERVATION_STARTED_AT"]
                       counts = {}
-                      for table in ("paper_strategy_observations", "paper_decisions", "paper_fills", "paper_positions", "paper_edge_outcomes"):
+                      for table in ("paper_strategy_observations", "paper_decisions", "paper_fills", "paper_positions"):
                           counts[table] = await conn.fetchval(
                               f"SELECT count(*) FROM {table} WHERE account_id=$1 AND created_at >= $2::timestamptz",
                               account, started_at
