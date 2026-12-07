@@ -103,6 +103,7 @@ class HolderSampleQuorumDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             headers = {}
             async def __aenter__(self): return self
             async def __aexit__(self, *args): return False
+            def raise_for_status(self): return None
             async def json(self, content_type=None):
                 return {"result": {"context": {"slot": 100}, "value": []}}
         class Session:
