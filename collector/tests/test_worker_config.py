@@ -9,6 +9,7 @@ from collector.worker import (
     persist_token_launch_record, mark_decode_attempt_started,
     provider_disconnect_reason, provider_reconnect_delay, enqueue_persisted_notification,
     classify_notification_before_hydration, should_pause_pending_retries,
+    DECODER_VERSION,
 )
 
 
