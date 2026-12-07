@@ -91,13 +91,12 @@ fn run(transactions:u64)->Result<(),String>{
         }).map_err(str::to_string)?;
     }
     println!(
-        "{{\"service\":\"pumppilot-adaptive-soak\",\"mode\":\"synthetic_delayed_regime_signal_not_market_data\",\"transactions\":{},\"regime_signal_lag_transactions\":{},\"calibration_trades\":{},\"oos_start_sequence\":{},\"oos_baseline\":{},\"oos_adaptive\":{},\"all_trades_baseline\":{},\"all_trades_adaptive\":{},\"blocked_candidates\":{},\"reduced_risk_candidates\":{},\"validated_candidates\":{},\"improvement_oos_pnl_sol\":{:.12},\"improvement_oos_expectancy_sol\":{:.12},\"profitability_gate_adaptive_oos\":\"{}\"}}",
+        "{{\"service\":\"pumppilot-adaptive-soak\",\"mode\":\"synthetic_delayed_regime_signal_not_market_data\",\"transactions\":{},\"regime_signal_lag_transactions\":{},\"calibration_trades\":{},\"oos_start_sequence\":{},\"oos_baseline\":{},\"oos_adaptive\":{},\"all_trades_baseline\":{},\"all_trades_adaptive\":{},\"blocked_candidates\":{},\"reduced_risk_candidates\":{},\"validated_candidates\":{},\"improvement_oos_pnl_sol\":{:.12},\"improvement_oos_expectancy_sol\":{:.12},\"market_data_backed\":false,\"production_learning_validated\":false,\"profitability_gate_adaptive_oos\":\"diagnostic_only_not_promotable\"}}",
         transactions,REGIME_SIGNAL_LAG,calibration_trades,first_oos,
         baseline_oos.json(),adaptive_oos.json(),baseline.json(),adaptive.json(),
         blocked,reduced,validated,adaptive_oos.pnl-baseline_oos.pnl,
         (if adaptive_oos.trades>0 {adaptive_oos.pnl/adaptive_oos.trades as f64}else{0.0})
           -(if baseline_oos.trades>0 {baseline_oos.pnl/baseline_oos.trades as f64}else{0.0}),
-        if adaptive_oos.pnl>0.0 && adaptive_oos.trades>0 {"pass"} else {"fail"}
     );
     Ok(())
 }
