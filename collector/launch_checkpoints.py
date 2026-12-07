@@ -41,7 +41,7 @@ event_evidence AS (
            COUNT(DISTINCT e.actor_wallet) FILTER (WHERE e.relation = 'bought')::integer AS buyers,
            COUNT(DISTINCT e.actor_wallet) FILTER (WHERE e.relation = 'sold')::integer AS sellers,
            MAX(e.slot) AS latest_slot,
-           COUNT(*)::integer AS decoded_event_count
+           COUNT(DISTINCT e.id)::integer AS decoded_event_count
     FROM due d
     LEFT JOIN collector_decoded_events e
       ON e.mint = d.mint
