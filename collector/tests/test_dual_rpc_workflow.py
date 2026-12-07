@@ -48,6 +48,7 @@ class DualRpcWorkflowTimestampTests(unittest.TestCase):
         self.assertIn('COLLECTOR_PENDING_RETRY_INTERVAL_SECONDS: "15"', self.workflow)
         self.assertIn('COLLECTOR_PENDING_RETRY_QUEUE_HIGH_WATERMARK: "0.60"', self.workflow)
         self.assertIn('COLLECTOR_PENDING_RETRY_QUEUE_LOW_WATERMARK: "0.25"', self.workflow)
+        self.assertIn('COLLECTOR_SHUTDOWN_GRACE_SECONDS: "180"', self.workflow)
         self.assertIn('PAPER_RECONCILE_INTERVAL_SECONDS: "30"', self.workflow)
 
     def test_strategy_observer_verification_binds_aware_datetime(self):
