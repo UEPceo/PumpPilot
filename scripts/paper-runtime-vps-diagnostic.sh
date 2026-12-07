@@ -26,7 +26,7 @@ docker compose -f deployment/docker-compose.yml ps
 echo
 echo "=== Required runtime configuration presence (values are never printed) ==="
 for key in DATABASE_URL SOLANA_PROVIDER_A_HTTP SOLANA_PROVIDER_B_HTTP PAPER_ACCOUNT_ID PUMPPILOT_INTERNAL_PAPER_SECRET; do
-  if grep -Eq "^\${key}=.+" .env 2>/dev/null; then
+  if grep -Eq "^${key}=.+" .env 2>/dev/null; then
     printf '%s: present in .env\n' "$key"
   else
     printf '%s: not confirmed in .env (may be injected by the deployment environment)\n' "$key"
