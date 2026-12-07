@@ -23,6 +23,26 @@ class DualRpcWorkflowTimestampTests(unittest.TestCase):
             self.assertIn(marker, block)
         self.assertNotIn('timestamptz", started_at', block)
 
+    def test_live_collector_overlaps_rust_observer_and_preserves_freshness_window(self):
+        names = (
+            "Start private loopback collector API",
+            "Run real on-chain observation window",
+            "Run bounded Rust StrategyInput evidence observer",
+            "Wait for bounded collector shutdown",
+            "Verify provider registration and persisted observations",
+        )
+        positions = [self.workflow.index(f"- name: {name}") for name in names]
+        self.assertEqual(positions, sorted(positions))
+        collector_step = self.workflow[
+            positions[1]:positions[2]
+        ]
+        self.assertIn("nohup bash -c", collector_step)
+        self.assertIn("COLLECTOR_RUN_SECONDS=$((minutes * 60))", collector_step)
+        self.assertIn("collector-worker.exit", collector_step)
+        self.assertIn('GECKO_MIN_REQUEST_INTERVAL_SECONDS: "20"', self.workflow)
+        self.assertIn('OHLCV_PAIR_REFRESH_SECONDS: "90"', self.workflow)
+        self.assertIn('PAPER_RECONCILE_INTERVAL_SECONDS: "30"', self.workflow)
+
     def test_strategy_observer_verification_binds_aware_datetime(self):
         start = self.workflow.index("- name: Verify StrategyInput observations and PAPER safety boundary")
         end = self.workflow.index("- name: Stop private collector API", start)
