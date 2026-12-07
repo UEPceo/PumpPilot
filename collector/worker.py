@@ -859,9 +859,10 @@ async def reprocess_pending(
         raise RuntimeError("collector pending retry max age must be between 60 and 604800 seconds")
     while True:
         claimed = []
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                rows = await conn.fetch(
+        try:
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    rows = await conn.fetch(
                     """WITH eligible AS (
                          SELECT r.id,
                                 row_number() OVER (
@@ -910,29 +911,28 @@ async def reprocess_pending(
                     PENDING_RETRY_BATCH_SIZE, list(providers.keys()), DECODER_VERSION,
                     PENDING_MAX_AGE_SECONDS, list(_DECODE_QUEUE_ACTIVE_IDS),
                 )
-                for row in rows:
-                    raw_id = int(row["id"])
-                    # A notification can enter the in-memory queue while the
-                    # SELECT is in flight. Re-check before claiming it here.
-                    if raw_id in _DECODE_QUEUE_ACTIVE_IDS:
-                        continue
-                    _DECODE_QUEUE_ACTIVE_IDS.add(raw_id)
-                    await conn.execute(
-                        "UPDATE collector_raw_notifications SET last_decode_attempt_at=now() WHERE id=$1",
-                        raw_id,
-                    )
-                    claimed.append(dict(row))
-        if claimed:
-            try:
+                    for row in rows:
+                        raw_id = int(row["id"])
+                        # A notification can enter the in-memory queue while the
+                        # SELECT is in flight. Re-check before claiming it here.
+                        if raw_id in _DECODE_QUEUE_ACTIVE_IDS:
+                            continue
+                        _DECODE_QUEUE_ACTIVE_IDS.add(raw_id)
+                        claimed.append(dict(row))
+                        await conn.execute(
+                            "UPDATE collector_raw_notifications SET last_decode_attempt_at=now() WHERE id=$1",
+                            raw_id,
+                        )
+            if claimed:
                 completed = await process_pending_retry_batch(
                     pool, providers, session, registry, semaphore, claimed,
                 )
                 LOG.info("pending retry batch claimed=%s completed=%s",
                          len(claimed), completed)
-            finally:
-                _DECODE_QUEUE_ACTIVE_IDS.difference_update(
-                    int(row["id"]) for row in claimed
-                )
+        finally:
+            _DECODE_QUEUE_ACTIVE_IDS.difference_update(
+                int(row["id"]) for row in claimed
+            )
         await asyncio.sleep(PENDING_RETRY_INTERVAL_SECONDS)
 
 
