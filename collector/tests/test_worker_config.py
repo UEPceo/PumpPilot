@@ -325,7 +325,7 @@ class TokenLaunchTrackingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(connection.args[2])
         self.assertIsNone(connection.args[3])
         self.assertTrue(connection.args[7])
-        self.assertIn("PumpSwap create_pool creates a liquidity pool", (await self._worker_source_for_test()) if hasattr(self, "_worker_source_for_test") else "")
+        self.assertIn("program_id=CASE WHEN $8::boolean THEN token_launches.program_id", connection.sql)
         self.assertIn("THEN 'complete' ELSE 'partial' END", connection.sql)
 
     async def test_create_event_without_block_time_does_not_claim_verified_launch_time(self):
