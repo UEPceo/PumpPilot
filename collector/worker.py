@@ -745,8 +745,16 @@ async def mark_decode_attempt_started(pool: asyncpg.Pool, raw_id: int) -> int | 
                    WHEN decode_attempts+1 >= 20 THEN 'max_decode_attempts'
                    ELSE NULL END,
                  last_decode_attempt_at=now()
-               WHERE id=$1 RETURNING decode_attempts""",
-            raw_id,
+               WHERE id=$1
+                 AND (
+                   decode_status IN ('pending','transaction_unavailable')
+                   OR (
+                     decode_status IN ('decoded','no_matching_instruction')
+                     AND decoder_version IS DISTINCT FROM $2
+                   )
+                 )
+               RETURNING decode_attempts""",
+            raw_id, DECODER_VERSION,
         )
     return int(value) if value is not None else None
 
@@ -879,6 +887,17 @@ async def decode_and_persist(
                decoder_version=$3 WHERE id=$1""",
             raw_id, status, DECODER_VERSION,
         )
+        if len(provider_transactions) == expected_sources and status != "pending":
+            # A fully cross-checked hydration covers every watched program in this
+            # signature. Mark peer notification rows to avoid duplicate RPC work.
+            await conn.execute(
+                """UPDATE collector_raw_notifications
+                   SET decode_status=$2, decoder_version=$3,
+                       last_decode_attempt_at=now()
+                   WHERE signature=$1 AND id<>$4
+                     AND decode_status IN ('pending','transaction_unavailable')""",
+                signature, status, DECODER_VERSION, raw_id,
+            )
     LOG.debug("decode attempt completed provider=%s signature=%s status=%s attempt=%s",
               provider.provider_id, signature[:10], status, attempt_number)
 
@@ -977,54 +996,32 @@ async def reprocess_pending(
             async with pool.acquire() as conn:
                 async with conn.transaction():
                     rows = await conn.fetch(
-                    """WITH eligible AS (
-                         SELECT r.id,
-                                row_number() OVER (
-                                  PARTITION BY r.provider_id
-                                  ORDER BY (r.received_at >= now()-interval '10 minutes') DESC,
-                                           r.decode_attempts ASC,
-                                           r.last_decode_attempt_at ASC NULLS FIRST,
-                                           r.received_at DESC
-                                ) AS provider_rank
-                         FROM collector_raw_notifications r
-                         WHERE r.provider_id=ANY($2::text[])
-                           AND (
-                             r.decode_status IN ('pending','transaction_unavailable')
-                             OR (
-                               r.decode_status='decoded'
-                               AND (SELECT count(DISTINCT s.provider_id)
-                                    FROM collector_decoded_event_sources s
-                                    WHERE s.signature=r.signature
-                                      AND s.program_id=r.program_id
-                                      AND s.provider_id=ANY($2::text[])) < cardinality($2::text[])
+                        """SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
+                           FROM collector_raw_notifications r
+                           WHERE r.provider_id=ANY($2::text[])
+                             AND (
+                               r.decode_status IN ('pending','transaction_unavailable')
+                               OR (
+                                 r.decode_status IN ('decoded','no_matching_instruction')
+                                 AND r.decoder_version IS DISTINCT FROM $3
+                               )
                              )
-                             OR (
-                               r.decode_status IN ('decoded','no_matching_instruction')
-                               AND r.decoder_version IS DISTINCT FROM $3
-                               AND r.received_at >= now() - ($4::int * interval '1 second')
+                             AND r.received_at >= now() - ($4::int * interval '1 second')
+                             AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
+                             AND NOT (r.id = ANY($5::bigint[]))
+                             AND NOT (r.signature = ANY($6::text[]))
+                             AND (
+                               r.last_decode_attempt_at IS NULL
+                               OR r.last_decode_attempt_at < now() - make_interval(
+                                    secs => LEAST(300.0, 30.0 * power(2.0, LEAST(r.decode_attempts, 4)))
+                                  )
                              )
-                           )
-                           AND r.received_at >= now() - ($4::int * interval '1 second')
-                           AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
-                           AND NOT (r.id = ANY($5::bigint[]))
-                           AND (
-                             r.last_decode_attempt_at IS NULL
-                             OR r.last_decode_attempt_at < now() - make_interval(
-                                  secs => LEAST(300.0, 30.0 * power(2.0, LEAST(r.decode_attempts, 4)))
-                                )
-                           )
-                       )
-                       SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
-                       FROM eligible e
-                       JOIN collector_raw_notifications r ON r.id=e.id
-                       ORDER BY e.provider_rank,
-                                (r.received_at >= now()-interval '10 minutes') DESC,
-                                r.decode_attempts ASC,
-                                r.received_at DESC
-                       LIMIT $1 FOR UPDATE OF r SKIP LOCKED""",
-                    PENDING_RETRY_BATCH_SIZE, list(providers.keys()), DECODER_VERSION,
-                    PENDING_MAX_AGE_SECONDS, list(_DECODE_QUEUE_ACTIVE_IDS),
-                )
+                           ORDER BY r.received_at DESC, r.decode_attempts ASC
+                           LIMIT $1 FOR UPDATE SKIP LOCKED""",
+                        PENDING_RETRY_BATCH_SIZE, list(providers.keys()), DECODER_VERSION,
+                        PENDING_MAX_AGE_SECONDS, list(_DECODE_QUEUE_ACTIVE_IDS),
+                        list(_DECODE_QUEUE_ACTIVE_SIGNATURES),
+                    )
                     for row in rows:
                         raw_id = int(row["id"])
                         # A notification can enter the in-memory queue while the
@@ -1067,6 +1064,7 @@ async def reprocess_pending(
 # Raw notification IDs stay registered while queued or being decoded/retried.
 # This prevents the DB retry loop from racing the in-memory queue for the same row.
 _DECODE_QUEUE_ACTIVE_IDS: set[int] = set()
+_DECODE_QUEUE_ACTIVE_SIGNATURES: set[str] = set()
 
 _DECODE_QUEUE_FULL_COUNTS: dict[str, int] = {}
 
@@ -1081,11 +1079,13 @@ def enqueue_persisted_notification(
     healthy websocket look stale while the decoder catches up.
     """
     raw_id = int(notification[1])
-    if raw_id in _DECODE_QUEUE_ACTIVE_IDS:
+    signature = str(notification[2])
+    if raw_id in _DECODE_QUEUE_ACTIVE_IDS or signature in _DECODE_QUEUE_ACTIVE_SIGNATURES:
         return True
     try:
         decode_queue.put_nowait(notification)
         _DECODE_QUEUE_ACTIVE_IDS.add(raw_id)
+        _DECODE_QUEUE_ACTIVE_SIGNATURES.add(signature)
         return True
     except asyncio.QueueFull:
         count = _DECODE_QUEUE_FULL_COUNTS.get(provider_id, 0) + 1
@@ -1219,6 +1219,7 @@ async def decode_worker(
     while True:
         provider, raw_id, signature, slot, received_at = await queue.get()
         _DECODE_QUEUE_ACTIVE_IDS.add(int(raw_id))
+        _DECODE_QUEUE_ACTIVE_SIGNATURES.add(str(signature))
         try:
             async with semaphore:
                 await decode_and_persist(
@@ -1231,6 +1232,7 @@ async def decode_worker(
             LOG.exception("decode worker failure signature=%s", signature[:10])
         finally:
             _DECODE_QUEUE_ACTIVE_IDS.discard(int(raw_id))
+            _DECODE_QUEUE_ACTIVE_SIGNATURES.discard(str(signature))
             queue.task_done()
 
 
