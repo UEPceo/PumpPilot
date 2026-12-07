@@ -77,7 +77,7 @@ class DecoderTests(unittest.TestCase):
             + (1000).to_bytes(8, "little")
             + (2000).to_bytes(8, "little")
             + coin_creator_bytes
-            + b"\\x00"
+            + b"\x00"
         )
         instruction_data = bytes(definition["discriminator"]) + args
         ix = {"programId": program, "accounts": keys, "data": b58encode(instruction_data)}
