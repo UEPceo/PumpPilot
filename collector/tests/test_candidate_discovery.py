@@ -69,6 +69,8 @@ class CandidateDiscoveryTests(unittest.TestCase):
         self.assertEqual(result["candidate_state"], "awaiting_engine_input")
         self.assertGreaterEqual(result["preselection_score"], 70)
         self.assertEqual(result["missing_evidence"], [])
+        self.assertEqual(result["engine_handoff_reason"], "mandatory_evidence_complete")
+        self.assertFalse(result["strategy_input_ready"])
         self.assertFalse(result["entry_authorized"])
 
     def test_missing_or_stale_graph_is_required_evidence(self):
