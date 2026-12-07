@@ -776,6 +776,7 @@ async def decode_and_persist(
     provider_transactions = await fetch_transactions_from_providers(
         session, provider, providers, signature,
     )
+    expected_sources = len(providers) if providers else 1
     status = "transaction_unavailable"
     if provider_transactions:
         preferred_transaction = next(
@@ -796,7 +797,6 @@ async def decode_and_persist(
             (transaction.get("meta") or {}).get("err") is not None
             for _, transaction in provider_transactions
         ]
-        expected_sources = len(providers) if providers else 1
         slots_match = all(
             not isinstance(transaction.get("slot"), int)
             or transaction.get("slot") == slot
@@ -1026,9 +1026,11 @@ async def reprocess_pending(
                         raw_id = int(row["id"])
                         # A notification can enter the in-memory queue while the
                         # SELECT is in flight. Re-check before claiming it here.
-                        if raw_id in _DECODE_QUEUE_ACTIVE_IDS:
+                        signature = str(row["signature"])
+                        if raw_id in _DECODE_QUEUE_ACTIVE_IDS or signature in _DECODE_QUEUE_ACTIVE_SIGNATURES:
                             continue
                         _DECODE_QUEUE_ACTIVE_IDS.add(raw_id)
+                        _DECODE_QUEUE_ACTIVE_SIGNATURES.add(signature)
                         claimed.append(dict(row))
                         await conn.execute(
                             "UPDATE collector_raw_notifications SET last_decode_attempt_at=now() WHERE id=$1",
@@ -1056,6 +1058,9 @@ async def reprocess_pending(
         finally:
             _DECODE_QUEUE_ACTIVE_IDS.difference_update(
                 int(row["id"]) for row in claimed
+            )
+            _DECODE_QUEUE_ACTIVE_SIGNATURES.difference_update(
+                str(row["signature"]) for row in claimed
             )
         failure_delay = 5.0
         await asyncio.sleep(PENDING_RETRY_INTERVAL_SECONDS)
