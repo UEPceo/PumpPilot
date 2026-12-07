@@ -322,8 +322,10 @@ class TokenLaunchTrackingTests(unittest.IsolatedAsyncioTestCase):
         }
         await persist_token_launch_record(connection, "chainstack", 456, observed_at, event)
         self.assertEqual(connection.args[1], "CoinCreator")
-        self.assertEqual(connection.args[2], 456)
-        self.assertEqual(connection.args[3], observed_at)
+        self.assertIsNone(connection.args[2])
+        self.assertIsNone(connection.args[3])
+        self.assertTrue(connection.args[7])
+        self.assertIn("PumpSwap create_pool creates a liquidity pool", (await self._worker_source_for_test()) if hasattr(self, "_worker_source_for_test") else "")
         self.assertIn("THEN 'complete' ELSE 'partial' END", connection.sql)
 
     async def test_create_event_without_block_time_does_not_claim_verified_launch_time(self):
