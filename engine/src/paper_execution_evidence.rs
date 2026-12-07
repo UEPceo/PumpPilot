@@ -83,6 +83,7 @@ pub enum EvidenceError {
     UnsupportedQuoteAsset,
     QuoteStale,
     FeeOverflow,
+    StateContinuityMismatch,
 }
 
 impl fmt::Display for EvidenceError {
@@ -228,6 +229,10 @@ impl ValidatedRoundTrip {
         if buy.report.origin != sell.report.origin {
             return Err(EvidenceError::AccountDeltaNotVerified);
         }
+        if buy.report.post_state_digest != sell.report.pre_state_digest
+            || sell.report.simulated_slot < buy.report.simulated_slot {
+            return Err(EvidenceError::StateContinuityMismatch);
+        }
         if !matches!(buy.report.origin,
             SimulationOrigin::LocalDeterministicValidator |
             SimulationOrigin::LocalValidatorConfirmedExecution) {
@@ -251,8 +256,8 @@ mod tests {
             quote_mint: "So11111111111111111111111111111111111111112".into(),
             quote_decimals: 9,
             transaction_digest: "a".repeat(64),
-            pre_state_digest: "b".repeat(64),
-            post_state_digest: "c".repeat(64),
+            pre_state_digest: if leg == ExecutionLeg::Buy { "b" } else { "c" }.repeat(64),
+            post_state_digest: if leg == ExecutionLeg::Buy { "c" } else { "d" }.repeat(64),
             observed_slot: 100,
             simulated_slot: 100,
             blockhash_valid: true,
@@ -324,6 +329,30 @@ mod tests {
         sell_report.input_amount_raw = 123_455;
         let sell = sell_report.validate().unwrap();
         assert_eq!(ValidatedRoundTrip::validate(buy, sell), Err(EvidenceError::AccountDeltaNotVerified));
+    }
+
+    #[test]
+    fn round_trip_rejects_discontinuous_pool_state() {
+        let buy = report(ExecutionLeg::Buy).validate().unwrap();
+        let mut sell_report = report(ExecutionLeg::Sell);
+        sell_report.pre_state_digest = "d".repeat(64);
+        let sell = sell_report.validate().unwrap();
+        assert_eq!(
+            ValidatedRoundTrip::validate(buy, sell),
+            Err(EvidenceError::StateContinuityMismatch)
+        );
+    }
+
+    #[test]
+    fn round_trip_rejects_backwards_simulation_slot() {
+        let buy = report(ExecutionLeg::Buy).validate().unwrap();
+        let mut sell_report = report(ExecutionLeg::Sell);
+        sell_report.simulated_slot = 99;
+        let sell = sell_report.validate().unwrap();
+        assert_eq!(
+            ValidatedRoundTrip::validate(buy, sell),
+            Err(EvidenceError::StateContinuityMismatch)
+        );
     }
 
     #[test]
