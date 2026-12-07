@@ -159,7 +159,7 @@ class DecoderTests(unittest.TestCase):
         ix = {"programId": program, "accounts": keys,
               "data": b58encode(bytes(definition["discriminator"]))}
         tx = {"result": {"transaction": {"message": {"accountKeys": keys, "instructions": [ix]}},
-                         "meta": {"err": None}}
+                         "meta": {"err": None}}}
         event = decode_transaction(tx, self.registry)[0]
         self.assertEqual(event["instruction_name"], "buy_v2")
         self.assertEqual(event["relation"], "sold")
