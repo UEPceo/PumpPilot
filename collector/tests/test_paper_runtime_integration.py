@@ -343,6 +343,32 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb)""",
                 candle_rows,
             )
+            # A second pool for the same mint must never be interleaved into the
+            # active pool's indicator history. Make it the higher-liquidity pool
+            # and give it a visibly different price series.
+            selected_pair = b58encode(uuid.uuid4().bytes * 2)
+            await conn.execute(
+                """INSERT INTO collector_market_snapshots
+                   (token_mint,pair_address,target_is_base,price_usd,liquidity_usd,
+                    observed_at,source,raw_payload)
+                   VALUES($1,$2,TRUE,2.05,25000,$3,'dexscreener','{}'::jsonb)""",
+                mint, selected_pair, now,
+            )
+            selected_candles = []
+            for index in range(35):
+                opened = minute - __import__("datetime").timedelta(minutes=35-index)
+                selected_candles.append((
+                    selected_pair, mint, 60, opened, "2.0", "2.2", "1.9",
+                    "2.1", "200", provider_a, now, "[]",
+                ))
+            await conn.executemany(
+                """INSERT INTO collector_ohlcv_candles
+                   (pair_address,token_mint,timeframe_seconds,candle_opened_at,
+                    open_usd,high_usd,low_usd,close_usd,volume_usd,provider,
+                    fetched_at,raw_payload)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb)""",
+                selected_candles,
+            )
             await conn.executemany(
                 """INSERT INTO collector_mint_authority_observations
                    (mint,provider_id,slot,observed_at,owner_program,mint_authority,
@@ -410,6 +436,8 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ohlcv["status"], "available")
         self.assertEqual(ohlcv["data"]["provider_ids"], [provider_a])
         self.assertTrue(ohlcv["data"]["provider_consistent"])
+        self.assertEqual(ohlcv["data"]["pair_address"], selected_pair)
+        self.assertEqual(ohlcv["data"]["candles"][0]["open"], "2.000000000000000000")
         self.assertEqual(ohlcv["data"]["candles"][0]["provider"], provider_a)
         self.assertIsInstance(ohlcv["data"]["candles"][0]["fetched_at_ms"], int)
 

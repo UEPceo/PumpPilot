@@ -2631,13 +2631,28 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                FROM graph CROSS JOIN evidence""", mint,
         )
         candles = await conn.fetch(
-            """SELECT candle_opened_at,open_usd::text,high_usd::text,
-                      low_usd::text,close_usd::text,volume_usd::text,
-                      fetched_at,provider,pair_address
-               FROM collector_ohlcv_candles
-               WHERE token_mint=$1 AND timeframe_seconds=60
-                 AND candle_opened_at + interval '60 seconds' <= now()
-               ORDER BY candle_opened_at DESC LIMIT 120""", mint,
+            """WITH latest_pairs AS (
+                 SELECT pair_address,liquidity_usd,observed_at,
+                        row_number() OVER (PARTITION BY pair_address
+                          ORDER BY observed_at DESC) AS rn
+                 FROM collector_market_snapshots
+                 WHERE token_mint=$1 AND target_is_base=TRUE
+                   AND price_usd>0 AND liquidity_usd>0
+                   AND observed_at>=now()-interval '30 minutes'
+               ), best_pair AS (
+                 SELECT pair_address FROM latest_pairs
+                 WHERE rn=1
+                 ORDER BY liquidity_usd DESC NULLS LAST,observed_at DESC
+                 LIMIT 1
+               )
+               SELECT c.candle_opened_at,c.open_usd::text,c.high_usd::text,
+                      c.low_usd::text,c.close_usd::text,c.volume_usd::text,
+                      c.fetched_at,c.provider,c.pair_address
+               FROM collector_ohlcv_candles c
+               JOIN best_pair b ON b.pair_address=c.pair_address
+               WHERE c.token_mint=$1 AND c.timeframe_seconds=60
+                 AND c.candle_opened_at + interval '60 seconds' <= now()
+               ORDER BY c.candle_opened_at DESC LIMIT 120""", mint,
         )
         authority_rows = await conn.fetch(
             """SELECT provider_id,slot,observed_at,owner_program,mint_authority,
