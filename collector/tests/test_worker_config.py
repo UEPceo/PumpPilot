@@ -558,7 +558,7 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await reprocess_pending(pool, providers, object(), {}, asyncio.Semaphore(1))
         from collector.decoder import DECODER_VERSION
-        self.assertIn("r.decode_status='decoded'", pool.connection.query)
+        self.assertIn("r.decode_status IN ('decoded','no_matching_instruction')", pool.connection.query)
         self.assertIn("no_matching_instruction", pool.connection.query)
         self.assertIn("r.decoder_version IS DISTINCT FROM $3", pool.connection.query)
         self.assertIn("r.received_at >= now() - ($4::int * interval '1 second')", pool.connection.query)
