@@ -9,6 +9,7 @@ import {
   assertTokenAmountBounds,
   assertUnsignedSimulationResult,
   assertSimulationSlotAgreement,
+  extractOrcaSwapAccountAddresses,
 } from "../src/plan-swap.mjs";
 
 const DEVNET_GENESIS = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
@@ -90,4 +91,25 @@ test("accepts exact raw token quantities for reverse sell and rejects invalid va
   assert.throws(() => assertTokenAmountBounds("18446744073709551616", 50),
     /devnet_exit_token_amount_out_of_bounds/);
   assert.throws(() => assertTokenAmountBounds("100", 101), /devnet_swap_slippage_out_of_bounds/);
+});
+
+test("normalizes Orca SDK account metas represented as addresses or account-meta objects", () => {
+  const addresses = Array.from({ length: 15 }, (_, index) =>
+    `AccountAddress_${String(index).padStart(28, "0")}`
+  );
+  const instruction = {
+    programAddress: ORCA_PROGRAM,
+    accounts: addresses.map((address, index) =>
+      index % 2 === 0 ? address : { address, role: 1 }
+    ),
+  };
+  assert.deepEqual(extractOrcaSwapAccountAddresses(instruction), addresses);
+  assert.throws(() => extractOrcaSwapAccountAddresses({
+    programAddress: ORCA_PROGRAM,
+    accounts: addresses.slice(0, 14),
+  }), /orca_swap_account_bindings_incomplete/);
+  assert.throws(() => extractOrcaSwapAccountAddresses({
+    programAddress: "11111111111111111111111111111111",
+    accounts: addresses,
+  }), /orca_swap_instruction_accounts_missing/);
 });
