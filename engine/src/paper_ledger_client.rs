@@ -601,7 +601,7 @@ impl PaperLedgerClient {
                 ) => {
                     // A read timeout does not invalidate the TCP stream. Retry the
                     // same response read; never resend a potentially mutating request.
-                    thread::sleep(Duration::from_millis(20));
+                    std::thread::sleep(Duration::from_millis(20));
                 }
                 Err(error) => { read_result = Some(Err(error)); break; }
             }
