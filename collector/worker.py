@@ -337,6 +337,9 @@ async def persist_decoded_event(
                      received_at=GREATEST(collector_decoded_events.received_at,EXCLUDED.received_at),
                      decoder_version=EXCLUDED.decoder_version,account_map=EXCLUDED.account_map
                    RETURNING id""",
+                signature, slot, event_index, event["program_id"], event["instruction_name"],
+                relation, actor, mint, provider_id, observed_at, received_at,
+                event["decoder_version"], json.dumps(event["account_map"]),
             )
             # Preserve each provider's independent view even when the canonical
             # decoded event already exists from the other feed.
