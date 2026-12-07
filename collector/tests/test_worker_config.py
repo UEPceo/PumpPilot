@@ -482,16 +482,17 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("r.decode_status='decoded'", pool.connection.query)
         self.assertIn("no_matching_instruction", pool.connection.query)
         self.assertIn("r.decoder_version IS DISTINCT FROM $3", pool.connection.query)
-        self.assertIn("r.received_at>=now()-interval '24 hours'", pool.connection.query)
+        self.assertIn("r.received_at >= now() - ($4::int * interval '1 second')", pool.connection.query)
         self.assertIn("row_number() OVER", pool.connection.query)
         self.assertIn("PARTITION BY r.provider_id", pool.connection.query)
         self.assertIn("provider_rank", pool.connection.query)
         self.assertIn("make_interval", pool.connection.query)
-        self.assertIn("r.received_at>=now()-interval '24 hours'", pool.connection.query)
+        self.assertIn("r.received_at >= now() - ($4::int * interval '1 second')", pool.connection.query)
         self.assertIn("collector_decoded_event_sources", pool.connection.query)
         self.assertIn("cardinality($2::text[])", pool.connection.query)
         self.assertEqual(pool.connection.args[1], ["alpha", "beta"])
         self.assertEqual(pool.connection.args[2], DECODER_VERSION)
+        self.assertEqual(pool.connection.args[3], 86400)
 
 
 class DecodeQueueShutdownTests(unittest.IsolatedAsyncioTestCase):
