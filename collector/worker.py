@@ -333,14 +333,16 @@ async def persist_token_launch_record(
     is_create = relation == "created"
     creator = event["actor_wallet"] if is_create else None
     created_slot = slot if is_create else None
-    # received_at is not a launch timestamp. Only the transaction's actual
-    # blockTime may complete launch metadata; missing blockTime remains partial.
-    created_at = observed_at if is_create else None
+    # received_at is not a launch timestamp. Only a Pump create instruction
+    # with a real, timezone-aware on-chain blockTime may complete metadata.
     metadata_complete = bool(
-        is_create and isinstance(creator, str) and creator.strip()
+        is_create
+        and event.get("program_id") == "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+        and isinstance(creator, str) and creator.strip()
         and isinstance(slot, int) and not isinstance(slot, bool) and slot > 0
         and isinstance(observed_at, datetime) and observed_at.tzinfo is not None
     )
+    created_at = observed_at if metadata_complete else None
     completeness = "complete" if metadata_complete else "partial"
     await conn.execute(
         """INSERT INTO token_launches
