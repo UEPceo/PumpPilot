@@ -36,7 +36,10 @@ done
 section "PAPER DATABASE METRICS (READ-ONLY)"
 if "${COMPOSE[@]}" ps --status running --services | grep -qx collector; then
   if "${COMPOSE[@]}" exec -T collector python - <<'PY'
-import asyncio, json, os, asyncpg
+import asyncio, json, os, asyncpg, sys
+
+# Keep this diagnostic bounded: use recent indexed windows and PostgreSQL's
+# planner estimate instead of repeatedly COUNT(*)-scanning millions of raw rows.
 QUERIES = {
  "heartbeat": "SELECT max(last_seen_at) latest_heartbeat, count(*) FILTER (WHERE last_seen_at > now()-interval '10 minutes') fresh_instances, count(*) total_instances FROM paper_runtime_heartbeats",
  "ledger": "SELECT (SELECT count(*) FROM paper_positions) positions, (SELECT count(*) FROM paper_fills) fills, (SELECT count(*) FROM paper_edge_outcomes) closed_outcomes",
@@ -44,23 +47,55 @@ QUERIES = {
  "curve_quotes": "SELECT count(*) rows, max(observed_at) latest, count(*) FILTER (WHERE execution_ready) execution_ready FROM pumpfun_curve_quotes",
  "pumpswap_quotes": "SELECT count(*) rows, max(observed_at) latest FROM pumpfun_pumpswap_quotes",
  "jupiter_quotes": "SELECT count(*) rows, max(observed_at) latest, count(*) FILTER (WHERE execution_ready) execution_ready FROM collector_jupiter_route_quotes",
- "provider_health": "SELECT f.provider_id,f.connected,f.last_heartbeat_at,f.last_slot,f.last_error,f.integrity_blocked,c.last_notification_at,c.latest_seen_slot,c.last_reconciled_slot FROM collector_feeds f LEFT JOIN collector_provider_checkpoints c USING(provider_id) ORDER BY f.provider_id",
- "raw_ingestion": "SELECT count(*) total, max(received_at) latest_received, count(*) FILTER (WHERE received_at > now()-interval '10 minutes') received_10m, count(*) FILTER (WHERE decode_status IN ('pending','transaction_unavailable','decode_error')) pending_or_retry, count(*) FILTER (WHERE decode_status='decoded') decoded, count(*) FILTER (WHERE decode_status='no_matching_instruction') no_matching, count(*) FILTER (WHERE decode_status='failed_transaction') failed_tx FROM collector_raw_notifications",
- "raw_decode_status": "SELECT decode_status,count(*) rows,max(received_at) latest FROM collector_raw_notifications GROUP BY decode_status ORDER BY decode_status",
- "decoded_events": "SELECT count(*) total,max(received_at) latest_received,max(observed_at) latest_observed,count(*) FILTER (WHERE received_at > now()-interval '10 minutes') received_10m FROM collector_decoded_events",
+ "provider_health": "SELECT f.provider_id,f.connected,f.last_heartbeat_at,f.last_slot,f.last_error,f.integrity_blocked,c.last_notification_at,c.latest_seen_slot,c.last_observed_slot,c.last_reconciled_slot FROM collector_feeds f LEFT JOIN collector_provider_checkpoints c USING(provider_id) ORDER BY f.provider_id",
+ "provider_integrity_alerts": "SELECT provider_id,alert_type,observed_slot,expected_min_slot,created_at,resolved_at,evidence_reference FROM collector_integrity_alerts WHERE resolved_at IS NULL ORDER BY created_at DESC LIMIT 20",
+ "raw_table_estimate": "SELECT c.reltuples::bigint estimated_rows, pg_size_pretty(pg_total_relation_size(c.oid)) total_size FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() AND c.relname='collector_raw_notifications'",
+ "raw_ingestion_recent": "SELECT count(*) FILTER (WHERE received_at > now()-interval '10 minutes') received_10m, count(*) FILTER (WHERE received_at > now()-interval '10 minutes' AND decode_status IN ('pending','transaction_unavailable','decode_error')) pending_or_retry_10m, count(*) FILTER (WHERE received_at > now()-interval '10 minutes' AND decode_status='decoded') decoded_10m, max(received_at) latest_received FROM collector_raw_notifications WHERE received_at > now()-interval '10 minutes'",
+ "raw_retry_backlog": "SELECT decode_status,retry_exhausted,CASE WHEN decode_attempts=0 THEN '0' WHEN decode_attempts BETWEEN 1 AND 3 THEN '1-3' WHEN decode_attempts BETWEEN 4 AND 9 THEN '4-9' ELSE '10+' END attempt_band,CASE WHEN received_at >= now()-interval '15 minutes' THEN 'within_retry_age' ELSE 'older_than_retry_age' END age_band,count(*) rows,min(received_at) oldest,max(received_at) newest FROM collector_raw_notifications WHERE decode_status IN ('pending','transaction_unavailable','decode_error') GROUP BY decode_status,retry_exhausted,attempt_band,age_band ORDER BY decode_status,age_band,retry_exhausted,attempt_band",
+ "decoded_events_recent": "SELECT count(*) total_10m,max(received_at) latest_received,max(observed_at) latest_observed FROM collector_decoded_events WHERE received_at > now()-interval '10 minutes'",
  "launch_metadata": "SELECT completeness,count(*) rows,max(created_record_at) latest_record FROM token_launches GROUP BY completeness ORDER BY completeness",
  "launch_checkpoints": "SELECT count(*) rows,max(captured_at) latest,count(*) FILTER (WHERE completeness='complete') complete_rows,count(*) FILTER (WHERE completeness<>'complete') incomplete_rows FROM launch_checkpoints",
 }
+
 async def main():
- dsn=os.environ.get("DATABASE_URL")
- if not dsn: print('DATABASE_URL missing inside collector'); return
- conn=await asyncpg.connect(dsn, timeout=8)
- try:
-  for name,sql in QUERIES.items():
-   try: print(json.dumps({"metric":name,"rows":[dict(r) for r in await conn.fetch(sql)]},default=str))
-   except Exception as e: print(json.dumps({"metric":name,"error_type":type(e).__name__}))
- finally: await conn.close()
-asyncio.run(main())
+    dsn = os.environ.get("DATABASE_URL")
+    if not dsn:
+        print(json.dumps({"metric":"database_connection","error":"DATABASE_URL missing inside collector"}), flush=True)
+        return
+    conn = None
+    try:
+        try:
+            conn = await asyncio.wait_for(asyncpg.connect(dsn, timeout=8, command_timeout=8), timeout=10)
+        except Exception as exc:
+            print(json.dumps({"metric":"database_connection","error_type":type(exc).__name__}), flush=True)
+            return
+        for name, sql in QUERIES.items():
+            try:
+                rows = await asyncio.wait_for(conn.fetch(sql), timeout=12)
+                print(json.dumps({"metric":name,"rows":[dict(row) for row in rows]}, default=str), flush=True)
+            except Exception as exc:
+                print(json.dumps({"metric":name,"error_type":type(exc).__name__}), flush=True)
+                # A failed metric must not abort the remaining independent probes.
+                try:
+                    if conn.is_closed():
+                        conn = await asyncio.wait_for(asyncpg.connect(dsn, timeout=8, command_timeout=8), timeout=10)
+                except Exception as reconnect_error:
+                    print(json.dumps({"metric":"database_reconnect","error_type":type(reconnect_error).__name__}), flush=True)
+                    return
+    finally:
+        if conn is not None and not conn.is_closed():
+            try:
+                await asyncio.wait_for(conn.close(), timeout=3)
+            except Exception:
+                pass
+
+try:
+    asyncio.run(main())
+except Exception as exc:
+    print(json.dumps({"metric":"diagnostic_fatal","error_type":type(exc).__name__}), flush=True)
+    # Diagnostics are observational; don't hide individual failures behind
+    # docker compose exec's generic non-zero warning.
+    sys.exit(0)
 PY
   then echo "Database queries completed."
   else echo "WARNING: collector was running but DB query failed."; fi
