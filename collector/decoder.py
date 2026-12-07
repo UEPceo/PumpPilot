@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-DECODER_VERSION = "pump-public-docs@e244b35ba70864c029411e81ed1bbd4dee4d2926+create_v2-v1"
+DECODER_VERSION = "pump-public-docs@e244b35ba70864c029411e81ed1bbd4dee4d2926+create_v2-pumpswap-side-v2"
 SUPPORTED_RELATIONS = {
     "create": "created",
     "create_v2": "created",
@@ -266,6 +266,12 @@ def decode_transaction(transaction: dict[str, Any], registry: dict[str, dict[str
             mint, quote_mint = _resolve_trade_and_quote_mints(account_map, name)
             if mint is None:
                 continue
+            # PumpSwap buy/sell instructions are expressed from the pool's BASE
+            # side. The traded launch token can be either base_mint or quote_mint.
+            # When the launch token is quote_mint, invert the wallet-facing
+            # relation; otherwise buys were recorded as sells (and vice versa).
+            if mint == account_map.get("quote_mint"):
+                relation = {"bought": "sold", "sold": "bought"}.get(relation, relation)
         else:
             mint = account_map.get("base_mint")
         if quote_mint:
