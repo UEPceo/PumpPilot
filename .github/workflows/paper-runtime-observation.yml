@@ -155,9 +155,10 @@ jobs:
                           ) if table not in ("paper_fills", "paper_positions") else await conn.fetchval(
                               """SELECT count(*) FROM paper_fills f
                                  JOIN paper_positions p ON p.position_id=f.position_id
-                                 WHERE p.account_id=$1""", account
+                                 WHERE p.account_id=$1 AND f.occurred_at >= $2::timestamptz""", account, started_at
                           ) if table == "paper_fills" else await conn.fetchval(
-                              "SELECT count(*) FROM paper_positions WHERE account_id=$1", account
+                              "SELECT count(*) FROM paper_positions WHERE account_id=$1 AND opened_at >= $2::timestamptz",
+                              account, started_at
                           )
                       heartbeat = await conn.fetchval(
                           "SELECT count(*) FROM paper_runtime_heartbeats WHERE account_id=$1 AND last_seen_at >= $2::timestamptz",
