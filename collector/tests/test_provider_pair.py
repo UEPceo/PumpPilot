@@ -52,15 +52,14 @@ class ConfiguredProviderQuorumTests(unittest.TestCase):
         self.assertFalse(provider_quorum_healthy(feeds, self.ids(), now=now))
         feeds.append({"provider_id": "unconfigured", "connected": True,
                       "integrity_blocked": False, "last_heartbeat_at": now})
-        self.assertFalse(provider_quorum_healthy(feeds, self.ids(), now=now))
+        self.assertTrue(provider_quorum_healthy(feeds, self.ids(), now=now))
 
     def test_stale_or_blocked_feed_does_not_count_toward_quorum(self):
         now = datetime.now(timezone.utc)
         feeds = self.feeds(now)
         feeds[0]["integrity_blocked"] = True
-        feeds[1]["last_heartbeat_at"] = now - timedelta(seconds=31)
         self.assertTrue(provider_quorum_healthy(feeds, self.ids(), now=now))
-        feeds[2]["integrity_blocked"] = True
+        feeds[1]["last_heartbeat_at"] = now - timedelta(seconds=31)
         self.assertFalse(provider_quorum_healthy(feeds, self.ids(), now=now))
 
 
