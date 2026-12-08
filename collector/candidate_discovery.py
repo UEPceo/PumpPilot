@@ -177,7 +177,7 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                         FROM collector_decoded_event_sources s
                         WHERE s.signature=e.signature AND s.event_index=e.event_index
                           AND s.program_id=e.program_id
-                          AND s.provider_id=ANY($4::text[])
+                          AND s.provider_id=ANY($4::text[]) AND s.slot=e.slot
                           AND s.mint=e.token_mint AND s.actor_wallet=e.actor_wallet
                           AND s.relation=CASE WHEN e.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END) = 2
                  GROUP BY e.token_mint
