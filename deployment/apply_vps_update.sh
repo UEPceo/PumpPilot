@@ -108,13 +108,13 @@ if [[ "$live_control_preflight" != "disabled" ]]; then
   exit 1
 fi
 
-provider_pair="$("${COMPOSE[@]}" config --format json | python3 -c '
+provider_ids="$("${COMPOSE[@]}" config --format json | python3 -c '
 import json,sys
 env=json.load(sys.stdin)["services"]["collector"]["environment"]
-print(str(env.get("SOLANA_PROVIDER_A_ID","")) + " " + str(env.get("SOLANA_PROVIDER_B_ID","")))
+print(" ".join(str(env.get(f"SOLANA_PROVIDER_{suffix}_ID","")) for suffix in ("A","B","C")))
 ')"
-if [[ "$provider_pair" != "chainstack solana-public" ]]; then
-  echo "ERROR: VPS must use the reviewed RPC pair chainstack + solana-public; got: ${provider_pair:-missing}" >&2
+if [[ "$provider_ids" != "chainstack solana-public alchemy-solana-mainnet" ]]; then
+  echo "ERROR: VPS must preserve A=chainstack, B=solana-public and configure C=alchemy-solana-mainnet; got: ${provider_ids:-missing}" >&2
   exit 1
 fi
 "${COMPOSE[@]}" config --format json | python3 -c '
@@ -122,14 +122,15 @@ import json,sys
 from urllib.parse import urlsplit
 env=json.load(sys.stdin)["services"]["collector"]["environment"]
 hosts=[]
-for key in ("SOLANA_PROVIDER_A_HTTP","SOLANA_PROVIDER_B_HTTP"):
+for suffix in ("A","B","C"):
+    key=f"SOLANA_PROVIDER_{suffix}_HTTP"
     parsed=urlsplit(str(env.get(key,"")))
     if parsed.scheme != "https" or not parsed.hostname:
         raise SystemExit("VPS_RPC_ENDPOINT_MUST_BE_HTTPS:" + key)
     hosts.append(parsed.hostname.lower())
-if hosts[0] == hosts[1]:
-    raise SystemExit("VPS_RPC_HOSTS_MUST_BE_INDEPENDENT")
-print("VPS RPC pair preflight: independent HTTPS hosts")
+if len(set(hosts)) != 3:
+    raise SystemExit("VPS_RPC_HOSTS_MUST_BE_THREE_WAY_INDEPENDENT")
+print("VPS RPC preflight: three independent HTTPS hosts")
 '
 
 # Check the actual Docker volume backing PostgreSQL as well as the checkout
