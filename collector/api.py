@@ -3259,6 +3259,7 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
         limit = max(1, min(int(request.query.get("limit", "50")), 200))
     except (ValueError, TypeError):
         raise web.HTTPBadRequest(text="invalid_candidate_queue_limit")
+    provider_ids = configured_provider_ids()
     async with request.app[POOL_KEY].acquire() as conn:
         rows = await conn.fetch(
             """SELECT c.mint,c.candidate_state,c.preselection_score,c.dual_provider_flow_events,
@@ -3311,14 +3312,18 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
                         MAX(last_seen_at) AS latest_event_at,
                         (SELECT COUNT(*) FROM wallet_graph_evidence e
                          JOIN wallet_graph_edges ge ON ge.id=e.edge_id
-                         WHERE ge.from_entity_id=c.mint OR ge.to_entity_id=c.mint) AS evidence_count
+                         WHERE (ge.from_entity_id=c.mint OR ge.to_entity_id=c.mint)
+                           AND (SELECT COUNT(DISTINCT s.provider_id)
+                                FROM collector_decoded_event_sources s
+                                WHERE s.signature=e.signature AND s.event_index=e.event_index
+                                  AND s.provider_id=ANY($2::text[]))=2) AS evidence_count
                  FROM wallet_graph_edges
                  WHERE from_entity_id=c.mint OR to_entity_id=c.mint
                ) g ON TRUE
                WHERE c.candidate_state<>'expired'
                  AND c.readiness_evidence->>'reason' IS DISTINCT FROM 'quote_asset_not_candidate'
                ORDER BY c.preselection_score DESC,c.last_seen_at DESC LIMIT $1""",
-            limit,
+            limit, list(provider_ids),
         )
         counts = await conn.fetchrow(
             """SELECT count(*) FILTER (WHERE candidate_state='awaiting_evidence') AS awaiting_evidence,
