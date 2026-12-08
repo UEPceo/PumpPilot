@@ -214,8 +214,11 @@ async def fetch_three_rpc_account_batch(
     if len(providers) != 3:
         raise PumpFeeEvidenceError("three_rpc_providers_required")
     ids = [item[0] for item in providers]
-    hosts = [urlparse(item[1]).hostname for item in providers]
-    if len(set(ids)) != 3 or any(not host for host in hosts) or len(set(hosts)) != 3:
+    parsed = [urlparse(item[1]) for item in providers]
+    hosts = [item.hostname.lower() if item.hostname else None for item in parsed]
+    if (len(set(ids)) != 3 or any(item.scheme != "https" or not item.hostname
+            or item.username or item.password or item.query or item.fragment for item in parsed)
+            or len(set(hosts)) != 3):
         raise PumpFeeEvidenceError("three_independent_rpc_providers_required")
     if (not addresses or len(addresses) > 100 or len(set(addresses)) != len(addresses)
             or any(not isinstance(address, str) or not address for address in addresses)):
@@ -251,8 +254,10 @@ async def fetch_three_rpc_epoch(
     """Require at least two of three independent providers to agree on the current epoch."""
     if len(providers) != 3 or len({p[0] for p in providers}) != 3:
         raise PumpFeeEvidenceError("three_rpc_providers_required")
-    hosts = [urlparse(p[1]).hostname for p in providers]
-    if any(not host for host in hosts) or len(set(hosts)) != 3:
+    parsed = [urlparse(p[1]) for p in providers]
+    hosts = [item.hostname.lower() if item.hostname else None for item in parsed]
+    if (any(item.scheme != "https" or not item.hostname or item.username or item.password
+            or item.query or item.fragment for item in parsed) or len(set(hosts)) != 3):
         raise PumpFeeEvidenceError("three_independent_rpc_providers_required")
 
     async def read(provider):
