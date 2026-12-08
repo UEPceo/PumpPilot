@@ -2721,7 +2721,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                ORDER BY c.candle_opened_at DESC LIMIT 120""", mint,
         )
         authority_rows = await conn.fetch(
-            """SELECT provider_id,slot,observed_at,owner_program,mint_authority,
+            """SELECT DISTINCT ON (provider_id) provider_id,slot,observed_at,owner_program,mint_authority,
                       freeze_authority,supply_raw::text,decimals,initialized,
                       token_2022_extensions_present
                FROM collector_mint_authority_observations
@@ -2729,7 +2729,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                ORDER BY provider_id,observed_at DESC""", mint, list(provider_ids),
         )
         holder_rows = await conn.fetch(
-            """SELECT provider_id,slot,observed_at,owner_program,supply_raw::text,
+            """SELECT DISTINCT ON (provider_id) provider_id,slot,observed_at,owner_program,supply_raw::text,
                       account_count,top10_account_balance_pct::text,mapped_owner_count,
                       mapped_account_count,owner_mapping_coverage_pct::text,accounts
                FROM collector_holder_sample_observations
