@@ -321,6 +321,14 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         now = datetime.now(timezone.utc)
         signature = "C" * 64
         async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_decoded_events
+                   (signature,slot,event_index,program_id,instruction_name,relation,
+                    actor_wallet,mint,provider_id,observed_at,decoder_version,account_map)
+                   VALUES($1,101,0,$2,'buy','bought',$3,$4,'integration-provider',$5,
+                          'test-decoder','{}'::jsonb)""",
+                signature, PROGRAM, WALLET, MINT, now,
+            )
             for provider_id in ("integration-provider", "integration-provider-b"):
                 await conn.execute(
                     """INSERT INTO collector_feeds(provider_id,endpoint_label,enabled,connected,
@@ -339,7 +347,11 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                        ON CONFLICT(provider_id,signature,event_index,program_id) DO NOTHING""",
                     signature, PROGRAM, provider_id, WALLET, MINT, now,
                 )
-        response = await self.client.get("/v1/strategy/telemetry", headers=headers)
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": "integration-provider",
+            "SOLANA_PROVIDER_B_ID": "integration-provider-b",
+        }):
+            response = await self.client.get("/v1/strategy/telemetry", headers=headers)
         self.assertEqual(response.status, 200)
         result = await response.json()
         feed_by_id = {item["provider_id"]: item for item in result["feed_health"]}
@@ -411,11 +423,15 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         ("33333333333333333333333333333333" if signature == "9" * 64 else WALLET),
                         MINT, now,
                     )
-        response = await self.client.get(
-            "/v1/market/flow",
-            params={"mint": MINT, "window_minutes": "5"},
-            headers=headers,
-        )
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": "integration-provider",
+            "SOLANA_PROVIDER_B_ID": "integration-provider-b",
+        }):
+            response = await self.client.get(
+                "/v1/market/flow",
+                params={"mint": MINT, "window_minutes": "5"},
+                headers=headers,
+            )
         self.assertEqual(response.status, 200)
         result = await response.json()
         self.assertEqual(result["mint"], MINT)
