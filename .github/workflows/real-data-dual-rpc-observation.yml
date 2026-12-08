@@ -304,13 +304,13 @@ jobs:
                   # instruction to be independently observed by both configured RPC feeds.
                   quorum_events = await conn.fetchval(
                       """SELECT count(*) FROM (
-                           SELECT signature,event_index,program_id,instruction_name,
-                                  relation,actor_wallet,mint
+                           SELECT signature,slot,event_index,program_id,instruction_name,
+                                  relation,actor_wallet,mint,decoder_version
                            FROM collector_decoded_event_sources
                            WHERE received_at >= $1::timestamptz
                              AND provider_id=ANY($2::text[])
-                           GROUP BY signature,event_index,program_id,instruction_name,
-                                    relation,actor_wallet,mint
+                           GROUP BY signature,slot,event_index,program_id,instruction_name,
+                                    relation,actor_wallet,mint,decoder_version
                            HAVING count(DISTINCT provider_id)=2
                          ) matched""",
                       window_start, ["chainstack", "publicnode"]
