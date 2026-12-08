@@ -800,8 +800,7 @@ async def graph_stream(request: web.Request) -> web.StreamResponse:
                                  AND q.program_id=s.program_id AND q.slot=s.slot
                                  AND q.mint=s.mint AND q.actor_wallet=s.actor_wallet
                                  AND q.relation=s.relation AND q.instruction_name=s.instruction_name
-                                 AND q.provider_id=ANY($2::text[])
-                                 AND q.program_id=s.program_id AND q.slot=s.slot) AS provider_agreement_count
+                                 AND q.provider_id=ANY($2::text[])) AS provider_agreement_count
                        FROM collector_decoded_event_sources s
                        JOIN collector_decoded_events e
                          ON e.signature=s.signature AND e.event_index=s.event_index
