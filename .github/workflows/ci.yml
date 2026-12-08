@@ -29,6 +29,10 @@ jobs:
         run: |
           set -euo pipefail
           bash -n deployment/run_p0_localnet_acceptance.sh
+          bash -n deployment/apply_vps_update.sh
+          grep -Fq 'VPS_DATABASE_URL_MUST_TARGET_COMPOSE_POSTGRES' deployment/apply_vps_update.sh
+          grep -Fq 'mktemp "$BACKUP_DIR/pumppilot-' deployment/apply_vps_update.sh
+          grep -Fq 'XXXXXX")' deployment/apply_vps_update.sh
           if grep -Fq '\${' deployment/run_p0_localnet_acceptance.sh; then
             echo "::error::Literal escaped shell variable expansion would break the P0 acceptance runner."
             exit 1

@@ -1,0 +1,462 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || {
+  echo "ERROR: run this script from inside the PumpPilot repository." >&2
+  exit 1
+}
+cd "$ROOT"
+
+if [[ "$(git branch --show-current)" != "main" ]]; then
+  echo "ERROR: VPS checkout must be on main; no branch switching is performed." >&2
+  exit 1
+fi
+if [[ -n "$(git status --porcelain)" ]]; then
+  echo "ERROR: working tree is not clean; refusing to overwrite local changes." >&2
+  exit 1
+fi
+
+git pull --ff-only origin main
+
+ENV_FILE="deployment/.env"
+COMPOSE_FILE="deployment/docker-compose.yml"
+if [[ ! -f "$ENV_FILE" || -L "$ENV_FILE" ]]; then
+  echo "ERROR: $ENV_FILE must be a regular, non-symlink file." >&2
+  exit 1
+fi
+mode="$(stat -c '%a' "$ENV_FILE")"
+permissions=$((8#$mode))
+if (( permissions & 077 )); then
+  echo "ERROR: $ENV_FILE permissions are $mode; run chmod 600 $ENV_FILE first." >&2
+  exit 1
+fi
+
+minimum_kb=$((5 * 1024 * 1024))
+COMPOSE=(docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE")
+"${COMPOSE[@]}" config --quiet
+
+# The VPS operational source of truth is the Compose PostgreSQL volume. Refuse
+# any DATABASE_URL override that would back up local Postgres but migrate a
+# separate Neon/research database.
+"${COMPOSE[@]}" config --format json | python3 -c '
+import json, sys
+from urllib.parse import urlsplit
+
+config = json.load(sys.stdin)
+services = config.get("services", {})
+postgres_env = services.get("postgres", {}).get("environment", {})
+expected_database = str(postgres_env.get("POSTGRES_DB", "pumppilot"))
+required_services = {"migrate", "api", "collector"}
+if not required_services.issubset(services):
+    raise SystemExit("VPS_DATABASE_TOPOLOGY_SERVICE_MISSING")
+for name in required_services:
+    if "DATABASE_URL" not in (services[name].get("environment") or {}):
+        raise SystemExit("VPS_DATABASE_URL_MISSING:" + name)
+checked = 0
+for name, service in services.items():
+    environment = service.get("environment") or {}
+    if "DATABASE_URL" not in environment:
+        continue
+    dsn = environment["DATABASE_URL"]
+    if not isinstance(dsn, str):
+        raise SystemExit("VPS_DATABASE_URL_MISSING:" + name)
+    parsed = urlsplit(dsn)
+    try:
+        port = parsed.port
+    except ValueError:
+        raise SystemExit("VPS_DATABASE_URL_INVALID:" + name) from None
+    if (
+        parsed.scheme not in {"postgres", "postgresql"}
+        or parsed.hostname != "postgres"
+        or port != 5432
+        or parsed.path.lstrip("/") != expected_database
+    ):
+        raise SystemExit("VPS_DATABASE_URL_MUST_TARGET_COMPOSE_POSTGRES:" + name)
+    checked += 1
+if checked < len(required_services):
+    raise SystemExit("VPS_DATABASE_URL_SERVICE_COVERAGE_INCOMPLETE")
+print("VPS database topology preflight: local Compose PostgreSQL")
+'
+
+db_query() {
+  "${COMPOSE[@]}" exec -T -i postgres sh -lc \
+    'psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At' \
+    <<<"SET statement_timeout='10s'; $1"
+}
+
+# Resolve the exact account Compose will inject, then fail before backup or
+# restart if it is not the research-only account required while OOS is open.
+paper_account_id="$("${COMPOSE[@]}" config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["paper-runtime"]["environment"]["PAPER_ACCOUNT_ID"])')"
+if [[ ! "$paper_account_id" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+  echo "ERROR: configured PAPER_ACCOUNT_ID is missing or invalid." >&2
+  exit 1
+fi
+"${COMPOSE[@]}" exec -T postgres sh -lc 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"' >/dev/null
+paper_account_mode="$(db_query "SELECT account_mode FROM paper_accounts WHERE account_id='$paper_account_id';")"
+if [[ -z "$paper_account_mode" ]]; then
+  echo "ERROR: configured PAPER account does not exist in PostgreSQL." >&2
+  exit 1
+fi
+if [[ "$paper_account_mode" != "research" ]]; then
+  echo "ERROR: configured runtime account is not in research mode; validated mode is blocked until OOS evidence passes." >&2
+  exit 1
+fi
+echo "PAPER account mode preflight: research"
+live_control_preflight="$(db_query "SELECT mode FROM live_execution_controls WHERE account_id='$paper_account_id';")"
+if [[ "$live_control_preflight" != "disabled" ]]; then
+  echo "ERROR: configured account LIVE control must already be disabled before VPS update." >&2
+  exit 1
+fi
+
+provider_pair="$("${COMPOSE[@]}" config --format json | python3 -c '
+import json,sys
+env=json.load(sys.stdin)["services"]["collector"]["environment"]
+print(str(env.get("SOLANA_PROVIDER_A_ID","")) + " " + str(env.get("SOLANA_PROVIDER_B_ID","")))
+')"
+if [[ "$provider_pair" != "chainstack solana-public" ]]; then
+  echo "ERROR: VPS must use the reviewed RPC pair chainstack + solana-public; got: ${provider_pair:-missing}" >&2
+  exit 1
+fi
+"${COMPOSE[@]}" config --format json | python3 -c '
+import json,sys
+from urllib.parse import urlsplit
+env=json.load(sys.stdin)["services"]["collector"]["environment"]
+hosts=[]
+for key in ("SOLANA_PROVIDER_A_HTTP","SOLANA_PROVIDER_B_HTTP"):
+    parsed=urlsplit(str(env.get(key,"")))
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise SystemExit("VPS_RPC_ENDPOINT_MUST_BE_HTTPS:" + key)
+    hosts.append(parsed.hostname.lower())
+if hosts[0] == hosts[1]:
+    raise SystemExit("VPS_RPC_HOSTS_MUST_BE_INDEPENDENT")
+print("VPS RPC pair preflight: independent HTTPS hosts")
+'
+
+# Check the actual Docker volume backing PostgreSQL as well as the checkout
+# and host-side backup destination; these can reside on different filesystems.
+BACKUP_DIR="/var/backups/pumppilot"
+umask 077
+if [[ -L "$BACKUP_DIR" ]]; then
+  echo "ERROR: backup directory must not be a symbolic link." >&2
+  exit 1
+fi
+install -d -m 700 "$BACKUP_DIR"
+chmod 700 "$BACKUP_DIR"
+POSTGRES_CONTAINER_ID="$("${COMPOSE[@]}" ps -q postgres)"
+if [[ -z "$POSTGRES_CONTAINER_ID" ]]; then
+  echo "ERROR: could not identify the running PostgreSQL container." >&2
+  exit 1
+fi
+POSTGRES_DATA_PATH="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Source}}{{end}}{{end}}' "$POSTGRES_CONTAINER_ID")"
+if [[ -z "$POSTGRES_DATA_PATH" || ! -d "$POSTGRES_DATA_PATH" ]]; then
+  echo "ERROR: could not resolve the PostgreSQL data volume mount." >&2
+  exit 1
+fi
+check_disk_headroom() {
+  local path available_kb
+  for path in "$ROOT" "$BACKUP_DIR" "$POSTGRES_DATA_PATH"; do
+    available_kb="$(df -Pk "$path" | awk 'NR==2 {print $4}')"
+    if [[ -z "$available_kb" ]] || (( available_kb < minimum_kb )); then
+      echo "ERROR: at least 5 GiB free space is required on filesystem for $path." >&2
+      df -h "$path"
+      return 1
+    fi
+  done
+}
+check_disk_headroom
+echo "Disk preflight passed for checkout, backup and PostgreSQL volume:"
+df -h "$ROOT" "$BACKUP_DIR" "$POSTGRES_DATA_PATH"
+
+# Reserve the full logical database size plus 5 GiB on the backup filesystem.
+# Custom-format dumps are compressed, but do not assume a compression ratio for
+# the large raw-notification history.
+DATABASE_SIZE_BYTES="$("${COMPOSE[@]}" exec -T postgres sh -lc \
+  'psql -X -q -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT pg_database_size(current_database())"')"
+if [[ ! "$DATABASE_SIZE_BYTES" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: could not determine PostgreSQL database size; refusing backup." >&2
+  exit 1
+fi
+BACKUP_FREE_KB="$(df -Pk "$BACKUP_DIR" | awk 'NR==2 {print $4}')"
+REQUIRED_BACKUP_KB=$(( (DATABASE_SIZE_BYTES + 1023) / 1024 + minimum_kb ))
+if [[ -z "$BACKUP_FREE_KB" ]] || (( BACKUP_FREE_KB < REQUIRED_BACKUP_KB )); then
+  echo "ERROR: backup filesystem needs database size plus 5 GiB free before migration." >&2
+  echo "Database size: $(( (DATABASE_SIZE_BYTES + 1023) / 1024 / 1024 )) MiB"
+  df -h "$BACKUP_DIR"
+  exit 1
+fi
+
+# Take and verify a host-side backup before any schema change. Keep it outside
+# the checkout so it cannot dirty git status or be accidentally committed.
+BACKUP_FILE="$(mktemp "$BACKUP_DIR/pumppilot-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")"
+echo "Creating a PostgreSQL custom-format backup before migrations."
+if ! "${COMPOSE[@]}" exec -T postgres sh -lc \
+  'pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > "$BACKUP_FILE"; then
+  rm -f "$BACKUP_FILE"
+  echo "ERROR: PostgreSQL backup failed; migrations were not started." >&2
+  exit 1
+fi
+chmod 600 "$BACKUP_FILE"
+if [[ ! -s "$BACKUP_FILE" ]] || ! "${COMPOSE[@]}" exec -T -i postgres pg_restore --list < "$BACKUP_FILE" >/dev/null; then
+  rm -f "$BACKUP_FILE"
+  echo "ERROR: PostgreSQL backup is empty or unreadable; migrations were not started." >&2
+  exit 1
+fi
+echo "Verified PostgreSQL backup: $BACKUP_FILE"
+
+# Backup creation can consume significant disk; recheck all three filesystems.
+if ! check_disk_headroom; then
+  echo "ERROR: disk headroom fell below 5 GiB after backup; migrations were not started." >&2
+  exit 1
+fi
+
+echo "Applying ordered migrations. Migration 052 builds its large index concurrently and may take several minutes."
+"${COMPOSE[@]}" run --build --rm migrate
+
+echo "Rebuilding API, collector and PAPER runtime from main."
+"${COMPOSE[@]}" up -d --build --force-recreate api collector paper-runtime
+
+api_ready=false
+for attempt in $(seq 1 60); do
+  if "${COMPOSE[@]}" exec -T api python -c \
+    'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8080/health", timeout=3).read()' \
+    >/dev/null 2>&1; then
+    api_ready=true
+    break
+  fi
+  sleep 2
+done
+if [[ "$api_ready" != true ]]; then
+  echo "ERROR: API did not become healthy within 120 seconds." >&2
+  "${COMPOSE[@]}" ps
+  exit 1
+fi
+
+running_services="$("${COMPOSE[@]}" ps --status running --services)"
+for service in postgres api collector paper-runtime; do
+  if ! grep -Fxq "$service" <<<"$running_services"; then
+    echo "ERROR: required service is not running: $service" >&2
+    "${COMPOSE[@]}" ps
+    exit 1
+  fi
+done
+
+missing_migrations="$(db_query "
+SELECT string_agg(expected.version, ',')
+FROM (VALUES
+  ('052_retry_queue_fairness_index.sql'),
+  ('053_paper_localnet_worker.sql'),
+  ('054_jupiter_unsigned_order_transactions.sql'),
+  ('055_paper_strategy_risk_policy.sql'),
+  ('056_verified_launch_metadata_completeness.sql')
+) AS expected(version)
+LEFT JOIN schema_migrations applied ON applied.version=expected.version
+WHERE applied.version IS NULL;
+")"
+if [[ -n "$missing_migrations" ]]; then
+  echo "ERROR: migrations remain unapplied: $missing_migrations" >&2
+  exit 1
+fi
+
+index_valid="$(db_query "
+SELECT COALESCE((
+  SELECT i.indisvalid
+  FROM pg_index i
+  JOIN pg_class c ON c.oid=i.indexrelid
+  WHERE c.relname='idx_collector_raw_retry_fair'
+), FALSE);
+")"
+if [[ "$index_valid" != "t" ]]; then
+  echo "ERROR: retry fairness index is missing or invalid." >&2
+  exit 1
+fi
+
+quote_columns="$(db_query "
+SELECT count(*)
+FROM information_schema.columns
+WHERE table_schema=current_schema()
+  AND table_name='collector_jupiter_route_quotes'
+  AND column_name IN ('buy_transaction_sha256','sell_transaction_sha256');
+")"
+if [[ "$quote_columns" != "2" ]]; then
+  echo "ERROR: unsigned Jupiter transaction hash columns are missing." >&2
+  exit 1
+fi
+
+localnet_table="$(db_query "SELECT to_regclass('paper_localnet_worker_jobs') IS NOT NULL;")"
+if [[ "$localnet_table" != "t" ]]; then
+  echo "ERROR: PAPER localnet worker migration did not create its durable queue." >&2
+  exit 1
+fi
+risk_constraints="$(db_query "
+SELECT count(*)
+FROM pg_constraint
+WHERE conname IN (
+  'paper_accounts_risk_fraction_valid',
+  'paper_accounts_stop_distance_fraction_valid'
+);
+")"
+if [[ "$risk_constraints" != "2" ]]; then
+  echo "ERROR: persisted PAPER risk policy constraints are missing." >&2
+  exit 1
+fi
+quote_constraint="$(db_query "
+SELECT EXISTS(
+  SELECT 1 FROM pg_constraint
+  WHERE conname='collector_jupiter_route_quotes_transaction_hashes_check'
+);
+")"
+if [[ "$quote_constraint" != "t" ]]; then
+  echo "ERROR: Jupiter unsigned transaction hash integrity constraint is missing." >&2
+  exit 1
+fi
+live_control_mode="$(db_query "SELECT mode FROM live_execution_controls WHERE account_id='$paper_account_id';")"
+if [[ "$live_control_mode" != "disabled" ]]; then
+  echo "ERROR: durable LIVE execution control is not disabled; refusing VPS runtime restart." >&2
+  exit 1
+fi
+
+echo "Verifying the runtime remains PAPER-only and all Devnet signing/broadcast flags are false."
+"${COMPOSE[@]}" exec -T api python -c '
+import os, sys
+expected = {
+    "PUMPPILOT_EXECUTION_CLUSTER": "paper",
+    "PUMPPILOT_DEVNET_SIGNING_APPROVED": "false",
+    "PUMPPILOT_DEVNET_PUMP_BROADCAST_APPROVED": "false",
+    "PUMPPILOT_DEVNET_ORCA_BROADCAST_APPROVED": "false",
+    "PUMPPILOT_DEVNET_PUMP_RUNNER_ENABLED": "false",
+    "PUMPPILOT_DEVNET_ORCA_RUNNER_ENABLED": "false",
+}
+actual = {key: os.getenv(key, "false").strip().lower() for key in expected}
+print("execution_safety_flags=" + repr(actual))
+bad = [key for key, value in expected.items() if actual[key] != value]
+if bad:
+    print("ERROR: unsafe execution configuration: " + ",".join(bad), file=sys.stderr)
+    raise SystemExit(1)
+'
+
+paper_account_state="$(db_query "
+SELECT account_mode || ' paused=' || paused::text
+       || ' entries_frozen=' || entries_frozen::text
+FROM paper_accounts
+WHERE account_id='$paper_account_id';
+")"
+if [[ -z "$paper_account_state" ]]; then
+  echo "ERROR: configured PAPER account does not exist in PostgreSQL." >&2
+  exit 1
+fi
+paper_ledger_counts="$(db_query "
+SELECT 'open_positions=' || count(*) FILTER (WHERE status='open')::text
+       || ' total_positions=' || count(*)::text
+FROM paper_positions WHERE account_id='$paper_account_id';
+")"
+paper_fill_count="$(db_query "
+SELECT count(*)
+FROM paper_fills f
+JOIN paper_positions p USING(position_id)
+WHERE p.account_id='$paper_account_id';
+")"
+paper_outcome_count="$(db_query "SELECT count(*) FROM paper_edge_outcomes WHERE account_id='$paper_account_id';")"
+paper_integrity_history="$(db_query "
+SELECT event_type || ' reason=' || reason || ' at=' || occurred_at::text
+FROM paper_integrity_events
+WHERE account_id='$paper_account_id'
+ORDER BY occurred_at DESC
+LIMIT 5;
+")"
+
+provider_status="$(db_query "
+SELECT provider_id || ' enabled=' || enabled::text
+       || ' connected=' || connected::text
+       || ' integrity_blocked=' || integrity_blocked::text
+       || ' heartbeat_age_seconds=' ||
+          COALESCE(EXTRACT(EPOCH FROM (now()-last_heartbeat_at))::bigint::text,'null')
+FROM collector_feeds
+WHERE provider_id IN ('chainstack','solana-public')
+ORDER BY provider_id;
+")"
+provider_rows="$(db_query "
+SELECT count(*) FROM collector_feeds
+WHERE provider_id IN ('chainstack','solana-public');
+")"
+provider_healthy_rows="$(db_query "
+SELECT count(*) FROM collector_feeds
+WHERE provider_id IN ('chainstack','solana-public')
+  AND enabled AND connected AND NOT integrity_blocked
+  AND last_heartbeat_at >= now()-interval '30 seconds'
+  AND last_heartbeat_at <= now()+interval '30 seconds';
+")"
+checkpoint_status="$(db_query "
+SELECT provider_id || ' latest_seen_slot=' || COALESCE(latest_seen_slot::text,'null')
+       || ' last_observed_slot=' || COALESCE(last_observed_slot::text,'null')
+       || ' last_reconciled_slot=' || COALESCE(last_reconciled_slot::text,'null')
+FROM collector_provider_checkpoints
+WHERE provider_id IN ('chainstack','solana-public')
+ORDER BY provider_id;
+")"
+if ! event_quorum="$(db_query "
+WITH bounds AS (
+  SELECT CASE
+           WHEN count(*)=2 AND count(latest_seen_slot)=2
+             THEN GREATEST(0, MIN(latest_seen_slot)-10000)
+           ELSE 9223372036854775807
+         END AS min_slot
+  FROM collector_provider_checkpoints
+  WHERE provider_id IN ('chainstack','solana-public')
+)
+SELECT count(*)
+FROM (
+  SELECT e.signature,e.event_index,e.program_id,e.mint,e.actor_wallet,
+         e.relation,e.instruction_name
+  FROM collector_decoded_events e
+  JOIN collector_decoded_event_sources s
+    ON s.signature=e.signature AND s.event_index=e.event_index
+   AND s.program_id=e.program_id AND s.slot=e.slot
+   AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
+   AND s.relation=e.relation AND s.instruction_name=e.instruction_name
+  WHERE s.provider_id IN ('chainstack','solana-public')
+    AND s.slot >= (SELECT min_slot FROM bounds)
+    AND s.received_at >= now()-interval '10 minutes'
+    AND e.observed_at >= now()-interval '10 minutes'
+    AND e.observed_at <= now()
+  GROUP BY e.signature,e.event_index,e.program_id,e.mint,e.actor_wallet,
+           e.relation,e.instruction_name
+  HAVING count(DISTINCT s.provider_id)=2
+) matched;
+")"; then
+  event_quorum="unavailable"
+fi
+
+echo
+echo "=== VPS update verification ==="
+"${COMPOSE[@]}" ps
+echo "Migrations 052–056: applied"
+echo "Retry fairness index: valid"
+echo "Jupiter unsigned transaction hash columns: present"
+echo "Durable LIVE execution control: $live_control_mode"
+echo "Configured PAPER account: $paper_account_state"
+echo "PAPER ledger: ${paper_ledger_counts:-unavailable}; fills=$paper_fill_count; closed outcomes=$paper_outcome_count"
+echo "Recent PAPER integrity history:"
+printf '%s\n' "${paper_integrity_history:-none}"
+if [[ "$paper_account_state" == *"paused=true"* || "$paper_account_state" == *"entries_frozen=true"* ]]; then
+  echo "WARNING: configured PAPER account remains paused/frozen. This script does not unfreeze it."
+fi
+echo "Configured provider rows: $provider_rows; healthy fresh providers: $provider_healthy_rows"
+printf '%s\n' "${provider_status:-MISSING}"
+echo "Provider checkpoints:"
+printf '%s\n' "${checkpoint_status:-MISSING}"
+echo "Exact dual-provider decoded events in last 10 minutes: ${event_quorum:-0}"
+
+if [[ "$provider_rows" != "2" ]]; then
+  echo "WARNING: one or more configured provider rows are missing; quorum remains closed."
+elif [[ "$provider_healthy_rows" != "2" ]]; then
+  echo "WARNING: one or more configured providers are disabled, disconnected, blocked or stale; quorum remains closed."
+fi
+if [[ "$event_quorum" == "0" ]]; then
+  echo "WARNING: no exact event quorum in the last 10 minutes. Slot heartbeats do not satisfy this gate."
+elif [[ "$event_quorum" == "unavailable" ]]; then
+  echo "WARNING: bounded event-quorum query did not finish within 10 seconds; quorum remains unverified."
+fi
+
+echo
+echo "No integrity latch was cleared, no localnet operation was started, and no transaction was signed or broadcast."
+echo "If solana-public remains integrity-blocked, reconcile it separately only after reviewing both providers' finalized slots."
