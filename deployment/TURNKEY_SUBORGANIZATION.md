@@ -34,7 +34,7 @@ Inject these values through the VPS secret manager and GitHub Actions secrets; n
 - `TURNKEY_API_PUBLIC_KEY` and `TURNKEY_API_PRIVATE_KEY`: API key pair belonging to the non-root service user in that sub-organization.
 - `TURNKEY_PRIVATE_KEY_ID`: the private-key ID for the dedicated Devnet wallet.
 - `TURNKEY_SOLANA_PUBLIC_KEY`: the Solana address derived from that exact private key.
-- `TURNKEY_DEVNET_PUMP_ACCOUNT_ID`: PumpPilot's dedicated Devnet account UUID bound to the wallet; do not use the PAPER account UUID.
+- `TURNKEY_DEVNET_PUMP_ACCOUNT_ID`: a dedicated opaque PumpPilot Devnet account-binding UUID. Generate a new UUID (for example with `uuidgen`), store it as a secret, and use the same value in the VPS and GitHub Actions. This is not a Turnkey wallet/account resource ID and must not equal the PAPER account UUID.
 - `TURNKEY_PAPER_ACCOUNT_ID`: separate PAPER account binding only; it is not used by Devnet signing.
 
 The signer preflight checks the Turnkey-derived public key against `TURNKEY_SOLANA_PUBLIC_KEY`, the sub-organization ID against the parent ID, and the requested PumpPilot account UUID against `TURNKEY_DEVNET_PUMP_ACCOUNT_ID`. A mismatch fails closed.
