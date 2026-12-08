@@ -684,10 +684,10 @@ async def fetch_transaction_with_fallback(
 
 
 _SIGNATURE_HYDRATION_TASKS: dict[str, asyncio.Task] = {}
-# A Solana transaction signature is immutable. Keep complete dual-provider
-# hydration results briefly so the same transaction observed by both WSS feeds
-# (or multiple subscribed programs) does not trigger another pair of HTTP calls.
-# Partial results are never cached: missing provider evidence must be retried.
+# A Solana transaction signature is immutable. Cache a transaction hydration
+# result briefly only after at least two providers agree on slot and execution
+# status, so duplicate WSS notifications do not multiply HTTP calls. Unmatched
+# or single-source results are never cached.
 _SIGNATURE_HYDRATION_CACHE: dict[str, tuple[float, list[tuple[Provider, dict]]]] = {}
 _SIGNATURE_HYDRATION_CACHE_TTL_SECONDS = 300.0
 _SIGNATURE_HYDRATION_CACHE_MAX_ENTRIES = 10_000
