@@ -304,7 +304,7 @@ if [[ "$quote_constraint" != "t" ]]; then
   echo "ERROR: Jupiter unsigned transaction hash integrity constraint is missing." >&2
   exit 1
 fi
-live_control_mode="$(db_query "SELECT mode FROM live_execution_controls WHERE id=1;")"
+live_control_mode="$(db_query "SELECT mode FROM live_execution_controls WHERE account_id='$paper_account_id';")"
 if [[ "$live_control_mode" != "disabled" ]]; then
   echo "ERROR: durable LIVE execution control is not disabled; refusing VPS runtime restart." >&2
   exit 1
