@@ -876,8 +876,8 @@ private fun RadarScreen(
     }
     PanelCard {
         Text("MODO PAPER", color=Cyan, style=MaterialTheme.typography.labelMedium)
-        Text("0.000 SOL", style=MaterialTheme.typography.headlineLarge)
-        Text("Sin wallet · Sin fondos reales", color=Muted)
+        Text("Saldo PAPER no sincronizado", style=MaterialTheme.typography.titleLarge)
+        Text("El saldo real de la cuenta PAPER aparecerá cuando la app reciba el snapshot autenticado del VPS.", color=Muted)
     }
     PanelCard {
         Text("FILTROS DE SEGURIDAD", style=MaterialTheme.typography.titleMedium)
