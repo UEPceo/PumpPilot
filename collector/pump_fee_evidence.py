@@ -205,6 +205,83 @@ async def fetch_dual_rpc_account_batch(
     return result
 
 
+async def fetch_three_rpc_account_batch(
+    session: aiohttp.ClientSession, *, addresses: list[str],
+    providers: list[tuple[str, str, str]], min_context_slot: int | None = None,
+    max_slot_gap: int = 2,
+) -> dict[str, tuple[RpcAccountEvidence, RpcAccountEvidence]]:
+    """Read three independent RPCs and return only per-account 2-of-3 byte quorum."""
+    if len(providers) != 3:
+        raise PumpFeeEvidenceError("three_rpc_providers_required")
+    ids = [item[0] for item in providers]
+    hosts = [urlparse(item[1]).hostname for item in providers]
+    if len(set(ids)) != 3 or any(not host for host in hosts) or len(set(hosts)) != 3:
+        raise PumpFeeEvidenceError("three_independent_rpc_providers_required")
+    if (not addresses or len(addresses) > 100 or len(set(addresses)) != len(addresses)
+            or any(not isinstance(address, str) or not address for address in addresses)):
+        raise PumpFeeEvidenceError("rpc_account_batch_request_invalid")
+
+    async def read(provider):
+        _, url, bearer = provider
+        return await _rpc_multiple_accounts(session, url, bearer, addresses, min_context_slot)
+
+    results = await asyncio.gather(*(read(provider) for provider in providers), return_exceptions=True)
+    successful = [result for result in results if not isinstance(result, Exception)]
+    if len(successful) < 2:
+        raise PumpFeeEvidenceError("rpc_account_batch_quorum_unavailable")
+    output = {}
+    for index, address in enumerate(addresses):
+        candidates = [result[index] for result in successful]
+        groups = {}
+        for item in candidates:
+            groups.setdefault((item.owner, item.data), []).append(item)
+        matching = max(groups.values(), key=len)
+        if len(matching) < 2:
+            raise PumpFeeEvidenceError("rpc_account_batch_provider_state_conflict")
+        slots = [item.slot for item in matching]
+        if max(slots) - min(slots) > max_slot_gap:
+            raise PumpFeeEvidenceError("rpc_account_batch_provider_slot_gap")
+        output[address] = (matching[0], matching[1])
+    return output
+
+
+async def fetch_three_rpc_epoch(
+    session: aiohttp.ClientSession, *, providers: list[tuple[str, str, str]],
+) -> int:
+    """Require two independent providers to agree on the current epoch."""
+    if len(providers) != 3 or len({p[0] for p in providers}) != 3:
+        raise PumpFeeEvidenceError("three_rpc_providers_required")
+    hosts = [urlparse(p[1]).hostname for p in providers]
+    if any(not host for host in hosts) or len(set(hosts)) != 3:
+        raise PumpFeeEvidenceError("three_independent_rpc_providers_required")
+
+    async def read(provider):
+        _, url, bearer = provider
+        headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
+        payload = await _post_rpc_json(
+            session, url, headers,
+            {"jsonrpc": "2.0", "id": 1, "method": "getEpochInfo", "params": []},
+            "rpc_epoch",
+        )
+        result = payload.get("result") if isinstance(payload, dict) else None
+        epoch = result.get("epoch") if isinstance(result, dict) else None
+        if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+            raise PumpFeeEvidenceError("rpc_epoch_response_invalid")
+        return epoch
+
+    results = await asyncio.gather(*(read(p) for p in providers), return_exceptions=True)
+    epochs = [value for value in results if isinstance(value, int) and not isinstance(value, bool)]
+    groups = {}
+    for value in epochs:
+        groups[value] = groups.get(value, 0) + 1
+    if not groups:
+        raise PumpFeeEvidenceError("rpc_epoch_quorum_unavailable")
+    epoch, count = max(groups.items(), key=lambda item: item[1])
+    if count < 2:
+        raise PumpFeeEvidenceError("rpc_epoch_provider_disagreement")
+    return epoch
+
+
 async def fetch_dual_rpc_fee_evidence(
     session: aiohttp.ClientSession,
     *,
