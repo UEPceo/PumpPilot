@@ -13,15 +13,16 @@ object ApiEndpointValidator {
         } catch (_: Exception) {
             throw IllegalArgumentException("La URL del backend no tiene un formato válido.")
         }
-        require(uri.isAbsolute && uri.scheme.equals("https", ignoreCase = true)) {
+        require(uri.isAbsolute && uri.scheme?.equals("https", ignoreCase = true) == true) {
             "El backend debe utilizar HTTPS; HTTP está bloqueado."
         }
-        require(!uri.host.isNullOrBlank()) { "La URL debe incluir un nombre de host válido." }
+        val host = uri.host ?: throw IllegalArgumentException("La URL debe incluir un nombre de host válido.")
+        require(host.isNotBlank()) { "La URL debe incluir un nombre de host válido." }
         require(uri.rawUserInfo == null && uri.rawQuery == null && uri.rawFragment == null) {
             "No se permiten credenciales, parámetros ni fragmentos en la URL."
         }
         require(uri.port == -1 || uri.port in 1..65535) { "El puerto HTTPS no es válido." }
-        require(!uri.host.endsWith(".invalid", ignoreCase = true)) {
+        require(!host.endsWith(".invalid", ignoreCase = true)) {
             "Sustituye el endpoint de ejemplo por el dominio real del VPS."
         }
         val normalized = uri.normalize().toASCIIString()
