@@ -2115,7 +2115,7 @@ async def internal_paper_position_exit_quote(request: web.Request) -> web.Respon
     return web.json_response({
         "mint": mint,
         "token_amount_raw": str(token_amount_raw),
-        "token_decimals": int(decimals["min_decimals"]),
+        "token_decimals": int(decimals["decimals"]),
         "token_decimals_verified": True,
         "transfer_fee_complete": True,
         "observed_at": quote_started_at.isoformat(),
@@ -2261,7 +2261,7 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
         "execution_ready": bool(row["execution_ready"]),
         "missing": row["missing"],
         "indicative_only": True,
-        "token_decimals": int(decimals["min_decimals"]) if decimals_verified else None,
+        "token_decimals": int(decimals["decimals"]) if decimals_verified else None,
         "token_decimals_verified": decimals_verified,
         "token_2022_extensions_present": (
             decimals["token_2022_extensions_present"] if decimals is not None else None
