@@ -13,6 +13,7 @@ import math
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
+from .sell_depth import executable_sell_depth_ratio
 from .token2022_extensions import TOKEN_2022_PROGRAM, TOKEN_PROGRAM
 
 LARGEST_ACCOUNT_CAP = 20
@@ -42,11 +43,9 @@ CHECKPOINT_OVERLAY_KEYS = (
     "sell_quote_available",
     "sell_quote_age_ms",
     "sell_price_impact_pct",
+    "sell_depth_to_position_ratio",
 )
 
-SELL_DEPTH_UNAVAILABLE = (
-    "not_inferred_from_displayed_liquidity_or_gross_curve_or_single_route_impact"
-)
 
 
 def _finite(value) -> float | None:
@@ -665,7 +664,7 @@ def compute_strategy_evidence(evidence: dict) -> dict:
         **launch_counts,
         **market,
         **quote,
-        "sell_depth_to_position_ratio": None,
+        "sell_depth_to_position_ratio": executable_sell_depth_ratio(evidence.get("sell_depth_quotes")),
         "sources": {
             "top10_holder_pct": None if concentration is None else "getTokenLargestAccounts_supply_share",
             "creator_rug_rate": "collector_token_launches_creator_dump_rate",
@@ -677,7 +676,11 @@ def compute_strategy_evidence(evidence: dict) -> dict:
             "wash_trade_suspected": "dual_provider_reconciled_round_trips",
             "creator_funding_cluster_detected": "wallet_funding_links_and_wallet_graph",
             "mint_controls": None if controls is None else "mint_account_extensions",
-            "sell_depth_to_position_ratio": SELL_DEPTH_UNAVAILABLE,
+            "sell_depth_to_position_ratio": (
+                "jupiter_sell_quotes_at_1x_2x_3x_5x_position"
+                if evidence.get("sell_depth_quotes") else
+                "jupiter_sell_depth_quotes_unavailable"
+            ),
         },
     }
     return fields
@@ -722,6 +725,9 @@ def apply_strategy_evidence(components: dict, fields: dict) -> None:
             if key == "top10_holder_pct" and fields.get(key) is None:
                 continue
             risk[key] = fields.get(key)
+    execution = _data(components, "execution_readiness")
+    if execution is not None and fields.get("sell_depth_to_position_ratio") is not None:
+        execution["sell_depth_to_position_ratio"] = fields["sell_depth_to_position_ratio"]
 
 
 def _data(components: dict, name: str) -> dict | None:
@@ -1009,7 +1015,7 @@ async def fetch_strategy_evidence_rows(
 def build_evidence_input(
     *, now: datetime, launch, feed_healthy: bool, provider_ids: list[str],
     authority_rows, authority_quorum: bool, holder_data, market, route_quote,
-    launch_flow, fetched: dict,
+    launch_flow, fetched: dict, sell_depth_quotes=None,
 ) -> dict:
     """Normalize DB rows into the dict compute_strategy_evidence accepts."""
     launch = _record(launch) if launch is not None else {}
@@ -1139,4 +1145,5 @@ def build_evidence_input(
         "sell_quote_observed_at_ms": None if quote is None else _ms(quote.get("observed_at")),
         "organic_buyers_30s": organic,
         "unique_buyers_5m": unique,
+        "sell_depth_quotes": sell_depth_quotes,
     }

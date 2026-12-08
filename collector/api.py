@@ -23,6 +23,7 @@ from .paper_ledger import (
 )
 from .paper_recovery import PaperLedgerCorruption, recover_account_snapshot
 from .provider_pair import configured_provider_ids, provider_pair_healthy
+from .sell_depth import intended_position_lamports, quote_sell_depth_ladder
 from .strategy_evidence import (
     apply_strategy_evidence, build_evidence_input, compute_strategy_evidence,
     fetch_strategy_evidence_rows,
@@ -3311,11 +3312,21 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         "data": account_risk_data,
         "missing_reason": account_risk_reason,
     }
+    position_lamports = intended_position_lamports(account_risk_data)
+    sell_depth_quotes = None
+    if position_lamports is not None:
+        try:
+            sell_depth_quotes = await quote_sell_depth_ladder(mint, position_lamports, now_ms)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            sell_depth_quotes = None
     evidence_fields = compute_strategy_evidence(build_evidence_input(
         now=now, launch=launch, feed_healthy=feed_healthy, provider_ids=list(provider_ids),
         authority_rows=authority_rows, authority_quorum=authority_data is not None,
         holder_data=holder_data, market=market, route_quote=route_quote,
         launch_flow=launch_flow, fetched=evidence_rows,
+        sell_depth_quotes=sell_depth_quotes,
     ))
     apply_strategy_evidence(components, evidence_fields)
     cohort_data = _derive_paper_strategy_cohort([dict(row) for row in cohort_rows])
@@ -3359,7 +3370,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             "bonding_curve_quote_is_not_a_size_specific_sell_quote": True,
             "partial_launch_checkpoint_is_not_complete_behaviour": True,
             "absent_values_are_null_not_defaults": True,
-            "sell_depth_to_position_ratio_not_inferred": True,
+            "sell_depth_to_position_ratio_from_quoted_jupiter_multiples": True,
         },
     })
 

@@ -14,7 +14,6 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from collector.strategy_evidence import (
-    SELL_DEPTH_UNAVAILABLE,
     apply_strategy_evidence,
     build_evidence_input,
     compute_strategy_evidence,
@@ -23,6 +22,11 @@ from collector.strategy_evidence import (
     holder_concentration_from_rpc,
     mint_controls_from_authority_rows,
     missing_rust_completeness_fields,
+)
+from collector.jupiter_route_quotes import SOL_MINT, JupiterQuoteError
+from collector.sell_depth import (
+    clear_depth_cache, executable_sell_depth_ratio, intended_position_lamports,
+    quote_sell_depth_ladder,
 )
 from collector.token2022_extensions import (
     TOKEN_2022_PROGRAM,
@@ -34,6 +38,27 @@ from collector.token2022_extensions import (
 
 CREATED_MS = 1_700_000_000_000
 SUPPLY = 1_000_000
+
+
+def _depth_quote(multiple, impact, *, successful=True, age_ms=200, sell_out=None):
+    return {
+        "multiple": multiple,
+        "successful": successful,
+        "age_ms": age_ms,
+        "sell_impact_pct": impact,
+        "buy_in_lamports": 100_000_000 * multiple,
+        "sell_out_lamports": sell_out if sell_out is not None else 99_000_000 * multiple,
+    }
+
+
+def _depth_quotes():
+    # 5x impact is over the engine's 2% route-impact cap, so the ratio stops at 3.
+    return [
+        _depth_quote(1, "0.4"),
+        _depth_quote(2, "0.9"),
+        _depth_quote(3, "1.6"),
+        _depth_quote(5, "4.0"),
+    ]
 
 
 def _accounts():
@@ -108,6 +133,7 @@ def complete_evidence():
         "sell_quote_observed_at_ms": CREATED_MS + 599_000,
         "organic_buyers_30s": 12,
         "unique_buyers_5m": 40,
+        "sell_depth_quotes": _depth_quotes(),
     }
 
 
@@ -397,10 +423,46 @@ def test_liquidity_drawdown_and_sell_quote_present_or_stale(complete_evidence):
     assert compute_strategy_evidence(rising)["price_drawdown_60s_pct"] == 0.0
 
 
-def test_sell_depth_is_never_invented(complete_evidence):
+def test_sell_depth_ratio_is_largest_quoted_multiple_inside_impact_cap(complete_evidence):
     fields = compute_strategy_evidence(complete_evidence)
-    assert fields["sell_depth_to_position_ratio"] is None
-    assert fields["sources"]["sell_depth_to_position_ratio"] == SELL_DEPTH_UNAVAILABLE
+    assert fields["sell_depth_to_position_ratio"] == 3.0
+    assert fields["sources"]["sell_depth_to_position_ratio"] == "jupiter_sell_quotes_at_1x_2x_3x_5x_position"
+    without_quotes = {**complete_evidence, "sell_depth_quotes": None}
+    assert compute_strategy_evidence(without_quotes)["sell_depth_to_position_ratio"] is None
+
+
+def test_sell_depth_partial_and_unavailable_quotes():
+    assert executable_sell_depth_ratio(None) is None
+    assert executable_sell_depth_ratio([]) is None
+    only_one = [_depth_quote(1, "0.2"), _depth_quote(2, None, successful=False)]
+    assert executable_sell_depth_ratio(only_one) is None
+    two_sizes = [_depth_quote(1, "0.5"), _depth_quote(2, "1.5"), _depth_quote(3, None, successful=False)]
+    assert executable_sell_depth_ratio(two_sizes) == 2.0
+    none_inside_cap = [_depth_quote(1, "3.0"), _depth_quote(2, "6.0")]
+    assert executable_sell_depth_ratio(none_inside_cap) == 0.0
+    stale = [_depth_quote(1, "0.2", age_ms=20_000), _depth_quote(2, "0.4", age_ms=20_000)]
+    assert executable_sell_depth_ratio(stale) is None
+    invented = [_depth_quote(1, "0.2"), _depth_quote(4, "0.2"), _depth_quote(10, "0.1")]
+    assert executable_sell_depth_ratio(invented) is None
+    loss_only = [
+        _depth_quote(1, None, sell_out=99_000_000),
+        _depth_quote(2, None, sell_out=196_000_000),
+        _depth_quote(3, None, sell_out=270_000_000),
+    ]
+    assert executable_sell_depth_ratio(loss_only) == 2.0
+
+
+def test_intended_position_uses_account_risk_and_stays_unknown_without_it():
+    lamports = intended_position_lamports({
+        "equity_sol": "10", "risk_fraction": "0.005", "stop_distance_fraction": "0.15",
+        "max_position_sol": "1", "current_exposure_sol": "0.2", "max_exposure_sol": "0.5",
+    })
+    # 10 * 0.005 / 0.15 = 0.333..., capped by 0.3 SOL of exposure room.
+    assert lamports == 300_000_000
+    assert intended_position_lamports(None) is None
+    assert intended_position_lamports({"equity_sol": "0", "risk_fraction": "0.01",
+                                       "stop_distance_fraction": "0.1", "max_position_sol": "1",
+                                       "current_exposure_sol": "0", "max_exposure_sol": "1"}) is None
 
 
 def test_empty_input_does_not_default_booleans_or_zeros():
@@ -420,10 +482,8 @@ def test_complete_payload_satisfies_rust_completeness_except_sell_depth(complete
     fields = compute_strategy_evidence(complete_evidence)
     apply_strategy_evidence(empty_components, fields)
     missing = missing_rust_completeness_fields(empty_components)
-    assert missing == [
-        "launch_behaviour.checkpoint.sell_depth_to_position_ratio",
-        "launch_behaviour.checkpoint.sell_depth_to_position_ratio_for_rugpull",
-    ]
+    assert missing == []
+    assert empty_components["launch_behaviour"]["data"]["checkpoint"]["sell_depth_to_position_ratio"] == 3.0
     risk = empty_components["token_control_and_ownership_risk"]["data"]
     assert isinstance(risk["liquidity_60s_ago_quote"], float)
     assert isinstance(risk["price_drawdown_60s_pct"], float)
@@ -532,3 +592,42 @@ def test_build_evidence_input_normalizes_rows_without_filling_gaps():
     assert fields["organic_buyers_30s"] == 4
     assert fields["sell_quote_available"] is None
     assert fields["liquidity_60s_ago_quote"] is None
+    assert fields["sell_depth_to_position_ratio"] is None
+
+
+def test_ladder_uses_quoted_sizes_only_and_caches(monkeypatch):
+    clear_depth_cache()
+    calls = []
+
+    async def fake_quote(session, input_mint, output_mint, amount, **kwargs):
+        calls.append((input_mint, output_mint, amount, kwargs.get("throttle_after")))
+        if input_mint == SOL_MINT:
+            return {"out_amount": "1000", "price_impact_pct": "0.2"}
+        multiple = int(amount) // 1000
+        if multiple == 5:
+            raise JupiterQuoteError("jupiter_no_route_or_quote_error")
+        return {"out_amount": "100", "price_impact_pct": {1: "0.4", 2: "0.9", 3: "1.5"}[multiple]}
+
+    monkeypatch.setattr("collector.sell_depth._request_interval", lambda: 0)
+    monkeypatch.setattr("collector.sell_depth.fetch_order_quote", fake_quote)
+    first = asyncio.run(quote_sell_depth_ladder("mint", 50_000_000, 1_000))
+    second = asyncio.run(quote_sell_depth_ladder("mint", 50_000_000, 1_500))
+    assert executable_sell_depth_ratio(first) == 3.0
+    assert executable_sell_depth_ratio(second) == 3.0
+    assert len(calls) == 5
+    assert all(call[3] is False for call in calls)
+    assert [int(call[2]) // 1000 for call in calls if call[0] != SOL_MINT] == [1, 2, 3, 5]
+
+
+def test_ladder_buy_failure_does_not_invent_depth(monkeypatch):
+    clear_depth_cache()
+    calls = []
+
+    async def fake_quote(session, input_mint, output_mint, amount, **kwargs):
+        calls.append(input_mint)
+        raise JupiterQuoteError("jupiter_upstream_unavailable")
+
+    monkeypatch.setattr("collector.sell_depth._request_interval", lambda: 0)
+    monkeypatch.setattr("collector.sell_depth.fetch_order_quote", fake_quote)
+    assert asyncio.run(quote_sell_depth_ladder("mint", 50_000_000, 2_000)) is None
+    assert calls == [SOL_MINT]
