@@ -68,6 +68,13 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         calibration_now = datetime.now(timezone.utc)
         async with self.pool.acquire() as conn:
             await conn.execute(
+                """INSERT INTO token_launches
+                   (mint,creator,created_slot,program_id,decoder_version,completeness)
+                   VALUES($1,$2,123,$3,'runtime-calibration-test','complete')
+                   ON CONFLICT(mint) DO NOTHING""",
+                self.calibration_mint, calibration_creator, PUMP_PROGRAM_ID,
+            )
+            await conn.execute(
                 """INSERT INTO collector_decoded_events(
                      signature,slot,event_index,program_id,instruction_name,relation,
                      actor_wallet,mint,provider_id,observed_at,decoder_version,account_map)
@@ -153,6 +160,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
             await conn.execute("DELETE FROM pumpfun_curve_quotes WHERE mint=$1", self.calibration_mint)
             await conn.execute("DELETE FROM collector_market_snapshots WHERE token_mint=$1", self.calibration_mint)
+            await conn.execute("DELETE FROM token_launches WHERE mint=$1", self.calibration_mint)
             await conn.execute(
                 "DELETE FROM collector_decoded_event_sources WHERE provider_id=ANY($1::text[])",
                 [self.provider_a, self.provider_b],
