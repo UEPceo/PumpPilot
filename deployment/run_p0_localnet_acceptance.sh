@@ -161,7 +161,7 @@ else
   echo "Verifying the supplied localnet manifest and resolving its mint"
   CHECK_LOG="$(mktemp)"
   if ! "${COMPOSE_TEST[@]}" --profile localnet run --rm --no-deps localnet-runner \
-      "\${MANIFEST_ARGS[@]}" --check-only >"$CHECK_LOG" 2>&1; then
+      "${MANIFEST_ARGS[@]}" --check-only >"$CHECK_LOG" 2>&1; then
     cat "$CHECK_LOG" >&2
     echo "Supplied manifest failed localnet owner/venue checks; no trade was executed" >&2
     exit 5
@@ -194,7 +194,7 @@ echo "Stopping the isolated PAPER observer to freeze the exact decision identity
 echo "Rechecking a fresh PumpSwap pool and on-chain owner verification for $MINT"
 CHECK_LOG="$(mktemp)"
 if ! "${COMPOSE_TEST[@]}" --profile localnet run --rm --no-deps localnet-runner \
-    "\${MANIFEST_ARGS[@]}" --check-only >"$CHECK_LOG" 2>&1; then
+    "${MANIFEST_ARGS[@]}" --check-only >"$CHECK_LOG" 2>&1; then
   cat "$CHECK_LOG" >&2
   echo "No eligible, owner-verified pool for the strategy-approved mint; no localnet trade was executed" >&2
   exit 5
