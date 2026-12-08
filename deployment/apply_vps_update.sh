@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || {
+  echo "ERROR: run this script from inside the PumpPilot repository." >&2
+  exit 1
+}
+cd "$ROOT"
+
+if [[ "$(git branch --show-current)" != "main" ]]; then
+  echo "ERROR: VPS checkout must be on main; no branch switching is performed." >&2
+  exit 1
+fi
+if [[ -n "$(git status --porcelain)" ]]; then
+  echo "ERROR: working tree is not clean; refusing to overwrite local changes." >&2
+  exit 1
+fi
+
+git pull --ff-only origin main
+
+ENV_FILE="deployment/.env"
+COMPOSE_FILE="deployment/docker-compose.yml"
+if [[ ! -f "$ENV_FILE" ]]; then
+  echo "ERROR: $ENV_FILE is missing." >&2
+  exit 1
+fi
+mode="$(stat -c '%a' "$ENV_FILE")"
+permissions=$((8#$mode))
+if (( permissions & 077 )); then
+  echo "ERROR: $ENV_FILE permissions are $mode; run chmod 600 $ENV_FILE first." >&2
+  exit 1
+fi
+
+available_kb="$(df -Pk "$ROOT" | awk 'NR==2 {print $4}')"
+minimum_kb=$((5 * 1024 * 1024))
+if [[ -z "$available_kb" ]] || (( available_kb < minimum_kb )); then
+  echo "ERROR: at least 5 GiB free disk space is required before building the concurrent retry index." >&2
+  df -h "$ROOT"
+  exit 1
+fi
+echo "Disk preflight passed:"
+df -h "$ROOT"
+
+COMPOSE=(docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE")
+"${COMPOSE[@]}" config --quiet
+"${COMPOSE[@]}" exec -T postgres sh -lc 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"' >/dev/null
+
+echo "Applying ordered migrations. Migration 052 builds its large index concurrently and may take several minutes."
+"${COMPOSE[@]}" run --build --rm migrate
+
+echo "Rebuilding API, collector and PAPER runtime from main."
+"${COMPOSE[@]}" up -d --build --force-recreate api collector paper-runtime
+
+api_ready=false
+for attempt in $(seq 1 60); do
+  if "${COMPOSE[@]}" exec -T api python -c \
+    'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8080/health", timeout=3).read()' \
+    >/dev/null 2>&1; then
+    api_ready=true
+    break
+  fi
+  sleep 2
+done
+if [[ "$api_ready" != true ]]; then
+  echo "ERROR: API did not become healthy within 120 seconds." >&2
+  "${COMPOSE[@]}" ps
+  exit 1
+fi
+
+db_query() {
+  "${COMPOSE[@]}" exec -T postgres sh -lc \
+    'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At' \
+    <<<"$1"
+}
+
+missing_migrations="$(db_query "
+SELECT string_agg(expected.version, ',')
+FROM (VALUES
+  ('052_retry_queue_fairness_index.sql'),
+  ('053_paper_localnet_worker.sql'),
+  ('054_jupiter_unsigned_order_transactions.sql'),
+  ('055_paper_strategy_risk_policy.sql'),
+  ('056_verified_launch_metadata_completeness.sql')
+) AS expected(version)
+LEFT JOIN schema_migrations applied ON applied.version=expected.version
+WHERE applied.version IS NULL;
+")"
+if [[ -n "$missing_migrations" ]]; then
+  echo "ERROR: migrations remain unapplied: $missing_migrations" >&2
+  exit 1
+fi
+
+index_valid="$(db_query "
+SELECT COALESCE((
+  SELECT i.indisvalid
+  FROM pg_index i
+  JOIN pg_class c ON c.oid=i.indexrelid
+  WHERE c.relname='idx_collector_raw_retry_fair'
+), FALSE);
+")"
+if [[ "$index_valid" != "t" ]]; then
+  echo "ERROR: retry fairness index is missing or invalid." >&2
+  exit 1
+fi
+
+quote_columns="$(db_query "
+SELECT count(*)
+FROM information_schema.columns
+WHERE table_schema=current_schema()
+  AND table_name='collector_jupiter_route_quotes'
+  AND column_name IN ('buy_transaction_sha256','sell_transaction_sha256');
+")"
+if [[ "$quote_columns" != "2" ]]; then
+  echo "ERROR: unsigned Jupiter transaction hash columns are missing." >&2
+  exit 1
+fi
+
+echo "Verifying the runtime remains PAPER-only and all Devnet signing/broadcast flags are false."
+"${COMPOSE[@]}" exec -T api python -c '
+import os, sys
+expected = {
+    "PUMPPILOT_EXECUTION_CLUSTER": "paper",
+    "PUMPPILOT_DEVNET_SIGNING_APPROVED": "false",
+    "PUMPPILOT_DEVNET_PUMP_BROADCAST_APPROVED": "false",
+    "PUMPPILOT_DEVNET_ORCA_BROADCAST_APPROVED": "false",
+    "PUMPPILOT_DEVNET_PUMP_RUNNER_ENABLED": "false",
+    "PUMPPILOT_DEVNET_ORCA_RUNNER_ENABLED": "false",
+}
+actual = {key: os.getenv(key, "false").strip().lower() for key in expected}
+print("execution_safety_flags=" + repr(actual))
+bad = [key for key, value in expected.items() if actual[key] != value]
+if bad:
+    print("ERROR: unsafe execution configuration: " + ",".join(bad), file=sys.stderr)
+    raise SystemExit(1)
+'
+
+provider_status="$(db_query "
+SELECT provider_id || ' enabled=' || enabled::text
+       || ' connected=' || connected::text
+       || ' integrity_blocked=' || integrity_blocked::text
+FROM collector_feeds
+WHERE provider_id IN ('chainstack','solana-public')
+ORDER BY provider_id;
+")"
+event_quorum="$(db_query "
+SELECT count(*)
+FROM (
+  SELECT signature,slot,event_index,program_id,instruction_name,
+         relation,actor_wallet,mint,decoder_version
+  FROM collector_decoded_event_sources
+  WHERE received_at >= now()-interval '10 minutes'
+    AND provider_id IN ('chainstack','solana-public')
+  GROUP BY signature,slot,event_index,program_id,instruction_name,
+           relation,actor_wallet,mint,decoder_version
+  HAVING count(DISTINCT provider_id)=2
+) matched;
+")"
+
+echo
+echo "=== VPS update verification ==="
+"${COMPOSE[@]}" ps
+echo "Migrations 052–056: applied"
+echo "Retry fairness index: valid"
+echo "Jupiter unsigned transaction hash columns: present"
+echo "Configured provider rows:"
+printf '%s\n' "${provider_status:-MISSING}"
+echo "Exact dual-provider decoded events in last 10 minutes: ${event_quorum:-0}"
+
+if [[ -z "$provider_status" ]]; then
+  echo "WARNING: configured provider rows are missing; quorum remains closed."
+elif [[ "$event_quorum" == "0" ]]; then
+  echo "WARNING: no exact event quorum in the last 10 minutes. Slot heartbeats do not satisfy this gate."
+fi
+
+echo
+echo "No integrity latch was cleared, no localnet operation was started, and no transaction was signed or broadcast."
+echo "If solana-public remains integrity-blocked, reconcile it separately only after reviewing both providers' finalized slots."
