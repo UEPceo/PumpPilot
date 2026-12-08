@@ -300,6 +300,19 @@ impl PaperLedgerClient {
         self.send("POST", "/internal/v1/paper/freeze", body.as_bytes()).map(|_| ())
     }
 
+    /// Persist a stale, risk, or pause latch, or release only a stale-input freeze.
+    pub fn sync_entry_freeze(&self, account_id: &str, command: &str) -> Result<(), PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64
+            || !matches!(command, "latch_stale" | "latch_risk" | "latch_pause" | "release_stale") {
+            return Err(PaperLedgerClientError("invalid paper entry freeze request".into()));
+        }
+        let body = format!(
+            "{{\"account_id\":\"{}\",\"command\":\"{}\"}}",
+            escape_json(account_id), command
+        );
+        self.send("POST", "/internal/v1/paper/entry-freeze", body.as_bytes()).map(|_| ())
+    }
+
     /// Fetch one bounded page of reconciled closed-trade learner outcomes.
     pub fn edge_history_page(
         &self, account_id: &str, offset: usize, limit: usize,

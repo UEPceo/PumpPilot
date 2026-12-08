@@ -1,7 +1,10 @@
 //! Persistent PAPER supervisor. Startup restores positions and reconciled closed-trade
 //! learning before readiness. Quote-only candidates may enter only through the separately
 //! stressed conservative PAPER model; LIVE authorization remains unavailable.
-use pumppilot_engine::paper_execution::{PaperBook, PaperOpenRequest, PaperCloseRequest, PaperExitReason};
+use pumppilot_engine::paper_execution::{
+    adaptive_entry_freeze_command, PaperBook, PaperOpenRequest, PaperCloseRequest, PaperExitReason,
+    ENTRY_FREEZE_STALE,
+};
 use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
 use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, decode_collector_strategy_input_json, CollectorAdapterError};
 use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
@@ -1047,6 +1050,9 @@ fn persist_and_apply_market_directives(
     let market_fetch_ms = market_fetch_started.elapsed().as_millis();
     let position_processing_started = Instant::now();
     let mut directives_written = 0usize;
+    let cause_before = book.risk_state().entry_freeze_cause.clone();
+    let paused_before = book.risk_state().strategy_paused;
+    let mut cycle_freeze: Option<&str> = None;
 
     for (position_id, mint) in positions {
         let context = contexts.get(&mint).cloned().unwrap_or_else(unhealthy_context);
@@ -1114,6 +1120,9 @@ fn persist_and_apply_market_directives(
             directives_written += 1;
         }
         book.apply_adaptive_decision_for_position(&position_id, &decision).map_err(str::to_string)?;
+        if let Some(command) = adaptive_entry_freeze_command(&decision) {
+            cycle_freeze = Some(stronger_entry_freeze(cycle_freeze, command));
+        }
 
         // ExitReview is an explicit full-close intent. Persist a model-only PAPER close
         // only when an exact-quantity, fresh, fee-complete conservative sell quote exists.
@@ -1259,7 +1268,43 @@ fn persist_and_apply_market_directives(
         );
     }
     let position_processing_ms = position_processing_started.elapsed().as_millis();
+    persist_cycle_entry_freeze(client, account_id, book, &cause_before, paused_before, cycle_freeze)?;
     Ok((directives_written, market_fetch_ms, position_processing_ms))
+}
+
+fn stronger_entry_freeze<'a>(current: Option<&'a str>, next: &'a str) -> &'a str {
+    match (current, next) {
+        (_, "latch_pause") | (Some("latch_pause"), _) => "latch_pause",
+        (_, "latch_risk") | (Some("latch_risk"), _) => "latch_risk",
+        _ => next,
+    }
+}
+
+fn persist_cycle_entry_freeze(
+    client: &PaperLedgerClient, account_id: &str, book: &mut PaperBook,
+    cause_before: &str, paused_before: bool, cycle_freeze: Option<&str>,
+) -> Result<(), String> {
+    let command = if let Some(command) = cycle_freeze {
+        command
+    } else if cause_before == ENTRY_FREEZE_STALE && !paused_before {
+        "release_stale"
+    } else {
+        ""
+    };
+    let persist = match command {
+        "release_stale" => true,
+        "latch_stale" => cause_before.is_empty(),
+        "latch_risk" => cause_before.is_empty() || cause_before == ENTRY_FREEZE_STALE,
+        "latch_pause" => !paused_before,
+        _ => false,
+    };
+    if !persist { return Ok(()); }
+    client.sync_entry_freeze(account_id, command)
+        .map_err(|error| format!("entry_freeze_persist:{error}"))?;
+    if command == "release_stale" {
+        book.apply_recorded_entry_freeze(command).map_err(str::to_string)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

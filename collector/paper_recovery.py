@@ -114,7 +114,8 @@ async def recover_account_snapshot(pool, account_id: UUID) -> dict[str, Any]:
     async with pool.acquire() as conn:
         async with conn.transaction(isolation="repeatable_read", readonly=True):
             account = await conn.fetchrow(
-                """SELECT account_id,account_mode,label,paused,entries_frozen,created_at,
+                """SELECT account_id,account_mode,label,paused,entries_frozen,
+                          entry_freeze_cause,created_at,
                           starting_capital_sol::text,reserve_fraction::text,
                           risk_fraction::text,stop_distance_fraction::text,
                           max_single_position_fraction::text,
@@ -191,6 +192,7 @@ async def recover_account_snapshot(pool, account_id: UUID) -> dict[str, Any]:
             "label": account["label"],
             "paused": bool(account["paused"]),
             "entries_frozen": bool(account["entries_frozen"]),
+            "entry_freeze_cause": account["entry_freeze_cause"],
             "created_at": account["created_at"].isoformat(),
             "starting_capital_sol": str(starting_capital),
             "reserve_fraction": str(account["reserve_fraction"]),

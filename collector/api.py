@@ -19,12 +19,14 @@ from .auth import (
     validate_lab_event, verify_access_token, verify_internal_request, contains_sensitive_key,
 )
 from .paper_ledger import (
-    IdempotencyConflict, PaperAccountUnavailable, freeze_paper_account, record_entry, record_exit,
+    IdempotencyConflict, PaperAccountUnavailable, apply_entry_freeze_command,
+    apply_entry_freeze_on_connection, freeze_paper_account, record_entry, record_exit,
 )
 from .paper_recovery import PaperLedgerCorruption, recover_account_snapshot
 from .calibration_status import (
     COUNT_SQL, COUNT_TIMEOUT_SECONDS, unavailable_calibration,
 )
+from .entry_freeze import directive_freeze_command
 from .provider_pair import configured_provider_ids, provider_pair_healthy
 from .sell_depth import intended_position_lamports, quote_sell_depth_ladder
 from .strategy_evidence import (
@@ -2415,10 +2417,11 @@ async def internal_paper_position_directive(request: web.Request) -> web.Respons
                 "INSERT INTO paper_position_directives(directive_id,account_id,position_id,action,basis_points,reason) VALUES($1,$2,$3,$4,$5,$6)",
                 directive_id, account_id, position_id, action, basis_points, reason,
             )
-            if action == "freeze_new_entries":
-                await conn.execute("UPDATE paper_accounts SET paused=TRUE,entries_frozen=TRUE WHERE account_id=$1", account_id)
-            elif action == "pause_strategy":
-                await conn.execute("UPDATE paper_accounts SET paused=TRUE,entries_frozen=TRUE WHERE account_id=$1", account_id)
+            freeze_command = directive_freeze_command(action, reason)
+            if freeze_command is not None:
+                # Stale-input freezes do not pause the account. Risk and pause do
+                # not become releasable by a later healthy observation.
+                await apply_entry_freeze_on_connection(conn, account_id, freeze_command)
             elif action == "reduce_exposure":
                 await conn.execute("UPDATE paper_positions SET requested_reduction_bps=GREATEST(requested_reduction_bps,$2),version=version+1,updated_at=now() WHERE position_id=$1", position_id, basis_points)
             elif action == "exit_review":
@@ -2522,7 +2525,28 @@ async def internal_paper_freeze(request: web.Request) -> web.Response:
         raise web.HTTPNotFound(text="paper_account_not_found")
     except (ValueError, TypeError):
         raise web.HTTPBadRequest(text="invalid_internal_paper_freeze")
-    return web.json_response({"frozen": True, "paused": True})
+    return web.json_response({"frozen": True, "paused": True, "entry_freeze_cause": "integrity"})
+
+
+async def internal_paper_entry_freeze(request: web.Request) -> web.Response:
+    """Latch or release an entry freeze. Release works only for stale inputs."""
+    body = await _internal_json_body(request)
+    if set(body) != {"account_id", "command"} or not isinstance(body["command"], str):
+        raise web.HTTPBadRequest(text="invalid_internal_paper_entry_freeze")
+    try:
+        if not isinstance(body["account_id"], str):
+            raise ValueError("invalid_account_id")
+        account_id = uuid.UUID(body["account_id"])
+        state = await apply_entry_freeze_command(
+            request.app[POOL_KEY], account_id, body["command"],
+        )
+    except PaperAccountUnavailable:
+        raise web.HTTPNotFound(text="paper_account_not_found")
+    except ValueError as exc:
+        if str(exc) == "stale_entry_freeze_not_releasable":
+            raise web.HTTPConflict(text="stale_entry_freeze_not_releasable")
+        raise web.HTTPBadRequest(text="invalid_internal_paper_entry_freeze")
+    return web.json_response(state)
 
 
 async def internal_paper_edge_history(request: web.Request) -> web.Response:
@@ -4078,6 +4102,7 @@ def create_app(
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/controller-state", internal_paper_controller_state)
     app.router.add_post("/internal/v1/paper/controller-state", internal_paper_controller_state_update)
     app.router.add_post("/internal/v1/paper/freeze", internal_paper_freeze)
+    app.router.add_post("/internal/v1/paper/entry-freeze", internal_paper_entry_freeze)
     app.router.add_post("/v1/lab/sessions", create_lab_session)
     app.router.add_get("/v1/lab/sessions/{session_id}/events", list_lab_events)
     app.router.add_post("/v1/lab/sessions/{session_id}/end", end_lab_session)
