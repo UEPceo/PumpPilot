@@ -872,6 +872,7 @@ async def wallet_funding_paths(request: web.Request) -> web.Response:
                    WHERE t.signature=collector_wallet_funding_links.signature
                      AND t.event_index=collector_wallet_funding_links.event_index
                      AND t.program_id=collector_wallet_funding_links.program_id
+                     AND t.slot=collector_wallet_funding_links.slot
                      AND t.provider_id=ANY($2::text[])
                    GROUP BY t.signature,t.event_index,t.program_id
                    HAVING COUNT(DISTINCT t.provider_id)=2
