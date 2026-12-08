@@ -860,7 +860,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status, 200)
             result = await response.json()
             self.assertTrue(result["feed_healthy"])
-            self.assertEqual(result["provider_count"], 2)
+            self.assertEqual(result["fresh_provider_count"], 2)
             self.assertTrue(result["onchain_evidence_fresh"])
 
             # A third, stale provider must not substitute for the configured pair.
