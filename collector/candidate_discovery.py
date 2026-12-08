@@ -129,12 +129,17 @@ def assess_candidate(row: dict) -> dict:
     if not graph_complete:
         missing.append("fresh_onchain_wallet_graph")
 
-    # The Rust StrategyInput adapter is now connected in the PAPER supervisor.
-    # This prefilter only routes sufficiently complete candidates to that evaluator;
-    # it never sets strategy_input_ready or entry_authorized.
+    # This is an evidence-completeness router, not a strategy gate. The legacy
+    # fixed score >=70 threshold duplicated a second, non-adaptive strategy filter
+    # ahead of the Rust evaluator. Keep the score as diagnostic telemetry only:
+    # every candidate with complete mandatory evidence is handed to Rust, where
+    # regime/setup cohorts and closed-trade net-edge learning make the decision.
+    # Missing safety, data-integrity or executable-exit evidence still fails closed.
+    engine_handoff = not blocked_reasons and not missing
     return {
-        "candidate_state": "blocked" if blocked_reasons else ("awaiting_engine_input" if score >= 70 and not missing else "awaiting_evidence"),
+        "candidate_state": "blocked" if blocked_reasons else ("awaiting_engine_input" if engine_handoff else "awaiting_evidence"),
         "preselection_score": min(100, score),
+        "engine_handoff_reason": "mandatory_evidence_complete" if engine_handoff else "mandatory_evidence_incomplete",
         "missing_evidence": missing,
         "strategy_input_ready": False,
         "entry_authorized": False,
