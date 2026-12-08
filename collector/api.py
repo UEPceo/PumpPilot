@@ -2152,8 +2152,27 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
 
 async def internal_paper_entry(request: web.Request) -> web.Response:
     body = await _internal_json_body(request)
+    required = {"account_id", "decision", "evidence", "request", "fill",
+                "position", "engine_version"}
+    if not required.issubset(body) or set(body) - (required | {"observed_at"}):
+        raise web.HTTPBadRequest(text="invalid internal paper entry fields")
+    try:
+        account_id = uuid.UUID(body["account_id"])
+    except (ValueError, TypeError, KeyError):
+        raise web.HTTPBadRequest(text="invalid_internal_paper_entry")
     async with request.app[POOL_KEY].acquire() as conn:
-        calibration = await _runtime_calibration_status(conn)
+        account_mode = await conn.fetchval(
+            "SELECT account_mode FROM paper_accounts WHERE account_id=$1",
+            account_id,
+        )
+        # Research PAPER is the safe data-collection mode: it must be able to
+        # generate simulated outcomes during first-open calibration. The
+        # calibration lock remains enforced for validated accounts and must
+        # also be a prerequisite for any future LIVE arming path.
+        calibration = (
+            {"ready": True} if account_mode == "research"
+            else await _runtime_calibration_status(conn)
+        )
     if not calibration.get("ready", False):
         return web.json_response(
             {"error":"learning_calibration_locked",
@@ -2162,12 +2181,7 @@ async def internal_paper_entry(request: web.Request) -> web.Response:
                  ["awaiting_first_app_open"])},
             status=409,
         )
-    required = {"account_id", "decision", "evidence", "request", "fill",
-                "position", "engine_version"}
-    if not required.issubset(body) or set(body) - (required | {"observed_at"}):
-        raise web.HTTPBadRequest(text="invalid internal paper entry fields")
     try:
-        account_id = uuid.UUID(body["account_id"])
         observed_at = None
         if body.get("observed_at") is not None:
             observed_at = datetime.fromisoformat(
