@@ -77,7 +77,7 @@ class DecoderTests(unittest.TestCase):
             + (1000).to_bytes(8, "little")
             + (2000).to_bytes(8, "little")
             + coin_creator_bytes
-            + b"\\x00"
+            + b"\x00"
         )
         instruction_data = bytes(definition["discriminator"]) + args
         ix = {"programId": program, "accounts": keys, "data": b58encode(instruction_data)}
@@ -101,7 +101,7 @@ class DecoderTests(unittest.TestCase):
         keys[4] = "So11111111111111111111111111111111111111112"
         truncated = (
             bytes(definition["discriminator"]) + (1).to_bytes(2, "little")
-            + bytes(8) + bytes(8) + bytes(31) + b"\\x00"
+            + bytes(8) + bytes(8) + bytes(31) + b"\x00"
         )
         ix = {"programId": program, "accounts": keys, "data": b58encode(truncated)}
         tx = {"result": {"transaction": {"message": {"accountKeys": keys, "instructions": [ix]}},
