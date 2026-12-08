@@ -247,7 +247,9 @@ FROM (VALUES
   ('053_paper_localnet_worker.sql'),
   ('054_jupiter_unsigned_order_transactions.sql'),
   ('055_paper_strategy_risk_policy.sql'),
-  ('056_verified_launch_metadata_completeness.sql')
+  ('056_verified_launch_metadata_completeness.sql'),
+  ('058_raw_notification_received_at_index.sql'),
+  ('059_decoded_events_observed_at_index.sql')
 ) AS expected(version)
 LEFT JOIN schema_migrations applied ON applied.version=expected.version
 WHERE applied.version IS NULL;
@@ -267,6 +269,30 @@ SELECT COALESCE((
 ")"
 if [[ "$index_valid" != "t" ]]; then
   echo "ERROR: retry fairness index is missing or invalid." >&2
+  exit 1
+fi
+received_index_valid="$(db_query "
+SELECT COALESCE((
+  SELECT i.indisvalid
+  FROM pg_index i
+  JOIN pg_class c ON c.oid=i.indexrelid
+  WHERE c.relname='idx_collector_raw_received_at'
+), FALSE);
+")"
+if [[ "$received_index_valid" != "t" ]]; then
+  echo "ERROR: raw notification received_at index is missing or invalid." >&2
+  exit 1
+fi
+observed_index_valid="$(db_query "
+SELECT COALESCE((
+  SELECT i.indisvalid
+  FROM pg_index i
+  JOIN pg_class c ON c.oid=i.indexrelid
+  WHERE c.relname='idx_collector_decoded_events_observed_at'
+), FALSE);
+")"
+if [[ "$observed_index_valid" != "t" ]]; then
+  echo "ERROR: decoded event observed_at index is missing or invalid." >&2
   exit 1
 fi
 
@@ -429,8 +455,10 @@ fi
 echo
 echo "=== VPS update verification ==="
 "${COMPOSE[@]}" ps
-echo "Migrations 052–056: applied"
+echo "Required schema migrations, including 058 and 059: applied"
 echo "Retry fairness index: valid"
+echo "Raw received_at index: valid"
+echo "Decoded observed_at index: valid"
 echo "Jupiter unsigned transaction hash columns: present"
 echo "Durable LIVE execution control: $live_control_mode"
 echo "Configured PAPER account: $paper_account_state"

@@ -30,6 +30,8 @@ from .mint_authorities import observe_mint_with_quorum
 from .holder_samples import observe_holder_sample_with_quorum
 from .jupiter_route_quotes import start_quote_task as start_jupiter_quote_task
 from .pumpswap_quotes import start_pumpswap_quote_task
+from .raw_retention import retention_loop
+from .migrate import assert_required_schema
 from .rpc_rate_limit import (
     wait_for_provider_slot as _wait_for_provider_slot,
     record_provider_rate_limit as _record_provider_rate_limit,
@@ -1350,6 +1352,8 @@ async def main() -> None:
     if MAX_HTTP_CONCURRENCY < 1 or MAX_PENDING_DECODE < 1:
         raise RuntimeError("collector concurrency and queue limits must be positive")
     pool = await asyncpg.create_pool(database_url, min_size=2, max_size=12, command_timeout=10)
+    async with pool.acquire() as conn:
+        await assert_required_schema(conn)
     for provider in providers:
         await register_provider(pool, provider)
     timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
@@ -1378,6 +1382,7 @@ async def main() -> None:
         tasks.append(await start_quote_task(pool))
         tasks.append(await start_pumpswap_quote_task(pool))
         tasks.append(await start_jupiter_quote_task(pool, providers))
+        tasks.append(asyncio.create_task(retention_loop(pool), name="raw-retention"))
         try:
             if COLLECTOR_RUN_SECONDS > 0:
                 LOG.info("bounded observation started duration_seconds=%s", COLLECTOR_RUN_SECONDS)
