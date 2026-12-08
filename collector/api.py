@@ -800,7 +800,8 @@ async def graph_stream(request: web.Request) -> web.StreamResponse:
                                  AND q.program_id=s.program_id AND q.slot=s.slot
                                  AND q.mint=s.mint AND q.actor_wallet=s.actor_wallet
                                  AND q.relation=s.relation AND q.instruction_name=s.instruction_name
-                                 AND q.provider_id=ANY($2::text[])) AS provider_agreement_count
+                                 AND q.provider_id=ANY($2::text[])
+                                 AND q.program_id=s.program_id AND q.slot=s.slot) AS provider_agreement_count
                        FROM collector_decoded_event_sources s
                        JOIN collector_decoded_events e
                          ON e.signature=s.signature AND e.event_index=s.event_index
@@ -1113,7 +1114,7 @@ async def internal_market_context(request: web.Request) -> web.Response:
                    ) AS matching_provider_count
                    FROM collector_decoded_event_sources s
                    WHERE s.signature=e.signature AND s.event_index=e.event_index
-                     AND s.program_id=e.program_id
+                     AND s.program_id=e.program_id AND s.slot=e.slot
                      AND s.provider_id=ANY($2::text[])
                  ) src ON TRUE
                  WHERE e.mint=$1 AND e.observed_at >= now()-interval '5 minutes'
@@ -1155,7 +1156,7 @@ async def internal_market_context(request: web.Request) -> web.Response:
                    FROM collector_decoded_event_sources s
                    WHERE s.signature=f.signature AND s.event_index=f.event_index
                      AND s.program_id=f.program_id
-                     AND s.provider_id=ANY($2::text[])
+                     AND s.provider_id=ANY($2::text[]) AND s.slot=f.slot
                      AND s.mint=f.token_mint AND s.actor_wallet=f.actor_wallet
                      AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END
                  ) src ON TRUE
@@ -1204,7 +1205,7 @@ async def internal_market_context(request: web.Request) -> web.Response:
                    AND (SELECT COUNT(DISTINCT s.provider_id) FROM collector_decoded_event_sources s
                         WHERE s.signature=f.signature AND s.event_index=f.event_index
                           AND s.program_id=f.program_id
-                          AND s.provider_id=ANY($2::text[])
+                          AND s.provider_id=ANY($2::text[]) AND s.slot=f.slot
                           AND s.mint=f.token_mint AND s.actor_wallet=f.actor_wallet
                           AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)=2
                ), pair AS (
@@ -1449,7 +1450,7 @@ async def internal_wallet_capital_rotation(request: web.Request) -> web.Response
                       FROM collector_decoded_event_sources s
                       WHERE s.signature=f.signature AND s.event_index=f.event_index
                         AND s.program_id=f.program_id
-                        AND s.provider_id=ANY($3::text[])
+                        AND s.provider_id=ANY($3::text[]) AND s.slot=f.slot
                         AND s.mint=f.token_mint AND s.actor_wallet=f.actor_wallet
                         AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)=2
                GROUP BY f.token_mint,f.quote_mint,f.quote_decimals
@@ -1505,7 +1506,7 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
                    FROM collector_decoded_event_sources s
                    WHERE s.signature=f.signature AND s.event_index=f.event_index
                      AND s.program_id=f.program_id
-                     AND s.provider_id=ANY($3::text[])
+                     AND s.provider_id=ANY($3::text[]) AND s.slot=f.slot
                      AND s.mint=f.token_mint AND s.actor_wallet=f.actor_wallet
                      AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END
                  ) src ON TRUE
@@ -1554,7 +1555,7 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
                       FROM collector_decoded_event_sources s
                       WHERE s.signature=f.signature AND s.event_index=f.event_index
                         AND s.program_id=f.program_id
-                        AND s.provider_id=ANY($3::text[])
+                        AND s.provider_id=ANY($3::text[]) AND s.slot=f.slot
                         AND s.mint=f.token_mint AND s.actor_wallet=f.actor_wallet
                         AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)=2
                GROUP BY f.actor_wallet,f.quote_mint,f.quote_decimals
