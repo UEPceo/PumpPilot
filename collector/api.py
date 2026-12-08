@@ -1151,7 +1151,7 @@ async def internal_market_context(request: web.Request) -> web.Response:
                         WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count=2
                       )*100.0/COUNT(*) END AS provider_coverage_pct
                FROM evidence""",
-            mint,
+            mint, list(provider_ids),
         )
         flow_metrics = await conn.fetchrow(
             """WITH valid AS (
@@ -1160,7 +1160,8 @@ async def internal_market_context(request: web.Request) -> web.Response:
                    AND f.observed_at >= now()-interval '5 minutes' AND f.observed_at <= now()
                    AND (SELECT COUNT(DISTINCT s.provider_id) FROM collector_decoded_event_sources s
                         WHERE s.signature=f.signature AND s.event_index=f.event_index
-                          AND s.program_id=f.program_id)=2
+                          AND s.program_id=f.program_id
+                          AND s.provider_id=ANY($2::text[]))=2
                ), pair AS (
                  SELECT quote_mint,quote_decimals,
                         COALESCE(SUM(quote_amount_raw) FILTER (WHERE direction='inflow_to_token'),0) AS buys,
