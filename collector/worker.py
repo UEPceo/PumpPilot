@@ -23,6 +23,7 @@ from .onchain_flows import classify_capital_flow_event
 from .onchain_transfers import decode_direct_transfers
 from .strategy_quality import monitor_loop
 from .candidate_discovery import discovery_loop
+from .launch_checkpoints import run_with_pool as launch_checkpoint_loop
 from .market_observer import run_with_pool as market_observer_loop
 from .pumpfun_readonly import pumpfun_readonly_loop
 from .pumpfun_curve_quotes import start_quote_task
@@ -30,6 +31,8 @@ from .mint_authorities import observe_mint_with_quorum
 from .holder_samples import observe_holder_sample_with_quorum
 from .jupiter_route_quotes import start_quote_task as start_jupiter_quote_task
 from .pumpswap_quotes import start_pumpswap_quote_task
+from .raw_retention import retention_loop
+from .migrate import assert_required_schema
 from .rpc_rate_limit import (
     wait_for_provider_slot as _wait_for_provider_slot,
     record_provider_rate_limit as _record_provider_rate_limit,
@@ -69,6 +72,13 @@ class Provider:
 
 def is_slot_regression(previous_slot: int, current_slot: int) -> bool:
     return previous_slot > 0 and current_slot < previous_slot
+
+
+def authorization_failure_reason(status: int) -> str | None:
+    """401 and 403 are external authorization or plan failures, not transient errors."""
+    if status in (401, 403):
+        return f"http_{status}_forbidden"
+    return None
 
 
 def provider_disconnect_reason(exc: Exception) -> str:
@@ -277,6 +287,14 @@ async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, 
             await _wait_for_provider_slot(provider.provider_id)
             headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
             async with session.post(provider.http_url, json=request, headers=headers) as response:
+                forbidden = authorization_failure_reason(response.status)
+                if forbidden is not None:
+                    last_reason = forbidden
+                    LOG.warning(
+                        "getTransaction authorization rejected provider=%s status=%s fail_closed=true",
+                        provider.provider_id, response.status,
+                    )
+                    break
                 if response.status == 429 or response.status >= 500:
                     last_reason = f"http_{response.status}"
                     retry_after = response.headers.get("Retry-After")
@@ -309,6 +327,14 @@ async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, 
                     last_reason = "result_null_or_not_indexed"
                 return result
         except aiohttp.ClientResponseError as exc:
+            forbidden = authorization_failure_reason(exc.status)
+            if forbidden is not None:
+                last_reason = forbidden
+                LOG.warning(
+                    "getTransaction authorization rejected provider=%s status=%s fail_closed=true",
+                    provider.provider_id, exc.status,
+                )
+                break
             last_reason = f"http_{exc.status}"
             if attempt + 1 >= GET_TRANSACTION_MAX_ATTEMPTS:
                 break
@@ -1203,6 +1229,12 @@ async def consume_provider(
         except Exception as exc:
             delay = provider_reconnect_delay(exc, provider.provider_id, delay)
             reason = provider_disconnect_reason(exc)
+            if reason.endswith("_401") or reason.endswith("_403"):
+                LOG.warning(
+                    "provider_authorization_rejected id=%s host=%s reason=%s fail_closed=true quorum_eligible=false",
+                    provider.provider_id, provider.label, reason,
+                )
+                delay = max(delay, RECONNECT_MAX_SECONDS)
             LOG.warning("provider disconnected id=%s host=%s reason=%s retry_in=%ss",
                         provider.provider_id, provider.label, reason, delay)
             await mark_provider_disconnected(pool, provider.provider_id, reason)
@@ -1350,6 +1382,8 @@ async def main() -> None:
     if MAX_HTTP_CONCURRENCY < 1 or MAX_PENDING_DECODE < 1:
         raise RuntimeError("collector concurrency and queue limits must be positive")
     pool = await asyncpg.create_pool(database_url, min_size=2, max_size=12, command_timeout=10)
+    async with pool.acquire() as conn:
+        await assert_required_schema(conn)
     for provider in providers:
         await register_provider(pool, provider)
     timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
@@ -1372,12 +1406,14 @@ async def main() -> None:
         ))
         tasks.append(asyncio.create_task(monitor_loop(pool)))
         tasks.append(asyncio.create_task(discovery_loop(pool)))
+        tasks.append(asyncio.create_task(launch_checkpoint_loop(pool)))
         tasks.append(asyncio.create_task(market_observer_loop(pool)))
         tasks.append(asyncio.create_task(pumpfun_readonly_loop(pool)))
         tasks.append(asyncio.create_task(token_risk_observer_loop(pool, session, providers)))
         tasks.append(await start_quote_task(pool))
         tasks.append(await start_pumpswap_quote_task(pool))
         tasks.append(await start_jupiter_quote_task(pool, providers))
+        tasks.append(asyncio.create_task(retention_loop(pool), name="raw-retention"))
         try:
             if COLLECTOR_RUN_SECONDS > 0:
                 LOG.info("bounded observation started duration_seconds=%s", COLLECTOR_RUN_SECONDS)

@@ -186,11 +186,13 @@ jobs:
           cache: pip
           cache-dependency-path: collector/requirements.txt
       - name: Install pinned collector dependencies
-        run: python -m pip install -r collector/requirements.txt
+        run: python -m pip install -r collector/requirements.txt pytest==8.3.4
       - name: Compile collector
         run: python -m compileall -q collector
       - name: Run collector and API security tests
         run: python -m unittest discover -s collector/tests -v
+      - name: Run strategy-evidence field tests
+        run: python -m pytest collector/tests/test_strategy_evidence_fields.py -q
 
   collector-integration:
     name: PostgreSQL API and relay integration

@@ -19,10 +19,20 @@ from .auth import (
     validate_lab_event, verify_access_token, verify_internal_request, contains_sensitive_key,
 )
 from .paper_ledger import (
-    IdempotencyConflict, PaperAccountUnavailable, freeze_paper_account, record_entry, record_exit,
+    IdempotencyConflict, PaperAccountUnavailable, apply_entry_freeze_command,
+    apply_entry_freeze_on_connection, freeze_paper_account, record_entry, record_exit,
 )
 from .paper_recovery import PaperLedgerCorruption, recover_account_snapshot
+from .calibration_status import (
+    COUNT_SQL, COUNT_TIMEOUT_SECONDS, unavailable_calibration,
+)
+from .entry_freeze import directive_freeze_command
 from .provider_pair import configured_provider_ids, provider_pair_healthy
+from .sell_depth import intended_position_lamports, quote_sell_depth_ladder
+from .strategy_evidence import (
+    apply_strategy_evidence, build_evidence_input, compute_strategy_evidence,
+    fetch_strategy_evidence_rows,
+)
 
 REFRESH_TTL_DAYS = 30
 MAX_GRAPH_EDGES = 100
@@ -2407,10 +2417,11 @@ async def internal_paper_position_directive(request: web.Request) -> web.Respons
                 "INSERT INTO paper_position_directives(directive_id,account_id,position_id,action,basis_points,reason) VALUES($1,$2,$3,$4,$5,$6)",
                 directive_id, account_id, position_id, action, basis_points, reason,
             )
-            if action == "freeze_new_entries":
-                await conn.execute("UPDATE paper_accounts SET paused=TRUE,entries_frozen=TRUE WHERE account_id=$1", account_id)
-            elif action == "pause_strategy":
-                await conn.execute("UPDATE paper_accounts SET paused=TRUE,entries_frozen=TRUE WHERE account_id=$1", account_id)
+            freeze_command = directive_freeze_command(action, reason)
+            if freeze_command is not None:
+                # Stale-input freezes do not pause the account. Risk and pause do
+                # not become releasable by a later healthy observation.
+                await apply_entry_freeze_on_connection(conn, account_id, freeze_command)
             elif action == "reduce_exposure":
                 await conn.execute("UPDATE paper_positions SET requested_reduction_bps=GREATEST(requested_reduction_bps,$2),version=version+1,updated_at=now() WHERE position_id=$1", position_id, basis_points)
             elif action == "exit_review":
@@ -2514,7 +2525,28 @@ async def internal_paper_freeze(request: web.Request) -> web.Response:
         raise web.HTTPNotFound(text="paper_account_not_found")
     except (ValueError, TypeError):
         raise web.HTTPBadRequest(text="invalid_internal_paper_freeze")
-    return web.json_response({"frozen": True, "paused": True})
+    return web.json_response({"frozen": True, "paused": True, "entry_freeze_cause": "integrity"})
+
+
+async def internal_paper_entry_freeze(request: web.Request) -> web.Response:
+    """Latch or release an entry freeze. Release works only for stale inputs."""
+    body = await _internal_json_body(request)
+    if set(body) != {"account_id", "command"} or not isinstance(body["command"], str):
+        raise web.HTTPBadRequest(text="invalid_internal_paper_entry_freeze")
+    try:
+        if not isinstance(body["account_id"], str):
+            raise ValueError("invalid_account_id")
+        account_id = uuid.UUID(body["account_id"])
+        state = await apply_entry_freeze_command(
+            request.app[POOL_KEY], account_id, body["command"],
+        )
+    except PaperAccountUnavailable:
+        raise web.HTTPNotFound(text="paper_account_not_found")
+    except ValueError as exc:
+        if str(exc) == "stale_entry_freeze_not_releasable":
+            raise web.HTTPConflict(text="stale_entry_freeze_not_releasable")
+        raise web.HTTPBadRequest(text="invalid_internal_paper_entry_freeze")
+    return web.json_response(state)
 
 
 async def internal_paper_edge_history(request: web.Request) -> web.Response:
@@ -2595,34 +2627,28 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
                              "market_snapshots": 100},
         }
     provider_ids = configured_provider_ids()
-    counts = await conn.fetchrow(
-        """SELECT
-             (SELECT count(*) FROM collector_decoded_events e
-              WHERE e.observed_at >= $1
-                AND (SELECT COUNT(DISTINCT s.provider_id)
-                     FROM collector_decoded_event_sources s
-                     WHERE s.signature=e.signature AND s.event_index=e.event_index
-                       AND s.program_id=e.program_id AND s.slot=e.slot
-                       AND s.provider_id=ANY($2::text[]))=2) AS decoded_events,
-             (SELECT count(DISTINCT e.edge_id) FROM wallet_graph_evidence e
-              WHERE e.observed_at >= $1
-                AND EXISTS (
-                     SELECT 1
-                     FROM collector_decoded_events de
-                     JOIN collector_decoded_event_sources s
-                       ON s.signature=de.signature AND s.event_index=de.event_index
-                      AND s.program_id=de.program_id AND s.provider_id=ANY($2::text[])
-                      AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
-                      AND s.relation=de.relation AND s.instruction_name=de.instruction_name
-                     WHERE de.signature=e.signature AND de.event_index=e.event_index
-                     GROUP BY de.program_id
-                     HAVING COUNT(DISTINCT s.provider_id)=2
-                )) AS graph_edges,
-             (SELECT count(*) FROM pumpfun_curve_quotes
-              WHERE observed_at >= $1 AND provider_quorum=TRUE) AS curve_quotes,
-             (SELECT count(*) FROM collector_market_snapshots WHERE observed_at >= $1) AS market_snapshots""",
-        config["started_at"], list(provider_ids),
-    )
+    if len(provider_ids) != 2:
+        # Do not scan decoded history with an empty provider filter. The API
+        # process must be given the same stable provider IDs as the collector.
+        return unavailable_calibration(
+            "configured_provider_pair_missing",
+            started=True, started_at=_json_time(config["started_at"]),
+        )
+    try:
+        counts = await conn.fetchrow(
+            COUNT_SQL,
+            config["started_at"], list(provider_ids),
+            int(config["required_decoded_events"]) + 1,
+            int(config["required_graph_edges"]) + 1,
+            int(config["required_curve_quotes"]) + 1,
+            int(config["required_market_snapshots"]) + 1,
+            timeout=COUNT_TIMEOUT_SECONDS,
+        )
+    except (asyncio.TimeoutError, asyncpg.QueryCanceledError):
+        return unavailable_calibration(
+            "calibration_counts_unavailable",
+            started=True, started_at=_json_time(config["started_at"]),
+        )
     provider_feeds = await conn.fetch(
         """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
            FROM collector_feeds
@@ -2823,7 +2849,9 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         authority_rows = await conn.fetch(
             """SELECT DISTINCT ON (provider_id) provider_id,slot,observed_at,owner_program,mint_authority,
                       freeze_authority,supply_raw::text,decimals,initialized,
-                      token_2022_extensions_present
+                      token_2022_extensions_present,account_data_len,
+                      permanent_delegate,transfer_hook_present,default_frozen,
+                      non_transferable,transfer_fee_bps,extensions_parse_status
                FROM collector_mint_authority_observations
                WHERE mint=$1 AND provider_id=ANY($2::text[])
                ORDER BY provider_id,observed_at DESC""", mint, list(provider_ids),
@@ -2906,6 +2934,24 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                         AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)=2""",
             mint, launch["creator"] if launch else None, list(provider_ids),
         )
+        holder_owners = []
+        for holder_row in holder_rows:
+            holder_accounts = holder_row["accounts"]
+            if isinstance(holder_accounts, str):
+                holder_accounts = _json_value(holder_accounts)
+            if isinstance(holder_accounts, list):
+                holder_owners.extend(
+                    item.get("owner") for item in holder_accounts if isinstance(item, dict)
+                )
+        evidence_rows = await fetch_strategy_evidence_rows(
+            conn, mint=mint, creator=launch["creator"] if launch else None,
+            created_at=launch["created_at"] if launch else None,
+            created_slot=int(launch["created_slot"]) if launch and launch["created_slot"] is not None else None,
+            provider_ids=list(provider_ids), holder_owners=holder_owners,
+            pair_address=market["pair_address"] if market else None,
+            quote_mint=market["quote_token_address"] if market else None,
+            now=datetime.now(timezone.utc),
+        )
 
 
     now = datetime.now(timezone.utc)
@@ -2972,6 +3018,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "mapped_account_count": int(first_holder["mapped_account_count"]),
                 "owner_mapping_coverage_pct": first_holder["owner_mapping_coverage_pct"],
                 "sample_scope": "top_20_token_accounts_only_not_complete_holder_distribution",
+                "supply_raw": first_holder["supply_raw"],
                 "accounts": first_holder["accounts"],
             }
     if authority_data is not None:
@@ -3286,6 +3333,23 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         "data": account_risk_data,
         "missing_reason": account_risk_reason,
     }
+    position_lamports = intended_position_lamports(account_risk_data)
+    sell_depth_quotes = None
+    if position_lamports is not None:
+        try:
+            sell_depth_quotes = await quote_sell_depth_ladder(mint, position_lamports, now_ms)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            sell_depth_quotes = None
+    evidence_fields = compute_strategy_evidence(build_evidence_input(
+        now=now, launch=launch, feed_healthy=feed_healthy, provider_ids=list(provider_ids),
+        authority_rows=authority_rows, authority_quorum=authority_data is not None,
+        holder_data=holder_data, market=market, route_quote=route_quote,
+        launch_flow=launch_flow, fetched=evidence_rows,
+        sell_depth_quotes=sell_depth_quotes,
+    ))
+    apply_strategy_evidence(components, evidence_fields)
     cohort_data = _derive_paper_strategy_cohort([dict(row) for row in cohort_rows])
     components["strategy_cohort"] = {
         "status": "available",
@@ -3327,6 +3391,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             "bonding_curve_quote_is_not_a_size_specific_sell_quote": True,
             "partial_launch_checkpoint_is_not_complete_behaviour": True,
             "absent_values_are_null_not_defaults": True,
+            "sell_depth_to_position_ratio_from_quoted_jupiter_multiples": True,
         },
     })
 
@@ -4037,6 +4102,7 @@ def create_app(
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/controller-state", internal_paper_controller_state)
     app.router.add_post("/internal/v1/paper/controller-state", internal_paper_controller_state_update)
     app.router.add_post("/internal/v1/paper/freeze", internal_paper_freeze)
+    app.router.add_post("/internal/v1/paper/entry-freeze", internal_paper_entry_freeze)
     app.router.add_post("/v1/lab/sessions", create_lab_session)
     app.router.add_get("/v1/lab/sessions/{session_id}/events", list_lab_events)
     app.router.add_post("/v1/lab/sessions/{session_id}/end", end_lab_session)

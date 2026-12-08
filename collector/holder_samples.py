@@ -98,24 +98,35 @@ async def _rpc(session, provider, method: str, params: list) -> dict:
     denied_until = _HOLDER_PROVIDER_FORBIDDEN_UNTIL.get(provider.provider_id)
     if denied_until is not None:
         if now < denied_until:
-            raise HolderSampleError("holder_provider_http_403_cooldown")
+            raise HolderSampleError("holder_provider_method_cooldown")
         _HOLDER_PROVIDER_FORBIDDEN_UNTIL.pop(provider.provider_id, None)
     request = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
     headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
     await wait_for_provider_slot(provider.provider_id)
     async with session.post(provider.http_url, json=request, headers=headers) as response:
-        if response.status == 403:
+        if response.status in (401, 403):
             _record_holder_provider_forbidden(provider.provider_id)
-            raise HolderSampleError("holder_provider_http_403")
+            raise HolderSampleError(f"holder_provider_http_{response.status}")
         if response.status == 429:
             record_provider_rate_limit(provider.provider_id, response.headers.get("Retry-After"))
-        response.raise_for_status()
+            # getTokenLargestAccounts is often limited on its own. Do not send it again
+            # on the next holder cycle while the shared provider cooldown is in effect.
+            if method == "getTokenLargestAccounts":
+                _record_holder_provider_forbidden(provider.provider_id)
+            response.raise_for_status()
         body = await response.json(content_type=None)
     if body.get("error"):
         error = body.get("error")
-        if isinstance(error, dict) and error.get("code") == -32601:
+        code = error.get("code") if isinstance(error, dict) else None
+        if code == -32601:
             _record_holder_provider_forbidden(provider.provider_id)
             raise HolderSampleError("holder_provider_method_unsupported")
+        if code in (429, -32005, -32029):
+            if method == "getTokenLargestAccounts":
+                _record_holder_provider_forbidden(provider.provider_id)
+            else:
+                record_provider_rate_limit(provider.provider_id, None)
+            raise HolderSampleError("holder_provider_http_429")
         raise HolderSampleError("rpc_" + method + "_error")
     result = body.get("result")
     if not isinstance(result, dict) or not isinstance(result.get("context"), dict):

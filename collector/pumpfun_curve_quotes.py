@@ -260,6 +260,13 @@ def quote_curve_net_round_trip(
     }
 
 
+def curve_authorization_failure(status: int) -> str | None:
+    """A 401 or 403 never becomes a curve quote. It is an external credential or plan failure."""
+    if status in (401, 403):
+        return f"pump_curve_rpc_http_{status}_forbidden"
+    return None
+
+
 async def _rpc_curve(session: aiohttp.ClientSession, provider_id: str, url: str, bearer: str, mint: str) -> CurveState:
     address = derive_bonding_curve(mint)
     request = {
@@ -269,6 +276,13 @@ async def _rpc_curve(session: aiohttp.ClientSession, provider_id: str, url: str,
     headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
     await wait_for_provider_slot(provider_id)
     async with session.post(url, json=request, headers=headers) as response:
+        forbidden = curve_authorization_failure(response.status)
+        if forbidden is not None:
+            LOG.warning(
+                "pump_curve_rpc_authorization_rejected provider=%s status=%s fail_closed=true",
+                provider_id, response.status,
+            )
+            raise RuntimeError(forbidden)
         if response.status == 429:
             record_provider_rate_limit(provider_id, response.headers.get("Retry-After"))
             raise RuntimeError("pump_curve_rpc_transient_http_429")

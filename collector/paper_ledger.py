@@ -511,6 +511,45 @@ async def record_exit(
             "trade_score": dict(score_row) if score_row else None}
 
 
+async def apply_entry_freeze_on_connection(conn, account_id: UUID, command: str) -> dict:
+    """Apply one freeze transition on the caller's locked transaction."""
+    from .entry_freeze import next_entry_freeze_state
+
+    if command not in {"latch_stale", "latch_risk", "latch_pause", "release_stale"}:
+        raise ValueError("entry_freeze_command_rejected")
+    row = await conn.fetchrow(
+        """SELECT paused,entries_frozen,entry_freeze_cause
+           FROM paper_accounts WHERE account_id=$1 FOR UPDATE""",
+        account_id,
+    )
+    if row is None:
+        raise PaperAccountUnavailable("paper_account_unavailable")
+    paused, frozen, cause = next_entry_freeze_state(
+        bool(row["paused"]), bool(row["entries_frozen"]),
+        row["entry_freeze_cause"], command,
+    )
+    await conn.execute(
+        """UPDATE paper_accounts
+           SET paused=$2,entries_frozen=$3,entry_freeze_cause=$4
+           WHERE account_id=$1""",
+        account_id, paused, frozen, cause,
+    )
+    if command == "release_stale":
+        await conn.execute(
+            """INSERT INTO paper_integrity_events(account_id,event_type,reason)
+               VALUES($1,'stale_input_freeze_released','stale_or_missing_inputs_recovered')""",
+            account_id,
+        )
+    return {"paused": paused, "entries_frozen": frozen, "entry_freeze_cause": cause}
+
+
+async def apply_entry_freeze_command(pool, account_id: UUID, command: str) -> dict:
+    """Persist one entry-freeze transition. Release refuses a risk or integrity latch."""
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            return await apply_entry_freeze_on_connection(conn, account_id, command)
+
+
 async def freeze_paper_account(pool, account_id: UUID, reason: str) -> None:
     """Durably latch paper account pause/freeze after any integrity or supervisor fault."""
     if not isinstance(reason, str) or not 1 <= len(reason) <= 160:
@@ -518,7 +557,8 @@ async def freeze_paper_account(pool, account_id: UUID, reason: str) -> None:
     async with pool.acquire() as conn:
         async with conn.transaction():
             result = await conn.execute(
-                """UPDATE paper_accounts SET paused=TRUE,entries_frozen=TRUE
+                """UPDATE paper_accounts SET paused=TRUE,entries_frozen=TRUE,
+                          entry_freeze_cause='integrity'
                    WHERE account_id=$1""",
                 account_id,
             )

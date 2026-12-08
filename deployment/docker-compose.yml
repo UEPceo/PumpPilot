@@ -40,6 +40,10 @@ services:
     restart: unless-stopped
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-pumppilot}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pumppilot}}
+      # IDs only. The API evaluates quorum and calibration against this pair.
+      # RPC URLs and bearer tokens stay on the collector.
+      SOLANA_PROVIDER_A_ID: ${SOLANA_PROVIDER_A_ID:?Set stable SOLANA_PROVIDER_A_ID}
+      SOLANA_PROVIDER_B_ID: ${SOLANA_PROVIDER_B_ID:?Set stable SOLANA_PROVIDER_B_ID}
       PUMPPILOT_JWT_SECRET: ${PUMPPILOT_JWT_SECRET:?Set PUMPPILOT_JWT_SECRET}
       PUMPPILOT_INTERNAL_PAPER_SECRET: ${PUMPPILOT_INTERNAL_PAPER_SECRET:?Set PUMPPILOT_INTERNAL_PAPER_SECRET}
       # All Devnet runners are disabled unless explicitly enabled. Never set these to Mainnet.
@@ -72,7 +76,10 @@ services:
       interval: 10s
       timeout: 4s
       retries: 12
-      start_period: 15s
+      # The entrypoint applies migrations before the API listens. The first boot
+      # after a large index migration can take tens of minutes; a successful
+      # health response still marks the container healthy immediately.
+      start_period: 75m
     security_opt:
       - no-new-privileges:true
 

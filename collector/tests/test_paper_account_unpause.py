@@ -1,0 +1,48 @@
+import unittest
+
+from collector.paper_account_unpause import decide_unpause
+
+
+def _kwargs(**overrides):
+    values = {
+        "account_mode": "research",
+        "paused": True,
+        "entries_frozen": True,
+        "entry_freeze_cause": "integrity",
+        "live_mode": "disabled",
+        "reason": "owner requested paper restart",
+    }
+    values.update(overrides)
+    return values
+
+
+class PaperUnpauseDecisionTests(unittest.TestCase):
+    def test_integrity_pause_on_a_research_account_can_be_cleared(self):
+        self.assertEqual(decide_unpause(**_kwargs()), "unpause")
+
+    def test_already_clear_account_is_not_audited_again(self):
+        self.assertEqual(
+            decide_unpause(**_kwargs(paused=False, entries_frozen=False, entry_freeze_cause=None)),
+            "already_clear",
+        )
+
+    def test_risk_limit_and_stale_freeze_are_not_this_command(self):
+        with self.assertRaisesRegex(ValueError, "risk_limit_freeze_requires_separate_review"):
+            decide_unpause(**_kwargs(entry_freeze_cause="risk_limit"))
+        with self.assertRaisesRegex(ValueError, "stale_freeze_clears_without_operator_unpause"):
+            decide_unpause(**_kwargs(paused=False, entry_freeze_cause="stale_or_missing_inputs"))
+
+    def test_live_or_armed_account_is_refused(self):
+        for mode in ("armed", "observe_only", None):
+            with self.assertRaisesRegex(ValueError, "live_control_must_be_disabled"):
+                decide_unpause(**_kwargs(live_mode=mode))
+
+    def test_non_paper_mode_and_empty_reason_are_refused(self):
+        with self.assertRaisesRegex(ValueError, "paper_account_mode_required"):
+            decide_unpause(**_kwargs(account_mode="live"))
+        with self.assertRaisesRegex(ValueError, "unpause_reason_required"):
+            decide_unpause(**_kwargs(reason="short"))
+
+
+if __name__ == "__main__":
+    unittest.main()
