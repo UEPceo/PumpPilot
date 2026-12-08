@@ -6,6 +6,8 @@ This compose stack is the first VPS deployment target. It runs PostgreSQL, order
 
 Important: the Rust paper supervisor still obtains its paper ledger and market context through the internal collector API. It does not yet consume the raw Pump.fun event stream directly, generate entries from every event, or execute swaps. The stack is a deployable research/paper foundation, not a finished autonomous trading bot. LIVE signing and broadcast are absent/disabled.
 
+The current VPS Compose deployment uses its persistent local PostgreSQL volume as the operational source of truth. The manual GitHub Actions observation workflow uses `PUMPPILOT_RESEARCH_DATABASE_URL`, which is a separate research database and is not replicated to the VPS. Its event-quorum evidence is useful for provider validation but does not prove that the VPS database or PAPER ledger has the same rows. Do not merge the two datasets or count localnet acceptance results as production OOS outcomes. Any move to Neon must be a separately backed-up, verified migration with an explicit single-writer cutover; do not point both runtimes at divergent databases.
+
 ## Requirements
 
 - Linux VPS with Docker Engine and Docker Compose v2.
@@ -66,6 +68,19 @@ For the primary Mainnet read-only endpoint, the repository is configured for Cha
 The Developer plan currently advertises 3M request units/month, 25 requests/second and WebSocket support. This is a bounded free tier, not an unlimited production SLA. PumpPilot applies conservative HTTP pacing and caches complete dual-provider transaction hydration; monitor actual usage in the Chainstack console. Do not treat free shared RPC capacity as a guarantee of uninterrupted trading.
 
 The collector Compose defaults are deliberately conservative: two HTTP workers, a 200-item in-memory decode queue, durable retry batches of two every 15 seconds, a 15-minute retry age, and a 60%/25% queue high/low watermark. Durable retries pause while fresh websocket work is backlogged. Token-risk sampling is limited to one mint per refresh cycle. Shutdown allows up to 180 seconds to drain queued work. These values preserve RPC headroom; do not increase concurrency or shorten provider pacing until observed request-unit and 429 telemetry justifies it. Raw notifications remain persisted even when they are not hydrated immediately.
+
+## Safe update of an existing VPS deployment
+
+After the relevant PRs have merged to `main`, update the existing VPS checkout with one guarded command:
+
+```bash
+cd /opt/PumpPilot && bash deployment/apply_vps_update.sh
+```
+
+The script refuses to run outside `main` or with a dirty working tree, checks `deployment/.env` permissions, verifies disk headroom on the checkout, PostgreSQL volume and backup filesystem, creates and validates a host-side PostgreSQL backup, applies ordered migrations, then rebuilds and recreates only the API, collector and PAPER runtime. It verifies migrations 052–056, the retry fairness index, Jupiter transaction-hash columns, PAPER account/ledger state, Devnet-disabled flags, configured RPC health and exact decoded-event quorum.
+
+It reports a zero event-quorum count as a warning and leaves all fail-closed gates intact. It never clears an RPC integrity latch, starts the localnet worker, signs or broadcasts transactions. Do not bypass a failed preflight or rerun blindly; inspect its exact failure first.
+
 
 ## Start
 
