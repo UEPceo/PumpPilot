@@ -1,4 +1,4 @@
-"""Read-only, dual-RPC Pump bonding-curve quote observer.
+"""Read-only, three-RPC 2-of-3 Pump bonding-curve quote observer.
 
 Quotes are gross curve math from confirmed on-chain state. Protocol/creator fees,
 Token-2022 transfer fees, ATA/rent, priority fees and execution are NOT included;
