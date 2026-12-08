@@ -2,7 +2,7 @@
 
 ## Scope and current capability
 
-This compose stack is the first VPS deployment target. It runs PostgreSQL, ordered migrations, the authenticated collector API, the dual-provider read-only Solana collector and the existing Rust paper supervisor. The API is bound to loopback only; put a TLS reverse proxy with authentication/rate limiting in front of it before remote Android access.
+This compose stack is the first VPS deployment target. It runs PostgreSQL, ordered migrations, the authenticated collector API, the 2-of-3 provider read-only Solana collector and the existing Rust paper supervisor. The API is bound to loopback only; put a TLS reverse proxy with authentication/rate limiting in front of it before remote Android access.
 
 Important: the Rust paper supervisor still obtains its paper ledger and market context through the internal collector API. It does not yet consume the raw Pump.fun event stream directly, generate entries from every event, or execute swaps. The stack is a deployable research/paper foundation, not a finished autonomous trading bot. LIVE signing and broadcast are absent/disabled.
 
@@ -116,7 +116,7 @@ manually. Successful jobs are imported by the existing PAPER runtime, which
 reconciles the closed round trip before learner refresh.
 
 Important current boundary: the PAPER supervisor can create model-only research
-fills from fresh dual-provider market context and a fee/slippage-aware Jupiter
+fills from fresh 2-of-3 provider market context and a fee/slippage-aware Jupiter
 round-trip quote. Those fills are accounting simulations, not transaction
 simulations and not executable signed orders. The opt-in localnet worker is a
 separate acceptance layer: it requires a fresh `EnterPaper` or
