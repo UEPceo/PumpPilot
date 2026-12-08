@@ -372,16 +372,16 @@ SELECT provider_id || ' enabled=' || enabled::text
        || ' heartbeat_age_seconds=' ||
           COALESCE(EXTRACT(EPOCH FROM (now()-last_heartbeat_at))::bigint::text,'null')
 FROM collector_feeds
-WHERE provider_id IN ('chainstack','solana-public')
+WHERE provider_id IN ('chainstack','solana-public','alchemy-solana-mainnet')
 ORDER BY provider_id;
 ")"
 provider_rows="$(db_query "
 SELECT count(*) FROM collector_feeds
-WHERE provider_id IN ('chainstack','solana-public');
+WHERE provider_id IN ('chainstack','solana-public','alchemy-solana-mainnet');
 ")"
 provider_healthy_rows="$(db_query "
 SELECT count(*) FROM collector_feeds
-WHERE provider_id IN ('chainstack','solana-public')
+WHERE provider_id IN ('chainstack','solana-public','alchemy-solana-mainnet')
   AND enabled AND connected AND NOT integrity_blocked
   AND last_heartbeat_at >= now()-interval '30 seconds'
   AND last_heartbeat_at <= now()+interval '30 seconds';
@@ -391,18 +391,18 @@ SELECT provider_id || ' latest_seen_slot=' || COALESCE(latest_seen_slot::text,'n
        || ' last_observed_slot=' || COALESCE(last_observed_slot::text,'null')
        || ' last_reconciled_slot=' || COALESCE(last_reconciled_slot::text,'null')
 FROM collector_provider_checkpoints
-WHERE provider_id IN ('chainstack','solana-public')
+WHERE provider_id IN ('chainstack','solana-public','alchemy-solana-mainnet')
 ORDER BY provider_id;
 ")"
 if ! event_quorum="$(db_query "
 WITH bounds AS (
   SELECT CASE
-           WHEN count(*)=2 AND count(latest_seen_slot)=2
+           WHEN count(*)>=2
              THEN GREATEST(0, MIN(latest_seen_slot)-10000)
            ELSE 9223372036854775807
          END AS min_slot
   FROM collector_provider_checkpoints
-  WHERE provider_id IN ('chainstack','solana-public')
+  WHERE provider_id IN ('chainstack','solana-public','alchemy-solana-mainnet')
 )
 SELECT count(*)
 FROM (
@@ -414,14 +414,14 @@ FROM (
    AND s.program_id=e.program_id AND s.slot=e.slot
    AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
    AND s.relation=e.relation AND s.instruction_name=e.instruction_name
-  WHERE s.provider_id IN ('chainstack','solana-public')
+  WHERE s.provider_id IN ('chainstack','solana-public','alchemy-solana-mainnet')
     AND s.slot >= (SELECT min_slot FROM bounds)
     AND s.received_at >= now()-interval '10 minutes'
     AND e.observed_at >= now()-interval '10 minutes'
     AND e.observed_at <= now()
   GROUP BY e.signature,e.event_index,e.program_id,e.mint,e.actor_wallet,
            e.relation,e.instruction_name
-  HAVING count(DISTINCT s.provider_id)=2
+  HAVING count(DISTINCT s.provider_id)>=2
 ) matched;
 ")"; then
   event_quorum="unavailable"
@@ -445,11 +445,11 @@ echo "Configured provider rows: $provider_rows; healthy fresh providers: $provid
 printf '%s\n' "${provider_status:-MISSING}"
 echo "Provider checkpoints:"
 printf '%s\n' "${checkpoint_status:-MISSING}"
-echo "Exact dual-provider decoded events in last 10 minutes: ${event_quorum:-0}"
+echo "Exact 2-of-3 decoded events in last 10 minutes: ${event_quorum:-0}"
 
-if [[ "$provider_rows" != "2" ]]; then
+if [[ "$provider_rows" != "3" ]]; then
   echo "WARNING: one or more configured provider rows are missing; quorum remains closed."
-elif [[ "$provider_healthy_rows" != "2" ]]; then
+elif (( provider_healthy_rows < 2 )); then
   echo "WARNING: one or more configured providers are disabled, disconnected, blocked or stale; quorum remains closed."
 fi
 if [[ "$event_quorum" == "0" ]]; then
@@ -460,4 +460,4 @@ fi
 
 echo
 echo "No integrity latch was cleared, no localnet operation was started, and no transaction was signed or broadcast."
-echo "If solana-public remains integrity-blocked, reconcile it separately only after reviewing both providers' finalized slots."
+echo "If any provider remains integrity-blocked, reconcile it separately only after reviewing independent finalized-slot evidence."
