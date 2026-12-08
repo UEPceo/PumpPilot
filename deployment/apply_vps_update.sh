@@ -34,7 +34,21 @@ fi
 minimum_kb=$((5 * 1024 * 1024))
 COMPOSE=(docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE")
 "${COMPOSE[@]}" config --quiet
+
+# Resolve the exact account Compose will inject, then fail before backup or
+# restart if it is not the research-only account required while OOS is open.
+paper_account_id="$("${COMPOSE[@]}" config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["paper-runtime"]["environment"]["PAPER_ACCOUNT_ID"])')"
+if [[ ! "$paper_account_id" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+  echo "ERROR: configured PAPER_ACCOUNT_ID is missing or invalid." >&2
+  exit 1
+fi
 "${COMPOSE[@]}" exec -T postgres sh -lc 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"' >/dev/null
+paper_account_mode="$(db_query "SELECT account_mode FROM paper_accounts WHERE account_id='$paper_account_id';")"
+if [[ "$paper_account_mode" != "research" ]]; then
+  echo "ERROR: configured runtime account is not in research mode; validated mode is blocked until OOS evidence passes." >&2
+  exit 1
+fi
+echo "PAPER account mode preflight: research"
 
 # Check the actual Docker volume backing PostgreSQL as well as the checkout
 # and host-side backup destination; these can reside on different filesystems.
@@ -239,11 +253,6 @@ if bad:
     raise SystemExit(1)
 '
 
-paper_account_id="$("${COMPOSE[@]}" exec -T paper-runtime python -c 'import os; print(os.getenv("PAPER_ACCOUNT_ID", ""))')"
-if [[ ! "$paper_account_id" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
-  echo "ERROR: configured PAPER_ACCOUNT_ID is missing or invalid." >&2
-  exit 1
-fi
 paper_account_state="$(db_query "
 SELECT account_mode || ' paused=' || paused::text
        || ' entries_frozen=' || entries_frozen::text
@@ -252,10 +261,6 @@ WHERE account_id='$paper_account_id';
 ")"
 if [[ -z "$paper_account_state" ]]; then
   echo "ERROR: configured PAPER account does not exist in PostgreSQL." >&2
-  exit 1
-fi
-if [[ "$paper_account_state" != research\ * ]]; then
-  echo "ERROR: configured runtime account is not in research mode; validated mode is blocked until OOS evidence passes." >&2
   exit 1
 fi
 paper_ledger_counts="$(db_query "
