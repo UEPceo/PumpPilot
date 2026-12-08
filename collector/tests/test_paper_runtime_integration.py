@@ -578,7 +578,11 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         request_path = f"{path}?account_id={self.account_id}"
         denied = await self.client.get(path)
         self.assertEqual(denied.status, 401)
-        response = await self.client.get(request_path, headers=self.signed_headers("GET", path))
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": provider_a,
+            "SOLANA_PROVIDER_B_ID": provider_b,
+        }):
+            response = await self.client.get(request_path, headers=self.signed_headers("GET", path))
         self.assertEqual(response.status, 200)
         payload = await response.json()
         self.assertEqual(payload["schema_version"], 1)
