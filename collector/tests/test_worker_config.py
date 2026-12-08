@@ -341,6 +341,34 @@ class TokenLaunchTrackingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(connection.args[7], "helius")
         self.assertIn("EXCLUDED.completeness='complete'", connection.sql)
 
+    async def test_pumpswap_create_pool_tracks_coin_creator_without_launch_timestamp(self):
+        from datetime import datetime, timezone
+
+        class FakeConnection:
+            async def execute(self, sql, *args):
+                self.sql = sql
+                self.args = args
+
+        connection = FakeConnection()
+        observed_at = datetime(2026, 12, 7, tzinfo=timezone.utc)
+        event = {
+            "relation": "created", "instruction_name": "create_pool",
+            "mint": "PoolMint", "actor_wallet": "PoolSigner",
+            "account_map": {"coin_creator_argument": "CoinCreator"},
+            "program_id": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+            "decoder_version": "test",
+        }
+        await persist_token_launch_record(connection, "chainstack", 456, observed_at, event)
+        self.assertEqual(connection.args[0], "PoolMint")
+        self.assertEqual(connection.args[1], "CoinCreator")
+        self.assertIsNone(connection.args[2])
+        self.assertIsNone(connection.args[3])
+        self.assertEqual(connection.args[4], event["program_id"])
+        self.assertEqual(connection.args[6], "partial")
+        self.assertEqual(connection.args[7], "chainstack")
+        self.assertTrue(connection.args[8])
+        self.assertIn("program_id=CASE WHEN $9::boolean THEN token_launches.program_id", connection.sql)
+
     async def test_create_event_without_block_time_remains_partial(self):
         class FakeConnection:
             async def execute(self, sql, *args):
