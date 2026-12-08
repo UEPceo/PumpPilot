@@ -1,4 +1,7 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+from collector.mint_authorities import observe_mint_with_quorum
 
 from collector.mint_authorities import (
     MintAccountError, TOKEN_PROGRAM, TOKEN_2022_PROGRAM, parse_mint_account,
@@ -49,3 +52,40 @@ class MintAuthorityParserTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MintAuthorityThreeProviderQuorumTests(unittest.IsolatedAsyncioTestCase):
+    async def test_any_matching_provider_pair_satisfies_quorum(self):
+        providers = [SimpleNamespace(provider_id=name) for name in ("A", "B", "C")]
+        base = {
+            "owner_program": TOKEN_PROGRAM, "mint_authority": None, "freeze_authority": None,
+            "supply_raw": 1000, "decimals": 9, "initialized": True,
+            "token_2022_extensions_present": False,
+        }
+        for matching in (("A", "B"), ("A", "C"), ("B", "C")):
+            values = []
+            for name in ("A", "B", "C"):
+                values.append({**base, "provider_id": name, "slot": 100,
+                               "supply_raw": 1000 if name in matching else 2000})
+            with patch("collector.mint_authorities.fetch_mint_account",
+                       new=AsyncMock(side_effect=values)), \
+                 patch("collector.mint_authorities.persist_mint_observation", new=AsyncMock()):
+                result = await observe_mint_with_quorum(object(), object(), providers, "mint")
+            self.assertEqual(result["status"], "available")
+            self.assertEqual(result["provider_count"], 2)
+
+    async def test_single_matching_source_fails_closed(self):
+        providers = [SimpleNamespace(provider_id=name) for name in ("A", "B", "C")]
+        base = {
+            "owner_program": TOKEN_PROGRAM, "mint_authority": None, "freeze_authority": None,
+            "supply_raw": 1000, "decimals": 9, "initialized": True,
+            "token_2022_extensions_present": False,
+        }
+        values = [{**base, "provider_id": name, "slot": 100, "supply_raw": supply}
+                  for name, supply in (("A", 1000), ("B", 2000), ("C", 3000))]
+        with patch("collector.mint_authorities.fetch_mint_account",
+                   new=AsyncMock(side_effect=values)), \
+             patch("collector.mint_authorities.persist_mint_observation", new=AsyncMock()):
+            result = await observe_mint_with_quorum(object(), object(), providers, "mint")
+        self.assertEqual(result["status"], "partial")
+        self.assertIsNone(result["supply_raw"])
