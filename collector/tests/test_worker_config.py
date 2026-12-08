@@ -9,6 +9,7 @@ from collector.worker import (
     persist_token_launch_record, mark_decode_attempt_started,
     provider_disconnect_reason, provider_reconnect_delay, enqueue_persisted_notification,
     classify_notification_before_hydration, should_pause_pending_retries,
+    DECODER_VERSION,
 )
 
 
@@ -406,7 +407,8 @@ class DecodeAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("retry_exhausted=(decode_attempts+1 >= 20)", pool.connection.sql)
         self.assertIn("retry_exhaustion_reason=CASE", pool.connection.sql)
         self.assertIn("'max_decode_attempts'", pool.connection.sql)
-        self.assertEqual(pool.connection.args, (42,))
+        self.assertIn("decoder_version IS DISTINCT FROM $2", pool.connection.sql)
+        self.assertEqual(pool.connection.args, (42, DECODER_VERSION))
 
     async def test_concurrent_notifications_share_one_signature_hydration(self):
         from collector.worker import _SIGNATURE_HYDRATION_TASKS
@@ -558,17 +560,16 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await reprocess_pending(pool, providers, object(), {}, asyncio.Semaphore(1))
         from collector.decoder import DECODER_VERSION
-        self.assertIn("r.decode_status='decoded'", pool.connection.query)
+        self.assertIn("r.decode_status IN ('decoded','no_matching_instruction')", pool.connection.query)
         self.assertIn("no_matching_instruction", pool.connection.query)
         self.assertIn("r.decoder_version IS DISTINCT FROM $3", pool.connection.query)
         self.assertIn("r.received_at >= now() - ($4::int * interval '1 second')", pool.connection.query)
-        self.assertIn("row_number() OVER", pool.connection.query)
-        self.assertIn("PARTITION BY r.provider_id", pool.connection.query)
-        self.assertIn("provider_rank", pool.connection.query)
+        self.assertNotIn("row_number() OVER", pool.connection.query)
+        self.assertNotIn("collector_decoded_event_sources", pool.connection.query)
+        self.assertIn("ORDER BY r.provider_id, r.last_decode_attempt_at ASC NULLS FIRST", pool.connection.query)
         self.assertIn("make_interval", pool.connection.query)
         self.assertIn("r.received_at >= now() - ($4::int * interval '1 second')", pool.connection.query)
-        self.assertIn("collector_decoded_event_sources", pool.connection.query)
-        self.assertIn("cardinality($2::text[])", pool.connection.query)
+        self.assertIn("r.signature = ANY($6::text[])", pool.connection.query)
         self.assertIn("r.id = ANY($5::bigint[])", pool.connection.query)
         self.assertEqual(pool.connection.args[1], ["alpha", "beta"])
         self.assertEqual(pool.connection.args[2], DECODER_VERSION)
@@ -694,6 +695,67 @@ class DecodeQueueShutdownTests(unittest.IsolatedAsyncioTestCase):
         from collector.worker import drain_decode_queue
         self.assertFalse(await drain_decode_queue(queue, 0.01))
         self.assertEqual(queue.qsize(), 1)
+
+
+
+class PendingRetryFailureResilienceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_database_timeout_does_not_escape_retry_background_task(self):
+        class FakeTransaction:
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+
+        class FakeConnection:
+            def transaction(self):
+                return FakeTransaction()
+
+            async def fetch(self, *args):
+                raise asyncio.TimeoutError()
+
+        class FakeAcquire:
+            async def __aenter__(self):
+                return FakeConnection()
+
+            async def __aexit__(self, *args):
+                return False
+
+        class FakePool:
+            def acquire(self):
+                return FakeAcquire()
+
+        providers = {
+            "alpha": Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc"),
+            "beta": Provider("beta", "wss://beta.example/ws", "https://beta.example/rpc"),
+        }
+        with patch("collector.worker.asyncio.sleep", new=AsyncMock(side_effect=asyncio.CancelledError)):
+            with self.assertRaises(asyncio.CancelledError):
+                await reprocess_pending(
+                    FakePool(), providers, object(), {}, asyncio.Semaphore(1),
+                )
+
+
+    async def test_same_signature_from_peer_provider_is_not_enqueued_twice(self):
+        import collector.worker as worker
+        worker._DECODE_QUEUE_ACTIVE_IDS.clear()
+        worker._DECODE_QUEUE_ACTIVE_SIGNATURES.clear()
+        alpha = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
+        beta = Provider("beta", "wss://beta.example/ws", "https://beta.example/rpc")
+        queue = asyncio.Queue(maxsize=4)
+
+        self.assertTrue(enqueue_persisted_notification(
+            queue, (alpha, 601, "shared-signature", 901, None), "alpha",
+        ))
+        self.assertTrue(enqueue_persisted_notification(
+            queue, (beta, 602, "shared-signature", 901, None), "beta",
+        ))
+        self.assertEqual(queue.qsize(), 1)
+        self.assertIn("shared-signature", worker._DECODE_QUEUE_ACTIVE_SIGNATURES)
+
+        queued = queue.get_nowait()
+        queue.task_done()
+        worker._DECODE_QUEUE_ACTIVE_IDS.discard(queued[1])
+        worker._DECODE_QUEUE_ACTIVE_SIGNATURES.discard(queued[2])
 
 
 if __name__ == "__main__":
