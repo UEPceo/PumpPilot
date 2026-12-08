@@ -108,6 +108,20 @@ if [[ "$provider_pair" != "chainstack solana-public" ]]; then
   echo "ERROR: VPS must use the reviewed RPC pair chainstack + solana-public; got: ${provider_pair:-missing}" >&2
   exit 1
 fi
+"${COMPOSE[@]}" config --format json | python3 -c '
+import json,sys
+from urllib.parse import urlsplit
+env=json.load(sys.stdin)["services"]["collector"]["environment"]
+hosts=[]
+for key in ("SOLANA_PROVIDER_A_HTTP","SOLANA_PROVIDER_B_HTTP"):
+    parsed=urlsplit(str(env.get(key,"")))
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise SystemExit("VPS_RPC_ENDPOINT_MUST_BE_HTTPS:" + key)
+    hosts.append(parsed.hostname.lower())
+if hosts[0] == hosts[1]:
+    raise SystemExit("VPS_RPC_HOSTS_MUST_BE_INDEPENDENT")
+print("VPS RPC pair preflight: independent HTTPS hosts")
+'
 
 # Check the actual Docker volume backing PostgreSQL as well as the checkout
 # and host-side backup destination; these can reside on different filesystems.
