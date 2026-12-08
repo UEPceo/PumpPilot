@@ -1,7 +1,12 @@
 import unittest
 
 from collector.reconcile_provider_quorum import (
+    collect_slot_samples,
+    continuity_sample_plan,
+    regression_watermark,
+    require_live_pair,
     validate_reconciliation,
+    validate_slot_continuity,
     validate_unresolved_alert_types,
 )
 
@@ -87,6 +92,90 @@ class ProviderQuorumReconciliationTests(unittest.TestCase):
     def test_rejects_missing_unresolved_alert(self):
         with self.assertRaisesRegex(ValueError, "unresolved_provider_integrity_alert_missing"):
             validate_unresolved_alert_types([])
+
+
+class SlotContinuityTests(unittest.IsolatedAsyncioTestCase):
+    def samples(self, start=479_000_000):
+        return [(start + index * 40, start + index * 40 + 2) for index in range(11)]
+
+    def test_plan_covers_the_requested_minutes(self):
+        count, interval = continuity_sample_plan(5)
+        self.assertEqual((count, interval), (11, 30))
+        self.assertEqual((count - 1) * interval, 5 * 60)
+        with self.assertRaisesRegex(ValueError, "observation_minutes_out_of_range"):
+            continuity_sample_plan(1)
+
+    def test_monotonic_agreeing_window_passes_the_regression_watermark(self):
+        samples = self.samples()
+        watermark = regression_watermark([477_989_433])
+        last = validate_slot_continuity(
+            samples, max_slot_gap=32, minimum_samples=11, watermark_slot=watermark,
+        )
+        self.assertEqual(last, samples[-1])
+
+    def test_one_sample_cannot_clear_a_latch(self):
+        with self.assertRaisesRegex(ValueError, "slot_continuity_window_too_short"):
+            validate_slot_continuity(
+                [(479_000_100, 479_000_100)],
+                max_slot_gap=32, minimum_samples=1, watermark_slot=1,
+            )
+
+    def test_regression_during_the_window_fails_closed(self):
+        samples = self.samples()
+        samples[4] = (samples[3][0] - 5, samples[3][1] - 5)
+        with self.assertRaisesRegex(ValueError, "target_slot_regressed_during_observation"):
+            validate_slot_continuity(
+                samples, max_slot_gap=32, minimum_samples=11, watermark_slot=1,
+            )
+
+    def test_stuck_provider_is_not_advancing(self):
+        stuck = [(479_000_000, 479_000_001)] * 11
+        with self.assertRaisesRegex(ValueError, "slot_continuity_did_not_advance"):
+            validate_slot_continuity(
+                stuck, max_slot_gap=32, minimum_samples=11, watermark_slot=1,
+            )
+
+    def test_samples_below_the_alert_watermark_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "slot_continuity_below_regression_watermark"):
+            validate_slot_continuity(
+                self.samples(100), max_slot_gap=32, minimum_samples=11, watermark_slot=477_989_433,
+            )
+
+    def test_provider_disagreement_beyond_the_gap_is_rejected(self):
+        samples = self.samples()
+        samples[2] = (samples[2][0], samples[2][0] + 33)
+        with self.assertRaisesRegex(ValueError, "independent_slot_gap_exceeded"):
+            validate_slot_continuity(
+                samples, max_slot_gap=32, minimum_samples=11, watermark_slot=1,
+            )
+
+    def test_live_pair_rejects_a_blocked_or_disconnected_witness(self):
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc)
+        feeds = {
+            "solana-public": {
+                "enabled": True, "connected": True, "integrity_blocked": True,
+                "last_heartbeat_at": now,
+            },
+            "chainstack": {
+                "enabled": True, "connected": False, "integrity_blocked": False,
+                "last_heartbeat_at": now,
+            },
+        }
+        with self.assertRaisesRegex(ValueError, "independent_provider_not_healthy"):
+            require_live_pair(feeds, "solana-public", "chainstack", now, 120)
+
+    async def test_collector_aborts_when_a_sample_read_fails(self):
+        async def fail_sample():
+            raise RuntimeError("rpc_http_403_forbidden")
+
+        async def no_sleep(_seconds):
+            return None
+
+        with self.assertRaisesRegex(RuntimeError, "rpc_http_403_forbidden"):
+            await collect_slot_samples(
+                fail_sample, sample_count=5, interval_seconds=30, sleep=no_sleep,
+            )
 
 
 if __name__ == "__main__":

@@ -6,8 +6,8 @@ from solders.pubkey import Pubkey
 
 from collector.pumpfun_curve_quotes import (
     BONDING_CURVE_DISCRIMINATOR, PUMP_PROGRAM_ID,
-    CurveState, decode_curve_account, derive_bonding_curve, quote_curve_round_trip,
-    _record_quote_poll_result, _rpc_curve,
+    CurveState, curve_authorization_failure, decode_curve_account, derive_bonding_curve,
+    quote_curve_round_trip, _record_quote_poll_result, _rpc_curve,
 )
 
 MINT = "So11111111111111111111111111111111111111112"
@@ -138,6 +138,17 @@ class PumpQuotePollSchedulerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("consecutive_failures=CASE WHEN $2=\'ok\' THEN 0", pool.conn.query)
         self.assertEqual(pool.conn.args[1], "ok")
         self.assertEqual(pool.conn.args[2], 180)
+
+
+class CurveAuthorizationTests(unittest.TestCase):
+    def test_http_403_is_a_named_fail_closed_reason(self):
+        self.assertEqual(
+            curve_authorization_failure(403),
+            "pump_curve_rpc_http_403_forbidden",
+        )
+        self.assertEqual(curve_authorization_failure(401), "pump_curve_rpc_http_401_forbidden")
+        self.assertIsNone(curve_authorization_failure(429))
+        self.assertIsNone(curve_authorization_failure(200))
 
 
 if __name__ == "__main__":

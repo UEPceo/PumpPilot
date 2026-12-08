@@ -7,7 +7,8 @@ from collector.worker import (
     process_pending_retry_batch, drain_decode_queue, reprocess_pending,
     fetch_transactions_from_providers, decoded_event_fingerprint,
     persist_token_launch_record, mark_decode_attempt_started,
-    provider_disconnect_reason, provider_reconnect_delay, enqueue_persisted_notification,
+    provider_disconnect_reason, provider_reconnect_delay, authorization_failure_reason,
+    enqueue_persisted_notification,
     classify_notification_before_hydration, should_pause_pending_retries,
     DECODER_VERSION,
 )
@@ -57,6 +58,12 @@ class ProviderDisconnectDiagnosticsTests(unittest.TestCase):
             delay = provider_reconnect_delay(HandshakeError(), "helius", 1)
         self.assertEqual(delay, 120)
         record.assert_called_once_with("helius", "120")
+
+    def test_http_403_is_authorization_not_a_transient_retry(self):
+        self.assertEqual(authorization_failure_reason(403), "http_403_forbidden")
+        self.assertEqual(authorization_failure_reason(401), "http_401_forbidden")
+        self.assertIsNone(authorization_failure_reason(429))
+        self.assertIsNone(authorization_failure_reason(500))
 
     def test_non_429_disconnect_keeps_exponential_fallback(self):
         class Response:

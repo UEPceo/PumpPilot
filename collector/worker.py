@@ -73,6 +73,13 @@ def is_slot_regression(previous_slot: int, current_slot: int) -> bool:
     return previous_slot > 0 and current_slot < previous_slot
 
 
+def authorization_failure_reason(status: int) -> str | None:
+    """401 and 403 are external authorization or plan failures, not transient errors."""
+    if status in (401, 403):
+        return f"http_{status}_forbidden"
+    return None
+
+
 def provider_disconnect_reason(exc: Exception) -> str:
     """Return a credential-safe transport reason, including HTTP handshake status."""
     response = getattr(exc, "response", None)
@@ -279,6 +286,14 @@ async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, 
             await _wait_for_provider_slot(provider.provider_id)
             headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
             async with session.post(provider.http_url, json=request, headers=headers) as response:
+                forbidden = authorization_failure_reason(response.status)
+                if forbidden is not None:
+                    last_reason = forbidden
+                    LOG.warning(
+                        "getTransaction authorization rejected provider=%s status=%s fail_closed=true",
+                        provider.provider_id, response.status,
+                    )
+                    break
                 if response.status == 429 or response.status >= 500:
                     last_reason = f"http_{response.status}"
                     retry_after = response.headers.get("Retry-After")
@@ -311,6 +326,14 @@ async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, 
                     last_reason = "result_null_or_not_indexed"
                 return result
         except aiohttp.ClientResponseError as exc:
+            forbidden = authorization_failure_reason(exc.status)
+            if forbidden is not None:
+                last_reason = forbidden
+                LOG.warning(
+                    "getTransaction authorization rejected provider=%s status=%s fail_closed=true",
+                    provider.provider_id, exc.status,
+                )
+                break
             last_reason = f"http_{exc.status}"
             if attempt + 1 >= GET_TRANSACTION_MAX_ATTEMPTS:
                 break
@@ -1205,6 +1228,12 @@ async def consume_provider(
         except Exception as exc:
             delay = provider_reconnect_delay(exc, provider.provider_id, delay)
             reason = provider_disconnect_reason(exc)
+            if reason.endswith("_401") or reason.endswith("_403"):
+                LOG.warning(
+                    "provider_authorization_rejected id=%s host=%s reason=%s fail_closed=true quorum_eligible=false",
+                    provider.provider_id, provider.label, reason,
+                )
+                delay = max(delay, RECONNECT_MAX_SECONDS)
             LOG.warning("provider disconnected id=%s host=%s reason=%s retry_in=%ss",
                         provider.provider_id, provider.label, reason, delay)
             await mark_provider_disconnected(pool, provider.provider_id, reason)
