@@ -1,4 +1,4 @@
-"""Fail-closed staging preflight for the dual-provider Solana collector.
+"""Fail-closed staging preflight for the three-provider Solana collector.
 
 This verifies connectivity and schema readiness only. It never submits transactions.
 """
