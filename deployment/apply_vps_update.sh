@@ -20,8 +20,8 @@ git pull --ff-only origin main
 
 ENV_FILE="deployment/.env"
 COMPOSE_FILE="deployment/docker-compose.yml"
-if [[ ! -f "$ENV_FILE" ]]; then
-  echo "ERROR: $ENV_FILE is missing." >&2
+if [[ ! -f "$ENV_FILE" || -L "$ENV_FILE" ]]; then
+  echo "ERROR: $ENV_FILE must be a regular, non-symlink file." >&2
   exit 1
 fi
 mode="$(stat -c '%a' "$ENV_FILE")"
