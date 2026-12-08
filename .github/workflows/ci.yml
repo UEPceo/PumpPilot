@@ -29,6 +29,7 @@ jobs:
         run: |
           set -euo pipefail
           bash -n deployment/run_p0_localnet_acceptance.sh
+          bash -n deployment/apply_vps_update.sh
           grep -Fq 'MANIFEST_ARGS=(--auto-manifest --mint "$MINT")' deployment/run_p0_localnet_acceptance.sh
           grep -Fq 'find_entry_decision "" true' deployment/run_p0_localnet_acceptance.sh
 
