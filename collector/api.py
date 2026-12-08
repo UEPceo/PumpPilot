@@ -891,7 +891,7 @@ async def wallet_funding_paths(request: web.Request) -> web.Response:
                      AND t.slot=collector_wallet_funding_links.slot
                      AND t.provider_id=ANY($2::text[])
                    GROUP BY t.signature,t.event_index,t.program_id
-                   HAVING COUNT(DISTINCT t.provider_id)=2
+                   HAVING COUNT(DISTINCT t.provider_id)>=2
                      AND COUNT(DISTINCT (
                        t.source_wallet,t.destination_wallet,t.asset_mint,t.amount_raw,
                        t.decimals,t.transfer_kind
@@ -1182,33 +1182,33 @@ async def internal_market_context(request: web.Request) -> web.Response:
                )
                SELECT
                  COUNT(*) FILTER (WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
-                                   AND provider_count=2) AS valid_events_5m,
+                                   AND provider_count>=2) AS valid_events_5m,
                  COUNT(*) AS all_events_5m,
                  COUNT(DISTINCT actor_wallet) FILTER (
-                   WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count=2
+                   WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count>=2
                      AND direction='inflow_to_token'
                      AND observed_at >= now()-interval '30 seconds') AS buyers_30s,
                  COUNT(DISTINCT actor_wallet) FILTER (
-                   WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count=2
+                   WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count>=2
                      AND direction='outflow_from_token'
                      AND observed_at >= now()-interval '30 seconds') AS sellers_30s,
                  COUNT(DISTINCT actor_wallet) FILTER (
-                   WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count=2
+                   WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count>=2
                      AND direction='inflow_to_token'
                      AND observed_at < now()-interval '30 seconds'
                      AND observed_at >= now()-interval '60 seconds') AS buyers_previous_30s,
                  COUNT(DISTINCT actor_wallet) FILTER (
-                   WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count=2
+                   WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count>=2
                      AND direction='inflow_to_token') AS buyers_5m,
                  COUNT(DISTINCT actor_wallet) FILTER (
-                   WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count=2
+                   WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count>=2
                      AND direction='outflow_from_token') AS sellers_5m,
                  MAX(observed_at) FILTER (
-                   WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count=2
+                   WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count>=2
                  ) AS latest_valid_event_at,
                  CASE WHEN COUNT(*)=0 THEN NULL
                       ELSE COUNT(*) FILTER (
-                        WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count=2
+                        WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count>=2
                       )*100.0/COUNT(*) END AS provider_coverage_pct
                FROM evidence""",
             mint, list(provider_ids),
@@ -1347,9 +1347,9 @@ async def internal_market_context(request: web.Request) -> web.Response:
         )
         graph_evidence = await conn.fetchrow(
             """SELECT COUNT(*) AS evidence_count,
-                      COUNT(*) FILTER (WHERE provider_count=2) AS provider_confirmed_evidence_count,
+                      COUNT(*) FILTER (WHERE provider_count>=2) AS provider_confirmed_evidence_count,
                       CASE WHEN COUNT(*)=0 THEN NULL
-                           ELSE (100.0*COUNT(*) FILTER (WHERE provider_count=2)/COUNT(*)) END
+                           ELSE (100.0*COUNT(*) FILTER (WHERE provider_count>=2)/COUNT(*)) END
                         AS provider_agreement_coverage_pct
                FROM (
                  SELECT e.id,
@@ -1363,7 +1363,7 @@ async def internal_market_context(request: web.Request) -> web.Response:
                            AND s.relation=de.relation AND s.instruction_name=de.instruction_name
                           WHERE de.signature=e.signature AND de.event_index=e.event_index
                           GROUP BY de.program_id
-                          HAVING COUNT(DISTINCT s.provider_id)=2
+                          HAVING COUNT(DISTINCT s.provider_id)>=2
                         ) THEN 2 ELSE 0 END AS provider_count
                  FROM wallet_graph_evidence e
                  JOIN wallet_graph_edges g ON g.id=e.edge_id
@@ -1537,25 +1537,25 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
                )
                SELECT quote_mint,quote_decimals,
                       COUNT(*) FILTER (WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
-                                        AND matching_provider_count=2) AS valid_events,
+                                        AND matching_provider_count>=2) AS valid_events,
                       COUNT(*) FILTER (WHERE attribution_status NOT IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
-                                        OR matching_provider_count<>2) AS excluded_events,
+                                        OR matching_provider_count<2) AS excluded_events,
                       COALESCE(SUM(quote_amount_raw) FILTER (
                         WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
-                          AND matching_provider_count=2 AND direction='inflow_to_token'),0)::text AS buy_quote_raw,
+                          AND matching_provider_count>=2 AND direction='inflow_to_token'),0)::text AS buy_quote_raw,
                       COALESCE(SUM(quote_amount_raw) FILTER (
                         WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
-                          AND matching_provider_count=2 AND direction='outflow_from_token'),0)::text AS sell_quote_raw,
+                          AND matching_provider_count>=2 AND direction='outflow_from_token'),0)::text AS sell_quote_raw,
                       COUNT(DISTINCT actor_wallet) FILTER (
                         WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
-                          AND matching_provider_count=2 AND direction='inflow_to_token') AS unique_buyers,
+                          AND matching_provider_count>=2 AND direction='inflow_to_token') AS unique_buyers,
                       COUNT(DISTINCT actor_wallet) FILTER (
                         WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
-                          AND matching_provider_count=2 AND direction='outflow_from_token') AS unique_sellers,
+                          AND matching_provider_count>=2 AND direction='outflow_from_token') AS unique_sellers,
                       MAX(matching_provider_count) AS provider_count,
                       COUNT(DISTINCT actor_wallet) FILTER (
                         WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
-                          AND matching_provider_count=2) AS unique_wallets,
+                          AND matching_provider_count>=2) AS unique_wallets,
                       MAX(observed_at) AS latest_observed_at
                FROM evidence
                GROUP BY quote_mint,quote_decimals
@@ -2620,7 +2620,7 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
                       AND s.relation=de.relation AND s.instruction_name=de.instruction_name
                      WHERE de.signature=e.signature AND de.event_index=e.event_index
                      GROUP BY de.program_id
-                     HAVING COUNT(DISTINCT s.provider_id)=2
+                     HAVING COUNT(DISTINCT s.provider_id)>=2
                 )) AS graph_edges,
              (SELECT count(*) FROM pumpfun_curve_quotes
               WHERE observed_at >= $1 AND provider_quorum=TRUE) AS curve_quotes,
@@ -2772,9 +2772,9 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                  WHERE from_entity_id=$1 OR to_entity_id=$1
                ), evidence AS (
                  SELECT COUNT(*) AS evidence_count,
-                        COUNT(*) FILTER (WHERE provider_count=2) AS provider_confirmed_evidence_count,
+                        COUNT(*) FILTER (WHERE provider_count>=2) AS provider_confirmed_evidence_count,
                         CASE WHEN COUNT(*)=0 THEN 0
-                             ELSE COUNT(*) FILTER (WHERE provider_count=2)*100.0/COUNT(*) END
+                             ELSE COUNT(*) FILTER (WHERE provider_count>=2)*100.0/COUNT(*) END
                           AS provider_agreement_coverage_pct
                  FROM (
                    SELECT e.id,
@@ -2788,7 +2788,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                              AND s.relation=de.relation AND s.instruction_name=de.instruction_name
                             WHERE de.signature=e.signature AND de.event_index=e.event_index
                             GROUP BY de.program_id
-                            HAVING COUNT(DISTINCT s.provider_id)=2
+                            HAVING COUNT(DISTINCT s.provider_id)>=2
                           ) THEN 2 ELSE 0 END AS provider_count
                    FROM wallet_graph_evidence e
                    JOIN wallet_graph_edges ge ON ge.id=e.edge_id
@@ -3412,7 +3412,7 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
                                  AND s.relation=de.relation AND s.instruction_name=de.instruction_name
                                 WHERE de.signature=e.signature AND de.event_index=e.event_index
                                 GROUP BY de.program_id
-                                HAVING COUNT(DISTINCT s.provider_id)=2
+                                HAVING COUNT(DISTINCT s.provider_id)>=2
                            )) AS evidence_count
                  FROM wallet_graph_edges
                  WHERE from_entity_id=c.mint OR to_entity_id=c.mint
