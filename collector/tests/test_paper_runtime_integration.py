@@ -82,7 +82,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                          relation,actor_wallet,mint,decoder_version,observed_at,account_map)
                        VALUES($1,123,0,$2,$3,'buy','bought',$4,$5,'runtime-calibration-test',$6,'{}'::jsonb)""",
                     self.calibration_signature, PUMP_PROGRAM_ID, provider_id,
-                    self.calibration_wallet, self.self.calibration_mint, calibration_now,
+                    self.calibration_wallet, self.calibration_mint, calibration_now,
                 )
             for entity_id, kind in ((self.calibration_wallet, "wallet"), (self.calibration_mint, "token")):
                 await conn.execute(
