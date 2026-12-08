@@ -3362,14 +3362,18 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
                         (SELECT COUNT(*) FROM wallet_graph_evidence e
                          JOIN wallet_graph_edges ge ON ge.id=e.edge_id
                          WHERE (ge.from_entity_id=c.mint OR ge.to_entity_id=c.mint)
-                           AND (SELECT COUNT(DISTINCT s.provider_id)
+                           AND EXISTS (
+                                SELECT 1
                                 FROM collector_decoded_events de
                                 JOIN collector_decoded_event_sources s
                                   ON s.signature=de.signature AND s.event_index=de.event_index
                                  AND s.program_id=de.program_id AND s.provider_id=ANY($2::text[])
                                  AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
                                  AND s.relation=de.relation AND s.instruction_name=de.instruction_name
-                                WHERE de.signature=e.signature AND de.event_index=e.event_index)=2) AS evidence_count
+                                WHERE de.signature=e.signature AND de.event_index=e.event_index
+                                GROUP BY de.program_id
+                                HAVING COUNT(DISTINCT s.provider_id)=2
+                           )) AS evidence_count
                  FROM wallet_graph_edges
                  WHERE from_entity_id=c.mint OR to_entity_id=c.mint
                ) g ON TRUE
