@@ -181,7 +181,11 @@ ORDER BY provider_id;
 ")"
 event_quorum="$(db_query "
 WITH bounds AS (
-  SELECT GREATEST(0, MIN(latest_seen_slot)-10000) AS min_slot
+  SELECT CASE
+           WHEN count(*)=2 AND count(latest_seen_slot)=2
+             THEN GREATEST(0, MIN(latest_seen_slot)-10000)
+           ELSE 9223372036854775807
+         END AS min_slot
   FROM collector_provider_checkpoints
   WHERE provider_id IN ('chainstack','solana-public')
 )
