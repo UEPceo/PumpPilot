@@ -127,8 +127,9 @@ async def run_preflight() -> dict:
     healthy = sum(1 for result in results if result.get("status") == "healthy")
     ready = healthy >= 2 and database.get("ready", False)
     return {"ready_for_observation": ready, "provider_quorum": {
-                "required": 2, "configured": len(providers), "healthy": healthy,
-                "status": "quorum_available" if ready else "quorum_unavailable"},
+                "required": 2, "configured": len(providers), "transport_healthy": healthy,
+                "status": "transport_quorum_available" if ready else "transport_quorum_unavailable",
+                "event_quorum_verified": False},
             "mode": "read-only-observation", "providers": results, "database": database,
             "limitations": ["No price/liquidity oracle or executable sell quote is validated.",
                             "No paper orders, signing, or live trading are enabled."]}
