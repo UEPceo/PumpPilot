@@ -2574,6 +2574,15 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
     )
     elapsed = max(0, int((calibration_now-config["started_at"]).total_seconds()))
     remaining = max(0, int(config["min_duration_seconds"])-elapsed)
+    checks = {
+        "duration": remaining == 0,
+        "decoded_events": int(counts["decoded_events"]) >= int(config["required_decoded_events"]),
+        "graph_edges": int(counts["graph_edges"]) >= int(config["required_graph_edges"]),
+        "curve_quotes": int(counts["curve_quotes"]) >= int(config["required_curve_quotes"]),
+        "market_snapshots": int(counts["market_snapshots"]) >= int(config["required_market_snapshots"]),
+        "dual_feeds_healthy": dual_feeds_healthy,
+    }
+    ready = all(checks.values())
     reasons = [name for name, passed in checks.items() if not passed]
     if config["completed_at"] is not None:
         await conn.execute(
@@ -2605,7 +2614,6 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
         await conn.execute(
             "UPDATE runtime_learning_calibration SET last_evaluated_at=now() WHERE id=1"
         )
-    reasons = [name for name, passed in checks.items() if not passed]
     return {
         "started": True, "ready": ready, "calibration_complete": ready,
         "started_at": _json_time(config["started_at"]),
