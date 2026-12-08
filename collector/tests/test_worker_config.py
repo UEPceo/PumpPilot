@@ -90,7 +90,7 @@ class ProviderDisconnectDiagnosticsTests(unittest.TestCase):
 
 
 class ProviderConfigTests(unittest.TestCase):
-    def test_requires_exactly_two_providers(self):
+    def test_requires_all_three_configured_providers(self):
         with patch.dict("os.environ", {}, clear=True):
             with self.assertRaises(RuntimeError):
                 load_providers()
@@ -127,13 +127,33 @@ class ProviderConfigTests(unittest.TestCase):
             "SOLANA_PROVIDER_B_WS": "wss://beta.example/ws",
             "SOLANA_PROVIDER_B_HTTP": "https://beta.example/rpc",
             "SOLANA_PROVIDER_B_BEARER_TOKEN": "secret-b",
+            "SOLANA_PROVIDER_C_ID": "gamma",
+            "SOLANA_PROVIDER_C_WS": "wss://gamma.example/ws",
+            "SOLANA_PROVIDER_C_HTTP": "https://gamma.example/rpc",
+            "SOLANA_PROVIDER_C_BEARER_TOKEN": "secret-c",
         }
         with patch.dict("os.environ", env, clear=True):
             providers = load_providers()
-        self.assertEqual([p.provider_id for p in providers], ["alpha", "beta"])
+        self.assertEqual([p.provider_id for p in providers], ["alpha", "beta", "gamma"])
         self.assertEqual(providers[0].bearer_token, "secret-a")
         self.assertEqual(providers[1].bearer_token, "secret-b")
+        self.assertEqual(providers[2].bearer_token, "secret-c")
 
+
+    def test_accepts_three_distinct_providers_and_quorum_is_two(self):
+        env = {}
+        for suffix, name in (("A", "alpha"), ("B", "beta"), ("C", "gamma")):
+            env[f"SOLANA_PROVIDER_{suffix}_ID"] = name
+            env[f"SOLANA_PROVIDER_{suffix}_WS"] = f"wss://{name}.example/ws"
+            env[f"SOLANA_PROVIDER_{suffix}_HTTP"] = f"https://{name}.example/rpc"
+        with patch.dict("os.environ", env, clear=True):
+            self.assertEqual(len(load_providers()), 3)
+
+    def test_quorum_selects_matching_pair_and_rejects_split_evidence(self):
+        from collector.worker import select_provider_quorum
+        self.assertEqual(select_provider_quorum([("A", "x"), ("B", "x"), ("C", "y")], lambda x: x[1]),
+                         [("A", "x"), ("B", "x")])
+        self.assertEqual(select_provider_quorum([("A", "x"), ("B", "y"), ("C", "z")], lambda x: x[1]), [])
 
     def test_slot_regression_latches_only_when_slot_moves_backwards(self):
         self.assertFalse(is_slot_regression(0, 100))
