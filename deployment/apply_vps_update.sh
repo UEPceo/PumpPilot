@@ -216,6 +216,29 @@ if bad:
     raise SystemExit(1)
 '
 
+paper_account_id="$("${COMPOSE[@]}" exec -T paper-runtime python -c 'import os; print(os.getenv("PAPER_ACCOUNT_ID", ""))')"
+if [[ ! "$paper_account_id" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+  echo "ERROR: configured PAPER_ACCOUNT_ID is missing or invalid." >&2
+  exit 1
+fi
+paper_account_state="$(db_query "
+SELECT account_mode || ' paused=' || paused::text
+       || ' entries_frozen=' || entries_frozen::text
+FROM paper_accounts
+WHERE account_id='$paper_account_id';
+")"
+if [[ -z "$paper_account_state" ]]; then
+  echo "ERROR: configured PAPER account does not exist in PostgreSQL." >&2
+  exit 1
+fi
+paper_ledger_counts="$(db_query "
+SELECT 'open_positions=' || count(*) FILTER (WHERE NOT closed)::text
+       || ' total_positions=' || count(*)::text
+FROM paper_positions WHERE account_id='$paper_account_id';
+")"
+paper_fill_count="$(db_query "SELECT count(*) FROM paper_fills WHERE account_id='$paper_account_id';")"
+paper_outcome_count="$(db_query "SELECT count(*) FROM paper_edge_outcomes WHERE account_id='$paper_account_id';")"
+
 provider_status="$(db_query "
 SELECT provider_id || ' enabled=' || enabled::text
        || ' connected=' || connected::text
@@ -263,6 +286,11 @@ echo "=== VPS update verification ==="
 echo "Migrations 052–056: applied"
 echo "Retry fairness index: valid"
 echo "Jupiter unsigned transaction hash columns: present"
+echo "Configured PAPER account: $paper_account_state"
+echo "PAPER ledger: ${paper_ledger_counts:-unavailable}; fills=$paper_fill_count; closed outcomes=$paper_outcome_count"
+if [[ "$paper_account_state" == *"paused=true"* || "$paper_account_state" == *"entries_frozen=true"* ]]; then
+  echo "WARNING: configured PAPER account remains paused/frozen. This script does not unfreeze it."
+fi
 echo "Configured provider rows:"
 printf '%s\n' "${provider_status:-MISSING}"
 echo "Exact dual-provider decoded events in last 10 minutes: ${event_quorum:-0}"
