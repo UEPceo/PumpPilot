@@ -135,20 +135,26 @@ async def observe_mint_with_quorum(pool, session, providers, mint: str) -> dict:
             continue
         await persist_mint_observation(pool, result)
         observations.append(result)
-    if len(observations) != 2:
-        return {"status": "partial", "provider_count": len(observations), "failure_reasons": failures}
-    a, b = observations
-    agreement = all(a[key] == b[key] for key in (
-        "owner_program", "mint_authority", "freeze_authority", "supply_raw", "decimals", "initialized"
-    ))
-    slot_spread = abs(a["slot"] - b["slot"])
-    return {"status": "available" if agreement and slot_spread <= 32 else "partial",
-            "provider_count": 2, "agreement": agreement, "slot_spread": slot_spread,
-            "mint_authority": a["mint_authority"] if agreement else None,
-            "freeze_authority": a["freeze_authority"] if agreement else None,
-            "owner_program": a["owner_program"] if agreement else None,
-            "supply_raw": a["supply_raw"] if agreement else None,
-            "decimals": a["decimals"] if agreement else None,
-            "initialized": a["initialized"] if agreement else None,
-            "token_2022_extensions_present": any(x["token_2022_extensions_present"] for x in observations),
+    fields = ("owner_program", "mint_authority", "freeze_authority", "supply_raw", "decimals", "initialized")
+    groups = {}
+    for item in observations:
+        groups.setdefault(tuple(item[key] for key in fields), []).append(item)
+    matching = max(groups.values(), key=len) if groups else []
+    # With three configured vendors, exactly two matching independent responses
+    # are sufficient. A dissenting third response is retained as diagnostic data
+    # but never averaged or allowed to override the matching pair.
+    slot_spread = (max(x["slot"] for x in matching) - min(x["slot"] for x in matching)) if matching else None
+    agreement = len(matching) >= 2 and slot_spread <= 32
+    selected = matching if agreement else []
+    reference = selected[0] if selected else {}
+    return {"status": "available" if agreement else "partial",
+            "provider_count": len(selected), "observed_provider_count": len(observations),
+            "agreement": agreement, "slot_spread": slot_spread,
+            "mint_authority": reference.get("mint_authority"),
+            "freeze_authority": reference.get("freeze_authority"),
+            "owner_program": reference.get("owner_program"),
+            "supply_raw": reference.get("supply_raw"),
+            "decimals": reference.get("decimals"),
+            "initialized": reference.get("initialized"),
+            "token_2022_extensions_present": any(x["token_2022_extensions_present"] for x in selected),
             "failure_reasons": failures}
