@@ -237,7 +237,7 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
         )
         provider_ids = configured_provider_ids()
         feed_rows = await conn.fetch(
-            """SELECT f.provider_id,f.connected,f.integrity_blocked,f.last_slot,f.last_error,
+            """SELECT f.provider_id,f.enabled,f.connected,f.integrity_blocked,f.last_slot,f.last_error,
                       CASE WHEN f.last_heartbeat_at IS NULL THEN NULL
                            ELSE GREATEST(0,EXTRACT(EPOCH FROM (now()-f.last_heartbeat_at))::INTEGER)
                       END AS heartbeat_age_seconds,
@@ -253,7 +253,7 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
                  FROM collector_decoded_event_sources s
                  WHERE s.provider_id=f.provider_id
                ) events ON TRUE
-               WHERE f.enabled=TRUE AND f.provider_id=ANY($1::text[])
+               WHERE f.provider_id=ANY($1::text[])
                ORDER BY f.provider_id""",
             list(provider_ids),
         )
@@ -1111,9 +1111,9 @@ async def internal_market_context(request: web.Request) -> web.Response:
         )
         provider_ids = configured_provider_ids()
         feeds = await conn.fetch(
-            """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
+            """SELECT provider_id,enabled,connected,integrity_blocked,last_heartbeat_at
                FROM collector_feeds
-               WHERE enabled=TRUE AND provider_id=ANY($1::text[])
+               WHERE provider_id=ANY($1::text[])
                ORDER BY provider_id""",
             list(provider_ids),
         ) if provider_ids else []
@@ -1269,7 +1269,7 @@ async def internal_market_context(request: web.Request) -> web.Response:
         price_change_pct = None
         liquidity_drop_pct = None
     fresh_feeds = sum(
-        bool(row["connected"]) and not bool(row["integrity_blocked"])
+        bool(row["enabled"]) and bool(row["connected"]) and not bool(row["integrity_blocked"])
         and row["last_heartbeat_at"] is not None
         and -30 <= (now-row["last_heartbeat_at"]).total_seconds() <= 30
         for row in feeds
@@ -1700,15 +1700,16 @@ async def market_flow_observation(request: web.Request) -> web.Response:
             mint, window_minutes, list(provider_ids),
         )
         feeds = await conn.fetch(
-            """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
+            """SELECT provider_id,enabled,connected,integrity_blocked,last_heartbeat_at
                FROM collector_feeds
-               WHERE enabled=TRUE AND provider_id=ANY($1::text[])
+               WHERE provider_id=ANY($1::text[])
                ORDER BY provider_id""",
             list(provider_ids),
         ) if provider_ids else []
     now = datetime.now(timezone.utc)
     feed_states = [{
         "provider_id": row["provider_id"],
+        "enabled": bool(row["enabled"]),
         "connected": bool(row["connected"]),
         "integrity_blocked": bool(row["integrity_blocked"]),
         "heartbeat_age_seconds": (
@@ -2624,9 +2625,9 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
         config["started_at"], list(provider_ids),
     )
     provider_feeds = await conn.fetch(
-        """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
+        """SELECT provider_id,enabled,connected,integrity_blocked,last_heartbeat_at
            FROM collector_feeds
-           WHERE enabled=TRUE AND provider_id=ANY($1::text[])
+           WHERE provider_id=ANY($1::text[])
            ORDER BY provider_id""",
         list(provider_ids),
     ) if provider_ids else []
@@ -2871,9 +2872,9 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                WHERE mint=$1 ORDER BY observed_at DESC,quote_id DESC LIMIT 1""", mint,
         )
         feed_rows = await conn.fetch(
-            """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
+            """SELECT provider_id,enabled,connected,integrity_blocked,last_heartbeat_at
                FROM collector_feeds
-               WHERE enabled=TRUE AND provider_id=ANY($1::text[])
+               WHERE provider_id=ANY($1::text[])
                ORDER BY provider_id""",
             list(provider_ids),
         )
