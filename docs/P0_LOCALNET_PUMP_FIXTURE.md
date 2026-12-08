@@ -120,12 +120,23 @@ docker compose --env-file deployment/.env -f deployment/docker-compose.yml \
 ```
 
 For a single grouped run including failure injection and restart recovery, use
-`bash deployment/run_p0_localnet_acceptance.sh`. With no argument, the runner
-selects the freshest eligible SOL-quoted PumpSwap pool from Neon (last 120
-seconds), then verifies the pool owner and both legacy SPL Token mint owners
-against the read-only source RPC before creating a temporary manifest. If you
-want to pin a specific pool, pass a completed manifest path instead. The run
-fails closed when no fresh eligible pool is available. The script:
+`bash deployment/run_p0_localnet_acceptance.sh`. The script first preserves the
+configured production `PAPER_ACCOUNT_ID`, creates a unique `research` account
+for this acceptance run, and switches the PAPER daemon and localnet runner to
+that isolated account. It waits for a fresh persisted Rust PAPER entry decision
+for the selected mint and binds the round trip to that exact decision ID. On
+success, failure or interruption, an EXIT trap stops the test runtime and
+restores the configured production PAPER account. Test outcomes remain in the
+dedicated research account and must not be included in the production OOS
+sample. The script does not change `deployment/.env` and does not enable the
+opt-in localnet worker.
+
+With no argument, the runner selects the freshest eligible SOL-quoted PumpSwap
+pool from Neon (last 120 seconds), then verifies the pool owner and both legacy
+SPL Token mint owners against the read-only source RPC before creating a
+temporary manifest. If you want to pin a specific pool, pass a completed
+manifest path instead. The run fails closed when no fresh eligible pool or
+fresh strategy-approved PAPER decision is available. The script:
 
 1. Executes and journals a finalized localnet BUY→SELL round trip.
 2. Stops the normal PAPER daemon and runs a one-off daemon with the
