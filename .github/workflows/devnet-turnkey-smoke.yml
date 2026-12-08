@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   turnkey-devnet-readonly-preflight:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.confirm_devnet_turnkey == false
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
