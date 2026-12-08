@@ -97,7 +97,7 @@ The API now has HMAC-authenticated internal endpoints for the Orca Devnet runner
 - `PUMPPILOT_EXECUTION_CLUSTER=devnet`
 - `PUMPPILOT_DEVNET_SIGNING_APPROVED=true`
 - Two independent HTTPS endpoints in `PUMPPILOT_DEVNET_RPC_URL_A` and `PUMPPILOT_DEVNET_RPC_URL_B`
-- Dedicated disposable Devnet Turnkey wallet credentials injected through the VPS secret manager: `TURNKEY_API_PUBLIC_KEY`, `TURNKEY_API_PRIVATE_KEY`, `TURNKEY_ORGANIZATION_ID`, `TURNKEY_PRIVATE_KEY_ID`, `TURNKEY_SOLANA_PUBLIC_KEY`, `TURNKEY_PAPER_ACCOUNT_ID`
+- Dedicated disposable Devnet Turnkey wallet credentials injected through the VPS secret manager: `TURNKEY_API_PUBLIC_KEY`, `TURNKEY_API_PRIVATE_KEY`, `TURNKEY_PARENT_ORGANIZATION_ID`, `TURNKEY_SUB_ORGANIZATION_ID`, `TURNKEY_PRIVATE_KEY_ID`, `TURNKEY_SOLANA_PUBLIC_KEY`, `TURNKEY_DEVNET_PUMP_ACCOUNT_ID`. See [TURNKEY_SUBORGANIZATION.md](TURNKEY_SUBORGANIZATION.md).
 
 Broadcast has a separate gate: `PUMPPILOT_DEVNET_ORCA_BROADCAST_APPROVED=true`, plus an explicit `confirm_devnet_execution=true` on the HMAC-authenticated server request. Leave this false until the unsigned plan, pool, vaults, token mints and signed simulation have been independently reviewed. A request without both broadcast gates can sign and simulate but will not submit a transaction.
 
