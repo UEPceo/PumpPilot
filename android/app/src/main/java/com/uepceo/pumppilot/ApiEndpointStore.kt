@@ -24,7 +24,9 @@ object ApiEndpointValidator {
         require(!uri.host.endsWith(".invalid", ignoreCase = true)) {
             "Sustituye el endpoint de ejemplo por el dominio real del VPS."
         }
-        val normalized = uri.normalize().toASCIIString().trimEnd('/')
+        val normalized = uri.normalize().toASCIIString()
+            .replaceFirst(Regex("^https://", RegexOption.IGNORE_CASE), "https://")
+            .trimEnd('/')
         require(normalized.startsWith("https://", ignoreCase = true)) {
             "No se pudo normalizar el endpoint HTTPS."
         }
