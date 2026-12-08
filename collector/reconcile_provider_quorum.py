@@ -82,9 +82,12 @@ async def finalized_slot(session: aiohttp.ClientSession, endpoint: str) -> int:
         if response.status != 200:
             raise RuntimeError(f"rpc_http_status_{response.status}")
         payload = await response.json(content_type=None)
-    if payload.get("error") or not isinstance(payload.get("result"), int):
+    result = payload.get("result") if isinstance(payload, dict) else None
+    if payload.get("error") if isinstance(payload, dict) else True:
         raise RuntimeError("rpc_finalized_slot_invalid")
-    slot = int(payload["result"])
+    if isinstance(result, bool) or not isinstance(result, int):
+        raise RuntimeError("rpc_finalized_slot_invalid")
+    slot = int(result)
     if slot < 0:
         raise RuntimeError("rpc_finalized_slot_negative")
     return slot
