@@ -53,8 +53,81 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                    (id,started_at,min_duration_seconds,required_decoded_events,
                     required_graph_edges,required_curve_quotes,required_market_snapshots,completed_at)
                    VALUES(1,now()-interval '2 days',3600,1,1,1,1,now())
-                   ON CONFLICT(id) DO UPDATE SET completed_at=EXCLUDED.completed_at"""
+                   ON CONFLICT(id) DO UPDATE SET
+                     started_at=EXCLUDED.started_at,min_duration_seconds=EXCLUDED.min_duration_seconds,
+                     required_decoded_events=EXCLUDED.required_decoded_events,
+                     required_graph_edges=EXCLUDED.required_graph_edges,
+                     required_curve_quotes=EXCLUDED.required_curve_quotes,
+                     required_market_snapshots=EXCLUDED.required_market_snapshots,
+                     completed_at=EXCLUDED.completed_at"""
             )
+        calibration_mint = b58encode(uuid.uuid4().bytes * 2)
+        calibration_creator = b58encode(uuid.uuid4().bytes * 2)
+        calibration_signature = uuid.uuid4().hex * 2
+        calibration_wallet = b58encode(uuid.uuid4().bytes * 2)
+        calibration_now = datetime.now(timezone.utc)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_decoded_events(
+                     signature,slot,event_index,program_id,instruction_name,relation,
+                     actor_wallet,mint,provider_id,observed_at,decoder_version,account_map)
+                   VALUES($1,123,0,$2,'buy','bought',$3,$4,$5,$6,'runtime-calibration-test','{}'::jsonb)""",
+                calibration_signature, PUMP_PROGRAM_ID, calibration_wallet,
+                calibration_mint, self.provider_a, calibration_now,
+            )
+            for provider_id in (self.provider_a, self.provider_b):
+                await conn.execute(
+                    """INSERT INTO collector_decoded_event_sources(
+                         signature,slot,event_index,program_id,provider_id,instruction_name,
+                         relation,actor_wallet,mint,decoder_version,observed_at,account_map)
+                       VALUES($1,123,0,$2,$3,'buy','bought',$4,$5,'runtime-calibration-test',$6,'{}'::jsonb)""",
+                    calibration_signature, PUMP_PROGRAM_ID, provider_id,
+                    calibration_wallet, calibration_mint, calibration_now,
+                )
+            for entity_id, kind in ((calibration_wallet, "wallet"), (calibration_mint, "token")):
+                await conn.execute(
+                    """INSERT INTO wallet_graph_nodes(
+                         entity_id,entity_kind,label,first_seen_at,last_seen_at,label_source)
+                       VALUES($1,$2,$1,$3,$3,'runtime-calibration-test')
+                       ON CONFLICT(entity_id) DO NOTHING""",
+                    entity_id, kind, calibration_now,
+                )
+            edge_id = await conn.fetchval(
+                """INSERT INTO wallet_graph_edges(
+                     from_entity_id,to_entity_id,relation,first_seen_at,last_seen_at,event_count,confidence)
+                   VALUES($1,$2,'bought',$3,$3,1,0.9)
+                   ON CONFLICT(from_entity_id,to_entity_id,relation)
+                   DO UPDATE SET last_seen_at=EXCLUDED.last_seen_at
+                   RETURNING id""",
+                calibration_wallet, calibration_mint, calibration_now,
+            )
+            await conn.execute(
+                """INSERT INTO wallet_graph_evidence(
+                     edge_id,provider_id,signature,slot,event_index,observed_at,confidence,note)
+                   VALUES($1,$2,$3,123,0,$4,0.9,'runtime calibration fixture')
+                   ON CONFLICT(signature,event_index) DO NOTHING""",
+                edge_id, self.provider_a, calibration_signature, calibration_now,
+            )
+            await conn.execute(
+                """INSERT INTO collector_market_snapshots(
+                     token_mint,pair_address,target_is_base,price_usd,liquidity_usd,observed_at,raw_payload)
+                   VALUES($1,'runtime-calibration-pair',TRUE,1.0,5000,$2,'{}'::jsonb)""",
+                calibration_mint, calibration_now,
+            )
+        curve = b58encode(uuid.uuid4().bytes * 2)
+        await persist_quote(
+            self.pool,
+            CurveState(
+                mint=calibration_mint, address=curve, slot=123,
+                virtual_token_reserves=1_000_000_000_000,
+                virtual_quote_reserves=30_000_000_000,
+                real_token_reserves=800_000_000_000,
+                real_quote_reserves=1_000_000_000,
+                token_total_supply=1_000_000_000_000_000,
+                complete=False, creator=calibration_creator, quote_mint=None,
+            ),
+            Decimal("0.1"),
+        )
         self.client = TestClient(TestServer(
             create_app(self.pool, JWT_SECRET, INTERNAL_SECRET)
         ))
