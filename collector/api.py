@@ -681,10 +681,15 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
                           e.received_at,e.confidence,e.note
                    FROM wallet_graph_evidence e WHERE e.edge_id=ANY($1::bigint[])
                      AND EXISTS (
-                       SELECT 1 FROM collector_decoded_event_sources s
-                       WHERE s.signature=e.signature AND s.event_index=e.event_index
-                         AND s.provider_id=ANY($2::text[])
-                       GROUP BY s.signature,s.event_index
+                       SELECT 1
+                       FROM collector_decoded_events de
+                       JOIN collector_decoded_event_sources s
+                         ON s.signature=de.signature AND s.event_index=de.event_index
+                        AND s.program_id=de.program_id AND s.provider_id=ANY($2::text[])
+                        AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
+                        AND s.relation=de.relation AND s.instruction_name=de.instruction_name
+                       WHERE de.signature=e.signature AND de.event_index=e.event_index
+                       GROUP BY de.signature,de.event_index,de.program_id
                        HAVING COUNT(DISTINCT s.provider_id)=2
                      )
                    ORDER BY e.observed_at DESC LIMIT 300""",
