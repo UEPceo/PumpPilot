@@ -143,8 +143,13 @@ private data class GraphMarketLink(val from:String,val to:String,val slot:Long,v
 @Composable
 fun PumpPilotScreen() {
     val context = LocalContext.current
-    val sessionManager = remember { DeviceSessionManager(context, BuildConfig.PUMPPILOT_API_URL) }
-    val repository = remember { FeedRepository(BuildConfig.PUMPPILOT_API_URL) }
+    val endpointStore = remember { ApiEndpointStore(context) }
+    var apiBaseUrl by remember { mutableStateOf(endpointStore.load(BuildConfig.PUMPPILOT_API_URL)) }
+    var endpointStatus by remember {
+        mutableStateOf(if (ApiEndpointValidator.isConfigured(apiBaseUrl)) "Endpoint HTTPS configurado" else "Backend HTTPS sin configurar")
+    }
+    val sessionManager = remember(apiBaseUrl) { DeviceSessionManager(context, apiBaseUrl) }
+    val repository = remember(apiBaseUrl) { FeedRepository(apiBaseUrl) }
     val scope = rememberCoroutineScope()
     var tab by remember { mutableStateOf(Tab.RADAR) }
     var running by remember { mutableStateOf(false) }
@@ -165,7 +170,7 @@ fun PumpPilotScreen() {
     var chatBusy by remember { mutableStateOf(false) }
     var chatError by remember { mutableStateOf<String?>(null) }
     val chatMessages = remember { mutableStateListOf<ChatMessage>() }
-    val assistantClient = remember { AssistantChatClient(BuildConfig.PUMPPILOT_API_URL) }
+    val assistantClient = remember(apiBaseUrl) { AssistantChatClient(apiBaseUrl) }
     var brainHealth by remember { mutableStateOf("Sin informe") }
     var brainHealthReason by remember { mutableStateOf("") }
     var brainEntriesFrozen by remember { mutableStateOf(false) }
@@ -189,7 +194,7 @@ fun PumpPilotScreen() {
         }
     }
 
-    LaunchedEffect(brainExpanded, accessToken) {
+    LaunchedEffect(brainExpanded, accessToken, assistantClient) {
         val token = accessToken
         if (brainExpanded && !token.isNullOrBlank()) {
             while (true) {
@@ -329,6 +334,43 @@ fun PumpPilotScreen() {
                 }
             } catch (error: Exception) {
                 authStatus = "No se pudo vincular: " + (error.message ?: "error desconocido").take(120)
+            }
+        }
+    }
+
+    fun saveApiEndpoint(candidate: String) {
+        if (running || accessToken != null) {
+            endpointStatus = "Detén el feed y revoca la sesión antes de cambiar de backend."
+            return
+        }
+        try {
+            val normalized = ApiEndpointValidator.normalize(candidate)
+            endpointStore.save(normalized)
+            apiBaseUrl = normalized
+            endpointStatus = "Endpoint guardado. Comprueba la conexión y vincula el dispositivo."
+            authStatus = "Dispositivo sin vincular en este backend."
+            status = "Backend configurado; pendiente de conexión."
+            graphCursor = 0L
+            graphEvents = emptyList()
+        } catch (error: Exception) {
+            endpointStatus = error.message ?: "URL HTTPS no válida."
+        }
+    }
+
+    fun testApiEndpoint(candidate: String) {
+        scope.launch {
+            endpointStatus = "Comprobando HTTPS y estado de PostgreSQL…"
+            try {
+                val normalized = ApiEndpointValidator.normalize(candidate)
+                val health = withContext(Dispatchers.IO) {
+                    DeviceSessionManager(context, normalized).checkHealth()
+                }
+                if (health.optString("status") != "ok") {
+                    throw IllegalStateException("La API no está lista: " + health.optString("status", "respuesta no válida"))
+                }
+                endpointStatus = "API operativa · PostgreSQL responde · " + health.optString("service", "PumpPilot")
+            } catch (error: Exception) {
+                endpointStatus = "Prueba fallida: " + (error.message ?: "no se pudo conectar").take(140)
             }
         }
     }
@@ -611,6 +653,10 @@ fun PumpPilotScreen() {
                 when(tab) {
                     Tab.RADAR -> RadarScreen(
                         running, connected, status, pairingCode, authStatus, accessToken != null,
+                        apiBaseUrl = apiBaseUrl,
+                        endpointStatus = endpointStatus,
+                        onEndpointSave = { saveApiEndpoint(it) },
+                        onEndpointTest = { testApiEndpoint(it) },
                         onPairCodeChange={ pairingCode = it },
                         onPair={ pairDevice() },
                         onRevoke={ revokeDevice() },
@@ -765,11 +811,40 @@ private fun RadarScreen(
     pairingCode: String,
     authStatus: String,
     hasSession: Boolean,
+    apiBaseUrl: String,
+    endpointStatus: String,
+    onEndpointSave: (String) -> Unit,
+    onEndpointTest: (String) -> Unit,
     onPairCodeChange: (String) -> Unit,
     onPair: () -> Unit,
     onRevoke: () -> Unit,
     onToggle: () -> Unit,
 ) {
+    var endpointDraft by remember(apiBaseUrl) {
+        mutableStateOf(apiBaseUrl.takeUnless { it.contains(".invalid") }.orEmpty())
+    }
+    PanelCard {
+        Text("CONEXIÓN CON VPS", color=Cyan, style=MaterialTheme.typography.titleMedium)
+        OutlinedTextField(
+            value = endpointDraft,
+            onValueChange = { endpointDraft = it },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            label = { Text("API HTTPS del VPS") },
+            placeholder = { Text("https://api.tudominio.com") },
+            enabled = !running && !hasSession,
+        )
+        Text(endpointStatus, color=Muted, style=MaterialTheme.typography.bodySmall)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { onEndpointSave(endpointDraft) }, enabled = !running && !hasSession && endpointDraft.isNotBlank()) {
+                Text("GUARDAR")
+            }
+            OutlinedButton(onClick = { onEndpointTest(endpointDraft) }, enabled = endpointDraft.isNotBlank()) {
+                Text("PROBAR API")
+            }
+        }
+        Text("Solo HTTPS. La API debe estar publicada detrás de un proxy TLS con WebSocket habilitado. El cambio de backend requiere revocar primero la sesión actual.", color=Muted, style=MaterialTheme.typography.bodySmall)
+    }
     PanelCard {
         Text("VINCULACIÓN DEL DISPOSITIVO", color=Cyan, style=MaterialTheme.typography.titleMedium)
         Text(authStatus, color=Muted)
