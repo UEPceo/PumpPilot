@@ -78,6 +78,9 @@ jobs:
                   "live_execution_enabled": False,
                   "transactions_signed": 0,
                   "transactions_broadcast": 0,
+                  "dashboard_policies_verified": False,
+                  "non_root_service_user_verified": False,
+                  "manual_turnkey_console_check_required": True,
               }, sort_keys=True))
           asyncio.run(main())
           PY
