@@ -176,7 +176,9 @@ async def fetch_pumpswap_snapshot(
     if rpc_c:
         account_pairs = await fetch_three_rpc_account_batch(
             session, addresses=list(addresses),
-            providers=[("A", rpc_a, bearer_a), ("B", rpc_b, bearer_b), ("C", rpc_c, bearer_c)],
+            providers=[(os.getenv("SOLANA_PROVIDER_A_ID", "A").strip(), rpc_a, bearer_a),
+                (os.getenv("SOLANA_PROVIDER_B_ID", "B").strip(), rpc_b, bearer_b),
+                (os.getenv("SOLANA_PROVIDER_C_ID", "C").strip(), rpc_c, bearer_c)],
             max_slot_gap=max_slot_age,
         )
     else:
@@ -220,7 +222,9 @@ async def fetch_pumpswap_snapshot(
     if rpc_c:
         vault_pairs = await fetch_three_rpc_account_batch(
             session, addresses=[pool.base_vault, pool.quote_vault],
-            providers=[("A", rpc_a, bearer_a), ("B", rpc_b, bearer_b), ("C", rpc_c, bearer_c)],
+            providers=[(os.getenv("SOLANA_PROVIDER_A_ID", "A").strip(), rpc_a, bearer_a),
+                (os.getenv("SOLANA_PROVIDER_B_ID", "B").strip(), rpc_b, bearer_b),
+                (os.getenv("SOLANA_PROVIDER_C_ID", "C").strip(), rpc_c, bearer_c)],
             min_context_slot=min(pool_a.slot, pool_b.slot), max_slot_gap=max_slot_age,
             required_provider_ids=quorum_provider_ids,
         )
@@ -281,7 +285,9 @@ async def fetch_pumpswap_snapshot(
             if rpc_c:
                 fee_epoch = await fetch_three_rpc_epoch(
                     session,
-                    providers=[("A", rpc_a, bearer_a), ("B", rpc_b, bearer_b), ("C", rpc_c, bearer_c)],
+                    providers=[(os.getenv("SOLANA_PROVIDER_A_ID", "A").strip(), rpc_a, bearer_a),
+                (os.getenv("SOLANA_PROVIDER_B_ID", "B").strip(), rpc_b, bearer_b),
+                (os.getenv("SOLANA_PROVIDER_C_ID", "C").strip(), rpc_c, bearer_c)],
                     required_provider_ids=quorum_provider_ids,
                 )
             else:
