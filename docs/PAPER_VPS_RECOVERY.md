@@ -1,8 +1,25 @@
 # Paper VPS recovery
 
-Run this on the paper VPS after the schema, integrity, calibration, and stale-freeze changes are on `main`. It does not clear a risk or integrity pause, sign a transaction, or enable live trading. Chainstack HTTP 403 is an external key or plan failure; fix that before expecting quotes or a cleared integrity latch.
+Paper-only. This does not sign, broadcast, or enable live trading. Quorum stays two independent providers. Edit `deployment/.env` before the update script: after this change the script accepts only `publicnode` and `solana-public`.
 
-## Update
+## 1. Point the pair at the free endpoints
+
+In `deployment/.env`, set these lines. Leave the bearer tokens empty. A Helius or Alchemy free-signup URL may replace either endpoint later; do not commit that key.
+
+```
+SOLANA_PROVIDER_A_ID=publicnode
+SOLANA_PROVIDER_A_HTTP=https://solana-rpc.publicnode.com
+SOLANA_PROVIDER_A_WS=wss://solana-rpc.publicnode.com
+SOLANA_PROVIDER_A_BEARER_TOKEN=
+SOLANA_PROVIDER_B_ID=solana-public
+SOLANA_PROVIDER_B_HTTP=https://api.mainnet-beta.solana.com
+SOLANA_PROVIDER_B_WS=wss://api.mainnet-beta.solana.com
+SOLANA_PROVIDER_B_BEARER_TOKEN=
+```
+
+`publicnode` is PublicNode. `solana-public` is the Solana Foundation endpoint, not PublicNode. On 2026-12-08 PublicNode did not deliver Pump `logsSubscribe` mentions during a 20 second confirmed probe, and `solana.drpc.org` returned HTTP 403. Event quorum stays closed until both providers emit the same logs. That is fail-closed, not a one-provider mode.
+
+## 2. Update
 
 ```bash
 cd /opt/PumpPilot
@@ -11,13 +28,11 @@ git pull --ff-only origin main
 bash deployment/apply_vps_update.sh
 ```
 
-The script pulls `main`, backs up Postgres, applies migrations, then rebuilds and recreates the API, collector, and paper runtime. The image entrypoint also migrates before those processes start. The first boot can spend tens of minutes building the raw-table indexes. Wait until `apply_vps_update.sh` exits 0. Do not start a second copy while it is running.
+The script backs up Postgres, applies migrations, and rebuilds the API, collector, and paper runtime. Wait until it exits 0. The first index build can take tens of minutes.
 
-If the script stops on disk space, a dirty tree, or a non-research account, fix that exact error before rerunning it.
+## 3. Reconcile the solana-public integrity latch
 
-## Resolve the solana-public integrity latch
-
-Do this only after Chainstack is accepting HTTP again. The command refuses a disconnected, stale, or integrity-blocked peer, and it refuses a single slot sample. It blocks for about five minutes while both providers' confirmed slots must move forward together and stay past the unresolved regression watermark.
+Run this only after `publicnode` is connected and not integrity-blocked. The command blocks for about five minutes. Both confirmed slot series must move forward together and stay past the old regression watermark. It does not clear a manual integrity hold.
 
 ```bash
 cd /opt/PumpPilot
@@ -25,19 +40,34 @@ docker compose --env-file deployment/.env -f deployment/docker-compose.yml run -
   python -m collector.reconcile_provider_quorum --provider-id solana-public --observation-minutes 5
 ```
 
-A successful run prints `provider_integrity_reconciled` and `signing_enabled: false`. `auto_unblocked` is false: this was an operator command, not a heartbeat. If the peer is still HTTP 403, the command exits with `rpc_http_403_forbidden` or `independent_provider_not_healthy` and leaves the latch set.
+Success prints `provider_integrity_reconciled`, `signing_enabled` false, and `auto_unblocked` false. If PublicNode is down or its slots disagree, the command exits and the latch stays set.
 
-## Verify
+## 4. Unpause the paper account
+
+Use the account id already in `deployment/.env` as `PAPER_ACCOUNT_ID`. This clears `paused`, `entries_frozen`, and `entry_freeze_cause=integrity` only. It refuses a risk-limit freeze and any live control that is not `disabled`.
+
+```bash
+cd /opt/PumpPilot
+docker compose --env-file deployment/.env -f deployment/docker-compose.yml run --rm --no-deps collector \
+  python -m collector.paper_account_unpause --account-id "$PAPER_ACCOUNT_ID" --reason "owner requested paper restart on free rpc"
+```
+
+If that shell does not have `PAPER_ACCOUNT_ID`, pass the UUID from `deployment/.env` directly. Success includes `"signing_enabled": false` and `"status": "unpause"`.
+
+Restart the paper runtime so the process adopts the cleared row instead of writing the old pause back:
+
+```bash
+cd /opt/PumpPilot
+docker compose --env-file deployment/.env -f deployment/docker-compose.yml up -d --force-recreate --no-deps paper-runtime
+```
+
+If quotes or provider quorum are still missing, the runtime may set `entries_frozen` again with `entry_freeze_cause=stale_or_missing_inputs`. That is fail-closed. It does not by itself set `paused`. A `risk_limit` cause is not cleared by this command.
+
+## 5. Verify
 
 ```bash
 cd /opt/PumpPilot
 bash scripts/paper-runtime-vps-diagnostic.sh
-```
-
-Then count the fresh independent pair, recent quotes, and live candidates:
-
-```bash
-cd /opt/PumpPilot
 docker compose --env-file deployment/.env -f deployment/docker-compose.yml exec -T collector \
   python - <<'PY'
 import asyncio, json, os
@@ -56,13 +86,10 @@ SQL = {
      (SELECT count(*) FROM collector_jupiter_route_quotes
        WHERE observed_at >= now() - interval '5 minutes') AS jupiter_5m,
      (SELECT count(*) FROM pumpfun_curve_quotes
-       WHERE observed_at >= now() - interval '5 minutes') AS curve_5m,
-     (SELECT count(*) FROM pumpfun_pumpswap_quotes
-       WHERE observed_at >= now() - interval '5 minutes') AS pumpswap_5m
+       WHERE observed_at >= now() - interval '5 minutes') AS curve_5m
  """,
  "candidates": """
    SELECT count(*) FILTER (WHERE candidate_state <> 'expired') AS active_candidates,
-          count(*) FILTER (WHERE candidate_state = 'expired') AS expired_candidates,
           max(last_seen_at) AS latest_seen
    FROM paper_candidate_queue
  """,
@@ -81,28 +108,17 @@ asyncio.run(main())
 PY
 ```
 
-`quorum_pair_fresh` must be 2. At least one of `jupiter_5m` or `curve_5m` must be greater than 0, and `active_candidates` must be greater than 0, before treating the paper loop as able to see a new candidate. `execution_ready` stays 0: these quotes are not executable orders.
-
-The configured paper account is not unpaused by this procedure. If `paused` is still true, read the latch and leave it set when the cause is `integrity` or `risk_limit`:
+Expected when the free pair is actually healthy: `quorum_pair_fresh` is 2. Fresh quotes and active candidates can still be 0 while Pump log mentions are missing from one provider. `execution_ready` stays 0. `signing_enabled` stays false.
 
 ```bash
 cd /opt/PumpPilot
 docker compose --env-file deployment/.env -f deployment/docker-compose.yml exec -T postgres \
   sh -lc 'psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "
     SELECT account_id, paused, entries_frozen, entry_freeze_cause
-    FROM paper_accounts
-    ORDER BY created_at;
+    FROM paper_accounts ORDER BY created_at;
     SELECT event_type, reason, occurred_at
-    FROM paper_integrity_events
-    ORDER BY occurred_at DESC
-    LIMIT 10;
+    FROM paper_integrity_events ORDER BY occurred_at DESC LIMIT 5;
   "'
 ```
 
-`entry_freeze_cause` of `integrity` or `risk_limit` is not cleared by a healthy market. `stale_or_missing_inputs` clears itself only after the inputs that froze it are healthy again.
-
-## What stays outside this repository
-
-- Chainstack HTTP 403. The collector logs `http_403_forbidden` and `provider_authorization_rejected`, then excludes that provider from quorum. Rotating the key or plan is an operator action.
-- Which two RPC providers are configured. Quorum remains two independent providers at 100 percent coverage. This runbook does not add a third provider and does not accept a single provider.
-- `launch_checkpoints` stays empty until its producer is deployed separately.
+After a successful unpause, the account row has `paused` false, `entries_frozen` false, and `entry_freeze_cause` null, and the newest integrity event is `operator_unpause`.
