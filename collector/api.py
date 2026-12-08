@@ -1578,7 +1578,7 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
                         AND s.program_id=f.program_id
                         AND s.provider_id=ANY($3::text[]) AND s.slot=f.slot
                         AND s.mint=f.token_mint AND s.actor_wallet=f.actor_wallet
-                        AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)=2
+                        AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)>=2
                GROUP BY f.actor_wallet,f.quote_mint,f.quote_decimals
                ORDER BY SUM(f.quote_amount_raw) DESC LIMIT 20""",
             mint, window_seconds, list(provider_ids),
@@ -2903,7 +2903,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                         AND s.program_id=f.program_id
                         AND s.provider_id=ANY($3::text[]) AND s.slot=f.slot
                         AND s.mint=f.token_mint AND s.actor_wallet=f.actor_wallet
-                        AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)=2""",
+                        AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)>=2""",
             mint, launch["creator"] if launch else None, list(provider_ids),
         )
 
