@@ -35,6 +35,12 @@ minimum_kb=$((5 * 1024 * 1024))
 COMPOSE=(docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE")
 "${COMPOSE[@]}" config --quiet
 
+db_query() {
+  "${COMPOSE[@]}" exec -T postgres sh -lc \
+    'psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At' \
+    <<<"SET statement_timeout='10s'; $1"
+}
+
 # Resolve the exact account Compose will inject, then fail before backup or
 # restart if it is not the research-only account required while OOS is open.
 paper_account_id="$("${COMPOSE[@]}" config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["paper-runtime"]["environment"]["PAPER_ACCOUNT_ID"])')"
@@ -157,12 +163,6 @@ for service in postgres api collector paper-runtime; do
     exit 1
   fi
 done
-
-db_query() {
-  "${COMPOSE[@]}" exec -T postgres sh -lc \
-    'psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At' \
-    <<<"SET statement_timeout='10s'; $1"
-}
 
 missing_migrations="$(db_query "
 SELECT string_agg(expected.version, ',')
