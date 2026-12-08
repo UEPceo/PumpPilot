@@ -140,7 +140,7 @@ async def observe_mint_with_quorum(pool, session, providers, mint: str) -> dict:
     for item in observations:
         groups.setdefault(tuple(item[key] for key in fields), []).append(item)
     matching = max(groups.values(), key=len) if groups else []
-    # With three configured vendors, exactly two matching independent responses
+    # With three configured vendors, at least two matching independent responses
     # are sufficient. A dissenting third response is retained as diagnostic data
     # but never averaged or allowed to override the matching pair.
     slot_spread = (max(x["slot"] for x in matching) - min(x["slot"] for x in matching)) if matching else None
