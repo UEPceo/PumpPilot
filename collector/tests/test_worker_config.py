@@ -145,6 +145,13 @@ class ProviderConfigTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 load_providers()
 
+    def test_rejects_provider_urls_with_query_or_fragment(self):
+        env = self.env_for_three()
+        env["SOLANA_PROVIDER_C_HTTP"] = "https://gamma.example/rpc?token=secret"
+        with patch.dict("os.environ", env, clear=True):
+            with self.assertRaises(RuntimeError):
+                load_providers()
+
     def test_quorum_selects_matching_pair_and_rejects_split_evidence(self):
         from collector.worker import select_provider_quorum
         for matching_pair, dissenting in (
