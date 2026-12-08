@@ -3765,7 +3765,7 @@ async def internal_devnet_orca_swap(request: web.Request) -> web.Response:
         raise web.HTTPServiceUnavailable(text="devnet_orca_signing_not_approved")
     rpc_a = os.getenv("PUMPPILOT_DEVNET_RPC_URL_A", "").strip()
     rpc_b = os.getenv("PUMPPILOT_DEVNET_RPC_URL_B", "").strip()
-    account_id = os.getenv("TURNKEY_PAPER_ACCOUNT_ID", "").strip()
+    account_id = os.getenv("TURNKEY_DEVNET_PUMP_ACCOUNT_ID", "").strip()
     if not rpc_a or not rpc_b or not account_id:
         raise web.HTTPServiceUnavailable(text="devnet_orca_runtime_configuration_missing")
     from urllib.parse import urlparse

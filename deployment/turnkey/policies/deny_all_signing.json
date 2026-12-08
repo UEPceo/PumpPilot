@@ -1,0 +1,5 @@
+{
+  "policyName": "PumpPilot - deny all signing while execution is disabled",
+  "effect": "EFFECT_DENY",
+  "condition": "activity.action == 'SIGN'"
+}
