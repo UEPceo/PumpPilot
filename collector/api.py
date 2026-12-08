@@ -739,6 +739,7 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
 
 async def graph_stream(request: web.Request) -> web.StreamResponse:
     await authenticate(request, "graph:read")
+    provider_ids = configured_provider_ids()
     try:
         cursor = int(request.query["after_id"]) if "after_id" in request.query else None
         if cursor is not None and cursor < 0:
@@ -778,14 +779,15 @@ async def graph_stream(request: web.Request) -> web.StreamResponse:
                                WHERE q.signature=s.signature AND q.event_index=s.event_index
                                  AND q.program_id=s.program_id AND q.slot=s.slot
                                  AND q.mint=s.mint AND q.actor_wallet=s.actor_wallet
-                                 AND q.relation=s.relation AND q.instruction_name=s.instruction_name) AS provider_agreement_count
+                                 AND q.relation=s.relation AND q.instruction_name=s.instruction_name
+                                 AND q.provider_id=ANY($2::text[])) AS provider_agreement_count
                        FROM collector_decoded_event_sources s
                        JOIN collector_decoded_events e
                          ON e.signature=s.signature AND e.event_index=s.event_index
                         AND e.program_id=s.program_id
-                       WHERE s.id>$1
+                       WHERE s.id>$1 AND s.provider_id=ANY($2::text[])
                        ORDER BY s.id LIMIT 100""",
-                    cursor,
+                    cursor, list(provider_ids),
                 )
             if rows:
                 for row in rows:
