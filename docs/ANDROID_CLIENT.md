@@ -1,13 +1,15 @@
 # Android collector API integration
 
-## Build configuration
-Set the API base URL as a Gradle property. It must be an HTTPS origin/reverse-proxy path; the app derives WSS URLs from it.
+## Build and runtime configuration
+The API base URL can be supplied as a Gradle property for a controlled release build:
 
 ```bash
 ./gradlew :app:assembleDebug -PPUMPPILOT_API_URL=https://collector.example.com
 ```
 
-The default build URL is deliberately `https://api-not-configured.invalid`; the app refuses to connect until a real endpoint is configured. No API key, JWT signing key or provider credential is compiled into the APK.
+It can also be configured on the device in Inicio > Conexión con VPS. The app accepts HTTPS only, rejects embedded credentials/query strings/fragments and the placeholder `.invalid` host, persists the public endpoint, and provides a `/health` check before pairing. Changing backend is disabled while a device session or feed is active; revoke the current session first. Refresh tokens are encrypted separately per endpoint so a token for one server is never sent to another.
+
+The default build URL remains deliberately `https://api-not-configured.invalid`. CI APKs therefore remain unpaired/unconfigured until a real HTTPS endpoint is entered. No API key, JWT signing key or provider credential is compiled into the APK. A successful CI APK build does not prove a deployed backend connection.
 
 ## Pairing
 1. Deploy the collector API behind TLS and set a random server-only `PUMPPILOT_JWT_SECRET`.
