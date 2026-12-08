@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import os
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -93,9 +94,15 @@ async def check_database(database_url: str, expected_provider_ids: set[str]) -> 
         disabled = [row["provider_id"] for row in feeds if not row["enabled"]]
         if disabled:
             raise RuntimeError("configured provider is disabled: " + ", ".join(disabled))
-        blocked = [row["provider_id"] for row in feeds if row["integrity_blocked"]]
-        if blocked:
-            raise RuntimeError("provider integrity latch is active: " + ", ".join(blocked))
+        now = datetime.now(timezone.utc)
+        unhealthy = [
+            row["provider_id"] for row in feeds
+            if not row["enabled"] or not row["connected"] or row["integrity_blocked"]
+            or row["last_heartbeat_at"] is None
+            or not -30 <= (now - row["last_heartbeat_at"]).total_seconds() <= 30
+        ]
+        if unhealthy:
+            raise RuntimeError("configured provider pair is not healthy: " + ", ".join(unhealthy))
         return {"migrations": len(expected), "registered_providers": len(feeds),
                 "currently_connected": sum(bool(row["connected"]) for row in feeds)}
     finally:
