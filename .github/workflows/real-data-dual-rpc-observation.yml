@@ -31,8 +31,8 @@ jobs:
       # Chainstack authenticates in the HTTPS/WSS endpoint URL; do not attach a legacy Helius bearer token.
       SOLANA_PROVIDER_A_BEARER_TOKEN: ""
       SOLANA_PROVIDER_B_ID: solana-public
-      SOLANA_PROVIDER_B_HTTP: https://solana-rpc.solana-public.com
-      SOLANA_PROVIDER_B_WS: wss://solana-rpc.solana-public.com
+      SOLANA_PROVIDER_B_HTTP: https://solana-rpc.publicnode.com
+      SOLANA_PROVIDER_B_WS: wss://solana-rpc.publicnode.com
       SOLANA_PROVIDER_B_BEARER_TOKEN: ""
       COLLECTOR_COMMITMENT: confirmed
       LOG_LEVEL: INFO
@@ -86,8 +86,8 @@ jobs:
           from urllib.parse import urlparse
           assert urlparse(os.environ["SOLANA_PROVIDER_A_HTTP"]).scheme == "https"
           assert urlparse(os.environ["SOLANA_PROVIDER_A_WS"]).scheme == "wss"
-          assert urlparse(os.environ["SOLANA_PROVIDER_A_HTTP"]).hostname != "solana-rpc.solana-public.com"
-          assert urlparse(os.environ["SOLANA_PROVIDER_A_WS"]).hostname != "solana-rpc.solana-public.com"
+          assert urlparse(os.environ["SOLANA_PROVIDER_A_HTTP"]).hostname != "solana-rpc.publicnode.com"
+          assert urlparse(os.environ["SOLANA_PROVIDER_A_WS"]).hostname != "solana-rpc.publicnode.com"
           print("Chainstack and PublicNode are configured on distinct RPC hosts.")
           PY
       - uses: dtolnay/rust-toolchain@stable
