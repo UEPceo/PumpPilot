@@ -2,7 +2,7 @@
 
 ## Data path
 
-1. `collector.worker` consumes confirmed Pump/PumpSwap logs from two independently configured HTTPS/WSS RPC providers. It persists each raw provider notification and fetched transaction before decoding, then records decoded instruction evidence and provider agreement.
+1. `collector.worker` consumes confirmed Pump/PumpSwap logs from three independently configured HTTPS/WSS RPC providers. It persists each raw provider notification and fetched transaction before decoding, then records decoded instruction evidence and provider agreement.
 2. `collector.backfill` scans `getSignaturesForAddress` history for the same program IDs on each provider. It reuses the pinned decoder and raw-first persistence path. Per-provider/program cursors are checkpointed after each fully processed page, so reruns resume safely. The RPC provider's retention and indexing limits bound historical coverage; a completed scan is not proof of genesis-to-tip completeness.
 3. `collector.market_observer` polls DEX Screener's Solana token-pairs endpoint in batches of up to 30 mints. It persists price, liquidity, rolling volume, rolling transaction counters, pair identity and raw source payload. It polls each token no more frequently than the configured refresh interval and backs off for 60 seconds after errors.
 4. The internal HMAC-authenticated API returns the latest two observations for the deepest indexed pair and computes price change/liquidity decline only when both samples exist and the latest sample is fresh. The response includes RPC feed health and explicitly reports that no size-specific sell quote is available.
@@ -10,23 +10,24 @@
 
 ## Start sequence
 
-Configure two independent provider accounts in the deployment environment. Required variables:
+Configure three independent provider accounts in the deployment environment. Required variables:
 
 - `DATABASE_URL`
 - `SOLANA_PROVIDER_A_WS`, `SOLANA_PROVIDER_A_HTTP`, optional `SOLANA_PROVIDER_A_BEARER_TOKEN`, `SOLANA_PROVIDER_A_ID`
 - `SOLANA_PROVIDER_B_WS`, `SOLANA_PROVIDER_B_HTTP`, optional `SOLANA_PROVIDER_B_BEARER_TOKEN`, `SOLANA_PROVIDER_B_ID`
+- `SOLANA_PROVIDER_C_WS`, `SOLANA_PROVIDER_C_HTTP`, optional `SOLANA_PROVIDER_C_BEARER_TOKEN`, `SOLANA_PROVIDER_C_ID`
 - `PUMPPILOT_JWT_SECRET` (at least 32 bytes)
 - `PUMPPILOT_INTERNAL_PAPER_SECRET` (at least 32 bytes)
 - `PAPER_ACCOUNT_ID` (existing paper account UUID, only for the supervisor)
 
-Apply migrations and validate both providers before starting observation:
+Apply migrations and validate all three providers and confirm 2-of-3 quorum before starting observation:
 
 ```bash
 docker compose -f docker-compose.collector.yml run --rm collector python -m collector.migrate
 docker compose -f docker-compose.collector.yml run --rm collector python -m collector.preflight
 ```
 
-Start the live dual-provider collector and API:
+Start the live three-provider collector with 2-of-3 event quorum and API:
 
 ```bash
 docker compose -f docker-compose.collector.yml up -d --build collector api
