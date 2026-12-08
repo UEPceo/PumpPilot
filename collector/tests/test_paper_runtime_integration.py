@@ -3,6 +3,7 @@ import os
 import time
 import unittest
 import uuid
+from unittest.mock import patch
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -647,6 +648,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         buyer = b58encode(uuid.uuid4().bytes * 2)
         provider_a = f"onchain-a-{uuid.uuid4().hex}"
         provider_b = f"onchain-b-{uuid.uuid4().hex}"
+        stale_provider = f"onchain-stale-{uuid.uuid4().hex}"
         signature_buy = f"sig-buy-{uuid.uuid4().hex}"
         signature_sell = f"sig-sell-{uuid.uuid4().hex}"
         previous_signature = f"sig-previous-buy-{uuid.uuid4().hex}"
@@ -661,6 +663,12 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                            ) VALUES($1,$2,TRUE,TRUE,FALSE,now())""",
                         provider, provider,
                     )
+                await conn.execute(
+                    """INSERT INTO collector_feeds(
+                         provider_id,endpoint_label,enabled,connected,integrity_blocked,last_heartbeat_at
+                       ) VALUES($1,$2,TRUE,FALSE,FALSE,now())""",
+                    stale_provider, stale_provider,
+                )
                 await conn.execute(
                     """INSERT INTO token_launches(
                          mint,creator,created_slot,created_at,program_id,decoder_version,first_seen_provider
@@ -720,9 +728,15 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         signature, event_index, program, provider_a, actor, mint, direction, age_seconds,
                     )
             path = f"/internal/v1/market/{mint}/context"
-            response = await self.client.get(path, headers=self.signed_headers("GET", path))
+            with patch.dict(os.environ, {
+                "SOLANA_PROVIDER_A_ID": provider_a,
+                "SOLANA_PROVIDER_B_ID": provider_b,
+            }):
+                response = await self.client.get(path, headers=self.signed_headers("GET", path))
             self.assertEqual(response.status, 200)
             result = await response.json()
+            self.assertTrue(result["feed_healthy"])
+            self.assertEqual(result["provider_count"], 2)
             self.assertTrue(result["onchain_evidence_fresh"])
             self.assertEqual(result["onchain_event_count_5m"], 3)
             self.assertEqual(result["onchain_unique_buyers_30s"], 1)
@@ -748,7 +762,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await conn.execute("DELETE FROM token_launches WHERE mint=$1", mint)
                 await conn.execute(
                     "DELETE FROM collector_feeds WHERE provider_id=ANY($1::text[])",
-                    [provider_a, provider_b],
+                    [provider_a, provider_b, stale_provider],
                 )
 
     async def test_runtime_heartbeat_is_authenticated_and_idempotent_per_cycle(self):
