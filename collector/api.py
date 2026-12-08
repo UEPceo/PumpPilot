@@ -22,6 +22,9 @@ from .paper_ledger import (
     IdempotencyConflict, PaperAccountUnavailable, freeze_paper_account, record_entry, record_exit,
 )
 from .paper_recovery import PaperLedgerCorruption, recover_account_snapshot
+from .calibration_status import (
+    COUNT_SQL, COUNT_TIMEOUT_SECONDS, unavailable_calibration,
+)
 from .provider_pair import configured_provider_ids, provider_pair_healthy
 from .sell_depth import intended_position_lamports, quote_sell_depth_ladder
 from .strategy_evidence import (
@@ -2600,34 +2603,28 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
                              "market_snapshots": 100},
         }
     provider_ids = configured_provider_ids()
-    counts = await conn.fetchrow(
-        """SELECT
-             (SELECT count(*) FROM collector_decoded_events e
-              WHERE e.observed_at >= $1
-                AND (SELECT COUNT(DISTINCT s.provider_id)
-                     FROM collector_decoded_event_sources s
-                     WHERE s.signature=e.signature AND s.event_index=e.event_index
-                       AND s.program_id=e.program_id AND s.slot=e.slot
-                       AND s.provider_id=ANY($2::text[]))=2) AS decoded_events,
-             (SELECT count(DISTINCT e.edge_id) FROM wallet_graph_evidence e
-              WHERE e.observed_at >= $1
-                AND EXISTS (
-                     SELECT 1
-                     FROM collector_decoded_events de
-                     JOIN collector_decoded_event_sources s
-                       ON s.signature=de.signature AND s.event_index=de.event_index
-                      AND s.program_id=de.program_id AND s.provider_id=ANY($2::text[])
-                      AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
-                      AND s.relation=de.relation AND s.instruction_name=de.instruction_name
-                     WHERE de.signature=e.signature AND de.event_index=e.event_index
-                     GROUP BY de.program_id
-                     HAVING COUNT(DISTINCT s.provider_id)=2
-                )) AS graph_edges,
-             (SELECT count(*) FROM pumpfun_curve_quotes
-              WHERE observed_at >= $1 AND provider_quorum=TRUE) AS curve_quotes,
-             (SELECT count(*) FROM collector_market_snapshots WHERE observed_at >= $1) AS market_snapshots""",
-        config["started_at"], list(provider_ids),
-    )
+    if len(provider_ids) != 2:
+        # Do not scan decoded history with an empty provider filter. The API
+        # process must be given the same stable provider IDs as the collector.
+        return unavailable_calibration(
+            "configured_provider_pair_missing",
+            started=True, started_at=_json_time(config["started_at"]),
+        )
+    try:
+        counts = await conn.fetchrow(
+            COUNT_SQL,
+            config["started_at"], list(provider_ids),
+            int(config["required_decoded_events"]) + 1,
+            int(config["required_graph_edges"]) + 1,
+            int(config["required_curve_quotes"]) + 1,
+            int(config["required_market_snapshots"]) + 1,
+            timeout=COUNT_TIMEOUT_SECONDS,
+        )
+    except (asyncio.TimeoutError, asyncpg.QueryCanceledError):
+        return unavailable_calibration(
+            "calibration_counts_unavailable",
+            started=True, started_at=_json_time(config["started_at"]),
+        )
     provider_feeds = await conn.fetch(
         """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
            FROM collector_feeds
