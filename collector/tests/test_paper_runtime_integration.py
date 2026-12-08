@@ -32,7 +32,22 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.account_id = await create_paper_account(
             self.pool, "validated", "internal runtime integration account"
         )
+        self._old_provider_a = os.environ.get("SOLANA_PROVIDER_A_ID")
+        self._old_provider_b = os.environ.get("SOLANA_PROVIDER_B_ID")
+        self.provider_a = f"runtime-a-{self.account_id.hex}"
+        self.provider_b = f"runtime-b-{self.account_id.hex}"
+        os.environ["SOLANA_PROVIDER_A_ID"] = self.provider_a
+        os.environ["SOLANA_PROVIDER_B_ID"] = self.provider_b
         async with self.pool.acquire() as conn:
+            for provider_id in (self.provider_a, self.provider_b):
+                await conn.execute(
+                    """INSERT INTO collector_feeds(
+                         provider_id,endpoint_label,enabled,connected,integrity_blocked,last_heartbeat_at
+                       ) VALUES($1,$1,TRUE,TRUE,FALSE,now())
+                       ON CONFLICT(provider_id) DO UPDATE SET enabled=TRUE,connected=TRUE,
+                         integrity_blocked=FALSE,last_heartbeat_at=now()""",
+                    provider_id,
+                )
             await conn.execute(
                 """INSERT INTO runtime_learning_calibration
                    (id,started_at,min_duration_seconds,required_decoded_events,
@@ -48,7 +63,24 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.client.close()
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM collector_decoded_event_sources WHERE provider_id=ANY($1::text[])",
+                [self.provider_a, self.provider_b],
+            )
+            await conn.execute(
+                "DELETE FROM collector_feeds WHERE provider_id=ANY($1::text[])",
+                [self.provider_a, self.provider_b],
+            )
         await self.pool.close()
+        if self._old_provider_a is None:
+            os.environ.pop("SOLANA_PROVIDER_A_ID", None)
+        else:
+            os.environ["SOLANA_PROVIDER_A_ID"] = self._old_provider_a
+        if self._old_provider_b is None:
+            os.environ.pop("SOLANA_PROVIDER_B_ID", None)
+        else:
+            os.environ["SOLANA_PROVIDER_B_ID"] = self._old_provider_b
 
     def signed_headers(self, method, path, body=b"", nonce=None):
         timestamp = str(int(time.time()))
