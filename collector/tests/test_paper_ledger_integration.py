@@ -4,6 +4,7 @@ import os
 import time
 import uuid
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -404,10 +405,14 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             timestamp = str(int(time.time()))
             nonce = "nonce-" + uuid.uuid4().hex
             signature = internal_request_signature(secret, timestamp, nonce, "GET", path, b"")
-            response = await client.get(path, headers={
-                "X-PumpPilot-Timestamp": timestamp, "X-PumpPilot-Nonce": nonce,
-                "X-PumpPilot-Signature": signature,
-            })
+            with patch.dict(os.environ, {
+                "SOLANA_PROVIDER_A_ID": provider_a.provider_id,
+                "SOLANA_PROVIDER_B_ID": provider_b.provider_id,
+            }):
+                response = await client.get(path, headers={
+                    "X-PumpPilot-Timestamp": timestamp, "X-PumpPilot-Nonce": nonce,
+                    "X-PumpPilot-Signature": signature,
+                })
             self.assertEqual(response.status, 200)
             body = await response.json()
             self.assertTrue(body["feed_healthy"], body)
