@@ -6,6 +6,8 @@ This compose stack is the first VPS deployment target. It runs PostgreSQL, order
 
 Important: the Rust paper supervisor still obtains its paper ledger and market context through the internal collector API. It does not yet consume the raw Pump.fun event stream directly, generate entries from every event, or execute swaps. The stack is a deployable research/paper foundation, not a finished autonomous trading bot. LIVE signing and broadcast are absent/disabled.
 
+The current VPS Compose deployment uses its persistent local PostgreSQL volume as the operational source of truth. The manual GitHub Actions observation workflow uses `PUMPPILOT_RESEARCH_DATABASE_URL`, which is a separate research database and is not replicated to the VPS. Its event-quorum evidence is useful for provider validation but does not prove that the VPS database or PAPER ledger has the same rows. Do not merge the two datasets or count localnet acceptance results as production OOS outcomes. Any move to Neon must be a separately backed-up, verified migration with an explicit single-writer cutover; do not point both runtimes at divergent databases.
+
 ## Requirements
 
 - Linux VPS with Docker Engine and Docker Compose v2.
