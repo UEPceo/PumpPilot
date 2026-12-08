@@ -1,7 +1,7 @@
 import unittest
 
 from collector.reconcile_provider_quorum import (
-    validate_reconciliation,
+    validate_reconciliation, validate_three_provider_reconciliation,
     validate_unresolved_alert_types,
 )
 
@@ -24,6 +24,46 @@ class ProviderQuorumReconciliationTests(unittest.TestCase):
 
     def test_accepts_two_distinct_finalized_rpc_slots_above_both_high_waters(self):
         self.assertEqual(validate_reconciliation(**self.kwargs()), 478_900_000)
+
+    def three_provider_inputs(self):
+        target = {
+            "provider_id": "solana-public", "host": "api.mainnet.solana.com",
+            "slot": 478_900_100, "last_observed_slot": 478_900_099,
+            "high_water_slot": 478_900_000,
+        }
+        peers = [
+            {"provider_id": "chainstack", "host": "solana-mainnet.core.chainstack.com",
+             "slot": 478_900_102, "high_water_slot": 478_899_990,
+             "last_observed_slot": 478_900_101, "integrity_blocked": False},
+            {"provider_id": "alchemy", "host": "solana-mainnet.g.alchemy.com",
+             "slot": 478_900_101, "high_water_slot": 478_900_010,
+             "last_observed_slot": 478_900_100, "integrity_blocked": False},
+        ]
+        return target, peers
+
+    def test_reconciles_target_only_when_both_other_providers_agree(self):
+        target, peers = self.three_provider_inputs()
+        self.assertEqual(
+            validate_three_provider_reconciliation(target=target, peers=peers),
+            target["high_water_slot"],
+        )
+
+    def test_rejects_reconciliation_when_either_independent_peer_is_blocked(self):
+        target, peers = self.three_provider_inputs()
+        peers[1]["integrity_blocked"] = True
+        with self.assertRaisesRegex(ValueError, "independent_provider_integrity_blocked"):
+            validate_three_provider_reconciliation(target=target, peers=peers)
+
+    def test_rejects_reconciliation_when_peer_slots_disagree(self):
+        target, peers = self.three_provider_inputs()
+        peers[1]["slot"] = peers[0]["slot"] + 33
+        with self.assertRaisesRegex(ValueError, "independent_finalized_slot_gap_exceeded"):
+            validate_three_provider_reconciliation(target=target, peers=peers)
+
+    def test_rejects_reconciliation_with_only_one_peer(self):
+        target, peers = self.three_provider_inputs()
+        with self.assertRaisesRegex(ValueError, "two_independent_reconciliation_peers_required"):
+            validate_three_provider_reconciliation(target=target, peers=peers[:1])
 
     def test_rejects_same_provider_id(self):
         args = self.kwargs()
