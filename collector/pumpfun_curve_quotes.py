@@ -299,7 +299,9 @@ async def fetch_quorum_curve(session: aiohttp.ClientSession, mint: str) -> Curve
         url = os.getenv(f"SOLANA_PROVIDER_{suffix}_HTTP", "").strip()
         bearer = os.getenv(f"SOLANA_PROVIDER_{suffix}_BEARER_TOKEN", "").strip()
         provider_id = os.getenv(f"SOLANA_PROVIDER_{suffix}_ID", "").strip()
-        if not provider_id or not url.startswith("https://"):
+        parsed = urlparse(url)
+        if (not provider_id or parsed.scheme != "https" or not parsed.hostname
+                or parsed.username or parsed.password or parsed.query or parsed.fragment):
             raise RuntimeError("three_https_solana_rpc_providers_required")
         configs.append((provider_id, url, bearer))
     if len({item[0] for item in configs}) != 3 or len({urlparse(item[1]).hostname for item in configs}) != 3:
