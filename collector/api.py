@@ -1302,9 +1302,10 @@ async def internal_market_context(request: web.Request) -> web.Response:
                  JOIN wallet_graph_edges g ON g.id=e.edge_id
                  LEFT JOIN collector_decoded_event_sources s
                    ON s.signature=e.signature AND s.event_index=e.event_index
+                  AND s.provider_id=ANY($2::text[])
                  WHERE g.from_entity_id=$1 OR g.to_entity_id=$1
                  GROUP BY e.id
-               ) evidence""", mint
+               ) evidence""", mint, list(provider_ids)
         )
     graph_age_ms = (
         max(0, int((now-graph["latest_event_at"]).total_seconds()*1000))
