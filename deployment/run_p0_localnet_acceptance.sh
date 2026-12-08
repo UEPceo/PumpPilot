@@ -145,10 +145,10 @@ PY
 if [[ "$AUTO_MANIFEST" -eq 1 ]]; then
   echo "Waiting for a fresh PAPER entry decision whose mint has an eligible SOL-quoted PumpSwap pool"
   DECISION=""
-  for _attempt in $(seq 1 60); do
+  for _attempt in $(seq 1 300); do
     DECISION="$(find_entry_decision "" true)"
     if [[ -n "$DECISION" ]]; then break; fi
-    sleep 10
+    sleep 2
   done
   if [[ -z "$DECISION" ]]; then
     echo "No fresh strategy-approved mint with an eligible PumpSwap pool appeared within 10 minutes; no localnet trade was executed" >&2
