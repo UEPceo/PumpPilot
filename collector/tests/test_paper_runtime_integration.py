@@ -113,7 +113,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                      token_mint,pair_address,target_is_base,price_usd,liquidity_usd,
                      observed_at,source,raw_payload)
                    VALUES($1,'runtime-calibration-pair',TRUE,1.0,5000,$2,'dexscreener','{}'::jsonb)""",
-                calibration_mint, calibration_now,
+                self.calibration_mint, calibration_now,
             )
         self.calibration_curve = b58encode(uuid.uuid4().bytes * 2)
         await persist_quote(
