@@ -33,6 +33,10 @@ jobs:
           grep -Fq 'pg_database_size(current_database())' deployment/apply_vps_update.sh
           grep -Fq "count(*) FILTER (WHERE status='open')" deployment/apply_vps_update.sh
           grep -Fq 'JOIN paper_positions p USING(position_id)' deployment/apply_vps_update.sh
+          if grep -Fq '\${' deployment/run_p0_localnet_acceptance.sh; then
+            echo "::error::Literal escaped shell variable expansion would break the P0 acceptance runner."
+            exit 1
+          fi
           grep -Fq 'MANIFEST_ARGS=(--auto-manifest --mint "$MINT")' deployment/run_p0_localnet_acceptance.sh
           grep -Fq 'find_entry_decision "" true' deployment/run_p0_localnet_acceptance.sh
 
