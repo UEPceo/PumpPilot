@@ -124,6 +124,34 @@ if [[ "$quote_columns" != "2" ]]; then
   exit 1
 fi
 
+localnet_table="$(db_query "SELECT to_regclass('paper_localnet_worker_jobs') IS NOT NULL;")"
+if [[ "$localnet_table" != "t" ]]; then
+  echo "ERROR: PAPER localnet worker migration did not create its durable queue." >&2
+  exit 1
+fi
+risk_constraints="$(db_query "
+SELECT count(*)
+FROM pg_constraint
+WHERE conname IN (
+  'paper_accounts_risk_fraction_valid',
+  'paper_accounts_stop_distance_fraction_valid'
+);
+")"
+if [[ "$risk_constraints" != "2" ]]; then
+  echo "ERROR: persisted PAPER risk policy constraints are missing." >&2
+  exit 1
+fi
+quote_constraint="$(db_query "
+SELECT EXISTS(
+  SELECT 1 FROM pg_constraint
+  WHERE conname='collector_jupiter_route_quotes_transaction_hashes_check'
+);
+")"
+if [[ "$quote_constraint" != "t" ]]; then
+  echo "ERROR: Jupiter unsigned transaction hash integrity constraint is missing." >&2
+  exit 1
+fi
+
 echo "Verifying the runtime remains PAPER-only and all Devnet signing/broadcast flags are false."
 "${COMPOSE[@]}" exec -T api python -c '
 import os, sys
