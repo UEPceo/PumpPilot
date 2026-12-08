@@ -206,9 +206,18 @@ async def run(max_signatures: int, timeout: float) -> dict:
             provider_map = {provider.provider_id: provider for provider in providers}
             for provider in providers:
                 for program_id in program_ids:
-                    results.append(await scan_provider_program(
-                        pool, session, provider, program_id, registry, max_signatures, provider_map,
-                    ))
+                    try:
+                        results.append(await scan_provider_program(
+                            pool, session, provider, program_id, registry, max_signatures, provider_map,
+                        ))
+                    except Exception as exc:
+                        # One provider outage must not prevent bounded scans from the other two.
+                        results.append({
+                            "provider_id": provider.provider_id,
+                            "program_id": program_id,
+                            "status": "provider_unavailable",
+                            "error_type": type(exc).__name__,
+                        })
         return {"mode": "read-only-historical-backfill", "providers": len(providers),
                 "programs": len(program_ids), "results": results,
                 "note": "Historical coverage is bounded by provider retention and RPC limits; this is not proof of complete chain coverage."}
