@@ -332,12 +332,12 @@ async def fetch_pumpswap_snapshot(
         _digest(quote_a.owner, quote_a.data), _digest(mint_a.owner, mint_a.data),
         fee_epoch,
         {
-            "pool": {pool_a.provider_id: pool_a.slot, pool_b.provider_id: pool_b.slot},
-            "global_config": {global_a.provider_id: global_a.slot, global_b.provider_id: global_b.slot},
-            "fee_config": {fee_a.provider_id: fee_a.slot, fee_b.provider_id: fee_b.slot},
-            "mint": {mint_a.provider_id: mint_a.slot, mint_b.provider_id: mint_b.slot},
-            "base_vault": {base_a.provider_id: base_a.slot, base_b.provider_id: base_b.slot},
-            "quote_vault": {quote_a.provider_id: quote_a.slot, quote_b.provider_id: quote_b.slot},
+            "pool": {(pool_a.provider_id or "provider_a"): pool_a.slot, (pool_b.provider_id or "provider_b"): pool_b.slot},
+            "global_config": {(global_a.provider_id or "provider_a"): global_a.slot, (global_b.provider_id or "provider_b"): global_b.slot},
+            "fee_config": {(fee_a.provider_id or "provider_a"): fee_a.slot, (fee_b.provider_id or "provider_b"): fee_b.slot},
+            "mint": {(mint_a.provider_id or "provider_a"): mint_a.slot, (mint_b.provider_id or "provider_b"): mint_b.slot},
+            "base_vault": {(base_a.provider_id or "provider_a"): base_a.slot, (base_b.provider_id or "provider_b"): base_b.slot},
+            "quote_vault": {(quote_a.provider_id or "provider_a"): quote_a.slot, (quote_b.provider_id or "provider_b"): quote_b.slot},
         },
     )
 
