@@ -231,6 +231,10 @@ if [[ -z "$paper_account_state" ]]; then
   echo "ERROR: configured PAPER account does not exist in PostgreSQL." >&2
   exit 1
 fi
+if [[ "$paper_account_state" != research\ * ]]; then
+  echo "ERROR: configured runtime account is not in research mode; validated mode is blocked until OOS evidence passes." >&2
+  exit 1
+fi
 paper_ledger_counts="$(db_query "
 SELECT 'open_positions=' || count(*) FILTER (WHERE status='open')::text
        || ' total_positions=' || count(*)::text
