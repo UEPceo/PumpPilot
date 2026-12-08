@@ -25,15 +25,15 @@ def provider_pair_healthy(
     """Require exactly the configured pair; unrelated historical feed rows are ignored."""
     if len(provider_ids) != 2 or provider_ids[0] == provider_ids[1] or len(feeds) != 2:
         return False
-    if {row.get("provider_id") for row in feeds} != set(provider_ids):
+    if {row["provider_id"] for row in feeds} != set(provider_ids):
         return False
     current = now or datetime.now(timezone.utc)
     max_age = timedelta(seconds=max_age_seconds)
     for row in feeds:
-        heartbeat = row.get("last_heartbeat_at")
+        heartbeat = row["last_heartbeat_at"]
         if (
-            row.get("connected") is not True
-            or row.get("integrity_blocked") is not False
+            row["connected"] is not True
+            or row["integrity_blocked"] is not False
             or not isinstance(heartbeat, datetime)
             or heartbeat.tzinfo is None
         ):
