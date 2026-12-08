@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 from collector.pump_fee_evidence import (
     PumpFeeEvidenceError, RpcAccountEvidence, fetch_dual_rpc_fee_evidence,
     fetch_dual_rpc_mint_fee_evidence, fetch_dual_rpc_account_batch,
+    fetch_three_rpc_account_batch,
 )
 
 
@@ -196,3 +197,60 @@ class PumpFeeEvidenceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(PumpFeeEvidenceError,"rpc_http_429"):
             await _post_rpc_json(session,"https://rpc.example",{},{},"rpc")
         self.assertEqual(session.calls,3)
+
+
+class ThreeRpcAccountQuorumTests(unittest.IsolatedAsyncioTestCase):
+    async def test_accepts_matching_pair_when_third_provider_disagrees(self):
+        from collector import pump_fee_evidence as evidence
+        a = RpcAccountEvidence("mint", "TokenProgram", b"same", 100)
+        b = RpcAccountEvidence("mint", "TokenProgram", b"same", 101)
+        c = RpcAccountEvidence("mint", "TokenProgram", b"different", 100)
+        providers = [
+            ("alpha", "https://a.example/rpc", ""),
+            ("beta", "https://b.example/rpc", ""),
+            ("gamma", "https://c.example/rpc", ""),
+        ]
+        with patch.object(evidence, "_rpc_multiple_accounts", new=AsyncMock(
+            side_effect=[[a], [b], [c]],
+        )):
+            result = await fetch_three_rpc_account_batch(
+                None, addresses=["mint"], providers=providers, max_slot_gap=2,
+            )
+        self.assertEqual({item.data for item in result["mint"]}, {b"same"})
+
+    async def test_fails_when_only_one_provider_matches(self):
+        from collector import pump_fee_evidence as evidence
+        rows = [
+            RpcAccountEvidence("mint", "TokenProgram", b"one", 100),
+            RpcAccountEvidence("mint", "TokenProgram", b"two", 100),
+            RpcAccountEvidence("mint", "TokenProgram", b"three", 100),
+        ]
+        providers = [
+            ("alpha", "https://a.example/rpc", ""),
+            ("beta", "https://b.example/rpc", ""),
+            ("gamma", "https://c.example/rpc", ""),
+        ]
+        with patch.object(evidence, "_rpc_multiple_accounts", new=AsyncMock(
+            side_effect=[[rows[0]], [rows[1]], [rows[2]]],
+        )):
+            with self.assertRaisesRegex(PumpFeeEvidenceError, "provider_state_conflict"):
+                await fetch_three_rpc_account_batch(
+                    None, addresses=["mint"], providers=providers, max_slot_gap=2,
+                )
+
+    async def test_allows_two_healthy_providers_when_third_transport_fails(self):
+        from collector import pump_fee_evidence as evidence
+        a = RpcAccountEvidence("mint", "TokenProgram", b"same", 100)
+        b = RpcAccountEvidence("mint", "TokenProgram", b"same", 101)
+        providers = [
+            ("alpha", "https://a.example/rpc", ""),
+            ("beta", "https://b.example/rpc", ""),
+            ("gamma", "https://c.example/rpc", ""),
+        ]
+        with patch.object(evidence, "_rpc_multiple_accounts", new=AsyncMock(
+            side_effect=[[a], [b], RuntimeError("offline")],
+        )):
+            result = await fetch_three_rpc_account_batch(
+                None, addresses=["mint"], providers=providers, max_slot_gap=2,
+            )
+        self.assertEqual(len(result["mint"]), 2)
