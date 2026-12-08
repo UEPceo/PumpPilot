@@ -39,7 +39,8 @@ class TurnkeyPreflightTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {
             "TURNKEY_API_PUBLIC_KEY": "",
             "TURNKEY_API_PRIVATE_KEY": "",
-            "TURNKEY_ORGANIZATION_ID": "",
+            "TURNKEY_PARENT_ORGANIZATION_ID": "",
+            "TURNKEY_SUB_ORGANIZATION_ID": "",
             "TURNKEY_PRIVATE_KEY_ID": "",
             "TURNKEY_SOLANA_PUBLIC_KEY": "",
             "TURNKEY_PAPER_ACCOUNT_ID": "",
@@ -56,7 +57,8 @@ class TurnkeyPreflightTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {
             "TURNKEY_API_PUBLIC_KEY": "public-placeholder",
             "TURNKEY_API_PRIVATE_KEY": "private-placeholder",
-            "TURNKEY_ORGANIZATION_ID": "org-placeholder",
+            "TURNKEY_PARENT_ORGANIZATION_ID": "parent-org-placeholder",
+            "TURNKEY_SUB_ORGANIZATION_ID": "suborg-placeholder",
             "TURNKEY_PRIVATE_KEY_ID": "key-placeholder",
             "TURNKEY_SOLANA_PUBLIC_KEY": "11111111111111111111111111111111",
             "TURNKEY_PAPER_ACCOUNT_ID": "account-a",
@@ -69,11 +71,30 @@ class TurnkeyPreflightTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["available"])
         self.assertFalse(result["signing_enabled"])
 
+    async def test_parent_organization_cannot_be_used_as_signing_organization(self):
+        with patch.dict(os.environ, {
+            "TURNKEY_API_PUBLIC_KEY": "public-placeholder",
+            "TURNKEY_API_PRIVATE_KEY": "private-placeholder",
+            "TURNKEY_PARENT_ORGANIZATION_ID": "same-org",
+            "TURNKEY_SUB_ORGANIZATION_ID": "same-org",
+            "TURNKEY_PRIVATE_KEY_ID": "key-placeholder",
+            "TURNKEY_SOLANA_PUBLIC_KEY": "11111111111111111111111111111111",
+            "TURNKEY_PAPER_ACCOUNT_ID": "account-placeholder",
+            "TURNKEY_API_BASE_URL": "https://api.turnkey.com",
+        }, clear=False):
+            result = await turnkey_connection_status(
+                expected_account_id="account-placeholder", force_refresh=True
+            )
+        self.assertEqual(result["status"], "parent_organization_cannot_sign")
+        self.assertFalse(result["available"])
+        self.assertFalse(result["signing_enabled"])
+
     async def test_non_https_turnkey_endpoint_is_rejected(self):
         with patch.dict(os.environ, {
             "TURNKEY_API_PUBLIC_KEY": "public-placeholder",
             "TURNKEY_API_PRIVATE_KEY": "private-placeholder",
-            "TURNKEY_ORGANIZATION_ID": "org-placeholder",
+            "TURNKEY_PARENT_ORGANIZATION_ID": "parent-org-placeholder",
+            "TURNKEY_SUB_ORGANIZATION_ID": "suborg-placeholder",
             "TURNKEY_PRIVATE_KEY_ID": "key-placeholder",
             "TURNKEY_SOLANA_PUBLIC_KEY": "11111111111111111111111111111111",
             "TURNKEY_PAPER_ACCOUNT_ID": "account-placeholder",
@@ -119,7 +140,8 @@ class TurnkeyPreflightTests(unittest.IsolatedAsyncioTestCase):
             "PUMPPILOT_DEVNET_SIGNING_APPROVED": "true",
             "PUMPPILOT_EXECUTION_CLUSTER": "devnet",
             "TURNKEY_SOLANA_PUBLIC_KEY": "11111111111111111111111111111111",
-            "TURNKEY_PAPER_ACCOUNT_ID": "acct",
+            "TURNKEY_PAPER_ACCOUNT_ID": "paper-acct",
+            "TURNKEY_DEVNET_PUMP_ACCOUNT_ID": "acct",
         }, clear=False):
             with self.assertRaisesRegex(
                 RuntimeError, "generic_signer_transaction_kind_not_allowlisted"
@@ -165,10 +187,12 @@ class TurnkeyPreflightTests(unittest.IsolatedAsyncioTestCase):
             "PUMPPILOT_EXECUTION_CLUSTER": "devnet",
             "TURNKEY_API_PUBLIC_KEY": "api-public",
             "TURNKEY_API_PRIVATE_KEY": "api-private",
-            "TURNKEY_ORGANIZATION_ID": "org",
+            "TURNKEY_PARENT_ORGANIZATION_ID": "parent-org",
+            "TURNKEY_SUB_ORGANIZATION_ID": "suborg",
             "TURNKEY_PRIVATE_KEY_ID": "key",
             "TURNKEY_SOLANA_PUBLIC_KEY": wallet,
-            "TURNKEY_PAPER_ACCOUNT_ID": "acct",
+            "TURNKEY_PAPER_ACCOUNT_ID": "paper-acct",
+            "TURNKEY_DEVNET_PUMP_ACCOUNT_ID": "acct",
             "TURNKEY_API_BASE_URL": "https://api.turnkey.com",
         }, clear=False):
             with patch("collector.turnkey_signer.turnkey_connection_status", new=AsyncMock(return_value={
@@ -202,7 +226,8 @@ class TurnkeyPreflightTests(unittest.IsolatedAsyncioTestCase):
             "PUMPPILOT_EXECUTION_CLUSTER": "devnet",
             "TURNKEY_API_PUBLIC_KEY": "api-public",
             "TURNKEY_API_PRIVATE_KEY": "api-private",
-            "TURNKEY_ORGANIZATION_ID": "org",
+            "TURNKEY_PARENT_ORGANIZATION_ID": "parent-org",
+            "TURNKEY_SUB_ORGANIZATION_ID": "suborg",
             "TURNKEY_PRIVATE_KEY_ID": "key",
             "TURNKEY_SOLANA_PUBLIC_KEY": "wallet",
             "TURNKEY_PAPER_ACCOUNT_ID": "paper-account",
