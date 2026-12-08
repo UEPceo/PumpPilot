@@ -1,4 +1,4 @@
-"""Bridge verified dual-RPC Pump account evidence into the net-cost model.
+"""Bridge verified three-RPC 2-of-3 Pump account evidence into the net-cost model.
 
 This module does not infer missing fee rates. It binds decoded Global/FeeConfig
 and mint transfer-fee evidence to one conservative source slot and can persist
@@ -18,7 +18,7 @@ from .pump_account_decoders import (
 )
 from .pump_fee_evidence import (
     DualRpcFeeEvidence, derive_pump_fee_account_addresses,
-    fetch_dual_rpc_account_batch, fetch_dual_rpc_epoch,
+    fetch_three_rpc_account_batch, fetch_three_rpc_epoch,
 )
 from .pumpfun_net_quote import (
     FeeScheduleEvidence, FeeTier, NetQuoteError, PumpFeeRates, TokenProgram,
@@ -99,20 +99,21 @@ def _mint_evidence_from_batch(address: str, pair):
 
 
 async def fetch_bonding_curve_fee_schedule(session, *, curve_state: Any):
-    """Fetch Pump fee and mint evidence in one coherent dual-RPC account batch."""
+    """Fetch Pump fee and mint evidence in one coherent three-RPC 2-of-3 account batch."""
     import os
-    rpc_a = os.getenv("SOLANA_PROVIDER_A_HTTP", "").strip()
-    rpc_b = os.getenv("SOLANA_PROVIDER_B_HTTP", "").strip()
-    bearer_a = os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip()
-    bearer_b = os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip()
+    providers = [
+        (os.getenv(f"SOLANA_PROVIDER_{suffix}_ID", "").strip(),
+         os.getenv(f"SOLANA_PROVIDER_{suffix}_HTTP", "").strip(),
+         os.getenv(f"SOLANA_PROVIDER_{suffix}_BEARER_TOKEN", "").strip())
+        for suffix in ("A", "B", "C")
+    ]
     if (isinstance(curve_state.slot, bool) or not isinstance(curve_state.slot, int)
             or curve_state.slot <= 0):
         raise PumpFeeIntegrationError("pump_curve_slot_invalid")
     addresses = derive_pump_fee_account_addresses(curve_state.mint)
-    account_pairs = await fetch_dual_rpc_account_batch(
+    account_pairs = await fetch_three_rpc_account_batch(
         session, addresses=[addresses["global"], addresses["fee_config"], addresses["mint"]],
-        rpc_a=rpc_a, rpc_b=rpc_b, bearer_a=bearer_a, bearer_b=bearer_b,
-        min_context_slot=curve_state.slot, max_slot_gap=2,
+        providers=providers, min_context_slot=curve_state.slot, max_slot_gap=2,
     )
     global_ev = _dual_rpc_evidence_from_batch(
         "pump_global", addresses["global"], account_pairs[addresses["global"]],
@@ -127,10 +128,7 @@ async def fetch_bonding_curve_fee_schedule(session, *, curve_state: Any):
     )
     epoch = None
     if mint_owner == TOKEN_2022_PROGRAM_ID:
-        epoch = await fetch_dual_rpc_epoch(
-            session, rpc_a=rpc_a, rpc_b=rpc_b,
-            bearer_a=bearer_a, bearer_b=bearer_b,
-        )
+        epoch = await fetch_three_rpc_epoch(session, providers=providers)
     return build_bonding_curve_fee_schedule_for_state(
         curve_state=curve_state, global_evidence=global_ev,
         fee_config_evidence=config_ev, mint_owner=mint_owner,
