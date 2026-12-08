@@ -235,6 +235,7 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
                       count(*) FILTER (WHERE candidate_state='blocked') AS blocked
                FROM paper_candidate_queue WHERE candidate_state<>'expired'"""
         )
+        provider_ids = configured_provider_ids()
         feed_rows = await conn.fetch(
             """SELECT f.provider_id,f.connected,f.integrity_blocked,f.last_slot,f.last_error,
                       CASE WHEN f.last_heartbeat_at IS NULL THEN NULL
@@ -252,13 +253,16 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
                  FROM collector_decoded_event_sources s
                  WHERE s.provider_id=f.provider_id
                ) events ON TRUE
-               WHERE f.enabled=TRUE ORDER BY f.provider_id"""
+               WHERE f.enabled=TRUE AND f.provider_id=ANY($1::text[])
+               ORDER BY f.provider_id""",
+            list(provider_ids),
         )
         agreement = await conn.fetchrow(
             """WITH event_keys AS (
                  SELECT signature,event_index,program_id,COUNT(DISTINCT provider_id) AS providers
                  FROM collector_decoded_event_sources
                  WHERE received_at>=now()-interval '5 minutes'
+                   AND provider_id=ANY($1::text[])
                  GROUP BY signature,event_index,program_id
                )
                SELECT COUNT(*) AS observed_event_keys_5m,
@@ -267,7 +271,8 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
                       CASE WHEN COUNT(*)=0 THEN NULL
                            ELSE COUNT(*) FILTER (WHERE providers>=2)*100.0/COUNT(*)
                       END AS agreement_coverage_pct
-               FROM event_keys"""
+               FROM event_keys""",
+            list(provider_ids),
         )
         learning_calibration = await _runtime_calibration_status(conn)
         pumpfun_observation = None
