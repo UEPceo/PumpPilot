@@ -127,6 +127,7 @@ async def save_cursor(
 async def scan_provider_program(
     pool: asyncpg.Pool, session: aiohttp.ClientSession, provider: Provider,
     program_id: str, registry: dict, max_signatures: int,
+    providers: dict[str, Provider] | None = None,
 ) -> dict:
     cursor = await load_cursor(pool, provider.provider_id, program_id)
     if cursor["complete"]:
@@ -163,7 +164,7 @@ async def scan_provider_program(
             )
             if raw_id is not None:
                 await decode_and_persist(
-                    pool, session, provider, raw_id, signature, slot, received_at, registry,
+                    pool, session, provider, raw_id, signature, slot, received_at, registry, providers,
                 )
             new_count += 1
             if new_count >= max_signatures:
@@ -202,10 +203,11 @@ async def run(max_signatures: int, timeout: float) -> dict:
         async with aiohttp.ClientSession(timeout=client_timeout, connector=connector) as session:
             # Sequential per provider/program: bounded RPC pressure and durable
             # page checkpoints take priority over maximum throughput.
+            provider_map = {provider.provider_id: provider for provider in providers}
             for provider in providers:
                 for program_id in program_ids:
                     results.append(await scan_provider_program(
-                        pool, session, provider, program_id, registry, max_signatures,
+                        pool, session, provider, program_id, registry, max_signatures, provider_map,
                     ))
         return {"mode": "read-only-historical-backfill", "providers": len(providers),
                 "programs": len(program_ids), "results": results,
