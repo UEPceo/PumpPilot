@@ -45,21 +45,22 @@ class PumpFeeQuoteIntegrationTests(unittest.IsolatedAsyncioTestCase):
         mint_raw[45] = 1
         pairs = {
             "global": (
-                RpcAccountEvidence("global", PUMP_PROGRAM_ID, b"global", 101),
-                RpcAccountEvidence("global", PUMP_PROGRAM_ID, b"global", 102),
+                RpcAccountEvidence("global", PUMP_PROGRAM_ID, b"global", 101, "alpha"),
+                RpcAccountEvidence("global", PUMP_PROGRAM_ID, b"global", 102, "beta"),
             ),
             "fee-config": (
-                RpcAccountEvidence("fee-config", PUMP_FEES_PROGRAM_ID, b"fee", 101),
-                RpcAccountEvidence("fee-config", PUMP_FEES_PROGRAM_ID, b"fee", 102),
+                RpcAccountEvidence("fee-config", PUMP_FEES_PROGRAM_ID, b"fee", 101, "alpha"),
+                RpcAccountEvidence("fee-config", PUMP_FEES_PROGRAM_ID, b"fee", 102, "beta"),
             ),
             "mint": (
-                RpcAccountEvidence("mint", SPL_TOKEN, bytes(mint_raw), 101),
-                RpcAccountEvidence("mint", SPL_TOKEN, bytes(mint_raw), 102),
+                RpcAccountEvidence("mint", SPL_TOKEN, bytes(mint_raw), 101, "alpha"),
+                RpcAccountEvidence("mint", SPL_TOKEN, bytes(mint_raw), 102, "beta"),
             ),
         }
         with patch.dict(os.environ, {
             "SOLANA_PROVIDER_A_ID": "alpha",
             "SOLANA_PROVIDER_A_HTTP": "https://a.example",
+            "SOLANA_PROVIDER_B_ID": "beta",
             "SOLANA_PROVIDER_B_HTTP": "https://b.example",
             "SOLANA_PROVIDER_C_ID": "gamma",
             "SOLANA_PROVIDER_C_HTTP": "https://c.example",
