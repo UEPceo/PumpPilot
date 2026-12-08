@@ -11,7 +11,7 @@ import asyncpg
 from aiohttp.test_utils import TestClient, TestServer
 
 from collector import migrate
-from collector.api import create_app
+from collector.api import create_app, _runtime_calibration_status
 from collector.paper_ledger import create_paper_account
 from collector.auth import internal_request_signature
 from collector.decoder import b58encode
@@ -764,6 +764,52 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     "DELETE FROM collector_feeds WHERE provider_id=ANY($1::text[])",
                     [provider_a, provider_b, stale_provider],
                 )
+
+    async def test_completed_calibration_still_requires_the_configured_rpc_pair(self):
+        provider_a = f"calibration-a-{uuid.uuid4().hex}"
+        provider_b = f"calibration-b-{uuid.uuid4().hex}"
+        stale_provider = f"calibration-stale-{uuid.uuid4().hex}"
+        async with self.pool.acquire() as conn:
+            tx = conn.transaction()
+            await tx.start()
+            try:
+                await conn.execute(
+                    """INSERT INTO runtime_learning_calibration(id,started_at,completed_at)
+                       VALUES(1,now()-interval '2 seconds',now()-interval '1 second')
+                       ON CONFLICT(id) DO UPDATE SET
+                         started_at=EXCLUDED.started_at,completed_at=EXCLUDED.completed_at"""
+                )
+                for provider, connected, blocked in (
+                    (provider_a, True, False),
+                    (provider_b, True, False),
+                    (stale_provider, False, False),
+                ):
+                    await conn.execute(
+                        """INSERT INTO collector_feeds(
+                             provider_id,endpoint_label,enabled,connected,integrity_blocked,last_heartbeat_at
+                           ) VALUES($1,$1,TRUE,$2,$3,now())""",
+                        provider, connected, blocked,
+                    )
+                with patch.dict(os.environ, {
+                    "SOLANA_PROVIDER_A_ID": provider_a,
+                    "SOLANA_PROVIDER_B_ID": provider_b,
+                }):
+                    healthy = await _runtime_calibration_status(conn)
+                    self.assertTrue(healthy["calibration_complete"])
+                    self.assertTrue(healthy["ready"])
+                    self.assertEqual(healthy["healthy_solana_providers"], 2)
+
+                    await conn.execute(
+                        "UPDATE collector_feeds SET integrity_blocked=TRUE WHERE provider_id=$1",
+                        provider_b,
+                    )
+                    blocked = await _runtime_calibration_status(conn)
+                    self.assertTrue(blocked["calibration_complete"])
+                    self.assertFalse(blocked["ready"])
+                    self.assertFalse(blocked["checks"]["dual_feeds_healthy"])
+                    self.assertIn("dual_feeds_healthy", blocked["blocking_reasons"])
+            finally:
+                await tx.rollback()
 
     async def test_runtime_heartbeat_is_authenticated_and_idempotent_per_cycle(self):
         path = "/internal/v1/paper/runtime-heartbeat"
