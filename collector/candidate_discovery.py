@@ -213,7 +213,7 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                          AND s.relation=de.relation AND s.instruction_name=de.instruction_name
                         WHERE de.signature=e.signature AND de.event_index=e.event_index
                         GROUP BY de.program_id
-                        HAVING COUNT(DISTINCT s.provider_id)=2
+                        HAVING COUNT(DISTINCT s.provider_id)>=2
                    )
                  GROUP BY r.mint
                )
