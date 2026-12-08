@@ -26,6 +26,14 @@ openssl rand -hex 32
 
 Set independent random values for `PUMPPILOT_JWT_SECRET` and `PUMPPILOT_INTERNAL_PAPER_SECRET`; set a long URL-safe database password, both independent RPC endpoint pairs, and an existing `PAPER_ACCOUNT_ID`. Do not reuse provider hosts. Do not put private keys, seed phrases or Turnkey API credentials in this file. For production, inject secrets from the VPS secret manager rather than storing them in the checkout.
 
+## Dedicated Turnkey Devnet wallet
+
+Follow [TURNKEY_SUBORGANIZATION.md](TURNKEY_SUBORGANIZATION.md) before configuring any signer credentials. The runtime requires a distinct parent/sub-organization pair and a non-root API-only service user in the sub-organization. The service user's API key pair must be created inside that sub-organization; the signer refuses to use the parent organization as its signing organization.
+
+Bind `TURNKEY_SOLANA_PUBLIC_KEY` and `TURNKEY_PRIVATE_KEY_ID` to the same Solana wallet created in the sub-organization. Bind `TURNKEY_DEVNET_PUMP_ACCOUNT_ID` to the dedicated PumpPilot Devnet account. Keep `TURNKEY_PAPER_ACCOUNT_ID` separate; it is not the Devnet signing account.
+
+Apply the deny-signing and deny-export policies from `deployment/turnkey/policies/` inside the sub-organization. Root quorum can bypass policy evaluation, so the runtime API user must not be a root user. Keep all Devnet signing and broadcast approval flags false. The manual Devnet signer and swap workflows can sign or broadcast transactions when explicitly confirmed; they are not unsigned preflight tests.
+
 ## Free RPC provider setup
 
 For the primary Mainnet read-only endpoint, the repository is configured for Chainstack Developer (free) plus PublicNode as the independent comparison provider.
