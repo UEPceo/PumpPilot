@@ -23,6 +23,7 @@ from .onchain_flows import classify_capital_flow_event
 from .onchain_transfers import decode_direct_transfers
 from .strategy_quality import monitor_loop
 from .candidate_discovery import discovery_loop
+from .launch_checkpoints import run_with_pool as launch_checkpoint_loop
 from .market_observer import run_with_pool as market_observer_loop
 from .pumpfun_readonly import pumpfun_readonly_loop
 from .pumpfun_curve_quotes import start_quote_task
@@ -1405,6 +1406,7 @@ async def main() -> None:
         ))
         tasks.append(asyncio.create_task(monitor_loop(pool)))
         tasks.append(asyncio.create_task(discovery_loop(pool)))
+        tasks.append(asyncio.create_task(launch_checkpoint_loop(pool)))
         tasks.append(asyncio.create_task(market_observer_loop(pool)))
         tasks.append(asyncio.create_task(pumpfun_readonly_loop(pool)))
         tasks.append(asyncio.create_task(token_risk_observer_loop(pool, session, providers)))
