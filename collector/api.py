@@ -678,7 +678,21 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
         if edge_ids:
             evidence = await conn.fetch(
                 """SELECT e.edge_id,e.provider_id,e.signature,e.slot,e.event_index,e.observed_at,
-                          e.received_at,e.confidence,e.note
+                          e.received_at,e.confidence,e.note,
+                          COALESCE((
+                            SELECT MAX(pair_counts.provider_count)
+                            FROM (
+                              SELECT COUNT(DISTINCT s.provider_id) AS provider_count
+                              FROM collector_decoded_events de
+                              JOIN collector_decoded_event_sources s
+                                ON s.signature=de.signature AND s.event_index=de.event_index
+                               AND s.program_id=de.program_id AND s.provider_id=ANY($2::text[])
+                               AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
+                               AND s.relation=de.relation AND s.instruction_name=de.instruction_name
+                              WHERE de.signature=e.signature AND de.event_index=e.event_index
+                              GROUP BY de.program_id
+                            ) pair_counts
+                          ),0) AS provider_agreement_count
                    FROM wallet_graph_evidence e WHERE e.edge_id=ANY($1::bigint[])
                      AND EXISTS (
                        SELECT 1
@@ -686,11 +700,11 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
                        JOIN collector_decoded_event_sources s
                          ON s.signature=de.signature AND s.event_index=de.event_index
                         AND s.program_id=de.program_id AND s.provider_id=ANY($2::text[])
-                        AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
+                        AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
                         AND s.relation=de.relation AND s.instruction_name=de.instruction_name
                        WHERE de.signature=e.signature AND de.event_index=e.event_index
-                       GROUP BY de.signature,de.event_index,de.program_id
-                       HAVING COUNT(DISTINCT s.provider_id)=2
+                       GROUP BY de.program_id
+                       HAVING COUNT(DISTINCT s.provider_id)>=1
                      )
                    ORDER BY e.observed_at DESC LIMIT 300""",
                 edge_ids, list(provider_ids),
@@ -702,6 +716,8 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
             "slot": item["slot"], "event_index": item["event_index"],
             "observed_at": _json_time(item["observed_at"]),
             "received_at": _json_time(item["received_at"]),
+            "provider_agreement_count": int(item["provider_agreement_count"]),
+            "provider_quorum": int(item["provider_agreement_count"]) == 2,
             "confidence": item["confidence"], "note": item["note"],
         })
     return web.json_response({
