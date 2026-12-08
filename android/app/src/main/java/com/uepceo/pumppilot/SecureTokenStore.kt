@@ -5,6 +5,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -12,9 +13,13 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /** Stores only the rotating refresh token, encrypted with a non-exportable Android Keystore key. */
-class SecureTokenStore(context: Context) {
-    private val preferences = context.getSharedPreferences("pumppilot_refresh_store", Context.MODE_PRIVATE)
-    private val alias = "pumppilot.refresh.aes.v1"
+class SecureTokenStore(context: Context, namespace: String = "default") {
+    private val namespaceSuffix = MessageDigest.getInstance("SHA-256")
+        .digest(namespace.toByteArray(StandardCharsets.UTF_8))
+        .take(16)
+        .joinToString("") { "%02x".format(it) }
+    private val preferences = context.getSharedPreferences("pumppilot_refresh_store_$namespaceSuffix", Context.MODE_PRIVATE)
+    private val alias = "pumppilot.refresh.aes.v1.$namespaceSuffix"
 
     @Synchronized
     fun save(refreshToken: String) {

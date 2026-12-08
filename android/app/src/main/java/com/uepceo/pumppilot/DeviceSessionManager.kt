@@ -21,7 +21,7 @@ class DeviceSessionManager(context: Context, private val apiBaseUrl: String) {
         .readTimeout(12, TimeUnit.SECONDS)
         .build()
     private val webSocketClient = client.newBuilder().readTimeout(0, TimeUnit.MILLISECONDS).build()
-    private val tokenStore = SecureTokenStore(context.applicationContext)
+    private val tokenStore = SecureTokenStore(context.applicationContext, apiBaseUrl.trimEnd('/'))
     private val identityPreferences = context.getSharedPreferences("pumppilot_device_identity", Context.MODE_PRIVATE)
     private val deviceId: String = identityPreferences.getString("device_id", null) ?: UUID.randomUUID().toString().also {
         identityPreferences.edit().putString("device_id", it).commit()
@@ -29,6 +29,15 @@ class DeviceSessionManager(context: Context, private val apiBaseUrl: String) {
 
     @Volatile private var accessToken: String? = null
     @Volatile private var accessExpiresAtMs: Long = 0L
+
+    fun checkHealth(): JSONObject {
+        require(apiBaseUrl.startsWith("https://") && !apiBaseUrl.contains(".invalid"))
+        val request = Request.Builder()
+            .url(apiBaseUrl.trimEnd('/') + "/health")
+            .get()
+            .build()
+        return execute(request)
+    }
 
     @Synchronized
     fun pair(pairingCode: String): String {
