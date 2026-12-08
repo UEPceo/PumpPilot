@@ -13,7 +13,7 @@ The brain console reads the same status from strategy telemetry and displays the
 - Market snapshots: 100.
 - Two configured Solana feeds must both have fresh heartbeats and no integrity latch.
 
-The timer is only one condition. When it reaches zero, the gate remains locked until every evidence threshold and feed-health check passes. A missing calibration record means the system is locked. The internal paper-entry endpoint returns HTTP 409 with `learning_calibration_locked` and the remaining time/blocking reasons. Paper exits and reconciliation are not blocked by this new-entry gate.
+The timer is only one condition. When it reaches zero, the validated-account gate remains locked until every evidence threshold and feed-health check passes. A missing calibration record means validated entries remain locked. Research-mode PAPER accounts may continue making strictly simulated entries during calibration so the system can collect cost-aware paper outcomes; they still pass the same Rust strategy, evidence, account-risk, position-cap and idempotent-ledger checks. The internal paper-entry endpoint returns HTTP 409 with `learning_calibration_locked` for validated accounts until calibration is complete. Any future LIVE arming endpoint must enforce the same calibration status in addition to its independent LIVE gates. Paper exits and reconciliation are never blocked by this new-entry gate.
 
 Calibration completion is persisted. A process restart or repeated app launch cannot silently reset the timer or reopen a completed gate. No LIVE signer or transaction broadcast is enabled by this feature.
 
