@@ -185,6 +185,7 @@ async def fetch_pumpswap_snapshot(
             bearer_a=bearer_a, bearer_b=bearer_b, max_slot_gap=max_slot_age,
         )
     pool_a, pool_b = account_pairs[pool_address]
+    quorum_provider_ids = (pool_a.provider_id, pool_b.provider_id)
     global_a, global_b = account_pairs[global_address]
     fee_a, fee_b = account_pairs[fee_address]
     mint_a, mint_b = account_pairs[mint]
@@ -221,6 +222,7 @@ async def fetch_pumpswap_snapshot(
             session, addresses=[pool.base_vault, pool.quote_vault],
             providers=[("A", rpc_a, bearer_a), ("B", rpc_b, bearer_b), ("C", rpc_c, bearer_c)],
             min_context_slot=min(pool_a.slot, pool_b.slot), max_slot_gap=max_slot_age,
+            required_provider_ids=quorum_provider_ids,
         )
     else:
         vault_pairs = await fetch_dual_rpc_account_batch(
@@ -277,9 +279,11 @@ async def fetch_pumpswap_snapshot(
     if transfer_cfg is not None:
         try:
             if rpc_c:
-                fee_epoch = await fetch_three_rpc_epoch(session, providers=[
-                    ("A", rpc_a, bearer_a), ("B", rpc_b, bearer_b), ("C", rpc_c, bearer_c),
-                ])
+                fee_epoch = await fetch_three_rpc_epoch(
+                    session,
+                    providers=[("A", rpc_a, bearer_a), ("B", rpc_b, bearer_b), ("C", rpc_c, bearer_c)],
+                    required_provider_ids=quorum_provider_ids,
+                )
             else:
                 fee_epoch = await fetch_dual_rpc_epoch(
                     session, rpc_a=rpc_a, rpc_b=rpc_b,
@@ -328,12 +332,12 @@ async def fetch_pumpswap_snapshot(
         _digest(quote_a.owner, quote_a.data), _digest(mint_a.owner, mint_a.data),
         fee_epoch,
         {
-            "pool": {"provider_a": pool_a.slot, "provider_b": pool_b.slot},
-            "global_config": {"provider_a": global_a.slot, "provider_b": global_b.slot},
-            "fee_config": {"provider_a": fee_a.slot, "provider_b": fee_b.slot},
-            "mint": {"provider_a": mint_a.slot, "provider_b": mint_b.slot},
-            "base_vault": {"provider_a": base_a.slot, "provider_b": base_b.slot},
-            "quote_vault": {"provider_a": quote_a.slot, "provider_b": quote_b.slot},
+            "pool": {pool_a.provider_id: pool_a.slot, pool_b.provider_id: pool_b.slot},
+            "global_config": {global_a.provider_id: global_a.slot, global_b.provider_id: global_b.slot},
+            "fee_config": {fee_a.provider_id: fee_a.slot, fee_b.provider_id: fee_b.slot},
+            "mint": {mint_a.provider_id: mint_a.slot, mint_b.provider_id: mint_b.slot},
+            "base_vault": {base_a.provider_id: base_a.slot, base_b.provider_id: base_b.slot},
+            "quote_vault": {quote_a.provider_id: quote_a.slot, quote_b.provider_id: quote_b.slot},
         },
     )
 
