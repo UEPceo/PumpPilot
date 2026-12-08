@@ -203,14 +203,18 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                  JOIN wallet_graph_edges g
                    ON g.from_entity_id=r.mint OR g.to_entity_id=r.mint
                  LEFT JOIN wallet_graph_evidence e ON e.edge_id=g.id
-                   AND (SELECT count(DISTINCT s.provider_id)
+                   AND EXISTS (
+                        SELECT 1
                         FROM collector_decoded_events de
                         JOIN collector_decoded_event_sources s
                           ON s.signature=de.signature AND s.event_index=de.event_index
                          AND s.program_id=de.program_id AND s.provider_id=ANY($4::text[])
                          AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
                          AND s.relation=de.relation AND s.instruction_name=de.instruction_name
-                        WHERE de.signature=e.signature AND de.event_index=e.event_index) = 2
+                        WHERE de.signature=e.signature AND de.event_index=e.event_index
+                        GROUP BY de.program_id
+                        HAVING COUNT(DISTINCT s.provider_id)=2
+                   )
                  GROUP BY r.mint
                )
                SELECT r.mint,r.last_seen,r.last_slot,
