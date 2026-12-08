@@ -1206,7 +1206,7 @@ async def internal_market_context(request: web.Request) -> web.Response:
     fresh_feeds = sum(
         bool(row["connected"]) and not bool(row["integrity_blocked"])
         and row["last_heartbeat_at"] is not None
-        and (now-row["last_heartbeat_at"]).total_seconds() <= 30
+        and -30 <= (now-row["last_heartbeat_at"]).total_seconds() <= 30
         for row in feeds
     )
     feed_healthy = provider_pair_healthy(
@@ -1626,7 +1626,8 @@ async def market_flow_observation(request: web.Request) -> web.Response:
         "integrity_blocked": bool(row["integrity_blocked"]),
         "heartbeat_age_seconds": (
             max(0, int((now - row["last_heartbeat_at"]).total_seconds()))
-            if row["last_heartbeat_at"] is not None else None
+            if row["last_heartbeat_at"] is not None
+            and (now - row["last_heartbeat_at"]).total_seconds() >= -30 else None
         ),
     } for row in feeds]
     healthy_feeds = sum(
@@ -2523,7 +2524,7 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
     healthy_feeds = sum(
         bool(row["connected"]) and not bool(row["integrity_blocked"])
         and row["last_heartbeat_at"] is not None
-        and (calibration_now-row["last_heartbeat_at"]).total_seconds() <= 30
+        and -30 <= (calibration_now-row["last_heartbeat_at"]).total_seconds() <= 30
         for row in provider_feeds
     )
     dual_feeds_healthy = provider_pair_healthy(
