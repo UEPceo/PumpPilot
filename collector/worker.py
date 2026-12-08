@@ -1,6 +1,6 @@
 """Persistent, paper-only Solana observation worker.
 
-Requires two independent RPC providers and a pre-applied PostgreSQL migration.
+Requires three independent RPC providers; event evidence requires 2-of-3 agreement and a pre-applied PostgreSQL migration.
 Raw logs are durably inserted before getTransaction or instruction decoding.
 """
 from __future__ import annotations
@@ -701,7 +701,7 @@ async def fetch_transactions_from_providers(
     """Hydrate a signature once per burst and short cache window, retaining provenance.
 
     Multiple websocket notifications can represent the same signature (one per
-    provider/program). Share in-flight and recently completed dual-provider reads;
+    provider/program). Share in-flight and recently completed three-provider hydration reads;
     each raw row still independently validates slot, transaction status and
     provider agreement. Failed/missing provider responses are never cached and
     remain eligible for durable retry.
