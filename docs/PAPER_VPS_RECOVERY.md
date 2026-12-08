@@ -47,7 +47,7 @@ SQL = {
  "quorum_pair_fresh": """
    SELECT count(*) AS quorum_pair_fresh
    FROM collector_feeds
-   WHERE provider_id IN ('chainstack','solana-public')
+   WHERE provider_id IN ('publicnode','solana-public')
      AND enabled AND connected AND NOT integrity_blocked
      AND last_heartbeat_at >= now() - interval '30 seconds'
  """,

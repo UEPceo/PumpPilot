@@ -113,8 +113,8 @@ import json,sys
 env=json.load(sys.stdin)["services"]["collector"]["environment"]
 print(str(env.get("SOLANA_PROVIDER_A_ID","")) + " " + str(env.get("SOLANA_PROVIDER_B_ID","")))
 ')"
-if [[ "$provider_pair" != "chainstack solana-public" ]]; then
-  echo "ERROR: VPS must use the reviewed RPC pair chainstack + solana-public; got: ${provider_pair:-missing}" >&2
+if [[ "$provider_pair" != "publicnode solana-public" ]]; then
+  echo "ERROR: VPS must use the reviewed keyless RPC pair publicnode + solana-public; got: ${provider_pair:-missing}" >&2
   exit 1
 fi
 "${COMPOSE[@]}" config --format json | python3 -c '
@@ -398,16 +398,16 @@ SELECT provider_id || ' enabled=' || enabled::text
        || ' heartbeat_age_seconds=' ||
           COALESCE(EXTRACT(EPOCH FROM (now()-last_heartbeat_at))::bigint::text,'null')
 FROM collector_feeds
-WHERE provider_id IN ('chainstack','solana-public')
+WHERE provider_id IN ('publicnode','solana-public')
 ORDER BY provider_id;
 ")"
 provider_rows="$(db_query "
 SELECT count(*) FROM collector_feeds
-WHERE provider_id IN ('chainstack','solana-public');
+WHERE provider_id IN ('publicnode','solana-public');
 ")"
 provider_healthy_rows="$(db_query "
 SELECT count(*) FROM collector_feeds
-WHERE provider_id IN ('chainstack','solana-public')
+WHERE provider_id IN ('publicnode','solana-public')
   AND enabled AND connected AND NOT integrity_blocked
   AND last_heartbeat_at >= now()-interval '30 seconds'
   AND last_heartbeat_at <= now()+interval '30 seconds';
@@ -417,7 +417,7 @@ SELECT provider_id || ' latest_seen_slot=' || COALESCE(latest_seen_slot::text,'n
        || ' last_observed_slot=' || COALESCE(last_observed_slot::text,'null')
        || ' last_reconciled_slot=' || COALESCE(last_reconciled_slot::text,'null')
 FROM collector_provider_checkpoints
-WHERE provider_id IN ('chainstack','solana-public')
+WHERE provider_id IN ('publicnode','solana-public')
 ORDER BY provider_id;
 ")"
 if ! event_quorum="$(db_query "
@@ -428,7 +428,7 @@ WITH bounds AS (
            ELSE 9223372036854775807
          END AS min_slot
   FROM collector_provider_checkpoints
-  WHERE provider_id IN ('chainstack','solana-public')
+  WHERE provider_id IN ('publicnode','solana-public')
 )
 SELECT count(*)
 FROM (
@@ -440,7 +440,7 @@ FROM (
    AND s.program_id=e.program_id AND s.slot=e.slot
    AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
    AND s.relation=e.relation AND s.instruction_name=e.instruction_name
-  WHERE s.provider_id IN ('chainstack','solana-public')
+  WHERE s.provider_id IN ('publicnode','solana-public')
     AND s.slot >= (SELECT min_slot FROM bounds)
     AND s.received_at >= now()-interval '10 minutes'
     AND e.observed_at >= now()-interval '10 minutes'

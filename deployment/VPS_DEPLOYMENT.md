@@ -32,7 +32,7 @@ Set independent random values for `PUMPPILOT_JWT_SECRET` and `PUMPPILOT_INTERNAL
 
 Market context, capital-flow health and learning-calibration readiness are evaluated against exactly the two provider IDs configured by `SOLANA_PROVIDER_A_ID` and `SOLANA_PROVIDER_B_ID`. Historical provider rows such as a retired Helius feed remain in the database for audit, but cannot accidentally block or satisfy the active pair. Both configured feeds must be registered, enabled, connected, unblocked and have a fresh heartbeat. A missing, duplicate, stale or integrity-blocked provider keeps the gate closed.
 
-The VPS example uses `chainstack` and `solana-public` (PublicNode HTTPS/WSS endpoints). Keep these IDs consistent with the production collector configuration.
+The VPS example uses `publicnode` (PublicNode) and `solana-public` (Solana Foundation `api.mainnet-beta.solana.com`). The ID `solana-public` is not PublicNode. Keep these IDs on the hosts named below.
 
 ## Mainnet RPC integrity reconciliation
 
@@ -56,16 +56,33 @@ Apply the deny-signing and deny-export policies from `deployment/turnkey/policie
 
 ## Free RPC provider setup
 
-For the primary Mainnet read-only endpoint, the repository is configured for Chainstack Developer (free) plus PublicNode as the independent comparison provider.
+Paper observation uses two keyless operators. No API key is required for the defaults. A Helius or Alchemy free-signup URL can replace either provider later by editing `deployment/.env`; do not commit the key. Quorum stays two independent providers.
 
-1. Create a Chainstack account at https://console.chainstack.com/.
-2. Create one Solana Mainnet Global Node on the Developer plan.
-3. Copy the exact HTTPS and WSS endpoints shown by Chainstack. Do not construct endpoint URLs manually.
-4. In `deployment/.env`, set `SOLANA_PROVIDER_A_ID=chainstack`, `SOLANA_PROVIDER_A_HTTP` and `SOLANA_PROVIDER_A_WS` to those endpoints. Leave `SOLANA_PROVIDER_A_BEARER_TOKEN` empty unless Chainstack explicitly instructs otherwise.
-5. Keep PublicNode as provider B with `SOLANA_PROVIDER_B_ID=solana-public` and its HTTPS/WSS endpoints. The two endpoint hostnames must remain independent.
-6. In GitHub repository Settings → Secrets and variables → Actions, update `SOLANA_PROVIDER_A_HTTP` and `SOLANA_PROVIDER_A_WS` to the same Chainstack endpoints. The observation workflow already labels provider A as `chainstack`. Never paste endpoint credentials into commits, issues or logs.
+Measured from the development VM on 2026-12-08, not from the VPS:
 
-The Developer plan currently advertises 3M request units/month, 25 requests/second and WebSocket support. This is a bounded free tier, not an unlimited production SLA. PumpPilot applies conservative HTTP pacing and caches complete dual-provider transaction hydration; monitor actual usage in the Chainstack console. Do not treat free shared RPC capacity as a guarantee of uninterrupted trading.
+| Endpoint | getSlot | getTransaction | getAccountInfo | getTokenLargestAccounts | WebSocket |
+| --- | --- | --- | --- | --- | --- |
+| `https://solana-rpc.publicnode.com` | 200 in 42–78 ms (3 samples) | 200 in 50 ms | 200 in 45 ms | HTTP 403 `Request blocked` (about 3 s) | `slotSubscribe` delivered 96 slots in 20 s. Pump `logsSubscribe` mentions: 0 logs in 20 s confirmed and 12 s processed. Token-program mentions: 1845 logs, first at 777 ms. Unfiltered logs: 1695 in about 6 s. |
+| `https://api.mainnet-beta.solana.com` | 200 in 75–84 ms (3 samples) | 200 in 90 ms | 200 in 74 ms | HTTP 429 `Too many requests for a specific RPC call` in 78 ms | Pump `logsSubscribe` mentions: 180 logs and a slot notification in 594 ms. |
+| `https://api.mainnet.solana.com` | 200 in 65–92 ms | 200 in 76 ms | 200 in 131 ms | HTTP 429, same method limit, in 54 ms | Pump mentions: 180 logs in 514 ms. Same operator as `api.mainnet-beta.solana.com`, so it is not a second provider. |
+| `https://solana.drpc.org` | HTTP 403 `error code: 1010` | same | same | same | WebSocket closed immediately (`ConnectionClosedError`). |
+
+`getTokenLargestAccounts` is fail-closed on both selected providers today. Holder sampling backs off instead of retrying that method. It does not authorize entries by itself.
+
+Set `deployment/.env` before `deployment/apply_vps_update.sh`. The update script accepts only `publicnode` plus `solana-public`.
+
+```
+SOLANA_PROVIDER_A_ID=publicnode
+SOLANA_PROVIDER_A_HTTP=https://solana-rpc.publicnode.com
+SOLANA_PROVIDER_A_WS=wss://solana-rpc.publicnode.com
+SOLANA_PROVIDER_A_BEARER_TOKEN=
+SOLANA_PROVIDER_B_ID=solana-public
+SOLANA_PROVIDER_B_HTTP=https://api.mainnet-beta.solana.com
+SOLANA_PROVIDER_B_WS=wss://api.mainnet-beta.solana.com
+SOLANA_PROVIDER_B_BEARER_TOKEN=
+```
+
+The hosts must stay different. HTTP pacing defaults to 1.5 s between calls to one provider and a 60 s cooldown after HTTP 429. Do not treat either free endpoint as an uninterrupted feed.
 
 The collector Compose defaults are deliberately conservative: two HTTP workers, a 200-item in-memory decode queue, durable retry batches of two every 15 seconds, a 15-minute retry age, and a 60%/25% queue high/low watermark. Durable retries pause while fresh websocket work is backlogged. Token-risk sampling is limited to one mint per refresh cycle. Shutdown allows up to 180 seconds to drain queued work. These values preserve RPC headroom; do not increase concurrency or shorten provider pacing until observed request-unit and 429 telemetry justifies it. Raw notifications remain persisted even when they are not hydrated immediately.
 
@@ -79,7 +96,7 @@ cd /opt/PumpPilot && bash deployment/apply_vps_update.sh
 
 The script refuses to run outside the `main` branch or with a dirty working tree, requires `deployment/.env` permissions no broader than 0600, checks free space on the checkout, PostgreSQL volume and backup filesystem, and creates a verified custom-format PostgreSQL backup under `/var/backups/pumppilot/` before any schema change. It validates Compose, applies ordered migrations, then rebuilds and recreates only the API, collector and PAPER runtime. It verifies migrations 052–056 plus the raw `received_at` and decoded `observed_at` indexes, the validity of `idx_collector_raw_retry_fair`, the Jupiter transaction-hash columns and integrity constraint, the localnet queue and PAPER risk constraints, API health, required running services, the configured account's durable LIVE control remains `disabled`, PAPER-only execution cluster and Devnet signing/broadcast/runner flags. It also reports the configured PAPER account's pause/freeze state, recent integrity/freeze reasons, open positions, fills and closed outcomes; it never unfreezes or replaces an account.
 
-It reports the exact decoded-event quorum for `chainstack` + `solana-public` over the last ten minutes. A zero count is a warning, not a success condition; event quorum still has to be observed before entry gates can open. The script never clears an RPC integrity latch, starts the localnet acceptance worker, signs a transaction or broadcasts anything. Do not bypass a failed preflight or rerun blindly; inspect its exact failure first.
+It reports the exact decoded-event quorum for `publicnode` + `solana-public` over the last ten minutes. A zero count is a warning, not a success condition; event quorum still has to be observed before entry gates can open. The script never clears an RPC integrity latch, starts the localnet acceptance worker, signs a transaction or broadcasts anything. Do not bypass a failed preflight or rerun blindly; inspect its exact failure first.
 
 ## Start
 

@@ -91,11 +91,38 @@ class HolderSampleQuorumDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.assertRaisesRegex(HolderSampleError, "holder_provider_http_403"):
                 await _rpc(session, provider, "getTokenLargestAccounts", ["mint", {"commitment": "confirmed"}])
-            with self.assertRaisesRegex(HolderSampleError, "holder_provider_http_403_cooldown"):
+            with self.assertRaisesRegex(HolderSampleError, "holder_provider_method_cooldown"):
                 await _rpc(session, provider, "getTokenLargestAccounts", ["mint", {"commitment": "confirmed"}])
         self.assertEqual(session.calls, 1)
         self.assertEqual(_HOLDER_PROVIDER_FORBIDDEN_FAILURES["chainstack"], 1)
         self.assertEqual(_HOLDER_PROVIDER_FORBIDDEN_UNTIL["chainstack"], 1900)
+
+    async def test_largest_accounts_429_cools_down_without_a_second_request(self):
+        class Response:
+            status = 429
+            headers = {"Retry-After": "1"}
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): return False
+        class Session:
+            def __init__(self): self.calls = 0
+            def post(self, *args, **kwargs):
+                self.calls += 1
+                return Response()
+        provider = SimpleNamespace(
+            provider_id="solana-public", http_url="https://api.mainnet-beta.solana.com", bearer_token="",
+        )
+        session = Session()
+        _HOLDER_PROVIDER_FORBIDDEN_UNTIL.clear()
+        _HOLDER_PROVIDER_FORBIDDEN_FAILURES.clear()
+        with patch("collector.holder_samples.time.monotonic", return_value=1000), patch(
+            "collector.holder_samples.wait_for_provider_slot", new=AsyncMock()
+        ), patch("collector.holder_samples.record_provider_rate_limit") as global_limit:
+            with self.assertRaisesRegex(HolderSampleError, "holder_provider_http_429"):
+                await _rpc(session, provider, "getTokenLargestAccounts", ["mint", {"commitment": "confirmed"}])
+            with self.assertRaisesRegex(HolderSampleError, "holder_provider_method_cooldown"):
+                await _rpc(session, provider, "getTokenLargestAccounts", ["mint", {"commitment": "confirmed"}])
+        self.assertEqual(session.calls, 1)
+        global_limit.assert_not_called()
 
     async def test_holder_provider_cooldown_expires_and_success_resets_failure_count(self):
         class Response:
