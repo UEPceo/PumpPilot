@@ -123,13 +123,15 @@ For a single grouped run including failure injection and restart recovery, use
 `bash deployment/run_p0_localnet_acceptance.sh`. The script first preserves the
 configured production `PAPER_ACCOUNT_ID`, creates a unique `research` account
 for this acceptance run, and switches the PAPER daemon and localnet runner to
-that isolated account. It waits for a fresh persisted Rust PAPER entry decision
-for the selected mint and binds the round trip to that exact decision ID. On
-success, failure or interruption, an EXIT trap stops the test runtime and
-restores the configured production PAPER account. Test outcomes remain in the
-dedicated research account and must not be included in the production OOS
-sample. The script does not change `deployment/.env` and does not enable the
-opt-in localnet worker.
+that isolated account. In auto-manifest mode it waits for a fresh persisted
+Rust PAPER entry decision whose mint also has a recent eligible SOL-quoted
+PumpSwap snapshot, then selects and verifies a pool for that exact mint. A
+manual manifest is also bound to a fresh PAPER entry decision for its mint.
+The round trip is pinned to the exact decision ID. On success, failure or
+interruption, an EXIT trap stops the test runtime and restores the configured
+production PAPER account. Test outcomes remain in the dedicated research
+account and must not be included in the production OOS sample. The script does
+not change `deployment/.env` and does not enable the opt-in localnet worker.
 
 With no argument, the runner selects the freshest eligible SOL-quoted PumpSwap
 pool from Neon (last 120 seconds), then verifies the pool owner and both legacy
