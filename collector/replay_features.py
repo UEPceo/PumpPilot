@@ -10,6 +10,8 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
+from collector.provider_pair import configured_provider_ids
+
 
 def build_replay_features(events: Iterable[dict], as_of: datetime) -> dict[str, dict]:
     if as_of.tzinfo is None or as_of.utcoffset() is None:
@@ -101,6 +103,7 @@ async def fetch_replay_features(conn, mints: list[str], as_of: datetime) -> dict
         return {}
     if as_of.tzinfo is None or as_of.utcoffset() is None:
         raise ValueError("as_of must be timezone-aware")
+    provider_ids = configured_provider_ids()
     rows = await conn.fetch(
         """SELECT e.mint,e.signature,e.event_index,e.program_id,e.actor_wallet,e.relation,
                   e.provider_id,e.observed_at,tl.creator,
@@ -114,11 +117,12 @@ async def fetch_replay_features(conn, mints: list[str], as_of: datetime) -> dict
                AND s.program_id=e.program_id AND s.mint=e.mint
                AND s.actor_wallet=e.actor_wallet AND s.relation=e.relation
                AND s.instruction_name=e.instruction_name
+               AND s.provider_id=ANY($3::text[])
            ) src ON TRUE
            WHERE e.mint=ANY($1::text[]) AND e.observed_at <= $2
              AND e.observed_at >= $2 - interval '5 minutes'
            ORDER BY e.observed_at ASC,e.slot ASC,e.event_index ASC""",
-        mints, as_of.astimezone(timezone.utc),
+        mints, as_of.astimezone(timezone.utc), list(provider_ids),
     )
     expanded = []
     for row in rows:
