@@ -69,7 +69,7 @@ df -h "$ROOT" "$BACKUP_DIR" "$POSTGRES_DATA_PATH"
 # Reserve the full logical database size plus 5 GiB on the backup filesystem.
 # Custom-format dumps are compressed, but do not assume a compression ratio for
 # the large raw-notification history.
-DATABASE_SIZE_BYTES="$("\${COMPOSE[@]}" exec -T postgres sh -lc \
+DATABASE_SIZE_BYTES="$("${COMPOSE[@]}" exec -T postgres sh -lc \
   'psql -X -q -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT pg_database_size(current_database())"')"
 if [[ ! "$DATABASE_SIZE_BYTES" =~ ^[0-9]+$ ]]; then
   echo "ERROR: could not determine PostgreSQL database size; refusing backup." >&2
