@@ -2585,9 +2585,13 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
              (SELECT count(DISTINCT e.edge_id) FROM wallet_graph_evidence e
               WHERE e.observed_at >= $1
                 AND (SELECT COUNT(DISTINCT s.provider_id)
-                     FROM collector_decoded_event_sources s
-                     WHERE s.signature=e.signature AND s.event_index=e.event_index
-                       AND s.provider_id=ANY($2::text[]))=2) AS graph_edges,
+                     FROM collector_decoded_events de
+                     JOIN collector_decoded_event_sources s
+                       ON s.signature=de.signature AND s.event_index=de.event_index
+                      AND s.program_id=de.program_id AND s.provider_id=ANY($2::text[])
+                      AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
+                      AND s.relation=de.relation AND s.instruction_name=de.instruction_name
+                     WHERE de.signature=e.signature AND de.event_index=e.event_index)=2) AS graph_edges,
              (SELECT count(*) FROM pumpfun_curve_quotes
               WHERE observed_at >= $1 AND provider_quorum=TRUE) AS curve_quotes,
              (SELECT count(*) FROM collector_market_snapshots WHERE observed_at >= $1) AS market_snapshots""",
