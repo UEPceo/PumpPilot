@@ -46,6 +46,14 @@ class ConfiguredProviderQuorumTests(unittest.TestCase):
         feeds[1]["integrity_blocked"] = True
         self.assertFalse(provider_quorum_healthy(feeds, self.ids(), now=now))
 
+    def test_disabled_provider_does_not_count_toward_quorum(self):
+        now = datetime.now(timezone.utc)
+        feeds = self.feeds(now)
+        feeds[0]["enabled"] = False
+        self.assertTrue(provider_quorum_healthy(feeds, self.ids(), now=now))
+        feeds[1]["enabled"] = False
+        self.assertFalse(provider_quorum_healthy(feeds, self.ids(), now=now))
+
     def test_requires_exact_configured_feed_set(self):
         now = datetime.now(timezone.utc)
         feeds = self.feeds(now)[:2]
