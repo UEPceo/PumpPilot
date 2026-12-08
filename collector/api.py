@@ -1563,6 +1563,7 @@ async def market_flow_observation(request: web.Request) -> web.Response:
     if not 1 <= window_minutes <= 60:
         raise web.HTTPBadRequest(text="window_minutes must be 1..60")
 
+    provider_ids = configured_provider_ids()
     async with request.app[POOL_KEY].acquire() as conn:
         aggregates = await conn.fetch(
             """WITH base AS (
@@ -1587,6 +1588,7 @@ async def market_flow_observation(request: web.Request) -> web.Response:
                    FROM collector_decoded_event_sources s
                    WHERE s.signature=d.signature AND s.event_index=d.event_index
                      AND s.program_id=d.program_id
+                     AND s.provider_id=ANY($3::text[])
                  ) src ON TRUE
                  WHERE d.mint=$1 AND d.received_at >= now()-($2 * interval '1 minute')
                )
@@ -1625,9 +1627,8 @@ async def market_flow_observation(request: web.Request) -> web.Response:
                FROM base
                GROUP BY quote_mint,quote_decimals
                ORDER BY quote_mint NULLS LAST,quote_decimals NULLS LAST""",
-            mint, window_minutes,
+            mint, window_minutes, list(provider_ids),
         )
-        provider_ids = configured_provider_ids()
         feeds = await conn.fetch(
             """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
                FROM collector_feeds
