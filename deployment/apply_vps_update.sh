@@ -191,6 +191,8 @@ FROM (
    AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
    AND s.relation=e.relation AND s.instruction_name=e.instruction_name
   WHERE s.received_at >= now()-interval '10 minutes'
+    AND e.observed_at >= now()-interval '10 minutes'
+    AND e.observed_at <= now()
     AND s.provider_id IN ('chainstack','solana-public')
   GROUP BY e.signature,e.event_index,e.program_id,e.mint,e.actor_wallet,
            e.relation,e.instruction_name
