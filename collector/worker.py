@@ -899,6 +899,9 @@ async def decode_and_persist(
                 if provider.provider_id not in quorum_sources:
                     status = "pending"
 
+    if quorum_sources and provider.provider_id not in quorum_sources:
+        status = "pending"
+
     async with pool.acquire() as conn:
         await conn.execute(
             """UPDATE collector_raw_notifications SET decode_status=$2,
