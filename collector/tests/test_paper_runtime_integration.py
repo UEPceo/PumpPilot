@@ -767,7 +767,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             mismatched = await response.json()
             self.assertTrue(mismatched["feed_healthy"])
             self.assertFalse(mismatched["onchain_evidence_fresh"])
-            self.assertLess(mismatched["provider_agreement_coverage_pct"], 100)
+            self.assertLess(mismatched["onchain_provider_agreement_coverage_pct"], 100)
             self.assertEqual(result["onchain_event_count_5m"], 3)
             self.assertEqual(result["onchain_unique_buyers_30s"], 1)
             self.assertEqual(result["onchain_unique_sellers_30s"], 1)
