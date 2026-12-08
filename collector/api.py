@@ -54,6 +54,34 @@ def _json_object(value) -> dict:
     return decoded if isinstance(decoded, dict) else {}
 
 
+def _matching_mint_authority_evidence(rows, *, max_slot_gap: int = 32) -> dict | None:
+    """Return only the matching 2-of-3 mint-authority group, never an all-row average."""
+    fields = ("owner_program", "mint_authority", "freeze_authority", "supply_raw",
+              "decimals", "initialized", "token_2022_extensions_present")
+    groups = {}
+    for row in rows:
+        key = tuple(row[field] for field in fields)
+        groups.setdefault(key, []).append(row)
+    matching = max(groups.values(), key=len) if groups else []
+    if len(matching) < 2:
+        return None
+    slots = [int(row["slot"]) for row in matching]
+    slot_spread = max(slots) - min(slots)
+    if slot_spread > max_slot_gap:
+        return None
+    reference = matching[0]
+    return {
+        "provider_ids": [row["provider_id"] for row in matching],
+        "provider_count": len(matching), "observed_provider_count": len(rows),
+        "slot_spread": slot_spread, "owner_program": reference["owner_program"],
+        "mint_authority": reference["mint_authority"],
+        "freeze_authority": reference["freeze_authority"],
+        "supply_raw": reference["supply_raw"], "decimals": int(reference["decimals"]),
+        "initialized": bool(reference["initialized"]),
+        "token_2022_extensions_present": bool(reference["token_2022_extensions_present"]),
+    }
+
+
 def _network_fee_object_complete(value) -> bool:
     """Require every externally charged fee component before advertising completeness."""
     fees = _json_object(value)
@@ -2038,31 +2066,21 @@ async def internal_paper_position_exit_quote(request: web.Request) -> web.Respon
 
     provider_ids = configured_provider_ids()
     async with request.app[POOL_KEY].acquire() as conn:
-        decimals = await conn.fetchrow(
-            """SELECT COUNT(DISTINCT provider_id) AS provider_count,
-                      MIN(decimals) AS min_decimals, MAX(decimals) AS max_decimals,
-                      MIN(slot) AS min_slot, MAX(slot) AS max_slot,
-                      COUNT(DISTINCT (owner_program,mint_authority,freeze_authority,
-                                      supply_raw,decimals,initialized)) AS agreement_count,
-                      MIN(owner_program) AS owner_program,
-                      BOOL_OR(token_2022_extensions_present) AS token_2022_extensions_present,
-                      BOOL_AND(initialized) AS initialized
+        authority_rows = await conn.fetch(
+            """SELECT DISTINCT ON (provider_id) provider_id,slot,observed_at,owner_program,
+                      mint_authority,freeze_authority,supply_raw::text AS supply_raw,decimals,
+                      initialized,token_2022_extensions_present
                FROM collector_mint_authority_observations
                WHERE mint=$1 AND observed_at<=now()
                  AND observed_at>=now()-interval '45 seconds'
-                 AND provider_id=ANY($2::text[])""",
+                 AND provider_id=ANY($2::text[])
+               ORDER BY provider_id,observed_at DESC""",
             mint, list(provider_ids),
         )
+    decimals = _matching_mint_authority_evidence(authority_rows)
     verified = bool(
-        decimals is not None
-        and int(decimals["provider_count"] or 0) >= 2
-        and decimals["min_decimals"] is not None
-        and decimals["min_decimals"] == decimals["max_decimals"]
-        and int(decimals["agreement_count"] or 0) == 1
-        and decimals["min_slot"] is not None and decimals["max_slot"] is not None
-        and int(decimals["max_slot"]) - int(decimals["min_slot"]) <= 32
-        and decimals["initialized"] is True
-        and 0 <= int(decimals["min_decimals"]) <= 18
+        decimals is not None and decimals["initialized"] is True
+        and 0 <= decimals["decimals"] <= 18
     )
     classic_spl = bool(
         verified
@@ -2137,41 +2155,32 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
 
     provider_ids = configured_provider_ids()
     async with request.app[POOL_KEY].acquire() as conn:
-        decimals = await conn.fetchrow(
-            """SELECT COUNT(DISTINCT provider_id) AS provider_count,
-                      MIN(decimals) AS min_decimals, MAX(decimals) AS max_decimals,
-                      MIN(slot) AS min_slot, MAX(slot) AS max_slot,
-                      COUNT(DISTINCT (owner_program,mint_authority,freeze_authority,
-                                      supply_raw,decimals,initialized)) AS agreement_count,
-                      MIN(owner_program) AS owner_program,
-                      BOOL_OR(token_2022_extensions_present) AS token_2022_extensions_present,
-                      BOOL_AND(initialized) AS initialized
+        authority_rows = await conn.fetch(
+            """SELECT DISTINCT ON (provider_id) provider_id,slot,observed_at,owner_program,
+                      mint_authority,freeze_authority,supply_raw::text AS supply_raw,decimals,
+                      initialized,token_2022_extensions_present
                FROM collector_mint_authority_observations
                WHERE mint=$1 AND observed_at<=now()
-                 AND observed_at>=now()-interval '45 seconds'""",
-            mint,
+                 AND observed_at>=now()-interval '45 seconds'
+                 AND provider_id=ANY($2::text[])
+               ORDER BY provider_id,observed_at DESC""",
+            mint, list(provider_ids),
         )
-    decimals_verified = bool(
-        decimals is not None
-        and int(decimals["provider_count"] or 0) >= 2
-        and decimals["min_decimals"] is not None
-        and decimals["min_decimals"] == decimals["max_decimals"]
-        and int(decimals["agreement_count"] or 0) == 1
-        and decimals["min_slot"] is not None and decimals["max_slot"] is not None
-        and int(decimals["max_slot"]) - int(decimals["min_slot"]) <= 32
-        and decimals["initialized"] is True
-        and 0 <= int(decimals["min_decimals"]) <= 18
-    )
+    decimals = _matching_mint_authority_evidence(authority_rows)
+    decimals_verified = decimals is not None and decimals["initialized"] is True
     authority = {
         "status": "available" if decimals_verified else "partial",
-        "provider_count": int(decimals["provider_count"] or 0) if decimals is not None else 0,
+        "provider_count": decimals["provider_count"] if decimals_verified else 0,
+        "observed_provider_count": len(authority_rows),
         "agreement": decimals_verified,
-        "initialized": bool(decimals["initialized"]) if decimals is not None else False,
-        "decimals": int(decimals["min_decimals"]) if decimals_verified else None,
-        "owner_program": decimals["owner_program"] if decimals is not None else None,
+        "initialized": decimals["initialized"] if decimals_verified else False,
+        "decimals": decimals["decimals"] if decimals_verified else None,
+        "owner_program": decimals["owner_program"] if decimals_verified else None,
         "token_2022_extensions_present": (
-            decimals["token_2022_extensions_present"] if decimals is not None else None
+            decimals["token_2022_extensions_present"] if decimals_verified else None
         ),
+        "provider_ids": decimals["provider_ids"] if decimals_verified else [],
+        "slot_spread": decimals["slot_spread"] if decimals_verified else None,
     }
 
     # Fetch a fresh pair at the decision boundary. A periodic database snapshot
