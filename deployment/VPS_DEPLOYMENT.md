@@ -26,6 +26,12 @@ openssl rand -hex 32
 
 Set independent random values for `PUMPPILOT_JWT_SECRET` and `PUMPPILOT_INTERNAL_PAPER_SECRET`; set a long URL-safe database password, both independent RPC endpoint pairs, and an existing `PAPER_ACCOUNT_ID`. Do not reuse provider hosts. Do not put private keys, seed phrases or Turnkey API credentials in this file. For production, inject secrets from the VPS secret manager rather than storing them in the checkout.
 
+## Configured RPC pair health
+
+Market context, capital-flow health and learning-calibration readiness are evaluated against exactly the two provider IDs configured by `SOLANA_PROVIDER_A_ID` and `SOLANA_PROVIDER_B_ID`. Historical provider rows such as a retired Helius feed remain in the database for audit, but cannot accidentally block or satisfy the active pair. Both configured feeds must be registered, enabled, connected, unblocked and have a fresh heartbeat. A missing, duplicate, stale or integrity-blocked provider keeps the gate closed.
+
+The VPS example uses `chainstack` and `solana-public` (PublicNode HTTPS/WSS endpoints). Keep these IDs consistent with the production collector configuration.
+
 ## Mainnet RPC integrity reconciliation
 
 If one mainnet RPC has an integrity latch from a historical slot regression, do not clear `integrity_blocked` manually. After deploying the current collector and confirming both configured providers are healthy, run:
@@ -54,7 +60,7 @@ For the primary Mainnet read-only endpoint, the repository is configured for Cha
 2. Create one Solana Mainnet Global Node on the Developer plan.
 3. Copy the exact HTTPS and WSS endpoints shown by Chainstack. Do not construct endpoint URLs manually.
 4. In `deployment/.env`, set `SOLANA_PROVIDER_A_ID=chainstack`, `SOLANA_PROVIDER_A_HTTP` and `SOLANA_PROVIDER_A_WS` to those endpoints. Leave `SOLANA_PROVIDER_A_BEARER_TOKEN` empty unless Chainstack explicitly instructs otherwise.
-5. Keep PublicNode as provider B. The two endpoint hostnames must remain independent.
+5. Keep PublicNode as provider B with `SOLANA_PROVIDER_B_ID=solana-public` and its HTTPS/WSS endpoints. The two endpoint hostnames must remain independent.
 6. In GitHub repository Settings → Secrets and variables → Actions, update `SOLANA_PROVIDER_A_HTTP` and `SOLANA_PROVIDER_A_WS` to the same Chainstack endpoints. The observation workflow already labels provider A as `chainstack`. Never paste endpoint credentials into commits, issues or logs.
 
 The Developer plan currently advertises 3M request units/month, 25 requests/second and WebSocket support. This is a bounded free tier, not an unlimited production SLA. PumpPilot applies conservative HTTP pacing and caches complete dual-provider transaction hydration; monitor actual usage in the Chainstack console. Do not treat free shared RPC capacity as a guarantee of uninterrupted trading.
@@ -95,11 +101,21 @@ not automatically rebroadcast; inspect the local execution journal and recover
 manually. Successful jobs are imported by the existing PAPER runtime, which
 reconciles the closed round trip before learner refresh.
 
-Important current limitation: the market candidate daemon still downgrades
-Jupiter quote-only evidence to `Watch` because it does not have a validated
-BUY/SELL simulation contract. Therefore this worker will normally remain idle
-until a separate, valid PAPER entry decision exists. It does not manufacture
-entry decisions and must not be used to bypass that gate.
+Important current boundary: the PAPER supervisor can create model-only research
+fills from fresh dual-provider market context and a fee/slippage-aware Jupiter
+round-trip quote. Those fills are accounting simulations, not transaction
+simulations and not executable signed orders. The opt-in localnet worker is a
+separate acceptance layer: it requires a fresh `EnterPaper` or
+`EnterPaperResearch` decision for the same mint plus an eligible PumpSwap pool,
+then executes only against the isolated local validator with an ephemeral
+localnet payer. It never converts quote-only PAPER evidence into a Mainnet order.
+
+For a bounded end-to-end check, run
+`bash deployment/run_p0_localnet_acceptance.sh` after the collector and PAPER
+runtime are healthy. It waits up to ten minutes for a qualifying decision and
+exits without a localnet trade if none appears. It pins the localnet BUY/SELL
+and restart-recovery checks to that exact decision ID; it does not manufacture
+a candidate or bypass strategy/risk gates.
 
 ## Devnet Orca runner (opt-in, disabled by default)
 
