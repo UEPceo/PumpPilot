@@ -111,8 +111,9 @@ def load_providers() -> list[Provider]:
             raise RuntimeError(f"Provider {suffix} requires ID, WSS and HTTPS endpoints")
         ws = urlparse(ws_url)
         http = urlparse(http_url)
-        if (ws.scheme != "wss" or not ws.hostname or ws.username or ws.password
-                or http.scheme != "https" or not http.hostname or http.username or http.password):
+        if (ws.scheme != "wss" or not ws.hostname or ws.username or ws.password or ws.query or ws.fragment
+                or http.scheme != "https" or not http.hostname or http.username or http.password
+                or http.query or http.fragment):
             raise RuntimeError(f"Provider {suffix} must use credential-safe WSS and HTTPS URLs")
         providers.append(Provider(provider_id, ws_url, http_url, bearer_token))
     if len({p.provider_id for p in providers}) != 3:
