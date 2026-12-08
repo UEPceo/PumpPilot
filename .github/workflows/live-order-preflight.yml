@@ -35,7 +35,8 @@ jobs:
       PUMPPILOT_EXPECTED_LIVE_TAKER_PUBKEY: ${{ secrets.TURNKEY_SOLANA_PUBLIC_KEY }}
       SOLANA_PROVIDER_A_HTTP: ${{ secrets.SOLANA_PROVIDER_A_HTTP }}
       SOLANA_PROVIDER_A_BEARER_TOKEN: ${{ secrets.SOLANA_PROVIDER_A_BEARER_TOKEN }}
-      SOLANA_PROVIDER_B_HTTP: https://api.mainnet-beta.solana.com
+      SOLANA_PROVIDER_B_HTTP: ${{ secrets.SOLANA_PROVIDER_B_HTTP }}
+      SOLANA_PROVIDER_B_BEARER_TOKEN: ${{ secrets.SOLANA_PROVIDER_B_BEARER_TOKEN }}
       JUPITER_API_KEY: ${{ secrets.JUPITER_API_KEY }}
       PUMPPILOT_LIVE_ALLOWED_PROGRAM_IDS: ${{ secrets.PUMPPILOT_LIVE_ALLOWED_PROGRAM_IDS }}
     steps:
@@ -76,12 +77,15 @@ jobs:
               raise SystemExit("program_allowlist_contains_invalid_base58_public_key")
           print(f"Explicit transaction program allowlist present: {len(program_ids)} IDs.")
           provider_a = os.environ["SOLANA_PROVIDER_A_HTTP"].strip()
-          provider_b = os.environ["SOLANA_PROVIDER_B_HTTP"].strip()
-          if not provider_a.startswith("https://") or provider_a == provider_b:
+          provider_b = os.environ.get("SOLANA_PROVIDER_B_HTTP", "").strip()
+          if not provider_a.startswith("https://") or not provider_b.startswith("https://") or provider_a == provider_b:
               raise SystemExit("independent_https_provider_a_and_b_required")
           from urllib.parse import urlparse
+          if not urlparse(provider_a).hostname or not urlparse(provider_b).hostname:
+              raise SystemExit("provider_https_hostname_missing")
           if urlparse(provider_a).hostname == urlparse(provider_b).hostname:
               raise SystemExit("provider_hosts_must_be_independent")
+          print("Both configured production HTTPS RPC endpoints are present and use distinct hosts.")
           PY
 
       - name: Install pinned collector dependencies
