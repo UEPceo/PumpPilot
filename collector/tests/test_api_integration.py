@@ -427,6 +427,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {
             "SOLANA_PROVIDER_A_ID": "integration-provider",
             "SOLANA_PROVIDER_B_ID": "integration-provider-b",
+            "SOLANA_PROVIDER_C_ID": "integration-provider-c",
         }):
             response = await self.client.get(
                 "/v1/market/flow",
@@ -681,6 +682,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {
             "SOLANA_PROVIDER_A_ID": "integration-provider",
             "SOLANA_PROVIDER_B_ID": "integration-provider-b",
+            "SOLANA_PROVIDER_C_ID": "integration-provider-c",
         }):
             cursor_response = await self.client.get("/v1/graph/cursor", headers=headers)
             self.assertEqual(cursor_response.status, 200)
