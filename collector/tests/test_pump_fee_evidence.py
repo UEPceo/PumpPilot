@@ -269,3 +269,72 @@ class ThreeRpcEndpointValidationTests(unittest.IsolatedAsyncioTestCase):
         providers[2] = ("gamma", "http://c.example/rpc", "")
         with self.assertRaisesRegex(PumpFeeEvidenceError, "three_independent_rpc_providers_required"):
             await fetch_three_rpc_account_batch(None, addresses=["mint"], providers=providers)
+
+
+class ThreeRpcCoherentBatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rejects_mixing_different_provider_pairs_across_accounts(self):
+        from collector import pump_fee_evidence as evidence
+        rows_a = [
+            RpcAccountEvidence("mint", "TokenProgram", b"mint-state", 100),
+            RpcAccountEvidence("pool", "PoolProgram", b"pool-a", 100),
+        ]
+        rows_b = [
+            RpcAccountEvidence("mint", "TokenProgram", b"mint-state", 100),
+            RpcAccountEvidence("pool", "PoolProgram", b"pool-b", 100),
+        ]
+        rows_c = [
+            RpcAccountEvidence("mint", "TokenProgram", b"mint-other", 100),
+            RpcAccountEvidence("pool", "PoolProgram", b"pool-a", 100),
+        ]
+        providers = [
+            ("alpha", "https://a.example/rpc", ""),
+            ("beta", "https://b.example/rpc", ""),
+            ("gamma", "https://c.example/rpc", ""),
+        ]
+        with patch.object(evidence, "_rpc_multiple_accounts", new=AsyncMock(
+            side_effect=[rows_a, rows_b, rows_c],
+        )):
+            with self.assertRaisesRegex(PumpFeeEvidenceError, "provider_quorum_conflict"):
+                await fetch_three_rpc_account_batch(
+                    None, addresses=["mint", "pool"], providers=providers, max_slot_gap=2,
+                )
+
+    async def test_returns_provider_ids_for_selected_coherent_pair(self):
+        from collector import pump_fee_evidence as evidence
+        rows = [
+            [RpcAccountEvidence("mint", "TokenProgram", b"same", 100)],
+            [RpcAccountEvidence("mint", "TokenProgram", b"same", 101)],
+            [RpcAccountEvidence("mint", "TokenProgram", b"other", 100)],
+        ]
+        providers = [
+            ("alpha", "https://a.example/rpc", ""),
+            ("beta", "https://b.example/rpc", ""),
+            ("gamma", "https://c.example/rpc", ""),
+        ]
+        with patch.object(evidence, "_rpc_multiple_accounts", new=AsyncMock(side_effect=rows)):
+            result = await fetch_three_rpc_account_batch(
+                None, addresses=["mint"], providers=providers, max_slot_gap=2,
+            )
+        self.assertEqual(
+            {item.provider_id for item in result["mint"]},
+            {"alpha", "beta"},
+        )
+
+    async def test_required_pair_cannot_be_replaced_by_a_different_majority(self):
+        from collector import pump_fee_evidence as evidence
+        rows = [
+            [RpcAccountEvidence("mint", "TokenProgram", b"same", 100)],
+            [RpcAccountEvidence("mint", "TokenProgram", b"same", 100)],
+            [RpcAccountEvidence("mint", "TokenProgram", b"other", 100)],
+        ]
+        providers = [
+            ("alpha", "https://a.example/rpc", ""),
+            ("beta", "https://b.example/rpc", ""),
+            ("gamma", "https://c.example/rpc", ""),
+        ]
+        with patch.object(evidence, "_rpc_multiple_accounts", new=AsyncMock(side_effect=rows)):
+            with self.assertRaisesRegex(PumpFeeEvidenceError, "provider_quorum_conflict"):
+                await fetch_three_rpc_account_batch(
+                    None, addresses=["mint"], providers=providers,
+                    required_provider_ids=("alpha", "gamma"),
+                )
