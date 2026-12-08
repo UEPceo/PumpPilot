@@ -341,17 +341,22 @@ def transaction_observed_at(transaction: dict) -> datetime | None:
 async def persist_token_launch_record(
     conn, provider_id: str, slot: int, observed_at: datetime | None, event: dict,
 ) -> None:
-    """Track first trades as partial; complete metadata only from a timed create instruction."""
+    """Track token launches separately from PumpSwap pool creation."""
     relation = event.get("relation")
     if relation not in {"created", "bought", "sold"}:
         return
     is_create = relation == "created"
-    creator = event["actor_wallet"] if is_create else None
-    created_slot = slot if is_create else None
-    # received_at is not a launch timestamp. Only a Pump create instruction
-    # with a real, timezone-aware on-chain blockTime may complete metadata.
+    is_pool_create = is_create and event.get("instruction_name") == "create_pool"
+    creator = event.get("actor_wallet") if is_create and not is_pool_create else None
+    if is_pool_create:
+        creator = (event.get("account_map") or {}).get("coin_creator_argument")
+        if creator == "11111111111111111111111111111111":
+            creator = None
+    # A PumpSwap create_pool creates a pool, not the original token. Preserve
+    # coin-creator provenance but never promote pool creation time/slot to launch time.
+    created_slot = slot if is_create and not is_pool_create else None
     metadata_complete = bool(
-        is_create
+        is_create and not is_pool_create
         and event.get("program_id") == "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
         and isinstance(creator, str) and creator.strip()
         and isinstance(slot, int) and not isinstance(slot, bool) and slot > 0
@@ -369,7 +374,8 @@ async def persist_token_launch_record(
              created_slot=COALESCE(token_launches.created_slot,EXCLUDED.created_slot),
              created_at=CASE WHEN EXCLUDED.completeness='complete'
                              THEN EXCLUDED.created_at ELSE token_launches.created_at END,
-             program_id=CASE WHEN EXCLUDED.creator IS NOT NULL
+             program_id=CASE WHEN $9::boolean THEN token_launches.program_id
+                             WHEN EXCLUDED.creator IS NOT NULL
                              THEN EXCLUDED.program_id ELSE token_launches.program_id END,
              decoder_version=EXCLUDED.decoder_version,
              completeness=CASE
@@ -378,6 +384,7 @@ async def persist_token_launch_record(
                ELSE 'partial' END""",
         event["mint"], creator, created_slot, created_at,
         event["program_id"], event["decoder_version"], completeness, provider_id,
+        is_pool_create,
     )
 
 
