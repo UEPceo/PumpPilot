@@ -86,7 +86,7 @@ async def check_database(database_url: str, expected_provider_ids: set[str]) -> 
                WHERE provider_id=ANY($1::text[]) ORDER BY provider_id""",
             sorted(expected_provider_ids),
         )
-        if len(feeds) != 2:
+        if len(feeds) != len(expected_provider_ids):
             raise RuntimeError("database is missing one or more configured provider registrations")
         registered = {row["provider_id"] for row in feeds}
         if registered != expected_provider_ids:
@@ -118,13 +118,17 @@ async def run_preflight() -> dict:
     program_ids = sorted({entry["program_id"] for entry in registry.values()})
     if not program_ids:
         raise RuntimeError("decoder registry contains no program IDs")
-    # Probe providers independently; a failure in either blocks staging readiness.
+    # Probe all configured providers independently; 2-of-3 healthy is sufficient for observation.
     results = await asyncio.gather(
         *(probe_provider(provider, program_ids) for provider in providers)
     )
     database = await check_database(database_url, {p.provider_id for p in providers})
-    return {"ready_for_observation": True, "mode": "read-only-observation",
-            "providers": results, "database": database,
+    healthy = sum(1 for result in results if result.get("status") == "healthy")
+    ready = healthy >= 2 and database.get("ready", False)
+    return {"ready_for_observation": ready, "provider_quorum": {
+                "required": 2, "configured": len(providers), "healthy": healthy,
+                "status": "quorum_available" if ready else "quorum_unavailable"},
+            "mode": "read-only-observation", "providers": results, "database": database,
             "limitations": ["No price/liquidity oracle or executable sell quote is validated.",
                             "No paper orders, signing, or live trading are enabled."]}
 
