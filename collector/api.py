@@ -22,6 +22,7 @@ from .paper_ledger import (
     IdempotencyConflict, PaperAccountUnavailable, freeze_paper_account, record_entry, record_exit,
 )
 from .paper_recovery import PaperLedgerCorruption, recover_account_snapshot
+from .provider_pair import configured_provider_ids, provider_pair_healthy
 
 REFRESH_TTL_DAYS = 30
 MAX_GRAPH_EDGES = 100
@@ -1050,10 +1051,14 @@ async def internal_market_context(request: web.Request) -> web.Response:
                WHERE r.rn<=2 ORDER BY r.rn""",
             mint,
         )
+        provider_ids = configured_provider_ids()
         feeds = await conn.fetch(
-            """SELECT connected,integrity_blocked,last_heartbeat_at
-               FROM collector_feeds WHERE enabled=TRUE"""
-        )
+            """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
+               FROM collector_feeds
+               WHERE enabled=TRUE AND provider_id=ANY($1::text[])
+               ORDER BY provider_id""",
+            list(provider_ids),
+        ) if provider_ids else []
         onchain = await conn.fetchrow(
             """WITH event_rows AS (
                  SELECT e.relation,e.actor_wallet,e.observed_at,
@@ -1204,6 +1209,9 @@ async def internal_market_context(request: web.Request) -> web.Response:
         and (now-row["last_heartbeat_at"]).total_seconds() <= 30
         for row in feeds
     )
+    feed_healthy = provider_pair_healthy(
+        feeds, provider_ids, now=now, max_age_seconds=30
+    )
     # Only quote-reconciled swap flow with two matching provider observations
     # is allowed to drive the supervisor's buyer/seller breadth measurements.
     latest_onchain_event = capital_flow["latest_valid_event_at"]
@@ -1314,7 +1322,7 @@ async def internal_market_context(request: web.Request) -> web.Response:
         "observed_at": _json_time(current["observed_at"]) if current else None,
         "snapshot_age_ms": age_ms,
         "market_data_fresh": age_ms is not None and age_ms <= 120000,
-        "feed_healthy": len(feeds) == 2 and fresh_feeds == 2,
+        "feed_healthy": feed_healthy,
         "price_usd": current["price_usd"] if current else None,
         "previous_price_usd": previous["price_usd"] if previous else None,
         "liquidity_usd": current["liquidity_usd"] if current else None,
