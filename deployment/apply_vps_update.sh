@@ -36,7 +36,7 @@ COMPOSE=(docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE")
 "${COMPOSE[@]}" config --quiet
 
 db_query() {
-  "${COMPOSE[@]}" exec -T postgres sh -lc \
+  "${COMPOSE[@]}" exec -T -i postgres sh -lc \
     'psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At' \
     <<<"SET statement_timeout='10s'; $1"
 }
@@ -130,7 +130,7 @@ if ! "${COMPOSE[@]}" exec -T postgres sh -lc \
   exit 1
 fi
 chmod 600 "$BACKUP_FILE"
-if [[ ! -s "$BACKUP_FILE" ]] || ! "${COMPOSE[@]}" exec -T postgres pg_restore --list < "$BACKUP_FILE" >/dev/null; then
+if [[ ! -s "$BACKUP_FILE" ]] || ! "${COMPOSE[@]}" exec -T -i postgres pg_restore --list < "$BACKUP_FILE" >/dev/null; then
   rm -f "$BACKUP_FILE"
   echo "ERROR: PostgreSQL backup is empty or unreadable; migrations were not started." >&2
   exit 1
