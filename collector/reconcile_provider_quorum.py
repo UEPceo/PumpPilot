@@ -46,6 +46,14 @@ def validate_reconciliation(
     return high_water_slot
 
 
+def validate_unresolved_alert_types(alert_types: list[str]) -> None:
+    """Never clear a manual integrity hold through automatic slot reconciliation."""
+    if not alert_types:
+        raise ValueError("unresolved_provider_integrity_alert_missing")
+    if any(alert_type != "provider_slot_regression" for alert_type in alert_types):
+        raise ValueError("manual_or_unknown_integrity_hold_requires_separate_review")
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--provider-id", required=True, help="Integrity-blocked provider to reconcile")
@@ -219,13 +227,16 @@ async def main() -> None:
                 )
                 if not blocked:
                     raise SystemExit("target_integrity_latch_already_cleared")
-                unresolved = await conn.fetchval(
-                    """SELECT count(*) FROM collector_integrity_alerts
-                       WHERE provider_id=$1 AND resolved_at IS NULL""",
+                unresolved_alerts = await conn.fetch(
+                    """SELECT alert_type FROM collector_integrity_alerts
+                       WHERE provider_id=$1 AND resolved_at IS NULL
+                       FOR UPDATE""",
                     target["provider_id"],
                 )
-                if int(unresolved or 0) < 1:
-                    raise SystemExit("unresolved_integrity_alert_missing")
+                try:
+                    validate_unresolved_alert_types([row["alert_type"] for row in unresolved_alerts])
+                except ValueError as exc:
+                    raise SystemExit(str(exc)) from exc
                 await conn.execute(
                     """UPDATE collector_provider_checkpoints SET
                        last_reconciled_slot=$2,updated_at=now() WHERE provider_id=$1""",
@@ -240,7 +251,8 @@ async def main() -> None:
                 await conn.execute(
                     """UPDATE collector_integrity_alerts SET resolved_at=now(),
                        evidence_reference=$2
-                       WHERE provider_id=$1 AND resolved_at IS NULL""",
+                       WHERE provider_id=$1 AND alert_type='provider_slot_regression'
+                         AND resolved_at IS NULL""",
                     target["provider_id"], evidence_reference,
                 )
         print(json.dumps({
