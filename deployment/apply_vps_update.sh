@@ -121,16 +121,18 @@ fi
 import json,sys
 from urllib.parse import urlsplit
 env=json.load(sys.stdin)["services"]["collector"]["environment"]
-hosts=[]
-for suffix in ("A","B","C"):
-    key=f"SOLANA_PROVIDER_{suffix}_HTTP"
-    parsed=urlsplit(str(env.get(key,"")))
-    if parsed.scheme != "https" or not parsed.hostname:
-        raise SystemExit("VPS_RPC_ENDPOINT_MUST_BE_HTTPS:" + key)
-    hosts.append(parsed.hostname.lower())
-if len(set(hosts)) != 3:
+https_hosts=[]
+wss_for suffix in ("A","B","C"):
+    for kind, scheme in (("HTTP","https"),("WS","wss")):
+        key=f"SOLANA_PROVIDER_{suffix}_{kind}"
+        parsed=urlsplit(str(env.get(key,"")))
+        if (parsed.scheme != scheme or not parsed.hostname or parsed.username
+                or parsed.password or parsed.query or parsed.fragment):
+            raise SystemExit("VPS_RPC_ENDPOINT_INVALID:" + key)
+        (https_hosts if kind == "HTTP" else wss_hosts).append(parsed.hostname.lower())
+if len(set(https_hosts)) != 3 or len(set(wss_hosts)) != 3:
     raise SystemExit("VPS_RPC_HOSTS_MUST_BE_THREE_WAY_INDEPENDENT")
-print("VPS RPC preflight: three independent HTTPS hosts")
+print("VPS RPC preflight: three independent HTTPS and WSS hosts")
 '
 
 # Check the actual Docker volume backing PostgreSQL as well as the checkout
