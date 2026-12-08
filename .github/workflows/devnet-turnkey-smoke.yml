@@ -13,6 +13,78 @@ permissions:
   contents: read
 
 jobs:
+  turnkey-devnet-readonly-preflight:
+    if: github.event_name == 'workflow_dispatch' && inputs.confirm_devnet_turnkey == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PUMPPILOT_EXECUTION_CLUSTER: "devnet"
+      PUMPPILOT_DEVNET_SIGNING_APPROVED: "false"
+      PUMPPILOT_DEVNET_PUMP_BROADCAST_APPROVED: "false"
+      PUMPPILOT_DEVNET_ORCA_BROADCAST_APPROVED: "false"
+      PUMPPILOT_DEVNET_ORCA_RUNNER_ENABLED: "false"
+      TURNKEY_API_PUBLIC_KEY: ${{ secrets.TURNKEY_API_PUBLIC_KEY }}
+      TURNKEY_API_PRIVATE_KEY: ${{ secrets.TURNKEY_API_PRIVATE_KEY }}
+      TURNKEY_PARENT_ORGANIZATION_ID: ${{ secrets.TURNKEY_PARENT_ORGANIZATION_ID }}
+      TURNKEY_SUB_ORGANIZATION_ID: ${{ secrets.TURNKEY_SUB_ORGANIZATION_ID }}
+      TURNKEY_PRIVATE_KEY_ID: ${{ secrets.TURNKEY_PRIVATE_KEY_ID }}
+      TURNKEY_SOLANA_PUBLIC_KEY: ${{ secrets.TURNKEY_SOLANA_PUBLIC_KEY }}
+      TURNKEY_DEVNET_PUMP_ACCOUNT_ID: ${{ secrets.TURNKEY_DEVNET_PUMP_ACCOUNT_ID }}
+      TURNKEY_API_BASE_URL: ${{ secrets.TURNKEY_API_BASE_URL || 'https://api.turnkey.com' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned collector dependencies
+        run: python -m pip install -r collector/requirements.txt
+      - name: Verify Turnkey sub-organization and Devnet wallet binding without signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in TURNKEY_API_PUBLIC_KEY TURNKEY_API_PRIVATE_KEY TURNKEY_PARENT_ORGANIZATION_ID TURNKEY_SUB_ORGANIZATION_ID TURNKEY_PRIVATE_KEY_ID TURNKEY_SOLANA_PUBLIC_KEY TURNKEY_DEVNET_PUMP_ACCOUNT_ID; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::Missing required Actions secret: $name"
+              exit 1
+            fi
+          done
+          python - <<'PY'
+          import asyncio
+          import json
+          import os
+          from collector.turnkey_signer import turnkey_connection_status
+
+          async def main():
+              result = await turnkey_connection_status(
+                  expected_account_id=os.environ["TURNKEY_DEVNET_PUMP_ACCOUNT_ID"],
+                  force_refresh=True,
+                  account_binding="devnet_pump_account_id",
+              )
+              expected = os.environ["TURNKEY_SOLANA_PUBLIC_KEY"].strip()
+              if result.get("status") != "connected" or result.get("available") is not True:
+                  raise SystemExit("turnkey_devnet_readonly_preflight_unavailable")
+              if result.get("wallet_public_key") != expected:
+                  raise SystemExit("turnkey_devnet_public_key_binding_mismatch")
+              if result.get("signing_enabled") is not False or result.get("live_execution_enabled") is not False:
+                  raise SystemExit("turnkey_devnet_readonly_preflight_signing_flag_violation")
+              print(json.dumps({
+                  "status": "turnkey_devnet_readonly_preflight_passed",
+                  "suborganization_distinct_from_parent": (
+                      os.environ["TURNKEY_SUB_ORGANIZATION_ID"] != os.environ["TURNKEY_PARENT_ORGANIZATION_ID"]
+                  ),
+                  "wallet_public_key_suffix": expected[-6:],
+                  "account_binding_verified": True,
+                  "signing_enabled": False,
+                  "live_execution_enabled": False,
+                  "transactions_signed": 0,
+                  "transactions_broadcast": 0,
+                  "dashboard_policies_verified": False,
+                  "non_root_service_user_verified": False,
+                  "manual_turnkey_console_check_required": True,
+              }, sort_keys=True))
+          asyncio.run(main())
+          PY
+
   turnkey-devnet-smoke:
     if: ${{ inputs.confirm_devnet_turnkey == true }}
     runs-on: ubuntu-latest

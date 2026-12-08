@@ -41,9 +41,11 @@ The signer preflight checks the Turnkey-derived public key against `TURNKEY_SOLA
 
 ## Signing remains disabled
 
-The policy templates explicitly deny signing and export. The signer also requires the separate Devnet approval flag and Devnet execution-cluster binding, and it returns signed payloads without broadcasting. The Devnet Turnkey smoke workflow, if manually authorized, signs and broadcasts one zero-value Memo transaction; do not run it while signing is meant to remain disabled. The Devnet Orca operation battery can broadcast test swaps and must also remain untriggered.
+The policy templates explicitly deny signing and export. The signer also requires the separate Devnet approval flag and Devnet execution-cluster binding, and it returns signed payloads without broadcasting.
 
-The unsigned `live-order-preflight` and read-only dual-RPC observation workflows are the permitted validation path while these controls remain disabled.
+For wallet identity validation without signing, dispatch `PumpPilot Turnkey Devnet signer-to-finality validation` with `confirm_devnet_turnkey=false` (the default). The read-only job checks the sub-organization binding and derived public key and must report `transactions_signed=0` and `transactions_broadcast=0`. Do not set the confirmation input to true while signing is meant to remain disabled: that separate job signs and broadcasts a zero-value Memo transaction. The Devnet Orca operation battery can broadcast test swaps and must also remain untriggered.
+
+The unsigned `live-order-preflight`, the read-only Turnkey preflight, and the bounded read-only dual-RPC observation workflow are the permitted validation paths while these controls remain disabled.
 
 ## Acceptance checklist
 
