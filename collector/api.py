@@ -856,13 +856,17 @@ async def wallet_funding_paths(request: web.Request) -> web.Response:
                  AND observed_at >= now()-($1::int * interval '1 second')
                  AND observed_at <= now()
                  AND EXISTS (
-                   SELECT 1 FROM collector_decoded_event_sources s
-                   WHERE s.signature=collector_wallet_funding_links.signature
-                     AND s.event_index=collector_wallet_funding_links.event_index
-                     AND s.program_id=collector_wallet_funding_links.program_id
-                     AND s.provider_id=ANY($2::text[])
-                   GROUP BY s.signature,s.event_index,s.program_id
-                   HAVING COUNT(DISTINCT s.provider_id)=2
+                   SELECT 1 FROM collector_transfer_observations t
+                   WHERE t.signature=collector_wallet_funding_links.signature
+                     AND t.event_index=collector_wallet_funding_links.event_index
+                     AND t.program_id=collector_wallet_funding_links.program_id
+                     AND t.provider_id=ANY($2::text[])
+                   GROUP BY t.signature,t.event_index,t.program_id
+                   HAVING COUNT(DISTINCT t.provider_id)=2
+                     AND COUNT(DISTINCT (
+                       t.source_wallet,t.destination_wallet,t.asset_mint,t.amount_raw,
+                       t.decimals,t.transfer_kind
+                     ))=1
                  )
                ORDER BY observed_at DESC LIMIT 5000""",
             max_age_seconds, list(provider_ids),
