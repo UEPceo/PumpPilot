@@ -2,7 +2,6 @@ package com.uepceo.pumppilot
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ApiEndpointValidatorTest {
@@ -14,6 +13,11 @@ class ApiEndpointValidatorTest {
     @Test
     fun preservesReverseProxyBasePath() {
         assertEquals("https://example.com/pumppilot", ApiEndpointValidator.normalize("https://example.com/pumppilot/"))
+    }
+
+    @Test
+    fun normalizesUppercaseHttpsScheme() {
+        assertEquals("https://api.example.com", ApiEndpointValidator.normalize("HTTPS://api.example.com"))
     }
 
     @Test
