@@ -98,28 +98,49 @@ def provider_reconnect_delay(
 
 
 def load_providers() -> list[Provider]:
+    """Load the three configured independent RPC vendors; outages are handled at quorum time."""
     providers = []
-    for suffix in ("A", "B"):
+    for suffix in ("A", "B", "C"):
         ws_url = os.getenv(f"SOLANA_PROVIDER_{suffix}_WS", "").strip()
         http_url = os.getenv(f"SOLANA_PROVIDER_{suffix}_HTTP", "").strip()
-        if not ws_url and not http_url:
-            continue
-        if not ws_url.startswith("wss://") or not http_url.startswith("https://"):
-            raise RuntimeError(f"Provider {suffix} must use WSS and HTTPS endpoints")
         provider_id = os.getenv(f"SOLANA_PROVIDER_{suffix}_ID", "").strip()
-        if not provider_id:
-            raise RuntimeError(f"Provider {suffix} ID is empty")
         bearer_token = os.getenv(f"SOLANA_PROVIDER_{suffix}_BEARER_TOKEN", "").strip()
+        if not any((ws_url, http_url, provider_id, bearer_token)):
+            raise RuntimeError(f"Provider {suffix} must be fully configured; all three providers are required")
+        if not ws_url or not http_url or not provider_id:
+            raise RuntimeError(f"Provider {suffix} requires ID, WSS and HTTPS endpoints")
+        ws = urlparse(ws_url)
+        http = urlparse(http_url)
+        if (ws.scheme != "wss" or not ws.hostname or ws.username or ws.password
+                or http.scheme != "https" or not http.hostname or http.username or http.password):
+            raise RuntimeError(f"Provider {suffix} must use credential-safe WSS and HTTPS URLs")
         providers.append(Provider(provider_id, ws_url, http_url, bearer_token))
-    if len(providers) != 2:
-        raise RuntimeError("Exactly two independently configured Solana providers are required")
-    ws_hosts = {urlparse(p.ws_url).hostname for p in providers}
-    http_hosts = {urlparse(p.http_url).hostname for p in providers}
-    if len(ws_hosts) != 2 or len(http_hosts) != 2:
-        raise RuntimeError("Provider A and B must use different WSS and HTTPS hostnames")
-    if providers[0].provider_id == providers[1].provider_id:
-        raise RuntimeError("Provider IDs must be unique")
+    if len({p.provider_id for p in providers}) != 3:
+        raise RuntimeError("All three provider IDs must be unique")
+    ws_hosts = {urlparse(p.ws_url).hostname.lower() for p in providers}
+    http_hosts = {urlparse(p.http_url).hostname.lower() for p in providers}
+    if len(ws_hosts) != 3 or len(http_hosts) != 3:
+        raise RuntimeError("All three providers must use different WSS and HTTPS hostnames")
     return providers
+
+
+def select_provider_quorum(items, key_fn, minimum: int = 2):
+    """Return the largest matching independent-source group or an empty list.
+
+    Ties never pass. This helper is deliberately based on evidence identity,
+    not provider liveness/slot heartbeats.
+    """
+    groups = {}
+    for item in items:
+        groups.setdefault(key_fn(item), []).append(item)
+    if not groups:
+        return []
+    winner = max(groups.values(), key=len)
+    if len(winner) < minimum:
+        return []
+    if sum(1 for group in groups.values() if len(group) == len(winner)) > 1:
+        return []
+    return winner
 
 
 async def register_provider(pool: asyncpg.Pool, provider: Provider) -> None:
@@ -710,7 +731,7 @@ async def fetch_transactions_from_providers(
                 results = await asyncio.gather(*(fetch(item) for item in ordered))
                 hydrated = [(item, transaction) for item, transaction in results
                             if transaction is not None]
-                if len(ordered) >= 2 and len(hydrated) == len(ordered):
+                if len(hydrated) >= 2:
                     cache_now = loop.time()
                     for key, (expiry, _) in list(_SIGNATURE_HYDRATION_CACHE.items()):
                         if expiry <= cache_now:
@@ -783,12 +804,11 @@ async def decode_and_persist(
     provider_transactions = await fetch_transactions_from_providers(
         session, provider, providers, signature,
     )
-    expected_sources = len(providers) if providers else 1
     status = "transaction_unavailable"
+    quorum_sources = []
     if provider_transactions:
         preferred_transaction = next(
-            (tx for source, tx in provider_transactions
-             if source.provider_id == provider.provider_id),
+            (tx for source, tx in provider_transactions if source.provider_id == provider.provider_id),
             None,
         )
         if preferred_transaction is not None:
@@ -800,49 +820,47 @@ async def decode_and_persist(
                     raw_id, json.dumps(preferred_transaction),
                 )
 
-        failure_states = [
-            (transaction.get("meta") or {}).get("err") is not None
-            for _, transaction in provider_transactions
+        # A provider response is eligible only when its transaction slot agrees
+        # with the websocket notification. Require two independent sources to
+        # agree on both slot and execution success/failure before decoding.
+        eligible_transactions = [
+            pair for pair in provider_transactions
+            if isinstance(pair[1].get("slot"), int) and pair[1].get("slot") == slot
         ]
-        slots_match = all(
-            not isinstance(transaction.get("slot"), int)
-            or transaction.get("slot") == slot
-            for _, transaction in provider_transactions
+        transaction_group = select_provider_quorum(
+            eligible_transactions,
+            lambda pair: ((pair[1].get("slot")),
+                          (pair[1].get("meta") or {}).get("err") is not None),
         )
-        if not slots_match or len(set(failure_states)) > 1:
+        if not transaction_group:
             status = "pending"
-            LOG.warning("provider_transaction_conflict signature=%s providers=%s slot_match=%s",
-                        signature[:10],
-                        ",".join(source.provider_id for source, _ in provider_transactions),
-                        slots_match)
-        elif all(failure_states) and len(provider_transactions) == expected_sources:
+            LOG.warning("provider_transaction_quorum_missing signature=%s responses=%s",
+                        signature[:10], len(provider_transactions))
+        elif (transaction_group[0][1].get("meta") or {}).get("err") is not None:
             status = "failed_transaction"
+            quorum_sources = [source.provider_id for source, _ in transaction_group]
         else:
             decoded_views = []
-            for source, transaction in provider_transactions:
-                if (transaction.get("meta") or {}).get("err") is not None:
-                    continue
+            for source, transaction in transaction_group:
                 observed_at = transaction_observed_at(transaction)
                 events = decode_transaction(transaction, registry)
                 decoded_views.append((source, transaction, observed_at, events))
 
-            fingerprints = {decoded_event_fingerprint(events) for _, _, _, events in decoded_views}
-            if len(fingerprints) > 1:
+            decoded_group = select_provider_quorum(
+                decoded_views, lambda view: decoded_event_fingerprint(view[3]),
+            )
+            if not decoded_group:
                 status = "pending"
-                LOG.warning("provider_decode_conflict signature=%s providers=%s",
-                            signature[:10],
-                            ",".join(source.provider_id for source, _, _, _ in decoded_views))
-            elif decoded_views:
-                # Persist provider-specific transfer observations only after the
-                # decoded instruction views agree. A lone provider is retained as
-                # single-source evidence and remains pending for bounded peer retry.
-                for source, transaction, observed_at, _ in decoded_views:
+                LOG.warning("provider_decode_quorum_missing signature=%s decoded_sources=%s",
+                            signature[:10], len(decoded_views))
+            else:
+                quorum_sources = [source.provider_id for source, _, _, _ in decoded_group]
+                # Persist only the matching 2-of-3 (or unanimous) source views.
+                for source, transaction, observed_at, _ in decoded_group:
                     await persist_transfer_observations(
-                        pool, source.provider_id, signature, slot,
-                        observed_at, received_at, transaction,
+                        pool, source.provider_id, signature, slot, observed_at, received_at, transaction,
                     )
-
-                for source, transaction, observed_at, events in decoded_views:
+                for source, transaction, observed_at, events in decoded_group:
                     swap_counts = {}
                     for decoded_event in events:
                         if decoded_event["relation"] in {"bought", "sold"}:
@@ -850,43 +868,28 @@ async def decode_and_persist(
                             swap_counts[key] = swap_counts.get(key, 0) + 1
                     for event in events:
                         inserted = await persist_decoded_event(
-                            pool, source.provider_id, signature, slot,
-                            observed_at, received_at, event, transaction,
-                            swap_counts.get((event["actor_wallet"], event["mint"]), 1),
+                            pool, source.provider_id, signature, slot, observed_at, received_at,
+                            event, transaction, swap_counts.get((event["actor_wallet"], event["mint"]), 1),
                         )
                         if inserted and event.get("relation") == "created":
                             try:
-                                authority_evidence = await observe_mint_with_quorum(
-                                    pool, session, list((providers or {source.provider_id: source}).values()),
-                                    event["mint"],
-                                )
-                                LOG.info(
-                                    "mint authority observation mint=%s status=%s providers=%s",
-                                    event["mint"][:10], authority_evidence.get("status"),
-                                    authority_evidence.get("provider_count", 0),
-                                )
-                                if authority_evidence.get("status") == "available":
-                                    holder_evidence = await observe_holder_sample_with_quorum(
-                                        pool, session,
-                                        list((providers or {source.provider_id: source}).values()),
-                                        event["mint"], authority_evidence["owner_program"],
-                                        authority_evidence["supply_raw"],
+                                configured = list((providers or {source.provider_id: source}).values())
+                                authority = await observe_mint_with_quorum(pool, session, configured, event["mint"])
+                                LOG.info("mint authority observation mint=%s status=%s providers=%s",
+                                         event["mint"][:10], authority.get("status"),
+                                         authority.get("provider_count", 0))
+                                if authority.get("status") == "available":
+                                    holders = await observe_holder_sample_with_quorum(
+                                        pool, session, configured, event["mint"],
+                                        authority["owner_program"], authority["supply_raw"],
                                     )
-                                    LOG.info(
-                                        "holder sample mint=%s status=%s providers=%s",
-                                        event["mint"][:10], holder_evidence.get("status"),
-                                        holder_evidence.get("provider_count", 0),
-                                    )
-                            except Exception as authority_error:
-                                LOG.warning(
-                                    "mint authority observation incomplete mint=%s error_type=%s",
-                                    event["mint"][:10], type(authority_error).__name__,
-                                )
-                status = (
-                    "decoded" if events else "no_matching_instruction"
-                ) if len(provider_transactions) == expected_sources else "pending"
-            else:
-                status = "pending" if len(provider_transactions) < expected_sources else "failed_transaction"
+                                    LOG.info("holder sample mint=%s status=%s providers=%s",
+                                             event["mint"][:10], holders.get("status"),
+                                             holders.get("provider_count", 0))
+                            except Exception as exc:
+                                LOG.warning("mint authority observation incomplete mint=%s error_type=%s",
+                                            event["mint"][:10], type(exc).__name__)
+                status = "decoded" if decoded_group[0][3] else "no_matching_instruction"
 
     async with pool.acquire() as conn:
         await conn.execute(
@@ -894,17 +897,8 @@ async def decode_and_persist(
                decoder_version=$3 WHERE id=$1""",
             raw_id, status, DECODER_VERSION,
         )
-        if len(provider_transactions) == expected_sources and status != "pending":
-            # A fully cross-checked hydration covers every watched program in this
-            # signature. Mark peer notification rows to avoid duplicate RPC work.
-            await conn.execute(
-                """UPDATE collector_raw_notifications
-                   SET decode_status=$2, decoder_version=$3,
-                       last_decode_attempt_at=now()
-                   WHERE signature=$1 AND id<>$4 AND slot=$5
-                     AND decode_status IN ('pending','transaction_unavailable')""",
-                signature, status, DECODER_VERSION, raw_id, slot,
-            )
+        # Deliberately do not mark dissenting/failed provider rows as decoded.
+        # Their independent retry remains available for diagnosis and recovery.
     LOG.debug("decode attempt completed provider=%s signature=%s status=%s attempt=%s",
               provider.provider_id, signature[:10], status, attempt_number)
 
