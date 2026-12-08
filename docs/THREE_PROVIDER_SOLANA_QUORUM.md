@@ -27,7 +27,7 @@ The accepted evidence is persisted against the matching provider IDs. A dissenti
 - Mint authority: at least two providers must agree on owner program, mint/freeze authorities, supply, decimals and initialized state; slot spread is bounded.
 - Holder sample: at least two providers must agree on the exact top-account/owner sample and supply; the result remains a top-20 sample, not a complete holder distribution.
 - Pump bonding curve: two providers must agree on the decoded curve state and slot window.
-- Pump fee/mint account reads and PumpSwap pool/vault reads: exact account bytes and owner must match on at least two of three providers within the configured slot window.
+- Pump fee/mint account reads and PumpSwap pool/vault reads: exact account bytes and owner must match on at least two of three providers within the configured slot window. A multi-account snapshot must use the same selected provider pair for every account and its epoch read; evidence from different pairs is never mixed.
 - Epoch reads: two providers must agree on the epoch.
 
 A successful quorum does not imply the evidence is executable, profitable, or sufficient for a strategy entry. Existing market freshness, quote, risk, learning, reconciliation and execution gates remain independent.
