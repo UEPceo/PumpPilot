@@ -1,4 +1,4 @@
-name: PumpPilot real-data dual RPC observation
+name: PumpPilot real-data three-provider observation
 
 on:
   # RPC observations are deliberately manual until the VPS collector is
@@ -15,12 +15,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: pumppilot-dual-rpc-observation
+  group: pumppilot-three-provider-observation
   cancel-in-progress: false
 
 jobs:
   observe:
-    name: Chainstack + PublicNode read-only observation
+    name: Chainstack + PublicNode + Alchemy read-only observation
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
