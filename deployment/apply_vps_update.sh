@@ -304,6 +304,11 @@ if [[ "$quote_constraint" != "t" ]]; then
   echo "ERROR: Jupiter unsigned transaction hash integrity constraint is missing." >&2
   exit 1
 fi
+live_control_mode="$(db_query "SELECT mode FROM live_execution_controls WHERE id=1;")"
+if [[ "$live_control_mode" != "disabled" ]]; then
+  echo "ERROR: durable LIVE execution control is not disabled; refusing VPS runtime restart." >&2
+  exit 1
+fi
 
 echo "Verifying the runtime remains PAPER-only and all Devnet signing/broadcast flags are false."
 "${COMPOSE[@]}" exec -T api python -c '
@@ -422,6 +427,7 @@ echo "=== VPS update verification ==="
 echo "Migrations 052–056: applied"
 echo "Retry fairness index: valid"
 echo "Jupiter unsigned transaction hash columns: present"
+echo "Durable LIVE execution control: $live_control_mode"
 echo "Configured PAPER account: $paper_account_state"
 echo "PAPER ledger: ${paper_ledger_counts:-unavailable}; fills=$paper_fill_count; closed outcomes=$paper_outcome_count"
 echo "Recent PAPER integrity history:"
