@@ -26,6 +26,18 @@ openssl rand -hex 32
 
 Set independent random values for `PUMPPILOT_JWT_SECRET` and `PUMPPILOT_INTERNAL_PAPER_SECRET`; set a long URL-safe database password, both independent RPC endpoint pairs, and an existing `PAPER_ACCOUNT_ID`. Do not reuse provider hosts. Do not put private keys, seed phrases or Turnkey API credentials in this file. For production, inject secrets from the VPS secret manager rather than storing them in the checkout.
 
+## Mainnet RPC integrity reconciliation
+
+If one mainnet RPC has an integrity latch from a historical slot regression, do not clear `integrity_blocked` manually. After deploying the current collector and confirming both configured providers are healthy, run:
+
+```bash
+docker compose --env-file deployment/.env -f deployment/docker-compose.yml exec -T collector python -m collector.reconcile_provider_quorum --provider-id solana-public
+```
+
+The command independently calls `getSlot(finalized)` on both configured HTTPS RPCs, requires distinct provider IDs and hostnames, fresh heartbeats, both provider checkpoints caught up to their high-water slots, and a maximum 32-slot gap. It only clears a target latch caused solely by `provider_slot_regression` inside a database transaction after every check passes. A `manual_integrity_hold` or unknown alert type is never auto-cleared and requires separate review. The integrity alert stores a SHA-256-linked evidence record with provider IDs, hostnames and verified slots. Any missing or inconsistent evidence exits without changing the latch.
+
+This validates provider slot integrity; the separate `real-data-dual-rpc-observation` workflow must still demonstrate matching decoded on-chain events from both sources before the feed is accepted as event quorum.
+
 ## Dedicated Turnkey Devnet wallet
 
 Follow [TURNKEY_SUBORGANIZATION.md](TURNKEY_SUBORGANIZATION.md) before configuring any signer credentials. The runtime requires a distinct parent/sub-organization pair and a non-root API-only service user in the sub-organization. The service user's API key pair must be created inside that sub-organization; the signer refuses to use the parent organization as its signing organization.
