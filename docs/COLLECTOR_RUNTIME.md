@@ -3,7 +3,7 @@
 ## Architecture
 The provider-neutral Rust `CollectorCore` remains the deterministic in-memory integrity primitive. PR #8 adds a separate long-running Python process in `collector/worker.py`. Android is not involved in ingestion.
 
-The worker requires exactly two independent providers, each with a WSS endpoint and HTTPS JSON-RPC endpoint. Provider IDs and WSS/HTTPS hostnames must be distinct. Optional bearer tokens are read from environment variables only. The worker subscribes to Pump and PumpSwap separately using one `logsSubscribe` mention per program, plus `slotSubscribe` for provider liveness. A slot notification is a heartbeat only; it is not proof of complete block coverage. A bounded decode queue applies backpressure instead of silently dropping notifications.
+The worker requires exactly three independently configured providers (A, B and C), each with a WSS endpoint and HTTPS JSON-RPC endpoint. Provider IDs and WSS/HTTPS hostnames must be distinct. Event decoding and downstream account evidence require a matching 2-of-3 quorum; one provider may be unavailable without stopping observation, but one source alone never authorizes corroborated evidence. Optional bearer tokens are read from environment variables only. The worker subscribes to Pump and PumpSwap separately using one `logsSubscribe` mention per program, plus `slotSubscribe` for provider liveness. A slot notification is a heartbeat only; it is not proof of complete block coverage. A bounded decode queue applies backpressure instead of silently dropping notifications.
 
 ## Raw-first processing
 For each logs notification:
