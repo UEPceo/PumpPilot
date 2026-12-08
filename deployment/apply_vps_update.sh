@@ -78,8 +78,8 @@ done
 
 db_query() {
   "${COMPOSE[@]}" exec -T postgres sh -lc \
-    'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At' \
-    <<<"$1"
+    'psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At' \
+    <<<"SET statement_timeout='10s'; $1"
 }
 
 missing_migrations="$(db_query "
