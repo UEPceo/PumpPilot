@@ -218,7 +218,7 @@ async def observe_holder_sample_with_quorum(pool, session, providers, mint: str,
         samples.append(result)
     groups = {}
     for item in samples:
-        key = (item["accounts"], item["supply_raw"], item["owner_program"])
+        key = (json.dumps(item["accounts"], sort_keys=True, separators=(",", ":")), item["supply_raw"], item["owner_program"])
         groups.setdefault(key, []).append(item)
     matching = max(groups.values(), key=len) if groups else []
     slot_spread = (max(x["slot"] for x in matching) - min(x["slot"] for x in matching)) if matching else None
