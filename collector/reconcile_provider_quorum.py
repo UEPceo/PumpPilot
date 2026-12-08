@@ -46,6 +46,35 @@ def validate_reconciliation(
     return high_water_slot
 
 
+def validate_three_provider_reconciliation(
+    *,
+    target: dict,
+    peers: list[dict],
+    max_slot_gap: int = 32,
+) -> int:
+    """Reconcile a blocked provider only when both other providers corroborate it."""
+    if len(peers) != 2:
+        raise ValueError("two_independent_reconciliation_peers_required")
+    for peer in peers:
+        validate_reconciliation(
+            target_provider_id=target["provider_id"],
+            target_host=target["host"],
+            target_slot=target["slot"],
+            target_last_observed_slot=target["last_observed_slot"],
+            peer_provider_id=peer["provider_id"],
+            peer_host=peer["host"],
+            peer_slot=peer["slot"],
+            high_water_slot=target["high_water_slot"],
+            peer_high_water_slot=peer["high_water_slot"],
+            peer_last_observed_slot=peer["last_observed_slot"],
+            peer_integrity_blocked=peer["integrity_blocked"],
+            max_slot_gap=max_slot_gap,
+        )
+    if abs(peers[0]["slot"] - peers[1]["slot"]) > max_slot_gap:
+        raise ValueError("independent_provider_pair_slot_gap_exceeded")
+    return target["high_water_slot"]
+
+
 def validate_unresolved_alert_types(alert_types: list[str]) -> None:
     """Never clear a manual integrity hold through automatic slot reconciliation."""
     if not alert_types:
@@ -102,7 +131,7 @@ async def main() -> None:
         raise SystemExit("DATABASE_URL is required")
 
     providers = []
-    for label in ("A", "B"):
+    for label in ("A", "B", "C"):
         provider_id = os.getenv(f"SOLANA_PROVIDER_{label}_ID", "").strip()
         endpoint = os.getenv(f"SOLANA_PROVIDER_{label}_HTTP", "").strip()
         if not provider_id or not endpoint:
@@ -112,43 +141,51 @@ async def main() -> None:
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
         providers.append({"provider_id": provider_id, "endpoint": endpoint, "host": host})
-    if providers[0]["provider_id"] == providers[1]["provider_id"]:
-        raise SystemExit("provider_ids_must_be_distinct")
-    if providers[0]["host"] == providers[1]["host"]:
-        raise SystemExit("provider_rpc_hosts_must_be_distinct")
+    if len({p["provider_id"] for p in providers}) != 3:
+        raise SystemExit("three_provider_ids_must_be_distinct")
+    if len({p["host"] for p in providers}) != 3:
+        raise SystemExit("three_provider_rpc_hosts_must_be_distinct")
 
     target = next((p for p in providers if p["provider_id"] == args.provider_id), None)
     if target is None:
-        raise SystemExit("target_provider_not_in_configured_independent_pair")
-    peer = next(p for p in providers if p["provider_id"] != args.provider_id)
+        raise SystemExit("target_provider_not_in_configured_three_provider_set")
+    peers = [p for p in providers if p["provider_id"] != args.provider_id]
 
     timeout = aiohttp.ClientTimeout(total=10)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        target_slot, peer_slot = await asyncio.gather(
-            finalized_slot(session, target["endpoint"]),
-            finalized_slot(session, peer["endpoint"]),
+        slots = await asyncio.gather(
+            *(finalized_slot(session, provider["endpoint"]) for provider in [target, *peers]),
+            return_exceptions=True,
         )
+    if any(isinstance(slot, Exception) for slot in slots):
+        raise SystemExit("one_or_more_finalized_slot_reads_failed")
+    target["slot"] = slots[0]
+    for peer, slot in zip(peers, slots[1:]):
+        peer["slot"] = slot
 
     pool = await asyncpg.create_pool(database_url, min_size=1, max_size=2, command_timeout=20)
     try:
+        provider_ids = [provider["provider_id"] for provider in [target, *peers]]
         async with pool.acquire() as conn:
             feeds = await conn.fetch(
                 """SELECT provider_id,enabled,connected,integrity_blocked,last_heartbeat_at
                    FROM collector_feeds WHERE provider_id=ANY($1::text[])""",
-                [target["provider_id"], peer["provider_id"]],
+                provider_ids,
             )
             feed_by_id = {row["provider_id"]: row for row in feeds}
-            if set(feed_by_id) != {target["provider_id"], peer["provider_id"]}:
+            if set(feed_by_id) != set(provider_ids):
                 raise SystemExit("configured_provider_feed_missing")
             target_feed = feed_by_id[target["provider_id"]]
-            peer_feed = feed_by_id[peer["provider_id"]]
             if not target_feed["enabled"] or not target_feed["connected"]:
                 raise SystemExit("target_provider_not_enabled_and_connected")
             if not target_feed["integrity_blocked"]:
                 raise SystemExit("target_provider_is_not_integrity_blocked")
-            if not peer_feed["enabled"] or not peer_feed["connected"] or peer_feed["integrity_blocked"]:
-                raise SystemExit("independent_provider_not_healthy")
+
             now = datetime.now(timezone.utc)
+            for peer in peers:
+                feed = feed_by_id[peer["provider_id"]]
+                if not feed["enabled"] or not feed["connected"] or feed["integrity_blocked"]:
+                    raise SystemExit(f"independent_provider_not_healthy:{peer['provider_id']}")
             for provider_id, feed in feed_by_id.items():
                 heartbeat = feed["last_heartbeat_at"]
                 if heartbeat is None or now - heartbeat > timedelta(seconds=args.max_heartbeat_age_seconds):
@@ -158,53 +195,49 @@ async def main() -> None:
                 """SELECT provider_id,latest_seen_slot,last_observed_slot
                    FROM collector_provider_checkpoints
                    WHERE provider_id=ANY($1::text[])""",
-                [target["provider_id"], peer["provider_id"]],
+                provider_ids,
             )
             checkpoint_by_id = {row["provider_id"]: row for row in checkpoints}
-            if set(checkpoint_by_id) != {target["provider_id"], peer["provider_id"]}:
+            if set(checkpoint_by_id) != set(provider_ids):
                 raise SystemExit("provider_checkpoint_missing")
             target_checkpoint = checkpoint_by_id[target["provider_id"]]
-            peer_checkpoint = checkpoint_by_id[peer["provider_id"]]
-            high_water = int(target_checkpoint["latest_seen_slot"])
-            peer_high_water = int(peer_checkpoint["latest_seen_slot"])
-            # Both RPCs must independently be at or beyond the blocked provider's
-            # high-water mark. The peer's own high-water is reported but is not used
-            # to force the slower provider to chase a moving tip.
-            verified_slot = validate_reconciliation(
-                target_provider_id=target["provider_id"],
-                target_host=target["host"],
-                target_slot=target_slot,
-                target_last_observed_slot=(
-                    int(target_checkpoint["last_observed_slot"])
-                    if target_checkpoint["last_observed_slot"] is not None else None
-                ),
-                peer_provider_id=peer["provider_id"],
-                peer_host=peer["host"],
-                peer_slot=peer_slot,
-                high_water_slot=high_water,
-                peer_high_water_slot=peer_high_water,
-                peer_last_observed_slot=(
-                    int(peer_checkpoint["last_observed_slot"])
-                    if peer_checkpoint["last_observed_slot"] is not None else None
-                ),
-                peer_integrity_blocked=bool(peer_feed["integrity_blocked"]),
-                max_slot_gap=args.max_slot_gap,
+            target["high_water_slot"] = int(target_checkpoint["latest_seen_slot"])
+            target["last_observed_slot"] = (
+                int(target_checkpoint["last_observed_slot"])
+                if target_checkpoint["last_observed_slot"] is not None else None
             )
+            for peer in peers:
+                checkpoint = checkpoint_by_id[peer["provider_id"]]
+                peer["high_water_slot"] = int(checkpoint["latest_seen_slot"])
+                peer["last_observed_slot"] = (
+                    int(checkpoint["last_observed_slot"])
+                    if checkpoint["last_observed_slot"] is not None else None
+                )
+                peer["integrity_blocked"] = bool(feed_by_id[peer["provider_id"]]["integrity_blocked"])
+
+            try:
+                verified_slot = validate_three_provider_reconciliation(
+                    target=target, peers=peers, max_slot_gap=args.max_slot_gap,
+                )
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
+
             evidence = {
-                "kind": "dual_rpc_finalized_slot_integrity_reconciliation",
-                "target_provider_id": target["provider_id"],
-                "target_rpc_host": target["host"],
-                "target_finalized_slot": target_slot,
-                "target_latest_seen_slot": high_water,
-                "target_last_observed_slot": target_checkpoint["last_observed_slot"],
-                "independent_provider_id": peer["provider_id"],
-                "independent_rpc_host": peer["host"],
-                "independent_finalized_slot": peer_slot,
-                "independent_latest_seen_slot": peer_high_water,
+                "kind": "three_rpc_2_of_3_finalized_slot_integrity_reconciliation",
+                "target_provider": {
+                    "provider_id": target["provider_id"], "rpc_host": target["host"],
+                    "finalized_slot": target["slot"], "latest_seen_slot": target["high_water_slot"],
+                    "last_observed_slot": target["last_observed_slot"],
+                },
+                "independent_providers": [{
+                    "provider_id": peer["provider_id"], "rpc_host": peer["host"],
+                    "finalized_slot": peer["slot"], "latest_seen_slot": peer["high_water_slot"],
+                    "last_observed_slot": peer["last_observed_slot"],
+                } for peer in peers],
                 "verified_slot": verified_slot,
-                "slot_gap": abs(target_slot - peer_slot),
-                "commitment": "finalized",
-                "verified_at": now.isoformat(),
+                "peer_slot_gap": abs(peers[0]["slot"] - peers[1]["slot"]),
+                "target_peer_slot_gaps": [abs(target["slot"] - peer["slot"]) for peer in peers],
+                "commitment": "finalized", "verified_at": now.isoformat(),
             }
             evidence_json = json.dumps(evidence, sort_keys=True, separators=(",", ":"), default=str)
             evidence_hash = hashlib.sha256(evidence_json.encode("utf-8")).hexdigest()
@@ -219,7 +252,7 @@ async def main() -> None:
                        WHERE provider_id=$1 FOR UPDATE""",
                     target["provider_id"],
                 )
-                if locked is None or int(locked["latest_seen_slot"]) != high_water:
+                if locked is None or int(locked["latest_seen_slot"]) != target["high_water_slot"]:
                     raise SystemExit("target_high_water_changed_during_verification")
                 current_slot = locked["last_observed_slot"]
                 if current_slot is None or int(current_slot) < verified_slot:
@@ -261,13 +294,12 @@ async def main() -> None:
         print(json.dumps({
             "status": "provider_integrity_reconciled",
             "target_provider_id": target["provider_id"],
-            "independent_provider_id": peer["provider_id"],
-            "target_finalized_slot": target_slot,
-            "independent_finalized_slot": peer_slot,
+            "independent_provider_ids": [peer["provider_id"] for peer in peers],
+            "target_finalized_slot": target["slot"],
+            "independent_finalized_slots": [peer["slot"] for peer in peers],
             "verified_slot": verified_slot,
-            "slot_gap": abs(target_slot - peer_slot),
-            "evidence_sha256": evidence_hash,
-            "signing_enabled": False,
+            "peer_slot_gap": abs(peers[0]["slot"] - peers[1]["slot"]),
+            "evidence_sha256": evidence_hash, "signing_enabled": False,
         }, sort_keys=True))
     finally:
         await pool.close()
