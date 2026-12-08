@@ -1379,6 +1379,7 @@ async def internal_wallet_capital_rotation(request: web.Request) -> web.Response
         raise web.HTTPBadRequest(text="window_seconds must be an integer")
     if window_seconds not in {300, 900, 3600, 21600, 86400}:
         raise web.HTTPBadRequest(text="window_seconds must be 300,900,3600,21600,86400")
+    provider_ids = configured_provider_ids()
     async with request.app[POOL_KEY].acquire() as conn:
         rows = await conn.fetch(
             """SELECT f.token_mint,f.quote_mint,f.quote_decimals,
@@ -1397,10 +1398,11 @@ async def internal_wallet_capital_rotation(request: web.Request) -> web.Response
                  AND (SELECT COUNT(DISTINCT s.provider_id)
                       FROM collector_decoded_event_sources s
                       WHERE s.signature=f.signature AND s.event_index=f.event_index
-                        AND s.program_id=f.program_id)=2
+                        AND s.program_id=f.program_id
+                        AND s.provider_id=ANY($3::text[]))=2
                GROUP BY f.token_mint,f.quote_mint,f.quote_decimals
                ORDER BY MAX(f.observed_at) DESC LIMIT 100""",
-            wallet, window_seconds,
+            wallet, window_seconds, list(provider_ids),
         )
     return web.json_response({
         "wallet": wallet,
@@ -1439,6 +1441,7 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
     if window_seconds not in {30, 60, 300, 900, 3600}:
         raise web.HTTPBadRequest(text="window_seconds must be 30,60,300,900,3600")
 
+    provider_ids = configured_provider_ids()
     async with request.app[POOL_KEY].acquire() as conn:
         rows = await conn.fetch(
             """WITH evidence AS (
@@ -1450,6 +1453,7 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
                    FROM collector_decoded_event_sources s
                    WHERE s.signature=f.signature AND s.event_index=f.event_index
                      AND s.program_id=f.program_id
+                     AND s.provider_id=ANY($3::text[])
                  ) src ON TRUE
                  WHERE f.token_mint=$1
                    AND f.observed_at >= now()-($2::int * interval '1 second')
@@ -1480,7 +1484,7 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
                FROM evidence
                GROUP BY quote_mint,quote_decimals
                ORDER BY COALESCE(SUM(quote_amount_raw),0) DESC""",
-            mint, window_seconds,
+            mint, window_seconds, list(provider_ids),
         )
         top_wallets = await conn.fetch(
             """SELECT f.actor_wallet,f.quote_mint,f.quote_decimals,
@@ -1495,10 +1499,11 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
                  AND (SELECT COUNT(DISTINCT s.provider_id)
                       FROM collector_decoded_event_sources s
                       WHERE s.signature=f.signature AND s.event_index=f.event_index
-                        AND s.program_id=f.program_id)=2
+                        AND s.program_id=f.program_id
+                        AND s.provider_id=ANY($3::text[]))=2
                GROUP BY f.actor_wallet,f.quote_mint,f.quote_decimals
                ORDER BY SUM(f.quote_amount_raw) DESC LIMIT 20""",
-            mint, window_seconds,
+            mint, window_seconds, list(provider_ids),
         )
     pairs = []
     for row in rows:
