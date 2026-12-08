@@ -127,6 +127,21 @@ fn safe_heartbeat_error(value: &str) -> String {
     if sanitized.is_empty() { "runtime_degraded".into() } else { sanitized }
 }
 
+/// Internal endpoint behind the periodic learning-calibration read
+/// (`GET /internal/v1/runtime/calibration`). The failure log line names it
+/// explicitly: the sanitized error class alone (`candidate_api_read_failure`)
+/// was previously misread as a learner-history (edge-history) refresh failure,
+/// which is a different call that never failed on the VPS.
+const LEARNING_CALIBRATION_ENDPOINT: &str = "/internal/v1/runtime/calibration";
+
+fn calibration_refresh_failure_log(error: &str) -> String {
+    format!(
+        "paper_runtime_learning_calibration_refresh_failed={};endpoint={}",
+        safe_heartbeat_error(error),
+        LEARNING_CALIBRATION_ENDPOINT,
+    )
+}
+
 
 // The collector envelope is retained as audit evidence, but its root-level
 // entry_authorization_supported flag is metadata, not a credential. The API's
@@ -1513,7 +1528,7 @@ fn run() -> Result<(), String> {
                 ready, remaining,
             );
         }
-        Err(error) => eprintln!("paper_runtime_learning_calibration_refresh_failed={}", safe_heartbeat_error(&error.to_string())),
+        Err(error) => eprintln!("{}", calibration_refresh_failure_log(&error.to_string())),
     }
     let mut last_calibration_refresh = Instant::now();
     println!(
@@ -1536,7 +1551,7 @@ fn run() -> Result<(), String> {
                         ready, remaining,
                     );
                 }
-                Err(error) => eprintln!("paper_runtime_learning_calibration_refresh_failed={}", safe_heartbeat_error(&error.to_string())),
+                Err(error) => eprintln!("{}", calibration_refresh_failure_log(&error.to_string())),
             }
             last_calibration_refresh = Instant::now();
         }
@@ -1819,6 +1834,14 @@ mod candidate_queue_json_tests {
         assert_eq!(
             super::safe_heartbeat_error("candidate_decision_persist:invalid strategy observation payload"),
             "candidate_observation_payload_invalid",
+        );
+    }
+
+    #[test]
+    fn calibration_refresh_failure_log_names_the_endpoint() {
+        assert_eq!(
+            super::calibration_refresh_failure_log("internal runtime read: Resource temporarily unavailable (os error 11)"),
+            "paper_runtime_learning_calibration_refresh_failed=candidate_api_read_failure;endpoint=/internal/v1/runtime/calibration",
         );
     }
 
