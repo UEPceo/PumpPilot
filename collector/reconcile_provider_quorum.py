@@ -93,7 +93,8 @@ def parse_args() -> argparse.Namespace:
 
 def endpoint_host(endpoint: str) -> str:
     parsed = urlsplit(endpoint)
-    if parsed.scheme != "https" or not parsed.hostname:
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username
+            or parsed.password or parsed.query or parsed.fragment):
         raise ValueError("provider_rpc_must_be_https")
     return parsed.hostname.lower()
 
