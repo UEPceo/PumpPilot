@@ -1,4 +1,4 @@
-"""Read-only, dual-RPC PumpSwap pool snapshot and fee-aware round-trip quotes.
+"""Read-only, three-RPC 2-of-3 PumpSwap pool snapshot and fee-aware round-trip quotes.
 
 Only canonical SOL-quoted PumpSwap pools are accepted here. Boost pools,
 non-SOL quote assets, unknown fee schedules and stale provider state fail
@@ -160,7 +160,7 @@ async def fetch_pumpswap_snapshot(
     rpc_c: str = "", bearer_c: str = "",
     pool_index: int = 0, max_slot_age: int = 4,
 ) -> PumpSwapSnapshot:
-    """Read pool, vaults, mint and fee accounts twice; require byte-identical state."""
+    """Read pool, vaults, mint and fee accounts across three providers; require matching 2-of-3 byte-identical state."""
     _validate_rpc_pair(rpc_a, rpc_b)
     pool_authority = derive_pump_pool_authority(mint)
     pool_address = derive_pumpswap_pool_address(
