@@ -312,6 +312,18 @@ fn json_f64(value: &JsonValue, key: &str) -> Option<f64> {
         .filter(|number| number.is_finite())
 }
 
+fn json_u8(value: &JsonValue, key: &str) -> Option<u8> {
+    u8::try_from(value.get(key)?.as_u64()?).ok()
+}
+
+/// Absent, null, or non-boolean slot continuity is a gap. Only an explicit false is continuous.
+fn json_slot_gap_detected(value: &JsonValue) -> bool {
+    match value.get("slot_gap_detected") {
+        Some(JsonValue::Bool(detected)) => *detected,
+        _ => true,
+    }
+}
+
 fn component_data<'a>(
     components: &'a JsonValue,
     name: &'static str,
@@ -505,21 +517,33 @@ pub fn decode_collector_strategy_input_json(
         }).transpose()?
     } else { None };
 
-    // Route quotes become a typed partial ExecutionReadiness record. A single
-    // Jupiter quote is not a two-provider quorum; missing size-specific exit depth,
-    // simulation and all-in costs remain None and are explicit blocking gates.
+    // Route quotes become a typed partial ExecutionReadiness record. Provider
+    // quorum, coverage and slot continuity are taken from the payload when
+    // present. A single Jupiter quote_provider is not a second provider, and
+    // absent quorum fields stay fail-closed. Missing size-specific exit depth
+    // and all-in costs remain None and are explicit blocking gates.
     let execution_readiness = component_data(components, "execution_readiness")?.map(|data| {
         let quote_age_ms = json_u64(data, "quote_age_ms");
-        let provider_count = data.get("quote_provider")
+        let quoted_provider_present = data.get("quote_provider")
             .and_then(|v| v.as_str())
-            .filter(|value| !value.trim().is_empty())
-            .map(|_| 1).unwrap_or(0);
+            .is_some_and(|value| !value.trim().is_empty());
+        let provider_count = match data.get("provider_count") {
+            None | Some(JsonValue::Null) => u8::from(quoted_provider_present),
+            Some(_) => json_u8(data, "provider_count").unwrap_or(0),
+        };
+        // An invalid mismatch count is treated as a disagreement, not as zero.
+        let mismatched_provider_count = match data.get("mismatched_provider_count") {
+            None | Some(JsonValue::Null) => 0,
+            Some(_) => json_u8(data, "mismatched_provider_count").unwrap_or(u8::MAX),
+        };
+        let provider_agreement_coverage_pct = json_f64(data, "provider_agreement_coverage_pct")
+            .filter(|coverage| (0.0..=100.0).contains(coverage));
         crate::strategy::ExecutionReadiness {
             provider_count,
-            matching_provider_count: 0,
-            mismatched_provider_count: 0,
-            provider_agreement_coverage_pct: None,
-            slot_gap_detected: true,
+            matching_provider_count: json_u8(data, "matching_provider_count").unwrap_or(0),
+            mismatched_provider_count,
+            provider_agreement_coverage_pct,
+            slot_gap_detected: json_slot_gap_detected(data),
             sell_quote_fresh: quote_age_ms.map(|age| age <= 3_000).unwrap_or(false),
             sell_quote_age_ms: quote_age_ms,
             sell_depth_to_position_ratio: json_f64(data, "sell_depth_to_position_ratio"),
@@ -879,6 +903,94 @@ mod tests {
         assert!(execution.sell_depth_to_position_ratio.is_none());
         assert!(execution.round_trip_cost_fraction.is_none());
         assert!(decoded.parts.account.is_none());
+        assert!(quorum_blocks(&execution), "absent quorum stays below the unchanged 2-provider, 100% coverage gate");
+    }
+
+    fn quorum_blocks(execution: &crate::strategy::ExecutionReadiness) -> bool {
+        execution.provider_count < 2
+            || execution.matching_provider_count < 2
+            || execution.mismatched_provider_count != 0
+            || execution.provider_agreement_coverage_pct != Some(100.0)
+            || execution.slot_gap_detected
+    }
+
+    fn decode_execution(execution_data: &str) -> crate::strategy::ExecutionReadiness {
+        let json = format!(r#"{{
+          "schema_version":1,
+          "mint":"11111111111111111111111111111111",
+          "generated_at_ms":10000,
+          "components":{{
+            "token_snapshot":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"token_snapshot","data":null}},
+            "onchain_graph":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"onchain_graph","data":null}},
+            "ohlcv_history":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"ohlcv_history","data":null}},
+            "launch_behaviour":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"launch_behaviour","data":null}},
+            "token_control_and_ownership_risk":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"token_control_and_ownership_risk","data":null}},
+            "execution_readiness":{{"status":"partial","source":"jupiter_swap_v2_order","observed_at_ms":9990,"field_path":"execution_readiness","data":{execution_data}}},
+            "account_risk_snapshot":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"account_risk_snapshot","data":null}}
+          }}
+        }}"#);
+        let manifested = with_valid_manifest(json.as_bytes());
+        decode_collector_strategy_input_json(manifested.as_bytes(), "11111111111111111111111111111111")
+            .unwrap().parts.execution.unwrap()
+    }
+
+    #[test]
+    fn json_decoder_propagates_real_provider_quorum_and_does_not_weaken_it() {
+        let quorum = decode_execution(r#"{
+            "quote_provider":"jupiter","quote_age_ms":2000,
+            "provider_count":2,"matching_provider_count":2,"mismatched_provider_count":0,
+            "provider_agreement_coverage_pct":"100","slot_gap_detected":false
+        }"#);
+        assert_eq!(quorum.provider_count, 2);
+        assert_eq!(quorum.matching_provider_count, 2);
+        assert_eq!(quorum.mismatched_provider_count, 0);
+        assert_eq!(quorum.provider_agreement_coverage_pct, Some(100.0));
+        assert!(!quorum.slot_gap_detected);
+        assert!(!quorum_blocks(&quorum));
+
+        let partial = decode_execution(r#"{
+            "quote_provider":"jupiter","quote_age_ms":2000,
+            "provider_count":2,"matching_provider_count":2,"mismatched_provider_count":0,
+            "provider_agreement_coverage_pct":99.9,"slot_gap_detected":false
+        }"#);
+        assert_eq!(partial.provider_agreement_coverage_pct, Some(99.9));
+        assert!(quorum_blocks(&partial), "99.9% coverage is propagated and still blocks");
+
+        let disagreement = decode_execution(r#"{
+            "quote_provider":"jupiter",
+            "provider_count":2,"matching_provider_count":2,"mismatched_provider_count":1,
+            "provider_agreement_coverage_pct":100,"slot_gap_detected":false
+        }"#);
+        assert_eq!(disagreement.mismatched_provider_count, 1);
+        assert!(quorum_blocks(&disagreement));
+
+        let gap = decode_execution(r#"{
+            "quote_provider":"jupiter",
+            "provider_count":2,"matching_provider_count":2,"mismatched_provider_count":0,
+            "provider_agreement_coverage_pct":100,"slot_gap_detected":true
+        }"#);
+        assert!(gap.slot_gap_detected);
+        assert!(quorum_blocks(&gap));
+
+        let single = decode_execution(r#"{
+            "quote_provider":"jupiter",
+            "provider_count":2,"matching_provider_count":1,"mismatched_provider_count":0,
+            "provider_agreement_coverage_pct":100,"slot_gap_detected":false
+        }"#);
+        assert_eq!(single.matching_provider_count, 1);
+        assert!(quorum_blocks(&single), "the two-provider requirement is unchanged");
+
+        let untyped_gap = decode_execution(r#"{"quote_provider":"jupiter","slot_gap_detected":"false"}"#);
+        assert!(untyped_gap.slot_gap_detected, "a non-boolean continuity flag stays fail-closed");
+        assert_eq!(untyped_gap.matching_provider_count, 0);
+        assert!(untyped_gap.provider_agreement_coverage_pct.is_none());
+        assert!(quorum_blocks(&untyped_gap));
+
+        let invalid_mismatch = decode_execution(
+            r#"{"provider_count":2,"matching_provider_count":2,"mismatched_provider_count":"many","provider_agreement_coverage_pct":100,"slot_gap_detected":false}"#,
+        );
+        assert_eq!(invalid_mismatch.mismatched_provider_count, u8::MAX);
+        assert!(quorum_blocks(&invalid_mismatch));
     }
 
     #[test]

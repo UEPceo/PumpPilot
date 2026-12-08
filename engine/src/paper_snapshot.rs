@@ -508,19 +508,99 @@ pub fn assess_jupiter_round_trip_quote(
     })
 }
 
+/// 50 bps adverse fill reserve on each leg. The quoted route already includes
+/// its own price impact, so this reserve is not a second impact charge.
+pub const PAPER_QUOTE_SLIPPAGE_RESERVE_BPS_PER_LEG: u16 = 50;
+
+/// All-in round-trip cost ceiling used by strategy entry. Tighter than the
+/// allocator's [`crate::portfolio_allocator::MAX_FEE_DRAG`] gross-PnL ceiling,
+/// and both must hold before a measured quote can authorize a PAPER model fill.
+const MAX_STRATEGY_ROUND_TRIP_COST_FRACTION: f64 = 0.20;
+
 /// Conservative PAPER-only model for a fresh indicative Jupiter quote pair.
+/// The buy-then-sell quote is a measured cost, not a required profit.
 /// This is a deterministic stress model, not an RPC transaction simulation or LIVE permission.
 #[derive(Clone, Debug, PartialEq)]
 pub struct JupiterPaperQuoteModelAssessment {
     pub route_return_pct: f64,
+    /// Route loss, explicit network fees and the two-leg slippage reserve,
+    /// as a fraction of the quoted buy notional. A positive instantaneous
+    /// route return is not credited as negative cost.
+    pub round_trip_cost_fraction: Option<f64>,
+    /// Observational quote return after fees and the slippage reserve.
+    /// A realistic round trip is negative here. Eligibility does not require it to be positive.
     pub stressed_net_return_pct: Option<f64>,
     pub slippage_reserve_bps_per_leg: u16,
     pub paper_model_eligible: bool,
     pub reasons: Vec<&'static str>,
 }
 
+fn paper_round_trip_cost_is_admissible(cost: f64) -> bool {
+    cost.is_finite()
+        && (0.0..=crate::portfolio_allocator::MAX_FEE_DRAG).contains(&cost)
+        && (0.0..=MAX_STRATEGY_ROUND_TRIP_COST_FRACTION).contains(&cost)
+}
+
+/// Expected gross edge must clear the measured round-trip cost plus the
+/// existing minimum-net-edge buffer. Missing, stale, or oversized costs fail closed.
+pub fn paper_round_trip_cost_admits_entry(
+    cost: f64,
+    expected_gross_edge_fraction: f64,
+    minimum_net_edge_fraction: f64,
+) -> bool {
+    paper_round_trip_cost_is_admissible(cost)
+        && crate::cost_model::net_edge_clears(
+            expected_gross_edge_fraction,
+            cost,
+            minimum_net_edge_fraction,
+        )
+}
+
+/// Measured all-in cost of one indicative round trip, as a fraction of `notional_lamports`.
+/// Fixed network fees are normalized by the notional actually modeled, so a smaller
+/// fill is a larger cost fraction. Returns None when the quote cannot be measured.
+pub fn jupiter_round_trip_cost_fraction(
+    quote: &JupiterRoundTripQuote,
+    notional_lamports: f64,
+) -> Option<f64> {
+    if !notional_lamports.is_finite() || notional_lamports <= 0.0
+        || quote.buy_input_raw == 0
+        || quote.sell_output_lamports == 0
+        || !quote.network_fees_complete {
+        return None;
+    }
+    let fees = [
+        quote.buy_signature_fee_lamports, quote.buy_priority_fee_lamports,
+        quote.buy_rent_fee_lamports, quote.sell_signature_fee_lamports,
+        quote.sell_priority_fee_lamports, quote.sell_rent_fee_lamports,
+    ];
+    if fees.iter().any(Option::is_none) { return None; }
+    let fee_lamports: u128 = fees.iter().map(|value| value.unwrap() as u128).sum();
+    let fee_fraction = fee_lamports as f64 / notional_lamports;
+    // Do not credit an instantaneous route gain. A real round trip is a cost.
+    let route_loss_fraction = (1.0 - quote.sell_output_lamports as f64 / quote.buy_input_raw as f64)
+        .max(0.0);
+    let slippage_fraction = (PAPER_QUOTE_SLIPPAGE_RESERVE_BPS_PER_LEG as f64) * 2.0 / 10_000.0;
+    let cost = route_loss_fraction + fee_fraction + slippage_fraction;
+    if cost.is_finite() && cost >= 0.0 { Some(cost) } else { None }
+}
+
+/// Missing quote, stale quote, unmeasured cost, cost above the existing ceilings,
+/// or non-positive expected net edge all return false.
+pub fn jupiter_round_trip_quote_model_eligible(
+    quote: Option<&JupiterRoundTripQuote>,
+    expected_gross_edge_fraction: Option<f64>,
+    minimum_net_edge_fraction: Option<f64>,
+) -> bool {
+    quote.and_then(|quote| assess_jupiter_round_trip_quote_model(
+        quote, expected_gross_edge_fraction, minimum_net_edge_fraction,
+    ).ok()).is_some_and(|model| model.paper_model_eligible)
+}
+
 pub fn assess_jupiter_round_trip_quote_model(
     quote: &JupiterRoundTripQuote,
+    expected_gross_edge_fraction: Option<f64>,
+    minimum_net_edge_fraction: Option<f64>,
 ) -> Result<JupiterPaperQuoteModelAssessment, String> {
     if quote.mint.len() < 32 || quote.mint.len() > 44
         || quote.quote_size_lamports == 0
@@ -566,23 +646,40 @@ pub fn assess_jupiter_round_trip_quote_model(
     // Jupiter's quoted outputs already include route price impact and route fees.
     // Charge explicit network fees once, then add a separate 50 bps adverse
     // fill reserve to each leg. Never subtract reported price impact a second time.
+    // The reserve is 1.0 percentage point in total (50 bps on each leg).
     let stressed_net_return_pct = if fees_complete {
         let fee_lamports: u128 = fees.iter().map(|value| value.unwrap() as u128).sum();
         let fee_drag = fee_lamports as f64 / quote.buy_input_raw as f64 * 100.0;
         Some(route_return_pct - fee_drag - 1.0)
     } else { None };
-    if stressed_net_return_pct.is_some_and(|value| value <= 0.0) {
-        reasons.push("stressed_net_edge_non_positive");
+    let round_trip_cost_fraction = jupiter_round_trip_cost_fraction(
+        quote, quote.buy_input_raw as f64,
+    );
+    match (round_trip_cost_fraction, expected_gross_edge_fraction, minimum_net_edge_fraction) {
+        (Some(cost), _, _) if !paper_round_trip_cost_is_admissible(cost) => {
+            reasons.push("round_trip_cost_exceeds_limit");
+        }
+        (None, _, _) => {
+            reasons.push("round_trip_cost_unmeasured");
+        }
+        (Some(_), None, _) | (Some(_), _, None) => {
+            reasons.push("expected_net_edge_missing");
+        }
+        (Some(cost), Some(gross), Some(buffer)) => {
+            if !crate::cost_model::net_edge_clears(gross, cost, buffer) {
+                reasons.push("expected_net_edge_not_positive");
+            }
+        }
     }
-    let paper_model_eligible = reasons.is_empty()
-        && stressed_net_return_pct.is_some_and(|value| value > 0.0);
+    let paper_model_eligible = reasons.is_empty();
     if !paper_model_eligible {
         reasons.push("conservative_quote_paper_model_gate_closed");
     }
     Ok(JupiterPaperQuoteModelAssessment {
         route_return_pct,
+        round_trip_cost_fraction,
         stressed_net_return_pct,
-        slippage_reserve_bps_per_leg: 50,
+        slippage_reserve_bps_per_leg: PAPER_QUOTE_SLIPPAGE_RESERVE_BPS_PER_LEG,
         paper_model_eligible,
         reasons,
     })
@@ -1204,17 +1301,16 @@ mod tests {
         assert!(parse_jupiter_position_exit_quote(&incomplete_fees).is_err());
     }
 
-    #[test]
-    fn conservative_quote_model_accepts_only_fresh_complete_indicative_round_trips() {
-        let mut quote = JupiterRoundTripQuote {
+    fn indicative_round_trip(sell_output_lamports: u64, age_ms: u64) -> JupiterRoundTripQuote {
+        JupiterRoundTripQuote {
             quote_id: 7,
             mint: "So11111111111111111111111111111111111111112".into(),
-            age_ms: 500,
+            age_ms,
             quote_size_lamports: 100_000_000,
             buy_input_raw: 100_000_000,
             buy_output_raw: 1_000_000_000,
             sell_input_raw: 1_000_000_000,
-            sell_output_lamports: 110_000_000,
+            sell_output_lamports,
             buy_router: "jupiter".into(),
             sell_router: "jupiter".into(),
             buy_price_impact_pct: 0.2,
@@ -1234,25 +1330,86 @@ mod tests {
             sell_signature_fee_lamports: Some(5_000),
             sell_priority_fee_lamports: Some(1_000),
             sell_rent_fee_lamports: Some(0),
-        };
-        let model = assess_jupiter_round_trip_quote_model(&quote).unwrap();
-        assert!(model.paper_model_eligible);
-        assert_eq!(model.slippage_reserve_bps_per_leg, 50);
-        assert!(model.stressed_net_return_pct.unwrap() > 0.0);
+        }
+    }
+
+    #[test]
+    fn conservative_quote_model_measures_cost_and_stays_fail_closed() {
+        // A synthetic +10% round trip is still only a fee-and-slippage cost.
+        // It does not authorize a PAPER model without an expected edge that clears that cost.
+        let mut quote = indicative_round_trip(110_000_000, 500);
+        let unpriced = assess_jupiter_round_trip_quote_model(&quote, None, None).unwrap();
+        assert!(!unpriced.paper_model_eligible);
+        assert!(unpriced.reasons.contains(&"expected_net_edge_missing"));
+        assert!(unpriced.round_trip_cost_fraction.unwrap() >= 0.01);
+        assert_eq!(unpriced.slippage_reserve_bps_per_leg, 50);
+        let covered = assess_jupiter_round_trip_quote_model(&quote, Some(0.08), Some(0.01)).unwrap();
+        assert!(covered.paper_model_eligible);
         // The same indicative quote remains ineligible for the strict transaction-simulation gate.
         assert!(!assess_jupiter_round_trip_quote(&quote).unwrap().paper_simulation_eligible);
 
         quote.age_ms = 3_001;
-        assert!(!assess_jupiter_round_trip_quote_model(&quote).unwrap().paper_model_eligible);
+        let stale = assess_jupiter_round_trip_quote_model(&quote, Some(0.08), Some(0.01)).unwrap();
+        assert!(!stale.paper_model_eligible);
+        assert!(stale.reasons.contains(&"quote_stale"));
         quote.age_ms = 500;
         quote.sell_priority_fee_lamports = None;
-        assert!(!assess_jupiter_round_trip_quote_model(&quote).unwrap().paper_model_eligible);
+        let missing_fees = assess_jupiter_round_trip_quote_model(&quote, Some(0.08), Some(0.01)).unwrap();
+        assert!(!missing_fees.paper_model_eligible);
+        assert!(missing_fees.reasons.contains(&"round_trip_cost_unmeasured"));
         quote.sell_priority_fee_lamports = Some(1_000);
         quote.transfer_fee_complete = false;
-        assert!(!assess_jupiter_round_trip_quote_model(&quote).unwrap().paper_model_eligible);
+        assert!(!assess_jupiter_round_trip_quote_model(&quote, Some(0.08), Some(0.01)).unwrap().paper_model_eligible);
         quote.transfer_fee_complete = true;
         quote.sell_output_lamports = 100_000_000;
-        assert!(!assess_jupiter_round_trip_quote_model(&quote).unwrap().paper_model_eligible);
+        let flat = assess_jupiter_round_trip_quote_model(&quote, Some(0.005), Some(0.005)).unwrap();
+        assert!(!flat.paper_model_eligible);
+        assert!(flat.reasons.contains(&"expected_net_edge_not_positive"));
+    }
+
+    #[test]
+    fn realistic_negative_round_trip_opens_only_when_expected_net_edge_clears_cost() {
+        // Sell returns 99% of the buy notional: an instant round trip is a loss, plus fees and 100 bps reserve.
+        let quote = indicative_round_trip(99_000_000, 400);
+        let model = assess_jupiter_round_trip_quote_model(&quote, Some(0.08), Some(0.01)).unwrap();
+        assert!(model.route_return_pct < 0.0);
+        assert!(model.stressed_net_return_pct.unwrap() < 0.0);
+        let cost = model.round_trip_cost_fraction.unwrap();
+        assert!(cost > 0.02 && cost < 0.03, "measured cost {cost} should be the loss plus fees and reserve");
+        assert!(model.paper_model_eligible, "positive expected edge must clear a realistic round-trip cost");
+        assert!(model.reasons.is_empty());
+
+        let thin = assess_jupiter_round_trip_quote_model(&quote, Some(0.02), Some(0.01)).unwrap();
+        assert!(!thin.paper_model_eligible);
+        assert!(thin.reasons.contains(&"expected_net_edge_not_positive"));
+
+        let missing_edge = assess_jupiter_round_trip_quote_model(&quote, None, Some(0.01)).unwrap();
+        assert!(!missing_edge.paper_model_eligible);
+        assert!(missing_edge.reasons.contains(&"expected_net_edge_missing"));
+        assert!(!jupiter_round_trip_quote_model_eligible(None, Some(0.08), Some(0.01)));
+
+        let mut stale = quote.clone();
+        stale.age_ms = 3_001;
+        let stale = assess_jupiter_round_trip_quote_model(&stale, Some(0.08), Some(0.01)).unwrap();
+        assert!(!stale.paper_model_eligible);
+        assert!(stale.reasons.contains(&"quote_stale"));
+
+        // 24% route loss plus the 1% reserve exceeds the 20% strategy cost ceiling
+        // even when the expected gross edge is large, and also sits under the 40% allocator ceiling.
+        let expensive = indicative_round_trip(76_000_000, 400);
+        let expensive = assess_jupiter_round_trip_quote_model(&expensive, Some(0.90), Some(0.01)).unwrap();
+        assert!(expensive.round_trip_cost_fraction.unwrap() > 0.20);
+        assert!(expensive.round_trip_cost_fraction.unwrap() < crate::portfolio_allocator::MAX_FEE_DRAG);
+        assert!(!expensive.paper_model_eligible);
+        assert!(expensive.reasons.contains(&"round_trip_cost_exceeds_limit"));
+
+        let beyond_allocator = indicative_round_trip(50_000_000, 400);
+        let beyond_allocator = assess_jupiter_round_trip_quote_model(
+            &beyond_allocator, Some(0.95), Some(0.01),
+        ).unwrap();
+        assert!(beyond_allocator.round_trip_cost_fraction.unwrap() > crate::portfolio_allocator::MAX_FEE_DRAG);
+        assert!(!beyond_allocator.paper_model_eligible);
+        assert!(beyond_allocator.reasons.contains(&"round_trip_cost_exceeds_limit"));
     }
 
     #[test]
