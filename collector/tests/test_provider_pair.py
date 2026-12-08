@@ -10,11 +10,11 @@ class ConfiguredProviderQuorumTests(unittest.TestCase):
 
     def feeds(self, now):
         return [
-            {"provider_id": "chainstack", "connected": True, "integrity_blocked": False,
+            {"provider_id": "chainstack", "enabled": True, "connected": True, "integrity_blocked": False,
              "last_heartbeat_at": now - timedelta(seconds=2)},
-            {"provider_id": "solana-public", "connected": True, "integrity_blocked": False,
+            {"provider_id": "solana-public", "enabled": True, "connected": True, "integrity_blocked": False,
              "last_heartbeat_at": now - timedelta(seconds=3)},
-            {"provider_id": "alchemy", "connected": True, "integrity_blocked": False,
+            {"provider_id": "alchemy", "enabled": True, "connected": True, "integrity_blocked": False,
              "last_heartbeat_at": now - timedelta(seconds=1)},
         ]
 
@@ -58,7 +58,7 @@ class ConfiguredProviderQuorumTests(unittest.TestCase):
         now = datetime.now(timezone.utc)
         feeds = self.feeds(now)[:2]
         self.assertFalse(provider_quorum_healthy(feeds, self.ids(), now=now))
-        feeds.append({"provider_id": "unconfigured", "connected": True,
+        feeds.append({"provider_id": "unconfigured", "enabled": True, "connected": True,
                       "integrity_blocked": False, "last_heartbeat_at": now})
         self.assertTrue(provider_quorum_healthy(feeds, self.ids(), now=now))
 
