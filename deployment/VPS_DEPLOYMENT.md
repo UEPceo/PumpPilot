@@ -26,6 +26,24 @@ openssl rand -hex 32
 
 Set independent random values for `PUMPPILOT_JWT_SECRET` and `PUMPPILOT_INTERNAL_PAPER_SECRET`; set a long URL-safe database password, both independent RPC endpoint pairs, and an existing `PAPER_ACCOUNT_ID`. Do not reuse provider hosts. Do not put private keys, seed phrases or Turnkey API credentials in this file. For production, inject secrets from the VPS secret manager rather than storing them in the checkout.
 
+## Configured RPC pair health
+
+Market context, capital-flow health and learning-calibration readiness are evaluated against exactly the two provider IDs configured by `SOLANA_PROVIDER_A_ID` and `SOLANA_PROVIDER_B_ID`. Historical provider rows such as a retired Helius feed remain in the database for audit, but cannot accidentally block or satisfy the active pair. Both configured feeds must be registered, enabled, connected, unblocked and have a fresh heartbeat. A missing, duplicate, stale or integrity-blocked provider keeps the gate closed.
+
+The VPS example uses `chainstack` and `solana-public` (PublicNode HTTPS/WSS endpoints). Keep these IDs consistent with the production collector configuration.
+
+## Mainnet RPC integrity reconciliation
+
+If one mainnet RPC has an integrity latch from a historical slot regression, do not clear `integrity_blocked` manually. After deploying the current collector and confirming both configured providers are healthy, run:
+
+```bash
+docker compose --env-file deployment/.env -f deployment/docker-compose.yml exec -T collector python -m collector.reconcile_provider_quorum --provider-id solana-public
+```
+
+The command independently calls `getSlot(finalized)` on both configured HTTPS RPCs, requires distinct provider IDs and hostnames, fresh heartbeats, both provider checkpoints caught up to their high-water slots, and a maximum 32-slot gap. It only clears a target latch caused solely by `provider_slot_regression` inside a database transaction after every check passes. A `manual_integrity_hold` or unknown alert type is never auto-cleared and requires separate review. The integrity alert stores a SHA-256-linked evidence record with provider IDs, hostnames and verified slots. Any missing or inconsistent evidence exits without changing the latch.
+
+This validates provider slot integrity; the separate `real-data-dual-rpc-observation` workflow must still demonstrate matching decoded on-chain events from both sources before the feed is accepted as event quorum.
+
 ## Dedicated Turnkey Devnet wallet
 
 Follow [TURNKEY_SUBORGANIZATION.md](TURNKEY_SUBORGANIZATION.md) before configuring any signer credentials. The runtime requires a distinct parent/sub-organization pair and a non-root API-only service user in the sub-organization. The service user's API key pair must be created inside that sub-organization; the signer refuses to use the parent organization as its signing organization.
@@ -33,12 +51,6 @@ Follow [TURNKEY_SUBORGANIZATION.md](TURNKEY_SUBORGANIZATION.md) before configuri
 Bind `TURNKEY_SOLANA_PUBLIC_KEY` and `TURNKEY_PRIVATE_KEY_ID` to the same Solana wallet created in the sub-organization. Bind `TURNKEY_DEVNET_PUMP_ACCOUNT_ID` to the dedicated PumpPilot Devnet account. Keep `TURNKEY_PAPER_ACCOUNT_ID` separate; it is not the Devnet signing account.
 
 Apply the deny-signing and deny-export policies from `deployment/turnkey/policies/` inside the sub-organization. Root quorum can bypass policy evaluation, so the runtime API user must not be a root user. Keep all Devnet signing and broadcast approval flags false. The manual Devnet signer and swap workflows can sign or broadcast transactions when explicitly confirmed; they are not unsigned preflight tests.
-
-## Configured RPC pair health
-
-Market context, capital-flow health and learning-calibration readiness are evaluated against exactly the two provider IDs configured by `SOLANA_PROVIDER_A_ID` and `SOLANA_PROVIDER_B_ID`. Historical provider rows such as a retired Helius feed remain in the database for audit, but cannot accidentally block or satisfy the active pair. Both configured feeds must be registered, enabled, connected, unblocked and have a fresh heartbeat. A missing, duplicate, stale or integrity-blocked provider keeps the gate closed.
-
-The VPS example uses `chainstack` and `solana-public` (PublicNode HTTPS/WSS endpoints). Keep these IDs consistent with the production collector configuration.
 
 ## Free RPC provider setup
 
@@ -89,11 +101,21 @@ not automatically rebroadcast; inspect the local execution journal and recover
 manually. Successful jobs are imported by the existing PAPER runtime, which
 reconciles the closed round trip before learner refresh.
 
-Important current limitation: the market candidate daemon still downgrades
-Jupiter quote-only evidence to `Watch` because it does not have a validated
-BUY/SELL simulation contract. Therefore this worker will normally remain idle
-until a separate, valid PAPER entry decision exists. It does not manufacture
-entry decisions and must not be used to bypass that gate.
+Important current boundary: the PAPER supervisor can create model-only research
+fills from fresh dual-provider market context and a fee/slippage-aware Jupiter
+round-trip quote. Those fills are accounting simulations, not transaction
+simulations and not executable signed orders. The opt-in localnet worker is a
+separate acceptance layer: it requires a fresh `EnterPaper` or
+`EnterPaperResearch` decision for the same mint plus an eligible PumpSwap pool,
+then executes only against the isolated local validator with an ephemeral
+localnet payer. It never converts quote-only PAPER evidence into a Mainnet order.
+
+For a bounded end-to-end check, run
+`bash deployment/run_p0_localnet_acceptance.sh` after the collector and PAPER
+runtime are healthy. It waits up to ten minutes for a qualifying decision and
+exits without a localnet trade if none appears. It pins the localnet BUY/SELL
+and restart-recovery checks to that exact decision ID; it does not manufacture
+a candidate or bypass strategy/risk gates.
 
 ## Devnet Orca runner (opt-in, disabled by default)
 
