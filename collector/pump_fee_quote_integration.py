@@ -98,7 +98,9 @@ def _mint_evidence_from_batch(address: str, pair):
     return owner, evidence
 
 
-async def fetch_bonding_curve_fee_schedule(session, *, curve_state: Any):
+async def fetch_bonding_curve_fee_schedule(
+    session, *, curve_state: Any, required_provider_ids: tuple[str, str] | None = None,
+):
     """Fetch Pump fee and mint evidence in one coherent three-RPC 2-of-3 account batch."""
     import os
     providers = [
@@ -114,6 +116,7 @@ async def fetch_bonding_curve_fee_schedule(session, *, curve_state: Any):
     account_pairs = await fetch_three_rpc_account_batch(
         session, addresses=[addresses["global"], addresses["fee_config"], addresses["mint"]],
         providers=providers, min_context_slot=curve_state.slot, max_slot_gap=2,
+        required_provider_ids=required_provider_ids,
     )
     global_ev = _dual_rpc_evidence_from_batch(
         "pump_global", addresses["global"], account_pairs[addresses["global"]],
@@ -128,7 +131,9 @@ async def fetch_bonding_curve_fee_schedule(session, *, curve_state: Any):
     )
     epoch = None
     if mint_owner == TOKEN_2022_PROGRAM_ID:
-        epoch = await fetch_three_rpc_epoch(session, providers=providers)
+        epoch = await fetch_three_rpc_epoch(
+            session, providers=providers, required_provider_ids=required_provider_ids,
+        )
     return build_bonding_curve_fee_schedule_for_state(
         curve_state=curve_state, global_evidence=global_ev,
         fee_config_evidence=config_ev, mint_owner=mint_owner,
