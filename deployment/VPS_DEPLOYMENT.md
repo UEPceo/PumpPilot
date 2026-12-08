@@ -36,13 +36,13 @@ The VPS example uses `chainstack` and `solana-public` (PublicNode HTTPS/WSS endp
 
 ## Mainnet RPC integrity reconciliation
 
-If one mainnet RPC has an integrity latch from a historical slot regression, do not clear `integrity_blocked` manually. After deploying the current collector and confirming both configured providers are healthy, run:
+If one mainnet RPC has an integrity latch from a historical slot regression, do not clear `integrity_blocked` manually. After deploying the current collector and confirming the target plus both independent peer providers are healthy, run:
 
 ```bash
 docker compose --env-file deployment/.env -f deployment/docker-compose.yml exec -T collector python -m collector.reconcile_provider_quorum --provider-id solana-public
 ```
 
-The command independently calls `getSlot(finalized)` on both configured HTTPS RPCs, requires distinct provider IDs and hostnames, fresh heartbeats, both provider checkpoints caught up to their high-water slots, and a maximum 32-slot gap. It only clears a target latch caused solely by `provider_slot_regression` inside a database transaction after every check passes. A `manual_integrity_hold` or unknown alert type is never auto-cleared and requires separate review. The integrity alert stores a SHA-256-linked evidence record with provider IDs, hostnames and verified slots. Any missing or inconsistent evidence exits without changing the latch.
+The command independently calls `getSlot(finalized)` on all three configured HTTPS RPCs, requires the target plus both other providers to have distinct IDs and hostnames, fresh heartbeats, checkpoints caught up to their high-water slots, and pairwise finalized-slot gaps within 32 slots. It refuses to reconcile if either independent peer is unavailable or integrity-blocked. It only clears a target latch caused solely by `provider_slot_regression` inside a database transaction after every check passes. A `manual_integrity_hold` or unknown alert type is never auto-cleared and requires separate review. The integrity alert stores a SHA-256-linked evidence record with provider IDs, hostnames and verified slots. Any missing or inconsistent evidence exits without changing the latch.
 
 This validates provider slot integrity; the separate `real-data-dual-rpc-observation` workflow must still demonstrate matching decoded on-chain events from both sources before the feed is accepted as event quorum.
 
