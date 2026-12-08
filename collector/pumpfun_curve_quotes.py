@@ -11,7 +11,7 @@ import base64
 import json
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 from decimal import Decimal, ROUND_CEILING
@@ -54,6 +54,7 @@ class CurveState:
     quote_mint: str | None
     created_at_slot: int | None = None
     tax_exempt_creator: str | None = None
+    provider_ids: tuple[str, str] = ()
 
 
 def derive_bonding_curve(mint: str) -> str:
@@ -306,10 +307,9 @@ async def fetch_quorum_curve(session: aiohttp.ClientSession, mint: str) -> Curve
         configs.append((provider_id, url, bearer))
     if len({item[0] for item in configs}) != 3 or len({urlparse(item[1]).hostname for item in configs}) != 3:
         raise RuntimeError("three_independent_solana_rpc_providers_required")
-    results = await asyncio.gather(
-        *(_rpc_curve(session, *config, mint) for config in configs),
-        return_exceptions=True,
-    )
+    async def read(config):
+        return config[0], await _rpc_curve(session, *config, mint)
+    results = await asyncio.gather(*(read(config) for config in configs), return_exceptions=True)
     candidates = [value for value in results if not isinstance(value, Exception)]
     def fingerprint(state):
         return (
@@ -319,14 +319,16 @@ async def fetch_quorum_curve(session: aiohttp.ClientSession, mint: str) -> Curve
             state.tax_exempt_creator,
         )
     groups = {}
-    for state in candidates:
-        groups.setdefault(fingerprint(state), []).append(state)
+    for provider_id, state in candidates:
+        groups.setdefault(fingerprint(state), []).append((provider_id, state))
     matching = max(groups.values(), key=len) if groups else []
     if len(matching) < 2:
         raise RuntimeError("pump_curve_provider_quorum_unavailable")
-    if max(item.slot for item in matching) - min(item.slot for item in matching) > 2:
+    if max(item[1].slot for item in matching) - min(item[1].slot for item in matching) > 2:
         raise RuntimeError("pump_curve_provider_slot_gap")
-    return min(matching, key=lambda item: item.slot)
+    selected = sorted(matching, key=lambda item: item[1].slot)[:2]
+    base = min((item[1] for item in selected), key=lambda item: item.slot)
+    return replace(base, provider_ids=(selected[0][0], selected[1][0]))
 
 
 async def persist_quote(pool: asyncpg.Pool, state: CurveState, quote_size_sol: Decimal,
@@ -496,7 +498,7 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                                 fee_error = None
                                 try:
                                     fee_evidence = await fetch_bonding_curve_fee_schedule(
-                                        session, curve_state=state,
+                                        session, curve_state=state, required_provider_ids=state.provider_ids,
                                     )
                                 except Exception as fee_exc:
                                     fee_error = _safe_fee_error_code(fee_exc)
