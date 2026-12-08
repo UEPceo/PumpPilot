@@ -2,7 +2,7 @@
 use pumppilot_engine::lab::run_suite;
 use pumppilot_engine::adaptive_lab::run_suite as run_adaptive_suite;
 use pumppilot_engine::strategy_lab::run_suite as run_strategy_suite;
-use pumppilot_engine::paper_execution::{run_lab_smoke, run_portfolio_lab_smoke};
+use pumppilot_engine::paper_execution::{run_lab_smoke, run_portfolio_lab_smoke, run_realistic_quote_paper_outcome_smoke};
 use std::env;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -21,8 +21,13 @@ fn main() -> ExitCode {
         let strategy = run_strategy_suite();
         let paper_execution_ok = run_lab_smoke();
         let portfolio_risk_ok = run_portfolio_lab_smoke();
-        let passed = report.passed + adaptive.passed + strategy.passed + usize::from(paper_execution_ok) + usize::from(portfolio_risk_ok);
-        let failed = report.failed + adaptive.failed + strategy.failed + usize::from(!paper_execution_ok) + usize::from(!portfolio_risk_ok);
+        let realistic_quote_ok = run_realistic_quote_paper_outcome_smoke();
+        let passed = report.passed + adaptive.passed + strategy.passed
+            + usize::from(paper_execution_ok) + usize::from(portfolio_risk_ok)
+            + usize::from(realistic_quote_ok);
+        let failed = report.failed + adaptive.failed + strategy.failed
+            + usize::from(!paper_execution_ok) + usize::from(!portfolio_risk_ok)
+            + usize::from(!realistic_quote_ok);
         total_passed += passed;
         total_failed += failed;
         println!("iteration={iteration}/{repeat} passed={passed} failed={failed} (rugpull={} adaptive={} strategy={})", report.passed, adaptive.passed, strategy.passed);
@@ -37,6 +42,11 @@ fn main() -> ExitCode {
         }
         println!("scenario=paper_execution_open_close_smoke result={}", if paper_execution_ok { "PASS" } else { "FAIL" });
         println!("scenario=portfolio_capital_and_concurrency result={}", if portfolio_risk_ok { "PASS" } else { "FAIL" });
+        println!(
+            "scenario=realistic_negative_round_trip_paper_outcome result={} closed_outcome_reached_edge_history_and_learner={}",
+            if realistic_quote_ok { "PASS" } else { "FAIL" },
+            realistic_quote_ok,
+        );
         for run in strategy.runs {
             println!(
                 "scenario={} result={} score={} stages={}/{} pattern={:?} paper_size_sol={} reasons={:?}",

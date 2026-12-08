@@ -2,14 +2,21 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 use crate::adaptive::{AdaptiveDecision, PositionAction};
-use crate::strategy::{EntryAction, OnchainGraphEvidence, StrategyDecision, StrategyInput};
+use crate::behavior::{LaunchBehaviour, TraderCohort};
+use crate::strategy::{
+    evaluate_entry, AccountRisk, EntryAction, ExecutionReadiness, OnchainGraphEvidence,
+    StrategyDecision, StrategyInput,
+};
 use crate::strategy_input_builder::{build_strategy_input, StrategyInputParts};
 use crate::edge_optimizer::{SetupKey, ClosedTradeOutcome};
 use crate::strategy_runtime::{apply_strategy_health_gate, AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
 use crate::indicator_intelligence::analyze as analyze_indicators;
 use crate::paper_ledger_client::PaperLedgerClient;
 use crate::paper_execution_evidence::ValidatedRoundTrip;
-use crate::paper_snapshot::OhlcvHistory;
+use crate::paper_snapshot::{
+    assess_jupiter_round_trip_quote_model, jupiter_round_trip_quote_model_eligible,
+    parse_edge_history_page, JupiterRoundTripQuote, OhlcvHistory,
+};
 use crate::market::Candle;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1168,6 +1175,224 @@ pub fn run_portfolio_lab_smoke() -> bool {
         && final_state.available_after_reserve_sol >= 0.0
 }
 
+fn realistic_negative_round_trip_quote() -> JupiterRoundTripQuote {
+    JupiterRoundTripQuote {
+        quote_id: 11,
+        mint: "So11111111111111111111111111111111111111112".into(),
+        age_ms: 400,
+        quote_size_lamports: 100_000_000,
+        buy_input_raw: 100_000_000,
+        buy_output_raw: 1_000_000_000,
+        sell_input_raw: 1_000_000_000,
+        sell_output_lamports: 99_000_000,
+        buy_router: "jupiter".into(),
+        sell_router: "jupiter".into(),
+        buy_price_impact_pct: 0.4,
+        sell_price_impact_pct: 0.5,
+        network_fees_complete: true,
+        transfer_fee_complete: true,
+        quote_only: true,
+        transaction_built: false,
+        simulated: false,
+        execution_ready: false,
+        indicative_only: true,
+        token_decimals: Some(9),
+        token_decimals_verified: true,
+        buy_signature_fee_lamports: Some(5_000),
+        buy_priority_fee_lamports: Some(1_000),
+        buy_rent_fee_lamports: Some(0),
+        sell_signature_fee_lamports: Some(5_000),
+        sell_priority_fee_lamports: Some(1_000),
+        sell_rent_fee_lamports: Some(0),
+    }
+}
+
+fn realistic_strategy_input(
+    round_trip_cost_fraction: f64,
+    expected_gross_edge_fraction: f64,
+    minimum_net_edge_fraction: f64,
+) -> Option<StrategyInput> {
+    use crate::rugpull::{MarketExitRisk, OwnershipRisk, RugpullSnapshot, TokenControlRisk};
+    let mut candles = Vec::with_capacity(35);
+    for index in 0..29 {
+        let price = 10.0 + index as f64 * 0.01;
+        candles.push(Candle {
+            open: price, high: price + 0.2, low: (price - 0.1).max(0.1),
+            close: price + 0.1, volume: 10.0,
+        });
+    }
+    candles.extend([
+        Candle { open: 10.0, high: 10.2, low: 9.9, close: 10.1, volume: 10.0 },
+        Candle { open: 10.1, high: 10.3, low: 10.0, close: 10.2, volume: 10.0 },
+        Candle { open: 10.2, high: 10.4, low: 10.1, close: 10.3, volume: 10.0 },
+        Candle { open: 10.3, high: 10.5, low: 10.2, close: 10.4, volume: 10.0 },
+        Candle { open: 10.4, high: 10.6, low: 10.3, close: 10.5, volume: 10.0 },
+        Candle { open: 10.5, high: 11.2, low: 10.4, close: 11.0, volume: 20.0 },
+    ]);
+    let input = StrategyInput {
+        onchain_graph: OnchainGraphEvidence {
+            edge_count: 4, connected_wallets: 3, event_count: 12,
+            evidence_count: 12, provider_confirmed_evidence_count: 12,
+            provider_agreement_coverage_pct: Some(100.0),
+            relation_types: 3, latest_event_age_ms: Some(250),
+        },
+        snapshot: crate::TokenSnapshot {
+            age_seconds: 90, liquidity_sol: Some(50.0), market_cap_sol: Some(500.0),
+            mint_authority_active: Some(false), freeze_authority_active: Some(false),
+            top10_holder_pct: Some(20.0), creator_rug_rate: Some(0.0),
+            buy_sell_ratio: Some(1.5), volume_5m_sol: Some(20.0),
+            volume_1h_sol: Some(100.0), source_lag_ms: 100,
+        },
+        behaviour: LaunchBehaviour {
+            age_seconds: 90, feed_gap_detected: false, creator_prior_launches_60m: Some(0),
+            creator_sold_within_60s: Some(false), creator_bundle_supply_pct: Some(2.0),
+            first_block_external_buyers: Some(3), sniper_wallets_first_3_blocks: Some(1),
+            organic_buyers_30s: Some(15), unique_buyers_5m: Some(40), top10_holder_pct: Some(20.0),
+            sell_depth_to_position_ratio: Some(3.0), wash_trade_suspected: Some(false), metadata_host: None,
+        },
+        rugpull: RugpullSnapshot {
+            observed_at_ms: 10_000,
+            controls: TokenControlRisk {
+                mint_authority_active: Some(false), freeze_authority_active: Some(false),
+                permanent_delegate: Some(false), transfer_hook_present: Some(false),
+                default_frozen: Some(false), non_transferable: Some(false),
+                transfer_fee_pct: Some(0.0), metadata_mutable: Some(false),
+            },
+            ownership: OwnershipRisk {
+                creator_sold_supply_pct_60s: Some(0.0), creator_sold_supply_pct_5m: Some(0.0),
+                related_wallet_supply_pct: Some(5.0), related_wallet_sold_supply_pct_5m: Some(0.0),
+                top1_holder_pct: Some(5.0), top5_holder_pct: Some(20.0), top10_holder_pct: Some(35.0),
+                creator_funding_cluster_detected: Some(false),
+            },
+            market: MarketExitRisk {
+                liquidity_now_quote: Some(100.0), liquidity_60s_ago_quote: Some(100.0),
+                price_drawdown_60s_pct: Some(2.0), organic_buyers_30s: Some(20),
+                wash_trading_suspected: Some(false), sell_quote_available: Some(true),
+                sell_quote_age_ms: Some(200), sell_price_impact_pct: Some(2.0),
+                sell_depth_to_position_ratio: Some(5.0), feed_gap_detected: false,
+            },
+        },
+        candles,
+        execution: ExecutionReadiness {
+            provider_count: 2, matching_provider_count: 2, mismatched_provider_count: 0,
+            provider_agreement_coverage_pct: Some(100.0), slot_gap_detected: false,
+            sell_quote_fresh: true, sell_quote_age_ms: Some(400),
+            sell_depth_to_position_ratio: Some(3.0),
+            round_trip_cost_fraction: Some(round_trip_cost_fraction),
+            expected_gross_edge_fraction: Some(expected_gross_edge_fraction),
+            minimum_net_edge_fraction: Some(minimum_net_edge_fraction),
+            estimated_entry_impact_pct: Some(0.4), estimated_exit_impact_pct: Some(0.5),
+        },
+        account: AccountRisk {
+            equity_sol: 10.0, risk_fraction: 0.005, stop_distance_fraction: 0.15,
+            max_position_sol: 0.25, current_exposure_sol: 0.0, max_exposure_sol: 1.0,
+            daily_loss_fraction: 0.0,
+        },
+        strategy_cohort: Some(TraderCohort::ConsistentlyProfitable),
+    };
+    let decision = evaluate_entry(&input);
+    if decision.action == EntryAction::EnterPaper && decision.estimated_position_sol > 0.0 {
+        Some(input)
+    } else {
+        None
+    }
+}
+
+/// Wiring regression: a realistic negative Jupiter round trip is a cost. When the
+/// expected gross edge clears that cost, a paper position can open, and the closed
+/// outcome is accepted by the reconciled `paper_edge_outcomes` projection and
+/// appended to learner history. This does not claim out-of-sample profitability.
+pub fn run_realistic_quote_paper_outcome_smoke() -> bool {
+    let quote = realistic_negative_round_trip_quote();
+    let gross = 0.08;
+    let buffer = 0.01;
+    if jupiter_round_trip_quote_model_eligible(None, Some(gross), Some(buffer)) {
+        return false;
+    }
+    let mut stale = quote.clone();
+    stale.age_ms = 3_001;
+    if jupiter_round_trip_quote_model_eligible(Some(&stale), Some(gross), Some(buffer)) {
+        return false;
+    }
+    let mut expensive = quote.clone();
+    expensive.sell_output_lamports = 76_000_000;
+    if jupiter_round_trip_quote_model_eligible(Some(&expensive), Some(0.90), Some(buffer)) {
+        return false;
+    }
+    if jupiter_round_trip_quote_model_eligible(Some(&quote), Some(0.02), Some(buffer)) {
+        return false;
+    }
+    let model = match assess_jupiter_round_trip_quote_model(&quote, Some(gross), Some(buffer)) {
+        Ok(model) if model.paper_model_eligible && model.route_return_pct < 0.0 => model,
+        _ => return false,
+    };
+    let cost = match model.round_trip_cost_fraction {
+        Some(cost) if cost > 0.0 => cost,
+        _ => return false,
+    };
+    let Some(input) = realistic_strategy_input(cost, gross, buffer) else { return false; };
+    let runtime = AdaptiveNetEdgeRuntime::default();
+    if runtime.learner.recorded_count() != 0 { return false; }
+    let key = SetupKey { regime: 1, setup: 7 };
+    let mut book = PaperBook::default();
+    let request = PaperOpenRequest {
+        idempotency_key: "realistic-quote-paper-entry".into(),
+        mint: "lab-realistic-mint".into(),
+        decision: StrategyDecision {
+            action: EntryAction::Watch, score: 0, estimated_position_sol: 0.0,
+            pattern: crate::market::Pattern::InsufficientData, reasons: vec![],
+            stages_passed: 0, stages_total: 7, research_mode: false,
+        },
+        entry_quote_price: 11.0,
+        quote_age_ms: quote.age_ms,
+        quote_fresh: true,
+        fill_fraction: 1.0,
+        fee_fraction: 0.001,
+        slippage_fraction: 0.005,
+    };
+    let fill = match book.open_adaptive(&runtime, &input, key, request) {
+        Ok(fill) if fill.filled_size_sol > 0.0 => fill,
+        _ => return false,
+    };
+    let still_open = book.position(&fill.position_id)
+        .is_some_and(|position| !position.closed && position.remaining_token_quantity > 0.0);
+    if !still_open { return false; }
+    let exit = PaperCloseRequest {
+        idempotency_key: "realistic-quote-paper-exit".into(),
+        position_id: fill.position_id.clone(),
+        exit_reason: None,
+        exit_quote_price: 11.4,
+        quote_age_ms: 200,
+        quote_fresh: true,
+        close_fraction: 1.0,
+        fee_fraction: 0.001,
+        slippage_fraction: 0.005,
+    };
+    if book.close(exit).is_err() { return false; }
+    let Some(position) = book.position(&fill.position_id) else { return false; };
+    if !position.closed { return false; }
+    let entry_notional = fill.filled_size_sol + fill.fee_sol;
+    if !(entry_notional.is_finite() && entry_notional > 0.0) { return false; }
+    let net_return = position.realized_net_pnl_sol / entry_notional;
+    if !net_return.is_finite() || !(-1.0..=10.0).contains(&net_return) { return false; }
+    if position.realized_net_pnl_sol.signum() != net_return.signum() { return false; }
+    let body = format!(
+        r#"{{"reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes","offset":0,"limit":1,"total":1,"has_more":false,"outcomes":[{{"position_id":"{}","regime":{},"setup":{},"net_return_fraction":{},"closed_at_ms":1700000000000,"indicator_features":null}}]}}"#,
+        fill.position_id, key.regime, key.setup, net_return,
+    );
+    let Ok(page) = parse_edge_history_page(&body) else { return false; };
+    if page.total != 1 || page.has_more || page.outcomes.len() != 1 { return false; }
+    if page.outcomes[0].position_id != fill.position_id { return false; }
+    if page.outcomes[0].net_return_fraction.signum() != position.realized_net_pnl_sol.signum() {
+        return false;
+    }
+    let mut learning = AdaptiveNetEdgeRuntime::default();
+    if learning.record_reconciled_closed_trade(&book, page.outcomes[0].clone()).is_err() {
+        return false;
+    }
+    learning.learner.recorded_count() == 1
+}
+
 /// One deterministic open/partial-close smoke scenario used by the persistent lab daemon.
 pub fn run_lab_smoke() -> bool {
     let decision = StrategyDecision {
@@ -1200,6 +1425,11 @@ pub fn run_lab_smoke() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn realistic_negative_round_trip_reaches_edge_outcome_and_learner() {
+        assert!(run_realistic_quote_paper_outcome_smoke());
+    }
 
     #[test]
     fn p0_buy_commit_failpoint_is_localnet_origin_only() {
