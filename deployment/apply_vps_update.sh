@@ -232,11 +232,16 @@ if [[ -z "$paper_account_state" ]]; then
   exit 1
 fi
 paper_ledger_counts="$(db_query "
-SELECT 'open_positions=' || count(*) FILTER (WHERE NOT closed)::text
+SELECT 'open_positions=' || count(*) FILTER (WHERE status='open')::text
        || ' total_positions=' || count(*)::text
 FROM paper_positions WHERE account_id='$paper_account_id';
 ")"
-paper_fill_count="$(db_query "SELECT count(*) FROM paper_fills WHERE account_id='$paper_account_id';")"
+paper_fill_count="$(db_query "
+SELECT count(*)
+FROM paper_fills f
+JOIN paper_positions p USING(position_id)
+WHERE p.account_id='$paper_account_id';
+")"
 paper_outcome_count="$(db_query "SELECT count(*) FROM paper_edge_outcomes WHERE account_id='$paper_account_id';")"
 
 provider_status="$(db_query "
