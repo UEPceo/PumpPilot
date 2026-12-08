@@ -273,10 +273,10 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
                           e.relation,e.instruction_name
                )
                SELECT COUNT(*) AS observed_event_keys_5m,
-                      COUNT(*) FILTER (WHERE providers=2) AS dual_provider_event_keys_5m,
+                      COUNT(*) FILTER (WHERE providers>=2) AS dual_provider_event_keys_5m,
                       COUNT(*) FILTER (WHERE providers=1) AS single_provider_event_keys_5m,
                       CASE WHEN COUNT(*)=0 THEN NULL
-                           ELSE COUNT(*) FILTER (WHERE providers=2)*100.0/COUNT(*)
+                           ELSE COUNT(*) FILTER (WHERE providers>=2)*100.0/COUNT(*)
                       END AS agreement_coverage_pct
                FROM event_keys""",
             list(provider_ids),
