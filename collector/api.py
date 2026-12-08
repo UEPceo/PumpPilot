@@ -1961,6 +1961,7 @@ async def internal_paper_position_exit_quote(request: web.Request) -> web.Respon
     if token_amount_raw <= 0 or token_amount_raw > 2**128 - 1:
         raise web.HTTPBadRequest(text="positive_token_amount_raw_required")
 
+    provider_ids = configured_provider_ids()
     async with request.app[POOL_KEY].acquire() as conn:
         decimals = await conn.fetchrow(
             """SELECT COUNT(DISTINCT provider_id) AS provider_count,
@@ -1973,8 +1974,9 @@ async def internal_paper_position_exit_quote(request: web.Request) -> web.Respon
                       BOOL_AND(initialized) AS initialized
                FROM collector_mint_authority_observations
                WHERE mint=$1 AND observed_at<=now()
-                 AND observed_at>=now()-interval '45 seconds'""",
-            mint,
+                 AND observed_at>=now()-interval '45 seconds'
+                 AND provider_id=ANY($2::text[])""",
+            mint, list(provider_ids),
         )
     verified = bool(
         decimals is not None
@@ -2058,6 +2060,7 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
     if not 1_000_000 <= expected_size <= 5_000_000_000 or not 1 <= max_age <= 30:
         raise web.HTTPBadRequest(text="quote_size_must_be_0_001_to_5_sol_and_age_1_to_30_required")
 
+    provider_ids = configured_provider_ids()
     async with request.app[POOL_KEY].acquire() as conn:
         decimals = await conn.fetchrow(
             """SELECT COUNT(DISTINCT provider_id) AS provider_count,
