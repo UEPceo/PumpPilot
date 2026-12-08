@@ -30,14 +30,20 @@ async def apply_retry_index_concurrently(conn: asyncpg.Connection, sql: str) -> 
         """,
         RETRY_INDEX_NAME,
     )
-    if index_state is not None and not index_state["is_valid"]:
-        await conn.execute(
-            f"DROP INDEX CONCURRENTLY IF EXISTS {RETRY_INDEX_NAME}", timeout=0
-        )
 
-    # Disable asyncpg's per-command timeout only for this potentially
-    # multi-minute operation. PostgreSQL remains free to serve writes.
-    await conn.execute(sql, timeout=0)
+    # Keep a server-side safety limit while allowing this large concurrent
+    # index build more time than the ordinary 30-second migration budget.
+    await conn.execute("SET statement_timeout = '15min'")
+    try:
+        if index_state is not None and not index_state["is_valid"]:
+            await conn.execute(
+                f"DROP INDEX CONCURRENTLY IF EXISTS {RETRY_INDEX_NAME}"
+            )
+
+        await conn.execute(sql)
+    finally:
+        await conn.execute("SET statement_timeout = '30s'")
+
     is_valid = await conn.fetchval(
         """
         SELECT index_row.indisvalid
@@ -58,11 +64,15 @@ async def main() -> None:
     if not database_url:
         raise RuntimeError("DATABASE_URL is required")
     root = Path(__file__).with_name("migrations")
-    pool = await asyncpg.create_pool(database_url, min_size=1, max_size=2, command_timeout=30)
+    # PostgreSQL statement_timeout below bounds ordinary SQL. The asyncpg
+    # client timeout is disabled so the concurrent index can use its 15m
+    # server-side limit without being cut off at 30 seconds.
+    pool = await asyncpg.create_pool(database_url, min_size=1, max_size=2, command_timeout=None)
     try:
         async with pool.acquire() as conn:
             await conn.fetchval("SELECT pg_advisory_lock($1)", 731984205)
             try:
+                await conn.execute("SET statement_timeout = '30s'")
                 await conn.execute("""
                 CREATE TABLE IF NOT EXISTS schema_migrations (
                     version TEXT PRIMARY KEY,
