@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Mapping, Sequence
 
 
-def configured_provider_ids(environ: Mapping[str, str] | None = None) -> tuple[str, str] | tuple[()]:
+def configured_provider_ids(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
     env = os.environ if environ is None else environ
     provider_a = str(env.get("SOLANA_PROVIDER_A_ID", "")).strip()
     provider_b = str(env.get("SOLANA_PROVIDER_B_ID", "")).strip()
