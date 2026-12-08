@@ -72,7 +72,10 @@ services:
       interval: 10s
       timeout: 4s
       retries: 12
-      start_period: 15s
+      # The entrypoint applies migrations before the API listens. The first boot
+      # after a large index migration can take tens of minutes; a successful
+      # health response still marks the container healthy immediately.
+      start_period: 75m
     security_opt:
       - no-new-privileges:true
 
