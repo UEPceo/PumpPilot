@@ -52,7 +52,7 @@ BACKUP_FILE="$BACKUP_DIR/pumppilot-$(date -u +%Y%m%dT%H%M%SZ).dump"
 umask 077
 install -d -m 700 "$BACKUP_DIR"
 echo "Creating a PostgreSQL custom-format backup before migrations."
-if ! "${COMPOSE[@]}" exec -T postgres sh -lc \\
+if ! "${COMPOSE[@]}" exec -T postgres sh -lc \
   'pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > "$BACKUP_FILE"; then
   rm -f "$BACKUP_FILE"
   echo "ERROR: PostgreSQL backup failed; migrations were not started." >&2
