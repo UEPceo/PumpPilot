@@ -66,6 +66,24 @@ check_disk_headroom
 echo "Disk preflight passed for checkout, backup and PostgreSQL volume:"
 df -h "$ROOT" "$BACKUP_DIR" "$POSTGRES_DATA_PATH"
 
+# Reserve the full logical database size plus 5 GiB on the backup filesystem.
+# Custom-format dumps are compressed, but do not assume a compression ratio for
+# the large raw-notification history.
+DATABASE_SIZE_BYTES="$("\${COMPOSE[@]}" exec -T postgres sh -lc \
+  'psql -X -q -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT pg_database_size(current_database())"')"
+if [[ ! "$DATABASE_SIZE_BYTES" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: could not determine PostgreSQL database size; refusing backup." >&2
+  exit 1
+fi
+BACKUP_FREE_KB="$(df -Pk "$BACKUP_DIR" | awk 'NR==2 {print $4}')"
+REQUIRED_BACKUP_KB=$(( (DATABASE_SIZE_BYTES + 1023) / 1024 + minimum_kb ))
+if [[ -z "$BACKUP_FREE_KB" ]] || (( BACKUP_FREE_KB < REQUIRED_BACKUP_KB )); then
+  echo "ERROR: backup filesystem needs database size plus 5 GiB free before migration." >&2
+  echo "Database size: $(( (DATABASE_SIZE_BYTES + 1023) / 1024 / 1024 )) MiB"
+  df -h "$BACKUP_DIR"
+  exit 1
+fi
+
 # Take and verify a host-side backup before any schema change. Keep it outside
 # the checkout so it cannot dirty git status or be accidentally committed.
 BACKUP_FILE="$BACKUP_DIR/pumppilot-$(date -u +%Y%m%dT%H%M%SZ).dump"
