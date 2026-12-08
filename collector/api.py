@@ -1073,6 +1073,7 @@ async def internal_market_context(request: web.Request) -> web.Response:
                    FROM collector_decoded_event_sources s
                    WHERE s.signature=e.signature AND s.event_index=e.event_index
                      AND s.program_id=e.program_id
+                     AND s.provider_id=ANY($2::text[])
                  ) src ON TRUE
                  WHERE e.mint=$1 AND e.observed_at >= now()-interval '5 minutes'
                    AND e.observed_at <= now()
@@ -1102,7 +1103,7 @@ async def internal_market_context(request: web.Request) -> web.Response:
                       END AS provider_agreement_coverage_pct,
                       MAX(observed_at) AS latest_event_at
                FROM event_rows""",
-            mint,
+            mint, list(provider_ids),
         )
         capital_flow = await conn.fetchrow(
             """WITH evidence AS (
@@ -1113,6 +1114,7 @@ async def internal_market_context(request: web.Request) -> web.Response:
                    FROM collector_decoded_event_sources s
                    WHERE s.signature=f.signature AND s.event_index=f.event_index
                      AND s.program_id=f.program_id
+                     AND s.provider_id=ANY($2::text[])
                  ) src ON TRUE
                  WHERE f.token_mint=$1
                    AND f.observed_at >= now()-interval '5 minutes'
@@ -1177,7 +1179,7 @@ async def internal_market_context(request: web.Request) -> web.Response:
                       CASE WHEN p.buys+p.sells=0 THEN NULL
                            ELSE ((SELECT MAX(gross) FROM wallets)*100.0/(p.buys+p.sells))::text END AS top_wallet_share_pct
                FROM pair p"""
-            , mint,
+            , mint, list(provider_ids),
         )
     now = datetime.now(timezone.utc)
     current = rows[0] if rows else None
