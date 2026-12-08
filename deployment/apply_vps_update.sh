@@ -40,7 +40,12 @@ COMPOSE=(docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE")
 # and host-side backup destination; these can reside on different filesystems.
 BACKUP_DIR="/var/backups/pumppilot"
 umask 077
+if [[ -L "$BACKUP_DIR" ]]; then
+  echo "ERROR: backup directory must not be a symbolic link." >&2
+  exit 1
+fi
 install -d -m 700 "$BACKUP_DIR"
+chmod 700 "$BACKUP_DIR"
 POSTGRES_CONTAINER_ID="$("${COMPOSE[@]}" ps -q postgres)"
 if [[ -z "$POSTGRES_CONTAINER_ID" ]]; then
   echo "ERROR: could not identify the running PostgreSQL container." >&2
@@ -86,7 +91,7 @@ fi
 
 # Take and verify a host-side backup before any schema change. Keep it outside
 # the checkout so it cannot dirty git status or be accidentally committed.
-BACKUP_FILE="$BACKUP_DIR/pumppilot-$(date -u +%Y%m%dT%H%M%SZ).dump"
+BACKUP_FILE="$BACKUP_DIR/pumppilot-$(date -u +%Y%m%dT%H%M%SZ)-$.dump"
 echo "Creating a PostgreSQL custom-format backup before migrations."
 if ! "${COMPOSE[@]}" exec -T postgres sh -lc \
   'pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > "$BACKUP_FILE"; then
