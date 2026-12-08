@@ -738,6 +738,36 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result["feed_healthy"])
             self.assertEqual(result["provider_count"], 2)
             self.assertTrue(result["onchain_evidence_fresh"])
+
+            # A third, stale provider must not substitute for the configured pair.
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    """UPDATE collector_decoded_event_sources
+                       SET actor_wallet='mismatched-wallet'
+                       WHERE provider_id=$1 AND signature=ANY($2::text[])""",
+                    provider_b, [signature_buy, signature_sell],
+                )
+                await conn.execute(
+                    """INSERT INTO collector_decoded_event_sources(
+                         signature,slot,event_index,program_id,provider_id,instruction_name,
+                         relation,actor_wallet,mint,decoder_version,observed_at,received_at,account_map
+                       )
+                       SELECT signature,slot,event_index,program_id,$2,instruction_name,
+                              relation,actor_wallet,mint,decoder_version,observed_at,received_at,account_map
+                       FROM collector_decoded_event_sources
+                       WHERE provider_id=$1 AND signature=ANY($3::text[])""",
+                    provider_a, stale_provider, [signature_buy, signature_sell],
+                )
+            with patch.dict(os.environ, {
+                "SOLANA_PROVIDER_A_ID": provider_a,
+                "SOLANA_PROVIDER_B_ID": provider_b,
+            }):
+                response = await self.client.get(path, headers=self.signed_headers("GET", path))
+            self.assertEqual(response.status, 200)
+            mismatched = await response.json()
+            self.assertTrue(mismatched["feed_healthy"])
+            self.assertFalse(mismatched["onchain_evidence_fresh"])
+            self.assertLess(mismatched["provider_agreement_coverage_pct"], 100)
             self.assertEqual(result["onchain_event_count_5m"], 3)
             self.assertEqual(result["onchain_unique_buyers_30s"], 1)
             self.assertEqual(result["onchain_unique_sellers_30s"], 1)
