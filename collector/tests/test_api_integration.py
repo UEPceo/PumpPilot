@@ -321,6 +321,14 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         now = datetime.now(timezone.utc)
         signature = "C" * 64
         async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_decoded_events
+                   (signature,slot,event_index,program_id,instruction_name,relation,
+                    actor_wallet,mint,provider_id,observed_at,decoder_version,account_map)
+                   VALUES($1,101,0,$2,'buy','bought',$3,$4,'integration-provider',$5,
+                          'test-decoder','{}'::jsonb)""",
+                signature, PROGRAM, WALLET, MINT, now,
+            )
             for provider_id in ("integration-provider", "integration-provider-b"):
                 await conn.execute(
                     """INSERT INTO collector_feeds(provider_id,endpoint_label,enabled,connected,
@@ -339,7 +347,11 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                        ON CONFLICT(provider_id,signature,event_index,program_id) DO NOTHING""",
                     signature, PROGRAM, provider_id, WALLET, MINT, now,
                 )
-        response = await self.client.get("/v1/strategy/telemetry", headers=headers)
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": "integration-provider",
+            "SOLANA_PROVIDER_B_ID": "integration-provider-b",
+        }):
+            response = await self.client.get("/v1/strategy/telemetry", headers=headers)
         self.assertEqual(response.status, 200)
         result = await response.json()
         feed_by_id = {item["provider_id"]: item for item in result["feed_health"]}
@@ -411,11 +423,15 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         ("33333333333333333333333333333333" if signature == "9" * 64 else WALLET),
                         MINT, now,
                     )
-        response = await self.client.get(
-            "/v1/market/flow",
-            params={"mint": MINT, "window_minutes": "5"},
-            headers=headers,
-        )
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": "integration-provider",
+            "SOLANA_PROVIDER_B_ID": "integration-provider-b",
+        }):
+            response = await self.client.get(
+                "/v1/market/flow",
+                params={"mint": MINT, "window_minutes": "5"},
+                headers=headers,
+            )
         self.assertEqual(response.status, 200)
         result = await response.json()
         self.assertEqual(result["mint"], MINT)
@@ -661,71 +677,75 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(replay.status, 401)
 
-        cursor_response = await self.client.get("/v1/graph/cursor", headers=headers)
-        self.assertEqual(cursor_response.status, 200)
-        cursor = (await cursor_response.json())["stream_cursor"]
-        self.assertGreaterEqual(cursor, 1)
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": "integration-provider",
+            "SOLANA_PROVIDER_B_ID": "integration-provider-b",
+        }):
+            cursor_response = await self.client.get("/v1/graph/cursor", headers=headers)
+            self.assertEqual(cursor_response.status, 200)
+            cursor = (await cursor_response.json())["stream_cursor"]
+            self.assertGreaterEqual(cursor, 1)
 
-        graph_response = await self.client.get(
-            "/v1/graph/neighborhood?entity_id=" + WALLET, headers=headers
-        )
-        self.assertEqual(graph_response.status, 200)
-        graph = await graph_response.json()
-        self.assertEqual(graph["entity"], WALLET)
-        self.assertEqual(graph["stream_cursor"], cursor)
-        self.assertEqual(graph["edges"][0]["relation"], "bought")
-        self.assertTrue(any(
-            evidence["signature"] == SIGNATURE
-            for edge in graph["edges"] for evidence in edge["evidence"]
-        ))
-
-        graph_ws = await self.client.ws_connect(
-            "/v1/graph/stream?after_id=0", headers=headers
-        )
-        graph_event = None
-        for _ in range(10):
-            candidate = await graph_ws.receive_json(timeout=3)
-            if candidate.get("signature") == SIGNATURE:
-                graph_event = candidate
-                break
-        self.assertIsNotNone(graph_event)
-        self.assertEqual(graph_event["type"], "wallet.graph.edge")
-        self.assertEqual(graph_event["from"], WALLET)
-        self.assertGreater(graph_event["event_id"], 0)
-        self.assertEqual(graph_event["stream_cursor"], graph_event["event_id"])
-        self.assertEqual(graph_event["provider_agreement_count"], 1)
-        self.assertFalse(graph_event["provider_quorum"])
-        self.assertEqual(graph_event["evidence_status"], "single_provider_observation")
-        self.assertNotIn("confidence", graph_event)
-
-        # A second provider observation must arrive as a new cursor item and
-        # upgrade the same logical event to a two-provider quorum.
-        async with self.pool.acquire() as conn:
-            await conn.execute(
-                """INSERT INTO collector_feeds(provider_id,endpoint_label,enabled)
-                   VALUES('integration-provider-b','integration-test-b',TRUE)
-                   ON CONFLICT(provider_id) DO NOTHING"""
+            graph_response = await self.client.get(
+                "/v1/graph/neighborhood?entity_id=" + WALLET, headers=headers
             )
-            await conn.execute(
-                """INSERT INTO collector_decoded_event_sources
-                   (signature,slot,event_index,program_id,provider_id,instruction_name,
-                    relation,actor_wallet,mint,decoder_version,observed_at,account_map)
-                   VALUES($1,100,0,$2,'integration-provider-b','buy','bought',$3,$4,
-                          'integration-test-b',now(),'{}'::jsonb)
-                   ON CONFLICT(provider_id,signature,event_index,program_id) DO NOTHING""",
-                SIGNATURE, PROGRAM, WALLET, MINT,
+            self.assertEqual(graph_response.status, 200)
+            graph = await graph_response.json()
+            self.assertEqual(graph["entity"], WALLET)
+            self.assertEqual(graph["stream_cursor"], cursor)
+            self.assertEqual(graph["edges"][0]["relation"], "bought")
+            self.assertTrue(any(
+                evidence["signature"] == SIGNATURE
+                for edge in graph["edges"] for evidence in edge["evidence"]
+            ))
+
+            graph_ws = await self.client.ws_connect(
+                "/v1/graph/stream?after_id=0", headers=headers
             )
-        quorum_event = None
-        for _ in range(10):
-            candidate = await graph_ws.receive_json(timeout=3)
-            if candidate.get("signature") == SIGNATURE and candidate.get("provider_quorum"):
-                quorum_event = candidate
-                break
-        self.assertIsNotNone(quorum_event)
-        self.assertEqual(quorum_event["provider_agreement_count"], 2)
-        self.assertEqual(quorum_event["evidence_status"], "dual_provider_confirmed")
-        self.assertGreater(quorum_event["event_id"], graph_event["event_id"])
-        await graph_ws.close()
+            graph_event = None
+            for _ in range(10):
+                candidate = await graph_ws.receive_json(timeout=3)
+                if candidate.get("signature") == SIGNATURE:
+                    graph_event = candidate
+                    break
+            self.assertIsNotNone(graph_event)
+            self.assertEqual(graph_event["type"], "wallet.graph.edge")
+            self.assertEqual(graph_event["from"], WALLET)
+            self.assertGreater(graph_event["event_id"], 0)
+            self.assertEqual(graph_event["stream_cursor"], graph_event["event_id"])
+            self.assertEqual(graph_event["provider_agreement_count"], 1)
+            self.assertFalse(graph_event["provider_quorum"])
+            self.assertEqual(graph_event["evidence_status"], "single_provider_observation")
+            self.assertNotIn("confidence", graph_event)
+
+            # A second provider observation must arrive as a new cursor item and
+            # upgrade the same logical event to a two-provider quorum.
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    """INSERT INTO collector_feeds(provider_id,endpoint_label,enabled)
+                       VALUES('integration-provider-b','integration-test-b',TRUE)
+                       ON CONFLICT(provider_id) DO NOTHING"""
+                )
+                await conn.execute(
+                    """INSERT INTO collector_decoded_event_sources
+                       (signature,slot,event_index,program_id,provider_id,instruction_name,
+                        relation,actor_wallet,mint,decoder_version,observed_at,account_map)
+                       VALUES($1,100,0,$2,'integration-provider-b','buy','bought',$3,$4,
+                              'integration-test-b',now(),'{}'::jsonb)
+                       ON CONFLICT(provider_id,signature,event_index,program_id) DO NOTHING""",
+                    SIGNATURE, PROGRAM, WALLET, MINT,
+                )
+            quorum_event = None
+            for _ in range(10):
+                candidate = await graph_ws.receive_json(timeout=3)
+                if candidate.get("signature") == SIGNATURE and candidate.get("provider_quorum"):
+                    quorum_event = candidate
+                    break
+            self.assertIsNotNone(quorum_event)
+            self.assertEqual(quorum_event["provider_agreement_count"], 2)
+            self.assertEqual(quorum_event["evidence_status"], "dual_provider_confirmed")
+            self.assertGreater(quorum_event["event_id"], graph_event["event_id"])
+            await graph_ws.close()
         async with self.pool.acquire() as conn:
             await conn.execute(
                 "DELETE FROM collector_decoded_event_sources WHERE signature=$1 AND provider_id=$2",
