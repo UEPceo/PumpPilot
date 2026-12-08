@@ -32,6 +32,18 @@ def _unsigned_memo(wallet: Pubkey | None = None, payload: bytes = MEMO_PAYLOAD) 
 
 
 class TurnkeyPreflightTests(unittest.IsolatedAsyncioTestCase):
+    def test_suborganization_policy_templates_are_explicit_deny_rules(self):
+        import json
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[2]
+        signing = json.loads((root / "deployment/turnkey/policies/deny_all_signing.json").read_text())
+        exports = json.loads((root / "deployment/turnkey/policies/deny_all_exports.json").read_text())
+        self.assertEqual(signing["effect"], "EFFECT_DENY")
+        self.assertEqual(signing["condition"], "activity.action == 'SIGN'")
+        self.assertEqual(exports["effect"], "EFFECT_DENY")
+        self.assertEqual(exports["condition"], "activity.action == 'EXPORT'")
+
     async def asyncSetUp(self):
         reset_turnkey_status_cache_for_tests()
 
