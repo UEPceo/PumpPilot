@@ -80,14 +80,19 @@ async def check_database(database_url: str, expected_provider_ids: set[str]) -> 
         if missing:
             raise RuntimeError("database migrations missing: " + ", ".join(missing))
         feeds = await conn.fetch(
-            """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
-               FROM collector_feeds ORDER BY provider_id"""
+            """SELECT provider_id,enabled,connected,integrity_blocked,last_heartbeat_at
+               FROM collector_feeds
+               WHERE provider_id=ANY($1::text[]) ORDER BY provider_id""",
+            sorted(expected_provider_ids),
         )
         if len(feeds) != 2:
-            raise RuntimeError("database must contain exactly two registered providers")
+            raise RuntimeError("database is missing one or more configured provider registrations")
         registered = {row["provider_id"] for row in feeds}
         if registered != expected_provider_ids:
             raise RuntimeError("database provider IDs do not match configured provider IDs")
+        disabled = [row["provider_id"] for row in feeds if not row["enabled"]]
+        if disabled:
+            raise RuntimeError("configured provider is disabled: " + ", ".join(disabled))
         blocked = [row["provider_id"] for row in feeds if row["integrity_blocked"]]
         if blocked:
             raise RuntimeError("provider integrity latch is active: " + ", ".join(blocked))
