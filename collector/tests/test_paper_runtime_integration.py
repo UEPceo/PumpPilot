@@ -34,12 +34,15 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         self._old_provider_a = os.environ.get("SOLANA_PROVIDER_A_ID")
         self._old_provider_b = os.environ.get("SOLANA_PROVIDER_B_ID")
+        self._old_provider_c = os.environ.get("SOLANA_PROVIDER_C_ID")
         self.provider_a = f"runtime-a-{self.account_id.hex}"
         self.provider_b = f"runtime-b-{self.account_id.hex}"
+        self.provider_c = f"runtime-c-{self.account_id.hex}"
         os.environ["SOLANA_PROVIDER_A_ID"] = self.provider_a
         os.environ["SOLANA_PROVIDER_B_ID"] = self.provider_b
+        os.environ["SOLANA_PROVIDER_C_ID"] = self.provider_c
         async with self.pool.acquire() as conn:
-            for provider_id in (self.provider_a, self.provider_b):
+            for provider_id in (self.provider_a, self.provider_b, self.provider_c):
                 await conn.execute(
                     """INSERT INTO collector_feeds(
                          provider_id,endpoint_label,enabled,connected,integrity_blocked,last_heartbeat_at
@@ -163,7 +166,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await conn.execute("DELETE FROM token_launches WHERE mint=$1", self.calibration_mint)
             await conn.execute(
                 "DELETE FROM collector_decoded_event_sources WHERE provider_id=ANY($1::text[])",
-                [self.provider_a, self.provider_b],
+                [self.provider_a, self.provider_b, self.provider_c],
             )
             await conn.execute(
                 "DELETE FROM collector_feeds WHERE provider_id=ANY($1::text[])",
@@ -178,6 +181,10 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             os.environ.pop("SOLANA_PROVIDER_B_ID", None)
         else:
             os.environ["SOLANA_PROVIDER_B_ID"] = self._old_provider_b
+        if self._old_provider_c is None:
+            os.environ.pop("SOLANA_PROVIDER_C_ID", None)
+        else:
+            os.environ["SOLANA_PROVIDER_C_ID"] = self._old_provider_c
 
     def signed_headers(self, method, path, body=b"", nonce=None):
         timestamp = str(int(time.time()))
@@ -590,6 +597,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {
             "SOLANA_PROVIDER_A_ID": provider_a,
             "SOLANA_PROVIDER_B_ID": provider_b,
+                "SOLANA_PROVIDER_C_ID": provider_c,
         }):
             response = await self.client.get(request_path, headers=self.signed_headers("GET", path))
         self.assertEqual(response.status, 200)
@@ -601,7 +609,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         launch_behaviour = payload["components"]["launch_behaviour"]
         self.assertEqual(launch_behaviour["status"], "partial")
         self.assertFalse(launch_behaviour["data"]["feed_gap_detected"])
-        self.assertEqual(launch_behaviour["data"]["healthy_provider_count"], 2)
+        self.assertEqual(launch_behaviour["data"]["healthy_provider_count"], 3)
         self.assertEqual(launch_behaviour["data"]["organic_buyers_30s"], 0)
         self.assertEqual(launch_behaviour["data"]["unique_buyers_5m"], 0)
         self.assertIsNone(launch_behaviour["data"]["creator_sold_within_60s"])
@@ -871,7 +879,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result["feed_healthy"])
             self.assertTrue(result["onchain_evidence_fresh"])
 
-            # A third, stale provider must not substitute for the configured pair.
+            # An unconfigured stale source must not replace the required configured 2-of-3 event quorum.
             async with self.pool.acquire() as conn:
                 await conn.execute(
                     """UPDATE collector_decoded_event_sources
