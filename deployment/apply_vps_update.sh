@@ -31,26 +31,44 @@ if (( permissions & 077 )); then
   exit 1
 fi
 
-available_kb="$(df -Pk "$ROOT" | awk 'NR==2 {print $4}')"
 minimum_kb=$((5 * 1024 * 1024))
-if [[ -z "$available_kb" ]] || (( available_kb < minimum_kb )); then
-  echo "ERROR: at least 5 GiB free disk space is required before building the concurrent retry index." >&2
-  df -h "$ROOT"
-  exit 1
-fi
-echo "Disk preflight passed:"
-df -h "$ROOT"
-
 COMPOSE=(docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE")
 "${COMPOSE[@]}" config --quiet
 "${COMPOSE[@]}" exec -T postgres sh -lc 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"' >/dev/null
 
-# Take and verify a host-side backup before any schema change. Keep it outside
-# the checkout so it cannot dirty git status or be accidentally committed.
+# Check the actual Docker volume backing PostgreSQL as well as the checkout
+# and host-side backup destination; these can reside on different filesystems.
 BACKUP_DIR="/var/backups/pumppilot"
-BACKUP_FILE="$BACKUP_DIR/pumppilot-$(date -u +%Y%m%dT%H%M%SZ).dump"
 umask 077
 install -d -m 700 "$BACKUP_DIR"
+POSTGRES_CONTAINER_ID="$("${COMPOSE[@]}" ps -q postgres)"
+if [[ -z "$POSTGRES_CONTAINER_ID" ]]; then
+  echo "ERROR: could not identify the running PostgreSQL container." >&2
+  exit 1
+fi
+POSTGRES_DATA_PATH="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Source}}{{end}}{{end}}' "$POSTGRES_CONTAINER_ID")"
+if [[ -z "$POSTGRES_DATA_PATH" || ! -d "$POSTGRES_DATA_PATH" ]]; then
+  echo "ERROR: could not resolve the PostgreSQL data volume mount." >&2
+  exit 1
+fi
+check_disk_headroom() {
+  local path available_kb
+  for path in "$ROOT" "$BACKUP_DIR" "$POSTGRES_DATA_PATH"; do
+    available_kb="$(df -Pk "$path" | awk 'NR==2 {print $4}')"
+    if [[ -z "$available_kb" ]] || (( available_kb < minimum_kb )); then
+      echo "ERROR: at least 5 GiB free space is required on filesystem for $path." >&2
+      df -h "$path"
+      return 1
+    fi
+  done
+}
+check_disk_headroom
+echo "Disk preflight passed for checkout, backup and PostgreSQL volume:"
+df -h "$ROOT" "$BACKUP_DIR" "$POSTGRES_DATA_PATH"
+
+# Take and verify a host-side backup before any schema change. Keep it outside
+# the checkout so it cannot dirty git status or be accidentally committed.
+BACKUP_FILE="$BACKUP_DIR/pumppilot-$(date -u +%Y%m%dT%H%M%SZ).dump"
 echo "Creating a PostgreSQL custom-format backup before migrations."
 if ! "${COMPOSE[@]}" exec -T postgres sh -lc \
   'pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > "$BACKUP_FILE"; then
@@ -66,11 +84,9 @@ if [[ ! -s "$BACKUP_FILE" ]] || ! "${COMPOSE[@]}" exec -T postgres pg_restore --
 fi
 echo "Verified PostgreSQL backup: $BACKUP_FILE"
 
-# Backup creation can consume significant disk; recheck the migration headroom.
-available_kb="$(df -Pk "$ROOT" | awk 'NR==2 {print $4}')"
-if [[ -z "$available_kb" ]] || (( available_kb < minimum_kb )); then
-  echo "ERROR: less than 5 GiB remains after backup; migrations were not started." >&2
-  df -h "$ROOT"
+# Backup creation can consume significant disk; recheck all three filesystems.
+if ! check_disk_headroom; then
+  echo "ERROR: disk headroom fell below 5 GiB after backup; migrations were not started." >&2
   exit 1
 fi
 
