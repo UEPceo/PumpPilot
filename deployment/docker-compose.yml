@@ -92,6 +92,10 @@ services:
       SOLANA_PROVIDER_B_WS: ${SOLANA_PROVIDER_B_WS:?Set independent provider B WSS}
       SOLANA_PROVIDER_B_HTTP: ${SOLANA_PROVIDER_B_HTTP:?Set independent provider B HTTPS}
       SOLANA_PROVIDER_B_BEARER_TOKEN: ${SOLANA_PROVIDER_B_BEARER_TOKEN:-}
+      SOLANA_PROVIDER_C_ID: ${SOLANA_PROVIDER_C_ID:?Set stable SOLANA_PROVIDER_C_ID}
+      SOLANA_PROVIDER_C_WS: ${SOLANA_PROVIDER_C_WS:?Set independent provider C WSS}
+      SOLANA_PROVIDER_C_HTTP: ${SOLANA_PROVIDER_C_HTTP:?Set independent provider C HTTPS}
+      SOLANA_PROVIDER_C_BEARER_TOKEN: ${SOLANA_PROVIDER_C_BEARER_TOKEN:-}
       # Public Turnkey address only; no signer credentials are exposed to the collector.
       PUMPPILOT_PAPER_TAKER_PUBKEY: ${TURNKEY_SOLANA_PUBLIC_KEY:-}
       COLLECTOR_COMMITMENT: confirmed
