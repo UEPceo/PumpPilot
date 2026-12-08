@@ -1336,16 +1336,21 @@ async def internal_market_context(request: web.Request) -> web.Response:
                            ELSE (100.0*COUNT(*) FILTER (WHERE provider_count=2)/COUNT(*)) END
                         AS provider_agreement_coverage_pct
                FROM (
-                 SELECT e.id,COUNT(DISTINCT s.provider_id) AS provider_count
+                 SELECT e.id,
+                        CASE WHEN EXISTS (
+                          SELECT 1
+                          FROM collector_decoded_events de
+                          JOIN collector_decoded_event_sources s
+                            ON s.signature=de.signature AND s.event_index=de.event_index
+                           AND s.program_id=de.program_id AND s.provider_id=ANY($2::text[])
+                           AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
+                           AND s.relation=de.relation AND s.instruction_name=de.instruction_name
+                          WHERE de.signature=e.signature AND de.event_index=e.event_index
+                          GROUP BY de.program_id
+                          HAVING COUNT(DISTINCT s.provider_id)=2
+                        ) THEN 2 ELSE 0 END AS provider_count
                  FROM wallet_graph_evidence e
                  JOIN wallet_graph_edges g ON g.id=e.edge_id
-                 JOIN collector_decoded_events de
-                   ON de.signature=e.signature AND de.event_index=e.event_index
-                 LEFT JOIN collector_decoded_event_sources s
-                   ON s.signature=de.signature AND s.event_index=de.event_index
-                  AND s.program_id=de.program_id AND s.provider_id=ANY($2::text[])
-                  AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
-                  AND s.relation=de.relation AND s.instruction_name=de.instruction_name
                  WHERE g.from_entity_id=$1 OR g.to_entity_id=$1
                  GROUP BY e.id
                ) evidence""", mint, list(provider_ids)
@@ -2752,16 +2757,21 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                              ELSE COUNT(*) FILTER (WHERE provider_count=2)*100.0/COUNT(*) END
                           AS provider_agreement_coverage_pct
                  FROM (
-                   SELECT e.id,COUNT(DISTINCT s.provider_id) AS provider_count
+                   SELECT e.id,
+                          CASE WHEN EXISTS (
+                            SELECT 1
+                            FROM collector_decoded_events de
+                            JOIN collector_decoded_event_sources s
+                              ON s.signature=de.signature AND s.event_index=de.event_index
+                             AND s.program_id=de.program_id AND s.provider_id=ANY($2::text[])
+                             AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
+                             AND s.relation=de.relation AND s.instruction_name=de.instruction_name
+                            WHERE de.signature=e.signature AND de.event_index=e.event_index
+                            GROUP BY de.program_id
+                            HAVING COUNT(DISTINCT s.provider_id)=2
+                          ) THEN 2 ELSE 0 END AS provider_count
                    FROM wallet_graph_evidence e
                    JOIN wallet_graph_edges ge ON ge.id=e.edge_id
-                   JOIN collector_decoded_events de
-                     ON de.signature=e.signature AND de.event_index=e.event_index
-                   LEFT JOIN collector_decoded_event_sources s
-                     ON s.signature=de.signature AND s.event_index=de.event_index
-                    AND s.program_id=de.program_id AND s.provider_id=ANY($2::text[])
-                    AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
-                    AND s.relation=de.relation AND s.instruction_name=de.instruction_name
                    WHERE ge.from_entity_id=$1 OR ge.to_entity_id=$1
                    GROUP BY e.id
                  ) verified
