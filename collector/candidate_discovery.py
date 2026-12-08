@@ -11,6 +11,7 @@ import logging
 from decimal import Decimal, InvalidOperation
 
 from collector.balance_deltas import QUOTE_MINTS
+from collector.provider_pair import configured_provider_ids
 
 LOG = logging.getLogger("pumppilot.candidate_discovery")
 DISCOVERY_INTERVAL_SECONDS = 10
@@ -149,6 +150,7 @@ def assess_candidate(row: dict) -> dict:
 async def discover_candidates(pool, *, limit: int = 100) -> int:
     if not 1 <= limit <= 500:
         raise ValueError("candidate_discovery_limit_out_of_range")
+    provider_ids = configured_provider_ids()
     async with pool.acquire() as conn:
         await block_stale_quote_asset_candidates(conn)
         rows = await conn.fetch(
@@ -174,7 +176,8 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                    AND (SELECT count(DISTINCT s.provider_id)
                         FROM collector_decoded_event_sources s
                         WHERE s.signature=e.signature AND s.event_index=e.event_index
-                          AND s.program_id=e.program_id) >= 2
+                          AND s.program_id=e.program_id
+                          AND s.provider_id=ANY($4::text[])) = 2
                  GROUP BY e.token_mint
                ),
                candles AS (
@@ -198,6 +201,10 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                  JOIN wallet_graph_edges g
                    ON g.from_entity_id=r.mint OR g.to_entity_id=r.mint
                  LEFT JOIN wallet_graph_evidence e ON e.edge_id=g.id
+                   AND (SELECT count(DISTINCT s.provider_id)
+                        FROM collector_decoded_event_sources s
+                        WHERE s.signature=e.signature AND s.event_index=e.event_index
+                          AND s.provider_id=ANY($4::text[])) = 2
                  GROUP BY r.mint
                )
                SELECT r.mint,r.last_seen,r.last_slot,
@@ -243,6 +250,7 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                ) k ON TRUE
                ORDER BY r.last_seen DESC LIMIT $3""",
             CANDIDATE_LOOKBACK_MINUTES, list(EXCLUDED_QUOTE_MINTS), limit,
+            list(provider_ids),
         )
         count = 0
         async with conn.transaction():
