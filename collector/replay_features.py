@@ -162,6 +162,7 @@ async def fetch_replay_event_history(conn, mints: list[str], start_at: datetime,
             or end_at.tzinfo is None or end_at.utcoffset() is None
             or end_at < start_at or max_events < 1):
         raise ValueError("invalid_replay_event_history_bounds")
+    provider_ids = configured_provider_ids()
     rows = await conn.fetch(
         """SELECT e.mint,e.signature,e.event_index,e.program_id,e.actor_wallet,e.relation,
                   e.provider_id,e.observed_at,tl.creator,
@@ -175,12 +176,14 @@ async def fetch_replay_event_history(conn, mints: list[str], start_at: datetime,
                AND s.program_id=e.program_id AND s.mint=e.mint
                AND s.actor_wallet=e.actor_wallet AND s.relation=e.relation
                AND s.instruction_name=e.instruction_name
+               AND s.provider_id=ANY($5::text[])
            ) src ON TRUE
            WHERE e.mint=ANY($1::text[]) AND e.observed_at >= $2 - interval '5 minutes'
              AND e.observed_at <= $3
            ORDER BY e.observed_at ASC,e.slot ASC,e.event_index ASC
            LIMIT $4""",
-        mints, start_at.astimezone(timezone.utc), end_at.astimezone(timezone.utc), max_events + 1,
+        mints, start_at.astimezone(timezone.utc), end_at.astimezone(timezone.utc),
+        max_events + 1, list(provider_ids),
     )
     if len(rows) > max_events:
         raise ValueError("replay_onchain_event_history_limit_exceeded")
