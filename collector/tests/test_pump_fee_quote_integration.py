@@ -58,17 +58,20 @@ class PumpFeeQuoteIntegrationTests(unittest.IsolatedAsyncioTestCase):
             ),
         }
         with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": "alpha",
             "SOLANA_PROVIDER_A_HTTP": "https://a.example",
             "SOLANA_PROVIDER_B_HTTP": "https://b.example",
+            "SOLANA_PROVIDER_C_ID": "gamma",
+            "SOLANA_PROVIDER_C_HTTP": "https://c.example",
         }), patch("collector.pump_fee_quote_integration.derive_pump_fee_account_addresses",
                   return_value=addresses), \
-             patch("collector.pump_fee_quote_integration.fetch_dual_rpc_account_batch",
+             patch("collector.pump_fee_quote_integration.fetch_three_rpc_account_batch",
                    new=AsyncMock(return_value=pairs)) as batch, \
              patch("collector.pump_fee_quote_integration.decode_pump_global_fees",
                    return_value=self.global_ev.decoded), \
              patch("collector.pump_fee_quote_integration.decode_pump_fee_config",
                    return_value=self.config_ev.decoded), \
-             patch("collector.pump_fee_quote_integration.fetch_dual_rpc_epoch",
+             patch("collector.pump_fee_quote_integration.fetch_three_rpc_epoch",
                    new=AsyncMock(side_effect=AssertionError("legacy SPL mint must not request epoch"))):
             schedule, rates, provenance = await fetch_bonding_curve_fee_schedule(
                 object(), curve_state=self.curve,
@@ -76,6 +79,7 @@ class PumpFeeQuoteIntegrationTests(unittest.IsolatedAsyncioTestCase):
         batch.assert_awaited_once()
         self.assertEqual(batch.await_args.kwargs["addresses"], ["global", "fee-config", "mint"])
         self.assertEqual(batch.await_args.kwargs["min_context_slot"], self.curve.slot)
+        self.assertEqual(len(batch.await_args.kwargs["providers"]), 3)
         self.assertTrue(schedule.token_transfer_fee_complete)
         self.assertEqual(rates.protocol_fee_bps, 50)
         self.assertEqual(provenance["source_slots"]["conservative"], 101)
