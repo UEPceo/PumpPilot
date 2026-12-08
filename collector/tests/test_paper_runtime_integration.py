@@ -61,10 +61,10 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                      required_market_snapshots=EXCLUDED.required_market_snapshots,
                      completed_at=EXCLUDED.completed_at"""
             )
-        calibration_mint = b58encode(uuid.uuid4().bytes * 2)
+        self.calibration_mint = b58encode(uuid.uuid4().bytes * 2)
         calibration_creator = b58encode(uuid.uuid4().bytes * 2)
-        calibration_signature = uuid.uuid4().hex * 2
-        calibration_wallet = b58encode(uuid.uuid4().bytes * 2)
+        self.calibration_signature = uuid.uuid4().hex * 2
+        self.calibration_wallet = b58encode(uuid.uuid4().bytes * 2)
         calibration_now = datetime.now(timezone.utc)
         async with self.pool.acquire() as conn:
             await conn.execute(
@@ -72,8 +72,8 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                      signature,slot,event_index,program_id,instruction_name,relation,
                      actor_wallet,mint,provider_id,observed_at,decoder_version,account_map)
                    VALUES($1,123,0,$2,'buy','bought',$3,$4,$5,$6,'runtime-calibration-test','{}'::jsonb)""",
-                calibration_signature, PUMP_PROGRAM_ID, calibration_wallet,
-                calibration_mint, self.provider_a, calibration_now,
+                self.calibration_signature, PUMP_PROGRAM_ID, self.calibration_wallet,
+                self.calibration_mint, self.provider_a, calibration_now,
             )
             for provider_id in (self.provider_a, self.provider_b):
                 await conn.execute(
@@ -81,10 +81,10 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                          signature,slot,event_index,program_id,provider_id,instruction_name,
                          relation,actor_wallet,mint,decoder_version,observed_at,account_map)
                        VALUES($1,123,0,$2,$3,'buy','bought',$4,$5,'runtime-calibration-test',$6,'{}'::jsonb)""",
-                    calibration_signature, PUMP_PROGRAM_ID, provider_id,
-                    calibration_wallet, calibration_mint, calibration_now,
+                    self.calibration_signature, PUMP_PROGRAM_ID, provider_id,
+                    self.calibration_wallet, self.self.calibration_mint, calibration_now,
                 )
-            for entity_id, kind in ((calibration_wallet, "wallet"), (calibration_mint, "token")):
+            for entity_id, kind in ((self.calibration_wallet, "wallet"), (self.calibration_mint, "token")):
                 await conn.execute(
                     """INSERT INTO wallet_graph_nodes(
                          entity_id,entity_kind,label,first_seen_at,last_seen_at,label_source)
@@ -99,14 +99,14 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                    ON CONFLICT(from_entity_id,to_entity_id,relation)
                    DO UPDATE SET last_seen_at=EXCLUDED.last_seen_at
                    RETURNING id""",
-                calibration_wallet, calibration_mint, calibration_now,
+                self.calibration_wallet, self.calibration_mint, calibration_now,
             )
             await conn.execute(
                 """INSERT INTO wallet_graph_evidence(
                      edge_id,provider_id,signature,slot,event_index,observed_at,confidence,note)
                    VALUES($1,$2,$3,123,0,$4,0.9,'runtime calibration fixture')
                    ON CONFLICT(signature,event_index) DO NOTHING""",
-                edge_id, self.provider_a, calibration_signature, calibration_now,
+                edge_id, self.provider_a, self.calibration_signature, calibration_now,
             )
             await conn.execute(
                 """INSERT INTO collector_market_snapshots(
@@ -114,11 +114,11 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                    VALUES($1,'runtime-calibration-pair',TRUE,1.0,5000,$2,'{}'::jsonb)""",
                 calibration_mint, calibration_now,
             )
-        curve = b58encode(uuid.uuid4().bytes * 2)
+        self.calibration_curve = b58encode(uuid.uuid4().bytes * 2)
         await persist_quote(
             self.pool,
             CurveState(
-                mint=calibration_mint, address=curve, slot=123,
+                mint=self.calibration_mint, address=self.calibration_curve, slot=123,
                 virtual_token_reserves=1_000_000_000_000,
                 virtual_quote_reserves=30_000_000_000,
                 real_token_reserves=800_000_000_000,
@@ -137,6 +137,21 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.client.close()
         async with self.pool.acquire() as conn:
+            await conn.execute("DELETE FROM wallet_graph_evidence WHERE signature=$1", self.calibration_signature)
+            await conn.execute("DELETE FROM collector_decoded_event_sources WHERE signature=$1", self.calibration_signature)
+            await conn.execute("DELETE FROM collector_decoded_events WHERE signature=$1", self.calibration_signature)
+            await conn.execute(
+                """DELETE FROM wallet_graph_edges
+                   WHERE (from_entity_id=$1 AND to_entity_id=$2 AND relation='bought')
+                      OR (from_entity_id=$2 AND to_entity_id=$3 AND relation='trades_in')""",
+                self.calibration_wallet, self.calibration_mint, self.calibration_curve,
+            )
+            await conn.execute(
+                "DELETE FROM wallet_graph_nodes WHERE entity_id=ANY($1::text[])",
+                [self.calibration_wallet, self.calibration_mint, self.calibration_curve],
+            )
+            await conn.execute("DELETE FROM pumpfun_curve_quotes WHERE mint=$1", self.calibration_mint)
+            await conn.execute("DELETE FROM collector_market_snapshots WHERE token_mint=$1", self.calibration_mint)
             await conn.execute(
                 "DELETE FROM collector_decoded_event_sources WHERE provider_id=ANY($1::text[])",
                 [self.provider_a, self.provider_b],
