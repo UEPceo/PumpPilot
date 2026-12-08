@@ -179,7 +179,7 @@ FROM collector_feeds
 WHERE provider_id IN ('chainstack','solana-public')
 ORDER BY provider_id;
 ")"
-event_quorum="$(db_query "
+if ! event_quorum="$(db_query "
 WITH bounds AS (
   SELECT CASE
            WHEN count(*)=2 AND count(latest_seen_slot)=2
@@ -208,7 +208,9 @@ FROM (
            e.relation,e.instruction_name
   HAVING count(DISTINCT s.provider_id)=2
 ) matched;
-")"
+")"; then
+  event_quorum="unavailable"
+fi
 
 echo
 echo "=== VPS update verification ==="
@@ -224,6 +226,8 @@ if [[ -z "$provider_status" ]]; then
   echo "WARNING: configured provider rows are missing; quorum remains closed."
 elif [[ "$event_quorum" == "0" ]]; then
   echo "WARNING: no exact event quorum in the last 10 minutes. Slot heartbeats do not satisfy this gate."
+elif [[ "$event_quorum" == "unavailable" ]]; then
+  echo "WARNING: bounded event-quorum query did not finish within 10 seconds; quorum remains unverified."
 fi
 
 echo
