@@ -180,6 +180,11 @@ WHERE provider_id IN ('chainstack','solana-public')
 ORDER BY provider_id;
 ")"
 event_quorum="$(db_query "
+WITH bounds AS (
+  SELECT GREATEST(0, MIN(latest_seen_slot)-10000) AS min_slot
+  FROM collector_provider_checkpoints
+  WHERE provider_id IN ('chainstack','solana-public')
+)
 SELECT count(*)
 FROM (
   SELECT e.signature,e.event_index,e.program_id,e.mint,e.actor_wallet,
@@ -190,10 +195,11 @@ FROM (
    AND s.program_id=e.program_id AND s.slot=e.slot
    AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
    AND s.relation=e.relation AND s.instruction_name=e.instruction_name
-  WHERE s.received_at >= now()-interval '10 minutes'
+  WHERE s.provider_id IN ('chainstack','solana-public')
+    AND s.slot >= (SELECT min_slot FROM bounds)
+    AND s.received_at >= now()-interval '10 minutes'
     AND e.observed_at >= now()-interval '10 minutes'
     AND e.observed_at <= now()
-    AND s.provider_id IN ('chainstack','solana-public')
   GROUP BY e.signature,e.event_index,e.program_id,e.mint,e.actor_wallet,
            e.relation,e.instruction_name
   HAVING count(DISTINCT s.provider_id)=2
