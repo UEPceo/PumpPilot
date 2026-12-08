@@ -56,6 +56,16 @@ if [[ "$paper_account_mode" != "research" ]]; then
 fi
 echo "PAPER account mode preflight: research"
 
+provider_pair="$("${COMPOSE[@]}" config --format json | python3 -c '
+import json,sys
+env=json.load(sys.stdin)["services"]["collector"]["environment"]
+print(str(env.get("SOLANA_PROVIDER_A_ID","")) + " " + str(env.get("SOLANA_PROVIDER_B_ID","")))
+')"
+if [[ "$provider_pair" != "chainstack solana-public" ]]; then
+  echo "ERROR: VPS must use the reviewed RPC pair chainstack + solana-public; got: ${provider_pair:-missing}" >&2
+  exit 1
+fi
+
 # Check the actual Docker volume backing PostgreSQL as well as the checkout
 # and host-side backup destination; these can reside on different filesystems.
 BACKUP_DIR="/var/backups/pumppilot"
