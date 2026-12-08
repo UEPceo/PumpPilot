@@ -597,7 +597,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {
             "SOLANA_PROVIDER_A_ID": provider_a,
             "SOLANA_PROVIDER_B_ID": provider_b,
-                "SOLANA_PROVIDER_C_ID": provider_c,
+                "SOLANA_PROVIDER_C_ID": self.provider_c,
         }):
             response = await self.client.get(request_path, headers=self.signed_headers("GET", path))
         self.assertEqual(response.status, 200)
