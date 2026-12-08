@@ -58,13 +58,13 @@ The selected architecture is now **a separate Turnkey-managed Solana wallet for 
 
 ### Turnkey account setup required
 
-1. Create a Turnkey organization and a **dedicated bot sub-organization**. Do not reuse the personal wallet or a wallet used for savings.
-2. In that sub-organization, create a Solana wallet on Mainnet and record its Solana public address and the wallet account's private-key resource ID.
-3. Create a dedicated Turnkey API key for the backend integration. For the current connectivity preflight it needs the documented `whoami` and `get_private_key` read operations; a future signing phase will additionally require the transaction-signing activity. Use the minimum API permissions necessary; do not use a root user/API key that can bypass the policy engine for routine signing.
-4. Configure the API keypair, organization ID, private-key ID and expected Solana public key in the server secret manager using the `TURNKEY_*` variables in `.env.collector.example`. `TURNKEY_PAPER_ACCOUNT_ID` must exactly match the PumpPilot account UUID returned by strategy telemetry; the preflight rejects a mismatch. `TURNKEY_API_PRIVATE_KEY` is the hex-encoded P-256 API signing key, not the Solana wallet private key.
-5. Apply Turnkey policies before any signing is considered. Start with deny-by-default. Allow only the reviewed Pump/PumpSwap program IDs and exact approved instruction families. Restrict quote asset, maximum SOL spend per transaction, maximum aggregate daily spend, wallet identity and any fee recipient constraints. Keep policy changes under operator approval; never give the bot permission to modify its own policy or API credentials.
-6. Fund the bot wallet only after the public key has been independently verified. Start with a small test amount and maintain a separate SOL fee reserve.
-7. Check the authenticated wallet status endpoint. The status must be `connected`, the returned public key must match the independently verified bot wallet, and the personal wallet address must be different.
+1. Create a dedicated Turnkey sub-organization under the existing parent organization. Do not reuse the personal wallet or a wallet used for savings.
+2. Create a disposable Solana Devnet wallet inside that sub-organization; do not create or fund a Mainnet wallet for this stage.
+3. Create a non-root API-only service user inside the sub-organization and generate its API key pair there. Keep root users separate; root quorum can bypass policy evaluation.
+4. Configure `TURNKEY_PARENT_ORGANIZATION_ID`, `TURNKEY_SUB_ORGANIZATION_ID`, the sub-organization service API key pair, `TURNKEY_PRIVATE_KEY_ID`, and `TURNKEY_SOLANA_PUBLIC_KEY` through the server secret manager. The signer rejects a parent ID used as the signing organization.
+5. Keep `TURNKEY_DEVNET_PUMP_ACCOUNT_ID` separate from `TURNKEY_PAPER_ACCOUNT_ID`; only the former is accepted by Devnet signing wrappers. The public key returned by Turnkey must exactly match `TURNKEY_SOLANA_PUBLIC_KEY`.
+6. Apply the deny-signing and deny-export policies in `deployment/turnkey/policies/` inside the sub-organization. Do not enable signing or broadcast flags. The only approved validation path at this stage is unsigned preflight.
+7. `TURNKEY_API_PRIVATE_KEY` is the hex-encoded P-256 API signing key, not the Solana wallet private key. Never put it in the repository or paste it into ChatGPT.
 
 ### Mandatory release gates before enabling any signature
 

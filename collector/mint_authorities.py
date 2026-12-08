@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from .rpc_rate_limit import wait_for_provider_slot, record_provider_rate_limit
+from .token2022_extensions import parse_mint_extensions
 
 TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
@@ -89,12 +90,19 @@ async def fetch_mint_account(session, provider, mint: str) -> dict:
         raise MintAccountError("unexpected_account_encoding")
     raw = base64.b64decode(encoded[0], validate=True)
     parsed = parse_mint_account(value.get("owner", ""), raw)
+    extensions = parse_mint_extensions(parsed.owner_program, raw)
     return {"provider_id": provider.provider_id, "mint": mint, "slot": context["slot"],
             "observed_at": datetime.now(timezone.utc), "owner_program": parsed.owner_program,
             "mint_authority": parsed.mint_authority, "freeze_authority": parsed.freeze_authority,
             "supply_raw": str(parsed.supply_raw), "decimals": parsed.decimals,
             "initialized": parsed.initialized, "account_data_len": len(raw),
-            "token_2022_extensions_present": len(raw) > MINT_BASE_SIZE}
+            "token_2022_extensions_present": len(raw) > MINT_BASE_SIZE,
+            "permanent_delegate": extensions["permanent_delegate"],
+            "transfer_hook_present": extensions["transfer_hook_present"],
+            "default_frozen": extensions["default_frozen"],
+            "non_transferable": extensions["non_transferable"],
+            "transfer_fee_bps": extensions["transfer_fee_bps"],
+            "extensions_parse_status": extensions["extensions_parse_status"]}
 
 
 async def persist_mint_observation(pool, observation: dict) -> None:
@@ -103,20 +111,30 @@ async def persist_mint_observation(pool, observation: dict) -> None:
             """INSERT INTO collector_mint_authority_observations
                (mint,provider_id,slot,observed_at,owner_program,mint_authority,
                 freeze_authority,supply_raw,decimals,initialized,account_data_len,
-                token_2022_extensions_present)
-               VALUES($1,$2,$3,$4,$5,$6,$7,$8::numeric,$9,$10,$11,$12)
+                token_2022_extensions_present,permanent_delegate,transfer_hook_present,
+                default_frozen,non_transferable,transfer_fee_bps,extensions_parse_status)
+               VALUES($1,$2,$3,$4,$5,$6,$7,$8::numeric,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
                ON CONFLICT(mint,provider_id) DO UPDATE SET
                  slot=EXCLUDED.slot,observed_at=EXCLUDED.observed_at,
                  owner_program=EXCLUDED.owner_program,mint_authority=EXCLUDED.mint_authority,
                  freeze_authority=EXCLUDED.freeze_authority,supply_raw=EXCLUDED.supply_raw,
                  decimals=EXCLUDED.decimals,initialized=EXCLUDED.initialized,
                  account_data_len=EXCLUDED.account_data_len,
-                 token_2022_extensions_present=EXCLUDED.token_2022_extensions_present""",
+                 token_2022_extensions_present=EXCLUDED.token_2022_extensions_present,
+                 permanent_delegate=EXCLUDED.permanent_delegate,
+                 transfer_hook_present=EXCLUDED.transfer_hook_present,
+                 default_frozen=EXCLUDED.default_frozen,
+                 non_transferable=EXCLUDED.non_transferable,
+                 transfer_fee_bps=EXCLUDED.transfer_fee_bps,
+                 extensions_parse_status=EXCLUDED.extensions_parse_status""",
             observation["mint"], observation["provider_id"], observation["slot"],
             observation["observed_at"], observation["owner_program"],
             observation["mint_authority"], observation["freeze_authority"],
             observation["supply_raw"], observation["decimals"], observation["initialized"],
             observation["account_data_len"], observation["token_2022_extensions_present"],
+            observation.get("permanent_delegate"), observation.get("transfer_hook_present"),
+            observation.get("default_frozen"), observation.get("non_transferable"),
+            observation.get("transfer_fee_bps"), observation.get("extensions_parse_status"),
         )
 
 

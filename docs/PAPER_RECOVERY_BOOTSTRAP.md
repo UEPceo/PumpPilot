@@ -34,20 +34,25 @@ The authenticated `GET /internal/v1/paper/accounts/{account_id}/edge-history?off
 
 ## Persistent supervisor
 
-An opt-in `paper-runtime` Compose profile now runs `paper_runtime_daemon`. It requires:
+The production `deployment/docker-compose.yml` defines `paper-runtime` as a persistent service (not as a Compose profile). It requires:
 - `PUMPPILOT_INTERNAL_PAPER_SECRET` (at least 32 bytes, private service network only)
-- `PAPER_ACCOUNT_ID` (pre-provisioned paper account UUID)
+- `PAPER_ACCOUNT_ID` (pre-provisioned PAPER account UUID)
 - `PAPER_RECONCILE_INTERVAL_SECONDS` (5–300; default 15)
 
-Start with:
-`docker compose -f docker-compose.collector.yml --profile paper-runtime up -d --build paper-runtime`
+Validate and start the production stack with:
+```bash
+docker compose --env-file deployment/.env -f deployment/docker-compose.yml config --quiet
+docker compose --env-file deployment/.env -f deployment/docker-compose.yml up -d --build
+docker compose --env-file deployment/.env -f deployment/docker-compose.yml logs --tail=150 paper-runtime
+```
 
-Inspect:
-`docker compose -f docker-compose.collector.yml --profile paper-runtime logs -f paper-runtime`
+Startup restores positions and learner history before emitting ready. Every healthy cycle reconciles the in-memory book against PostgreSQL, refreshes newly committed closed outcomes, processes candidate observations, imports finalized local-validator round trips, reconciles again and refreshes the learner after reconciliation. Transport, reconciliation or history failures freeze new entries and persist an account pause/freeze plus an audit record. The latch survives process restart and requires a separate explicit operator recovery procedure.
 
-Startup restores positions and learner history before emitting ready. Every cycle reconciles the in-memory book against PostgreSQL and incrementally fetches only newly committed closed-trade outcomes. Any transport, reconciliation or history failure freezes the local book and writes a durable account pause/freeze plus an audit row in `paper_integrity_events`. The latch survives process restart and must be cleared only by a separate explicit operator recovery procedure.
+**Current execution boundary (PAPER only; audited against `main` on 8 December 2026):** the candidate path now contains `open_candidate_paper_position()` and can call `PaperBook::open_adaptive_persisted()` after the final StrategyInput, adaptive, on-chain-flow, account-risk, quote-freshness and idempotency gates. This is a conservative **model-only PAPER fill** based on an indicative Jupiter quote, verified classic-SPL mint metadata, complete reported network fees and an explicit adverse-slippage reserve. It is not a built transaction, RPC simulation, confirmed chain fill or guaranteed execution. Never describe this path as transaction-simulated.
 
-**Execution boundary (PAPER only):** on each healthy cycle, `paper_runtime_daemon` reconciles the persisted book and learner history, then runs `process_candidate_preselection`. That worker fetches the candidate queue, the versioned StrategyInput evidence envelope, market context, and a size-specific Jupiter round-trip quote. It evaluates the typed builder, on-chain flow gate and restored learner; missing/stale evidence forces WATCH. The current Jupiter adapter is quote-only and indicative. It is now explicitly ineligible to create a PAPER position: `paper_simulation_eligible` remains false and the reason `validated_paper_execution_model_unavailable` is recorded. Consequently, the candidate worker can persist decisions but cannot open positions until a separately validated transaction-build, simulation and fill model is implemented. No chain fill, live execution quote, signing or broadcast is performed. The periodic open-position supervisor separately reads timestamped DEX Screener context and persists account freeze/pause and per-position reduction/exit-review directives. DEX Screener is a single context source, not a second RPC quorum or executable depth source. `sell_quote_fresh` remains false for the position-management path; autonomous sell execution is not implemented. Do not claim a fully closed autonomous PAPER lifecycle until quote-backed exit simulation, process-level Rust restart recovery, and end-to-end chaos tests pass.
+The position supervisor has two quote-backed PAPER exit paths: an adaptive partial reduction and an explicit full-close path for `ExitReview`. The full-close path requests a fresh sell quote for the exact remaining token quantity, checks mint decimals, transfer-fee evidence, network fees and quote freshness, then persists a model-only close with `close_fraction=1.0`. If the exact quote is unavailable or stale, the position remains open; persistence failure freezes the account. Neither path is a transaction simulation or confirmed chain fill, and neither has yet been proven by a VPS end-to-end acceptance run. The isolated local-validator path is separate: finalized BUY/SELL evidence is imported by `process_local_validator_roundtrips()` through `PaperBook::persist_validated_round_trip()`, then reconciled before its closed outcome is exposed to the learner. The optional `localnet-paper-worker` is disabled by default under the `localnet` Compose profile and must not be enabled as a substitute for validating the normal PAPER loop.
+
+DEX Screener remains a market-context source, not a second RPC quorum or executable depth source. Missing/stale sell evidence leaves a position open; no synthetic exit is permitted. Code presence and passing unit/API tests do not prove the VPS deployment is current or that a real candidate has traversed the complete lifecycle. Do not claim a demonstrated autonomous PAPER lifecycle until staging/VPS evidence proves dual-provider provenance, modeled entry/exit accounting, localnet round-trip import, process-kill/restart recovery, and exactly-once learner refresh. Signing and broadcast remain disabled.
 
 
 ## Verified round-trip evidence — 4 December 2026

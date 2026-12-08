@@ -31,6 +31,8 @@ from .mint_authorities import observe_mint_with_quorum
 from .holder_samples import observe_holder_sample_with_quorum
 from .jupiter_route_quotes import start_quote_task as start_jupiter_quote_task
 from .pumpswap_quotes import start_pumpswap_quote_task
+from .raw_retention import retention_loop
+from .migrate import assert_required_schema
 from .rpc_rate_limit import (
     wait_for_provider_slot as _wait_for_provider_slot,
     record_provider_rate_limit as _record_provider_rate_limit,
@@ -72,6 +74,13 @@ def is_slot_regression(previous_slot: int, current_slot: int) -> bool:
     return previous_slot > 0 and current_slot < previous_slot
 
 
+def authorization_failure_reason(status: int) -> str | None:
+    """401 and 403 are external authorization or plan failures, not transient errors."""
+    if status in (401, 403):
+        return f"http_{status}_forbidden"
+    return None
+
+
 def provider_disconnect_reason(exc: Exception) -> str:
     """Return a credential-safe transport reason, including HTTP handshake status."""
     response = getattr(exc, "response", None)
@@ -81,6 +90,21 @@ def provider_disconnect_reason(exc: Exception) -> str:
     if isinstance(status, int) and 100 <= status <= 599:
         return f"{type(exc).__name__}_{status}"
     return type(exc).__name__
+
+
+def provider_reconnect_delay(
+    exc: Exception, provider_id: str, fallback_delay: float,
+) -> float:
+    """Honor provider Retry-After on WebSocket handshake throttling."""
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if status is None:
+        status = getattr(response, "status", None)
+    if status != 429:
+        return fallback_delay
+    headers = getattr(response, "headers", None)
+    retry_after = headers.get("Retry-After") if headers is not None else None
+    return _record_provider_rate_limit(provider_id, retry_after)
 
 
 def load_providers() -> list[Provider]:
@@ -263,6 +287,14 @@ async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, 
             await _wait_for_provider_slot(provider.provider_id)
             headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
             async with session.post(provider.http_url, json=request, headers=headers) as response:
+                forbidden = authorization_failure_reason(response.status)
+                if forbidden is not None:
+                    last_reason = forbidden
+                    LOG.warning(
+                        "getTransaction authorization rejected provider=%s status=%s fail_closed=true",
+                        provider.provider_id, response.status,
+                    )
+                    break
                 if response.status == 429 or response.status >= 500:
                     last_reason = f"http_{response.status}"
                     retry_after = response.headers.get("Retry-After")
@@ -295,6 +327,14 @@ async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, 
                     last_reason = "result_null_or_not_indexed"
                 return result
         except aiohttp.ClientResponseError as exc:
+            forbidden = authorization_failure_reason(exc.status)
+            if forbidden is not None:
+                last_reason = forbidden
+                LOG.warning(
+                    "getTransaction authorization rejected provider=%s status=%s fail_closed=true",
+                    provider.provider_id, exc.status,
+                )
+                break
             last_reason = f"http_{exc.status}"
             if attempt + 1 >= GET_TRANSACTION_MAX_ATTEMPTS:
                 break
@@ -327,17 +367,22 @@ def transaction_observed_at(transaction: dict) -> datetime | None:
 async def persist_token_launch_record(
     conn, provider_id: str, slot: int, observed_at: datetime | None, event: dict,
 ) -> None:
-    """Track first trades as partial; complete metadata only from a timed create instruction."""
+    """Track token launches separately from PumpSwap pool creation."""
     relation = event.get("relation")
     if relation not in {"created", "bought", "sold"}:
         return
     is_create = relation == "created"
-    creator = event["actor_wallet"] if is_create else None
-    created_slot = slot if is_create else None
-    # received_at is not a launch timestamp. Only a Pump create instruction
-    # with a real, timezone-aware on-chain blockTime may complete metadata.
+    is_pool_create = is_create and event.get("instruction_name") == "create_pool"
+    creator = event.get("actor_wallet") if is_create and not is_pool_create else None
+    if is_pool_create:
+        creator = (event.get("account_map") or {}).get("coin_creator_argument")
+        if creator == "11111111111111111111111111111111":
+            creator = None
+    # A PumpSwap create_pool creates a pool, not the original token. Preserve
+    # coin-creator provenance but never promote pool creation time/slot to launch time.
+    created_slot = slot if is_create and not is_pool_create else None
     metadata_complete = bool(
-        is_create
+        is_create and not is_pool_create
         and event.get("program_id") == "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
         and isinstance(creator, str) and creator.strip()
         and isinstance(slot, int) and not isinstance(slot, bool) and slot > 0
@@ -355,7 +400,8 @@ async def persist_token_launch_record(
              created_slot=COALESCE(token_launches.created_slot,EXCLUDED.created_slot),
              created_at=CASE WHEN EXCLUDED.completeness='complete'
                              THEN EXCLUDED.created_at ELSE token_launches.created_at END,
-             program_id=CASE WHEN EXCLUDED.creator IS NOT NULL
+             program_id=CASE WHEN $9::boolean THEN token_launches.program_id
+                             WHEN EXCLUDED.creator IS NOT NULL
                              THEN EXCLUDED.program_id ELSE token_launches.program_id END,
              decoder_version=EXCLUDED.decoder_version,
              completeness=CASE
@@ -364,6 +410,7 @@ async def persist_token_launch_record(
                ELSE 'partial' END""",
         event["mint"], creator, created_slot, created_at,
         event["program_id"], event["decoder_version"], completeness, provider_id,
+        is_pool_create,
     )
 
 
@@ -731,8 +778,16 @@ async def mark_decode_attempt_started(pool: asyncpg.Pool, raw_id: int) -> int | 
                    WHEN decode_attempts+1 >= 20 THEN 'max_decode_attempts'
                    ELSE NULL END,
                  last_decode_attempt_at=now()
-               WHERE id=$1 RETURNING decode_attempts""",
-            raw_id,
+               WHERE id=$1
+                 AND (
+                   decode_status IN ('pending','transaction_unavailable')
+                   OR (
+                     decode_status IN ('decoded','no_matching_instruction')
+                     AND decoder_version IS DISTINCT FROM $2
+                   )
+                 )
+               RETURNING decode_attempts""",
+            raw_id, DECODER_VERSION,
         )
     return int(value) if value is not None else None
 
@@ -754,6 +809,7 @@ async def decode_and_persist(
     provider_transactions = await fetch_transactions_from_providers(
         session, provider, providers, signature,
     )
+    expected_sources = len(providers) if providers else 1
     status = "transaction_unavailable"
     if provider_transactions:
         preferred_transaction = next(
@@ -774,7 +830,6 @@ async def decode_and_persist(
             (transaction.get("meta") or {}).get("err") is not None
             for _, transaction in provider_transactions
         ]
-        expected_sources = len(providers) if providers else 1
         slots_match = all(
             not isinstance(transaction.get("slot"), int)
             or transaction.get("slot") == slot
@@ -865,6 +920,17 @@ async def decode_and_persist(
                decoder_version=$3 WHERE id=$1""",
             raw_id, status, DECODER_VERSION,
         )
+        if len(provider_transactions) == expected_sources and status != "pending":
+            # A fully cross-checked hydration covers every watched program in this
+            # signature. Mark peer notification rows to avoid duplicate RPC work.
+            await conn.execute(
+                """UPDATE collector_raw_notifications
+                   SET decode_status=$2, decoder_version=$3,
+                       last_decode_attempt_at=now()
+                   WHERE signature=$1 AND id<>$4 AND slot=$5
+                     AND decode_status IN ('pending','transaction_unavailable')""",
+                signature, status, DECODER_VERSION, raw_id, slot,
+            )
     LOG.debug("decode attempt completed provider=%s signature=%s status=%s attempt=%s",
               provider.provider_id, signature[:10], status, attempt_number)
 
@@ -939,6 +1005,7 @@ async def reprocess_pending(
         raise RuntimeError("collector pending retry queue watermarks are invalid")
     retry_paused = False
     last_backpressure_log = 0.0
+    failure_delay = 5.0
     while True:
         if decode_queue is not None:
             retry_paused = should_pause_pending_retries(
@@ -962,61 +1029,42 @@ async def reprocess_pending(
             async with pool.acquire() as conn:
                 async with conn.transaction():
                     rows = await conn.fetch(
-                    """WITH eligible AS (
-                         SELECT r.id,
-                                row_number() OVER (
-                                  PARTITION BY r.provider_id
-                                  ORDER BY (r.received_at >= now()-interval '10 minutes') DESC,
-                                           r.decode_attempts ASC,
-                                           r.last_decode_attempt_at ASC NULLS FIRST,
-                                           r.received_at DESC
-                                ) AS provider_rank
-                         FROM collector_raw_notifications r
-                         WHERE r.provider_id=ANY($2::text[])
-                           AND (
-                             r.decode_status IN ('pending','transaction_unavailable')
-                             OR (
-                               r.decode_status='decoded'
-                               AND (SELECT count(DISTINCT s.provider_id)
-                                    FROM collector_decoded_event_sources s
-                                    WHERE s.signature=r.signature
-                                      AND s.program_id=r.program_id
-                                      AND s.provider_id=ANY($2::text[])) < cardinality($2::text[])
+                        """SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
+                           FROM collector_raw_notifications r
+                           WHERE r.provider_id=ANY($2::text[])
+                             AND (
+                               r.decode_status IN ('pending','transaction_unavailable')
+                               OR (
+                                 r.decode_status IN ('decoded','no_matching_instruction')
+                                 AND r.decoder_version IS DISTINCT FROM $3
+                               )
                              )
-                             OR (
-                               r.decode_status IN ('decoded','no_matching_instruction')
-                               AND r.decoder_version IS DISTINCT FROM $3
-                               AND r.received_at >= now() - ($4::int * interval '1 second')
+                             AND r.received_at >= now() - ($4::int * interval '1 second')
+                             AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
+                             AND NOT (r.id = ANY($5::bigint[]))
+                             AND NOT (r.signature = ANY($6::text[]))
+                             AND (
+                               r.last_decode_attempt_at IS NULL
+                               OR r.last_decode_attempt_at < now() - make_interval(
+                                    secs => LEAST(300.0, 30.0 * power(2.0, LEAST(r.decode_attempts, 4)))
+                                  )
                              )
-                           )
-                           AND r.received_at >= now() - ($4::int * interval '1 second')
-                           AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
-                           AND NOT (r.id = ANY($5::bigint[]))
-                           AND (
-                             r.last_decode_attempt_at IS NULL
-                             OR r.last_decode_attempt_at < now() - make_interval(
-                                  secs => LEAST(300.0, 30.0 * power(2.0, LEAST(r.decode_attempts, 4)))
-                                )
-                           )
-                       )
-                       SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
-                       FROM eligible e
-                       JOIN collector_raw_notifications r ON r.id=e.id
-                       ORDER BY e.provider_rank,
-                                (r.received_at >= now()-interval '10 minutes') DESC,
-                                r.decode_attempts ASC,
-                                r.received_at DESC
-                       LIMIT $1 FOR UPDATE OF r SKIP LOCKED""",
-                    PENDING_RETRY_BATCH_SIZE, list(providers.keys()), DECODER_VERSION,
-                    PENDING_MAX_AGE_SECONDS, list(_DECODE_QUEUE_ACTIVE_IDS),
-                )
+                           ORDER BY r.provider_id, r.last_decode_attempt_at ASC NULLS FIRST,
+                                    r.received_at DESC, r.id
+                           LIMIT $1 FOR UPDATE SKIP LOCKED""",
+                        PENDING_RETRY_BATCH_SIZE, list(providers.keys()), DECODER_VERSION,
+                        PENDING_MAX_AGE_SECONDS, list(_DECODE_QUEUE_ACTIVE_IDS),
+                        list(_DECODE_QUEUE_ACTIVE_SIGNATURES),
+                    )
                     for row in rows:
                         raw_id = int(row["id"])
                         # A notification can enter the in-memory queue while the
                         # SELECT is in flight. Re-check before claiming it here.
-                        if raw_id in _DECODE_QUEUE_ACTIVE_IDS:
+                        signature = str(row["signature"])
+                        if raw_id in _DECODE_QUEUE_ACTIVE_IDS or signature in _DECODE_QUEUE_ACTIVE_SIGNATURES:
                             continue
                         _DECODE_QUEUE_ACTIVE_IDS.add(raw_id)
+                        _DECODE_QUEUE_ACTIVE_SIGNATURES.add(signature)
                         claimed.append(dict(row))
                         await conn.execute(
                             "UPDATE collector_raw_notifications SET last_decode_attempt_at=now() WHERE id=$1",
@@ -1028,16 +1076,34 @@ async def reprocess_pending(
                 )
                 LOG.info("pending retry batch claimed=%s completed=%s",
                          len(claimed), completed)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # A transient PostgreSQL timeout must not escape this background task:
+            # main() gathers all tasks, so an uncaught retry-query error would stop
+            # both live WebSocket consumers and every observer.
+            LOG.warning(
+                "pending_retry_query_failed error_type=%s retry_in=%.1fs",
+                type(exc).__name__, failure_delay,
+            )
+            await asyncio.sleep(failure_delay)
+            failure_delay = min(failure_delay * 2, 60.0)
+            continue
         finally:
             _DECODE_QUEUE_ACTIVE_IDS.difference_update(
                 int(row["id"]) for row in claimed
             )
+            _DECODE_QUEUE_ACTIVE_SIGNATURES.difference_update(
+                str(row["signature"]) for row in claimed
+            )
+        failure_delay = 5.0
         await asyncio.sleep(PENDING_RETRY_INTERVAL_SECONDS)
 
 
 # Raw notification IDs stay registered while queued or being decoded/retried.
 # This prevents the DB retry loop from racing the in-memory queue for the same row.
 _DECODE_QUEUE_ACTIVE_IDS: set[int] = set()
+_DECODE_QUEUE_ACTIVE_SIGNATURES: set[str] = set()
 
 _DECODE_QUEUE_FULL_COUNTS: dict[str, int] = {}
 
@@ -1052,11 +1118,13 @@ def enqueue_persisted_notification(
     healthy websocket look stale while the decoder catches up.
     """
     raw_id = int(notification[1])
-    if raw_id in _DECODE_QUEUE_ACTIVE_IDS:
+    signature = str(notification[2])
+    if raw_id in _DECODE_QUEUE_ACTIVE_IDS or signature in _DECODE_QUEUE_ACTIVE_SIGNATURES:
         return True
     try:
         decode_queue.put_nowait(notification)
         _DECODE_QUEUE_ACTIVE_IDS.add(raw_id)
+        _DECODE_QUEUE_ACTIVE_SIGNATURES.add(signature)
         return True
     except asyncio.QueueFull:
         count = _DECODE_QUEUE_FULL_COUNTS.get(provider_id, 0) + 1
@@ -1159,7 +1227,14 @@ async def consume_provider(
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            delay = provider_reconnect_delay(exc, provider.provider_id, delay)
             reason = provider_disconnect_reason(exc)
+            if reason.endswith("_401") or reason.endswith("_403"):
+                LOG.warning(
+                    "provider_authorization_rejected id=%s host=%s reason=%s fail_closed=true quorum_eligible=false",
+                    provider.provider_id, provider.label, reason,
+                )
+                delay = max(delay, RECONNECT_MAX_SECONDS)
             LOG.warning("provider disconnected id=%s host=%s reason=%s retry_in=%ss",
                         provider.provider_id, provider.label, reason, delay)
             await mark_provider_disconnected(pool, provider.provider_id, reason)
@@ -1189,6 +1264,7 @@ async def decode_worker(
     while True:
         provider, raw_id, signature, slot, received_at = await queue.get()
         _DECODE_QUEUE_ACTIVE_IDS.add(int(raw_id))
+        _DECODE_QUEUE_ACTIVE_SIGNATURES.add(str(signature))
         try:
             async with semaphore:
                 await decode_and_persist(
@@ -1201,6 +1277,7 @@ async def decode_worker(
             LOG.exception("decode worker failure signature=%s", signature[:10])
         finally:
             _DECODE_QUEUE_ACTIVE_IDS.discard(int(raw_id))
+            _DECODE_QUEUE_ACTIVE_SIGNATURES.discard(str(signature))
             queue.task_done()
 
 
@@ -1305,6 +1382,8 @@ async def main() -> None:
     if MAX_HTTP_CONCURRENCY < 1 or MAX_PENDING_DECODE < 1:
         raise RuntimeError("collector concurrency and queue limits must be positive")
     pool = await asyncpg.create_pool(database_url, min_size=2, max_size=12, command_timeout=10)
+    async with pool.acquire() as conn:
+        await assert_required_schema(conn)
     for provider in providers:
         await register_provider(pool, provider)
     timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
@@ -1334,6 +1413,7 @@ async def main() -> None:
         tasks.append(await start_quote_task(pool))
         tasks.append(await start_pumpswap_quote_task(pool))
         tasks.append(await start_jupiter_quote_task(pool, providers))
+        tasks.append(asyncio.create_task(retention_loop(pool), name="raw-retention"))
         try:
             if COLLECTOR_RUN_SECONDS > 0:
                 LOG.info("bounded observation started duration_seconds=%s", COLLECTOR_RUN_SECONDS)

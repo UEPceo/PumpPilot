@@ -5,10 +5,11 @@ import json
 from pathlib import Path
 from typing import Any
 
-DECODER_VERSION = "pump-public-docs@e244b35ba70864c029411e81ed1bbd4dee4d2926+create_v2-pumpswap-side-v3-exact-quote"
+DECODER_VERSION = "pump-public-docs@e244b35ba70864c029411e81ed1bbd4dee4d2926+create_v2-pumpswap-side-v4-create-pool-provenance"
 SUPPORTED_RELATIONS = {
     "create": "created",
     "create_v2": "created",
+    "create_pool": "created",
     "buy": "bought",
     "buy_v2": "bought",
     "buy_exact_quote_in_v2": "bought",
@@ -97,6 +98,27 @@ def _read_borsh_string(data: bytes, offset: int) -> int:
         raise ValueError("truncated Borsh string")
     data[offset + 4:end].decode("utf-8")
     return end
+
+
+def _create_pool_coin_creator_argument(instruction_data: bytes, definition: dict[str, Any]) -> str | None:
+    """Decode PumpSwap create_pool coin_creator at its pinned IDL offset."""
+    args = definition.get("args") or []
+    expected = [
+        ("index", "u16"),
+        ("base_amount_in", "u64"),
+        ("quote_amount_in", "u64"),
+        ("coin_creator", "pubkey"),
+        ("is_mayhem_mode", "bool"),
+    ]
+    if [(arg.get("name"), arg.get("type")) for arg in args[:5]] != expected:
+        raise ValueError("unexpected create_pool argument layout")
+    offset = 8 + 2 + 8 + 8
+    creator = instruction_data[offset:offset + 32]
+    if len(creator) != 32 or len(instruction_data) <= offset + 32:
+        raise ValueError("truncated create_pool coin creator")
+    if instruction_data[offset + 32] not in (0, 1):
+        raise ValueError("invalid create_pool mayhem flag")
+    return b58encode(creator) if any(creator) else None
 
 
 def _create_creator_argument(instruction_data: bytes, definition: dict[str, Any]) -> str:
@@ -284,6 +306,14 @@ def decode_transaction(transaction: dict[str, Any], registry: dict[str, dict[str
             except (ValueError, UnicodeDecodeError):
                 continue
             account_map["creator_argument"] = actor
+        elif name == "create_pool":
+            actor = account_map.get("creator")
+            try:
+                coin_creator = _create_pool_coin_creator_argument(raw, definition)
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if coin_creator:
+                account_map["coin_creator_argument"] = coin_creator
         else:
             actor = account_map.get("user")
         if not actor or not mint:

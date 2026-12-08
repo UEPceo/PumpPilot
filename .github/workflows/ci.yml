@@ -24,6 +24,21 @@ jobs:
       - uses: actions/checkout@v4
       - name: Validate deployment Compose model
         run: docker compose --env-file deployment/.env.example -f deployment/docker-compose.yml config --quiet
+      - name: Syntax-check isolated P0 acceptance runner and decision binding
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n deployment/run_p0_localnet_acceptance.sh
+          bash -n deployment/apply_vps_update.sh
+          grep -Fq 'VPS_DATABASE_URL_MUST_TARGET_COMPOSE_POSTGRES' deployment/apply_vps_update.sh
+          grep -Fq 'mktemp "$BACKUP_DIR/pumppilot-' deployment/apply_vps_update.sh
+          grep -Fq 'XXXXXX")' deployment/apply_vps_update.sh
+          if grep -Fq '\${' deployment/run_p0_localnet_acceptance.sh; then
+            echo "::error::Literal escaped shell variable expansion would break the P0 acceptance runner."
+            exit 1
+          fi
+          grep -Fq 'MANIFEST_ARGS=(--auto-manifest --mint "$MINT")' deployment/run_p0_localnet_acceptance.sh
+          grep -Fq 'find_entry_decision "" true' deployment/run_p0_localnet_acceptance.sh
 
   engine-tests:
     name: Rust engine tests
@@ -171,11 +186,13 @@ jobs:
           cache: pip
           cache-dependency-path: collector/requirements.txt
       - name: Install pinned collector dependencies
-        run: python -m pip install -r collector/requirements.txt
+        run: python -m pip install -r collector/requirements.txt pytest==8.3.4
       - name: Compile collector
         run: python -m compileall -q collector
       - name: Run collector and API security tests
         run: python -m unittest discover -s collector/tests -v
+      - name: Run strategy-evidence field tests
+        run: python -m pytest collector/tests/test_strategy_evidence_fields.py -q
 
   collector-integration:
     name: PostgreSQL API and relay integration

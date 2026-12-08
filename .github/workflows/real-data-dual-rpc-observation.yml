@@ -20,19 +20,18 @@ concurrency:
 
 jobs:
   observe:
-    name: Chainstack + PublicNode read-only observation
+    name: PublicNode + Solana Foundation read-only observation
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       DATABASE_URL: ${{ secrets.PUMPPILOT_RESEARCH_DATABASE_URL }}
-      SOLANA_PROVIDER_A_ID: chainstack
-      SOLANA_PROVIDER_A_HTTP: ${{ secrets.SOLANA_PROVIDER_A_HTTP }}
-      SOLANA_PROVIDER_A_WS: ${{ secrets.SOLANA_PROVIDER_A_WS }}
-      # Chainstack authenticates in the HTTPS/WSS endpoint URL; do not attach a legacy Helius bearer token.
+      SOLANA_PROVIDER_A_ID: publicnode
+      SOLANA_PROVIDER_A_HTTP: https://solana-rpc.publicnode.com
+      SOLANA_PROVIDER_A_WS: wss://solana-rpc.publicnode.com
       SOLANA_PROVIDER_A_BEARER_TOKEN: ""
-      SOLANA_PROVIDER_B_ID: publicnode
-      SOLANA_PROVIDER_B_HTTP: https://solana-rpc.publicnode.com
-      SOLANA_PROVIDER_B_WS: wss://solana-rpc.publicnode.com
+      SOLANA_PROVIDER_B_ID: solana-public
+      SOLANA_PROVIDER_B_HTTP: https://api.mainnet-beta.solana.com
+      SOLANA_PROVIDER_B_WS: wss://api.mainnet-beta.solana.com
       SOLANA_PROVIDER_B_BEARER_TOKEN: ""
       COLLECTOR_COMMITMENT: confirmed
       LOG_LEVEL: INFO
@@ -75,20 +74,24 @@ jobs:
             echo "::error::observation_minutes must be an integer from 1 to 8."
             exit 1
           fi
-          for name in DATABASE_URL SOLANA_PROVIDER_A_HTTP SOLANA_PROVIDER_A_WS; do
-            if [ -z "${!name:-}" ]; then
-              echo "::error::Missing repository Actions secret for ${name}. Add PUMPPILOT_RESEARCH_DATABASE_URL, SOLANA_PROVIDER_A_HTTP and SOLANA_PROVIDER_A_WS in Settings > Secrets and variables > Actions."
-              exit 1
-            fi
-          done
+          if [ -z "${DATABASE_URL:-}" ]; then
+            echo "::error::Missing repository Actions secret PUMPPILOT_RESEARCH_DATABASE_URL."
+            exit 1
+          fi
           python - <<'PY'
           import os
           from urllib.parse import urlparse
-          assert urlparse(os.environ["SOLANA_PROVIDER_A_HTTP"]).scheme == "https"
-          assert urlparse(os.environ["SOLANA_PROVIDER_A_WS"]).scheme == "wss"
-          assert urlparse(os.environ["SOLANA_PROVIDER_A_HTTP"]).hostname != "solana-rpc.publicnode.com"
-          assert urlparse(os.environ["SOLANA_PROVIDER_A_WS"]).hostname != "solana-rpc.publicnode.com"
-          print("Chainstack and PublicNode are configured on distinct RPC hosts.")
+          hosts = []
+          for key in ("SOLANA_PROVIDER_A_HTTP", "SOLANA_PROVIDER_A_WS", "SOLANA_PROVIDER_B_HTTP", "SOLANA_PROVIDER_B_WS"):
+              parsed = urlparse(os.environ[key])
+              if parsed.scheme not in {"https", "wss"} or not parsed.hostname:
+                  raise SystemExit("RPC endpoint must be https or wss: " + key)
+              hosts.append(parsed.hostname.lower())
+          if hosts[0] != "solana-rpc.publicnode.com" or hosts[2] != "api.mainnet-beta.solana.com":
+              raise SystemExit("provider hosts drifted from the keyless publicnode + solana-public pair")
+          if hosts[0] == hosts[2] or hosts[1] == hosts[3]:
+              raise SystemExit("provider hosts must be independent")
+          print("publicnode and solana-public are configured on distinct RPC hosts.")
           PY
       - uses: dtolnay/rust-toolchain@stable
       - name: Build Rust StrategyInput/PAPER observer
@@ -134,7 +137,7 @@ jobs:
                                 )
                            )
                          GROUP BY r.provider_id ORDER BY r.provider_id""",
-                      ["chainstack", "publicnode"], age, DECODER_VERSION,
+                      ["publicnode", "solana-public"], age, DECODER_VERSION,
                   )
                   total = sum(int(row["eligible"]) for row in rows)
                   print(json.dumps({"max_age_seconds": age, "eligible_by_provider": [dict(row) for row in rows],
@@ -300,9 +303,35 @@ jobs:
                   recent_tokens = await conn.fetchval(
                       "SELECT count(DISTINCT mint) FROM collector_decoded_events WHERE received_at >= $1::timestamptz", window_start
                   )
+                  # A slot heartbeat is not event quorum. Require the exact same decoded
+                  # instruction to be independently observed by both configured RPC feeds.
+                  quorum_events = await conn.fetchval(
+                      """SELECT count(*) FROM (
+                           SELECT signature,slot,event_index,program_id,instruction_name,
+                                  relation,actor_wallet,mint,decoder_version
+                           FROM collector_decoded_event_sources
+                           WHERE received_at >= $1::timestamptz
+                             AND provider_id=ANY($2::text[])
+                           GROUP BY signature,slot,event_index,program_id,instruction_name,
+                                    relation,actor_wallet,mint,decoder_version
+                           HAVING count(DISTINCT provider_id)=2
+                         ) matched""",
+                      window_start, ["publicnode", "solana-public"]
+                  )
+                  source_counts = await conn.fetch(
+                      """SELECT provider_id,count(*) AS source_events
+                         FROM collector_decoded_event_sources
+                         WHERE received_at >= $1::timestamptz
+                           AND provider_id=ANY($2::text[])
+                         GROUP BY provider_id ORDER BY provider_id""",
+                      window_start, ["publicnode", "solana-public"]
+                  )
+                  provider_source_counts = {row["provider_id"]: int(row["source_events"]) for row in source_counts}
                   print(json.dumps({"providers": [dict(x) for x in feeds], "row_counts": counts,
-                                    "observation_started_at": started_at, "decoded_tokens_in_window": recent_tokens}, default=str, sort_keys=True))
-                  required = {"chainstack", "publicnode"}
+                                    "observation_started_at": started_at, "decoded_tokens_in_window": recent_tokens,
+                                    "independent_source_events": provider_source_counts,
+                                    "exact_dual_rpc_quorum_events": int(quorum_events or 0)}, default=str, sort_keys=True))
+                  required = {"publicnode", "solana-public"}
                   selected = [x for x in feeds if x["provider_id"] in required]
                   if {x["provider_id"] for x in selected} != required:
                       raise SystemExit("Both provider registrations are not present")
@@ -314,6 +343,10 @@ jobs:
                       raise SystemExit("No new on-chain notifications were persisted during this run")
                   if counts["decoded_events_in_window"] < 1:
                       raise SystemExit("No new on-chain events were decoded during this run")
+                  if any(provider_source_counts.get(provider, 0) < 1 for provider in required):
+                      raise SystemExit("Both independent RPC providers must contribute decoded event sources during this observation window")
+                  if int(quorum_events or 0) < 1:
+                      raise SystemExit("No exact decoded transaction event reached two-provider quorum; slot heartbeats are insufficient")
                   if counts["market_snapshots_in_window"] < 1:
                       raise SystemExit("No new DEX Screener snapshots were persisted during this run")
                   if counts["collector_ohlcv_candles"] < 1:

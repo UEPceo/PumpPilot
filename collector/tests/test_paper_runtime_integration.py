@@ -3,6 +3,7 @@ import os
 import time
 import unittest
 import uuid
+from unittest.mock import patch
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -10,7 +11,7 @@ import asyncpg
 from aiohttp.test_utils import TestClient, TestServer
 
 from collector import migrate
-from collector.api import create_app
+from collector.api import create_app, _runtime_calibration_status
 from collector.paper_ledger import create_paper_account
 from collector.auth import internal_request_signature
 from collector.decoder import b58encode
@@ -31,14 +32,110 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.account_id = await create_paper_account(
             self.pool, "validated", "internal runtime integration account"
         )
+        self._old_provider_a = os.environ.get("SOLANA_PROVIDER_A_ID")
+        self._old_provider_b = os.environ.get("SOLANA_PROVIDER_B_ID")
+        self.provider_a = f"runtime-a-{self.account_id.hex}"
+        self.provider_b = f"runtime-b-{self.account_id.hex}"
+        os.environ["SOLANA_PROVIDER_A_ID"] = self.provider_a
+        os.environ["SOLANA_PROVIDER_B_ID"] = self.provider_b
         async with self.pool.acquire() as conn:
+            for provider_id in (self.provider_a, self.provider_b):
+                await conn.execute(
+                    """INSERT INTO collector_feeds(
+                         provider_id,endpoint_label,enabled,connected,integrity_blocked,last_heartbeat_at
+                       ) VALUES($1,$1,TRUE,TRUE,FALSE,now())
+                       ON CONFLICT(provider_id) DO UPDATE SET enabled=TRUE,connected=TRUE,
+                         integrity_blocked=FALSE,last_heartbeat_at=now()""",
+                    provider_id,
+                )
             await conn.execute(
                 """INSERT INTO runtime_learning_calibration
                    (id,started_at,min_duration_seconds,required_decoded_events,
                     required_graph_edges,required_curve_quotes,required_market_snapshots,completed_at)
                    VALUES(1,now()-interval '2 days',3600,1,1,1,1,now())
-                   ON CONFLICT(id) DO UPDATE SET completed_at=EXCLUDED.completed_at"""
+                   ON CONFLICT(id) DO UPDATE SET
+                     started_at=EXCLUDED.started_at,min_duration_seconds=EXCLUDED.min_duration_seconds,
+                     required_decoded_events=EXCLUDED.required_decoded_events,
+                     required_graph_edges=EXCLUDED.required_graph_edges,
+                     required_curve_quotes=EXCLUDED.required_curve_quotes,
+                     required_market_snapshots=EXCLUDED.required_market_snapshots,
+                     completed_at=EXCLUDED.completed_at"""
             )
+        self.calibration_mint = b58encode(uuid.uuid4().bytes * 2)
+        calibration_creator = b58encode(uuid.uuid4().bytes * 2)
+        self.calibration_signature = uuid.uuid4().hex * 2
+        self.calibration_wallet = b58encode(uuid.uuid4().bytes * 2)
+        calibration_now = datetime.now(timezone.utc)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO token_launches
+                   (mint,creator,created_slot,program_id,decoder_version,completeness)
+                   VALUES($1,$2,123,$3,'runtime-calibration-test','complete')
+                   ON CONFLICT(mint) DO NOTHING""",
+                self.calibration_mint, calibration_creator, PUMP_PROGRAM_ID,
+            )
+            await conn.execute(
+                """INSERT INTO collector_decoded_events(
+                     signature,slot,event_index,program_id,instruction_name,relation,
+                     actor_wallet,mint,provider_id,observed_at,decoder_version,account_map)
+                   VALUES($1,123,0,$2,'buy','bought',$3,$4,$5,$6,'runtime-calibration-test','{}'::jsonb)""",
+                self.calibration_signature, PUMP_PROGRAM_ID, self.calibration_wallet,
+                self.calibration_mint, self.provider_a, calibration_now,
+            )
+            for provider_id in (self.provider_a, self.provider_b):
+                await conn.execute(
+                    """INSERT INTO collector_decoded_event_sources(
+                         signature,slot,event_index,program_id,provider_id,instruction_name,
+                         relation,actor_wallet,mint,decoder_version,observed_at,account_map)
+                       VALUES($1,123,0,$2,$3,'buy','bought',$4,$5,'runtime-calibration-test',$6,'{}'::jsonb)""",
+                    self.calibration_signature, PUMP_PROGRAM_ID, provider_id,
+                    self.calibration_wallet, self.calibration_mint, calibration_now,
+                )
+            for entity_id, kind in ((self.calibration_wallet, "wallet"), (self.calibration_mint, "token")):
+                await conn.execute(
+                    """INSERT INTO wallet_graph_nodes(
+                         entity_id,entity_kind,label,first_seen_at,last_seen_at,label_source)
+                       VALUES($1,$2,$1,$3,$3,'runtime-calibration-test')
+                       ON CONFLICT(entity_id) DO NOTHING""",
+                    entity_id, kind, calibration_now,
+                )
+            edge_id = await conn.fetchval(
+                """INSERT INTO wallet_graph_edges(
+                     from_entity_id,to_entity_id,relation,first_seen_at,last_seen_at,event_count,confidence)
+                   VALUES($1,$2,'bought',$3,$3,1,0.9)
+                   ON CONFLICT(from_entity_id,to_entity_id,relation)
+                   DO UPDATE SET last_seen_at=EXCLUDED.last_seen_at
+                   RETURNING id""",
+                self.calibration_wallet, self.calibration_mint, calibration_now,
+            )
+            await conn.execute(
+                """INSERT INTO wallet_graph_evidence(
+                     edge_id,provider_id,signature,slot,event_index,observed_at,confidence,note)
+                   VALUES($1,$2,$3,123,0,$4,0.9,'runtime calibration fixture')
+                   ON CONFLICT(signature,event_index) DO NOTHING""",
+                edge_id, self.provider_a, self.calibration_signature, calibration_now,
+            )
+            await conn.execute(
+                """INSERT INTO collector_market_snapshots(
+                     token_mint,pair_address,target_is_base,price_usd,liquidity_usd,
+                     observed_at,source,raw_payload)
+                   VALUES($1,'runtime-calibration-pair',TRUE,1.0,5000,$2,'dexscreener','{}'::jsonb)""",
+                self.calibration_mint, calibration_now,
+            )
+        self.calibration_curve = b58encode(uuid.uuid4().bytes * 2)
+        await persist_quote(
+            self.pool,
+            CurveState(
+                mint=self.calibration_mint, address=self.calibration_curve, slot=123,
+                virtual_token_reserves=1_000_000_000_000,
+                virtual_quote_reserves=30_000_000_000,
+                real_token_reserves=800_000_000_000,
+                real_quote_reserves=1_000_000_000,
+                token_total_supply=1_000_000_000_000_000,
+                complete=False, creator=calibration_creator, quote_mint=None,
+            ),
+            Decimal("0.1"),
+        )
         self.client = TestClient(TestServer(
             create_app(self.pool, JWT_SECRET, INTERNAL_SECRET)
         ))
@@ -47,7 +144,40 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.client.close()
+        async with self.pool.acquire() as conn:
+            await conn.execute("DELETE FROM wallet_graph_evidence WHERE signature=$1", self.calibration_signature)
+            await conn.execute("DELETE FROM collector_decoded_event_sources WHERE signature=$1", self.calibration_signature)
+            await conn.execute("DELETE FROM collector_decoded_events WHERE signature=$1", self.calibration_signature)
+            await conn.execute(
+                """DELETE FROM wallet_graph_edges
+                   WHERE (from_entity_id=$1 AND to_entity_id=$2 AND relation='bought')
+                      OR (from_entity_id=$2 AND to_entity_id=$3 AND relation='trades_in')""",
+                self.calibration_wallet, self.calibration_mint, self.calibration_curve,
+            )
+            await conn.execute(
+                "DELETE FROM wallet_graph_nodes WHERE entity_id=ANY($1::text[])",
+                [self.calibration_wallet, self.calibration_mint, self.calibration_curve],
+            )
+            await conn.execute("DELETE FROM pumpfun_curve_quotes WHERE mint=$1", self.calibration_mint)
+            await conn.execute("DELETE FROM collector_market_snapshots WHERE token_mint=$1", self.calibration_mint)
+            await conn.execute("DELETE FROM token_launches WHERE mint=$1", self.calibration_mint)
+            await conn.execute(
+                "DELETE FROM collector_decoded_event_sources WHERE provider_id=ANY($1::text[])",
+                [self.provider_a, self.provider_b],
+            )
+            await conn.execute(
+                "DELETE FROM collector_feeds WHERE provider_id=ANY($1::text[])",
+                [self.provider_a, self.provider_b],
+            )
         await self.pool.close()
+        if self._old_provider_a is None:
+            os.environ.pop("SOLANA_PROVIDER_A_ID", None)
+        else:
+            os.environ["SOLANA_PROVIDER_A_ID"] = self._old_provider_a
+        if self._old_provider_b is None:
+            os.environ.pop("SOLANA_PROVIDER_B_ID", None)
+        else:
+            os.environ["SOLANA_PROVIDER_B_ID"] = self._old_provider_b
 
     def signed_headers(self, method, path, body=b"", nonce=None):
         timestamp = str(int(time.time()))
@@ -149,6 +279,37 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 409)
         payload = await response.json()
         self.assertEqual(payload["error"], "learning_calibration_locked")
+
+    async def test_research_paper_entry_is_allowed_during_first_open_calibration(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute("DELETE FROM runtime_learning_calibration WHERE id=1")
+        research_account_id = await create_paper_account(
+            self.pool, "research", "calibration research entry integration account"
+        )
+        payload = self.entry_body()
+        payload["account_id"] = str(research_account_id)
+        payload["decision"]["action"] = "EnterPaperResearch"
+        payload["decision"]["research_mode"] = True
+        payload["request"]["idempotency_key"] = f"research-runtime-{research_account_id}"
+        payload["position"]["position_id"] = f"research-runtime-{research_account_id}"
+        response, _, _ = await self.post_signed_json(
+            "/internal/v1/paper/entry", payload
+        )
+        self.assertEqual(response.status, 200)
+        result = await response.json()
+        self.assertFalse(result["replayed"])
+        self.assertEqual(result["status"], "filled")
+        async with self.pool.acquire() as conn:
+            mode = await conn.fetchval(
+                "SELECT account_mode FROM paper_accounts WHERE account_id=$1",
+                research_account_id,
+            )
+            fills = await conn.fetchval(
+                "SELECT count(*) FROM paper_fills WHERE position_id=$1",
+                f"research-runtime-{research_account_id}",
+            )
+        self.assertEqual(mode, "research")
+        self.assertEqual(fills, 1)
 
     async def test_gecko_global_request_slots_are_durable_and_spaced(self):
         async with self.pool.acquire() as conn:
@@ -426,7 +587,11 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         request_path = f"{path}?account_id={self.account_id}"
         denied = await self.client.get(path)
         self.assertEqual(denied.status, 401)
-        response = await self.client.get(request_path, headers=self.signed_headers("GET", path))
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": provider_a,
+            "SOLANA_PROVIDER_B_ID": provider_b,
+        }):
+            response = await self.client.get(request_path, headers=self.signed_headers("GET", path))
         self.assertEqual(response.status, 200)
         payload = await response.json()
         self.assertEqual(payload["schema_version"], 1)
@@ -440,6 +605,11 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(launch_behaviour["data"]["organic_buyers_30s"], 0)
         self.assertEqual(launch_behaviour["data"]["unique_buyers_5m"], 0)
         self.assertIsNone(launch_behaviour["data"]["creator_sold_within_60s"])
+        self.assertIsNone(launch_behaviour["data"]["creator_bundle_supply_pct"])
+        self.assertIsNone(launch_behaviour["data"]["first_block_external_buyers"])
+        self.assertIsNone(launch_behaviour["data"]["sniper_wallets_first_3_blocks"])
+        self.assertIsNone(launch_behaviour["data"]["wash_trade_suspected"])
+        self.assertIsNone(launch_behaviour["data"]["creator_prior_launches_60m"])
         snapshot = payload["components"]["token_snapshot"]["data"]
         self.assertFalse(snapshot["mint_authority_active"])
         self.assertTrue(snapshot["freeze_authority_active"])
@@ -448,6 +618,13 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(authority["data"]["provider_agreement_count"], 2)
         self.assertEqual(authority["data"]["freeze_authority"], "FreezeAuthority111111111111111111111111111")
         self.assertIsNone(authority["data"]["top10_holder_pct"])
+        self.assertIs(authority["data"]["permanent_delegate"], False)
+        self.assertIs(authority["data"]["transfer_hook_present"], False)
+        self.assertIs(authority["data"]["default_frozen"], False)
+        self.assertIs(authority["data"]["non_transferable"], False)
+        self.assertEqual(authority["data"]["transfer_fee_pct"], 0.0)
+        self.assertIsNone(authority["data"]["creator_funding_cluster_detected"])
+        self.assertIsNone(snapshot["creator_rug_rate"])
         self.assertEqual(authority["data"]["top10_account_balance_pct"], "25.0000")
         self.assertEqual(authority["data"]["holder_sample"]["provider_agreement_count"], 2)
         self.assertEqual(authority["data"]["holder_sample"]["mapped_owner_count"], 1)
@@ -616,6 +793,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         buyer = b58encode(uuid.uuid4().bytes * 2)
         provider_a = f"onchain-a-{uuid.uuid4().hex}"
         provider_b = f"onchain-b-{uuid.uuid4().hex}"
+        stale_provider = f"onchain-stale-{uuid.uuid4().hex}"
         signature_buy = f"sig-buy-{uuid.uuid4().hex}"
         signature_sell = f"sig-sell-{uuid.uuid4().hex}"
         previous_signature = f"sig-previous-buy-{uuid.uuid4().hex}"
@@ -630,6 +808,12 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                            ) VALUES($1,$2,TRUE,TRUE,FALSE,now())""",
                         provider, provider,
                     )
+                await conn.execute(
+                    """INSERT INTO collector_feeds(
+                         provider_id,endpoint_label,enabled,connected,integrity_blocked,last_heartbeat_at
+                       ) VALUES($1,$2,TRUE,FALSE,FALSE,now())""",
+                    stale_provider, stale_provider,
+                )
                 await conn.execute(
                     """INSERT INTO token_launches(
                          mint,creator,created_slot,created_at,program_id,decoder_version,first_seen_provider
@@ -689,10 +873,45 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         signature, event_index, program, provider_a, actor, mint, direction, age_seconds,
                     )
             path = f"/internal/v1/market/{mint}/context"
-            response = await self.client.get(path, headers=self.signed_headers("GET", path))
+            with patch.dict(os.environ, {
+                "SOLANA_PROVIDER_A_ID": provider_a,
+                "SOLANA_PROVIDER_B_ID": provider_b,
+            }):
+                response = await self.client.get(path, headers=self.signed_headers("GET", path))
             self.assertEqual(response.status, 200)
             result = await response.json()
+            self.assertTrue(result["feed_healthy"])
             self.assertTrue(result["onchain_evidence_fresh"])
+
+            # A third, stale provider must not substitute for the configured pair.
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    """UPDATE collector_decoded_event_sources
+                       SET actor_wallet='mismatched-wallet'
+                       WHERE provider_id=$1 AND signature=ANY($2::text[])""",
+                    provider_b, [signature_buy, signature_sell],
+                )
+                await conn.execute(
+                    """INSERT INTO collector_decoded_event_sources(
+                         signature,slot,event_index,program_id,provider_id,instruction_name,
+                         relation,actor_wallet,mint,decoder_version,observed_at,received_at,account_map
+                       )
+                       SELECT signature,slot,event_index,program_id,$2,instruction_name,
+                              relation,actor_wallet,mint,decoder_version,observed_at,received_at,account_map
+                       FROM collector_decoded_event_sources
+                       WHERE provider_id=$1 AND signature=ANY($3::text[])""",
+                    provider_a, stale_provider, [signature_buy, signature_sell],
+                )
+            with patch.dict(os.environ, {
+                "SOLANA_PROVIDER_A_ID": provider_a,
+                "SOLANA_PROVIDER_B_ID": provider_b,
+            }):
+                response = await self.client.get(path, headers=self.signed_headers("GET", path))
+            self.assertEqual(response.status, 200)
+            mismatched = await response.json()
+            self.assertTrue(mismatched["feed_healthy"])
+            self.assertFalse(mismatched["onchain_evidence_fresh"])
+            self.assertLess(mismatched["onchain_provider_agreement_coverage_pct"], 100)
             self.assertEqual(result["onchain_event_count_5m"], 3)
             self.assertEqual(result["onchain_unique_buyers_30s"], 1)
             self.assertEqual(result["onchain_unique_sellers_30s"], 1)
@@ -717,7 +936,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await conn.execute("DELETE FROM token_launches WHERE mint=$1", mint)
                 await conn.execute(
                     "DELETE FROM collector_feeds WHERE provider_id=ANY($1::text[])",
-                    [provider_a, provider_b],
+                    [provider_a, provider_b, stale_provider],
                 )
 
     async def test_runtime_heartbeat_is_authenticated_and_idempotent_per_cycle(self):

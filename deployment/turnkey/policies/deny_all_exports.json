@@ -1,0 +1,5 @@
+{
+  "policyName": "PumpPilot - deny wallet and private-key exports",
+  "effect": "EFFECT_DENY",
+  "condition": "activity.action == 'EXPORT'"
+}

@@ -1,0 +1,1149 @@
+"""Live strategy-input fields the Rust engine requires and the API used to omit.
+
+Values come from collector observations and RPC payloads the collector already
+stores. None means the observation is missing, inconsistent, or stale. A boolean
+false or a numeric zero is emitted only when the queried evidence positively
+shows absence. This module does not write launch_checkpoints rows; that producer
+is separate and deliberately leaves holder, distribution, and executable-sell
+columns null.
+"""
+from __future__ import annotations
+
+import math
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+
+from .sell_depth import executable_sell_depth_ratio
+from .token2022_extensions import TOKEN_2022_PROGRAM, TOKEN_PROGRAM
+
+LARGEST_ACCOUNT_CAP = 20
+PRIOR_DETAIL_LIMIT = 40
+EVENT_ROW_LIMIT = 2_000
+LOOKBACK_60M_MS = 60 * 60 * 1000
+WINDOW_60S_MS = 60_000
+WINDOW_5M_MS = 300_000
+MARKET_FRESH_MS = 120_000
+QUOTE_FRESH_MS = 120_000
+LIQUIDITY_THEN_MIN_MS = 45_000
+LIQUIDITY_THEN_MAX_MS = 90_000
+RECONCILED_FLOW_STATUSES = {
+    "single_swap_quote_reconciled",
+    "single_swap_instruction_quote_exact",
+}
+CREATOR_DUMP_60S_PCT = Decimal("10")
+CREATOR_DUMP_5M_PCT = Decimal("20")
+
+# Rust reads these from launch_behaviour.data.checkpoint, not from the sibling fields.
+CHECKPOINT_OVERLAY_KEYS = (
+    "unique_buyers",
+    "top1_holder_pct",
+    "top5_holder_pct",
+    "top10_holder_pct",
+    "liquidity_quote",
+    "sell_quote_available",
+    "sell_quote_age_ms",
+    "sell_price_impact_pct",
+    "sell_depth_to_position_ratio",
+)
+
+
+
+def _finite(value) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return number
+
+
+def _whole(value) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        if isinstance(value, str) and not value.strip():
+            return None
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number
+
+
+def _ms(value) -> int | None:
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return int(value.timestamp() * 1000)
+    return _whole(value)
+
+
+def _pct(part: int, whole: int) -> float | None:
+    if whole <= 0 or part < 0 or part > whole:
+        return None
+    try:
+        value = (Decimal(part) * Decimal(100) / Decimal(whole)).quantize(Decimal("0.0001"))
+    except (InvalidOperation, ValueError):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number < 0 or number > 100:
+        return None
+    return number
+
+
+def _u32(value: int | None) -> int | None:
+    if value is None or value < 0 or value > 2**32 - 1:
+        return None
+    return value
+
+
+def holder_concentration(accounts, supply_raw) -> dict | None:
+    """Supply share of the largest token accounts returned by getTokenLargestAccounts.
+
+    Fewer than 20 accounts are the full set only when they sum to supply.
+    Twenty accounts still identify the exact ten largest even when smaller
+    accounts exist. Any other shape is unknown.
+    """
+    supply = _whole(supply_raw)
+    if not isinstance(accounts, list) or not accounts or supply is None or supply <= 0:
+        return None
+    if len(accounts) > LARGEST_ACCOUNT_CAP:
+        return None
+    amounts = []
+    owners = []
+    for account in accounts:
+        if not isinstance(account, dict):
+            return None
+        amount = _whole(account.get("amount_raw"))
+        owner = account.get("owner")
+        if amount is None or amount < 0 or not isinstance(owner, str) or not owner:
+            return None
+        amounts.append(amount)
+        owners.append(owner)
+    total = sum(amounts)
+    if total > supply:
+        return None
+    complete = total == supply
+    if len(amounts) < LARGEST_ACCOUNT_CAP and not complete:
+        return None
+    ordered = sorted(amounts, reverse=True)
+
+    def take(count: int) -> float | None:
+        return _pct(sum(ordered[:count]), supply)
+
+    top1, top5, top10 = take(1), take(5), take(10)
+    if top1 is None or top5 is None or top10 is None:
+        return None
+    return {
+        "top1_holder_pct": top1,
+        "top5_holder_pct": top5,
+        "top10_holder_pct": top10,
+        "supply_accounted": complete,
+        "owners": owners,
+        "amounts": amounts,
+    }
+
+
+def holder_concentration_from_rpc(body: dict, supply_raw) -> dict | None:
+    """Map a getTokenLargestAccounts response. Amounts are account balances, not estimates."""
+    try:
+        if body.get("error"):
+            return None
+        values = body["result"]["value"]
+    except (AttributeError, KeyError, TypeError):
+        return None
+    if not isinstance(values, list) or len(values) > LARGEST_ACCOUNT_CAP:
+        return None
+    accounts = []
+    for item in values:
+        if not isinstance(item, dict):
+            return None
+        address = item.get("address")
+        amount = item.get("amount")
+        if not isinstance(address, str) or not address:
+            return None
+        accounts.append({"owner": address, "amount_raw": amount})
+    return holder_concentration(accounts, supply_raw)
+
+
+def mint_controls_from_authority_rows(rows) -> dict | None:
+    """Agree two fresh mint observations. Legacy rows without a parse status are SPL-only."""
+    if not isinstance(rows, (list, tuple)) or len(rows) != 2:
+        return None
+    first, second = rows
+    statuses = [first.get("extensions_parse_status"), second.get("extensions_parse_status")]
+    if all(status in (None, "") for status in statuses):
+        return _legacy_mint_controls(first, second)
+    if statuses[0] != statuses[1] or statuses[0] in (None, "", "unparsed"):
+        return None
+    keys = (
+        "permanent_delegate", "transfer_hook_present", "default_frozen",
+        "non_transferable", "transfer_fee_bps",
+    )
+    if any(first.get(key) != second.get(key) for key in keys):
+        return None
+    if any(not isinstance(first.get(key), bool) for key in keys[:4]):
+        return None
+    fee_bps = first.get("transfer_fee_bps")
+    if fee_bps is None:
+        fee_pct = None
+    else:
+        parsed = _whole(fee_bps)
+        if parsed is None or parsed < 0 or parsed > 10_000:
+            return None
+        fee_pct = float(Decimal(parsed) / Decimal(100))
+    return {
+        "permanent_delegate": first["permanent_delegate"],
+        "transfer_hook_present": first["transfer_hook_present"],
+        "default_frozen": first["default_frozen"],
+        "non_transferable": first["non_transferable"],
+        "transfer_fee_pct": fee_pct,
+    }
+
+
+def _legacy_mint_controls(first: dict, second: dict) -> dict | None:
+    if first.get("token_2022_extensions_present") or second.get("token_2022_extensions_present"):
+        return None
+    owners = {first.get("owner_program"), second.get("owner_program")}
+    if len(owners) != 1:
+        return None
+    owner = next(iter(owners))
+    lengths = [first.get("account_data_len"), second.get("account_data_len")]
+    if any(length not in (None, 82) for length in lengths):
+        return None
+    if owner == TOKEN_PROGRAM or (owner == TOKEN_2022_PROGRAM and not first.get("token_2022_extensions_present")):
+        return {
+            "permanent_delegate": False,
+            "transfer_hook_present": False,
+            "default_frozen": False,
+            "non_transferable": False,
+            "transfer_fee_pct": 0.0,
+        }
+    return None
+
+
+def _slot_covered(evidence: dict, slot: int | None) -> bool:
+    if slot is None:
+        return False
+    covered = evidence.get("slot_covered") or {}
+    return covered.get(slot) is True or covered.get(str(slot)) is True
+
+
+def _launch_index_trusted(evidence: dict) -> bool:
+    return (
+        evidence.get("launch_completeness") == "complete"
+        and isinstance(evidence.get("creator"), str)
+        and evidence.get("creator")
+        and evidence.get("created_at_ms") is not None
+        and evidence.get("prior_count") is not None
+    )
+
+
+def _creator_prior_launches_60m(evidence: dict) -> int | None:
+    if not _launch_index_trusted(evidence):
+        return None
+    complete = evidence.get("prior_60m_complete")
+    other = evidence.get("prior_60m_other")
+    if not isinstance(complete, int) or not isinstance(other, int) or other < 0 or complete < 0:
+        return None
+    if other > 0:
+        return None
+    return _u32(complete)
+
+
+def _delta_amount(row: dict, relation: str) -> int | None:
+    if row.get("delta_complete") is not True or row.get("relation") != relation:
+        return None
+    amount = _whole(row.get("token_delta"))
+    if amount is None:
+        return None
+    if relation == "sold":
+        if amount > 0:
+            return None
+        return abs(amount)
+    if amount <= 0:
+        return None
+    return amount
+
+
+def _in_window(row: dict, start: int, end: int) -> bool:
+    observed = row.get("observed_at_ms")
+    return isinstance(observed, int) and start <= observed <= end
+
+
+def _creator_sold(evidence: dict, window_ms: int) -> tuple[bool | None, float | None]:
+    created = evidence.get("created_at_ms")
+    creator = evidence.get("creator")
+    supply = _whole(evidence.get("supply_raw"))
+    now_ms = evidence.get("now_ms")
+    if not isinstance(created, int) or not isinstance(creator, str) or not creator:
+        return None, None
+    if not isinstance(now_ms, int):
+        return None, None
+    end = created + window_ms
+    deltas = [
+        row for row in evidence.get("window_deltas") or []
+        if row.get("actor") == creator and row.get("relation") == "sold" and _in_window(row, created, end)
+    ]
+    flows = [
+        row for row in evidence.get("flows") or []
+        if row.get("actor") == creator and row.get("direction") == "outflow_from_token"
+        and _in_window(row, created, end)
+    ]
+    window_closed = now_ms >= end
+    covered = (
+        window_closed
+        and evidence.get("launch_completeness") == "complete"
+        and evidence.get("feed_healthy") is True
+        and not evidence.get("window_deltas_truncated")
+        and not evidence.get("flows_truncated")
+        and _slot_covered(evidence, evidence.get("created_slot"))
+    )
+    unreconciled = [row for row in flows if row.get("reconciled") is not True]
+    reconciled = [row for row in flows if row.get("reconciled") is True]
+    complete_amounts = [_delta_amount(row, "sold") for row in deltas]
+    if reconciled or any(amount is not None for amount in complete_amounts):
+        sold = True
+    elif unreconciled or any(row.get("delta_complete") is not True for row in deltas):
+        return None, None
+    elif covered:
+        sold = False
+    else:
+        return None, None
+    if supply is None or supply <= 0 or not covered:
+        return sold, None
+    if unreconciled or any(amount is None for amount in complete_amounts):
+        return sold, None
+    if reconciled and len([amount for amount in complete_amounts if amount is not None]) < len(reconciled):
+        return sold, None
+    sold_raw = sum(amount or 0 for amount in complete_amounts)
+    return sold, _pct(sold_raw, supply)
+
+
+def _bundle_and_snipers(evidence: dict) -> dict:
+    unknown = {
+        "creator_bundle_supply_pct": None,
+        "first_block_external_buyers": None,
+        "sniper_wallets_first_3_blocks": None,
+    }
+    created_slot = evidence.get("created_slot")
+    creator = evidence.get("creator")
+    supply = _whole(evidence.get("supply_raw"))
+    if not isinstance(created_slot, int) or not isinstance(creator, str) or not creator:
+        return unknown
+    if evidence.get("first_block_truncated"):
+        return unknown
+    watched = {created_slot, created_slot + 1, created_slot + 2}
+    events = [
+        row for row in evidence.get("first_block_events") or []
+        if row.get("slot") in watched
+    ]
+    if any(row.get("provider_count") != 2 for row in events):
+        return unknown
+
+    def buyers(slots: set[int]) -> list[dict] | None:
+        if any(not _slot_covered(evidence, slot) for slot in slots):
+            return None
+        return [
+            row for row in events
+            if row.get("slot") in slots and row.get("relation") == "bought"
+        ]
+
+    first_slot = {created_slot}
+    first_buys = buyers(first_slot)
+    sniper_buys = buyers({created_slot, created_slot + 1, created_slot + 2})
+    result = dict(unknown)
+    if first_buys is not None:
+        result["first_block_external_buyers"] = _u32(len({
+            row.get("actor") for row in first_buys if row.get("actor") not in (None, "", creator)
+        }))
+    if sniper_buys is not None:
+        result["sniper_wallets_first_3_blocks"] = _u32(len({
+            row.get("actor") for row in sniper_buys if row.get("actor") not in (None, "", creator)
+        }))
+    if first_buys is None or supply is None or supply <= 0:
+        return result
+    if not evidence.get("funding_query_ok"):
+        other_buyers = {row.get("actor") for row in first_buys if row.get("actor") not in (None, creator)}
+        if other_buyers:
+            return result
+        bundle_wallets = {creator}
+    else:
+        bundle_wallets = {creator} | _related_wallets(evidence, {
+            row.get("actor") for row in first_buys if isinstance(row.get("actor"), str)
+        })
+    amounts = []
+    for row in first_buys:
+        if row.get("actor") not in bundle_wallets:
+            continue
+        amount = _delta_amount(row, "bought")
+        if amount is None:
+            return result
+        amounts.append(amount)
+    result["creator_bundle_supply_pct"] = _pct(sum(amounts), supply)
+    return result
+
+
+def _related_wallets(evidence: dict, candidates: set[str]) -> set[str]:
+    creator = evidence.get("creator")
+    links = [
+        row for row in evidence.get("funding_links") or []
+        if _whole(row.get("agreement")) is not None and _whole(row.get("agreement")) >= 2
+        and isinstance(row.get("source"), str) and isinstance(row.get("destination"), str)
+        and row.get("source") != row.get("destination")
+    ]
+    sources = {row["source"] for row in links if row["destination"] == creator}
+    related = {row["destination"] for row in links if row["source"] == creator}
+    related |= {row["destination"] for row in links if row["source"] in sources}
+    for edge in evidence.get("graph_edges") or []:
+        if edge.get("provider_confirmed") is not True:
+            continue
+        if edge.get("relation") not in ("funded_by", "cluster_candidate"):
+            continue
+        ends = {edge.get("a"), edge.get("b")}
+        if creator in ends:
+            related |= {wallet for wallet in ends if isinstance(wallet, str)}
+    related.discard(creator)
+    return {wallet for wallet in related if wallet in candidates and wallet != creator}
+
+
+def _funding_cluster(evidence: dict, concentration: dict | None) -> tuple[bool | None, float | None]:
+    if not concentration:
+        return None, None
+    owners = set(concentration["owners"])
+    related = _related_wallets(evidence, owners)
+    positive = bool(related)
+    creator = evidence.get("creator")
+    creator_funding_known = evidence.get("funding_query_ok") is True and any(
+        (_whole(row.get("agreement")) or 0) >= 2 and (
+            row.get("destination") == creator or row.get("source") == creator
+        )
+        for row in evidence.get("funding_links") or []
+    )
+    if positive:
+        detected = True
+    elif concentration.get("supply_accounted") and creator_funding_known and not related:
+        detected = False
+    else:
+        detected = None
+    if detected is False:
+        return False, 0.0
+    if detected is not True or not concentration.get("supply_accounted"):
+        return detected, None
+    supply = _whole(evidence.get("supply_raw")) or _whole(evidence.get("holder_supply_raw"))
+    if supply is None:
+        return detected, None
+    held = 0
+    for owner, amount in zip(concentration["owners"], concentration["amounts"]):
+        if owner in related:
+            held += amount
+    return detected, _pct(held, supply)
+
+
+def _related_sold_pct(evidence: dict, related: set[str] | None, detected: bool | None) -> float | None:
+    if detected is False:
+        return 0.0
+    if detected is not True or not related:
+        return None
+    created = evidence.get("created_at_ms")
+    now_ms = evidence.get("now_ms")
+    supply = _whole(evidence.get("supply_raw"))
+    if not isinstance(created, int) or not isinstance(now_ms, int) or supply is None or supply <= 0:
+        return None
+    if now_ms < created + WINDOW_5M_MS or evidence.get("window_deltas_truncated"):
+        return None
+    if evidence.get("launch_completeness") != "complete" or not _slot_covered(evidence, evidence.get("created_slot")):
+        return None
+    end = created + WINDOW_5M_MS
+    amounts = []
+    for row in evidence.get("window_deltas") or []:
+        if row.get("actor") not in related or row.get("relation") != "sold":
+            continue
+        if not _in_window(row, created, end):
+            continue
+        amount = _delta_amount(row, "sold")
+        if amount is None:
+            return None
+        amounts.append(amount)
+    return _pct(sum(amounts), supply)
+
+
+def _wash_trade(evidence: dict) -> bool | None:
+    created = evidence.get("created_at_ms")
+    now_ms = evidence.get("now_ms")
+    if evidence.get("flows_truncated") or not isinstance(created, int) or not isinstance(now_ms, int):
+        return None
+    end = created + WINDOW_5M_MS
+    by_actor: dict[str, dict[str, bool]] = {}
+    for row in evidence.get("flows") or []:
+        actor = row.get("actor")
+        if not isinstance(actor, str) or not _in_window(row, created, end):
+            continue
+        entry = by_actor.setdefault(actor, {"bought": False, "sold": False, "unreconciled": False})
+        if row.get("reconciled") is not True:
+            entry["unreconciled"] = True
+            continue
+        if row.get("direction") == "inflow_to_token":
+            entry["bought"] = True
+        elif row.get("direction") == "outflow_from_token":
+            entry["sold"] = True
+    if any(item["bought"] and item["sold"] for item in by_actor.values()):
+        return True
+    if any(item["unreconciled"] for item in by_actor.values()):
+        return None
+    covered = (
+        now_ms >= created + WINDOW_60S_MS
+        and evidence.get("launch_completeness") == "complete"
+        and evidence.get("feed_healthy") is True
+        and _slot_covered(evidence, evidence.get("created_slot"))
+    )
+    if covered:
+        return False
+    return None
+
+
+def _rug_rate(evidence: dict) -> float | None:
+    if not _launch_index_trusted(evidence):
+        return None
+    prior_count = evidence.get("prior_count")
+    if not isinstance(prior_count, int) or prior_count < 0:
+        return None
+    if prior_count == 0:
+        return 0.0
+    if prior_count > PRIOR_DETAIL_LIMIT:
+        return None
+    priors = evidence.get("priors") or []
+    if len(priors) != prior_count:
+        return None
+    rugged = 0
+    for prior in priors:
+        verdict = _prior_rugged(prior)
+        if verdict is None:
+            return None
+        if verdict:
+            rugged += 1
+    try:
+        rate = (Decimal(rugged) / Decimal(prior_count)).quantize(Decimal("0.0001"))
+    except (InvalidOperation, ValueError):
+        return None
+    number = float(rate)
+    if not math.isfinite(number) or number < 0 or number > 1:
+        return None
+    return number
+
+
+def _prior_rugged(prior: dict) -> bool | None:
+    if prior.get("completeness") != "complete" or prior.get("created_slot_covered") is not True:
+        return None
+    supply = _whole(prior.get("supply_raw"))
+    created = prior.get("created_at_ms")
+    if supply is None or supply <= 0 or not isinstance(created, int):
+        return None
+    sells = prior.get("sells") or []
+    windows = ((WINDOW_60S_MS, CREATOR_DUMP_60S_PCT), (WINDOW_5M_MS, CREATOR_DUMP_5M_PCT))
+    rugged = False
+    for window_ms, threshold in windows:
+        amounts = []
+        for row in sells:
+            if not _in_window(row, created, created + window_ms):
+                continue
+            amount = _delta_amount(row, "sold")
+            if amount is None:
+                return None
+            amounts.append(amount)
+        pct = _pct(sum(amounts), supply)
+        if pct is None:
+            return None
+        if Decimal(str(pct)) >= threshold:
+            rugged = True
+    return rugged
+
+
+def _market_numbers(evidence: dict) -> dict:
+    age = evidence.get("market_age_ms")
+    fresh = isinstance(age, int) and 0 <= age <= MARKET_FRESH_MS
+    liquidity_now = _finite(evidence.get("liquidity_now_quote")) if fresh else None
+    if liquidity_now is not None and liquidity_now < 0:
+        liquidity_now = None
+    then_age = evidence.get("liquidity_then_age_ms")
+    then_ok = (
+        fresh and isinstance(then_age, int)
+        and LIQUIDITY_THEN_MIN_MS <= then_age <= LIQUIDITY_THEN_MAX_MS
+        and evidence.get("liquidity_then_same_market") is True
+    )
+    liquidity_then = _finite(evidence.get("liquidity_then_quote")) if then_ok else None
+    if liquidity_then is not None and liquidity_then < 0:
+        liquidity_then = None
+    price_now = _finite(evidence.get("price_now")) if then_ok else None
+    price_then = _finite(evidence.get("price_then")) if then_ok else None
+    drawdown = None
+    if price_now is not None and price_then is not None and price_then > 0 and price_now >= 0:
+        raw = (price_then - price_now) / price_then * 100
+        if math.isfinite(raw) and 0 <= raw <= 100:
+            drawdown = float(Decimal(str(raw)).quantize(Decimal("0.0001"))) if raw else 0.0
+        elif math.isfinite(raw) and raw < 0:
+            drawdown = 0.0
+    return {
+        "liquidity_quote": liquidity_now,
+        "liquidity_60s_ago_quote": liquidity_then,
+        "price_drawdown_60s_pct": drawdown,
+    }
+
+
+def _sell_quote(evidence: dict) -> dict:
+    observed = evidence.get("sell_quote_observed_at_ms")
+    now_ms = evidence.get("now_ms")
+    out_amount = _whole(evidence.get("sell_quote_out_raw"))
+    if not isinstance(observed, int) or not isinstance(now_ms, int) or out_amount is None or out_amount <= 0:
+        return {"sell_quote_available": None, "sell_quote_age_ms": None, "sell_price_impact_pct": None}
+    age = now_ms - observed
+    if age < 0 or age > QUOTE_FRESH_MS:
+        return {"sell_quote_available": None, "sell_quote_age_ms": None, "sell_price_impact_pct": None}
+    impact = _finite(evidence.get("sell_quote_impact_pct"))
+    if impact is None or impact < 0 or impact > 100:
+        impact = None
+    return {
+        "sell_quote_available": True,
+        "sell_quote_age_ms": age,
+        "sell_price_impact_pct": impact,
+    }
+
+
+def compute_strategy_evidence(evidence: dict) -> dict:
+    """Return engine fields. Missing inputs stay None and never become 0 or false."""
+    evidence = evidence or {}
+    supply = _whole(evidence.get("supply_raw"))
+    holder_supply = _whole(evidence.get("holder_supply_raw"))
+    if supply is not None and holder_supply is not None and supply != holder_supply:
+        concentration = None
+    else:
+        concentration = holder_concentration(
+            evidence.get("holder_accounts"),
+            supply if supply is not None else holder_supply,
+        )
+        if supply is None and holder_supply is not None and concentration:
+            evidence = {**evidence, "supply_raw": holder_supply}
+            supply = holder_supply
+    controls = evidence.get("mint_controls") if isinstance(evidence.get("mint_controls"), dict) else None
+    sold_60, pct_60 = _creator_sold(evidence, WINDOW_60S_MS)
+    _sold_5, pct_5 = _creator_sold(evidence, WINDOW_5M_MS)
+    launch_counts = _bundle_and_snipers(evidence)
+    detected, related_supply = _funding_cluster(evidence, concentration)
+    related_wallets = None
+    if concentration and detected is True:
+        related_wallets = _related_wallets(evidence, set(concentration["owners"]))
+    related_sold = _related_sold_pct(evidence, related_wallets, detected)
+    market = _market_numbers(evidence)
+    quote = _sell_quote(evidence)
+    organic = evidence.get("organic_buyers_30s")
+    unique = evidence.get("unique_buyers_5m")
+    organic = organic if isinstance(organic, int) and not isinstance(organic, bool) and organic >= 0 else None
+    unique = unique if isinstance(unique, int) and not isinstance(unique, bool) and unique >= 0 else None
+    fields = {
+        "top1_holder_pct": None if concentration is None else concentration["top1_holder_pct"],
+        "top5_holder_pct": None if concentration is None else concentration["top5_holder_pct"],
+        "top10_holder_pct": None if concentration is None else concentration["top10_holder_pct"],
+        "creator_rug_rate": _rug_rate(evidence),
+        "creator_prior_launches_60m": _creator_prior_launches_60m(evidence),
+        "creator_sold_within_60s": sold_60,
+        "creator_sold_supply_pct_60s": pct_60,
+        "creator_sold_supply_pct_5m": pct_5,
+        "creator_funding_cluster_detected": detected,
+        "related_wallet_supply_pct": related_supply,
+        "related_wallet_sold_supply_pct_5m": related_sold,
+        "wash_trade_suspected": _wash_trade(evidence),
+        "unique_buyers": unique,
+        "organic_buyers_30s": organic,
+        "permanent_delegate": None if controls is None else controls.get("permanent_delegate"),
+        "transfer_hook_present": None if controls is None else controls.get("transfer_hook_present"),
+        "default_frozen": None if controls is None else controls.get("default_frozen"),
+        "non_transferable": None if controls is None else controls.get("non_transferable"),
+        "transfer_fee_pct": None if controls is None else controls.get("transfer_fee_pct"),
+        **launch_counts,
+        **market,
+        **quote,
+        "sell_depth_to_position_ratio": executable_sell_depth_ratio(evidence.get("sell_depth_quotes")),
+        "sources": {
+            "top10_holder_pct": None if concentration is None else "getTokenLargestAccounts_supply_share",
+            "creator_rug_rate": "collector_token_launches_creator_dump_rate",
+            "creator_prior_launches_60m": "collector_token_launches",
+            "creator_sold_within_60s": "dual_provider_capital_flow_and_balance_deltas",
+            "creator_bundle_supply_pct": "creation_slot_buys_and_funding_links",
+            "first_block_external_buyers": "dual_provider_decoded_creation_slot",
+            "sniper_wallets_first_3_blocks": "dual_provider_decoded_first_three_slots",
+            "wash_trade_suspected": "dual_provider_reconciled_round_trips",
+            "creator_funding_cluster_detected": "wallet_funding_links_and_wallet_graph",
+            "mint_controls": None if controls is None else "mint_account_extensions",
+            "sell_depth_to_position_ratio": (
+                "jupiter_sell_quotes_at_1x_2x_3x_5x_position"
+                if evidence.get("sell_depth_quotes") else
+                "jupiter_sell_depth_quotes_unavailable"
+            ),
+        },
+    }
+    return fields
+
+
+def apply_strategy_evidence(components: dict, fields: dict) -> None:
+    """Place computed fields on the paths collector_strategy_input.rs already reads."""
+    if not isinstance(components, dict) or not isinstance(fields, dict):
+        return
+    snapshot = _data(components, "token_snapshot")
+    if snapshot is not None:
+        snapshot["top10_holder_pct"] = fields.get("top10_holder_pct")
+        snapshot["creator_rug_rate"] = fields.get("creator_rug_rate")
+    launch = _data(components, "launch_behaviour")
+    if launch is not None:
+        for key in (
+            "creator_sold_within_60s", "creator_bundle_supply_pct",
+            "first_block_external_buyers", "sniper_wallets_first_3_blocks",
+            "wash_trade_suspected", "creator_prior_launches_60m",
+        ):
+            launch[key] = fields.get(key)
+        launch["evidence_field_sources"] = fields.get("sources")
+        overlay = {
+            key: fields.get(key) for key in CHECKPOINT_OVERLAY_KEYS if fields.get(key) is not None
+        }
+        if overlay:
+            checkpoint = launch.get("checkpoint")
+            if not isinstance(checkpoint, dict):
+                checkpoint = {}
+            checkpoint.update(overlay)
+            launch["checkpoint"] = checkpoint
+    risk = _data(components, "token_control_and_ownership_risk")
+    if risk is not None:
+        for key in (
+            "permanent_delegate", "transfer_hook_present", "default_frozen",
+            "non_transferable", "transfer_fee_pct", "creator_sold_supply_pct_60s",
+            "creator_sold_supply_pct_5m", "related_wallet_supply_pct",
+            "related_wallet_sold_supply_pct_5m", "creator_funding_cluster_detected",
+            "liquidity_60s_ago_quote", "price_drawdown_60s_pct", "organic_buyers_30s",
+            "wash_trade_suspected", "top10_holder_pct",
+        ):
+            if key == "top10_holder_pct" and fields.get(key) is None:
+                continue
+            risk[key] = fields.get(key)
+    execution = _data(components, "execution_readiness")
+    if execution is not None and fields.get("sell_depth_to_position_ratio") is not None:
+        execution["sell_depth_to_position_ratio"] = fields["sell_depth_to_position_ratio"]
+
+
+def _data(components: dict, name: str) -> dict | None:
+    component = components.get(name)
+    if not isinstance(component, dict):
+        return None
+    data = component.get("data")
+    return data if isinstance(data, dict) else None
+
+
+def missing_rust_completeness_fields(components: dict) -> list[str]:
+    """Field paths that would still fail Rust is_some() completeness checks.
+
+    Paths match collector_strategy_input.rs. liquidity_60s_ago_quote and
+    price_drawdown_60s_pct must be JSON numbers because that decoder uses as_f64().
+    Counts must be JSON integers because that decoder uses as_u64().
+    """
+    snapshot = _data(components, "token_snapshot") or {}
+    launch = _data(components, "launch_behaviour") or {}
+    checkpoint = launch.get("checkpoint") if isinstance(launch.get("checkpoint"), dict) else {}
+    risk = _data(components, "token_control_and_ownership_risk") or {}
+    checks = {
+        "token_snapshot.top10_holder_pct": _is_pct(snapshot.get("top10_holder_pct")),
+        "token_snapshot.creator_rug_rate": _is_rate(snapshot.get("creator_rug_rate")),
+        "launch_behaviour.feed_gap_detected": isinstance(launch.get("feed_gap_detected"), bool),
+        "launch_behaviour.creator_sold_within_60s": isinstance(launch.get("creator_sold_within_60s"), bool),
+        "launch_behaviour.creator_bundle_supply_pct": _is_pct(launch.get("creator_bundle_supply_pct")),
+        "launch_behaviour.first_block_external_buyers": _is_u32(launch.get("first_block_external_buyers")),
+        "launch_behaviour.organic_buyers_30s": _is_u32(launch.get("organic_buyers_30s")),
+        "launch_behaviour.checkpoint.unique_buyers": _is_u32(checkpoint.get("unique_buyers")),
+        "launch_behaviour.checkpoint.top10_holder_pct": _is_pct(checkpoint.get("top10_holder_pct")),
+        "launch_behaviour.checkpoint.sell_depth_to_position_ratio": _is_nonnegative(checkpoint.get("sell_depth_to_position_ratio")),
+        "launch_behaviour.wash_trade_suspected": isinstance(launch.get("wash_trade_suspected"), bool),
+        "launch_behaviour.creator_prior_launches_60m": _is_u32(launch.get("creator_prior_launches_60m")),
+        "launch_behaviour.sniper_wallets_first_3_blocks": _is_u32(launch.get("sniper_wallets_first_3_blocks")),
+        "token_control.feed_gap_detected": isinstance(risk.get("feed_gap_detected"), bool),
+        "token_control.mint_authority_active": isinstance(risk.get("mint_authority_active"), bool),
+        "token_control.freeze_authority_active": isinstance(risk.get("freeze_authority_active"), bool),
+        "token_control.permanent_delegate": isinstance(risk.get("permanent_delegate"), bool),
+        "token_control.transfer_hook_present": isinstance(risk.get("transfer_hook_present"), bool),
+        "token_control.default_frozen": isinstance(risk.get("default_frozen"), bool),
+        "token_control.non_transferable": isinstance(risk.get("non_transferable"), bool),
+        "token_control.transfer_fee_pct": _is_pct(risk.get("transfer_fee_pct")),
+        "token_control.creator_sold_supply_pct_60s": _is_pct(risk.get("creator_sold_supply_pct_60s")),
+        "token_control.creator_sold_supply_pct_5m": _is_pct(risk.get("creator_sold_supply_pct_5m")),
+        "token_control.related_wallet_supply_pct": _is_pct(risk.get("related_wallet_supply_pct")),
+        "token_control.related_wallet_sold_supply_pct_5m": _is_pct(risk.get("related_wallet_sold_supply_pct_5m")),
+        "launch_behaviour.checkpoint.top1_holder_pct": _is_pct(checkpoint.get("top1_holder_pct")),
+        "launch_behaviour.checkpoint.top5_holder_pct": _is_pct(checkpoint.get("top5_holder_pct")),
+        "token_control.creator_funding_cluster_detected": isinstance(risk.get("creator_funding_cluster_detected"), bool),
+        "launch_behaviour.checkpoint.liquidity_quote": _is_nonnegative(checkpoint.get("liquidity_quote")),
+        "token_control.liquidity_60s_ago_quote": _is_json_number(risk.get("liquidity_60s_ago_quote")) and _is_nonnegative(risk.get("liquidity_60s_ago_quote")),
+        "token_control.price_drawdown_60s_pct": _is_json_number(risk.get("price_drawdown_60s_pct")) and _is_pct(risk.get("price_drawdown_60s_pct")),
+        "token_control.organic_buyers_30s": _is_u32(risk.get("organic_buyers_30s")),
+        "token_control.wash_trade_suspected": isinstance(risk.get("wash_trade_suspected"), bool),
+        "launch_behaviour.checkpoint.sell_quote_available": isinstance(checkpoint.get("sell_quote_available"), bool),
+        "launch_behaviour.checkpoint.sell_quote_age_ms": _is_u32(checkpoint.get("sell_quote_age_ms")),
+        "launch_behaviour.checkpoint.sell_price_impact_pct": _is_pct(checkpoint.get("sell_price_impact_pct")),
+        "launch_behaviour.checkpoint.sell_depth_to_position_ratio_for_rugpull": _is_nonnegative(checkpoint.get("sell_depth_to_position_ratio")),
+    }
+    return [name for name, present in checks.items() if not present]
+
+
+def _is_json_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _is_u32(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 2**32 - 1
+
+
+def _is_pct(value) -> bool:
+    return _is_json_number(value) and math.isfinite(float(value)) and 0 <= float(value) <= 100
+
+
+def _is_rate(value) -> bool:
+    return _is_json_number(value) and math.isfinite(float(value)) and 0 <= float(value) <= 1
+
+
+def _is_nonnegative(value) -> bool:
+    return _is_json_number(value) and math.isfinite(float(value)) and float(value) >= 0
+
+
+def _record(row) -> dict:
+    if isinstance(row, dict):
+        return row
+    return dict(row)
+
+
+def _delta_row(row: dict, actor_key: str = "actor_wallet") -> dict:
+    relation = row.get("relation")
+    amount = _whole(row.get("token_delta_raw") if "token_delta_raw" in row else row.get("token_delta"))
+    status = row.get("balance_status")
+    consistent = row.get("direction_consistent")
+    complete = (
+        status == "complete" and consistent is True and amount is not None
+        and ((relation == "sold" and amount <= 0) or (relation == "bought" and amount > 0))
+    )
+    return {
+        "actor": row.get(actor_key) or row.get("actor"),
+        "relation": relation,
+        "observed_at_ms": _ms(row.get("observed_at")),
+        "slot": _whole(row.get("slot")),
+        "token_delta": amount,
+        "delta_complete": complete,
+        "provider_count": _whole(row.get("provider_count")),
+        "signature": row.get("signature"),
+    }
+
+
+def _flow_reconciled(row: dict) -> bool:
+    providers = _whole(row.get("provider_count"))
+    return row.get("attribution_status") in RECONCILED_FLOW_STATUSES and providers == 2
+
+
+async def fetch_strategy_evidence_rows(
+    conn, *, mint: str, creator: str | None, created_at: datetime | None,
+    created_slot: int | None, provider_ids: list[str], holder_owners: list[str],
+    pair_address: str | None, quote_mint: str | None, now: datetime,
+) -> dict:
+    """Load the observations compute_strategy_evidence needs. Query failure stays empty."""
+    fetched = {
+        "prior_count": None,
+        "prior_60m_complete": None,
+        "prior_60m_other": None,
+        "priors": [],
+        "slot_rows": [],
+        "first_block_events": [],
+        "first_block_truncated": False,
+        "window_deltas": [],
+        "window_deltas_truncated": False,
+        "flows": [],
+        "flows_truncated": False,
+        "funding_links": [],
+        "funding_query_ok": False,
+        "graph_edges": [],
+        "liquidity_then": None,
+    }
+    if isinstance(creator, str) and creator:
+        prior = await conn.fetchrow(
+            """SELECT COUNT(*) AS prior_count
+               FROM token_launches WHERE creator=$1 AND mint<>$2""",
+            creator, mint,
+        )
+        fetched["prior_count"] = int(prior["prior_count"]) if prior and prior["prior_count"] is not None else None
+        if isinstance(created_at, datetime):
+            window_start = created_at - timedelta(minutes=60)
+            counts = await conn.fetchrow(
+                """SELECT COUNT(*) FILTER (WHERE completeness='complete') AS complete_count,
+                          COUNT(*) FILTER (WHERE completeness<>'complete') AS other_count
+                   FROM token_launches
+                   WHERE creator=$1 AND mint<>$2 AND created_at IS NOT NULL
+                     AND created_at >= $3 AND created_at < $4""",
+                creator, mint, window_start, created_at,
+            )
+            if counts:
+                fetched["prior_60m_complete"] = int(counts["complete_count"])
+                fetched["prior_60m_other"] = int(counts["other_count"])
+        if fetched["prior_count"] is not None and 0 < fetched["prior_count"] <= PRIOR_DETAIL_LIMIT:
+            fetched["priors"] = [dict(row) for row in await conn.fetch(
+                """SELECT mint, created_at, created_slot, completeness
+                   FROM token_launches WHERE creator=$1 AND mint<>$2""",
+                creator, mint,
+            )]
+    prior_mints = [row["mint"] for row in fetched["priors"]]
+    prior_slots = [int(row["created_slot"]) for row in fetched["priors"] if row.get("created_slot") is not None]
+    slots = []
+    if isinstance(created_slot, int):
+        slots.extend([created_slot, created_slot + 1, created_slot + 2])
+    slots.extend(prior_slots)
+    if slots:
+        fetched["slot_rows"] = [dict(row) for row in await conn.fetch(
+            """SELECT slot, complete, observed_by FROM collector_slot_coverage
+               WHERE slot = ANY($1::bigint[])""",
+            slots,
+        )]
+    if prior_mints:
+        supplies = [dict(row) for row in await conn.fetch(
+            """SELECT mint, provider_id, supply_raw::text AS supply_raw
+               FROM collector_mint_authority_observations WHERE mint = ANY($1::text[])""",
+            prior_mints,
+        )]
+        sells = [dict(row) for row in await conn.fetch(
+            """SELECT mint, observed_at, token_delta_raw::text AS token_delta_raw,
+                      balance_status, direction_consistent, relation
+               FROM collector_event_balance_deltas
+               WHERE actor_wallet=$1 AND mint = ANY($2::text[]) AND relation='sold'""",
+            creator, prior_mints,
+        )]
+        fetched["prior_supplies"] = supplies
+        fetched["prior_sells"] = sells
+    if isinstance(created_slot, int):
+        rows = [dict(row) for row in await conn.fetch(
+            """SELECT e.slot, e.relation, e.actor_wallet, e.signature, e.event_index,
+                      d.token_delta_raw::text AS token_delta_raw, d.balance_status,
+                      d.direction_consistent,
+                      (SELECT COUNT(DISTINCT s.provider_id)
+                         FROM collector_decoded_event_sources s
+                        WHERE s.signature=e.signature AND s.event_index=e.event_index
+                          AND s.program_id=e.program_id AND s.slot=e.slot
+                          AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
+                          AND s.relation=e.relation AND s.provider_id=ANY($4::text[])
+                      ) AS provider_count
+               FROM collector_decoded_events e
+               LEFT JOIN collector_event_balance_deltas d
+                 ON d.signature=e.signature AND d.event_index=e.event_index
+                AND d.program_id=e.program_id
+               WHERE e.mint=$1 AND e.slot BETWEEN $2 AND $3
+               ORDER BY e.slot, e.event_index
+               LIMIT $5""",
+            mint, created_slot, created_slot + 2, list(provider_ids), EVENT_ROW_LIMIT + 1,
+        )]
+        fetched["first_block_truncated"] = len(rows) > EVENT_ROW_LIMIT
+        fetched["first_block_events"] = rows[:EVENT_ROW_LIMIT]
+    if isinstance(created_at, datetime):
+        window_end = created_at + timedelta(minutes=5)
+        deltas = [dict(row) for row in await conn.fetch(
+            """SELECT actor_wallet, relation, observed_at, token_delta_raw::text AS token_delta_raw,
+                      balance_status, direction_consistent
+               FROM collector_event_balance_deltas
+               WHERE mint=$1 AND observed_at >= $2 AND observed_at <= $3
+               ORDER BY observed_at LIMIT $4""",
+            mint, created_at, window_end, EVENT_ROW_LIMIT + 1,
+        )]
+        fetched["window_deltas_truncated"] = len(deltas) > EVENT_ROW_LIMIT
+        fetched["window_deltas"] = deltas[:EVENT_ROW_LIMIT]
+        flows = [dict(row) for row in await conn.fetch(
+            """SELECT f.actor_wallet, f.direction, f.attribution_status, f.observed_at, f.signature,
+                      (SELECT COUNT(DISTINCT s.provider_id)
+                         FROM collector_decoded_event_sources s
+                        WHERE s.signature=f.signature AND s.event_index=f.event_index
+                          AND s.program_id=f.program_id AND s.provider_id=ANY($4::text[])
+                          AND s.slot=f.slot AND s.mint=f.token_mint
+                          AND s.actor_wallet=f.actor_wallet
+                          AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END
+                      ) AS provider_count
+               FROM collector_capital_flow_events f
+               WHERE f.token_mint=$1 AND f.observed_at >= $2 AND f.observed_at <= $3
+               ORDER BY f.observed_at LIMIT $5""",
+            mint, created_at, window_end, list(provider_ids), EVENT_ROW_LIMIT + 1,
+        )]
+        fetched["flows_truncated"] = len(flows) > EVENT_ROW_LIMIT
+        fetched["flows"] = flows[:EVENT_ROW_LIMIT]
+    owners = [owner for owner in holder_owners if isinstance(owner, str) and owner]
+    if isinstance(creator, str) and creator:
+        links = [dict(row) for row in await conn.fetch(
+            """SELECT source_wallet, destination_wallet, provider_agreement_count
+               FROM collector_wallet_funding_links
+               WHERE provider_agreement_count >= 2
+                 AND (source_wallet=$1 OR destination_wallet=$1
+                      OR source_wallet = ANY($2::text[])
+                      OR destination_wallet = ANY($2::text[]))
+               LIMIT $3""",
+            creator, owners or [creator], EVENT_ROW_LIMIT + 1,
+        )]
+        fetched["funding_query_ok"] = len(links) <= EVENT_ROW_LIMIT
+        fetched["funding_links"] = links[:EVENT_ROW_LIMIT]
+        edges = [dict(row) for row in await conn.fetch(
+            """SELECT from_entity_id, to_entity_id, relation,
+                      (SELECT COUNT(DISTINCT provider_id) FROM wallet_graph_evidence ev
+                        WHERE ev.edge_id=e.id) AS provider_count
+               FROM wallet_graph_edges e
+               WHERE relation IN ('funded_by','cluster_candidate')
+                 AND (from_entity_id=$1 OR to_entity_id=$1)
+               LIMIT $2""",
+            creator, 500,
+        )]
+        fetched["graph_edges"] = edges
+    if isinstance(pair_address, str) and pair_address and isinstance(quote_mint, str):
+        target = now - timedelta(seconds=60)
+        fetched["liquidity_then"] = await conn.fetchrow(
+            """SELECT liquidity_quote::text AS liquidity_quote, price_native::text AS price_native,
+                      quote_token_address, observed_at
+               FROM collector_market_snapshots
+               WHERE token_mint=$1 AND pair_address=$2 AND target_is_base=TRUE
+                 AND quote_token_address=$3
+                 AND observed_at BETWEEN $4 AND $5
+               ORDER BY ABS(EXTRACT(EPOCH FROM (observed_at - $6)))
+               LIMIT 1""",
+            mint, pair_address, quote_mint, now - timedelta(seconds=90), now - timedelta(seconds=45), target,
+        )
+    return fetched
+
+
+def build_evidence_input(
+    *, now: datetime, launch, feed_healthy: bool, provider_ids: list[str],
+    authority_rows, authority_quorum: bool, holder_data, market, route_quote,
+    launch_flow, fetched: dict, sell_depth_quotes=None,
+) -> dict:
+    """Normalize DB rows into the dict compute_strategy_evidence accepts."""
+    launch = _record(launch) if launch is not None else {}
+    market = _record(market) if market is not None else {}
+    created_at = launch.get("created_at")
+    created_ms = _ms(created_at)
+    now_ms = _ms(now)
+    slot_covered = {}
+    providers = set(provider_ids)
+    for row in fetched.get("slot_rows") or []:
+        observed = row.get("observed_by") or []
+        if isinstance(observed, str):
+            observed = [item.strip() for item in observed.strip("{}").split(",") if item.strip()]
+        slot_covered[int(row["slot"])] = bool(row.get("complete")) and providers.issubset(set(observed))
+    holder_accounts = None
+    holder_supply = None
+    if isinstance(holder_data, dict):
+        raw_accounts = holder_data.get("accounts")
+        if isinstance(raw_accounts, str):
+            import json
+            try:
+                raw_accounts = json.loads(raw_accounts)
+            except ValueError:
+                raw_accounts = None
+        if isinstance(raw_accounts, list):
+            holder_accounts = raw_accounts
+        holder_supply = holder_data.get("supply_raw")
+    supply = None
+    controls = None
+    if authority_quorum and authority_rows:
+        agreed = authority_rows[0]
+        supply = agreed.get("supply_raw")
+        controls = mint_controls_from_authority_rows(authority_rows)
+    priors = []
+    supplies: dict[str, set] = {}
+    for row in fetched.get("prior_supplies") or []:
+        supplies.setdefault(row["mint"], set()).add(str(row["supply_raw"]))
+    sells_by_mint: dict[str, list] = {}
+    for row in fetched.get("prior_sells") or []:
+        parsed = _delta_row(row)
+        parsed["relation"] = "sold"
+        sells_by_mint.setdefault(row["mint"], []).append(parsed)
+    for row in fetched.get("priors") or []:
+        values = supplies.get(row["mint"], set())
+        priors.append({
+            "mint": row["mint"],
+            "created_at_ms": _ms(row.get("created_at")),
+            "created_slot": _whole(row.get("created_slot")),
+            "completeness": row.get("completeness"),
+            "created_slot_covered": slot_covered.get(int(row["created_slot"])) is True if row.get("created_slot") is not None else False,
+            "supply_raw": next(iter(values)) if len(values) == 1 else None,
+            "sells": sells_by_mint.get(row["mint"], []),
+        })
+    then = fetched.get("liquidity_then")
+    then = _record(then) if then is not None else None
+    then_age = None
+    if then and isinstance(then.get("observed_at"), datetime) and isinstance(now, datetime):
+        then_age = int((now - then["observed_at"]).total_seconds() * 1000)
+    market_age = None
+    if isinstance(market.get("observed_at"), datetime) and isinstance(now, datetime):
+        market_age = int((now - market["observed_at"]).total_seconds() * 1000)
+    quote = _record(route_quote) if route_quote is not None else None
+    organic = None
+    unique = None
+    if feed_healthy and launch_flow is not None:
+        flow = _record(launch_flow)
+        organic = _whole(flow.get("organic_buyers_30s"))
+        unique = _whole(flow.get("unique_buyers_5m"))
+        if organic is None:
+            organic = 0
+        if unique is None:
+            unique = 0
+    same_market = bool(
+        then and market
+        and then.get("quote_token_address") == market.get("quote_token_address")
+        and market.get("quote_token_address")
+    )
+    return {
+        "now_ms": now_ms,
+        "creator": launch.get("creator"),
+        "created_at_ms": created_ms,
+        "created_slot": _whole(launch.get("created_slot")),
+        "launch_completeness": launch.get("completeness"),
+        "feed_healthy": bool(feed_healthy),
+        "provider_ids": list(provider_ids),
+        "supply_raw": supply,
+        "holder_supply_raw": holder_supply,
+        "holder_accounts": holder_accounts,
+        "mint_controls": controls,
+        "prior_count": fetched.get("prior_count"),
+        "prior_60m_complete": fetched.get("prior_60m_complete"),
+        "prior_60m_other": fetched.get("prior_60m_other"),
+        "priors": priors,
+        "slot_covered": slot_covered,
+        "first_block_events": [_delta_row(row) for row in fetched.get("first_block_events") or []],
+        "first_block_truncated": bool(fetched.get("first_block_truncated")),
+        "window_deltas": [_delta_row(row) for row in fetched.get("window_deltas") or []],
+        "window_deltas_truncated": bool(fetched.get("window_deltas_truncated")),
+        "flows": [{
+            "actor": row.get("actor_wallet"),
+            "direction": row.get("direction"),
+            "observed_at_ms": _ms(row.get("observed_at")),
+            "reconciled": _flow_reconciled(row),
+        } for row in fetched.get("flows") or []],
+        "flows_truncated": bool(fetched.get("flows_truncated")),
+        "funding_links": [{
+            "source": row.get("source_wallet"),
+            "destination": row.get("destination_wallet"),
+            "agreement": row.get("provider_agreement_count"),
+        } for row in fetched.get("funding_links") or []],
+        "funding_query_ok": bool(fetched.get("funding_query_ok")),
+        "graph_edges": [{
+            "a": row.get("from_entity_id"),
+            "b": row.get("to_entity_id"),
+            "relation": row.get("relation"),
+            "provider_confirmed": (_whole(row.get("provider_count")) or 0) >= 2,
+        } for row in fetched.get("graph_edges") or []],
+        "market_age_ms": market_age,
+        "liquidity_now_quote": market.get("liquidity_quote"),
+        "liquidity_then_quote": None if then is None else then.get("liquidity_quote"),
+        "liquidity_then_age_ms": then_age,
+        "liquidity_then_same_market": same_market,
+        "price_now": market.get("price_native"),
+        "price_then": None if then is None else then.get("price_native"),
+        "sell_quote_out_raw": None if quote is None else quote.get("sell_out_amount_raw"),
+        "sell_quote_impact_pct": None if quote is None else quote.get("sell_price_impact_pct"),
+        "sell_quote_observed_at_ms": None if quote is None else _ms(quote.get("observed_at")),
+        "organic_buyers_30s": organic,
+        "unique_buyers_5m": unique,
+        "sell_depth_quotes": sell_depth_quotes,
+    }

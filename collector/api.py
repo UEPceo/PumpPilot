@@ -19,9 +19,20 @@ from .auth import (
     validate_lab_event, verify_access_token, verify_internal_request, contains_sensitive_key,
 )
 from .paper_ledger import (
-    IdempotencyConflict, PaperAccountUnavailable, freeze_paper_account, record_entry, record_exit,
+    IdempotencyConflict, PaperAccountUnavailable, apply_entry_freeze_command,
+    apply_entry_freeze_on_connection, freeze_paper_account, record_entry, record_exit,
 )
 from .paper_recovery import PaperLedgerCorruption, recover_account_snapshot
+from .calibration_status import (
+    COUNT_SQL, COUNT_TIMEOUT_SECONDS, unavailable_calibration,
+)
+from .entry_freeze import directive_freeze_command
+from .provider_pair import configured_provider_ids, provider_pair_healthy
+from .sell_depth import intended_position_lamports, quote_sell_depth_ladder
+from .strategy_evidence import (
+    apply_strategy_evidence, build_evidence_input, compute_strategy_evidence,
+    fetch_strategy_evidence_rows,
+)
 
 REFRESH_TTL_DAYS = 30
 MAX_GRAPH_EDGES = 100
@@ -234,6 +245,7 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
                       count(*) FILTER (WHERE candidate_state='blocked') AS blocked
                FROM paper_candidate_queue WHERE candidate_state<>'expired'"""
         )
+        provider_ids = configured_provider_ids()
         feed_rows = await conn.fetch(
             """SELECT f.provider_id,f.connected,f.integrity_blocked,f.last_slot,f.last_error,
                       CASE WHEN f.last_heartbeat_at IS NULL THEN NULL
@@ -251,22 +263,33 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
                  FROM collector_decoded_event_sources s
                  WHERE s.provider_id=f.provider_id
                ) events ON TRUE
-               WHERE f.enabled=TRUE ORDER BY f.provider_id"""
+               WHERE f.enabled=TRUE AND f.provider_id=ANY($1::text[])
+               ORDER BY f.provider_id""",
+            list(provider_ids),
         )
         agreement = await conn.fetchrow(
             """WITH event_keys AS (
-                 SELECT signature,event_index,program_id,COUNT(DISTINCT provider_id) AS providers
-                 FROM collector_decoded_event_sources
-                 WHERE received_at>=now()-interval '5 minutes'
-                 GROUP BY signature,event_index,program_id
+                 SELECT e.signature,e.event_index,e.program_id,
+                        COUNT(DISTINCT s.provider_id) AS providers
+                 FROM collector_decoded_events e
+                 JOIN collector_decoded_event_sources s
+                   ON s.signature=e.signature AND s.event_index=e.event_index
+                  AND s.program_id=e.program_id AND s.slot=e.slot
+                 WHERE s.received_at>=now()-interval '5 minutes'
+                   AND s.provider_id=ANY($1::text[])
+                   AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
+                   AND s.relation=e.relation AND s.instruction_name=e.instruction_name
+                 GROUP BY e.signature,e.event_index,e.program_id,e.mint,e.actor_wallet,
+                          e.relation,e.instruction_name
                )
                SELECT COUNT(*) AS observed_event_keys_5m,
-                      COUNT(*) FILTER (WHERE providers>=2) AS dual_provider_event_keys_5m,
+                      COUNT(*) FILTER (WHERE providers=2) AS dual_provider_event_keys_5m,
                       COUNT(*) FILTER (WHERE providers=1) AS single_provider_event_keys_5m,
                       CASE WHEN COUNT(*)=0 THEN NULL
-                           ELSE COUNT(*) FILTER (WHERE providers>=2)*100.0/COUNT(*)
+                           ELSE COUNT(*) FILTER (WHERE providers=2)*100.0/COUNT(*)
                       END AS agreement_coverage_pct
-               FROM event_keys"""
+               FROM event_keys""",
+            list(provider_ids),
         )
         learning_calibration = await _runtime_calibration_status(conn)
         pumpfun_observation = None
@@ -594,6 +617,7 @@ async def graph_cursor(request: web.Request) -> web.Response:
 
 async def graph_neighborhood(request: web.Request) -> web.Response:
     claims = await authenticate(request, "graph:read")
+    provider_ids = configured_provider_ids()
     entity_id = request.query.get("entity_id", "")
     if not 32 <= len(entity_id) <= 64 or any(c not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" for c in entity_id):
         raise web.HTTPBadRequest(text="entity_id must be a base58 public key")
@@ -663,11 +687,37 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
         evidence = []
         if edge_ids:
             evidence = await conn.fetch(
-                """SELECT edge_id,provider_id,signature,slot,event_index,observed_at,
-                          received_at,confidence,note
-                   FROM wallet_graph_evidence WHERE edge_id=ANY($1::bigint[])
-                   ORDER BY observed_at DESC LIMIT 300""",
-                edge_ids,
+                """SELECT e.edge_id,e.provider_id,e.signature,e.slot,e.event_index,e.observed_at,
+                          e.received_at,e.confidence,e.note,
+                          COALESCE((
+                            SELECT MAX(pair_counts.provider_count)
+                            FROM (
+                              SELECT COUNT(DISTINCT s.provider_id) AS provider_count
+                              FROM collector_decoded_events de
+                              JOIN collector_decoded_event_sources s
+                                ON s.signature=de.signature AND s.event_index=de.event_index
+                               AND s.program_id=de.program_id AND s.provider_id=ANY($2::text[])
+                               AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
+                               AND s.relation=de.relation AND s.instruction_name=de.instruction_name
+                              WHERE de.signature=e.signature AND de.event_index=e.event_index
+                              GROUP BY de.program_id
+                            ) pair_counts
+                          ),0) AS provider_agreement_count
+                   FROM wallet_graph_evidence e WHERE e.edge_id=ANY($1::bigint[])
+                     AND EXISTS (
+                       SELECT 1
+                       FROM collector_decoded_events de
+                       JOIN collector_decoded_event_sources s
+                         ON s.signature=de.signature AND s.event_index=de.event_index
+                        AND s.program_id=de.program_id AND s.provider_id=ANY($2::text[])
+                        AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
+                        AND s.relation=de.relation AND s.instruction_name=de.instruction_name
+                       WHERE de.signature=e.signature AND de.event_index=e.event_index
+                       GROUP BY de.program_id
+                       HAVING COUNT(DISTINCT s.provider_id)>=1
+                     )
+                   ORDER BY e.observed_at DESC LIMIT 300""",
+                edge_ids, list(provider_ids),
             )
     evidence_by_edge = {}
     for item in evidence:
@@ -676,6 +726,8 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
             "slot": item["slot"], "event_index": item["event_index"],
             "observed_at": _json_time(item["observed_at"]),
             "received_at": _json_time(item["received_at"]),
+            "provider_agreement_count": int(item["provider_agreement_count"]),
+            "provider_quorum": int(item["provider_agreement_count"]) == 2,
             "confidence": item["confidence"], "note": item["note"],
         })
     return web.json_response({
@@ -733,6 +785,7 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
 
 async def graph_stream(request: web.Request) -> web.StreamResponse:
     await authenticate(request, "graph:read")
+    provider_ids = configured_provider_ids()
     try:
         cursor = int(request.query["after_id"]) if "after_id" in request.query else None
         if cursor is not None and cursor < 0:
@@ -772,14 +825,15 @@ async def graph_stream(request: web.Request) -> web.StreamResponse:
                                WHERE q.signature=s.signature AND q.event_index=s.event_index
                                  AND q.program_id=s.program_id AND q.slot=s.slot
                                  AND q.mint=s.mint AND q.actor_wallet=s.actor_wallet
-                                 AND q.relation=s.relation AND q.instruction_name=s.instruction_name) AS provider_agreement_count
+                                 AND q.relation=s.relation AND q.instruction_name=s.instruction_name
+                                 AND q.provider_id=ANY($2::text[])) AS provider_agreement_count
                        FROM collector_decoded_event_sources s
                        JOIN collector_decoded_events e
                          ON e.signature=s.signature AND e.event_index=s.event_index
                         AND e.program_id=s.program_id
-                       WHERE s.id>$1
+                       WHERE s.id>$1 AND s.provider_id=ANY($2::text[])
                        ORDER BY s.id LIMIT 100""",
-                    cursor,
+                    cursor, list(provider_ids),
                 )
             if rows:
                 for row in rows:
@@ -830,6 +884,7 @@ async def wallet_funding_paths(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text="funding path bounds out of range")
     if direction not in {"incoming", "outgoing"}:
         raise web.HTTPBadRequest(text="direction must be incoming or outgoing")
+    provider_ids = configured_provider_ids()
     async with request.app[POOL_KEY].acquire() as conn:
         rows = await conn.fetch(
             """SELECT source_wallet,destination_wallet,asset_mint,amount_raw::text AS amount_raw,
@@ -838,8 +893,22 @@ async def wallet_funding_paths(request: web.Request) -> web.Response:
                WHERE provider_agreement_count=2
                  AND observed_at >= now()-($1::int * interval '1 second')
                  AND observed_at <= now()
+                 AND EXISTS (
+                   SELECT 1 FROM collector_transfer_observations t
+                   WHERE t.signature=collector_wallet_funding_links.signature
+                     AND t.event_index=collector_wallet_funding_links.event_index
+                     AND t.program_id=collector_wallet_funding_links.program_id
+                     AND t.slot=collector_wallet_funding_links.slot
+                     AND t.provider_id=ANY($2::text[])
+                   GROUP BY t.signature,t.event_index,t.program_id
+                   HAVING COUNT(DISTINCT t.provider_id)=2
+                     AND COUNT(DISTINCT (
+                       t.source_wallet,t.destination_wallet,t.asset_mint,t.amount_raw,
+                       t.decimals,t.transfer_kind
+                     ))=1
+                 )
                ORDER BY observed_at DESC LIMIT 5000""",
-            max_age_seconds,
+            max_age_seconds, list(provider_ids),
         )
     from .onchain_flows import trace_funding_paths
     transfers = [dict(row) for row in rows]
@@ -1050,10 +1119,14 @@ async def internal_market_context(request: web.Request) -> web.Response:
                WHERE r.rn<=2 ORDER BY r.rn""",
             mint,
         )
+        provider_ids = configured_provider_ids()
         feeds = await conn.fetch(
-            """SELECT connected,integrity_blocked,last_heartbeat_at
-               FROM collector_feeds WHERE enabled=TRUE"""
-        )
+            """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
+               FROM collector_feeds
+               WHERE enabled=TRUE AND provider_id=ANY($1::text[])
+               ORDER BY provider_id""",
+            list(provider_ids),
+        ) if provider_ids else []
         onchain = await conn.fetchrow(
             """WITH event_rows AS (
                  SELECT e.relation,e.actor_wallet,e.observed_at,
@@ -1067,7 +1140,8 @@ async def internal_market_context(request: web.Request) -> web.Response:
                    ) AS matching_provider_count
                    FROM collector_decoded_event_sources s
                    WHERE s.signature=e.signature AND s.event_index=e.event_index
-                     AND s.program_id=e.program_id
+                     AND s.program_id=e.program_id AND s.slot=e.slot
+                     AND s.provider_id=ANY($2::text[])
                  ) src ON TRUE
                  WHERE e.mint=$1 AND e.observed_at >= now()-interval '5 minutes'
                    AND e.observed_at <= now()
@@ -1097,7 +1171,7 @@ async def internal_market_context(request: web.Request) -> web.Response:
                       END AS provider_agreement_coverage_pct,
                       MAX(observed_at) AS latest_event_at
                FROM event_rows""",
-            mint,
+            mint, list(provider_ids),
         )
         capital_flow = await conn.fetchrow(
             """WITH evidence AS (
@@ -1108,6 +1182,9 @@ async def internal_market_context(request: web.Request) -> web.Response:
                    FROM collector_decoded_event_sources s
                    WHERE s.signature=f.signature AND s.event_index=f.event_index
                      AND s.program_id=f.program_id
+                     AND s.provider_id=ANY($2::text[]) AND s.slot=f.slot
+                     AND s.mint=f.token_mint AND s.actor_wallet=f.actor_wallet
+                     AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END
                  ) src ON TRUE
                  WHERE f.token_mint=$1
                    AND f.observed_at >= now()-interval '5 minutes'
@@ -1144,7 +1221,7 @@ async def internal_market_context(request: web.Request) -> web.Response:
                         WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count=2
                       )*100.0/COUNT(*) END AS provider_coverage_pct
                FROM evidence""",
-            mint,
+            mint, list(provider_ids),
         )
         flow_metrics = await conn.fetchrow(
             """WITH valid AS (
@@ -1153,7 +1230,10 @@ async def internal_market_context(request: web.Request) -> web.Response:
                    AND f.observed_at >= now()-interval '5 minutes' AND f.observed_at <= now()
                    AND (SELECT COUNT(DISTINCT s.provider_id) FROM collector_decoded_event_sources s
                         WHERE s.signature=f.signature AND s.event_index=f.event_index
-                          AND s.program_id=f.program_id)=2
+                          AND s.program_id=f.program_id
+                          AND s.provider_id=ANY($2::text[]) AND s.slot=f.slot
+                          AND s.mint=f.token_mint AND s.actor_wallet=f.actor_wallet
+                          AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)=2
                ), pair AS (
                  SELECT quote_mint,quote_decimals,
                         COALESCE(SUM(quote_amount_raw) FILTER (WHERE direction='inflow_to_token'),0) AS buys,
@@ -1172,7 +1252,7 @@ async def internal_market_context(request: web.Request) -> web.Response:
                       CASE WHEN p.buys+p.sells=0 THEN NULL
                            ELSE ((SELECT MAX(gross) FROM wallets)*100.0/(p.buys+p.sells))::text END AS top_wallet_share_pct
                FROM pair p"""
-            , mint,
+            , mint, list(provider_ids),
         )
     now = datetime.now(timezone.utc)
     current = rows[0] if rows else None
@@ -1201,8 +1281,11 @@ async def internal_market_context(request: web.Request) -> web.Response:
     fresh_feeds = sum(
         bool(row["connected"]) and not bool(row["integrity_blocked"])
         and row["last_heartbeat_at"] is not None
-        and (now-row["last_heartbeat_at"]).total_seconds() <= 30
+        and -30 <= (now-row["last_heartbeat_at"]).total_seconds() <= 30
         for row in feeds
+    )
+    feed_healthy = provider_pair_healthy(
+        feeds, provider_ids, now=now, max_age_seconds=30
     )
     # Only quote-reconciled swap flow with two matching provider observations
     # is allowed to drive the supervisor's buyer/seller breadth measurements.
@@ -1274,19 +1357,29 @@ async def internal_market_context(request: web.Request) -> web.Response:
         )
         graph_evidence = await conn.fetchrow(
             """SELECT COUNT(*) AS evidence_count,
-                      COUNT(*) FILTER (WHERE provider_count>=2) AS provider_confirmed_evidence_count,
+                      COUNT(*) FILTER (WHERE provider_count=2) AS provider_confirmed_evidence_count,
                       CASE WHEN COUNT(*)=0 THEN NULL
-                           ELSE (100.0*COUNT(*) FILTER (WHERE provider_count>=2)/COUNT(*)) END
+                           ELSE (100.0*COUNT(*) FILTER (WHERE provider_count=2)/COUNT(*)) END
                         AS provider_agreement_coverage_pct
                FROM (
-                 SELECT e.id,COUNT(DISTINCT s.provider_id) AS provider_count
+                 SELECT e.id,
+                        CASE WHEN EXISTS (
+                          SELECT 1
+                          FROM collector_decoded_events de
+                          JOIN collector_decoded_event_sources s
+                            ON s.signature=de.signature AND s.event_index=de.event_index
+                           AND s.program_id=de.program_id AND s.provider_id=ANY($2::text[])
+                           AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
+                           AND s.relation=de.relation AND s.instruction_name=de.instruction_name
+                          WHERE de.signature=e.signature AND de.event_index=e.event_index
+                          GROUP BY de.program_id
+                          HAVING COUNT(DISTINCT s.provider_id)=2
+                        ) THEN 2 ELSE 0 END AS provider_count
                  FROM wallet_graph_evidence e
                  JOIN wallet_graph_edges g ON g.id=e.edge_id
-                 LEFT JOIN collector_decoded_event_sources s
-                   ON s.signature=e.signature AND s.event_index=e.event_index
                  WHERE g.from_entity_id=$1 OR g.to_entity_id=$1
                  GROUP BY e.id
-               ) evidence""", mint
+               ) evidence""", mint, list(provider_ids)
         )
     graph_age_ms = (
         max(0, int((now-graph["latest_event_at"]).total_seconds()*1000))
@@ -1314,7 +1407,7 @@ async def internal_market_context(request: web.Request) -> web.Response:
         "observed_at": _json_time(current["observed_at"]) if current else None,
         "snapshot_age_ms": age_ms,
         "market_data_fresh": age_ms is not None and age_ms <= 120000,
-        "feed_healthy": len(feeds) == 2 and fresh_feeds == 2,
+        "feed_healthy": feed_healthy,
         "price_usd": current["price_usd"] if current else None,
         "previous_price_usd": previous["price_usd"] if previous else None,
         "liquidity_usd": current["liquidity_usd"] if current else None,
@@ -1368,6 +1461,7 @@ async def internal_wallet_capital_rotation(request: web.Request) -> web.Response
         raise web.HTTPBadRequest(text="window_seconds must be an integer")
     if window_seconds not in {300, 900, 3600, 21600, 86400}:
         raise web.HTTPBadRequest(text="window_seconds must be 300,900,3600,21600,86400")
+    provider_ids = configured_provider_ids()
     async with request.app[POOL_KEY].acquire() as conn:
         rows = await conn.fetch(
             """SELECT f.token_mint,f.quote_mint,f.quote_decimals,
@@ -1386,10 +1480,13 @@ async def internal_wallet_capital_rotation(request: web.Request) -> web.Response
                  AND (SELECT COUNT(DISTINCT s.provider_id)
                       FROM collector_decoded_event_sources s
                       WHERE s.signature=f.signature AND s.event_index=f.event_index
-                        AND s.program_id=f.program_id)=2
+                        AND s.program_id=f.program_id
+                        AND s.provider_id=ANY($3::text[]) AND s.slot=f.slot
+                        AND s.mint=f.token_mint AND s.actor_wallet=f.actor_wallet
+                        AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)=2
                GROUP BY f.token_mint,f.quote_mint,f.quote_decimals
                ORDER BY MAX(f.observed_at) DESC LIMIT 100""",
-            wallet, window_seconds,
+            wallet, window_seconds, list(provider_ids),
         )
     return web.json_response({
         "wallet": wallet,
@@ -1428,6 +1525,7 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
     if window_seconds not in {30, 60, 300, 900, 3600}:
         raise web.HTTPBadRequest(text="window_seconds must be 30,60,300,900,3600")
 
+    provider_ids = configured_provider_ids()
     async with request.app[POOL_KEY].acquire() as conn:
         rows = await conn.fetch(
             """WITH evidence AS (
@@ -1439,6 +1537,9 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
                    FROM collector_decoded_event_sources s
                    WHERE s.signature=f.signature AND s.event_index=f.event_index
                      AND s.program_id=f.program_id
+                     AND s.provider_id=ANY($3::text[]) AND s.slot=f.slot
+                     AND s.mint=f.token_mint AND s.actor_wallet=f.actor_wallet
+                     AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END
                  ) src ON TRUE
                  WHERE f.token_mint=$1
                    AND f.observed_at >= now()-($2::int * interval '1 second')
@@ -1469,7 +1570,7 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
                FROM evidence
                GROUP BY quote_mint,quote_decimals
                ORDER BY COALESCE(SUM(quote_amount_raw),0) DESC""",
-            mint, window_seconds,
+            mint, window_seconds, list(provider_ids),
         )
         top_wallets = await conn.fetch(
             """SELECT f.actor_wallet,f.quote_mint,f.quote_decimals,
@@ -1484,10 +1585,13 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
                  AND (SELECT COUNT(DISTINCT s.provider_id)
                       FROM collector_decoded_event_sources s
                       WHERE s.signature=f.signature AND s.event_index=f.event_index
-                        AND s.program_id=f.program_id)=2
+                        AND s.program_id=f.program_id
+                        AND s.provider_id=ANY($3::text[]) AND s.slot=f.slot
+                        AND s.mint=f.token_mint AND s.actor_wallet=f.actor_wallet
+                        AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)=2
                GROUP BY f.actor_wallet,f.quote_mint,f.quote_decimals
                ORDER BY SUM(f.quote_amount_raw) DESC LIMIT 20""",
-            mint, window_seconds,
+            mint, window_seconds, list(provider_ids),
         )
     pairs = []
     for row in rows:
@@ -1539,6 +1643,7 @@ async def market_flow_observation(request: web.Request) -> web.Response:
     if not 1 <= window_minutes <= 60:
         raise web.HTTPBadRequest(text="window_minutes must be 1..60")
 
+    provider_ids = configured_provider_ids()
     async with request.app[POOL_KEY].acquire() as conn:
         aggregates = await conn.fetch(
             """WITH base AS (
@@ -1563,6 +1668,7 @@ async def market_flow_observation(request: web.Request) -> web.Response:
                    FROM collector_decoded_event_sources s
                    WHERE s.signature=d.signature AND s.event_index=d.event_index
                      AND s.program_id=d.program_id
+                     AND s.provider_id=ANY($3::text[])
                  ) src ON TRUE
                  WHERE d.mint=$1 AND d.received_at >= now()-($2 * interval '1 minute')
                )
@@ -1601,12 +1707,15 @@ async def market_flow_observation(request: web.Request) -> web.Response:
                FROM base
                GROUP BY quote_mint,quote_decimals
                ORDER BY quote_mint NULLS LAST,quote_decimals NULLS LAST""",
-            mint, window_minutes,
+            mint, window_minutes, list(provider_ids),
         )
         feeds = await conn.fetch(
             """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
-               FROM collector_feeds WHERE enabled=TRUE ORDER BY provider_id"""
-        )
+               FROM collector_feeds
+               WHERE enabled=TRUE AND provider_id=ANY($1::text[])
+               ORDER BY provider_id""",
+            list(provider_ids),
+        ) if provider_ids else []
     now = datetime.now(timezone.utc)
     feed_states = [{
         "provider_id": row["provider_id"],
@@ -1614,7 +1723,8 @@ async def market_flow_observation(request: web.Request) -> web.Response:
         "integrity_blocked": bool(row["integrity_blocked"]),
         "heartbeat_age_seconds": (
             max(0, int((now - row["last_heartbeat_at"]).total_seconds()))
-            if row["last_heartbeat_at"] is not None else None
+            if row["last_heartbeat_at"] is not None
+            and (now - row["last_heartbeat_at"]).total_seconds() >= -30 else None
         ),
     } for row in feeds]
     healthy_feeds = sum(
@@ -1628,9 +1738,12 @@ async def market_flow_observation(request: web.Request) -> web.Response:
         "window_minutes": window_minutes,
         "observed_at": now.isoformat(),
         "feed_health": {
-            "configured_provider_count": len(feed_states),
+            "configured_provider_count": len(provider_ids),
+            "registered_provider_count": len(feed_states),
             "fresh_connected_provider_count": healthy_feeds,
-            "healthy_for_two_provider_observation": len(feed_states) == 2 and healthy_feeds == 2,
+            "healthy_for_two_provider_observation": provider_pair_healthy(
+                feeds, provider_ids, now=now, max_age_seconds=30
+            ),
             "providers": feed_states,
         },
         "flows": [{
@@ -1929,6 +2042,7 @@ async def internal_paper_position_exit_quote(request: web.Request) -> web.Respon
     if token_amount_raw <= 0 or token_amount_raw > 2**128 - 1:
         raise web.HTTPBadRequest(text="positive_token_amount_raw_required")
 
+    provider_ids = configured_provider_ids()
     async with request.app[POOL_KEY].acquire() as conn:
         decimals = await conn.fetchrow(
             """SELECT COUNT(DISTINCT provider_id) AS provider_count,
@@ -1941,8 +2055,9 @@ async def internal_paper_position_exit_quote(request: web.Request) -> web.Respon
                       BOOL_AND(initialized) AS initialized
                FROM collector_mint_authority_observations
                WHERE mint=$1 AND observed_at<=now()
-                 AND observed_at>=now()-interval '45 seconds'""",
-            mint,
+                 AND observed_at>=now()-interval '45 seconds'
+                 AND provider_id=ANY($2::text[])""",
+            mint, list(provider_ids),
         )
     verified = bool(
         decimals is not None
@@ -2026,6 +2141,7 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
     if not 1_000_000 <= expected_size <= 5_000_000_000 or not 1 <= max_age <= 30:
         raise web.HTTPBadRequest(text="quote_size_must_be_0_001_to_5_sol_and_age_1_to_30_required")
 
+    provider_ids = configured_provider_ids()
     async with request.app[POOL_KEY].acquire() as conn:
         decimals = await conn.fetchrow(
             """SELECT COUNT(DISTINCT provider_id) AS provider_count,
@@ -2152,8 +2268,27 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
 
 async def internal_paper_entry(request: web.Request) -> web.Response:
     body = await _internal_json_body(request)
+    required = {"account_id", "decision", "evidence", "request", "fill",
+                "position", "engine_version"}
+    if not required.issubset(body) or set(body) - (required | {"observed_at"}):
+        raise web.HTTPBadRequest(text="invalid internal paper entry fields")
+    try:
+        account_id = uuid.UUID(body["account_id"])
+    except (ValueError, TypeError, KeyError):
+        raise web.HTTPBadRequest(text="invalid_internal_paper_entry")
     async with request.app[POOL_KEY].acquire() as conn:
-        calibration = await _runtime_calibration_status(conn)
+        account_mode = await conn.fetchval(
+            "SELECT account_mode FROM paper_accounts WHERE account_id=$1",
+            account_id,
+        )
+        # Research PAPER is the safe data-collection mode: it must be able to
+        # generate simulated outcomes during first-open calibration. The
+        # calibration lock remains enforced for validated accounts and must
+        # also be a prerequisite for any future LIVE arming path.
+        calibration = (
+            {"ready": True} if account_mode == "research"
+            else await _runtime_calibration_status(conn)
+        )
     if not calibration.get("ready", False):
         return web.json_response(
             {"error":"learning_calibration_locked",
@@ -2162,12 +2297,7 @@ async def internal_paper_entry(request: web.Request) -> web.Response:
                  ["awaiting_first_app_open"])},
             status=409,
         )
-    required = {"account_id", "decision", "evidence", "request", "fill",
-                "position", "engine_version"}
-    if not required.issubset(body) or set(body) - (required | {"observed_at"}):
-        raise web.HTTPBadRequest(text="invalid internal paper entry fields")
     try:
-        account_id = uuid.UUID(body["account_id"])
         observed_at = None
         if body.get("observed_at") is not None:
             observed_at = datetime.fromisoformat(
@@ -2287,10 +2417,11 @@ async def internal_paper_position_directive(request: web.Request) -> web.Respons
                 "INSERT INTO paper_position_directives(directive_id,account_id,position_id,action,basis_points,reason) VALUES($1,$2,$3,$4,$5,$6)",
                 directive_id, account_id, position_id, action, basis_points, reason,
             )
-            if action == "freeze_new_entries":
-                await conn.execute("UPDATE paper_accounts SET paused=TRUE,entries_frozen=TRUE WHERE account_id=$1", account_id)
-            elif action == "pause_strategy":
-                await conn.execute("UPDATE paper_accounts SET paused=TRUE,entries_frozen=TRUE WHERE account_id=$1", account_id)
+            freeze_command = directive_freeze_command(action, reason)
+            if freeze_command is not None:
+                # Stale-input freezes do not pause the account. Risk and pause do
+                # not become releasable by a later healthy observation.
+                await apply_entry_freeze_on_connection(conn, account_id, freeze_command)
             elif action == "reduce_exposure":
                 await conn.execute("UPDATE paper_positions SET requested_reduction_bps=GREATEST(requested_reduction_bps,$2),version=version+1,updated_at=now() WHERE position_id=$1", position_id, basis_points)
             elif action == "exit_review":
@@ -2394,7 +2525,28 @@ async def internal_paper_freeze(request: web.Request) -> web.Response:
         raise web.HTTPNotFound(text="paper_account_not_found")
     except (ValueError, TypeError):
         raise web.HTTPBadRequest(text="invalid_internal_paper_freeze")
-    return web.json_response({"frozen": True, "paused": True})
+    return web.json_response({"frozen": True, "paused": True, "entry_freeze_cause": "integrity"})
+
+
+async def internal_paper_entry_freeze(request: web.Request) -> web.Response:
+    """Latch or release an entry freeze. Release works only for stale inputs."""
+    body = await _internal_json_body(request)
+    if set(body) != {"account_id", "command"} or not isinstance(body["command"], str):
+        raise web.HTTPBadRequest(text="invalid_internal_paper_entry_freeze")
+    try:
+        if not isinstance(body["account_id"], str):
+            raise ValueError("invalid_account_id")
+        account_id = uuid.UUID(body["account_id"])
+        state = await apply_entry_freeze_command(
+            request.app[POOL_KEY], account_id, body["command"],
+        )
+    except PaperAccountUnavailable:
+        raise web.HTTPNotFound(text="paper_account_not_found")
+    except ValueError as exc:
+        if str(exc) == "stale_entry_freeze_not_releasable":
+            raise web.HTTPConflict(text="stale_entry_freeze_not_releasable")
+        raise web.HTTPBadRequest(text="invalid_internal_paper_entry_freeze")
+    return web.json_response(state)
 
 
 async def internal_paper_edge_history(request: web.Request) -> web.Response:
@@ -2474,26 +2626,66 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
                              "graph_edges": 500, "curve_quotes": 500,
                              "market_snapshots": 100},
         }
-    counts = await conn.fetchrow(
-        """SELECT
-             (SELECT count(*) FROM collector_decoded_events WHERE observed_at >= $1) AS decoded_events,
-             (SELECT count(DISTINCT edge_id) FROM wallet_graph_evidence WHERE observed_at >= $1) AS graph_edges,
-             (SELECT count(*) FROM pumpfun_curve_quotes WHERE observed_at >= $1) AS curve_quotes,
-             (SELECT count(*) FROM collector_market_snapshots WHERE observed_at >= $1) AS market_snapshots""",
-        config["started_at"],
+    provider_ids = configured_provider_ids()
+    if len(provider_ids) != 2:
+        # Do not scan decoded history with an empty provider filter. The API
+        # process must be given the same stable provider IDs as the collector.
+        return unavailable_calibration(
+            "configured_provider_pair_missing",
+            started=True, started_at=_json_time(config["started_at"]),
+        )
+    try:
+        counts = await conn.fetchrow(
+            COUNT_SQL,
+            config["started_at"], list(provider_ids),
+            int(config["required_decoded_events"]) + 1,
+            int(config["required_graph_edges"]) + 1,
+            int(config["required_curve_quotes"]) + 1,
+            int(config["required_market_snapshots"]) + 1,
+            timeout=COUNT_TIMEOUT_SECONDS,
+        )
+    except (asyncio.TimeoutError, asyncpg.QueryCanceledError):
+        return unavailable_calibration(
+            "calibration_counts_unavailable",
+            started=True, started_at=_json_time(config["started_at"]),
+        )
+    provider_feeds = await conn.fetch(
+        """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
+           FROM collector_feeds
+           WHERE enabled=TRUE AND provider_id=ANY($1::text[])
+           ORDER BY provider_id""",
+        list(provider_ids),
+    ) if provider_ids else []
+    calibration_now = datetime.now(timezone.utc)
+    healthy_feeds = sum(
+        bool(row["connected"]) and not bool(row["integrity_blocked"])
+        and row["last_heartbeat_at"] is not None
+        and -30 <= (calibration_now-row["last_heartbeat_at"]).total_seconds() <= 30
+        for row in provider_feeds
     )
-    feeds = await conn.fetchrow(
-        """SELECT count(*) FILTER (WHERE connected AND NOT integrity_blocked
-                    AND last_heartbeat_at >= now()-interval '30 seconds') AS healthy
-           FROM collector_feeds WHERE enabled=TRUE"""
+    dual_feeds_healthy = provider_pair_healthy(
+        provider_feeds, provider_ids, now=calibration_now, max_age_seconds=30
     )
-    elapsed = max(0, int((datetime.now(timezone.utc)-config["started_at"]).total_seconds()))
+    elapsed = max(0, int((calibration_now-config["started_at"]).total_seconds()))
     remaining = max(0, int(config["min_duration_seconds"])-elapsed)
+    checks = {
+        "duration": remaining == 0,
+        "decoded_events": int(counts["decoded_events"]) >= int(config["required_decoded_events"]),
+        "graph_edges": int(counts["graph_edges"]) >= int(config["required_graph_edges"]),
+        "curve_quotes": int(counts["curve_quotes"]) >= int(config["required_curve_quotes"]),
+        "market_snapshots": int(counts["market_snapshots"]) >= int(config["required_market_snapshots"]),
+        "dual_feeds_healthy": dual_feeds_healthy,
+    }
+    ready = all(checks.values())
+    reasons = [name for name, passed in checks.items() if not passed]
     if config["completed_at"] is not None:
+        await conn.execute(
+            "UPDATE runtime_learning_calibration SET last_evaluated_at=now() WHERE id=1"
+        )
         return {
-            "started": True, "ready": True,
+            "started": True, "ready": ready, "calibration_complete": True,
             "started_at": _json_time(config["started_at"]),
-            "elapsed_seconds": elapsed, "remaining_seconds": 0,
+            "elapsed_seconds": elapsed, "remaining_seconds": remaining,
             "completed_at": _json_time(config["completed_at"]),
             "counts": {key: int(counts[key] or 0) for key in
                        ("decoded_events","graph_edges","curve_quotes","market_snapshots")},
@@ -2504,19 +2696,9 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
                 "curve_quotes": int(config["required_curve_quotes"]),
                 "market_snapshots": int(config["required_market_snapshots"]),
             },
-            "checks": {"duration": True, "decoded_events": True, "graph_edges": True,
-                       "curve_quotes": True, "market_snapshots": True, "dual_feeds_healthy": True},
-            "blocking_reasons": [], "healthy_solana_providers": int(feeds["healthy"] or 0),
+            "checks": checks, "blocking_reasons": reasons,
+            "healthy_solana_providers": healthy_feeds,
         }
-    checks = {
-        "duration": remaining == 0,
-        "decoded_events": int(counts["decoded_events"]) >= int(config["required_decoded_events"]),
-        "graph_edges": int(counts["graph_edges"]) >= int(config["required_graph_edges"]),
-        "curve_quotes": int(counts["curve_quotes"]) >= int(config["required_curve_quotes"]),
-        "market_snapshots": int(counts["market_snapshots"]) >= int(config["required_market_snapshots"]),
-        "dual_feeds_healthy": int(feeds["healthy"] or 0) >= 2,
-    }
-    ready = all(checks.values())
     if ready and config["completed_at"] is None:
         await conn.execute(
             """UPDATE runtime_learning_calibration SET completed_at=now(),
@@ -2526,9 +2708,8 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
         await conn.execute(
             "UPDATE runtime_learning_calibration SET last_evaluated_at=now() WHERE id=1"
         )
-    reasons = [name for name, passed in checks.items() if not passed]
     return {
-        "started": True, "ready": ready,
+        "started": True, "ready": ready, "calibration_complete": ready,
         "started_at": _json_time(config["started_at"]),
         "elapsed_seconds": elapsed, "remaining_seconds": remaining,
         "completed_at": _json_time(config["completed_at"]) if config["completed_at"] else (_json_time(datetime.now(timezone.utc)) if ready else None),
@@ -2542,7 +2723,7 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
             "market_snapshots": int(config["required_market_snapshots"]),
         },
         "checks": checks, "blocking_reasons": reasons,
-        "healthy_solana_providers": int(feeds["healthy"] or 0),
+        "healthy_solana_providers": healthy_feeds,
     }
 
 
@@ -2571,6 +2752,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     ):
         raise web.HTTPBadRequest(text="mint must be a base58 public key")
 
+    provider_ids = configured_provider_ids()
     async with request.app[POOL_KEY].acquire() as conn:
         launch = await conn.fetchrow(
             """SELECT creator,created_at,created_slot,decoder_version,completeness
@@ -2612,23 +2794,33 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                  WHERE from_entity_id=$1 OR to_entity_id=$1
                ), evidence AS (
                  SELECT COUNT(*) AS evidence_count,
-                        COUNT(*) FILTER (WHERE provider_count>=2) AS provider_confirmed_evidence_count,
+                        COUNT(*) FILTER (WHERE provider_count=2) AS provider_confirmed_evidence_count,
                         CASE WHEN COUNT(*)=0 THEN 0
-                             ELSE COUNT(*) FILTER (WHERE provider_count>=2)*100.0/COUNT(*) END
+                             ELSE COUNT(*) FILTER (WHERE provider_count=2)*100.0/COUNT(*) END
                           AS provider_agreement_coverage_pct
                  FROM (
-                   SELECT e.id,COUNT(DISTINCT s.provider_id) AS provider_count
+                   SELECT e.id,
+                          CASE WHEN EXISTS (
+                            SELECT 1
+                            FROM collector_decoded_events de
+                            JOIN collector_decoded_event_sources s
+                              ON s.signature=de.signature AND s.event_index=de.event_index
+                             AND s.program_id=de.program_id AND s.provider_id=ANY($2::text[])
+                             AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
+                             AND s.relation=de.relation AND s.instruction_name=de.instruction_name
+                            WHERE de.signature=e.signature AND de.event_index=e.event_index
+                            GROUP BY de.program_id
+                            HAVING COUNT(DISTINCT s.provider_id)=2
+                          ) THEN 2 ELSE 0 END AS provider_count
                    FROM wallet_graph_evidence e
                    JOIN wallet_graph_edges ge ON ge.id=e.edge_id
-                   LEFT JOIN collector_decoded_event_sources s
-                     ON s.signature=e.signature AND s.event_index=e.event_index
                    WHERE ge.from_entity_id=$1 OR ge.to_entity_id=$1
                    GROUP BY e.id
                  ) verified
                )
                SELECT graph.*,evidence.evidence_count,evidence.provider_confirmed_evidence_count,
                       evidence.provider_agreement_coverage_pct
-               FROM graph CROSS JOIN evidence""", mint,
+               FROM graph CROSS JOIN evidence""", mint, list(provider_ids),
         )
         candles = await conn.fetch(
             """WITH latest_pairs AS (
@@ -2655,18 +2847,22 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                ORDER BY c.candle_opened_at DESC LIMIT 120""", mint,
         )
         authority_rows = await conn.fetch(
-            """SELECT provider_id,slot,observed_at,owner_program,mint_authority,
+            """SELECT DISTINCT ON (provider_id) provider_id,slot,observed_at,owner_program,mint_authority,
                       freeze_authority,supply_raw::text,decimals,initialized,
-                      token_2022_extensions_present
+                      token_2022_extensions_present,account_data_len,
+                      permanent_delegate,transfer_hook_present,default_frozen,
+                      non_transferable,transfer_fee_bps,extensions_parse_status
                FROM collector_mint_authority_observations
-               WHERE mint=$1 ORDER BY observed_at DESC LIMIT 2""", mint,
+               WHERE mint=$1 AND provider_id=ANY($2::text[])
+               ORDER BY provider_id,observed_at DESC""", mint, list(provider_ids),
         )
         holder_rows = await conn.fetch(
-            """SELECT provider_id,slot,observed_at,owner_program,supply_raw::text,
+            """SELECT DISTINCT ON (provider_id) provider_id,slot,observed_at,owner_program,supply_raw::text,
                       account_count,top10_account_balance_pct::text,mapped_owner_count,
                       mapped_account_count,owner_mapping_coverage_pct::text,accounts
                FROM collector_holder_sample_observations
-               WHERE mint=$1 ORDER BY observed_at DESC LIMIT 2""", mint,
+               WHERE mint=$1 AND provider_id=ANY($2::text[])
+               ORDER BY provider_id,observed_at DESC""", mint, list(provider_ids),
         )
         raw_account_id = request.query.get("account_id", "")
         try:
@@ -2705,13 +2901,9 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         feed_rows = await conn.fetch(
             """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
                FROM collector_feeds
-               WHERE enabled=TRUE
-                 AND provider_id IN (
-                   SELECT DISTINCT provider_id FROM collector_decoded_event_sources
-                   WHERE mint=$1
-                 )
+               WHERE enabled=TRUE AND provider_id=ANY($1::text[])
                ORDER BY provider_id""",
-            mint,
+            list(provider_ids),
         )
         launch_flow = await conn.fetchrow(
             """SELECT
@@ -2736,8 +2928,29 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                  AND (SELECT COUNT(DISTINCT provider_id)
                       FROM collector_decoded_event_sources s
                       WHERE s.signature=f.signature AND s.event_index=f.event_index
-                        AND s.program_id=f.program_id)=2""",
-            mint, launch["creator"] if launch else None,
+                        AND s.program_id=f.program_id
+                        AND s.provider_id=ANY($3::text[]) AND s.slot=f.slot
+                        AND s.mint=f.token_mint AND s.actor_wallet=f.actor_wallet
+                        AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)=2""",
+            mint, launch["creator"] if launch else None, list(provider_ids),
+        )
+        holder_owners = []
+        for holder_row in holder_rows:
+            holder_accounts = holder_row["accounts"]
+            if isinstance(holder_accounts, str):
+                holder_accounts = _json_value(holder_accounts)
+            if isinstance(holder_accounts, list):
+                holder_owners.extend(
+                    item.get("owner") for item in holder_accounts if isinstance(item, dict)
+                )
+        evidence_rows = await fetch_strategy_evidence_rows(
+            conn, mint=mint, creator=launch["creator"] if launch else None,
+            created_at=launch["created_at"] if launch else None,
+            created_slot=int(launch["created_slot"]) if launch and launch["created_slot"] is not None else None,
+            provider_ids=list(provider_ids), holder_owners=holder_owners,
+            pair_address=market["pair_address"] if market else None,
+            quote_mint=market["quote_token_address"] if market else None,
+            now=datetime.now(timezone.utc),
         )
 
 
@@ -2749,7 +2962,9 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         and row["last_heartbeat_at"] is not None
         and 0 <= (now - row["last_heartbeat_at"]).total_seconds() <= 30
     ]
-    feed_healthy = len(feed_rows) == 2 and len(healthy_feeds) == 2
+    feed_healthy = provider_pair_healthy(
+        feed_rows, provider_ids, now=now, max_age_seconds=30
+    )
     feed_observed_at = (
         min(row["last_heartbeat_at"] for row in feed_rows if row["last_heartbeat_at"] is not None)
         if feed_rows and all(row["last_heartbeat_at"] is not None for row in feed_rows) else None
@@ -2803,6 +3018,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "mapped_account_count": int(first_holder["mapped_account_count"]),
                 "owner_mapping_coverage_pct": first_holder["owner_mapping_coverage_pct"],
                 "sample_scope": "top_20_token_accounts_only_not_complete_holder_distribution",
+                "supply_raw": first_holder["supply_raw"],
                 "accounts": first_holder["accounts"],
             }
     if authority_data is not None:
@@ -3117,6 +3333,23 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         "data": account_risk_data,
         "missing_reason": account_risk_reason,
     }
+    position_lamports = intended_position_lamports(account_risk_data)
+    sell_depth_quotes = None
+    if position_lamports is not None:
+        try:
+            sell_depth_quotes = await quote_sell_depth_ladder(mint, position_lamports, now_ms)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            sell_depth_quotes = None
+    evidence_fields = compute_strategy_evidence(build_evidence_input(
+        now=now, launch=launch, feed_healthy=feed_healthy, provider_ids=list(provider_ids),
+        authority_rows=authority_rows, authority_quorum=authority_data is not None,
+        holder_data=holder_data, market=market, route_quote=route_quote,
+        launch_flow=launch_flow, fetched=evidence_rows,
+        sell_depth_quotes=sell_depth_quotes,
+    ))
+    apply_strategy_evidence(components, evidence_fields)
     cohort_data = _derive_paper_strategy_cohort([dict(row) for row in cohort_rows])
     components["strategy_cohort"] = {
         "status": "available",
@@ -3158,6 +3391,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             "bonding_curve_quote_is_not_a_size_specific_sell_quote": True,
             "partial_launch_checkpoint_is_not_complete_behaviour": True,
             "absent_values_are_null_not_defaults": True,
+            "sell_depth_to_position_ratio_from_quoted_jupiter_multiples": True,
         },
     })
 
@@ -3169,6 +3403,7 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
         limit = max(1, min(int(request.query.get("limit", "50")), 200))
     except (ValueError, TypeError):
         raise web.HTTPBadRequest(text="invalid_candidate_queue_limit")
+    provider_ids = configured_provider_ids()
     async with request.app[POOL_KEY].acquire() as conn:
         rows = await conn.fetch(
             """SELECT c.mint,c.candidate_state,c.preselection_score,c.dual_provider_flow_events,
@@ -3221,14 +3456,26 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
                         MAX(last_seen_at) AS latest_event_at,
                         (SELECT COUNT(*) FROM wallet_graph_evidence e
                          JOIN wallet_graph_edges ge ON ge.id=e.edge_id
-                         WHERE ge.from_entity_id=c.mint OR ge.to_entity_id=c.mint) AS evidence_count
+                         WHERE (ge.from_entity_id=c.mint OR ge.to_entity_id=c.mint)
+                           AND EXISTS (
+                                SELECT 1
+                                FROM collector_decoded_events de
+                                JOIN collector_decoded_event_sources s
+                                  ON s.signature=de.signature AND s.event_index=de.event_index
+                                 AND s.program_id=de.program_id AND s.provider_id=ANY($2::text[])
+                                 AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
+                                 AND s.relation=de.relation AND s.instruction_name=de.instruction_name
+                                WHERE de.signature=e.signature AND de.event_index=e.event_index
+                                GROUP BY de.program_id
+                                HAVING COUNT(DISTINCT s.provider_id)=2
+                           )) AS evidence_count
                  FROM wallet_graph_edges
                  WHERE from_entity_id=c.mint OR to_entity_id=c.mint
                ) g ON TRUE
                WHERE c.candidate_state<>'expired'
                  AND c.readiness_evidence->>'reason' IS DISTINCT FROM 'quote_asset_not_candidate'
                ORDER BY c.preselection_score DESC,c.last_seen_at DESC LIMIT $1""",
-            limit,
+            limit, list(provider_ids),
         )
         counts = await conn.fetchrow(
             """SELECT count(*) FILTER (WHERE candidate_state='awaiting_evidence') AS awaiting_evidence,
@@ -3751,7 +3998,7 @@ async def internal_devnet_orca_swap(request: web.Request) -> web.Response:
         raise web.HTTPServiceUnavailable(text="devnet_orca_signing_not_approved")
     rpc_a = os.getenv("PUMPPILOT_DEVNET_RPC_URL_A", "").strip()
     rpc_b = os.getenv("PUMPPILOT_DEVNET_RPC_URL_B", "").strip()
-    account_id = os.getenv("TURNKEY_PAPER_ACCOUNT_ID", "").strip()
+    account_id = os.getenv("TURNKEY_DEVNET_PUMP_ACCOUNT_ID", "").strip()
     if not rpc_a or not rpc_b or not account_id:
         raise web.HTTPServiceUnavailable(text="devnet_orca_runtime_configuration_missing")
     from urllib.parse import urlparse
@@ -3855,6 +4102,7 @@ def create_app(
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/controller-state", internal_paper_controller_state)
     app.router.add_post("/internal/v1/paper/controller-state", internal_paper_controller_state_update)
     app.router.add_post("/internal/v1/paper/freeze", internal_paper_freeze)
+    app.router.add_post("/internal/v1/paper/entry-freeze", internal_paper_entry_freeze)
     app.router.add_post("/v1/lab/sessions", create_lab_session)
     app.router.add_get("/v1/lab/sessions/{session_id}/events", list_lab_events)
     app.router.add_post("/v1/lab/sessions/{session_id}/end", end_lab_session)

@@ -1,11 +1,14 @@
 //! Persistent PAPER supervisor. Startup restores positions and reconciled closed-trade
 //! learning before readiness. Quote-only candidates may enter only through the separately
 //! stressed conservative PAPER model; LIVE authorization remains unavailable.
-use pumppilot_engine::paper_execution::{PaperBook, PaperOpenRequest, PaperCloseRequest, PaperExitReason};
+use pumppilot_engine::paper_execution::{
+    adaptive_entry_freeze_command, PaperBook, PaperOpenRequest, PaperCloseRequest, PaperExitReason,
+    ENTRY_FREEZE_STALE,
+};
 use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
 use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, decode_collector_strategy_input_json, CollectorAdapterError};
 use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
-use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, JupiterRoundTripQuote, assess_jupiter_round_trip_quote, assess_jupiter_round_trip_quote_model, paper_exit_quote_model_eligible};
+use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, assess_jupiter_round_trip_quote, assess_jupiter_round_trip_quote_model, jupiter_round_trip_cost_fraction, paper_exit_quote_model_eligible, paper_round_trip_cost_admits_entry};
 use pumppilot_engine::indicator_intelligence::{analyze as analyze_indicators, IndicatorAlignment};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -413,8 +416,7 @@ fn open_candidate_paper_position(
     let mut quote = client.paper_round_trip_quote(mint, quote_size_lamports, 3)
         .map_err(|error| format!("paper_entry_quote_fetch:{error}"))?;
     let quote_received_at = Instant::now();
-    let assessment = assess_jupiter_round_trip_quote_model(&quote)?;
-    if !assessment.paper_model_eligible {
+    if quote.age_ms > 3_000 {
         return Ok(None);
     }
     let decimals = quote.token_decimals.ok_or("paper_entry_token_decimals_missing")?;
@@ -430,6 +432,14 @@ fn open_candidate_paper_position(
     let build = adapt_collector_strategy_input(decoded, mint, now_ms())
         .map_err(|error| format!("paper_entry_strategy_input_rejected:{error:?}"))?;
     if !build.missing_evidence.is_empty() {
+        return Ok(None);
+    }
+    let assessment = assess_jupiter_round_trip_quote_model(
+        &quote,
+        build.input.execution.expected_gross_edge_fraction,
+        build.input.execution.minimum_net_edge_fraction,
+    )?;
+    if !assessment.paper_model_eligible {
         return Ok(None);
     }
     let indicators = analyze_indicators(&build.input.candles)
@@ -506,13 +516,27 @@ fn open_candidate_paper_position(
     }).ok_or("paper_entry_sell_fees_incomplete")?;
     // If strategy sizing is below the reference quote size, keep the full
     // fixed network-fee estimate while scaling the notional down. The larger
-    // quote's route return is retained as a conservative price-impact bound.
+    // quote's route loss remains a conservative price-impact bound.
+    let resized_cost = jupiter_round_trip_cost_fraction(
+        &quote, filled_size_sol * 1_000_000_000.0,
+    );
+    let admits_resized_cost = match (
+        resized_cost,
+        build.input.execution.expected_gross_edge_fraction,
+        build.input.execution.minimum_net_edge_fraction,
+    ) {
+        (Some(cost), Some(gross), Some(buffer)) => paper_round_trip_cost_admits_entry(cost, gross, buffer),
+        _ => false,
+    };
+    if !admits_resized_cost {
+        return Ok(None);
+    }
+    let round_trip_cost_fraction = resized_cost.unwrap_or(f64::NAN);
+    // Observational only. A realistic round trip is negative; the gate above
+    // compares expected gross edge with the measured cost.
     let actual_stressed_net_return_pct = assessment.route_return_pct
         - (buy_fees + sell_fees) as f64 / (filled_size_sol * 1_000_000_000.0) * 100.0
         - 1.0;
-    if !actual_stressed_net_return_pct.is_finite() || actual_stressed_net_return_pct <= 0.0 {
-        return Ok(None);
-    }
     let request = PaperOpenRequest {
         idempotency_key: idempotency_key.clone(),
         mint: mint.to_string(),
@@ -525,10 +549,10 @@ fn open_candidate_paper_position(
         slippage_fraction,
     };
     let evidence = format!(
-        "{{\"source\":\"conservative_jupiter_quote_paper_model\",\"candidate_observation_id\":\"{}\",\"quote_id\":{},\"quote_age_ms\":{},\"quote_size_lamports\":{},\"buy_output_raw\":{},\"sell_output_lamports\":{},\"network_fees_complete\":true,\"transfer_fee_complete\":true,\"quote_only\":true,\"indicative_only\":true,\"transaction_built\":false,\"simulated\":false,\"execution_ready\":false,\"model_only\":true,\"live_execution_authorized\":false,\"slippage_reserve_bps_per_leg\":50,\"stressed_net_return_pct\":{}}}",
+        "{{\"source\":\"conservative_jupiter_quote_paper_model\",\"candidate_observation_id\":\"{}\",\"quote_id\":{},\"quote_age_ms\":{},\"quote_size_lamports\":{},\"buy_output_raw\":{},\"sell_output_lamports\":{},\"network_fees_complete\":true,\"transfer_fee_complete\":true,\"quote_only\":true,\"indicative_only\":true,\"transaction_built\":false,\"simulated\":false,\"execution_ready\":false,\"model_only\":true,\"live_execution_authorized\":false,\"slippage_reserve_bps_per_leg\":50,\"round_trip_cost_fraction\":{},\"stressed_net_return_pct\":{}}}",
         candidate_observation_id, quote.quote_id, quote.age_ms, quote.quote_size_lamports,
         quote.buy_output_raw, quote.sell_output_lamports,
-        actual_stressed_net_return_pct,
+        round_trip_cost_fraction, actual_stressed_net_return_pct,
     );
     match book.open_adaptive_persisted(
         runtime, &build.input, SetupKey { regime, setup }, client, account_id,
@@ -702,7 +726,11 @@ fn process_candidate_preselection(
                         ) {
                             Ok(quote) => {
                                 let strict = assess_jupiter_round_trip_quote(&quote).ok();
-                                match assess_jupiter_round_trip_quote_model(&quote) {
+                                match assess_jupiter_round_trip_quote_model(
+                                    &quote,
+                                    build.input.execution.expected_gross_edge_fraction,
+                                    build.input.execution.minimum_net_edge_fraction,
+                                ) {
                                     Ok(model) => {
                                         quote_paper_model_eligible = model.paper_model_eligible;
                                         let reasons = model.reasons.iter()
@@ -711,9 +739,12 @@ fn process_candidate_preselection(
                                         let stressed = model.stressed_net_return_pct
                                             .map(|value| value.to_string())
                                             .unwrap_or_else(|| "null".into());
+                                        let cost = model.round_trip_cost_fraction
+                                            .map(|value| value.to_string())
+                                            .unwrap_or_else(|| "null".into());
                                         format!(
-                                            "{{\"status\":\"assessed\",\"quote_id\":{},\"age_ms\":{},\"route_return_pct\":{},\"model_stressed_net_return_pct\":{},\"strict_transaction_simulation_eligible\":{},\"quote_model_eligible\":{},\"slippage_reserve_bps_per_leg\":{},\"model_only\":true,\"live_execution_authorized\":false,\"reasons\":[{}]}}",
-                                            quote.quote_id, quote.age_ms, model.route_return_pct, stressed,
+                                            "{{\"status\":\"assessed\",\"quote_id\":{},\"age_ms\":{},\"route_return_pct\":{},\"round_trip_cost_fraction\":{},\"model_stressed_net_return_pct\":{},\"strict_transaction_simulation_eligible\":{},\"quote_model_eligible\":{},\"slippage_reserve_bps_per_leg\":{},\"model_only\":true,\"live_execution_authorized\":false,\"reasons\":[{}]}}",
+                                            quote.quote_id, quote.age_ms, model.route_return_pct, cost, stressed,
                                             strict.map(|value| value.paper_simulation_eligible).unwrap_or(false),
                                             model.paper_model_eligible, model.slippage_reserve_bps_per_leg, reasons
                                         )
@@ -735,8 +766,10 @@ fn process_candidate_preselection(
                         decision.reasons.push("jupiter_round_trip_quote_model_gate_closed");
                     }
                     // A fresh quote-only route may pass the separate conservative PAPER
-                    // model, which applies measured network fees plus 50 bps adverse slippage
-                    // on each leg. This is a modelled paper fill, never an RPC simulation,
+                    // model when its measured round-trip cost, plus the minimum net-edge
+                    // buffer, is strictly below the strategy's expected gross edge.
+                    // A negative instant round trip is a cost, not a reason to reject by itself.
+                    // This is a modelled paper fill, never an RPC simulation,
                     // transaction build, LIVE authorization, or evidence of an actual fill.
                     let reasons = decision.reasons.iter().map(|reason| format!("\"{}\"", reason))
                         .collect::<Vec<_>>().join(",");
@@ -1017,6 +1050,9 @@ fn persist_and_apply_market_directives(
     let market_fetch_ms = market_fetch_started.elapsed().as_millis();
     let position_processing_started = Instant::now();
     let mut directives_written = 0usize;
+    let cause_before = book.risk_state().entry_freeze_cause.clone();
+    let paused_before = book.risk_state().strategy_paused;
+    let mut cycle_freeze: Option<&str> = None;
 
     for (position_id, mint) in positions {
         let context = contexts.get(&mint).cloned().unwrap_or_else(unhealthy_context);
@@ -1084,6 +1120,9 @@ fn persist_and_apply_market_directives(
             directives_written += 1;
         }
         book.apply_adaptive_decision_for_position(&position_id, &decision).map_err(str::to_string)?;
+        if let Some(command) = adaptive_entry_freeze_command(&decision) {
+            cycle_freeze = Some(stronger_entry_freeze(cycle_freeze, command));
+        }
 
         // ExitReview is an explicit full-close intent. Persist a model-only PAPER close
         // only when an exact-quantity, fresh, fee-complete conservative sell quote exists.
@@ -1229,7 +1268,43 @@ fn persist_and_apply_market_directives(
         );
     }
     let position_processing_ms = position_processing_started.elapsed().as_millis();
+    persist_cycle_entry_freeze(client, account_id, book, &cause_before, paused_before, cycle_freeze)?;
     Ok((directives_written, market_fetch_ms, position_processing_ms))
+}
+
+fn stronger_entry_freeze<'a>(current: Option<&'a str>, next: &'a str) -> &'a str {
+    match (current, next) {
+        (_, "latch_pause") | (Some("latch_pause"), _) => "latch_pause",
+        (_, "latch_risk") | (Some("latch_risk"), _) => "latch_risk",
+        _ => next,
+    }
+}
+
+fn persist_cycle_entry_freeze(
+    client: &PaperLedgerClient, account_id: &str, book: &mut PaperBook,
+    cause_before: &str, paused_before: bool, cycle_freeze: Option<&str>,
+) -> Result<(), String> {
+    let command = if let Some(command) = cycle_freeze {
+        command
+    } else if cause_before == ENTRY_FREEZE_STALE && !paused_before {
+        "release_stale"
+    } else {
+        ""
+    };
+    let persist = match command {
+        "release_stale" => true,
+        "latch_stale" => cause_before.is_empty(),
+        "latch_risk" => cause_before.is_empty() || cause_before == ENTRY_FREEZE_STALE,
+        "latch_pause" => !paused_before,
+        _ => false,
+    };
+    if !persist { return Ok(()); }
+    client.sync_entry_freeze(account_id, command)
+        .map_err(|error| format!("entry_freeze_persist:{error}"))?;
+    if command == "release_stale" {
+        book.apply_recorded_entry_freeze(command).map_err(str::to_string)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -23,7 +23,10 @@ def _configuration() -> dict[str, str]:
     return {
         "api_public_key": os.getenv("TURNKEY_API_PUBLIC_KEY", "").strip(),
         "api_private_key": os.getenv("TURNKEY_API_PRIVATE_KEY", "").strip(),
-        "organization_id": os.getenv("TURNKEY_ORGANIZATION_ID", "").strip(),
+        # Runtime API credentials must belong to a non-root service user in the
+        # dedicated sub-organization. The parent ID is only a guard/audit field.
+        "parent_organization_id": os.getenv("TURNKEY_PARENT_ORGANIZATION_ID", "").strip(),
+        "organization_id": os.getenv("TURNKEY_SUB_ORGANIZATION_ID", "").strip(),
         "private_key_id": os.getenv("TURNKEY_PRIVATE_KEY_ID", "").strip(),
         "public_key": os.getenv("TURNKEY_SOLANA_PUBLIC_KEY", "").strip(),
         "api_base_url": os.getenv("TURNKEY_API_BASE_URL", "https://api.turnkey.com").strip(),
@@ -49,16 +52,28 @@ async def turnkey_connection_status(
             return dict(_cache)
 
         config = _configuration()
-        required = ("api_public_key", "api_private_key", "organization_id",
-                    "private_key_id", "public_key", account_binding)
+        required = ("api_public_key", "api_private_key", "parent_organization_id",
+                    "organization_id", "private_key_id", "public_key", account_binding)
         bound_account_id = config[account_binding]
         missing = [key for key in required if not config[key]]
         base_url = config["api_base_url"]
-        if expected_account_id and bound_account_id and bound_account_id != expected_account_id:
+        cluster = (
+            "devnet" if os.getenv("PUMPPILOT_EXECUTION_CLUSTER", "").strip().lower() == "devnet"
+            else "disabled"
+        )
+        if (config["parent_organization_id"] and config["organization_id"]
+                and config["parent_organization_id"] == config["organization_id"]):
+            result = {
+                "provider": "turnkey", "status": "parent_organization_cannot_sign",
+                "configured": False, "available": False, "missing_fields": [],
+                "wallet_public_key": None, "cluster": "disabled",
+                "signing_enabled": False, "live_execution_enabled": False,
+            }
+        elif expected_account_id and bound_account_id and bound_account_id != expected_account_id:
             result = {
                 "provider": "turnkey", "status": "account_binding_mismatch",
                 "configured": False, "available": False, "missing_fields": [],
-                "wallet_public_key": None, "cluster": "mainnet-beta",
+                "wallet_public_key": None, "cluster": cluster,
                 "signing_enabled": False, "live_execution_enabled": False,
             }
         elif missing:
@@ -66,14 +81,14 @@ async def turnkey_connection_status(
                 "provider": "turnkey", "status": "not_configured",
                 "configured": False, "available": False,
                 "missing_fields": missing, "wallet_public_key": None,
-                "cluster": "mainnet-beta", "signing_enabled": False,
+                "cluster": cluster, "signing_enabled": False,
                 "live_execution_enabled": False,
             }
         elif expected_account_id is None:
             result = {
                 "provider": "turnkey", "status": "account_context_missing",
                 "configured": False, "available": False, "missing_fields": [],
-                "wallet_public_key": None, "cluster": "mainnet-beta",
+                "wallet_public_key": None, "cluster": cluster,
                 "signing_enabled": False, "live_execution_enabled": False,
             }
         elif not base_url.startswith("https://") or len(base_url) > 256:
@@ -81,7 +96,7 @@ async def turnkey_connection_status(
                 "provider": "turnkey", "status": "invalid_configuration",
                 "configured": False, "available": False,
                 "missing_fields": [], "wallet_public_key": None,
-                "cluster": "mainnet-beta", "signing_enabled": False,
+                "cluster": cluster, "signing_enabled": False,
                 "live_execution_enabled": False,
             }
         else:
@@ -101,7 +116,7 @@ async def turnkey_connection_status(
                     "status": "connected" if available else "unavailable_or_key_mismatch",
                     "configured": True, "available": bool(available),
                     "missing_fields": [], "wallet_public_key": str(signer.pubkey),
-                    "cluster": "mainnet-beta", "signing_enabled": False,
+                    "cluster": cluster, "signing_enabled": False,
                     "live_execution_enabled": False,
                 }
             except ImportError:
@@ -109,7 +124,7 @@ async def turnkey_connection_status(
                     "provider": "turnkey", "status": "signer_dependency_missing",
                     "configured": True, "available": False, "missing_fields": [],
                     "wallet_public_key": config["public_key"],
-                    "cluster": "mainnet-beta", "signing_enabled": False,
+                    "cluster": cluster, "signing_enabled": False,
                     "live_execution_enabled": False,
                 }
             except asyncio.TimeoutError:
@@ -117,7 +132,7 @@ async def turnkey_connection_status(
                     "provider": "turnkey", "status": "preflight_timeout",
                     "configured": True, "available": False, "missing_fields": [],
                     "wallet_public_key": config["public_key"],
-                    "cluster": "mainnet-beta", "signing_enabled": False,
+                    "cluster": cluster, "signing_enabled": False,
                     "live_execution_enabled": False,
                 }
             except Exception:
@@ -126,7 +141,7 @@ async def turnkey_connection_status(
                     "provider": "turnkey", "status": "preflight_failed",
                     "configured": True, "available": False, "missing_fields": [],
                     "wallet_public_key": config["public_key"],
-                    "cluster": "mainnet-beta", "signing_enabled": False,
+                    "cluster": cluster, "signing_enabled": False,
                     "live_execution_enabled": False,
                 }
 
@@ -205,7 +220,7 @@ async def sign_devnet_transaction(
     expected_account_id: str,
     expected_public_key: str,
     transaction_kind: str | None = None,
-    account_binding: str = "paper_account_id",
+    account_binding: str = "devnet_pump_account_id",
 ) -> dict[str, Any]:
     """Public generic entry point; only the fixed no-value Devnet memo is accepted."""
     if os.getenv("PUMPPILOT_DEVNET_SIGNING_APPROVED", "").strip().lower() != "true":
@@ -239,7 +254,7 @@ async def _sign_validated_devnet_transaction(
     *,
     expected_account_id: str,
     expected_public_key: str,
-    account_binding: str = "paper_account_id",
+    account_binding: str = "devnet_pump_account_id",
 ) -> dict[str, Any]:
     """Sign one Devnet transaction with Turnkey; never broadcasts or submits it.
 

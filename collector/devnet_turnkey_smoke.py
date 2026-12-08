@@ -248,6 +248,7 @@ async def run_turnkey_devnet_smoke(expected_account_id: str, expected_public_key
             expected_account_id=expected_account_id,
             expected_public_key=expected_public_key,
             transaction_kind="memo_smoke",
+            account_binding="devnet_pump_account_id",
         )
         signed = _decode_signed_transaction(signed_result, unsigned, expected_public_key)
         signature = str(signed.signatures[0])
@@ -315,7 +316,7 @@ def main() -> int:
     args = parser.parse_args()
     if not args.run_devnet:
         parser.error("requires --run-devnet")
-    account_id = os.getenv("TURNKEY_PAPER_ACCOUNT_ID", "").strip()
+    account_id = os.getenv("TURNKEY_DEVNET_PUMP_ACCOUNT_ID", "").strip()
     public_key = os.getenv("TURNKEY_SOLANA_PUBLIC_KEY", "").strip()
     try:
         result = asyncio.run(run_turnkey_devnet_smoke(account_id, public_key))
