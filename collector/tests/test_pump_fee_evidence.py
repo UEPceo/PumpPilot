@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 from collector.pump_fee_evidence import (
     PumpFeeEvidenceError, RpcAccountEvidence, fetch_dual_rpc_fee_evidence,
     fetch_dual_rpc_mint_fee_evidence, fetch_dual_rpc_account_batch,
-    fetch_three_rpc_account_batch,
+    fetch_three_rpc_account_batch, fetch_three_rpc_epoch,
 )
 
 
@@ -337,4 +337,36 @@ class ThreeRpcCoherentBatchTests(unittest.IsolatedAsyncioTestCase):
                 await fetch_three_rpc_account_batch(
                     None, addresses=["mint"], providers=providers,
                     required_provider_ids=("alpha", "gamma"),
+                )
+
+
+class ThreeRpcEpochQuorumTests(unittest.IsolatedAsyncioTestCase):
+    async def test_epoch_read_uses_required_account_provider_pair(self):
+        from collector import pump_fee_evidence as evidence
+        providers = [
+            ("alpha", "https://a.example/rpc", ""),
+            ("beta", "https://b.example/rpc", ""),
+            ("gamma", "https://c.example/rpc", ""),
+        ]
+        with patch.object(evidence, "_post_rpc_json", new=AsyncMock(side_effect=[
+            {"result": {"epoch": 10}}, {"result": {"epoch": 10}}, {"result": {"epoch": 11}},
+        ])):
+            epoch = await fetch_three_rpc_epoch(
+                None, providers=providers, required_provider_ids=("alpha", "beta"),
+            )
+        self.assertEqual(epoch, 10)
+
+    async def test_epoch_read_fails_if_required_pair_disagrees_even_if_other_pair_matches(self):
+        from collector import pump_fee_evidence as evidence
+        providers = [
+            ("alpha", "https://a.example/rpc", ""),
+            ("beta", "https://b.example/rpc", ""),
+            ("gamma", "https://c.example/rpc", ""),
+        ]
+        with patch.object(evidence, "_post_rpc_json", new=AsyncMock(side_effect=[
+            {"result": {"epoch": 10}}, {"result": {"epoch": 11}}, {"result": {"epoch": 11}},
+        ])):
+            with self.assertRaisesRegex(PumpFeeEvidenceError, "provider_pair_disagreement"):
+                await fetch_three_rpc_epoch(
+                    None, providers=providers, required_provider_ids=("alpha", "beta"),
                 )
