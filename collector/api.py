@@ -717,7 +717,7 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
             "observed_at": _json_time(item["observed_at"]),
             "received_at": _json_time(item["received_at"]),
             "provider_agreement_count": int(item["provider_agreement_count"]),
-            "provider_quorum": int(item["provider_agreement_count"]) == 2,
+            "provider_quorum": int(item["provider_agreement_count"]) >= 2,
             "confidence": item["confidence"], "note": item["note"],
         })
     return web.json_response({
@@ -839,7 +839,7 @@ async def graph_stream(request: web.Request) -> web.StreamResponse:
                         "provider_agreement_count": int(row["provider_agreement_count"] or 0),
                         "provider_quorum": int(row["provider_agreement_count"] or 0) >= 2,
                         "evidence_status": (
-                            "dual_provider_confirmed"
+                            "provider_quorum_confirmed"
                             if int(row["provider_agreement_count"] or 0) >= 2
                             else "single_provider_observation"
                         ),
@@ -880,7 +880,7 @@ async def wallet_funding_paths(request: web.Request) -> web.Response:
             """SELECT source_wallet,destination_wallet,asset_mint,amount_raw::text AS amount_raw,
                       decimals,transfer_kind,observed_at,evidence_status
                FROM collector_wallet_funding_links
-               WHERE provider_agreement_count=2
+               WHERE provider_agreement_count>=2
                  AND observed_at >= now()-($1::int * interval '1 second')
                  AND observed_at <= now()
                  AND EXISTS (
@@ -1473,7 +1473,7 @@ async def internal_wallet_capital_rotation(request: web.Request) -> web.Response
                         AND s.program_id=f.program_id
                         AND s.provider_id=ANY($3::text[]) AND s.slot=f.slot
                         AND s.mint=f.token_mint AND s.actor_wallet=f.actor_wallet
-                        AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)=2
+                        AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)>=2
                GROUP BY f.token_mint,f.quote_mint,f.quote_decimals
                ORDER BY MAX(f.observed_at) DESC LIMIT 100""",
             wallet, window_seconds, list(provider_ids),
@@ -2637,7 +2637,7 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
         and -30 <= (calibration_now-row["last_heartbeat_at"]).total_seconds() <= 30
         for row in provider_feeds
     )
-    provider_quorum_healthy = provider_quorum_healthy(
+    provider_feeds_healthy = provider_quorum_healthy(
         provider_feeds, provider_ids, now=calibration_now, max_age_seconds=30
     )
     elapsed = max(0, int((calibration_now-config["started_at"]).total_seconds()))
@@ -2648,7 +2648,7 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
         "graph_edges": int(counts["graph_edges"]) >= int(config["required_graph_edges"]),
         "curve_quotes": int(counts["curve_quotes"]) >= int(config["required_curve_quotes"]),
         "market_snapshots": int(counts["market_snapshots"]) >= int(config["required_market_snapshots"]),
-        "dual_feeds_healthy": dual_feeds_healthy,
+        "provider_quorum_healthy": provider_feeds_healthy,
     }
     ready = all(checks.values())
     reasons = [name for name, passed in checks.items() if not passed]
@@ -2920,8 +2920,8 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         feed_rows, provider_ids, now=now, max_age_seconds=30
     )
     feed_observed_at = (
-        min(row["last_heartbeat_at"] for row in feed_rows if row["last_heartbeat_at"] is not None)
-        if feed_rows and all(row["last_heartbeat_at"] is not None for row in feed_rows) else None
+        min(row["last_heartbeat_at"] for row in healthy_feeds)
+        if healthy_feeds else None
     )
     components = {}
     holder_data = None
