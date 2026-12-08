@@ -102,6 +102,11 @@ if [[ "$paper_account_mode" != "research" ]]; then
   exit 1
 fi
 echo "PAPER account mode preflight: research"
+live_control_preflight="$(db_query "SELECT mode FROM live_execution_controls WHERE account_id='$paper_account_id';")"
+if [[ "$live_control_preflight" != "disabled" ]]; then
+  echo "ERROR: configured account LIVE control must already be disabled before VPS update." >&2
+  exit 1
+fi
 
 provider_pair="$("${COMPOSE[@]}" config --format json | python3 -c '
 import json,sys
