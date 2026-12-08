@@ -22,7 +22,7 @@ from .paper_ledger import (
     IdempotencyConflict, PaperAccountUnavailable, freeze_paper_account, record_entry, record_exit,
 )
 from .paper_recovery import PaperLedgerCorruption, recover_account_snapshot
-from .provider_pair import configured_provider_ids, provider_pair_healthy
+from .provider_pair import configured_provider_ids, provider_quorum_healthy
 
 REFRESH_TTL_DAYS = 30
 MAX_GRAPH_EDGES = 100
@@ -1223,7 +1223,7 @@ async def internal_market_context(request: web.Request) -> web.Response:
                           AND s.program_id=f.program_id
                           AND s.provider_id=ANY($2::text[]) AND s.slot=f.slot
                           AND s.mint=f.token_mint AND s.actor_wallet=f.actor_wallet
-                          AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)=2
+                          AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)>=2
                ), pair AS (
                  SELECT quote_mint,quote_decimals,
                         COALESCE(SUM(quote_amount_raw) FILTER (WHERE direction='inflow_to_token'),0) AS buys,
@@ -1274,10 +1274,10 @@ async def internal_market_context(request: web.Request) -> web.Response:
         and -30 <= (now-row["last_heartbeat_at"]).total_seconds() <= 30
         for row in feeds
     )
-    feed_healthy = provider_pair_healthy(
+    feed_healthy = provider_quorum_healthy(
         feeds, provider_ids, now=now, max_age_seconds=30
     )
-    # Only quote-reconciled swap flow with two matching provider observations
+    # Only quote-reconciled swap flow with 2-of-3 matching provider observations
     # is allowed to drive the supervisor's buyer/seller breadth measurements.
     latest_onchain_event = capital_flow["latest_valid_event_at"]
     previous_buyers = int(capital_flow["buyers_previous_30s"] or 0)
@@ -1731,7 +1731,7 @@ async def market_flow_observation(request: web.Request) -> web.Response:
             "configured_provider_count": len(provider_ids),
             "registered_provider_count": len(feed_states),
             "fresh_connected_provider_count": healthy_feeds,
-            "healthy_for_two_provider_observation": provider_pair_healthy(
+            "healthy_for_two_of_three_provider_observation": provider_quorum_healthy(
                 feeds, provider_ids, now=now, max_age_seconds=30
             ),
             "providers": feed_states,
@@ -2637,7 +2637,7 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
         and -30 <= (calibration_now-row["last_heartbeat_at"]).total_seconds() <= 30
         for row in provider_feeds
     )
-    dual_feeds_healthy = provider_pair_healthy(
+    provider_quorum_healthy = provider_quorum_healthy(
         provider_feeds, provider_ids, now=calibration_now, max_age_seconds=30
     )
     elapsed = max(0, int((calibration_now-config["started_at"]).total_seconds()))
@@ -2916,7 +2916,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         and row["last_heartbeat_at"] is not None
         and 0 <= (now - row["last_heartbeat_at"]).total_seconds() <= 30
     ]
-    feed_healthy = provider_pair_healthy(
+    feed_healthy = provider_quorum_healthy(
         feed_rows, provider_ids, now=now, max_age_seconds=30
     )
     feed_observed_at = (
@@ -2928,16 +2928,20 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     authority_agreement = False
     authority_fresh = False
     authority_data = None
-    if len(authority_rows) == 2 and authority_rows[0]["provider_id"] != authority_rows[1]["provider_id"]:
-        first, second = authority_rows
-        fields = ("owner_program", "mint_authority", "freeze_authority", "supply_raw", "decimals", "initialized")
-        authority_agreement = all(first[field] == second[field] for field in fields)
-        slot_spread = abs(int(first["slot"]) - int(second["slot"]))
-        authority_fresh = all(0 <= (now - row["observed_at"]).total_seconds() <= 120 for row in authority_rows)
-        if authority_agreement and slot_spread <= 32 and authority_fresh:
+    authority_fields = ("owner_program", "mint_authority", "freeze_authority", "supply_raw", "decimals", "initialized")
+    authority_groups = {}
+    for row in authority_rows:
+        authority_groups.setdefault(tuple(row[field] for field in authority_fields), []).append(row)
+    authority_matching = max(authority_groups.values(), key=len) if authority_groups else []
+    if len(authority_matching) >= 2:
+        first = authority_matching[0]
+        slot_spread = max(int(row["slot"]) for row in authority_matching) - min(int(row["slot"]) for row in authority_matching)
+        authority_agreement = slot_spread <= 32
+        authority_fresh = all(0 <= (now - row["observed_at"]).total_seconds() <= 120 for row in authority_matching)
+        if authority_agreement and authority_fresh:
             authority_data = {
-                "provider_ids": [first["provider_id"], second["provider_id"]],
-                "provider_agreement_count": 2, "slot_spread": slot_spread,
+                "provider_ids": [row["provider_id"] for row in authority_matching],
+                "provider_agreement_count": len(authority_matching), "slot_spread": slot_spread,
                 "owner_program": first["owner_program"],
                 "mint_authority": first["mint_authority"],
                 "freeze_authority": first["freeze_authority"],
@@ -2945,7 +2949,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "freeze_authority_active": first["freeze_authority"] is not None,
                 "supply_raw": first["supply_raw"], "decimals": int(first["decimals"]),
                 "initialized": bool(first["initialized"]),
-                "token_2022_extensions_present": any(row["token_2022_extensions_present"] for row in authority_rows),
+                "token_2022_extensions_present": any(row["token_2022_extensions_present"] for row in authority_matching),
                 "feed_gap_detected": not feed_healthy,
                 "top10_holder_pct": None,
                 "top10_account_balance_pct": holder_data["top10_account_balance_pct"] if holder_data else None,
@@ -2953,19 +2957,21 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "ownership_distribution_status": "partial_top20_token_account_sample" if holder_data else "missing",
             }
 
-    if len(holder_rows) == 2 and holder_rows[0]["provider_id"] != holder_rows[1]["provider_id"]:
-        first_holder, second_holder = holder_rows
-        holder_agreement = (
-            first_holder["owner_program"] == second_holder["owner_program"]
-            and first_holder["supply_raw"] == second_holder["supply_raw"]
-            and first_holder["accounts"] == second_holder["accounts"]
-        )
-        holder_slot_spread = abs(int(first_holder["slot"]) - int(second_holder["slot"]))
-        holder_fresh = all(0 <= (now - row["observed_at"]).total_seconds() <= 120 for row in holder_rows)
-        if holder_agreement and holder_slot_spread <= 32 and holder_fresh:
+    holder_groups = {}
+    for row in holder_rows:
+        holder_key = (row["owner_program"], row["supply_raw"],
+                      json.dumps(row["accounts"], sort_keys=True, separators=(",", ":")))
+        holder_groups.setdefault(holder_key, []).append(row)
+    holder_matching = max(holder_groups.values(), key=len) if holder_groups else []
+    if len(holder_matching) >= 2:
+        first_holder = holder_matching[0]
+        holder_slot_spread = max(int(row["slot"]) for row in holder_matching) - min(int(row["slot"]) for row in holder_matching)
+        holder_agreement = holder_slot_spread <= 32
+        holder_fresh = all(0 <= (now - row["observed_at"]).total_seconds() <= 120 for row in holder_matching)
+        if holder_agreement and holder_fresh:
             holder_data = {
-                "provider_ids": [first_holder["provider_id"], second_holder["provider_id"]],
-                "provider_agreement_count": 2, "slot_spread": holder_slot_spread,
+                "provider_ids": [row["provider_id"] for row in holder_matching],
+                "provider_agreement_count": len(holder_matching), "slot_spread": holder_slot_spread,
                 "account_count": int(first_holder["account_count"]),
                 "top10_account_balance_pct": first_holder["top10_account_balance_pct"],
                 "mapped_owner_count": int(first_holder["mapped_owner_count"]),
