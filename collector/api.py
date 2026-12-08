@@ -600,6 +600,7 @@ async def graph_cursor(request: web.Request) -> web.Response:
 
 async def graph_neighborhood(request: web.Request) -> web.Response:
     claims = await authenticate(request, "graph:read")
+    provider_ids = configured_provider_ids()
     entity_id = request.query.get("entity_id", "")
     if not 32 <= len(entity_id) <= 64 or any(c not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" for c in entity_id):
         raise web.HTTPBadRequest(text="entity_id must be a base58 public key")
@@ -669,11 +670,18 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
         evidence = []
         if edge_ids:
             evidence = await conn.fetch(
-                """SELECT edge_id,provider_id,signature,slot,event_index,observed_at,
-                          received_at,confidence,note
-                   FROM wallet_graph_evidence WHERE edge_id=ANY($1::bigint[])
-                   ORDER BY observed_at DESC LIMIT 300""",
-                edge_ids,
+                """SELECT e.edge_id,e.provider_id,e.signature,e.slot,e.event_index,e.observed_at,
+                          e.received_at,e.confidence,e.note
+                   FROM wallet_graph_evidence e WHERE e.edge_id=ANY($1::bigint[])
+                     AND EXISTS (
+                       SELECT 1 FROM collector_decoded_event_sources s
+                       WHERE s.signature=e.signature AND s.event_index=e.event_index
+                         AND s.provider_id=ANY($2::text[])
+                       GROUP BY s.signature,s.event_index
+                       HAVING COUNT(DISTINCT s.provider_id)=2
+                     )
+                   ORDER BY e.observed_at DESC LIMIT 300""",
+                edge_ids, list(provider_ids),
             )
     evidence_by_edge = {}
     for item in evidence:
