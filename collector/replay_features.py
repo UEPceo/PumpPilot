@@ -114,7 +114,7 @@ async def fetch_replay_features(conn, mints: list[str], as_of: datetime) -> dict
              SELECT COUNT(DISTINCT s.provider_id) AS provider_count
              FROM collector_decoded_event_sources s
              WHERE s.signature=e.signature AND s.event_index=e.event_index
-               AND s.program_id=e.program_id AND s.mint=e.mint
+               AND s.program_id=e.program_id AND s.slot=e.slot AND s.mint=e.mint
                AND s.actor_wallet=e.actor_wallet AND s.relation=e.relation
                AND s.instruction_name=e.instruction_name
                AND s.provider_id=ANY($3::text[])
@@ -173,7 +173,7 @@ async def fetch_replay_event_history(conn, mints: list[str], start_at: datetime,
              SELECT COUNT(DISTINCT s.provider_id) AS provider_count
              FROM collector_decoded_event_sources s
              WHERE s.signature=e.signature AND s.event_index=e.event_index
-               AND s.program_id=e.program_id AND s.mint=e.mint
+               AND s.program_id=e.program_id AND s.slot=e.slot AND s.mint=e.mint
                AND s.actor_wallet=e.actor_wallet AND s.relation=e.relation
                AND s.instruction_name=e.instruction_name
                AND s.provider_id=ANY($5::text[])
