@@ -49,6 +49,9 @@ expected_database = str(postgres_env.get("POSTGRES_DB", "pumppilot"))
 required_services = {"migrate", "api", "collector"}
 if not required_services.issubset(services):
     raise SystemExit("VPS_DATABASE_TOPOLOGY_SERVICE_MISSING")
+for name in required_services:
+    if "DATABASE_URL" not in (services[name].get("environment") or {}):
+        raise SystemExit("VPS_DATABASE_URL_MISSING:" + name)
 checked = 0
 for name, service in services.items():
     environment = service.get("environment") or {}
