@@ -839,7 +839,7 @@ async def graph_stream(request: web.Request) -> web.StreamResponse:
                         "provider_agreement_count": int(row["provider_agreement_count"] or 0),
                         "provider_quorum": int(row["provider_agreement_count"] or 0) >= 2,
                         "evidence_status": (
-                            "provider_quorum_confirmed"
+                            "dual_provider_confirmed"
                             if int(row["provider_agreement_count"] or 0) >= 2
                             else "single_provider_observation"
                         ),
@@ -1733,6 +1733,9 @@ async def market_flow_observation(request: web.Request) -> web.Response:
             "registered_provider_count": len(feed_states),
             "fresh_connected_provider_count": healthy_feeds,
             "healthy_for_two_of_three_provider_observation": provider_quorum_healthy(
+                feeds, provider_ids, now=now, max_age_seconds=30
+            ),
+            "healthy_for_two_provider_observation": provider_quorum_healthy(
                 feeds, provider_ids, now=now, max_age_seconds=30
             ),
             "providers": feed_states,
