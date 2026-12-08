@@ -34,6 +34,10 @@ jobs:
       SOLANA_PROVIDER_B_HTTP: https://solana-rpc.publicnode.com
       SOLANA_PROVIDER_B_WS: wss://solana-rpc.publicnode.com
       SOLANA_PROVIDER_B_BEARER_TOKEN: ""
+      SOLANA_PROVIDER_C_ID: alchemy-solana-mainnet
+      SOLANA_PROVIDER_C_HTTP: ${{ secrets.SOLANA_PROVIDER_C_HTTP }}
+      SOLANA_PROVIDER_C_WS: ${{ secrets.SOLANA_PROVIDER_C_WS }}
+      SOLANA_PROVIDER_C_BEARER_TOKEN: ""
       COLLECTOR_COMMITMENT: confirmed
       LOG_LEVEL: INFO
       COLLECTOR_MAX_HTTP_CONCURRENCY: "2"
