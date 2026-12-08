@@ -93,6 +93,10 @@ if [[ ! "$paper_account_id" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-
 fi
 "${COMPOSE[@]}" exec -T postgres sh -lc 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"' >/dev/null
 paper_account_mode="$(db_query "SELECT account_mode FROM paper_accounts WHERE account_id='$paper_account_id';")"
+if [[ -z "$paper_account_mode" ]]; then
+  echo "ERROR: configured PAPER account does not exist in PostgreSQL." >&2
+  exit 1
+fi
 if [[ "$paper_account_mode" != "research" ]]; then
   echo "ERROR: configured runtime account is not in research mode; validated mode is blocked until OOS evidence passes." >&2
   exit 1
