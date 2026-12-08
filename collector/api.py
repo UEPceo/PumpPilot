@@ -264,7 +264,7 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
                  FROM collector_decoded_events e
                  JOIN collector_decoded_event_sources s
                    ON s.signature=e.signature AND s.event_index=e.event_index
-                  AND s.program_id=e.program_id
+                  AND s.program_id=e.program_id AND s.slot=e.slot
                  WHERE s.received_at>=now()-interval '5 minutes'
                    AND s.provider_id=ANY($1::text[])
                    AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
@@ -2581,7 +2581,7 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
                 AND (SELECT COUNT(DISTINCT s.provider_id)
                      FROM collector_decoded_event_sources s
                      WHERE s.signature=e.signature AND s.event_index=e.event_index
-                       AND s.program_id=e.program_id
+                       AND s.program_id=e.program_id AND s.slot=e.slot
                        AND s.provider_id=ANY($2::text[]))=2) AS decoded_events,
              (SELECT count(DISTINCT e.edge_id) FROM wallet_graph_evidence e
               WHERE e.observed_at >= $1
@@ -2871,7 +2871,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                       FROM collector_decoded_event_sources s
                       WHERE s.signature=f.signature AND s.event_index=f.event_index
                         AND s.program_id=f.program_id
-                        AND s.provider_id=ANY($3::text[])
+                        AND s.provider_id=ANY($3::text[]) AND s.slot=f.slot
                         AND s.mint=f.token_mint AND s.actor_wallet=f.actor_wallet
                         AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)=2""",
             mint, launch["creator"] if launch else None, list(provider_ids),
