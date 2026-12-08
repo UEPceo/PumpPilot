@@ -855,10 +855,15 @@ impl PaperBook {
                     && close(local.realized_net_pnl_sol, other.realized_net_pnl_sol)
                 )
             });
-        if !positions_match || self.risk_state != remote.risk_state
-            || local_keys != remote.recovered_idempotency_keys {
+        if !positions_match || local_keys != remote.recovered_idempotency_keys {
             self.latch_integrity_freeze();
             return Err("paper_ledger_state_diverged");
+        }
+        // Positions still match. The durable row is the pause latch, so an
+        // audited operator unpause is adopted instead of being written back.
+        // A later stale or risk evaluation can freeze entries again.
+        if self.risk_state != remote.risk_state {
+            self.risk_state = remote.risk_state.clone();
         }
         Ok(())
     }
@@ -1599,6 +1604,25 @@ mod tests {
         assert!(!book.risk_state().strategy_paused);
         book.apply_recorded_entry_freeze("release_stale").unwrap();
         assert!(!book.risk_state().new_entries_frozen);
+    }
+
+    #[test] fn operator_unpause_is_adopted_when_positions_still_match() {
+        let paused = PaperRecoverySnapshot {
+            account_mode: "research".into(), paused: true, entries_frozen: true,
+            entry_freeze_cause: ENTRY_FREEZE_INTEGRITY.into(),
+            positions: vec![], seen_idempotency_keys: vec![],
+        };
+        let mut book = PaperBook::from_recovery(paused).unwrap();
+        assert!(book.risk_state().strategy_paused);
+        let cleared = PaperRecoverySnapshot {
+            account_mode: "research".into(), paused: false, entries_frozen: false,
+            entry_freeze_cause: String::new(),
+            positions: vec![], seen_idempotency_keys: vec![],
+        };
+        assert_eq!(book.reconcile_snapshot(cleared), Ok(()));
+        assert!(!book.risk_state().new_entries_frozen);
+        assert!(!book.risk_state().strategy_paused);
+        assert!(book.risk_state().entry_freeze_cause.is_empty());
     }
 
     #[test] fn recovery_freezes_entries_for_paused_account() {
