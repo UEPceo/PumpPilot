@@ -150,6 +150,37 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         payload = await response.json()
         self.assertEqual(payload["error"], "learning_calibration_locked")
 
+    async def test_research_paper_entry_is_allowed_during_first_open_calibration(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute("DELETE FROM runtime_learning_calibration WHERE id=1")
+        research_account_id = await create_paper_account(
+            self.pool, "research", "calibration research entry integration account"
+        )
+        payload = self.entry_body()
+        payload["account_id"] = str(research_account_id)
+        payload["decision"]["action"] = "EnterPaperResearch"
+        payload["decision"]["research_mode"] = True
+        payload["request"]["idempotency_key"] = f"research-runtime-{research_account_id}"
+        payload["position"]["position_id"] = f"research-runtime-{research_account_id}"
+        response, _, _ = await self.post_signed_json(
+            "/internal/v1/paper/entry", payload
+        )
+        self.assertEqual(response.status, 200)
+        result = await response.json()
+        self.assertFalse(result["replayed"])
+        self.assertEqual(result["status"], "filled")
+        async with self.pool.acquire() as conn:
+            mode = await conn.fetchval(
+                "SELECT account_mode FROM paper_accounts WHERE account_id=$1",
+                research_account_id,
+            )
+            fills = await conn.fetchval(
+                "SELECT count(*) FROM paper_fills WHERE position_id=$1",
+                f"research-runtime-{research_account_id}",
+            )
+        self.assertEqual(mode, "research")
+        self.assertEqual(fills, 1)
+
     async def test_gecko_global_request_slots_are_durable_and_spaced(self):
         async with self.pool.acquire() as conn:
             await conn.execute(
