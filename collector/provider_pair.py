@@ -35,7 +35,7 @@ def provider_quorum_healthy(
         heartbeat = row["last_heartbeat_at"]
         if (
             row["connected"] is not True
-            or row.get("enabled", True) is not True
+            or row["enabled"] is not True
             or row["integrity_blocked"] is not False
             or not isinstance(heartbeat, datetime)
             or heartbeat.tzinfo is None
