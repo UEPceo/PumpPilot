@@ -1,6 +1,9 @@
 import unittest
 
-from collector.reconcile_provider_quorum import validate_reconciliation
+from collector.reconcile_provider_quorum import (
+    validate_reconciliation,
+    validate_unresolved_alert_types,
+)
 
 
 class ProviderQuorumReconciliationTests(unittest.TestCase):
@@ -69,6 +72,21 @@ class ProviderQuorumReconciliationTests(unittest.TestCase):
         args["peer_last_observed_slot"] = args["peer_high_water_slot"] - 1
         with self.assertRaisesRegex(ValueError, "independent_provider_has_not_observed_its_high_water_slot"):
             validate_reconciliation(**args)
+
+    def test_allows_only_slot_regression_alerts(self):
+        validate_unresolved_alert_types(["provider_slot_regression"])
+
+    def test_rejects_manual_integrity_hold(self):
+        with self.assertRaisesRegex(ValueError, "manual_or_unknown_integrity_hold_requires_separate_review"):
+            validate_unresolved_alert_types(["manual_integrity_hold"])
+
+    def test_rejects_mixed_regression_and_manual_hold(self):
+        with self.assertRaisesRegex(ValueError, "manual_or_unknown_integrity_hold_requires_separate_review"):
+            validate_unresolved_alert_types(["provider_slot_regression", "manual_integrity_hold"])
+
+    def test_rejects_missing_unresolved_alert(self):
+        with self.assertRaisesRegex(ValueError, "unresolved_provider_integrity_alert_missing"):
+            validate_unresolved_alert_types([])
 
 
 if __name__ == "__main__":
