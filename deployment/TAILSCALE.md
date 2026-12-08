@@ -36,14 +36,14 @@ bash deployment/setup-tailscale.sh --hostname pumppilot-vps
 
 # Opción B: manual, si se prefiere no usar el script
 curl -fsSL https://tailscale.com/install.sh | sh
-tailscale up --hostname=pumppilot-vps --ssh
+tailscale up --hostname=pumppilot-vps
 ```
 
 El script:
 - instala Tailscale si no está (Debian/Ubuntu),
 - arranca `tailscaled`,
 - pide login interactivo o usa `TS_AUTHKEY` si se pasa por entorno (nunca guardarla en el repo ni en el chat),
-- activa Tailscale SSH,
+- deja Tailscale SSH desactivado (verificado el 8 dic 2026: con `--ssh` intercepta el puerto 22 y bloquea el login por clave de `pumppilot-ops`; se usa el SSH normal de OpenSSH),
 - crea el usuario limitado `pumppilot-ops` (sin root para el día a día, grupo `docker`),
 - verifica `tailscale status` y `tailscale ip -4`.
 

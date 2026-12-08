@@ -56,11 +56,15 @@ if tailscale status >/dev/null 2>&1; then
 else
   echo "Uniendo a la tailnet como $HOSTNAME..."
   if [ -n "${TS_AUTHKEY:-}" ]; then
-    tailscale up --hostname="$HOSTNAME" --ssh --authkey="$TS_AUTHKEY"
+    tailscale up --hostname="$HOSTNAME" --authkey="$TS_AUTHKEY"
   else
     echo "Sin TS_AUTHKEY: se abrirá el login interactivo."
-    tailscale up --hostname="$HOSTNAME" --ssh
+    tailscale up --hostname="$HOSTNAME"
   fi
+  # No activar Tailscale SSH: verificado en la VPS el 8 dic 2026, con --ssh
+  # activado intercepta el puerto 22 y bloquea el login por clave de
+  # pumppilot-ops. Se usa el SSH normal de OpenSSH con authorized_keys.
+  tailscale set --ssh=false || true
 fi
 
 # 3. Usuario limitado para operar PumpPilot
