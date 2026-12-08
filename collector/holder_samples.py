@@ -1,4 +1,4 @@
-"""Dual-provider top-account sample and token-account owner mapping.
+"""Three-provider 2-of-3 top-account sample and token-account owner mapping.
 
 The RPC method returns only the 20 largest token accounts, not a complete holder
 set. Results are deliberately labelled as a sample and never as full holder
@@ -216,23 +216,27 @@ async def observe_holder_sample_with_quorum(pool, session, providers, mint: str,
             continue
         await persist_holder_sample(pool, result)
         samples.append(result)
-    if len(samples) != 2:
-        return {"status": "partial", "provider_count": len(samples), "failure_reasons": failures}
-    a, b = samples
-    same_accounts = a["accounts"] == b["accounts"]
-    same_supply = a["supply_raw"] == b["supply_raw"]
-    slot_spread = abs(a["slot"] - b["slot"])
-    agreement = same_accounts and same_supply and a["owner_program"] == b["owner_program"]
-    fresh = all(0 <= (datetime.now(timezone.utc) - x["observed_at"]).total_seconds() <= 120 for x in samples)
+    groups = {}
+    for item in samples:
+        key = (item["accounts"], item["supply_raw"], item["owner_program"])
+        groups.setdefault(key, []).append(item)
+    matching = max(groups.values(), key=len) if groups else []
+    slot_spread = (max(x["slot"] for x in matching) - min(x["slot"] for x in matching)) if matching else None
+    fresh = bool(matching) and all(
+        0 <= (datetime.now(timezone.utc) - x["observed_at"]).total_seconds() <= 120
+        for x in matching
+    )
+    agreement = len(matching) >= 2 and slot_spread <= 32 and fresh
+    reference = matching[0] if agreement else {}
     return {
-        "status": "available" if agreement and slot_spread <= 32 and fresh else "partial",
-        "provider_count": 2, "agreement": agreement, "slot_spread": slot_spread,
-        "fresh": fresh,
-        "top10_account_balance_pct": a["top10_account_balance_pct"] if agreement else None,
-        "account_count": a["account_count"] if agreement else 0,
-        "mapped_owner_count": a["mapped_owner_count"] if agreement else 0,
-        "owner_mapping_coverage_pct": a["owner_mapping_coverage_pct"] if agreement else None,
+        "status": "available" if agreement else "partial",
+        "provider_count": len(matching) if agreement else 0,
+        "observed_provider_count": len(samples), "agreement": agreement,
+        "slot_spread": slot_spread, "fresh": fresh,
+        "top10_account_balance_pct": reference.get("top10_account_balance_pct"),
+        "account_count": reference.get("account_count", 0),
+        "mapped_owner_count": reference.get("mapped_owner_count", 0),
+        "owner_mapping_coverage_pct": reference.get("owner_mapping_coverage_pct"),
         "sample_scope": "top_20_token_accounts_only_not_complete_holder_distribution",
-        "accounts": a["accounts"] if agreement else [],
-        "failure_reasons": failures,
+        "accounts": reference.get("accounts", []), "failure_reasons": failures,
     }
