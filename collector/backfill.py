@@ -1,6 +1,6 @@
 """Bounded, resumable historical Solana transaction backfill.
 
-This command uses the same two independent RPC providers as the live collector.
+This command uses the same three configured RPC providers as the live collector.
 It stores each provider's raw transaction evidence before decoding, and reuses the
 pinned Pump/PumpSwap decoder and idempotent persistence path. It never submits txs.
 """
