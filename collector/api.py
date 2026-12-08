@@ -838,6 +838,7 @@ async def wallet_funding_paths(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text="funding path bounds out of range")
     if direction not in {"incoming", "outgoing"}:
         raise web.HTTPBadRequest(text="direction must be incoming or outgoing")
+    provider_ids = configured_provider_ids()
     async with request.app[POOL_KEY].acquire() as conn:
         rows = await conn.fetch(
             """SELECT source_wallet,destination_wallet,asset_mint,amount_raw::text AS amount_raw,
@@ -846,8 +847,17 @@ async def wallet_funding_paths(request: web.Request) -> web.Response:
                WHERE provider_agreement_count=2
                  AND observed_at >= now()-($1::int * interval '1 second')
                  AND observed_at <= now()
+                 AND EXISTS (
+                   SELECT 1 FROM collector_decoded_event_sources s
+                   WHERE s.signature=collector_wallet_funding_links.signature
+                     AND s.event_index=collector_wallet_funding_links.event_index
+                     AND s.program_id=collector_wallet_funding_links.program_id
+                     AND s.provider_id=ANY($2::text[])
+                   GROUP BY s.signature,s.event_index,s.program_id
+                   HAVING COUNT(DISTINCT s.provider_id)=2
+                 )
                ORDER BY observed_at DESC LIMIT 5000""",
-            max_age_seconds,
+            max_age_seconds, list(provider_ids),
         )
     from .onchain_flows import trace_funding_paths
     transfers = [dict(row) for row in rows]
