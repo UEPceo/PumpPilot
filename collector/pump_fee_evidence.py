@@ -60,7 +60,7 @@ def _validate_rpc_pair(rpc_a: str, rpc_b: str) -> None:
 
 
 async def _post_rpc_json(session, url: str, headers: dict, body: dict, error_prefix: str):
-    """Bounded retry for transient provider throttling; never relax dual-RPC quorum."""
+    """Bounded retry for transient provider throttling; never relax the 2-of-3 RPC quorum."""
     last_status = None
     for attempt in range(3):
         try:
@@ -248,7 +248,7 @@ async def fetch_three_rpc_account_batch(
 async def fetch_three_rpc_epoch(
     session: aiohttp.ClientSession, *, providers: list[tuple[str, str, str]],
 ) -> int:
-    """Require two independent providers to agree on the current epoch."""
+    """Require at least two of three independent providers to agree on the current epoch."""
     if len(providers) != 3 or len({p[0] for p in providers}) != 3:
         raise PumpFeeEvidenceError("three_rpc_providers_required")
     hosts = [urlparse(p[1]).hostname for p in providers]
