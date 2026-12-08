@@ -108,13 +108,12 @@ async def _rpc(session, provider, method: str, params: list) -> dict:
             _record_holder_provider_forbidden(provider.provider_id)
             raise HolderSampleError(f"holder_provider_http_{response.status}")
         if response.status == 429:
-            # A method-specific public-RPC limit must not stall getTransaction on the same provider.
+            record_provider_rate_limit(provider.provider_id, response.headers.get("Retry-After"))
+            # getTokenLargestAccounts is often limited on its own. Do not send it again
+            # on the next holder cycle while the shared provider cooldown is in effect.
             if method == "getTokenLargestAccounts":
                 _record_holder_provider_forbidden(provider.provider_id)
-            else:
-                record_provider_rate_limit(provider.provider_id, response.headers.get("Retry-After"))
-            raise HolderSampleError("holder_provider_http_429")
-        response.raise_for_status()
+            response.raise_for_status()
         body = await response.json(content_type=None)
     if body.get("error"):
         error = body.get("error")

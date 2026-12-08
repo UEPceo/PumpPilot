@@ -103,6 +103,8 @@ class HolderSampleQuorumDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             headers = {"Retry-After": "1"}
             async def __aenter__(self): return self
             async def __aexit__(self, *args): return False
+            def raise_for_status(self):
+                raise RuntimeError("http_429")
         class Session:
             def __init__(self): self.calls = 0
             def post(self, *args, **kwargs):
@@ -117,12 +119,12 @@ class HolderSampleQuorumDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         with patch("collector.holder_samples.time.monotonic", return_value=1000), patch(
             "collector.holder_samples.wait_for_provider_slot", new=AsyncMock()
         ), patch("collector.holder_samples.record_provider_rate_limit") as global_limit:
-            with self.assertRaisesRegex(HolderSampleError, "holder_provider_http_429"):
+            with self.assertRaisesRegex(RuntimeError, "http_429"):
                 await _rpc(session, provider, "getTokenLargestAccounts", ["mint", {"commitment": "confirmed"}])
             with self.assertRaisesRegex(HolderSampleError, "holder_provider_method_cooldown"):
                 await _rpc(session, provider, "getTokenLargestAccounts", ["mint", {"commitment": "confirmed"}])
         self.assertEqual(session.calls, 1)
-        global_limit.assert_not_called()
+        global_limit.assert_called_once_with("solana-public", "1")
 
     async def test_holder_provider_cooldown_expires_and_success_resets_failure_count(self):
         class Response:
