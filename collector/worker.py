@@ -731,7 +731,13 @@ async def fetch_transactions_from_providers(
                 results = await asyncio.gather(*(fetch(item) for item in ordered))
                 hydrated = [(item, transaction) for item, transaction in results
                             if transaction is not None]
-                if len(hydrated) >= 2:
+                transaction_groups = {}
+                for item, transaction in hydrated:
+                    key = (transaction.get("slot"),
+                           (transaction.get("meta") or {}).get("err") is not None)
+                    transaction_groups.setdefault(key, []).append((item, transaction))
+                matching = max(transaction_groups.values(), key=len) if transaction_groups else []
+                if len(matching) >= 2:
                     cache_now = loop.time()
                     for key, (expiry, _) in list(_SIGNATURE_HYDRATION_CACHE.items()):
                         if expiry <= cache_now:
@@ -890,6 +896,8 @@ async def decode_and_persist(
                                 LOG.warning("mint authority observation incomplete mint=%s error_type=%s",
                                             event["mint"][:10], type(exc).__name__)
                 status = "decoded" if decoded_group[0][3] else "no_matching_instruction"
+                if provider.provider_id not in quorum_sources:
+                    status = "pending"
 
     async with pool.acquire() as conn:
         await conn.execute(
