@@ -270,9 +270,22 @@ provider_status="$(db_query "
 SELECT provider_id || ' enabled=' || enabled::text
        || ' connected=' || connected::text
        || ' integrity_blocked=' || integrity_blocked::text
+       || ' heartbeat_age_seconds=' ||
+          COALESCE(EXTRACT(EPOCH FROM (now()-last_heartbeat_at))::bigint::text,'null')
 FROM collector_feeds
 WHERE provider_id IN ('chainstack','solana-public')
 ORDER BY provider_id;
+")"
+provider_rows="$(db_query "
+SELECT count(*) FROM collector_feeds
+WHERE provider_id IN ('chainstack','solana-public');
+")"
+provider_healthy_rows="$(db_query "
+SELECT count(*) FROM collector_feeds
+WHERE provider_id IN ('chainstack','solana-public')
+  AND enabled AND connected AND NOT integrity_blocked
+  AND last_heartbeat_at >= now()-interval '30 seconds'
+  AND last_heartbeat_at <= now()+interval '30 seconds';
 ")"
 if ! event_quorum="$(db_query "
 WITH bounds AS (
@@ -322,9 +335,12 @@ echo "Configured provider rows:"
 printf '%s\n' "${provider_status:-MISSING}"
 echo "Exact dual-provider decoded events in last 10 minutes: ${event_quorum:-0}"
 
-if [[ -z "$provider_status" ]]; then
-  echo "WARNING: configured provider rows are missing; quorum remains closed."
-elif [[ "$event_quorum" == "0" ]]; then
+if [[ "$provider_rows" != "2" ]]; then
+  echo "WARNING: one or more configured provider rows are missing; quorum remains closed."
+elif [[ "$provider_healthy_rows" != "2" ]]; then
+  echo "WARNING: one or more configured providers are disabled, disconnected, blocked or stale; quorum remains closed."
+fi
+if [[ "$event_quorum" == "0" ]]; then
   echo "WARNING: no exact event quorum in the last 10 minutes. Slot heartbeats do not satisfy this gate."
 elif [[ "$event_quorum" == "unavailable" ]]; then
   echo "WARNING: bounded event-quorum query did not finish within 10 seconds; quorum remains unverified."
