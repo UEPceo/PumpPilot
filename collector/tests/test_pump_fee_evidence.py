@@ -254,3 +254,18 @@ class ThreeRpcAccountQuorumTests(unittest.IsolatedAsyncioTestCase):
                 None, addresses=["mint"], providers=providers, max_slot_gap=2,
             )
         self.assertEqual(len(result["mint"]), 2)
+
+
+class ThreeRpcEndpointValidationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rejects_duplicate_hosts_and_non_https_endpoints(self):
+        from collector import pump_fee_evidence as evidence
+        providers = [
+            ("alpha", "https://a.example/rpc", ""),
+            ("beta", "https://b.example/rpc", ""),
+            ("gamma", "https://a.example/another-path", ""),
+        ]
+        with self.assertRaisesRegex(PumpFeeEvidenceError, "three_independent_rpc_providers_required"):
+            await fetch_three_rpc_account_batch(None, addresses=["mint"], providers=providers)
+        providers[2] = ("gamma", "http://c.example/rpc", "")
+        with self.assertRaisesRegex(PumpFeeEvidenceError, "three_independent_rpc_providers_required"):
+            await fetch_three_rpc_account_batch(None, addresses=["mint"], providers=providers)
