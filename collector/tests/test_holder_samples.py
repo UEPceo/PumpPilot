@@ -140,3 +140,49 @@ class HolderSampleQuorumDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HolderSampleThreeProviderQuorumTests(unittest.IsolatedAsyncioTestCase):
+    async def test_matching_pair_survives_one_dissenting_provider(self):
+        from datetime import datetime, timezone
+        providers = [SimpleNamespace(provider_id=name) for name in ("A", "B", "C")]
+        now = datetime.now(timezone.utc)
+        common = {
+            "accounts": [{"owner": "wallet", "amount_raw": "100"}],
+            "supply_raw": "1000", "owner_program": TOKEN_PROGRAM, "slot": 100,
+            "observed_at": now, "top10_account_balance_pct": 10.0,
+            "account_count": 1, "mapped_owner_count": 1, "owner_mapping_coverage_pct": 100.0,
+        }
+        values = [
+            {**common, "provider_id": "A"},
+            {**common, "provider_id": "B"},
+            {**common, "provider_id": "C", "supply_raw": "2000"},
+        ]
+        with patch("collector.holder_samples.fetch_holder_sample",
+                   new=AsyncMock(side_effect=values)), \
+             patch("collector.holder_samples.persist_holder_sample", new=AsyncMock()):
+            result = await observe_holder_sample_with_quorum(
+                object(), object(), providers, "mint", TOKEN_PROGRAM, "1000",
+            )
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(result["provider_count"], 2)
+
+    async def test_one_provider_cannot_authorize_holder_sample(self):
+        from datetime import datetime, timezone
+        providers = [SimpleNamespace(provider_id=name) for name in ("A", "B", "C")]
+        common = {
+            "accounts": [{"owner": "wallet", "amount_raw": "100"}],
+            "supply_raw": "1000", "owner_program": TOKEN_PROGRAM, "slot": 100,
+            "observed_at": datetime.now(timezone.utc), "top10_account_balance_pct": 10.0,
+            "account_count": 1, "mapped_owner_count": 1, "owner_mapping_coverage_pct": 100.0,
+        }
+        values = [{**common, "provider_id": name, "supply_raw": str(index * 1000)}
+                  for index, name in enumerate(("A", "B", "C"), start=1)]
+        with patch("collector.holder_samples.fetch_holder_sample",
+                   new=AsyncMock(side_effect=values)), \
+             patch("collector.holder_samples.persist_holder_sample", new=AsyncMock()):
+            result = await observe_holder_sample_with_quorum(
+                object(), object(), providers, "mint", TOKEN_PROGRAM, "1000",
+            )
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["accounts"], [])
