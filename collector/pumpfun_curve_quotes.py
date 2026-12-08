@@ -13,6 +13,7 @@ import logging
 import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 from decimal import Decimal, ROUND_CEILING
 from typing import Any
 
@@ -301,7 +302,7 @@ async def fetch_quorum_curve(session: aiohttp.ClientSession, mint: str) -> Curve
         if not provider_id or not url.startswith("https://"):
             raise RuntimeError("three_https_solana_rpc_providers_required")
         configs.append((provider_id, url, bearer))
-    if len({item[0] for item in configs}) != 3 or len({__import__("urllib.parse").urlparse(item[1]).hostname for item in configs}) != 3:
+    if len({item[0] for item in configs}) != 3 or len({urlparse(item[1]).hostname for item in configs}) != 3:
         raise RuntimeError("three_independent_solana_rpc_providers_required")
     results = await asyncio.gather(
         *(_rpc_curve(session, *config, mint) for config in configs),
@@ -460,11 +461,14 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                                 )
                                 rpc_a = os.getenv("SOLANA_PROVIDER_A_HTTP", "").strip()
                                 rpc_b = os.getenv("SOLANA_PROVIDER_B_HTTP", "").strip()
+                                rpc_c = os.getenv("SOLANA_PROVIDER_C_HTTP", "").strip()
                                 bearer_a = os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip()
                                 bearer_b = os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip()
+                                bearer_c = os.getenv("SOLANA_PROVIDER_C_BEARER_TOKEN", "").strip()
                                 snapshot = await fetch_pumpswap_snapshot(
                                     session, mint=state.mint, rpc_a=rpc_a, rpc_b=rpc_b,
                                     bearer_a=bearer_a, bearer_b=bearer_b,
+                                    rpc_c=rpc_c, bearer_c=bearer_c,
                                 )
                                 quote_lamports = int(
                                     (QUOTE_SIZE_SOL * LAMPORTS_PER_SOL).to_integral_value(
