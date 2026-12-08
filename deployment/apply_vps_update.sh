@@ -35,6 +35,46 @@ minimum_kb=$((5 * 1024 * 1024))
 COMPOSE=(docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE")
 "${COMPOSE[@]}" config --quiet
 
+# The VPS operational source of truth is the Compose PostgreSQL volume. Refuse
+# any DATABASE_URL override that would back up local Postgres but migrate a
+# separate Neon/research database.
+"${COMPOSE[@]}" config --format json | python3 -c '
+import json, sys
+from urllib.parse import urlsplit
+
+config = json.load(sys.stdin)
+services = config.get("services", {})
+postgres_env = services.get("postgres", {}).get("environment", {})
+expected_database = str(postgres_env.get("POSTGRES_DB", "pumppilot"))
+required_services = {"migrate", "api", "collector"}
+if not required_services.issubset(services):
+    raise SystemExit("VPS_DATABASE_TOPOLOGY_SERVICE_MISSING")
+checked = 0
+for name, service in services.items():
+    environment = service.get("environment") or {}
+    if "DATABASE_URL" not in environment:
+        continue
+    dsn = environment["DATABASE_URL"]
+    if not isinstance(dsn, str):
+        raise SystemExit("VPS_DATABASE_URL_MISSING:" + name)
+    parsed = urlsplit(dsn)
+    try:
+        port = parsed.port
+    except ValueError:
+        raise SystemExit("VPS_DATABASE_URL_INVALID:" + name) from None
+    if (
+        parsed.scheme not in {"postgres", "postgresql"}
+        or parsed.hostname != "postgres"
+        or port != 5432
+        or parsed.path.lstrip("/") != expected_database
+    ):
+        raise SystemExit("VPS_DATABASE_URL_MUST_TARGET_COMPOSE_POSTGRES:" + name)
+    checked += 1
+if checked < len(required_services):
+    raise SystemExit("VPS_DATABASE_URL_SERVICE_COVERAGE_INCOMPLETE")
+print("VPS database topology preflight: local Compose PostgreSQL")
+'
+
 db_query() {
   "${COMPOSE[@]}" exec -T -i postgres sh -lc \
     'psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At' \
