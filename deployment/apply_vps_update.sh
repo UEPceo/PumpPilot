@@ -67,6 +67,15 @@ if [[ "$api_ready" != true ]]; then
   exit 1
 fi
 
+running_services="$("${COMPOSE[@]}" ps --status running --services)"
+for service in postgres api collector paper-runtime; do
+  if ! grep -Fxq "$service" <<<"$running_services"; then
+    echo "ERROR: required service is not running: $service" >&2
+    "${COMPOSE[@]}" ps
+    exit 1
+  fi
+done
+
 db_query() {
   "${COMPOSE[@]}" exec -T postgres sh -lc \
     'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At' \
