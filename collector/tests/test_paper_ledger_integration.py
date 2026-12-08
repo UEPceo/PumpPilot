@@ -385,7 +385,8 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await conn.execute("UPDATE collector_feeds SET enabled=FALSE")
         provider_a = Provider(f"rpc-a-{self.account_id.hex}", "wss://rpc-a.example", "https://rpc-a.example")
         provider_b = Provider(f"rpc-b-{self.account_id.hex}", "wss://rpc-b.example", "https://rpc-b.example")
-        for provider in (provider_a, provider_b):
+        provider_c = Provider(f"rpc-c-{self.account_id.hex}", "wss://rpc-c.example", "https://rpc-c.example")
+        for provider in (provider_a, provider_b, provider_c):
             await register_provider(self.pool, provider)
             await mark_provider_connected(self.pool, provider.provider_id)
             await update_heartbeat(self.pool, provider.provider_id, 1000)
@@ -408,6 +409,7 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             with patch.dict(os.environ, {
                 "SOLANA_PROVIDER_A_ID": provider_a.provider_id,
                 "SOLANA_PROVIDER_B_ID": provider_b.provider_id,
+                "SOLANA_PROVIDER_C_ID": provider_c.provider_id,
             }):
                 response = await client.get(path, headers={
                     "X-PumpPilot-Timestamp": timestamp, "X-PumpPilot-Nonce": nonce,
