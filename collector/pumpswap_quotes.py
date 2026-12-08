@@ -27,7 +27,7 @@ from .pump_account_decoders import (
     decode_token2022_transfer_fee_config,
 )
 from .pump_fee_evidence import (
-    PumpFeeEvidenceError, _validate_rpc_pair, fetch_dual_rpc_account_batch, fetch_dual_rpc_epoch,
+    PumpFeeEvidenceError, _validate_rpc_pair, fetch_dual_rpc_account_batch, fetch_dual_rpc_epoch, fetch_three_rpc_account_batch, fetch_three_rpc_epoch,
 )
 from .pumpfun_net_quote import (
     FeeTier, PumpFeeRates, pump_swap_fee_rates,
@@ -157,6 +157,7 @@ def _protocol_fee_bps_for_quote(global_cfg) -> int:
 async def fetch_pumpswap_snapshot(
     session: aiohttp.ClientSession, *, mint: str,
     rpc_a: str, rpc_b: str, bearer_a: str = "", bearer_b: str = "",
+    rpc_c: str = "", bearer_c: str = "",
     pool_index: int = 0, max_slot_age: int = 4,
 ) -> PumpSwapSnapshot:
     """Read pool, vaults, mint and fee accounts twice; require byte-identical state."""
@@ -172,10 +173,17 @@ async def fetch_pumpswap_snapshot(
         PUMP_FEES_PROGRAM_ID,
     )
     addresses = (pool_address, global_address, fee_address, mint)
-    account_pairs = await fetch_dual_rpc_account_batch(
-        session, addresses=list(addresses), rpc_a=rpc_a, rpc_b=rpc_b,
-        bearer_a=bearer_a, bearer_b=bearer_b, max_slot_gap=max_slot_age,
-    )
+    if rpc_c:
+        account_pairs = await fetch_three_rpc_account_batch(
+            session, addresses=list(addresses),
+            providers=[("A", rpc_a, bearer_a), ("B", rpc_b, bearer_b), ("C", rpc_c, bearer_c)],
+            max_slot_gap=max_slot_age,
+        )
+    else:
+        account_pairs = await fetch_dual_rpc_account_batch(
+            session, addresses=list(addresses), rpc_a=rpc_a, rpc_b=rpc_b,
+            bearer_a=bearer_a, bearer_b=bearer_b, max_slot_gap=max_slot_age,
+        )
     pool_a, pool_b = account_pairs[pool_address]
     global_a, global_b = account_pairs[global_address]
     fee_a, fee_b = account_pairs[fee_address]
@@ -208,11 +216,18 @@ async def fetch_pumpswap_snapshot(
         raise PumpSwapQuoteError("pumpswap_fee_config_owner_mismatch")
     fee_cfg = decode_pump_fee_config(fee_a.data, actual_owner=fee_a.owner)
 
-    vault_pairs = await fetch_dual_rpc_account_batch(
-        session, addresses=[pool.base_vault, pool.quote_vault],
-        rpc_a=rpc_a, rpc_b=rpc_b, bearer_a=bearer_a, bearer_b=bearer_b,
-        min_context_slot=max(pool_a.slot, pool_b.slot), max_slot_gap=max_slot_age,
-    )
+    if rpc_c:
+        vault_pairs = await fetch_three_rpc_account_batch(
+            session, addresses=[pool.base_vault, pool.quote_vault],
+            providers=[("A", rpc_a, bearer_a), ("B", rpc_b, bearer_b), ("C", rpc_c, bearer_c)],
+            min_context_slot=min(pool_a.slot, pool_b.slot), max_slot_gap=max_slot_age,
+        )
+    else:
+        vault_pairs = await fetch_dual_rpc_account_batch(
+            session, addresses=[pool.base_vault, pool.quote_vault],
+            rpc_a=rpc_a, rpc_b=rpc_b, bearer_a=bearer_a, bearer_b=bearer_b,
+            min_context_slot=max(pool_a.slot, pool_b.slot), max_slot_gap=max_slot_age,
+        )
     base_a, base_b = vault_pairs[pool.base_vault]
     quote_a, quote_b = vault_pairs[pool.quote_vault]
     base_vault = decode_pumpswap_vault(
@@ -261,10 +276,15 @@ async def fetch_pumpswap_snapshot(
     fee_epoch = 0
     if transfer_cfg is not None:
         try:
-            fee_epoch = await fetch_dual_rpc_epoch(
-                session, rpc_a=rpc_a, rpc_b=rpc_b,
-                bearer_a=bearer_a, bearer_b=bearer_b,
-            )
+            if rpc_c:
+                fee_epoch = await fetch_three_rpc_epoch(session, providers=[
+                    ("A", rpc_a, bearer_a), ("B", rpc_b, bearer_b), ("C", rpc_c, bearer_c),
+                ])
+            else:
+                fee_epoch = await fetch_dual_rpc_epoch(
+                    session, rpc_a=rpc_a, rpc_b=rpc_b,
+                    bearer_a=bearer_a, bearer_b=bearer_b,
+                )
         except PumpFeeEvidenceError as exc:
             raise PumpSwapQuoteError(str(exc)) from None
 
@@ -555,7 +575,8 @@ async def pumpswap_quote_loop(pool) -> None:
             try:
                 rpc_a = os.getenv("SOLANA_PROVIDER_A_HTTP", "").strip()
                 rpc_b = os.getenv("SOLANA_PROVIDER_B_HTTP", "").strip()
-                if not rpc_a or not rpc_b:
+                rpc_c = os.getenv("SOLANA_PROVIDER_C_HTTP", "").strip()
+                if not rpc_a or not rpc_b or not rpc_c:
                     LOG.error("pumpswap_quote_rpc_configuration_missing")
                     await asyncio.sleep(PUMPSWAP_QUOTE_POLL_SECONDS)
                     continue
@@ -587,6 +608,8 @@ async def pumpswap_quote_loop(pool) -> None:
                                 session, mint=mint, rpc_a=rpc_a, rpc_b=rpc_b,
                                 bearer_a=os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip(),
                                 bearer_b=os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip(),
+                                rpc_c=rpc_c,
+                                bearer_c=os.getenv("SOLANA_PROVIDER_C_BEARER_TOKEN", "").strip(),
                             )
                             quote_input_raw = int(
                                 (PUMPSWAP_QUOTE_SIZE_SOL * Decimal(1_000_000_000)).to_integral_value(
