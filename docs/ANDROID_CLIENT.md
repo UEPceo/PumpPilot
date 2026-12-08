@@ -11,6 +11,8 @@ It can also be configured on the device in Inicio > Conexión con VPS. The app a
 
 The default build URL remains deliberately `https://api-not-configured.invalid`. CI APKs therefore remain unpaired/unconfigured until a real HTTPS endpoint is entered. No API key, JWT signing key or provider credential is compiled into the APK. A successful CI APK build does not prove a deployed backend connection.
 
+**Upgrade note:** refresh tokens created by older app versions used a single global storage namespace. This version deliberately does not migrate that token because its backend origin cannot be proven. After upgrading, an existing installation may need to revoke/re-pair the device with the configured backend. This is a one-time authentication recovery; it does not affect the server-side PAPER ledger or wallet state.
+
 ## Pairing
 1. Deploy the collector API behind TLS and set a random server-only `PUMPPILOT_JWT_SECRET`.
 2. Issue a one-time code from the server/operator environment:
