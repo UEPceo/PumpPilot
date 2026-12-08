@@ -30,6 +30,9 @@ jobs:
           set -euo pipefail
           bash -n deployment/run_p0_localnet_acceptance.sh
           bash -n deployment/apply_vps_update.sh
+          grep -Fq 'pg_database_size(current_database())' deployment/apply_vps_update.sh
+          grep -Fq "count(*) FILTER (WHERE status='open')" deployment/apply_vps_update.sh
+          grep -Fq 'JOIN paper_positions p USING(position_id)' deployment/apply_vps_update.sh
           grep -Fq 'MANIFEST_ARGS=(--auto-manifest --mint "$MINT")' deployment/run_p0_localnet_acceptance.sh
           grep -Fq 'find_entry_decision "" true' deployment/run_p0_localnet_acceptance.sh
 
