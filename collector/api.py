@@ -2534,15 +2534,27 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
                              "graph_edges": 500, "curve_quotes": 500,
                              "market_snapshots": 100},
         }
+    provider_ids = configured_provider_ids()
     counts = await conn.fetchrow(
         """SELECT
-             (SELECT count(*) FROM collector_decoded_events WHERE observed_at >= $1) AS decoded_events,
-             (SELECT count(DISTINCT edge_id) FROM wallet_graph_evidence WHERE observed_at >= $1) AS graph_edges,
-             (SELECT count(*) FROM pumpfun_curve_quotes WHERE observed_at >= $1) AS curve_quotes,
+             (SELECT count(*) FROM collector_decoded_events e
+              WHERE e.observed_at >= $1
+                AND (SELECT COUNT(DISTINCT s.provider_id)
+                     FROM collector_decoded_event_sources s
+                     WHERE s.signature=e.signature AND s.event_index=e.event_index
+                       AND s.program_id=e.program_id
+                       AND s.provider_id=ANY($2::text[]))=2) AS decoded_events,
+             (SELECT count(DISTINCT e.edge_id) FROM wallet_graph_evidence e
+              WHERE e.observed_at >= $1
+                AND (SELECT COUNT(DISTINCT s.provider_id)
+                     FROM collector_decoded_event_sources s
+                     WHERE s.signature=e.signature AND s.event_index=e.event_index
+                       AND s.provider_id=ANY($2::text[]))=2) AS graph_edges,
+             (SELECT count(*) FROM pumpfun_curve_quotes
+              WHERE observed_at >= $1 AND provider_quorum=TRUE) AS curve_quotes,
              (SELECT count(*) FROM collector_market_snapshots WHERE observed_at >= $1) AS market_snapshots""",
-        config["started_at"],
+        config["started_at"], list(provider_ids),
     )
-    provider_ids = configured_provider_ids()
     provider_feeds = await conn.fetch(
         """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
            FROM collector_feeds
