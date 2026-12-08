@@ -370,7 +370,8 @@ async def fetch_dual_rpc_fee_evidence(
     import hashlib
     digest = hashlib.sha256(a.owner.encode() + b"\\0" + a.data).hexdigest()
     return DualRpcFeeEvidence(
-        kind, address, a.slot, b.slot, min(a.slot, b.slot), digest, decoded
+        kind, address, a.slot, b.slot, min(a.slot, b.slot), digest, decoded,
+        (a.provider_id or "", b.provider_id or ""),
     )
 
 
