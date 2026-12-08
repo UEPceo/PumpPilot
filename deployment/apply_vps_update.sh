@@ -122,7 +122,8 @@ import json,sys
 from urllib.parse import urlsplit
 env=json.load(sys.stdin)["services"]["collector"]["environment"]
 https_hosts=[]
-wss_for suffix in ("A","B","C"):
+wss_hosts=[]
+for suffix in ("A","B","C"):
     for kind, scheme in (("HTTP","https"),("WS","wss")):
         key=f"SOLANA_PROVIDER_{suffix}_{kind}"
         parsed=urlsplit(str(env.get(key,"")))
