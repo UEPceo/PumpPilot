@@ -2574,11 +2574,15 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
     )
     elapsed = max(0, int((calibration_now-config["started_at"]).total_seconds()))
     remaining = max(0, int(config["min_duration_seconds"])-elapsed)
+    reasons = [name for name, passed in checks.items() if not passed]
     if config["completed_at"] is not None:
+        await conn.execute(
+            "UPDATE runtime_learning_calibration SET last_evaluated_at=now() WHERE id=1"
+        )
         return {
-            "started": True, "ready": dual_feeds_healthy, "calibration_complete": True,
+            "started": True, "ready": ready, "calibration_complete": True,
             "started_at": _json_time(config["started_at"]),
-            "elapsed_seconds": elapsed, "remaining_seconds": 0,
+            "elapsed_seconds": elapsed, "remaining_seconds": remaining,
             "completed_at": _json_time(config["completed_at"]),
             "counts": {key: int(counts[key] or 0) for key in
                        ("decoded_events","graph_edges","curve_quotes","market_snapshots")},
@@ -2589,21 +2593,9 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
                 "curve_quotes": int(config["required_curve_quotes"]),
                 "market_snapshots": int(config["required_market_snapshots"]),
             },
-            "checks": {"duration": True, "decoded_events": True, "graph_edges": True,
-                       "curve_quotes": True, "market_snapshots": True,
-                       "dual_feeds_healthy": dual_feeds_healthy},
-            "blocking_reasons": [] if dual_feeds_healthy else ["dual_feeds_healthy"],
+            "checks": checks, "blocking_reasons": reasons,
             "healthy_solana_providers": healthy_feeds,
         }
-    checks = {
-        "duration": remaining == 0,
-        "decoded_events": int(counts["decoded_events"]) >= int(config["required_decoded_events"]),
-        "graph_edges": int(counts["graph_edges"]) >= int(config["required_graph_edges"]),
-        "curve_quotes": int(counts["curve_quotes"]) >= int(config["required_curve_quotes"]),
-        "market_snapshots": int(counts["market_snapshots"]) >= int(config["required_market_snapshots"]),
-        "dual_feeds_healthy": dual_feeds_healthy,
-    }
-    ready = all(checks.values())
     if ready and config["completed_at"] is None:
         await conn.execute(
             """UPDATE runtime_learning_calibration SET completed_at=now(),
@@ -2615,7 +2607,7 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
         )
     reasons = [name for name, passed in checks.items() if not passed]
     return {
-        "started": True, "ready": ready, "calibration_complete": False,
+        "started": True, "ready": ready, "calibration_complete": ready,
         "started_at": _json_time(config["started_at"]),
         "elapsed_seconds": elapsed, "remaining_seconds": remaining,
         "completed_at": _json_time(config["completed_at"]) if config["completed_at"] else (_json_time(datetime.now(timezone.utc)) if ready else None),
