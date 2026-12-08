@@ -23,6 +23,8 @@ def validate_reconciliation(
     peer_host: str,
     peer_slot: int,
     high_water_slot: int,
+    peer_high_water_slot: int,
+    peer_last_observed_slot: int | None,
     peer_integrity_blocked: bool,
     max_slot_gap: int = 32,
 ) -> int:
@@ -33,12 +35,14 @@ def validate_reconciliation(
         raise ValueError("rpc_hosts_must_be_independent")
     if peer_integrity_blocked:
         raise ValueError("independent_provider_integrity_blocked")
-    if target_slot < high_water_slot or peer_slot < high_water_slot:
-        raise ValueError("independent_finalized_slots_below_target_high_water")
+    if target_slot < high_water_slot or peer_slot < max(high_water_slot, peer_high_water_slot):
+        raise ValueError("independent_finalized_slots_below_provider_high_water")
     if abs(target_slot - peer_slot) > max_slot_gap:
         raise ValueError("independent_finalized_slot_gap_exceeded")
     if target_last_observed_slot is None or target_last_observed_slot < high_water_slot:
         raise ValueError("target_provider_has_not_observed_its_high_water_slot")
+    if peer_last_observed_slot is None or peer_last_observed_slot < peer_high_water_slot:
+        raise ValueError("independent_provider_has_not_observed_its_high_water_slot")
     return high_water_slot
 
 
@@ -167,6 +171,11 @@ async def main() -> None:
                 peer_host=peer["host"],
                 peer_slot=peer_slot,
                 high_water_slot=high_water,
+                peer_high_water_slot=peer_high_water,
+                peer_last_observed_slot=(
+                    int(peer_checkpoint["last_observed_slot"])
+                    if peer_checkpoint["last_observed_slot"] is not None else None
+                ),
                 peer_integrity_blocked=bool(peer_feed["integrity_blocked"]),
                 max_slot_gap=args.max_slot_gap,
             )
