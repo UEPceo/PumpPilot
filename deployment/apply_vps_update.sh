@@ -314,6 +314,14 @@ WHERE provider_id IN ('chainstack','solana-public')
   AND last_heartbeat_at >= now()-interval '30 seconds'
   AND last_heartbeat_at <= now()+interval '30 seconds';
 ")"
+checkpoint_status="$(db_query "
+SELECT provider_id || ' latest_seen_slot=' || COALESCE(latest_seen_slot::text,'null')
+       || ' last_observed_slot=' || COALESCE(last_observed_slot::text,'null')
+       || ' last_reconciled_slot=' || COALESCE(last_reconciled_slot::text,'null')
+FROM collector_provider_checkpoints
+WHERE provider_id IN ('chainstack','solana-public')
+ORDER BY provider_id;
+")"
 if ! event_quorum="$(db_query "
 WITH bounds AS (
   SELECT CASE
@@ -360,8 +368,10 @@ printf '%s\n' "${paper_integrity_history:-none}"
 if [[ "$paper_account_state" == *"paused=true"* || "$paper_account_state" == *"entries_frozen=true"* ]]; then
   echo "WARNING: configured PAPER account remains paused/frozen. This script does not unfreeze it."
 fi
-echo "Configured provider rows:"
+echo "Configured provider rows: $provider_rows; healthy fresh providers: $provider_healthy_rows"
 printf '%s\n' "${provider_status:-MISSING}"
+echo "Provider checkpoints:"
+printf '%s\n' "${checkpoint_status:-MISSING}"
 echo "Exact dual-provider decoded events in last 10 minutes: ${event_quorum:-0}"
 
 if [[ "$provider_rows" != "2" ]]; then
