@@ -249,7 +249,8 @@ FROM (VALUES
   ('055_paper_strategy_risk_policy.sql'),
   ('056_verified_launch_metadata_completeness.sql'),
   ('058_raw_notification_received_at_index.sql'),
-  ('059_decoded_events_observed_at_index.sql')
+  ('059_decoded_events_observed_at_index.sql'),
+  ('060_paper_entry_freeze_cause.sql')
 ) AS expected(version)
 LEFT JOIN schema_migrations applied ON applied.version=expected.version
 WHERE applied.version IS NULL;

@@ -1172,6 +1172,11 @@ pub fn parse_recovery_snapshot(input: &str) -> Result<PaperRecoverySnapshot, Str
     let account_mode = string(account, "account_mode")?;
     let paused = boolean(account, "paused")?;
     let entries_frozen = boolean(account, "entries_frozen")?;
+    let entry_freeze_cause = match account.get("entry_freeze_cause") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(value)) => value.clone(),
+        Some(_) => return Err("recovery_field_not_string:entry_freeze_cause".into()),
+    };
     let mut positions = Vec::new();
     for value in array(field(root, "positions")?)? {
         let p = object(value)?;
@@ -1202,7 +1207,9 @@ pub fn parse_recovery_snapshot(input: &str) -> Result<PaperRecoverySnapshot, Str
         if let Value::String(key) = value { seen_idempotency_keys.push(key.clone()); }
         else { return Err("invalid_recovered_idempotency_key".into()); }
     }
-    Ok(PaperRecoverySnapshot { account_mode, paused, entries_frozen, positions, seen_idempotency_keys })
+    Ok(PaperRecoverySnapshot {
+        account_mode, paused, entries_frozen, entry_freeze_cause, positions, seen_idempotency_keys,
+    })
 }
 
 #[cfg(test)]

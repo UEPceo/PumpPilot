@@ -228,7 +228,12 @@ async def evaluate_accounts(pool, *, limit: int = 100) -> int:
                 await conn.execute(
                     """UPDATE paper_accounts SET strategy_health_status=$2,
                        strategy_health_updated_at=now(),strategy_health_reason=$3,
-                       entries_frozen=entries_frozen OR ($2='critical')
+                       entries_frozen=entries_frozen OR ($2='critical'),
+                       entry_freeze_cause=CASE
+                         WHEN entry_freeze_cause='integrity' THEN entry_freeze_cause
+                         WHEN $2='critical' THEN 'risk_limit'
+                         ELSE entry_freeze_cause
+                       END
                        WHERE account_id=$1""",
                     account_id, report["status"], "|".join(report["reasons"])[:240],
                 )

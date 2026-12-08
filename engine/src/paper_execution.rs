@@ -107,10 +107,25 @@ pub struct PaperPosition {
     pub requested_reduction_bps: u16,
 }
 
+pub const ENTRY_FREEZE_STALE: &str = "stale_or_missing_inputs";
+pub const ENTRY_FREEZE_RISK: &str = "risk_limit";
+pub const ENTRY_FREEZE_INTEGRITY: &str = "integrity";
+
+const STALE_ENTRY_FREEZE_REASONS: &[&str] = &[
+    "feed_unhealthy",
+    "invalid_market_measurement",
+    "onchain_evidence_stale_incomplete_or_unconfirmed",
+    "indicator_candles_stale_incomplete_or_unavailable",
+    "sell_quote_stale_or_unavailable",
+];
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PaperRiskState {
     pub new_entries_frozen: bool,
     pub strategy_paused: bool,
+    /// Empty when entries are not latched. `stale_or_missing_inputs` may be
+    /// released. `risk_limit` and `integrity` may not.
+    pub entry_freeze_cause: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -124,8 +139,41 @@ pub struct RecoveredPaperPosition {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaperRecoverySnapshot {
     pub account_mode: String, pub paused: bool, pub entries_frozen: bool,
+    pub entry_freeze_cause: String,
     pub positions: Vec<RecoveredPaperPosition>,
     pub seen_idempotency_keys: Vec<String>,
+}
+
+/// A missing cause on a paused or frozen account stays non-releasable.
+pub fn normalized_entry_freeze_cause(paused: bool, entries_frozen: bool, cause: &str) -> String {
+    if paused {
+        return if cause == ENTRY_FREEZE_RISK { ENTRY_FREEZE_RISK } else { ENTRY_FREEZE_INTEGRITY }.into();
+    }
+    if !entries_frozen { return String::new(); }
+    match cause {
+        ENTRY_FREEZE_STALE => ENTRY_FREEZE_STALE.into(),
+        ENTRY_FREEZE_RISK => ENTRY_FREEZE_RISK.into(),
+        _ => ENTRY_FREEZE_INTEGRITY.into(),
+    }
+}
+
+/// Risk and pause actions are not stale-input freezes, even if a stale reason is also present.
+pub fn adaptive_entry_freeze_command(decision: &AdaptiveDecision) -> Option<&'static str> {
+    let pauses = decision.actions.iter().any(|action| matches!(action, PositionAction::PauseStrategy));
+    let risk_action = decision.actions.iter().any(|action| matches!(
+        action,
+        PositionAction::ExitReview
+            | PositionAction::ReduceExposure { .. }
+            | PositionAction::TightenRisk
+            | PositionAction::PauseStrategy
+    ));
+    let freezes = decision.actions.iter().any(|action| matches!(action, PositionAction::FreezeNewEntries));
+    if pauses { return Some("latch_pause"); }
+    if risk_action { return Some("latch_risk"); }
+    if !freezes { return None; }
+    let stale_only = !decision.reasons.is_empty()
+        && decision.reasons.iter().all(|reason| STALE_ENTRY_FREEZE_REASONS.contains(reason));
+    Some(if stale_only { "latch_stale" } else { "latch_risk" })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -768,15 +816,13 @@ impl PaperBook {
         let snapshot = match client.recovery_snapshot(account_id) {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                self.risk_state.new_entries_frozen = true;
-                self.risk_state.strategy_paused = true;
+                self.latch_integrity_freeze();
                 let _ = client.freeze_account(account_id, "snapshot_transport_or_validation_failure");
                 return Err(error.to_string());
             }
         };
         if self.reconcile_snapshot(snapshot).is_err() {
-            self.risk_state.new_entries_frozen = true;
-            self.risk_state.strategy_paused = true;
+            self.latch_integrity_freeze();
             let _ = client.freeze_account(account_id, "local_remote_reconciliation_divergence");
             return Err("paper_ledger_reconciliation_failed".into());
         }
@@ -788,8 +834,7 @@ impl PaperBook {
         let remote = match Self::from_recovery(snapshot) {
             Ok(book) => book,
             Err(_) => {
-                self.risk_state.new_entries_frozen = true;
-                self.risk_state.strategy_paused = true;
+                self.latch_integrity_freeze();
                 return Err("paper_ledger_snapshot_invalid");
             }
         };
@@ -810,11 +855,9 @@ impl PaperBook {
                     && close(local.realized_net_pnl_sol, other.realized_net_pnl_sol)
                 )
             });
-        if !positions_match || self.risk_state.new_entries_frozen != remote.risk_state.new_entries_frozen
-            || self.risk_state.strategy_paused != remote.risk_state.strategy_paused
+        if !positions_match || self.risk_state != remote.risk_state
             || local_keys != remote.recovered_idempotency_keys {
-            self.risk_state.new_entries_frozen = true;
-            self.risk_state.strategy_paused = true;
+            self.latch_integrity_freeze();
             return Err("paper_ledger_state_diverged");
         }
         Ok(())
@@ -828,6 +871,9 @@ impl PaperBook {
         let mut book = Self::default();
         book.risk_state.new_entries_frozen = snapshot.paused || snapshot.entries_frozen;
         book.risk_state.strategy_paused = snapshot.paused;
+        book.risk_state.entry_freeze_cause = normalized_entry_freeze_cause(
+            snapshot.paused, snapshot.entries_frozen, &snapshot.entry_freeze_cause,
+        );
         for item in snapshot.positions {
             let values = [item.remaining_token_quantity, item.remaining_cost_basis_sol, item.realized_net_pnl_sol];
             if item.position_id.is_empty() || item.position_id.len() > 128
@@ -865,26 +911,65 @@ impl PaperBook {
     /// and exit review remain instructions until a fresh executable quote is supplied to close().
     /// Apply persisted directives only to the matching open position; account-level
     /// freeze/pause actions still affect the whole book.
+    fn latch_integrity_freeze(&mut self) {
+        self.risk_state.new_entries_frozen = true;
+        self.risk_state.strategy_paused = true;
+        self.risk_state.entry_freeze_cause = ENTRY_FREEZE_INTEGRITY.into();
+    }
+
+    /// Mirror the durable freeze transition. A risk or integrity cause is not released.
+    pub fn apply_recorded_entry_freeze(&mut self, command: &str) -> Result<(), &'static str> {
+        match command {
+            "latch_pause" => {
+                self.risk_state.new_entries_frozen = true;
+                self.risk_state.strategy_paused = true;
+                if self.risk_state.entry_freeze_cause != ENTRY_FREEZE_INTEGRITY {
+                    self.risk_state.entry_freeze_cause = ENTRY_FREEZE_RISK.into();
+                }
+            }
+            "latch_risk" => {
+                self.risk_state.new_entries_frozen = true;
+                if self.risk_state.entry_freeze_cause != ENTRY_FREEZE_INTEGRITY {
+                    self.risk_state.entry_freeze_cause = ENTRY_FREEZE_RISK.into();
+                }
+            }
+            "latch_stale" => {
+                self.risk_state.new_entries_frozen = true;
+                if self.risk_state.entry_freeze_cause.is_empty() {
+                    self.risk_state.entry_freeze_cause = ENTRY_FREEZE_STALE.into();
+                }
+            }
+            "release_stale" => {
+                if self.risk_state.strategy_paused
+                    || self.risk_state.entry_freeze_cause != ENTRY_FREEZE_STALE {
+                    return Err("stale_entry_freeze_not_releasable");
+                }
+                self.risk_state.new_entries_frozen = false;
+                self.risk_state.entry_freeze_cause.clear();
+            }
+            _ => return Err("entry_freeze_command_rejected"),
+        }
+        Ok(())
+    }
+
     pub fn apply_adaptive_decision_for_position(
         &mut self, position_id: &str, decision: &AdaptiveDecision,
     ) -> Result<(), &'static str> {
         let current = self.positions.get(position_id).ok_or("paper_position_not_found")?;
         if current.closed { return Err("paper_position_already_closed"); }
-        let mut freeze_entries = false;
-        let mut pause_strategy = false;
         let mut exit_review = false;
         let mut reduction = 0u16;
         for action in &decision.actions {
             match action {
-                PositionAction::FreezeNewEntries => freeze_entries = true,
-                PositionAction::PauseStrategy => { freeze_entries = true; pause_strategy = true; },
                 PositionAction::ExitReview => exit_review = true,
                 PositionAction::ReduceExposure { basis_points } => reduction = reduction.max(*basis_points),
-                PositionAction::Hold | PositionAction::TightenRisk => {},
+                PositionAction::FreezeNewEntries | PositionAction::PauseStrategy
+                    | PositionAction::Hold | PositionAction::TightenRisk => {}
             }
         }
-        if freeze_entries { self.risk_state.new_entries_frozen = true; }
-        if pause_strategy { self.risk_state.strategy_paused = true; }
+        if let Some(command) = adaptive_entry_freeze_command(decision) {
+            self.apply_recorded_entry_freeze(command)?;
+        }
         let position = self.positions.get_mut(position_id).ok_or("paper_position_not_found")?;
         if exit_review { position.exit_review_required = true; }
         position.requested_reduction_bps = position.requested_reduction_bps.max(reduction);
@@ -892,10 +977,12 @@ impl PaperBook {
     }
 
     pub fn apply_adaptive_decision(&mut self, decision: &AdaptiveDecision) {
+        if let Some(command) = adaptive_entry_freeze_command(decision) {
+            let _ = self.apply_recorded_entry_freeze(command);
+        }
         for action in &decision.actions {
             match action {
-                PositionAction::FreezeNewEntries => self.risk_state.new_entries_frozen = true,
-                PositionAction::PauseStrategy => self.risk_state.strategy_paused = true,
+                PositionAction::FreezeNewEntries | PositionAction::PauseStrategy => {}
                 PositionAction::ExitReview => {
                     for position in self.positions.values_mut().filter(|p| !p.closed) {
                         position.exit_review_required = true;
@@ -1456,7 +1543,7 @@ mod tests {
     }
     #[test] fn recovery_restores_positions_and_blocks_replayed_keys() {
         let snapshot = PaperRecoverySnapshot {
-            account_mode: "validated".into(), paused: false, entries_frozen: false,
+            account_mode: "validated".into(), paused: false, entries_frozen: false, entry_freeze_cause: String::new(),
             positions: vec![RecoveredPaperPosition {
                 position_id: "restored-1".into(), mint: "mint-A".into(),
                 remaining_token_quantity: 2.0, remaining_cost_basis_sol: 0.2,
@@ -1474,9 +1561,49 @@ mod tests {
             quote_fresh: true, close_fraction: 1.0, fee_fraction: 0.001, slippage_fraction: 0.0 };
         assert_eq!(book.close(close), Err("recovered_idempotency_key_requires_ledger_replay"));
     }
+    #[test] fn stale_input_freeze_releases_and_risk_freeze_does_not() {
+        let mut book = PaperBook::default();
+        book.apply_recorded_entry_freeze("latch_stale").unwrap();
+        assert!(book.risk_state().new_entries_frozen);
+        assert!(!book.risk_state().strategy_paused);
+        assert_eq!(book.risk_state().entry_freeze_cause, ENTRY_FREEZE_STALE);
+        book.apply_recorded_entry_freeze("release_stale").unwrap();
+        assert!(!book.risk_state().new_entries_frozen);
+        assert!(book.risk_state().entry_freeze_cause.is_empty());
+
+        book.apply_recorded_entry_freeze("latch_risk").unwrap();
+        assert_eq!(book.apply_recorded_entry_freeze("release_stale"), Err("stale_entry_freeze_not_releasable"));
+        assert_eq!(book.risk_state().entry_freeze_cause, ENTRY_FREEZE_RISK);
+        book.apply_recorded_entry_freeze("latch_pause").unwrap();
+        assert!(book.risk_state().strategy_paused);
+        assert_eq!(book.apply_recorded_entry_freeze("release_stale"), Err("stale_entry_freeze_not_releasable"));
+    }
+
+    #[test] fn paused_account_without_a_cause_is_an_integrity_latch() {
+        let snapshot = PaperRecoverySnapshot {
+            account_mode: "validated".into(), paused: true, entries_frozen: true,
+            entry_freeze_cause: String::new(), positions: vec![], seen_idempotency_keys: vec![],
+        };
+        let book = PaperBook::from_recovery(snapshot).unwrap();
+        assert_eq!(book.risk_state().entry_freeze_cause, ENTRY_FREEZE_INTEGRITY);
+        assert!(book.risk_state().strategy_paused);
+    }
+
+    #[test] fn explicit_stale_cause_can_be_recovered_after_restart() {
+        let snapshot = PaperRecoverySnapshot {
+            account_mode: "research".into(), paused: false, entries_frozen: true,
+            entry_freeze_cause: ENTRY_FREEZE_STALE.into(),
+            positions: vec![], seen_idempotency_keys: vec![],
+        };
+        let mut book = PaperBook::from_recovery(snapshot).unwrap();
+        assert!(!book.risk_state().strategy_paused);
+        book.apply_recorded_entry_freeze("release_stale").unwrap();
+        assert!(!book.risk_state().new_entries_frozen);
+    }
+
     #[test] fn recovery_freezes_entries_for_paused_account() {
         let snapshot = PaperRecoverySnapshot { account_mode: "validated".into(), paused: true,
-            entries_frozen: false, positions: vec![], seen_idempotency_keys: vec![] };
+            entries_frozen: false, entry_freeze_cause: String::new(), positions: vec![], seen_idempotency_keys: vec![] };
         let mut book = PaperBook::from_recovery(snapshot).unwrap();
         assert!(book.risk_state().new_entries_frozen);
         assert!(book.risk_state().strategy_paused);
@@ -1484,7 +1611,7 @@ mod tests {
     }
     #[test] fn recovery_rejects_non_finite_position_state() {
         let snapshot = PaperRecoverySnapshot { account_mode: "validated".into(), paused: false,
-            entries_frozen: false, positions: vec![RecoveredPaperPosition {
+            entries_frozen: false, entry_freeze_cause: String::new(), positions: vec![RecoveredPaperPosition {
                 position_id: "x".into(), mint: "mint".into(), remaining_token_quantity: f64::NAN,
                 remaining_cost_basis_sol: 0.1, realized_net_pnl_sol: 0.0, closed: false,
                 research_mode: false, exit_review_required: false, requested_reduction_bps: 0,
@@ -1493,7 +1620,7 @@ mod tests {
     }
     #[test] fn periodic_reconciliation_accepts_identical_recovered_state() {
         let snapshot = PaperRecoverySnapshot {
-            account_mode: "validated".into(), paused: false, entries_frozen: false,
+            account_mode: "validated".into(), paused: false, entries_frozen: false, entry_freeze_cause: String::new(),
             positions: vec![RecoveredPaperPosition {
                 position_id: "position-1".into(), mint: "mint-1".into(),
                 remaining_token_quantity: 1.0, remaining_cost_basis_sol: 0.1,
@@ -1509,7 +1636,7 @@ mod tests {
 
     #[test] fn periodic_reconciliation_freezes_entries_on_position_drift() {
         let initial = PaperRecoverySnapshot {
-            account_mode: "validated".into(), paused: false, entries_frozen: false,
+            account_mode: "validated".into(), paused: false, entries_frozen: false, entry_freeze_cause: String::new(),
             positions: vec![RecoveredPaperPosition {
                 position_id: "position-1".into(), mint: "mint-1".into(),
                 remaining_token_quantity: 1.0, remaining_cost_basis_sol: 0.1,
@@ -1520,7 +1647,7 @@ mod tests {
         };
         let mut book = PaperBook::from_recovery(initial).unwrap();
         let divergent = PaperRecoverySnapshot {
-            account_mode: "validated".into(), paused: false, entries_frozen: false,
+            account_mode: "validated".into(), paused: false, entries_frozen: false, entry_freeze_cause: String::new(),
             positions: vec![RecoveredPaperPosition {
                 position_id: "position-1".into(), mint: "mint-1".into(),
                 remaining_token_quantity: 0.5, remaining_cost_basis_sol: 0.05,
