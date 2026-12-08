@@ -44,7 +44,8 @@ class ApiEndpointStore(context: Context) {
 
     fun load(fallback: String): String {
         val saved = preferences.getString(KEY_API_BASE_URL, null)
-        return saved?.let { runCatching { ApiEndpointValidator.normalize(it) }.getOrNull() } ?: fallback
+        return saved?.let { runCatching { ApiEndpointValidator.normalize(it) }.getOrNull() }
+            ?: runCatching { ApiEndpointValidator.normalize(fallback) }.getOrDefault(fallback)
     }
 
     fun save(value: String) {
