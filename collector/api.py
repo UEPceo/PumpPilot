@@ -22,6 +22,7 @@ from .paper_ledger import (
     IdempotencyConflict, PaperAccountUnavailable, freeze_paper_account, record_entry, record_exit,
 )
 from .paper_recovery import PaperLedgerCorruption, recover_account_snapshot
+from .provider_pair import configured_provider_ids, provider_pair_healthy
 
 REFRESH_TTL_DAYS = 30
 MAX_GRAPH_EDGES = 100
@@ -1050,10 +1051,14 @@ async def internal_market_context(request: web.Request) -> web.Response:
                WHERE r.rn<=2 ORDER BY r.rn""",
             mint,
         )
+        provider_ids = configured_provider_ids()
         feeds = await conn.fetch(
-            """SELECT connected,integrity_blocked,last_heartbeat_at
-               FROM collector_feeds WHERE enabled=TRUE"""
-        )
+            """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
+               FROM collector_feeds
+               WHERE enabled=TRUE AND provider_id=ANY($1::text[])
+               ORDER BY provider_id""",
+            list(provider_ids),
+        ) if provider_ids else []
         onchain = await conn.fetchrow(
             """WITH event_rows AS (
                  SELECT e.relation,e.actor_wallet,e.observed_at,
@@ -1201,8 +1206,11 @@ async def internal_market_context(request: web.Request) -> web.Response:
     fresh_feeds = sum(
         bool(row["connected"]) and not bool(row["integrity_blocked"])
         and row["last_heartbeat_at"] is not None
-        and (now-row["last_heartbeat_at"]).total_seconds() <= 30
+        and -30 <= (now-row["last_heartbeat_at"]).total_seconds() <= 30
         for row in feeds
+    )
+    feed_healthy = provider_pair_healthy(
+        feeds, provider_ids, now=now, max_age_seconds=30
     )
     # Only quote-reconciled swap flow with two matching provider observations
     # is allowed to drive the supervisor's buyer/seller breadth measurements.
@@ -1314,7 +1322,7 @@ async def internal_market_context(request: web.Request) -> web.Response:
         "observed_at": _json_time(current["observed_at"]) if current else None,
         "snapshot_age_ms": age_ms,
         "market_data_fresh": age_ms is not None and age_ms <= 120000,
-        "feed_healthy": len(feeds) == 2 and fresh_feeds == 2,
+        "feed_healthy": feed_healthy,
         "price_usd": current["price_usd"] if current else None,
         "previous_price_usd": previous["price_usd"] if previous else None,
         "liquidity_usd": current["liquidity_usd"] if current else None,
@@ -2496,16 +2504,29 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
              (SELECT count(*) FROM collector_market_snapshots WHERE observed_at >= $1) AS market_snapshots""",
         config["started_at"],
     )
-    feeds = await conn.fetchrow(
-        """SELECT count(*) FILTER (WHERE connected AND NOT integrity_blocked
-                    AND last_heartbeat_at >= now()-interval '30 seconds') AS healthy
-           FROM collector_feeds WHERE enabled=TRUE"""
+    provider_ids = configured_provider_ids()
+    provider_feeds = await conn.fetch(
+        """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
+           FROM collector_feeds
+           WHERE enabled=TRUE AND provider_id=ANY($1::text[])
+           ORDER BY provider_id""",
+        list(provider_ids),
+    ) if provider_ids else []
+    calibration_now = datetime.now(timezone.utc)
+    healthy_feeds = sum(
+        bool(row["connected"]) and not bool(row["integrity_blocked"])
+        and row["last_heartbeat_at"] is not None
+        and -30 <= (calibration_now-row["last_heartbeat_at"]).total_seconds() <= 30
+        for row in provider_feeds
+    )
+    dual_feeds_healthy = provider_pair_healthy(
+        provider_feeds, provider_ids, now=calibration_now, max_age_seconds=30
     )
     elapsed = max(0, int((datetime.now(timezone.utc)-config["started_at"]).total_seconds()))
     remaining = max(0, int(config["min_duration_seconds"])-elapsed)
     if config["completed_at"] is not None:
         return {
-            "started": True, "ready": True,
+            "started": True, "ready": dual_feeds_healthy, "calibration_complete": True,
             "started_at": _json_time(config["started_at"]),
             "elapsed_seconds": elapsed, "remaining_seconds": 0,
             "completed_at": _json_time(config["completed_at"]),
@@ -2519,8 +2540,8 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
                 "market_snapshots": int(config["required_market_snapshots"]),
             },
             "checks": {"duration": True, "decoded_events": True, "graph_edges": True,
-                       "curve_quotes": True, "market_snapshots": True, "dual_feeds_healthy": True},
-            "blocking_reasons": [], "healthy_solana_providers": int(feeds["healthy"] or 0),
+                       "curve_quotes": True, "market_snapshots": True, "dual_feeds_healthy": dual_feeds_healthy},
+            "blocking_reasons": [] if dual_feeds_healthy else ["dual_feeds_healthy"], "healthy_solana_providers": healthy_feeds,
         }
     checks = {
         "duration": remaining == 0,
@@ -2528,7 +2549,7 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
         "graph_edges": int(counts["graph_edges"]) >= int(config["required_graph_edges"]),
         "curve_quotes": int(counts["curve_quotes"]) >= int(config["required_curve_quotes"]),
         "market_snapshots": int(counts["market_snapshots"]) >= int(config["required_market_snapshots"]),
-        "dual_feeds_healthy": int(feeds["healthy"] or 0) >= 2,
+        "dual_feeds_healthy": dual_feeds_healthy,
     }
     ready = all(checks.values())
     if ready and config["completed_at"] is None:
@@ -2542,7 +2563,7 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
         )
     reasons = [name for name, passed in checks.items() if not passed]
     return {
-        "started": True, "ready": ready,
+        "started": True, "ready": ready, "calibration_complete": False,
         "started_at": _json_time(config["started_at"]),
         "elapsed_seconds": elapsed, "remaining_seconds": remaining,
         "completed_at": _json_time(config["completed_at"]) if config["completed_at"] else (_json_time(datetime.now(timezone.utc)) if ready else None),
@@ -2556,7 +2577,7 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
             "market_snapshots": int(config["required_market_snapshots"]),
         },
         "checks": checks, "blocking_reasons": reasons,
-        "healthy_solana_providers": int(feeds["healthy"] or 0),
+        "healthy_solana_providers": healthy_feeds,
     }
 
 
