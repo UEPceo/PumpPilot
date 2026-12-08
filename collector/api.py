@@ -2635,6 +2635,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     ):
         raise web.HTTPBadRequest(text="mint must be a base58 public key")
 
+    provider_ids = configured_provider_ids()
     async with request.app[POOL_KEY].acquire() as conn:
         launch = await conn.fetchrow(
             """SELECT creator,created_at,created_slot,decoder_version,completeness
@@ -2686,13 +2687,14 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                    JOIN wallet_graph_edges ge ON ge.id=e.edge_id
                    LEFT JOIN collector_decoded_event_sources s
                      ON s.signature=e.signature AND s.event_index=e.event_index
+                    AND s.provider_id=ANY($2::text[])
                    WHERE ge.from_entity_id=$1 OR ge.to_entity_id=$1
                    GROUP BY e.id
                  ) verified
                )
                SELECT graph.*,evidence.evidence_count,evidence.provider_confirmed_evidence_count,
                       evidence.provider_agreement_coverage_pct
-               FROM graph CROSS JOIN evidence""", mint,
+               FROM graph CROSS JOIN evidence""", mint, list(provider_ids),
         )
         candles = await conn.fetch(
             """WITH latest_pairs AS (
@@ -2723,14 +2725,16 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                       freeze_authority,supply_raw::text,decimals,initialized,
                       token_2022_extensions_present
                FROM collector_mint_authority_observations
-               WHERE mint=$1 ORDER BY observed_at DESC LIMIT 2""", mint,
+               WHERE mint=$1 AND provider_id=ANY($2::text[])
+               ORDER BY provider_id,observed_at DESC""", mint, list(provider_ids),
         )
         holder_rows = await conn.fetch(
             """SELECT provider_id,slot,observed_at,owner_program,supply_raw::text,
                       account_count,top10_account_balance_pct::text,mapped_owner_count,
                       mapped_account_count,owner_mapping_coverage_pct::text,accounts
                FROM collector_holder_sample_observations
-               WHERE mint=$1 ORDER BY observed_at DESC LIMIT 2""", mint,
+               WHERE mint=$1 AND provider_id=ANY($2::text[])
+               ORDER BY provider_id,observed_at DESC""", mint, list(provider_ids),
         )
         raw_account_id = request.query.get("account_id", "")
         try:
@@ -2769,13 +2773,9 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         feed_rows = await conn.fetch(
             """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
                FROM collector_feeds
-               WHERE enabled=TRUE
-                 AND provider_id IN (
-                   SELECT DISTINCT provider_id FROM collector_decoded_event_sources
-                   WHERE mint=$1
-                 )
+               WHERE enabled=TRUE AND provider_id=ANY($1::text[])
                ORDER BY provider_id""",
-            mint,
+            list(provider_ids),
         )
         launch_flow = await conn.fetchrow(
             """SELECT
@@ -2800,8 +2800,9 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                  AND (SELECT COUNT(DISTINCT provider_id)
                       FROM collector_decoded_event_sources s
                       WHERE s.signature=f.signature AND s.event_index=f.event_index
-                        AND s.program_id=f.program_id)=2""",
-            mint, launch["creator"] if launch else None,
+                        AND s.program_id=f.program_id
+                        AND s.provider_id=ANY($3::text[]))=2""",
+            mint, launch["creator"] if launch else None, list(provider_ids),
         )
 
 
@@ -2813,7 +2814,9 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         and row["last_heartbeat_at"] is not None
         and 0 <= (now - row["last_heartbeat_at"]).total_seconds() <= 30
     ]
-    feed_healthy = len(feed_rows) == 2 and len(healthy_feeds) == 2
+    feed_healthy = provider_pair_healthy(
+        feed_rows, provider_ids, now=now, max_age_seconds=30
+    )
     feed_observed_at = (
         min(row["last_heartbeat_at"] for row in feed_rows if row["last_heartbeat_at"] is not None)
         if feed_rows and all(row["last_heartbeat_at"] is not None for row in feed_rows) else None
