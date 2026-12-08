@@ -300,8 +300,34 @@ jobs:
                   recent_tokens = await conn.fetchval(
                       "SELECT count(DISTINCT mint) FROM collector_decoded_events WHERE received_at >= $1::timestamptz", window_start
                   )
+                  # A slot heartbeat is not event quorum. Require the exact same decoded
+                  # instruction to be independently observed by both configured RPC feeds.
+                  quorum_events = await conn.fetchval(
+                      """SELECT count(*) FROM (
+                           SELECT signature,slot,event_index,program_id,instruction_name,
+                                  relation,actor_wallet,mint,decoder_version
+                           FROM collector_decoded_event_sources
+                           WHERE received_at >= $1::timestamptz
+                             AND provider_id=ANY($2::text[])
+                           GROUP BY signature,slot,event_index,program_id,instruction_name,
+                                    relation,actor_wallet,mint,decoder_version
+                           HAVING count(DISTINCT provider_id)=2
+                         ) matched""",
+                      window_start, ["chainstack", "publicnode"]
+                  )
+                  source_counts = await conn.fetch(
+                      """SELECT provider_id,count(*) AS source_events
+                         FROM collector_decoded_event_sources
+                         WHERE received_at >= $1::timestamptz
+                           AND provider_id=ANY($2::text[])
+                         GROUP BY provider_id ORDER BY provider_id""",
+                      window_start, ["chainstack", "publicnode"]
+                  )
+                  provider_source_counts = {row["provider_id"]: int(row["source_events"]) for row in source_counts}
                   print(json.dumps({"providers": [dict(x) for x in feeds], "row_counts": counts,
-                                    "observation_started_at": started_at, "decoded_tokens_in_window": recent_tokens}, default=str, sort_keys=True))
+                                    "observation_started_at": started_at, "decoded_tokens_in_window": recent_tokens,
+                                    "independent_source_events": provider_source_counts,
+                                    "exact_dual_rpc_quorum_events": int(quorum_events or 0)}, default=str, sort_keys=True))
                   required = {"chainstack", "publicnode"}
                   selected = [x for x in feeds if x["provider_id"] in required]
                   if {x["provider_id"] for x in selected} != required:
@@ -314,6 +340,10 @@ jobs:
                       raise SystemExit("No new on-chain notifications were persisted during this run")
                   if counts["decoded_events_in_window"] < 1:
                       raise SystemExit("No new on-chain events were decoded during this run")
+                  if any(provider_source_counts.get(provider, 0) < 1 for provider in required):
+                      raise SystemExit("Both independent RPC providers must contribute decoded event sources during this observation window")
+                  if int(quorum_events or 0) < 1:
+                      raise SystemExit("No exact decoded transaction event reached two-provider quorum; slot heartbeats are insufficient")
                   if counts["market_snapshots_in_window"] < 1:
                       raise SystemExit("No new DEX Screener snapshots were persisted during this run")
                   if counts["collector_ohlcv_candles"] < 1:
