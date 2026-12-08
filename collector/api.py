@@ -1144,6 +1144,8 @@ async def internal_market_context(request: web.Request) -> web.Response:
                    WHERE s.signature=f.signature AND s.event_index=f.event_index
                      AND s.program_id=f.program_id
                      AND s.provider_id=ANY($2::text[])
+                     AND s.mint=f.token_mint AND s.actor_wallet=f.actor_wallet
+                     AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END
                  ) src ON TRUE
                  WHERE f.token_mint=$1
                    AND f.observed_at >= now()-interval '5 minutes'
@@ -1190,7 +1192,9 @@ async def internal_market_context(request: web.Request) -> web.Response:
                    AND (SELECT COUNT(DISTINCT s.provider_id) FROM collector_decoded_event_sources s
                         WHERE s.signature=f.signature AND s.event_index=f.event_index
                           AND s.program_id=f.program_id
-                          AND s.provider_id=ANY($2::text[]))=2
+                          AND s.provider_id=ANY($2::text[])
+                          AND s.mint=f.token_mint AND s.actor_wallet=f.actor_wallet
+                          AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)=2
                ), pair AS (
                  SELECT quote_mint,quote_decimals,
                         COALESCE(SUM(quote_amount_raw) FILTER (WHERE direction='inflow_to_token'),0) AS buys,
