@@ -147,10 +147,13 @@ class ProviderConfigTests(unittest.TestCase):
 
     def test_quorum_selects_matching_pair_and_rejects_split_evidence(self):
         from collector.worker import select_provider_quorum
-        self.assertEqual(
-            select_provider_quorum([("A", "x"), ("B", "x"), ("C", "y")], lambda x: x[1]),
-            [("A", "x"), ("B", "x")],
-        )
+        for matching_pair, dissenting in (
+            (("A", "B"), "C"), (("A", "C"), "B"), (("B", "C"), "A"),
+        ):
+            rows = [(source, "match" if source in matching_pair else "dissent")
+                    for source in ("A", "B", "C")]
+            selected = select_provider_quorum(rows, lambda item: item[1])
+            self.assertEqual({item[0] for item in selected}, set(matching_pair))
         self.assertEqual(
             select_provider_quorum([("A", "x"), ("B", "y"), ("C", "z")], lambda x: x[1]),
             [],
