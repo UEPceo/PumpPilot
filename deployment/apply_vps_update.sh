@@ -154,14 +154,19 @@ ORDER BY provider_id;
 event_quorum="$(db_query "
 SELECT count(*)
 FROM (
-  SELECT signature,slot,event_index,program_id,instruction_name,
-         relation,actor_wallet,mint,decoder_version
-  FROM collector_decoded_event_sources
-  WHERE received_at >= now()-interval '10 minutes'
-    AND provider_id IN ('chainstack','solana-public')
-  GROUP BY signature,slot,event_index,program_id,instruction_name,
-           relation,actor_wallet,mint,decoder_version
-  HAVING count(DISTINCT provider_id)=2
+  SELECT e.signature,e.event_index,e.program_id,e.mint,e.actor_wallet,
+         e.relation,e.instruction_name
+  FROM collector_decoded_events e
+  JOIN collector_decoded_event_sources s
+    ON s.signature=e.signature AND s.event_index=e.event_index
+   AND s.program_id=e.program_id AND s.slot=e.slot
+   AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
+   AND s.relation=e.relation AND s.instruction_name=e.instruction_name
+  WHERE s.received_at >= now()-interval '10 minutes'
+    AND s.provider_id IN ('chainstack','solana-public')
+  GROUP BY e.signature,e.event_index,e.program_id,e.mint,e.actor_wallet,
+           e.relation,e.instruction_name
+  HAVING count(DISTINCT s.provider_id)=2
 ) matched;
 ")"
 
