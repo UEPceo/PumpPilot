@@ -856,7 +856,7 @@ async def graph_stream(request: web.Request) -> web.StreamResponse:
 
 
 async def wallet_funding_paths(request: web.Request) -> web.Response:
-    """Return bounded, dual-provider-confirmed direct transfer paths for a wallet."""
+    """Return bounded, 2-of-3-confirmed direct transfer paths for a wallet."""
     await authenticate(request, "wallet:read")
     wallet = request.query.get("wallet", "")
     if not 32 <= len(wallet) <= 64 or any(
@@ -2118,7 +2118,7 @@ async def internal_paper_position_exit_quote(request: web.Request) -> web.Respon
     })
 
 async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
-    """Fetch a fresh exact-notional Jupiter pair and attach current dual-provider mint metadata."""
+    """Fetch a fresh exact-notional Jupiter pair and attach current 2-of-3 mint metadata."""
     raw = await request.read()
     await authenticate_internal_paper(request, raw)
     mint = request.match_info.get("mint", "")
