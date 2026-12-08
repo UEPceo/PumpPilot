@@ -270,6 +270,13 @@ JOIN paper_positions p USING(position_id)
 WHERE p.account_id='$paper_account_id';
 ")"
 paper_outcome_count="$(db_query "SELECT count(*) FROM paper_edge_outcomes WHERE account_id='$paper_account_id';")"
+paper_integrity_history="$(db_query "
+SELECT event_type || ' reason=' || reason || ' at=' || occurred_at::text
+FROM paper_integrity_events
+WHERE account_id='$paper_account_id'
+ORDER BY occurred_at DESC
+LIMIT 5;
+")"
 
 provider_status="$(db_query "
 SELECT provider_id || ' enabled=' || enabled::text
@@ -333,6 +340,8 @@ echo "Retry fairness index: valid"
 echo "Jupiter unsigned transaction hash columns: present"
 echo "Configured PAPER account: $paper_account_state"
 echo "PAPER ledger: ${paper_ledger_counts:-unavailable}; fills=$paper_fill_count; closed outcomes=$paper_outcome_count"
+echo "Recent PAPER integrity history:"
+printf '%s\n' "${paper_integrity_history:-none}"
 if [[ "$paper_account_state" == *"paused=true"* || "$paper_account_state" == *"entries_frozen=true"* ]]; then
   echo "WARNING: configured PAPER account remains paused/frozen. This script does not unfreeze it."
 fi
