@@ -1611,10 +1611,14 @@ async def market_flow_observation(request: web.Request) -> web.Response:
                ORDER BY quote_mint NULLS LAST,quote_decimals NULLS LAST""",
             mint, window_minutes,
         )
+        provider_ids = configured_provider_ids()
         feeds = await conn.fetch(
             """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
-               FROM collector_feeds WHERE enabled=TRUE ORDER BY provider_id"""
-        )
+               FROM collector_feeds
+               WHERE enabled=TRUE AND provider_id=ANY($1::text[])
+               ORDER BY provider_id""",
+            list(provider_ids),
+        ) if provider_ids else []
     now = datetime.now(timezone.utc)
     feed_states = [{
         "provider_id": row["provider_id"],
@@ -1636,9 +1640,12 @@ async def market_flow_observation(request: web.Request) -> web.Response:
         "window_minutes": window_minutes,
         "observed_at": now.isoformat(),
         "feed_health": {
-            "configured_provider_count": len(feed_states),
+            "configured_provider_count": len(provider_ids),
+            "registered_provider_count": len(feed_states),
             "fresh_connected_provider_count": healthy_feeds,
-            "healthy_for_two_provider_observation": len(feed_states) == 2 and healthy_feeds == 2,
+            "healthy_for_two_provider_observation": provider_pair_healthy(
+                feeds, provider_ids, now=now, max_age_seconds=30
+            ),
             "providers": feed_states,
         },
         "flows": [{
