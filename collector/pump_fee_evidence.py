@@ -1,4 +1,4 @@
-"""Dual-RPC, same-slot-window retrieval for Pump fee and Token-2022 account evidence.
+"""Three-RPC 2-of-3, same-slot-window retrieval for Pump fee and Token-2022 account evidence.
 
 Addresses must be derived by the caller from the pinned venue IDL/PDA rules.
 This module only retrieves and decodes accounts; it does not calculate quotes,
