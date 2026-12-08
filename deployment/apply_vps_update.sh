@@ -45,6 +45,35 @@ COMPOSE=(docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE")
 "${COMPOSE[@]}" config --quiet
 "${COMPOSE[@]}" exec -T postgres sh -lc 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"' >/dev/null
 
+# Take and verify a host-side backup before any schema change. Keep it outside
+# the checkout so it cannot dirty git status or be accidentally committed.
+BACKUP_DIR="/var/backups/pumppilot"
+BACKUP_FILE="$BACKUP_DIR/pumppilot-$(date -u +%Y%m%dT%H%M%SZ).dump"
+umask 077
+install -d -m 700 "$BACKUP_DIR"
+echo "Creating a PostgreSQL custom-format backup before migrations."
+if ! "${COMPOSE[@]}" exec -T postgres sh -lc \\
+  'pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > "$BACKUP_FILE"; then
+  rm -f "$BACKUP_FILE"
+  echo "ERROR: PostgreSQL backup failed; migrations were not started." >&2
+  exit 1
+fi
+chmod 600 "$BACKUP_FILE"
+if [[ ! -s "$BACKUP_FILE" ]] || ! "${COMPOSE[@]}" exec -T postgres pg_restore --list < "$BACKUP_FILE" >/dev/null; then
+  rm -f "$BACKUP_FILE"
+  echo "ERROR: PostgreSQL backup is empty or unreadable; migrations were not started." >&2
+  exit 1
+fi
+echo "Verified PostgreSQL backup: $BACKUP_FILE"
+
+# Backup creation can consume significant disk; recheck the migration headroom.
+available_kb="$(df -Pk "$ROOT" | awk 'NR==2 {print $4}')"
+if [[ -z "$available_kb" ]] || (( available_kb < minimum_kb )); then
+  echo "ERROR: less than 5 GiB remains after backup; migrations were not started." >&2
+  df -h "$ROOT"
+  exit 1
+fi
+
 echo "Applying ordered migrations. Migration 052 builds its large index concurrently and may take several minutes."
 "${COMPOSE[@]}" run --build --rm migrate
 
