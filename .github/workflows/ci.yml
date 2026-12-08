@@ -24,8 +24,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Validate deployment Compose model
         run: docker compose --env-file deployment/.env.example -f deployment/docker-compose.yml config --quiet
-      - name: Syntax-check isolated P0 acceptance runner
-        run: bash -n deployment/run_p0_localnet_acceptance.sh
+      - name: Syntax-check isolated P0 acceptance runner and decision binding
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n deployment/run_p0_localnet_acceptance.sh
+          grep -Fq 'MANIFEST_ARGS=(--auto-manifest --mint "$MINT")' deployment/run_p0_localnet_acceptance.sh
+          grep -Fq 'find_entry_decision "" true' deployment/run_p0_localnet_acceptance.sh
 
   engine-tests:
     name: Rust engine tests
