@@ -294,35 +294,36 @@ async def _rpc_curve(session: aiohttp.ClientSession, provider_id: str, url: str,
 
 async def fetch_quorum_curve(session: aiohttp.ClientSession, mint: str) -> CurveState:
     configs = []
-    for suffix in ("A", "B"):
+    for suffix in ("A", "B", "C"):
         url = os.getenv(f"SOLANA_PROVIDER_{suffix}_HTTP", "").strip()
         bearer = os.getenv(f"SOLANA_PROVIDER_{suffix}_BEARER_TOKEN", "").strip()
-        if not url.startswith("https://"):
-            raise RuntimeError("two_https_solana_rpc_providers_required")
-        provider_id = os.getenv(f"SOLANA_PROVIDER_{suffix}_ID", suffix.lower()).strip() or suffix.lower()
+        provider_id = os.getenv(f"SOLANA_PROVIDER_{suffix}_ID", "").strip()
+        if not provider_id or not url.startswith("https://"):
+            raise RuntimeError("three_https_solana_rpc_providers_required")
         configs.append((provider_id, url, bearer))
-    if configs[0][1] == configs[1][1]:
-        raise RuntimeError("independent_solana_rpc_providers_required")
-    a, b = await asyncio.gather(
-        _rpc_curve(session, *configs[0], mint),
-        _rpc_curve(session, *configs[1], mint),
+    if len({item[0] for item in configs}) != 3 or len({__import__("urllib.parse").urlparse(item[1]).hostname for item in configs}) != 3:
+        raise RuntimeError("three_independent_solana_rpc_providers_required")
+    results = await asyncio.gather(
+        *(_rpc_curve(session, *config, mint) for config in configs),
+        return_exceptions=True,
     )
-    same_state = (
-        a.mint == b.mint and a.address == b.address
-        and a.virtual_token_reserves == b.virtual_token_reserves
-        and a.virtual_quote_reserves == b.virtual_quote_reserves
-        and a.real_token_reserves == b.real_token_reserves
-        and a.real_quote_reserves == b.real_quote_reserves
-        and a.token_total_supply == b.token_total_supply
-        and a.complete == b.complete and a.creator == b.creator
-        and a.quote_mint == b.quote_mint
-        and a.created_at_slot == b.created_at_slot
-        and a.tax_exempt_creator == b.tax_exempt_creator
-    )
-    if abs(a.slot - b.slot) > 2 or not same_state:
-        raise RuntimeError("pump_curve_provider_quorum_conflict")
-    # Keep the older of the two context slots as the conservative observation slot.
-    return a if a.slot <= b.slot else b
+    candidates = [value for value in results if not isinstance(value, Exception)]
+    def fingerprint(state):
+        return (
+            state.mint, state.address, state.virtual_token_reserves, state.virtual_quote_reserves,
+            state.real_token_reserves, state.real_quote_reserves, state.token_total_supply,
+            state.complete, state.creator, state.quote_mint, state.created_at_slot,
+            state.tax_exempt_creator,
+        )
+    groups = {}
+    for state in candidates:
+        groups.setdefault(fingerprint(state), []).append(state)
+    matching = max(groups.values(), key=len) if groups else []
+    if len(matching) < 2:
+        raise RuntimeError("pump_curve_provider_quorum_unavailable")
+    if max(item.slot for item in matching) - min(item.slot for item in matching) > 2:
+        raise RuntimeError("pump_curve_provider_slot_gap")
+    return min(matching, key=lambda item: item.slot)
 
 
 async def persist_quote(pool: asyncpg.Pool, state: CurveState, quote_size_sol: Decimal,
@@ -430,7 +431,7 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
     connector = aiohttp.TCPConnector(limit=8, ttl_dns_cache=300)
     # Each fee-aware quote fans out to several independent RPC account reads.
     # A durable per-mint scheduler avoids repeatedly selecting the newest launch
-    # batch, and backs off 429s without weakening dual-provider evidence.
+    # batch, and backs off 429s without weakening 2-of-3 provider evidence.
     semaphore = asyncio.Semaphore(1)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         while True:
