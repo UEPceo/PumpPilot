@@ -329,7 +329,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                           'test-decoder','{}'::jsonb)""",
                 signature, PROGRAM, WALLET, MINT, now,
             )
-            for provider_id in ("integration-provider", "integration-provider-b"):
+            for provider_id in ("integration-provider", "integration-provider-b", "integration-provider-c"):
                 await conn.execute(
                     """INSERT INTO collector_feeds(provider_id,endpoint_label,enabled,connected,
                        integrity_blocked,last_heartbeat_at,last_slot)
@@ -350,6 +350,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {
             "SOLANA_PROVIDER_A_ID": "integration-provider",
             "SOLANA_PROVIDER_B_ID": "integration-provider-b",
+            "SOLANA_PROVIDER_C_ID": "integration-provider-c",
         }):
             response = await self.client.get("/v1/strategy/telemetry", headers=headers)
         self.assertEqual(response.status, 200)
