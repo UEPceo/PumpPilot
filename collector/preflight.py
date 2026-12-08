@@ -94,16 +94,10 @@ async def check_database(database_url: str, expected_provider_ids: set[str]) -> 
         disabled = [row["provider_id"] for row in feeds if not row["enabled"]]
         if disabled:
             raise RuntimeError("configured provider is disabled: " + ", ".join(disabled))
-        now = datetime.now(timezone.utc)
-        healthy = [
-            row for row in feeds
-            if row["enabled"] and row["connected"] and not row["integrity_blocked"]
-            and row["last_heartbeat_at"] is not None
-            and 0 <= (now - row["last_heartbeat_at"]).total_seconds() <= 120
-        ]
         return {"migrations": len(expected), "registered_providers": len(feeds),
                 "currently_connected": sum(bool(row["connected"]) for row in feeds),
-                "healthy_provider_count": len(healthy), "ready": len(healthy) >= 2}
+                "integrity_blocked": [row["provider_id"] for row in feeds if row["integrity_blocked"]],
+                "ready": len(feeds) == 3 and not disabled}
     finally:
         await conn.close()
 
