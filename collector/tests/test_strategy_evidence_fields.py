@@ -1,0 +1,534 @@
+"""Fail-closed coverage for live strategy-input fields Rust requires.
+
+Each field has a present path and an unavailable path. Unavailable inputs stay
+None; they are not coerced to false or zero. The contract test checks the JSON
+paths collector_strategy_input.rs reads, including JSON numbers for the two
+fields that decoder accepts only via as_f64().
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from collector.strategy_evidence import (
+    SELL_DEPTH_UNAVAILABLE,
+    apply_strategy_evidence,
+    build_evidence_input,
+    compute_strategy_evidence,
+    fetch_strategy_evidence_rows,
+    holder_concentration,
+    holder_concentration_from_rpc,
+    mint_controls_from_authority_rows,
+    missing_rust_completeness_fields,
+)
+from collector.token2022_extensions import (
+    TOKEN_2022_PROGRAM,
+    TOKEN_PROGRAM,
+    parse_mint_extensions,
+    parse_mint_extensions_from_rpc,
+)
+
+
+CREATED_MS = 1_700_000_000_000
+SUPPLY = 1_000_000
+
+
+def _accounts():
+    amounts = {
+        "h1": 200_000, "h2": 150_000, "h3": 150_000, "h4": 100_000,
+        "h5": 100_000, "h6": 100_000, "h7": 100_000, "h8": 100_000,
+    }
+    return [{"owner": owner, "amount_raw": str(amount)} for owner, amount in amounts.items()]
+
+
+def _buy(slot, actor, amount):
+    return {
+        "slot": slot, "relation": "bought", "actor": actor, "provider_count": 2,
+        "token_delta": amount, "delta_complete": True, "observed_at_ms": CREATED_MS + 1_000,
+    }
+
+
+@pytest.fixture
+def complete_evidence():
+    return {
+        "now_ms": CREATED_MS + 600_000,
+        "creator": "creator-wallet",
+        "created_at_ms": CREATED_MS,
+        "created_slot": 100,
+        "launch_completeness": "complete",
+        "feed_healthy": True,
+        "supply_raw": SUPPLY,
+        "holder_supply_raw": SUPPLY,
+        "holder_accounts": _accounts(),
+        "mint_controls": {
+            "permanent_delegate": False,
+            "transfer_hook_present": False,
+            "default_frozen": False,
+            "non_transferable": False,
+            "transfer_fee_pct": 0.0,
+        },
+        "prior_count": 0,
+        "prior_60m_complete": 0,
+        "prior_60m_other": 0,
+        "priors": [],
+        "slot_covered": {100: True, 101: True, 102: True},
+        "first_block_events": [
+            _buy(100, "creator-wallet", 20_000),
+            _buy(100, "ext-1", 10_000),
+            _buy(100, "ext-2", 10_000),
+            _buy(100, "ext-3", 10_000),
+            _buy(101, "sniper-4", 5_000),
+        ],
+        "first_block_truncated": False,
+        "window_deltas": [],
+        "window_deltas_truncated": False,
+        "flows": [{
+            "actor": "ext-1", "direction": "inflow_to_token",
+            "observed_at_ms": CREATED_MS + 2_000, "reconciled": True,
+        }],
+        "flows_truncated": False,
+        "funding_links": [
+            {"source": "funder", "destination": "creator-wallet", "agreement": 2},
+            {"source": "funder", "destination": "not-a-holder", "agreement": 2},
+        ],
+        "funding_query_ok": True,
+        "graph_edges": [],
+        "market_age_ms": 1_000,
+        "liquidity_now_quote": "40",
+        "liquidity_then_quote": "50",
+        "liquidity_then_age_ms": 60_000,
+        "liquidity_then_same_market": True,
+        "price_now": "1",
+        "price_then": "2",
+        "sell_quote_out_raw": "1000",
+        "sell_quote_impact_pct": "1.25",
+        "sell_quote_observed_at_ms": CREATED_MS + 599_000,
+        "organic_buyers_30s": 12,
+        "unique_buyers_5m": 40,
+    }
+
+
+@pytest.fixture
+def empty_components():
+    return {
+        "token_snapshot": {"status": "partial", "data": {}},
+        "launch_behaviour": {
+            "status": "partial",
+            "data": {"feed_gap_detected": False, "organic_buyers_30s": 12},
+        },
+        "token_control_and_ownership_risk": {
+            "status": "partial",
+            "data": {
+                "mint_authority_active": False,
+                "freeze_authority_active": False,
+                "feed_gap_detected": False,
+            },
+        },
+    }
+
+
+def _tlv(extension_type: int, value: bytes) -> bytes:
+    return extension_type.to_bytes(2, "little") + len(value).to_bytes(2, "little") + value
+
+
+def _rpc_account(owner: str, raw: bytes):
+    return {"result": {"context": {"slot": 10}, "value": {
+        "owner": owner,
+        "data": [base64.b64encode(raw).decode(), "base64"],
+    }}}
+
+
+def test_top10_holder_pct_from_complete_largest_accounts(complete_evidence):
+    fields = compute_strategy_evidence(complete_evidence)
+    assert fields["top1_holder_pct"] == 20.0
+    assert fields["top5_holder_pct"] == 70.0
+    assert fields["top10_holder_pct"] == 100.0
+    assert fields["sources"]["top10_holder_pct"] == "getTokenLargestAccounts_supply_share"
+
+
+def test_top10_holder_pct_unavailable_when_sample_does_not_match_supply():
+    partial = holder_concentration(
+        [{"owner": "h1", "amount_raw": "250000"}], 1_000_000,
+    )
+    assert partial is None
+    truncated = holder_concentration(
+        [{"owner": f"h{i}", "amount_raw": "1"} for i in range(20)], 1_000_000,
+    )
+    assert truncated is not None
+    assert truncated["top10_holder_pct"] == 0.001
+    inconsistent = holder_concentration_from_rpc(
+        {"error": {"code": -32600, "message": "failed"}}, 1_000_000,
+    )
+    assert inconsistent is None
+
+
+def test_top10_holder_pct_from_mocked_largest_accounts_rpc():
+    body = {"result": {"context": {"slot": 4}, "value": [
+        {"address": "acct-a", "amount": "250000"},
+        {"address": "acct-b", "amount": "750000"},
+    ]}}
+    parsed = holder_concentration_from_rpc(body, "1000000")
+    assert parsed["top1_holder_pct"] == 75.0
+    assert parsed["top10_holder_pct"] == 100.0
+    assert holder_concentration_from_rpc({"result": {}}, 100) is None
+
+
+def test_creator_rug_rate_zero_only_for_complete_launch_with_no_priors(complete_evidence):
+    assert compute_strategy_evidence(complete_evidence)["creator_rug_rate"] == 0.0
+    partial = {**complete_evidence, "launch_completeness": "partial"}
+    assert compute_strategy_evidence(partial)["creator_rug_rate"] is None
+    missing_history = {**complete_evidence, "prior_count": None}
+    assert compute_strategy_evidence(missing_history)["creator_rug_rate"] is None
+
+
+def test_creator_rug_rate_from_classified_priors_and_unknown_prior():
+    created = CREATED_MS - 3_600_000
+    clean = {
+        "completeness": "complete", "created_slot_covered": True, "supply_raw": 100,
+        "created_at_ms": created, "sells": [],
+    }
+    dumped = {
+        "completeness": "complete", "created_slot_covered": True, "supply_raw": 100,
+        "created_at_ms": created,
+        "sells": [{
+            "relation": "sold", "delta_complete": True, "token_delta": -25,
+            "observed_at_ms": created + 1_000,
+        }],
+    }
+    base = {
+        "creator": "creator-wallet", "created_at_ms": CREATED_MS,
+        "launch_completeness": "complete", "prior_60m_complete": 0, "prior_60m_other": 0,
+    }
+    rated = compute_strategy_evidence({
+        **base, "prior_count": 2, "priors": [clean, dumped],
+    })
+    assert rated["creator_rug_rate"] == 0.5
+    unknown = compute_strategy_evidence({
+        **base, "prior_count": 1, "priors": [{**clean, "created_slot_covered": False}],
+    })
+    assert unknown["creator_rug_rate"] is None
+
+
+def test_creator_prior_launches_60m_counts_only_complete_rows(complete_evidence):
+    counted = {**complete_evidence, "prior_60m_complete": 2, "prior_60m_other": 0}
+    assert compute_strategy_evidence(counted)["creator_prior_launches_60m"] == 2
+    censored = {**complete_evidence, "prior_60m_complete": 2, "prior_60m_other": 1}
+    assert compute_strategy_evidence(censored)["creator_prior_launches_60m"] is None
+    partial = {**complete_evidence, "launch_completeness": "partial", "prior_60m_complete": 0, "prior_60m_other": 0}
+    assert compute_strategy_evidence(partial)["creator_prior_launches_60m"] is None
+
+
+def test_creator_sold_within_60s_false_only_after_covered_window(complete_evidence):
+    fields = compute_strategy_evidence(complete_evidence)
+    assert fields["creator_sold_within_60s"] is False
+    assert fields["creator_sold_supply_pct_60s"] == 0.0
+    assert fields["creator_sold_supply_pct_5m"] == 0.0
+    too_soon = {**complete_evidence, "now_ms": CREATED_MS + 30_000}
+    assert compute_strategy_evidence(too_soon)["creator_sold_within_60s"] is None
+    uncovered = {**complete_evidence, "slot_covered": {}}
+    assert compute_strategy_evidence(uncovered)["creator_sold_within_60s"] is None
+
+
+def test_creator_sold_within_60s_true_when_reconciled_sell_is_observed(complete_evidence):
+    sold = {**complete_evidence, "flows": [{
+        "actor": "creator-wallet", "direction": "outflow_from_token",
+        "observed_at_ms": CREATED_MS + 5_000, "reconciled": True,
+    }], "window_deltas": [{
+        "actor": "creator-wallet", "relation": "sold", "delta_complete": True,
+        "token_delta": -100_000, "observed_at_ms": CREATED_MS + 5_000,
+    }]}
+    fields = compute_strategy_evidence(sold)
+    assert fields["creator_sold_within_60s"] is True
+    assert fields["creator_sold_supply_pct_60s"] == 10.0
+
+
+def test_creator_bundle_external_buyers_and_snipers(complete_evidence):
+    fields = compute_strategy_evidence(complete_evidence)
+    assert fields["creator_bundle_supply_pct"] == 2.0
+    assert fields["first_block_external_buyers"] == 3
+    assert fields["sniper_wallets_first_3_blocks"] == 4
+
+
+def test_launch_counts_unavailable_without_slot_coverage_or_when_unreconciled(complete_evidence):
+    uncovered = {**complete_evidence, "slot_covered": {100: False, 101: True, 102: True}}
+    fields = compute_strategy_evidence(uncovered)
+    assert fields["first_block_external_buyers"] is None
+    assert fields["creator_bundle_supply_pct"] is None
+    assert fields["sniper_wallets_first_3_blocks"] is None
+    dirty = {**complete_evidence, "first_block_events": [
+        *_buy_list(), {"slot": 100, "relation": "bought", "actor": "mystery", "provider_count": 1},
+    ]}
+    assert compute_strategy_evidence(dirty)["first_block_external_buyers"] is None
+
+
+def _buy_list():
+    return [
+        _buy(100, "creator-wallet", 20_000),
+        _buy(100, "ext-1", 10_000),
+    ]
+
+
+def test_bundle_pct_unavailable_when_same_slot_buyer_funding_is_unknown(complete_evidence):
+    unknown_funding = {**complete_evidence, "funding_query_ok": False, "funding_links": []}
+    assert compute_strategy_evidence(unknown_funding)["creator_bundle_supply_pct"] is None
+    only_creator = {**unknown_funding, "first_block_events": [_buy(100, "creator-wallet", 20_000)]}
+    assert compute_strategy_evidence(only_creator)["creator_bundle_supply_pct"] == 2.0
+
+
+def test_wash_trade_suspected_true_false_and_unknown(complete_evidence):
+    assert compute_strategy_evidence(complete_evidence)["wash_trade_suspected"] is False
+    washed = {**complete_evidence, "flows": [
+        {"actor": "ext-1", "direction": "inflow_to_token", "observed_at_ms": CREATED_MS + 1_000, "reconciled": True},
+        {"actor": "ext-1", "direction": "outflow_from_token", "observed_at_ms": CREATED_MS + 2_000, "reconciled": True},
+    ]}
+    assert compute_strategy_evidence(washed)["wash_trade_suspected"] is True
+    unreconciled = {**complete_evidence, "flows": [
+        {"actor": "ext-1", "direction": "inflow_to_token", "observed_at_ms": CREATED_MS + 1_000, "reconciled": False},
+        {"actor": "ext-1", "direction": "outflow_from_token", "observed_at_ms": CREATED_MS + 2_000, "reconciled": False},
+    ]}
+    assert compute_strategy_evidence(unreconciled)["wash_trade_suspected"] is None
+
+
+def test_funding_cluster_false_when_known_funder_does_not_hold(complete_evidence):
+    fields = compute_strategy_evidence(complete_evidence)
+    assert fields["creator_funding_cluster_detected"] is False
+    assert fields["related_wallet_supply_pct"] == 0.0
+    assert fields["related_wallet_sold_supply_pct_5m"] == 0.0
+
+
+def test_funding_cluster_true_from_shared_funder_and_unknown_without_links(complete_evidence):
+    linked = {**complete_evidence, "funding_links": [
+        {"source": "funder", "destination": "creator-wallet", "agreement": 2},
+        {"source": "funder", "destination": "h1", "agreement": 2},
+    ], "window_deltas": [{
+        "actor": "h1", "relation": "sold", "delta_complete": True,
+        "token_delta": -50_000, "observed_at_ms": CREATED_MS + 120_000,
+    }]}
+    fields = compute_strategy_evidence(linked)
+    assert fields["creator_funding_cluster_detected"] is True
+    assert fields["related_wallet_supply_pct"] == 20.0
+    assert fields["related_wallet_sold_supply_pct_5m"] == 5.0
+    unknown = {**complete_evidence, "funding_links": [], "funding_query_ok": True}
+    assert compute_strategy_evidence(unknown)["creator_funding_cluster_detected"] is None
+
+
+def test_mint_controls_absent_on_classic_spl_and_unknown_when_extensions_unparsed():
+    spl = {"owner_program": TOKEN_PROGRAM, "token_2022_extensions_present": False, "account_data_len": 82}
+    controls = mint_controls_from_authority_rows([spl, dict(spl)])
+    assert controls == {
+        "permanent_delegate": False,
+        "transfer_hook_present": False,
+        "default_frozen": False,
+        "non_transferable": False,
+        "transfer_fee_pct": 0.0,
+    }
+    flagged = {**spl, "token_2022_extensions_present": True}
+    assert mint_controls_from_authority_rows([flagged, flagged]) is None
+    assert mint_controls_from_authority_rows([spl]) is None
+
+
+def test_token2022_extensions_from_mocked_get_account_info():
+    permanent = bytes([7]) * 32
+    hook = bytes(32) + bytes([9]) * 32
+    fee = bytearray(108)
+    fee[72 + 16:72 + 18] = (250).to_bytes(2, "little")
+    fee[90:98] = (0).to_bytes(8, "little")
+    fee[90 + 16:90 + 18] = (250).to_bytes(2, "little")
+    raw = bytearray(83)
+    raw[82] = 1
+    raw += _tlv(12, permanent)
+    raw += _tlv(14, hook)
+    raw += _tlv(6, bytes([2]))
+    raw += _tlv(9, b"")
+    raw += _tlv(1, bytes(fee))
+    parsed = parse_mint_extensions_from_rpc(_rpc_account(TOKEN_2022_PROGRAM, bytes(raw)))
+    assert parsed["extensions_parse_status"] == "parsed"
+    assert parsed["permanent_delegate"] is True
+    assert parsed["transfer_hook_present"] is True
+    assert parsed["default_frozen"] is True
+    assert parsed["non_transferable"] is True
+    assert parsed["transfer_fee_bps"] == 250
+
+
+def test_token2022_extensions_absent_and_unparsed_paths():
+    classic = parse_mint_extensions(TOKEN_PROGRAM, bytes(82))
+    assert classic["permanent_delegate"] is False
+    assert classic["transfer_fee_bps"] == 0
+    assert classic["extensions_parse_status"] == "spl_no_extensions"
+    base_only = parse_mint_extensions(TOKEN_2022_PROGRAM, bytes(82))
+    assert base_only["transfer_hook_present"] is False
+    assert base_only["extensions_parse_status"] == "token2022_no_extensions"
+    truncated = parse_mint_extensions_from_rpc(_rpc_account(TOKEN_2022_PROGRAM, bytes(90)))
+    assert truncated["extensions_parse_status"] == "unparsed"
+    assert truncated["permanent_delegate"] is None
+    assert parse_mint_extensions_from_rpc({"error": {"code": -1}})["transfer_fee_bps"] is None
+    ambiguous = bytearray(108)
+    ambiguous[72 + 16:72 + 18] = (100).to_bytes(2, "little")
+    ambiguous[90:98] = (50).to_bytes(8, "little")
+    ambiguous[90 + 16:90 + 18] = (900).to_bytes(2, "little")
+    raw = bytearray(83)
+    raw[82] = 1
+    raw += _tlv(1, bytes(ambiguous))
+    parsed = parse_mint_extensions(TOKEN_2022_PROGRAM, bytes(raw))
+    assert parsed["extensions_parse_status"] == "parsed"
+    assert parsed["transfer_fee_bps"] is None
+    assert parsed["permanent_delegate"] is False
+
+
+def test_liquidity_drawdown_and_sell_quote_present_or_stale(complete_evidence):
+    fields = compute_strategy_evidence(complete_evidence)
+    assert fields["liquidity_quote"] == 40.0
+    assert fields["liquidity_60s_ago_quote"] == 50.0
+    assert fields["price_drawdown_60s_pct"] == 50.0
+    assert isinstance(fields["liquidity_60s_ago_quote"], float)
+    assert isinstance(fields["price_drawdown_60s_pct"], float)
+    assert fields["sell_quote_available"] is True
+    assert fields["sell_quote_age_ms"] == 1_000
+    assert fields["sell_price_impact_pct"] == 1.25
+    stale = {**complete_evidence, "market_age_ms": 200_000}
+    assert compute_strategy_evidence(stale)["liquidity_quote"] is None
+    assert compute_strategy_evidence(stale)["price_drawdown_60s_pct"] is None
+    old_quote = {**complete_evidence, "sell_quote_observed_at_ms": CREATED_MS}
+    assert compute_strategy_evidence(old_quote)["sell_quote_available"] is None
+    rising = {**complete_evidence, "price_now": "3", "price_then": "2"}
+    assert compute_strategy_evidence(rising)["price_drawdown_60s_pct"] == 0.0
+
+
+def test_sell_depth_is_never_invented(complete_evidence):
+    fields = compute_strategy_evidence(complete_evidence)
+    assert fields["sell_depth_to_position_ratio"] is None
+    assert fields["sources"]["sell_depth_to_position_ratio"] == SELL_DEPTH_UNAVAILABLE
+
+
+def test_empty_input_does_not_default_booleans_or_zeros():
+    fields = compute_strategy_evidence({})
+    for key, value in fields.items():
+        if key == "sources":
+            continue
+        assert value is None, key
+    assert fields["creator_sold_within_60s"] is None
+    assert fields["wash_trade_suspected"] is None
+    assert fields["permanent_delegate"] is None
+    assert fields["creator_rug_rate"] is None
+    assert fields["top10_holder_pct"] is None
+
+
+def test_complete_payload_satisfies_rust_completeness_except_sell_depth(complete_evidence, empty_components):
+    fields = compute_strategy_evidence(complete_evidence)
+    apply_strategy_evidence(empty_components, fields)
+    missing = missing_rust_completeness_fields(empty_components)
+    assert missing == [
+        "launch_behaviour.checkpoint.sell_depth_to_position_ratio",
+        "launch_behaviour.checkpoint.sell_depth_to_position_ratio_for_rugpull",
+    ]
+    risk = empty_components["token_control_and_ownership_risk"]["data"]
+    assert isinstance(risk["liquidity_60s_ago_quote"], float)
+    assert isinstance(risk["price_drawdown_60s_pct"], float)
+    assert empty_components["launch_behaviour"]["data"]["checkpoint"]["unique_buyers"] == 40
+    string_price = {**risk, "price_drawdown_60s_pct": "50"}
+    broken = {
+        **empty_components,
+        "token_control_and_ownership_risk": {"data": string_price},
+    }
+    assert "token_control.price_drawdown_60s_pct" in missing_rust_completeness_fields(broken)
+
+
+def test_unavailable_payload_leaves_rust_fields_missing(empty_components):
+    apply_strategy_evidence(empty_components, compute_strategy_evidence({}))
+    missing = missing_rust_completeness_fields(empty_components)
+    assert "token_snapshot.top10_holder_pct" in missing
+    assert "token_snapshot.creator_rug_rate" in missing
+    assert "launch_behaviour.creator_sold_within_60s" in missing
+    assert "token_control.permanent_delegate" in missing
+    assert "token_control.creator_funding_cluster_detected" in missing
+    assert "launch_behaviour.creator_bundle_supply_pct" in missing
+    launch = empty_components["launch_behaviour"]["data"]
+    assert launch["creator_sold_within_60s"] is None
+    assert launch["wash_trade_suspected"] is None
+    assert "checkpoint" not in launch or launch.get("checkpoint") in (None, {})
+
+
+class _FakeConn:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.queries = []
+
+    async def fetchrow(self, query, *args):
+        self.queries.append(query)
+        return self.responses.pop(0)
+
+    async def fetch(self, query, *args):
+        self.queries.append(query)
+        return self.responses.pop(0)
+
+
+def test_fetch_uses_collector_tables_and_keeps_zero_priors():
+    now = datetime.now(timezone.utc)
+    conn = _FakeConn([
+        {"prior_count": 0},
+        {"complete_count": 0, "other_count": 0},
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        None,
+    ])
+    fetched = asyncio.run(fetch_strategy_evidence_rows(
+        conn, mint="mint", creator="creator", created_at=now - timedelta(minutes=10),
+        created_slot=100, provider_ids=["a", "b"], holder_owners=["h1"],
+        pair_address="pair", quote_mint="So11111111111111111111111111111111111111112",
+        now=now,
+    ))
+    assert fetched["prior_count"] == 0
+    assert fetched["funding_query_ok"] is True
+    assert fetched["first_block_truncated"] is False
+    joined = "\n".join(conn.queries)
+    assert "token_launches" in joined
+    assert "collector_slot_coverage" in joined
+    assert "collector_wallet_funding_links" in joined
+    assert "getTokenLargestAccounts" not in joined
+
+
+def test_build_evidence_input_normalizes_rows_without_filling_gaps():
+    now = datetime.now(timezone.utc)
+    created = now - timedelta(minutes=10)
+    evidence = build_evidence_input(
+        now=now,
+        launch={"creator": "creator", "created_at": created, "created_slot": 100, "completeness": "complete"},
+        feed_healthy=True,
+        provider_ids=["prov-a", "prov-b"],
+        authority_rows=[
+            {"supply_raw": "1000", "owner_program": TOKEN_PROGRAM, "token_2022_extensions_present": False,
+             "account_data_len": 82, "extensions_parse_status": None},
+            {"supply_raw": "1000", "owner_program": TOKEN_PROGRAM, "token_2022_extensions_present": False,
+             "account_data_len": 82, "extensions_parse_status": None},
+        ],
+        authority_quorum=True,
+        holder_data={"accounts": [{"owner": "h1", "amount_raw": "1000"}], "supply_raw": "1000"},
+        market={"observed_at": now - timedelta(seconds=2), "liquidity_quote": "3", "price_native": "1",
+                "quote_token_address": "quote"},
+        route_quote=None,
+        launch_flow={"organic_buyers_30s": 4, "unique_buyers_5m": 9},
+        fetched={
+            "prior_count": 0, "prior_60m_complete": 0, "prior_60m_other": 0, "priors": [],
+            "slot_rows": [{"slot": 100, "complete": True, "observed_by": ["prov-a", "prov-b"]},
+                          {"slot": 101, "complete": True, "observed_by": ["prov-a", "prov-b"]},
+                          {"slot": 102, "complete": True, "observed_by": ["prov-a", "prov-b"]}],
+            "first_block_events": [], "window_deltas": [], "flows": [],
+            "funding_links": [{"source_wallet": "funder", "destination_wallet": "creator", "provider_agreement_count": 2}],
+            "funding_query_ok": True, "graph_edges": [], "liquidity_then": None,
+        },
+    )
+    fields = compute_strategy_evidence(evidence)
+    assert fields["top10_holder_pct"] == 100.0
+    assert fields["permanent_delegate"] is False
+    assert fields["transfer_fee_pct"] == 0.0
+    assert fields["creator_rug_rate"] == 0.0
+    assert fields["organic_buyers_30s"] == 4
+    assert fields["sell_quote_available"] is None
+    assert fields["liquidity_60s_ago_quote"] is None

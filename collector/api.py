@@ -23,6 +23,10 @@ from .paper_ledger import (
 )
 from .paper_recovery import PaperLedgerCorruption, recover_account_snapshot
 from .provider_pair import configured_provider_ids, provider_pair_healthy
+from .strategy_evidence import (
+    apply_strategy_evidence, build_evidence_input, compute_strategy_evidence,
+    fetch_strategy_evidence_rows,
+)
 
 REFRESH_TTL_DAYS = 30
 MAX_GRAPH_EDGES = 100
@@ -2823,7 +2827,9 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         authority_rows = await conn.fetch(
             """SELECT DISTINCT ON (provider_id) provider_id,slot,observed_at,owner_program,mint_authority,
                       freeze_authority,supply_raw::text,decimals,initialized,
-                      token_2022_extensions_present
+                      token_2022_extensions_present,account_data_len,
+                      permanent_delegate,transfer_hook_present,default_frozen,
+                      non_transferable,transfer_fee_bps,extensions_parse_status
                FROM collector_mint_authority_observations
                WHERE mint=$1 AND provider_id=ANY($2::text[])
                ORDER BY provider_id,observed_at DESC""", mint, list(provider_ids),
@@ -2906,6 +2912,24 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                         AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)=2""",
             mint, launch["creator"] if launch else None, list(provider_ids),
         )
+        holder_owners = []
+        for holder_row in holder_rows:
+            holder_accounts = holder_row["accounts"]
+            if isinstance(holder_accounts, str):
+                holder_accounts = _json_value(holder_accounts)
+            if isinstance(holder_accounts, list):
+                holder_owners.extend(
+                    item.get("owner") for item in holder_accounts if isinstance(item, dict)
+                )
+        evidence_rows = await fetch_strategy_evidence_rows(
+            conn, mint=mint, creator=launch["creator"] if launch else None,
+            created_at=launch["created_at"] if launch else None,
+            created_slot=int(launch["created_slot"]) if launch and launch["created_slot"] is not None else None,
+            provider_ids=list(provider_ids), holder_owners=holder_owners,
+            pair_address=market["pair_address"] if market else None,
+            quote_mint=market["quote_token_address"] if market else None,
+            now=datetime.now(timezone.utc),
+        )
 
 
     now = datetime.now(timezone.utc)
@@ -2972,6 +2996,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "mapped_account_count": int(first_holder["mapped_account_count"]),
                 "owner_mapping_coverage_pct": first_holder["owner_mapping_coverage_pct"],
                 "sample_scope": "top_20_token_accounts_only_not_complete_holder_distribution",
+                "supply_raw": first_holder["supply_raw"],
                 "accounts": first_holder["accounts"],
             }
     if authority_data is not None:
@@ -3286,6 +3311,13 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         "data": account_risk_data,
         "missing_reason": account_risk_reason,
     }
+    evidence_fields = compute_strategy_evidence(build_evidence_input(
+        now=now, launch=launch, feed_healthy=feed_healthy, provider_ids=list(provider_ids),
+        authority_rows=authority_rows, authority_quorum=authority_data is not None,
+        holder_data=holder_data, market=market, route_quote=route_quote,
+        launch_flow=launch_flow, fetched=evidence_rows,
+    ))
+    apply_strategy_evidence(components, evidence_fields)
     cohort_data = _derive_paper_strategy_cohort([dict(row) for row in cohort_rows])
     components["strategy_cohort"] = {
         "status": "available",
@@ -3327,6 +3359,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             "bonding_curve_quote_is_not_a_size_specific_sell_quote": True,
             "partial_launch_checkpoint_is_not_complete_behaviour": True,
             "absent_values_are_null_not_defaults": True,
+            "sell_depth_to_position_ratio_not_inferred": True,
         },
     })
 
