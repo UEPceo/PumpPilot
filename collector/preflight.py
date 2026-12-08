@@ -68,7 +68,7 @@ async def probe_provider(provider, program_ids: list[str], timeout: float = 8.0)
                 if message.get("error") or not isinstance(message.get("result"), int):
                     raise RuntimeError("WebSocket subscription rejected")
                 pending.remove(message["id"])
-    return {"provider_id": provider.provider_id, "host": urlparse(provider.http_url).hostname,
+    return {"provider_id": provider.provider_id, "status": "healthy", "host": urlparse(provider.http_url).hostname,
             "solana_core": version, "confirmed_slot": slot, "subscriptions_acknowledged": slot_request_id}
 
 
@@ -95,16 +95,15 @@ async def check_database(database_url: str, expected_provider_ids: set[str]) -> 
         if disabled:
             raise RuntimeError("configured provider is disabled: " + ", ".join(disabled))
         now = datetime.now(timezone.utc)
-        unhealthy = [
-            row["provider_id"] for row in feeds
-            if not row["enabled"] or not row["connected"] or row["integrity_blocked"]
-            or row["last_heartbeat_at"] is None
-            or not -30 <= (now - row["last_heartbeat_at"]).total_seconds() <= 30
+        healthy = [
+            row for row in feeds
+            if row["enabled"] and row["connected"] and not row["integrity_blocked"]
+            and row["last_heartbeat_at"] is not None
+            and 0 <= (now - row["last_heartbeat_at"]).total_seconds() <= 120
         ]
-        if unhealthy:
-            raise RuntimeError("configured provider pair is not healthy: " + ", ".join(unhealthy))
         return {"migrations": len(expected), "registered_providers": len(feeds),
-                "currently_connected": sum(bool(row["connected"]) for row in feeds)}
+                "currently_connected": sum(bool(row["connected"]) for row in feeds),
+                "healthy_provider_count": len(healthy), "ready": len(healthy) >= 2}
     finally:
         await conn.close()
 
@@ -119,9 +118,17 @@ async def run_preflight() -> dict:
     if not program_ids:
         raise RuntimeError("decoder registry contains no program IDs")
     # Probe all configured providers independently; 2-of-3 healthy is sufficient for observation.
-    results = await asyncio.gather(
-        *(probe_provider(provider, program_ids) for provider in providers)
+    raw_results = await asyncio.gather(
+        *(probe_provider(provider, program_ids) for provider in providers),
+        return_exceptions=True,
     )
+    results = []
+    for provider, result in zip(providers, raw_results):
+        if isinstance(result, Exception):
+            results.append({"provider_id": provider.provider_id, "status": "unavailable",
+                            "error_type": type(result).__name__})
+        else:
+            results.append(result)
     database = await check_database(database_url, {p.provider_id for p in providers})
     healthy = sum(1 for result in results if result.get("status") == "healthy")
     ready = healthy >= 2 and database.get("ready", False)
