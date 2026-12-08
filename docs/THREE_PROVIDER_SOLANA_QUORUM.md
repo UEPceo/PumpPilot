@@ -45,6 +45,6 @@ The preflight reports transport readiness only. It explicitly does not certify t
 
 ## Deployment
 
-The collector now requires A, B and C to be configured. Before deployment, confirm that the VPS still has A=Chainstack and B=Solana Public, then add Alchemy only as C. Validate the HTTPS endpoint before writing it to the environment file; verify WSS subscription acknowledgements after restart; finally confirm recent raw notifications and actual two-provider event matches in PostgreSQL.
+The collector now requires A, B and C to be configured. Before deployment, confirm that the VPS still has A=Chainstack and B=Solana Public, then add Alchemy only as C. Validate the HTTPS endpoint before writing it to the environment file; verify WSS subscription acknowledgements after restart; finally confirm recent raw notifications and actual 2-of-3 event matches in PostgreSQL.
 
 Do not restart the VPS collector until the PR is merged and the environment file has been backed up. Keep PAPER paused and entries frozen. Do not enable LIVE, signing or broadcast as part of this provider change.
