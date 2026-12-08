@@ -34,6 +34,12 @@ Bind `TURNKEY_SOLANA_PUBLIC_KEY` and `TURNKEY_PRIVATE_KEY_ID` to the same Solana
 
 Apply the deny-signing and deny-export policies from `deployment/turnkey/policies/` inside the sub-organization. Root quorum can bypass policy evaluation, so the runtime API user must not be a root user. Keep all Devnet signing and broadcast approval flags false. The manual Devnet signer and swap workflows can sign or broadcast transactions when explicitly confirmed; they are not unsigned preflight tests.
 
+## Configured RPC pair health
+
+Market context, capital-flow health and learning-calibration readiness are evaluated against exactly the two provider IDs configured by `SOLANA_PROVIDER_A_ID` and `SOLANA_PROVIDER_B_ID`. Historical provider rows such as a retired Helius feed remain in the database for audit, but cannot accidentally block or satisfy the active pair. Both configured feeds must be registered, enabled, connected, unblocked and have a fresh heartbeat. A missing, duplicate, stale or integrity-blocked provider keeps the gate closed.
+
+The VPS example uses `chainstack` and `solana-public` (PublicNode HTTPS/WSS endpoints). Keep these IDs consistent with the production collector configuration.
+
 ## Free RPC provider setup
 
 For the primary Mainnet read-only endpoint, the repository is configured for Chainstack Developer (free) plus PublicNode as the independent comparison provider.
