@@ -46,6 +46,12 @@ Bind `TURNKEY_SOLANA_PUBLIC_KEY` and `TURNKEY_PRIVATE_KEY_ID` to the same Solana
 
 Apply the deny-signing and deny-export policies from `deployment/turnkey/policies/` inside the sub-organization. Root quorum can bypass policy evaluation, so the runtime API user must not be a root user. Keep all Devnet signing and broadcast approval flags false. The manual Devnet signer and swap workflows can sign or broadcast transactions when explicitly confirmed; they are not unsigned preflight tests.
 
+## Configured RPC pair health
+
+Market-context and learning-calibration health are evaluated against exactly the two IDs in `SOLANA_PROVIDER_A_ID` and `SOLANA_PROVIDER_B_ID`. Historical provider rows remain available for audit but cannot count toward or block the configured pair. Both configured feeds must be registered, enabled, connected, integrity-unblocked and have heartbeats no older than 30 seconds. Missing, duplicate, stale or blocked providers keep readiness closed.
+
+The recommended pair is `chainstack` and `solana-public` (PublicNode). Keep these IDs consistent between the VPS environment and GitHub Actions.
+
 ## Free RPC provider setup
 
 For the primary Mainnet read-only endpoint, the repository is configured for Chainstack Developer (free) plus PublicNode as the independent comparison provider.
@@ -54,7 +60,7 @@ For the primary Mainnet read-only endpoint, the repository is configured for Cha
 2. Create one Solana Mainnet Global Node on the Developer plan.
 3. Copy the exact HTTPS and WSS endpoints shown by Chainstack. Do not construct endpoint URLs manually.
 4. In `deployment/.env`, set `SOLANA_PROVIDER_A_ID=chainstack`, `SOLANA_PROVIDER_A_HTTP` and `SOLANA_PROVIDER_A_WS` to those endpoints. Leave `SOLANA_PROVIDER_A_BEARER_TOKEN` empty unless Chainstack explicitly instructs otherwise.
-5. Keep PublicNode as provider B. The two endpoint hostnames must remain independent.
+5. Keep PublicNode as provider B with `SOLANA_PROVIDER_B_ID=solana-public` and its HTTPS/WSS endpoints. The two endpoint hostnames must remain independent.
 6. In GitHub repository Settings → Secrets and variables → Actions, update `SOLANA_PROVIDER_A_HTTP` and `SOLANA_PROVIDER_A_WS` to the same Chainstack endpoints. The observation workflow already labels provider A as `chainstack`. Never paste endpoint credentials into commits, issues or logs.
 
 The Developer plan currently advertises 3M request units/month, 25 requests/second and WebSocket support. This is a bounded free tier, not an unlimited production SLA. PumpPilot applies conservative HTTP pacing and caches complete dual-provider transaction hydration; monitor actual usage in the Chainstack console. Do not treat free shared RPC capacity as a guarantee of uninterrupted trading.
