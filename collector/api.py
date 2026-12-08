@@ -259,17 +259,24 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
         )
         agreement = await conn.fetchrow(
             """WITH event_keys AS (
-                 SELECT signature,event_index,program_id,COUNT(DISTINCT provider_id) AS providers
-                 FROM collector_decoded_event_sources
-                 WHERE received_at>=now()-interval '5 minutes'
-                   AND provider_id=ANY($1::text[])
-                 GROUP BY signature,event_index,program_id
+                 SELECT e.signature,e.event_index,e.program_id,
+                        COUNT(DISTINCT s.provider_id) AS providers
+                 FROM collector_decoded_events e
+                 JOIN collector_decoded_event_sources s
+                   ON s.signature=e.signature AND s.event_index=e.event_index
+                  AND s.program_id=e.program_id
+                 WHERE s.received_at>=now()-interval '5 minutes'
+                   AND s.provider_id=ANY($1::text[])
+                   AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
+                   AND s.relation=e.relation AND s.instruction_name=e.instruction_name
+                 GROUP BY e.signature,e.event_index,e.program_id,e.mint,e.actor_wallet,
+                          e.relation,e.instruction_name
                )
                SELECT COUNT(*) AS observed_event_keys_5m,
-                      COUNT(*) FILTER (WHERE providers>=2) AS dual_provider_event_keys_5m,
+                      COUNT(*) FILTER (WHERE providers=2) AS dual_provider_event_keys_5m,
                       COUNT(*) FILTER (WHERE providers=1) AS single_provider_event_keys_5m,
                       CASE WHEN COUNT(*)=0 THEN NULL
-                           ELSE COUNT(*) FILTER (WHERE providers>=2)*100.0/COUNT(*)
+                           ELSE COUNT(*) FILTER (WHERE providers=2)*100.0/COUNT(*)
                       END AS agreement_coverage_pct
                FROM event_keys""",
             list(provider_ids),
