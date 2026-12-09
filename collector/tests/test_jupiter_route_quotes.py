@@ -1,8 +1,10 @@
+import os
 import unittest
 from unittest.mock import AsyncMock, patch
 
 from collector.jupiter_route_quotes import (JupiterQuoteError, parse_order_quote,
-                                             apply_mint_authority_assessment, fetch_order_quote)
+                                             apply_mint_authority_assessment, fetch_order_quote,
+                                             paper_taker_pubkey)
 from collector.mint_authorities import TOKEN_PROGRAM, TOKEN_2022_PROGRAM
 
 
@@ -201,6 +203,45 @@ class JupiterFetchIdentityTests(unittest.IsolatedAsyncioTestCase):
                     "TokenMint1111111111111111111111111111111111",
                     "100000000",
                 )
+
+
+class PaperTakerIdentityTests(unittest.TestCase):
+    """Audit §6 F6: PAPER quotes use their own identity, never the Turnkey wallet."""
+
+    TURNKEY_PUBKEY = "11111111111111111111111111111111"
+    PAPER_PUBKEY = "So11111111111111111111111111111111111111112"
+
+    def test_returns_none_when_paper_taker_is_unset(self):
+        with patch.dict(os.environ, {
+            "PUMPPILOT_PAPER_TAKER_PUBKEY": "",
+            "TURNKEY_SOLANA_PUBLIC_KEY": self.TURNKEY_PUBKEY,
+        }, clear=False):
+            self.assertIsNone(paper_taker_pubkey())
+
+    def test_returns_dedicated_paper_taker_when_distinct(self):
+        with patch.dict(os.environ, {
+            "PUMPPILOT_PAPER_TAKER_PUBKEY": self.PAPER_PUBKEY,
+            "TURNKEY_SOLANA_PUBLIC_KEY": self.TURNKEY_PUBKEY,
+        }, clear=False):
+            self.assertEqual(paper_taker_pubkey(), self.PAPER_PUBKEY)
+
+    def test_rejects_paper_taker_equal_to_turnkey_pubkey(self):
+        with patch.dict(os.environ, {
+            "PUMPPILOT_PAPER_TAKER_PUBKEY": self.TURNKEY_PUBKEY,
+            "TURNKEY_SOLANA_PUBLIC_KEY": self.TURNKEY_PUBKEY,
+        }, clear=False):
+            with self.assertRaisesRegex(
+                JupiterQuoteError, "paper_taker_must_differ_from_turnkey_pubkey"
+            ):
+                paper_taker_pubkey()
+
+    def test_rejects_malformed_paper_taker(self):
+        with patch.dict(os.environ, {
+            "PUMPPILOT_PAPER_TAKER_PUBKEY": "not-a-pubkey!!",
+            "TURNKEY_SOLANA_PUBLIC_KEY": self.TURNKEY_PUBKEY,
+        }, clear=False):
+            with self.assertRaisesRegex(JupiterQuoteError, "paper_taker_public_key_invalid"):
+                paper_taker_pubkey()
 
 
 if __name__ == "__main__":

@@ -49,5 +49,61 @@ class CollectorComposeBackpressureTests(unittest.TestCase):
         self.assertIn("COLLECTOR_RPC_MIN_INTERVAL_SECONDS: ${COLLECTOR_RPC_MIN_INTERVAL_SECONDS:-1.5}", block)
 
 
+class LiveSecurityHardeningComposeTests(unittest.TestCase):
+    """Audit §6 F3/F6/F8: separate HMAC secrets, PAPER-only taker, loopback API."""
+
+    def _blocks(self):
+        compose = COMPOSE.read_text(encoding="utf-8")
+        api_start = compose.index("  api:\n")
+        collector_start = compose.index("\n  collector:\n", api_start)
+        runtime_start = compose.index("\n  paper-runtime:\n", collector_start)
+        return (
+            compose,
+            compose[api_start:collector_start],
+            compose[collector_start:runtime_start],
+        )
+
+    def test_api_and_collector_use_dedicated_paper_taker_not_turnkey_pubkey(self):
+        _, api_block, collector_block = self._blocks()
+        for block in (api_block, collector_block):
+            with self.subTest(block=block[:20]):
+                self.assertIn(
+                    "PUMPPILOT_PAPER_TAKER_PUBKEY: ${PUMPPILOT_PAPER_TAKER_PUBKEY:-}",
+                    block,
+                )
+                self.assertNotIn(
+                    "PUMPPILOT_PAPER_TAKER_PUBKEY: ${TURNKEY_SOLANA_PUBLIC_KEY",
+                    block,
+                )
+
+    def test_api_declares_separate_devnet_and_live_hmac_secrets(self):
+        _, api_block, _ = self._blocks()
+        self.assertIn(
+            "PUMPPILOT_INTERNAL_DEVNET_SECRET: ${PUMPPILOT_INTERNAL_DEVNET_SECRET:-}",
+            api_block,
+        )
+        self.assertIn(
+            "PUMPPILOT_INTERNAL_LIVE_SECRET: ${PUMPPILOT_INTERNAL_LIVE_SECRET:-}",
+            api_block,
+        )
+
+    def test_api_host_port_mapping_is_loopback_only(self):
+        _, api_block, _ = self._blocks()
+        self.assertIn('"127.0.0.1:${PUMPPILOT_API_PORT:-8080}:8080"', api_block)
+
+    def test_env_example_documents_new_secrets_and_paper_taker(self):
+        root = Path(__file__).resolve().parents[2]
+        env = (root / "deployment" / ".env.example").read_text(encoding="utf-8")
+        for var in (
+            "PUMPPILOT_INTERNAL_DEVNET_SECRET=",
+            "PUMPPILOT_INTERNAL_LIVE_SECRET=",
+            "PUMPPILOT_PAPER_TAKER_PUBKEY=",
+            "PUMPPILOT_DEVNET_SMOKE_BROADCAST_APPROVED=false",
+        ):
+            with self.subTest(var=var):
+                self.assertIn(var, env)
+        self.assertNotIn("Optional external Neon connection string", env)
+
+
 if __name__ == "__main__":
     unittest.main()

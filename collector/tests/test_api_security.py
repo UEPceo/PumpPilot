@@ -1,6 +1,14 @@
+import time
+import types
 import unittest
 
-from collector.api import create_app
+from aiohttp import web
+
+from collector.api import (
+    INTERNAL_DEVNET_SECRET_KEY, INTERNAL_PAPER_SECRET_KEY, POOL_KEY,
+    api_bind_host, authenticate_internal_devnet, authenticate_internal_paper,
+    create_app,
+)
 from collector.auth import (
     ACCESS_TTL_SECONDS, contains_sensitive_key, has_scope,
     issue_access_token, validate_lab_event, verify_access_token,
@@ -131,6 +139,162 @@ class AuthTests(unittest.TestCase):
             verify_internal_request(
                 self.secret, "1000", "short", "GET", "/x", b"", "0" * 64, now=1000
             )
+
+
+class _FakeTransaction:
+    async def __aenter__(self):
+        return None
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _FakeConn:
+    def __init__(self):
+        self.nonces = set()
+
+    async def fetchval(self, _sql, nonce):
+        if nonce in self.nonces:
+            return None
+        self.nonces.add(nonce)
+        return nonce
+
+    async def execute(self, *_args):
+        return None
+
+    def transaction(self):
+        return _FakeTransaction()
+
+
+class _FakeAcquire:
+    def __init__(self, conn):
+        self._conn = conn
+
+    async def __aenter__(self):
+        return self._conn
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _FakePool:
+    def __init__(self):
+        self.conn = _FakeConn()
+
+    def acquire(self):
+        return _FakeAcquire(self.conn)
+
+
+class InternalSecretSeparationTests(unittest.IsolatedAsyncioTestCase):
+    """Audit §6 F3: PAPER, Devnet and LIVE HMAC secrets must be independent."""
+
+    def setUp(self):
+        self.jwt_secret = "j" * 48
+        self.paper_secret = "p" * 48
+        self.devnet_secret = "d" * 48
+        self.live_secret = "l" * 48
+
+    def _signed_request(self, signing_secret, path, app_secret, secret_key):
+        now = int(time.time())
+        timestamp = str(now)
+        nonce = "nonce-0123456789abcdef"
+        body = b'{"request":"test"}'
+        signature = internal_request_signature(
+            signing_secret, timestamp, nonce, "POST", path, body,
+        )
+        return types.SimpleNamespace(
+            app={secret_key: app_secret, POOL_KEY: _FakePool()},
+            headers={
+                "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce,
+                "X-PumpPilot-Signature": signature,
+            },
+            method="POST",
+            path=path,
+        ), body
+
+    def test_create_app_accepts_distinct_paper_devnet_and_live_secrets(self):
+        app = create_app(
+            object(), self.jwt_secret, self.paper_secret,
+            self.devnet_secret, self.live_secret,
+        )
+        self.assertEqual(app[INTERNAL_PAPER_SECRET_KEY], self.paper_secret)
+        self.assertEqual(app[INTERNAL_DEVNET_SECRET_KEY], self.devnet_secret)
+
+    def test_create_app_rejects_shared_secrets(self):
+        for devnet_secret, live_secret in (
+            (self.paper_secret, ""),
+            ("", self.paper_secret),
+            (self.devnet_secret, self.devnet_secret),
+        ):
+            with self.subTest(devnet_secret=bool(devnet_secret), live_secret=bool(live_secret)):
+                with self.assertRaisesRegex(ValueError, "must differ"):
+                    create_app(
+                        object(), self.jwt_secret, self.paper_secret,
+                        devnet_secret, live_secret,
+                    )
+
+    def test_create_app_rejects_short_devnet_or_live_secret(self):
+        with self.assertRaisesRegex(ValueError, "at least 32 bytes"):
+            create_app(object(), self.jwt_secret, self.paper_secret, "short")
+        with self.assertRaisesRegex(ValueError, "at least 32 bytes"):
+            create_app(object(), self.jwt_secret, self.paper_secret, "", "short")
+
+    def test_create_app_without_devnet_secret_keeps_paper_working(self):
+        app = create_app(object(), self.jwt_secret, self.paper_secret)
+        self.assertEqual(app[INTERNAL_DEVNET_SECRET_KEY], "")
+
+    async def test_devnet_auth_accepts_devnet_signed_request(self):
+        request, body = self._signed_request(
+            self.devnet_secret, "/internal/v1/devnet/pump/swap",
+            self.devnet_secret, INTERNAL_DEVNET_SECRET_KEY,
+        )
+        await authenticate_internal_devnet(request, body)
+
+    async def test_devnet_auth_rejects_paper_signed_request(self):
+        request, body = self._signed_request(
+            self.paper_secret, "/internal/v1/devnet/pump/swap",
+            self.devnet_secret, INTERNAL_DEVNET_SECRET_KEY,
+        )
+        with self.assertRaises(web.HTTPUnauthorized):
+            await authenticate_internal_devnet(request, body)
+
+    async def test_paper_auth_rejects_devnet_signed_request(self):
+        request, body = self._signed_request(
+            self.devnet_secret, "/internal/v1/paper/entry",
+            self.paper_secret, INTERNAL_PAPER_SECRET_KEY,
+        )
+        with self.assertRaises(web.HTTPUnauthorized):
+            await authenticate_internal_paper(request, body)
+
+    async def test_devnet_auth_disabled_without_devnet_secret(self):
+        request, body = self._signed_request(
+            self.devnet_secret, "/internal/v1/devnet/pump/swap",
+            "", INTERNAL_DEVNET_SECRET_KEY,
+        )
+        with self.assertRaises(web.HTTPServiceUnavailable):
+            await authenticate_internal_devnet(request, body)
+
+
+class ApiBindHostTests(unittest.TestCase):
+    """Audit §6 F8: a bare API run binds loopback by default."""
+
+    def test_defaults_to_loopback(self):
+        import os
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("COLLECTOR_API_HOST", None)
+            self.assertEqual(api_bind_host(), "127.0.0.1")
+
+    def test_explicit_host_is_honoured(self):
+        import os
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, {"COLLECTOR_API_HOST": "0.0.0.0"}):
+            self.assertEqual(api_bind_host(), "0.0.0.0")
+        with patch.dict(os.environ, {"COLLECTOR_API_HOST": "   "}):
+            self.assertEqual(api_bind_host(), "127.0.0.1")
 
 
 if __name__ == "__main__":
