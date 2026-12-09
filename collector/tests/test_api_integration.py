@@ -361,6 +361,90 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(result["provider_agreement"]["dual_provider_event_keys"], 1)
         self.assertIn(result["provider_agreement"]["status"], {"partial", "quorum"})
 
+    async def test_strategy_telemetry_exposes_paper_account_snapshot(self):
+        _, paired = await self.pair_device()
+        headers = {"Authorization": "Bearer " + paired["access_token"]}
+        now = datetime.now(timezone.utc)
+        account_id = await self.pool.fetchval(
+            """INSERT INTO paper_accounts(account_mode,label)
+               VALUES('research','telemetry-paper-account-test') RETURNING account_id"""
+        )
+        try:
+            async with self.pool.acquire() as conn:
+                decision_id = await conn.fetchval(
+                    """INSERT INTO paper_decisions
+                       (account_id,mint,action,score,research_mode,stages_passed,
+                        stages_total,reasons,evidence,engine_version,observed_at)
+                       VALUES($1,$2,'EnterPaperResearch',80,TRUE,5,5,'[]'::jsonb,
+                              '{}'::jsonb,'test',$3) RETURNING decision_id""",
+                    account_id, MINT, now,
+                )
+                for position_id, status, qty, cost_basis, realized, closed_at, side in (
+                    ("pos-open-test", "open", 100, 1.0, 0.5, None, "buy"),
+                    ("pos-closed-test", "closed", 0, 0, -0.2, now, "sell"),
+                ):
+                    await conn.execute(
+                        """INSERT INTO paper_positions
+                           (position_id,account_id,decision_id,mint,position_mode,status,
+                            remaining_token_quantity,remaining_cost_basis_sol,
+                            realized_net_pnl_sol,closed_at)
+                           VALUES($1,$2,$3,$4,'research',$5,$6,$7,$8,$9)""",
+                        position_id, account_id, decision_id, MINT, status,
+                        qty, cost_basis, realized, closed_at,
+                    )
+                    await conn.execute(
+                        """INSERT INTO paper_order_requests
+                           (idempotency_key,account_id,position_id,side,
+                            request_fingerprint,request_payload,status)
+                           VALUES($1,$2,$3,$4,'test-fingerprint','{}'::jsonb,'accepted')""",
+                        "order-" + position_id, account_id, position_id, side,
+                    )
+                    await conn.execute(
+                        """INSERT INTO paper_fills
+                           (idempotency_key,fill_index,position_id,side,filled_size_sol,
+                            token_quantity,effective_price,fee_sol,slippage_fraction,
+                            realized_net_pnl_sol,occurred_at)
+                           VALUES($1,0,$2,$3,1.0,100,0.01,0.001,0.0,$4,$5)""",
+                        "order-" + position_id, position_id, side, realized, now,
+                    )
+            response = await self.client.get("/v1/strategy/telemetry", headers=headers)
+            self.assertEqual(response.status, 200)
+            result = await response.json()
+            paper = result["paper_account"]
+            self.assertEqual(paper["account_id"], str(account_id))
+            self.assertEqual(paper["account_mode"], "research")
+            self.assertFalse(paper["paused"])
+            self.assertFalse(paper["entries_frozen"])
+            self.assertAlmostEqual(float(paper["starting_capital_sol"]), 10.0)
+            self.assertAlmostEqual(float(paper["realized_net_pnl_total_sol"]), 0.3)
+            self.assertAlmostEqual(float(paper["open_cost_basis_exposure_sol"]), 1.0)
+            # equity 10.3, reserve 30% = 3.09, available = 10.3 - 1.0 - 3.09.
+            self.assertAlmostEqual(float(paper["estimated_available_capital_sol"]), 6.21)
+            self.assertAlmostEqual(float(paper["daily_realized_pnl_24h_sol"]), -0.2)
+            self.assertEqual(paper["open_position_count"], 1)
+            self.assertEqual(paper["closed_position_count"], 1)
+            self.assertEqual(paper["fill_count"], 2)
+            self.assertFalse(paper["mark_to_market_available"])
+            self.assertEqual(paper["equity_basis"], "realized_only_no_mark_to_market")
+        finally:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    "DELETE FROM paper_fills WHERE position_id IN ($1,$2)",
+                    "pos-open-test", "pos-closed-test",
+                )
+                await conn.execute(
+                    "DELETE FROM paper_order_requests WHERE account_id=$1", account_id
+                )
+                await conn.execute(
+                    "DELETE FROM paper_positions WHERE account_id=$1", account_id
+                )
+                await conn.execute(
+                    "DELETE FROM paper_decisions WHERE account_id=$1", account_id
+                )
+                await conn.execute(
+                    "DELETE FROM paper_accounts WHERE account_id=$1", account_id
+                )
+
     async def test_market_flow_endpoint_is_scoped_and_excludes_incomplete_amounts(self):
         _, paired = await self.pair_device()
         headers = {"Authorization": "Bearer " + paired["access_token"]}
