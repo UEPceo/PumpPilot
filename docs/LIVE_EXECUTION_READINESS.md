@@ -46,6 +46,19 @@ The new signer primitive is intended only for controlled Devnet integration test
 
 Until these conditions are met, LIVE stays disabled. PAPER and read-only observation remain separate modes.
 
+## Calibration risk limits (2026-12-09)
+
+The LIVE calibration risk limits are implemented in
+`docs/LIVE_CALIBRATION_RISK.md`: $50-$100 capital, 60-day window,
+per-trade notional 10% of capital, max 1 open position, daily loss
+limit 10%, total loss limit 50% with an automatic halt latch that only
+an explicit operator re-arm clears, and a 20% cumulative realized-loss
+cap per learner bucket. Enforced twice — Rust gate
+(`engine/src/live_risk.rs`) and PostgreSQL state (`collector/live_risk.py`,
+migration 064). The halt latch is a risk-limit latch for one calibration
+account, not the global kill switch in step 9, and it does not arm LIVE:
+activation (initialize + arming) is a separate explicit user decision.
+
 ## Adaptive-learning boundary (verified 2026-12-03)
 
 The persistent adaptive learner is connected to the PAPER supervisor only. It restores and refreshes from closed, reconciled PAPER outcomes. The typed candidate observer may persist a decision using the restored learner, but it does not create a paper order, fill, or position. No LIVE execution outcome currently feeds a learner. See `docs/LIVE_E2E_ADAPTIVE_LEARNING_AUDIT.md` for the verified stage matrix and remaining acceptance sequence.
