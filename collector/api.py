@@ -31,7 +31,7 @@ from .provider_pair import configured_provider_ids, provider_pair_healthy
 from .sell_depth import intended_position_lamports, quote_sell_depth_ladder
 from .strategy_evidence import (
     apply_strategy_evidence, build_evidence_input, compute_strategy_evidence,
-    fetch_strategy_evidence_rows,
+    fetch_strategy_evidence_rows, missing_rust_completeness_fields,
 )
 
 REFRESH_TTL_DAYS = 30
@@ -3374,6 +3374,10 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     missing_components = sorted(
         name for name, status in component_statuses.items() if status != "available"
     )
+    # Field-level diagnostic for the Rust decoder: which typed fields would
+    # still fail its is_some()/type checks for this mint. Diagnostic only; it
+    # never changes the envelope, the digest, or any gate.
+    rust_completeness_gaps = missing_rust_completeness_fields(canonical_components)
 
     return web.json_response({
         "schema_version": 1,
@@ -3383,6 +3387,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         "evidence_digest": evidence_digest,
         "component_statuses": component_statuses,
         "missing_components": missing_components,
+        "missing_rust_completeness_fields": rust_completeness_gaps,
         "components": canonical_components,
         "entry_authorization_supported": False,
         "decision": "WATCH_ONLY_UNTIL_ALL_TYPED_COMPONENTS_AND_PROVENANCE_VALIDATE",
