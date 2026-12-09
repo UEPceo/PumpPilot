@@ -8,7 +8,7 @@ use pumppilot_engine::paper_execution::{
 use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
 use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, decode_collector_strategy_input_json, CollectorAdapterError};
 use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
-use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, assess_jupiter_round_trip_quote, assess_jupiter_round_trip_quote_model, jupiter_round_trip_cost_fraction, paper_exit_quote_model_eligible, paper_round_trip_cost_admits_entry};
+use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, assess_jupiter_round_trip_quote, assess_jupiter_round_trip_quote_model, assess_pumpswap_round_trip_quote_model, jupiter_round_trip_cost_fraction, paper_exit_quote_model_eligible, paper_round_trip_cost_admits_entry, PumpswapRoundTripQuote, MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS};
 use pumppilot_engine::indicator_intelligence::{analyze as analyze_indicators, IndicatorAlignment};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -415,26 +415,23 @@ fn process_local_validator_roundtrips(
     Ok(imported)
 }
 
-/// Maximum age of a collector PumpSwap quote for its pool/slot binding to
-/// count as fresh route identity. The collector refreshes a successful
-/// PumpSwap quote every PUMPSWAP_QUOTE_REFRESH_SECONDS (180 s default).
-const MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS: u64 = 180_000;
-
 /// Expected source tag of a collector PumpSwap quote. The collector derives
 /// the quote from pool, vault, mint and fee accounts read from two
 /// independent RPC providers and requires byte-identical state
 /// (`fetch_pumpswap_snapshot` / `fetch_dual_rpc_account_batch`).
 const PUMPSWAP_QUOTE_DUAL_RPC_SOURCE: &str = "pumpfun_pumpswap_dual_rpc";
 
-/// Entry economics are still assessed on the fresh Jupiter round-trip quote
-/// (`assess_jupiter_round_trip_quote_model`); the PumpSwap quote is carried
-/// for route identity only and never sizes the entry or its edge. A
-/// Jupiter-derived decision must not be replayed through the separate
-/// Pump/PumpSwap fixture (see `localnet_paper_worker::main`), so the binding
-/// stays `verified=false` until the entry path assesses the PumpSwap quote
-/// itself. Flipping this constant without that assessment would mislabel
-/// Jupiter-derived decisions as PumpSwap-verified.
-const PUMPSWAP_ROUTE_ECONOMICS_ASSESSED: bool = false;
+/// Entry economics are now assessed on the candidate's dual-RPC PumpSwap
+/// round-trip quote (`assess_pumpswap_round_trip_quote_model`, in
+/// `open_candidate_paper_position`), at the modeled fill size, before the
+/// route binding is persisted. The Jupiter quote stays in the entry path as
+/// an additional conservative gate and as the fresh quote for the 1,500 ms
+/// sell-quote rugpull gate, but it no longer decides the route verdict on
+/// its own. This constant is the compile-time kill-switch for the verdict:
+/// flipping it back to `false` re-closes `verified` without touching the
+/// assessment. The per-entry verdict additionally requires the assessment
+/// itself to have passed (see `verify_pumpswap_route_binding`).
+const PUMPSWAP_ROUTE_ECONOMICS_ASSESSED: bool = true;
 
 /// PumpSwap route binding for one candidate entry decision.
 /// `route_identity_verified` covers the pool route only: dual-RPC source,
@@ -468,6 +465,7 @@ fn pumpswap_route_binding_unverified(reason: &'static str) -> PumpswapRouteBindi
 fn verify_pumpswap_route_binding(
     pumpfun_pumpswap_quote: &str,
     now: u64,
+    economics_assessed_on_pumpswap_quote: bool,
 ) -> PumpswapRouteBinding {
     let quote = pumpfun_pumpswap_quote.trim();
     if quote.is_empty() || quote == "null" {
@@ -521,7 +519,12 @@ fn verify_pumpswap_route_binding(
     {
         return pumpswap_route_binding_unverified("pumpswap_fee_provenance_missing");
     }
-    let economics_assessed = PUMPSWAP_ROUTE_ECONOMICS_ASSESSED;
+    // `verified` is the worker-facing verdict. It requires both the route
+    // identity checks above and a per-entry PumpSwap economics assessment
+    // that actually passed (`assess_pumpswap_round_trip_quote_model` in the
+    // entry path). The kill-switch constant alone never verifies a binding.
+    let economics_assessed =
+        PUMPSWAP_ROUTE_ECONOMICS_ASSESSED && economics_assessed_on_pumpswap_quote;
     PumpswapRouteBinding {
         pool: pool.to_string(),
         slot,
@@ -533,7 +536,7 @@ fn verify_pumpswap_route_binding(
         reason: if economics_assessed {
             "verified"
         } else {
-            "entry_economics_assessed_on_jupiter_quote"
+            "entry_economics_not_verified_on_pumpswap_quote"
         },
     }
 }
@@ -564,6 +567,53 @@ fn pumpswap_route_binding_json(binding: &PumpswapRouteBinding) -> String {
         binding.quote_input_raw,
         source,
     )
+}
+
+/// Parse the candidate's dual-RPC PumpSwap round-trip quote payload into the
+/// typed economics-model input. Returns None when any field the assessment
+/// needs is missing or malformed; the entry path treats that as no entry.
+/// Accepts bare JSON numbers and quoted numeric strings: the API emits
+/// native numbers, but a quoted form must not silently change the value.
+fn parse_pumpswap_round_trip_quote(
+    pumpfun_pumpswap_quote: &str,
+    now: u64,
+) -> Option<PumpswapRoundTripQuote> {
+    let quote = json_raw_value(pumpfun_pumpswap_quote, "quote")?;
+    let observed_at_ms = json_field(pumpfun_pumpswap_quote, "observed_at_ms")
+        .and_then(|value| value.parse::<u64>().ok())?;
+    let field_u64 = |key: &str| json_field(quote, key).and_then(|value| value.parse::<u64>().ok());
+    let field_i64 = |key: &str| json_field(quote, key).and_then(|value| value.parse::<i64>().ok());
+    let field_u64_opt = |key: &str| match json_field(quote, key) {
+        Some("null") | None => None,
+        Some(value) => value.parse::<u64>().ok(),
+    };
+    let costs_complete = match json_field(quote, "costs_complete") {
+        Some("true") => true,
+        Some("false") => false,
+        _ => return None,
+    };
+    Some(PumpswapRoundTripQuote {
+        quote_input_raw: field_u64("quote_input_raw")?,
+        buy_base_gross_raw: field_u64("buy_base_gross_raw")?,
+        buy_transfer_fee_raw: field_u64("buy_transfer_fee_raw")?,
+        base_received_raw: field_u64("base_received_raw")?,
+        sell_transfer_fee_raw: field_u64("sell_transfer_fee_raw")?,
+        base_delivered_to_pool_raw: field_u64("base_delivered_to_pool_raw")?,
+        sell_quote_gross_raw: field_u64("sell_quote_gross_raw")?,
+        buy_protocol_fee_raw: field_u64("buy_protocol_fee_raw")?,
+        buy_lp_fee_raw: field_u64("buy_lp_fee_raw")?,
+        buy_creator_fee_raw: field_u64("buy_creator_fee_raw")?,
+        sell_protocol_fee_raw: field_u64("sell_protocol_fee_raw")?,
+        sell_lp_fee_raw: field_u64("sell_lp_fee_raw")?,
+        sell_creator_fee_raw: field_u64("sell_creator_fee_raw")?,
+        sell_quote_net_raw: field_u64("sell_quote_net_raw")?,
+        trading_net_pnl_raw: field_i64("trading_net_pnl_raw")?,
+        trading_net_return_bps: field_i64("trading_net_return_bps")?,
+        buy_network_fee_raw: field_u64_opt("buy_network_fee_raw"),
+        sell_network_fee_raw: field_u64_opt("sell_network_fee_raw"),
+        costs_complete,
+        quote_age_ms: now.saturating_sub(observed_at_ms),
+    })
 }
 
 fn open_candidate_paper_position(
@@ -714,6 +764,56 @@ fn open_candidate_paper_position(
     let actual_stressed_net_return_pct = assessment.route_return_pct
         - (buy_fees + sell_fees) as f64 / (filled_size_sol * 1_000_000_000.0) * 100.0
         - 1.0;
+    // PumpSwap-authoritative entry economics. The candidate's dual-RPC
+    // PumpSwap quote is the venue the localnet worker executes, so its
+    // round-trip cost at the modeled fill size — sizing, edge, route cost
+    // and sell depth (the sell leg re-sells the whole received balance into
+    // the same pool) — decides whether this entry may carry a verified route
+    // binding. The Jupiter gates above stay in place as an additional
+    // conservative check, and the 1,500 ms sell-quote rugpull gate still
+    // measures the fresh Jupiter quote; neither decides the route verdict.
+    // A missing, malformed or ineligible PumpSwap quote is no entry.
+    let Some(pumpswap_quote) = parse_pumpswap_round_trip_quote(pumpfun_pumpswap_quote, now_ms())
+    else {
+        return Ok(None);
+    };
+    let Ok(pumpswap_assessment) = assess_pumpswap_round_trip_quote_model(
+        &pumpswap_quote,
+        filled_size_sol * 1_000_000_000.0,
+        build.input.execution.expected_gross_edge_fraction,
+        build.input.execution.minimum_net_edge_fraction,
+    ) else {
+        return Ok(None);
+    };
+    if !pumpswap_assessment.paper_model_eligible {
+        return Ok(None);
+    }
+    let pumpswap_cost = pumpswap_assessment
+        .round_trip_cost_fraction
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "null".into());
+    let pumpswap_stressed = pumpswap_assessment
+        .stressed_net_return_pct
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "null".into());
+    let pumpswap_reasons = pumpswap_assessment
+        .reasons
+        .iter()
+        .map(|reason| format!("\"{}\"", reason))
+        .collect::<Vec<_>>()
+        .join(",");
+    let pumpswap_assessment_json = format!(
+        "{{\"status\":\"assessed\",\"venue\":\"pumpswap\",\"quote_input_raw\":{},\"sell_quote_net_raw\":{},\"quote_age_ms\":{},\"costs_complete\":{},\"route_return_pct\":{},\"round_trip_cost_fraction\":{},\"model_stressed_net_return_pct\":{},\"quote_model_eligible\":{},\"model_only\":true,\"live_execution_authorized\":false,\"reasons\":[{}]}}",
+        pumpswap_quote.quote_input_raw,
+        pumpswap_quote.sell_quote_net_raw,
+        pumpswap_quote.quote_age_ms,
+        pumpswap_quote.costs_complete,
+        pumpswap_assessment.route_return_pct,
+        pumpswap_cost,
+        pumpswap_stressed,
+        pumpswap_assessment.paper_model_eligible,
+        pumpswap_reasons,
+    );
     let request = PaperOpenRequest {
         idempotency_key: idempotency_key.clone(),
         mint: mint.to_string(),
@@ -727,16 +827,21 @@ fn open_candidate_paper_position(
     };
     // Bind the persisted decision to the PumpSwap route the localnet worker
     // would execute. Route identity comes from the candidate's dual-RPC
-    // PumpSwap quote; `verified` stays false while entry economics are
-    // assessed on the Jupiter quote (see PUMPSWAP_ROUTE_ECONOMICS_ASSESSED).
-    let route_binding = verify_pumpswap_route_binding(pumpfun_pumpswap_quote, now_ms());
+    // PumpSwap quote; `verified` is true only because the entry economics
+    // were assessed on that same PumpSwap quote above (see
+    // PUMPSWAP_ROUTE_ECONOMICS_ASSESSED).
+    let route_binding = verify_pumpswap_route_binding(
+        pumpfun_pumpswap_quote,
+        now_ms(),
+        pumpswap_assessment.paper_model_eligible,
+    );
     let route_binding_json = pumpswap_route_binding_json(&route_binding);
     let evidence = format!(
-        "{{\"source\":\"conservative_jupiter_quote_paper_model\",\"candidate_observation_id\":\"{}\",\"quote_id\":{},\"quote_age_ms\":{},\"quote_size_lamports\":{},\"buy_output_raw\":{},\"sell_output_lamports\":{},\"network_fees_complete\":true,\"transfer_fee_complete\":true,\"quote_only\":true,\"indicative_only\":true,\"transaction_built\":false,\"simulated\":false,\"execution_ready\":false,\"model_only\":true,\"live_execution_authorized\":false,\"slippage_reserve_bps_per_leg\":50,\"round_trip_cost_fraction\":{},\"stressed_net_return_pct\":{},\"execution_route\":{},\"strategy_route\":{}}}",
+        "{{\"source\":\"conservative_dual_quote_paper_model\",\"candidate_observation_id\":\"{}\",\"quote_id\":{},\"quote_age_ms\":{},\"quote_size_lamports\":{},\"buy_output_raw\":{},\"sell_output_lamports\":{},\"network_fees_complete\":true,\"transfer_fee_complete\":true,\"quote_only\":true,\"indicative_only\":true,\"transaction_built\":false,\"simulated\":false,\"execution_ready\":false,\"model_only\":true,\"live_execution_authorized\":false,\"slippage_reserve_bps_per_leg\":50,\"round_trip_cost_fraction\":{},\"stressed_net_return_pct\":{},\"pumpswap_round_trip_quote_assessment\":{},\"execution_route\":{},\"strategy_route\":{}}}",
         candidate_observation_id, quote.quote_id, quote.age_ms, quote.quote_size_lamports,
         quote.buy_output_raw, quote.sell_output_lamports,
         round_trip_cost_fraction, actual_stressed_net_return_pct,
-        &route_binding_json, &route_binding_json,
+        &pumpswap_assessment_json, &route_binding_json, &route_binding_json,
     );
     match book.open_adaptive_persisted(
         runtime, &build.input, SetupKey { regime, setup }, client, account_id,
@@ -1614,22 +1719,30 @@ mod tests {
         assert!(contexts.is_empty());
     }
 
+    fn pumpswap_quote_payload() -> &'static str {
+        // Same round-trip numbers as the `PumpswapRoundTripQuote` model
+        // fixture in `paper_snapshot`: 0.1 SOL in, 99,470,150 lamports back.
+        r#"{"quote_input_raw":100000000,"buy_base_gross_raw":1000000000,"buy_transfer_fee_raw":0,"base_received_raw":1000000000,"sell_transfer_fee_raw":0,"base_delivered_to_pool_raw":1000000000,"sell_quote_gross_raw":99500000,"buy_protocol_fee_raw":20000,"buy_lp_fee_raw":5000,"buy_creator_fee_raw":5000,"sell_protocol_fee_raw":19900,"sell_lp_fee_raw":4975,"sell_creator_fee_raw":4975,"sell_quote_net_raw":99470150,"trading_net_pnl_raw":-529850,"trading_net_return_bps":-53,"buy_network_fee_raw":5000,"sell_network_fee_raw":5000,"costs_complete":false}"#
+    }
+
     fn pumpswap_quote_fixture(observed_at_ms: u64) -> String {
         format!(
-            r#"{{"source":"pumpfun_pumpswap_dual_rpc","pool_address":"11111111111111111111111111111111","slot":479194120,"quote_input_raw":100000000,"quote":{{"quote_input_raw":100000000,"sell_quote_net_raw":99000000}},"fee_provenance":{{"pool_digest":"abc"}},"observed_at_ms":{}}}"#,
+            r#"{{"source":"pumpfun_pumpswap_dual_rpc","pool_address":"11111111111111111111111111111111","slot":479194120,"quote_input_raw":100000000,"quote":{},"fee_provenance":{{"pool_digest":"abc"}},"observed_at_ms":{}}}"#,
+            pumpswap_quote_payload(),
             observed_at_ms
         )
     }
 
     #[test]
-    fn pumpswap_route_binding_verifies_identity_but_not_entry_for_fresh_dual_rpc_quote() {
+    fn pumpswap_route_binding_stays_unverified_without_pumpswap_economics_assessment() {
         let now = 1_766_000_000_000u64;
-        let binding = verify_pumpswap_route_binding(&pumpswap_quote_fixture(now - 60_000), now);
+        let binding =
+            verify_pumpswap_route_binding(&pumpswap_quote_fixture(now - 60_000), now, false);
         assert!(binding.route_identity_verified);
-        // Entry economics are assessed on the Jupiter quote, not on this
-        // PumpSwap quote, so the worker-facing verdict stays unverified.
+        // Route identity alone never verifies the binding: the entry path
+        // must have assessed the economics on this PumpSwap quote.
         assert!(!binding.verified);
-        assert_eq!(binding.reason, "entry_economics_assessed_on_jupiter_quote");
+        assert_eq!(binding.reason, "entry_economics_not_verified_on_pumpswap_quote");
         assert_eq!(binding.pool, "11111111111111111111111111111111");
         assert_eq!(binding.slot, 479_194_120);
         assert_eq!(binding.observed_at_ms, now - 60_000);
@@ -1637,28 +1750,41 @@ mod tests {
     }
 
     #[test]
+    fn pumpswap_route_binding_verifies_entry_when_pumpswap_economics_assessed() {
+        let now = 1_766_000_000_000u64;
+        let binding =
+            verify_pumpswap_route_binding(&pumpswap_quote_fixture(now - 60_000), now, true);
+        assert!(binding.route_identity_verified);
+        assert!(binding.verified);
+        assert_eq!(binding.reason, "verified");
+        let json = pumpswap_route_binding_json(&binding);
+        assert!(json.contains("\"verified\":true"));
+        assert!(!json.contains("\"verified\":false"));
+    }
+
+    #[test]
     fn pumpswap_route_binding_rejects_missing_stale_and_wrong_source_quotes() {
         let now = 1_766_000_000_000u64;
         assert_eq!(
-            verify_pumpswap_route_binding("null", now).reason,
+            verify_pumpswap_route_binding("null", now, true).reason,
             "pumpswap_quote_missing"
         );
         let wrong_source = pumpswap_quote_fixture(now - 60_000)
             .replace("pumpfun_pumpswap_dual_rpc", "single_rpc");
         assert_eq!(
-            verify_pumpswap_route_binding(&wrong_source, now).reason,
+            verify_pumpswap_route_binding(&wrong_source, now, true).reason,
             "pumpswap_quote_source_unverified"
         );
         assert_eq!(
-            verify_pumpswap_route_binding(&pumpswap_quote_fixture(now - 180_001), now).reason,
+            verify_pumpswap_route_binding(&pumpswap_quote_fixture(now - 180_001), now, true).reason,
             "pumpswap_quote_stale"
         );
         assert_eq!(
-            verify_pumpswap_route_binding(&pumpswap_quote_fixture(now + 1_000), now).reason,
+            verify_pumpswap_route_binding(&pumpswap_quote_fixture(now + 1_000), now, true).reason,
             "pumpswap_quote_observed_at_future"
         );
         // Exactly one refresh cycle old is still fresh route identity.
-        assert!(verify_pumpswap_route_binding(&pumpswap_quote_fixture(now - 180_000), now)
+        assert!(verify_pumpswap_route_binding(&pumpswap_quote_fixture(now - 180_000), now, true)
             .route_identity_verified);
     }
 
@@ -1668,32 +1794,32 @@ mod tests {
         let bad_pool = pumpswap_quote_fixture(now - 60_000)
             .replace("11111111111111111111111111111111", "not-a-pool!");
         assert_eq!(
-            verify_pumpswap_route_binding(&bad_pool, now).reason,
+            verify_pumpswap_route_binding(&bad_pool, now, true).reason,
             "pumpswap_pool_address_invalid"
         );
         let no_payload = pumpswap_quote_fixture(now - 60_000)
-            .replace(r#","quote":{"quote_input_raw":100000000,"sell_quote_net_raw":99000000}"#, "");
+            .replace(&format!(",\"quote\":{}", pumpswap_quote_payload()), "");
         assert_eq!(
-            verify_pumpswap_route_binding(&no_payload, now).reason,
+            verify_pumpswap_route_binding(&no_payload, now, true).reason,
             "pumpswap_quote_payload_missing"
         );
         let no_provenance = pumpswap_quote_fixture(now - 60_000)
             .replace(r#","fee_provenance":{"pool_digest":"abc"}"#, "");
         assert_eq!(
-            verify_pumpswap_route_binding(&no_provenance, now).reason,
+            verify_pumpswap_route_binding(&no_provenance, now, true).reason,
             "pumpswap_fee_provenance_missing"
         );
     }
 
     #[test]
-    fn pumpswap_route_binding_json_never_satisfies_worker_verified_predicate() {
+    fn pumpswap_route_binding_json_only_satisfies_worker_predicate_when_economics_assessed() {
         let now = 1_766_000_000_000u64;
-        let binding = verify_pumpswap_route_binding(&pumpswap_quote_fixture(now - 60_000), now);
-        let json = pumpswap_route_binding_json(&binding);
+        let unverified =
+            verify_pumpswap_route_binding(&pumpswap_quote_fixture(now - 60_000), now, false);
+        let json = pumpswap_route_binding_json(&unverified);
         assert!(json.contains("\"venue\":\"pumpswap\""));
-        // The worker enqueues only verified='true'; this binding is
-        // deliberately fail-closed until the entry path assesses the
-        // PumpSwap quote itself.
+        // The worker enqueues only verified='true'; a binding whose
+        // economics were not assessed on the PumpSwap quote stays fail-closed.
         assert!(json.contains("\"verified\":false"));
         assert!(!json.contains("\"verified\":true"));
         assert!(json.contains("\"route_identity_verified\":true"));
@@ -1706,6 +1832,57 @@ mod tests {
         );
         assert!(entry_evidence.contains("\"execution_route\":{\"venue\":\"pumpswap\""));
         assert!(entry_evidence.contains("\"strategy_route\":{\"venue\":\"pumpswap\""));
+        // The same identity with a passed PumpSwap economics assessment is
+        // the only binding the worker may enqueue.
+        let verified =
+            verify_pumpswap_route_binding(&pumpswap_quote_fixture(now - 60_000), now, true);
+        let verified_json = pumpswap_route_binding_json(&verified);
+        assert!(verified_json.contains("\"verified\":true"));
+        assert!(!verified_json.contains("\"verified\":false"));
+    }
+
+    #[test]
+    fn pumpswap_quote_parser_reads_full_round_trip_payload() {
+        let now = 1_766_000_000_000u64;
+        let quote =
+            parse_pumpswap_round_trip_quote(&pumpswap_quote_fixture(now - 60_000), now).unwrap();
+        assert_eq!(quote.quote_input_raw, 100_000_000);
+        assert_eq!(quote.buy_base_gross_raw, 1_000_000_000);
+        assert_eq!(quote.base_received_raw, 1_000_000_000);
+        assert_eq!(quote.sell_quote_gross_raw, 99_500_000);
+        assert_eq!(quote.sell_quote_net_raw, 99_470_150);
+        assert_eq!(quote.trading_net_pnl_raw, -529_850);
+        assert_eq!(quote.trading_net_return_bps, -53);
+        assert_eq!(quote.buy_network_fee_raw, Some(5_000));
+        assert_eq!(quote.sell_network_fee_raw, Some(5_000));
+        assert!(!quote.costs_complete);
+        assert_eq!(quote.quote_age_ms, 60_000);
+        // The parsed payload must pass the economics model at the quoted size.
+        let assessment = assess_pumpswap_round_trip_quote_model(
+            &quote,
+            100_000_000.0,
+            Some(0.08),
+            Some(0.01),
+        )
+        .unwrap();
+        assert!(assessment.paper_model_eligible);
+    }
+
+    #[test]
+    fn pumpswap_quote_parser_rejects_incomplete_payloads_and_accepts_quoted_numbers() {
+        let now = 1_766_000_000_000u64;
+        let missing_field = pumpswap_quote_fixture(now - 60_000)
+            .replace(",\"sell_quote_net_raw\":99470150", "");
+        assert!(parse_pumpswap_round_trip_quote(&missing_field, now).is_none());
+        let missing_costs_flag = pumpswap_quote_fixture(now - 60_000)
+            .replace(",\"costs_complete\":false", "");
+        assert!(parse_pumpswap_round_trip_quote(&missing_costs_flag, now).is_none());
+        let quoted = pumpswap_quote_fixture(now - 60_000)
+            .replace("\"sell_quote_net_raw\":99470150", "\"sell_quote_net_raw\":\"99470150\"")
+            .replace("\"trading_net_pnl_raw\":-529850", "\"trading_net_pnl_raw\":\"-529850\"");
+        let quote = parse_pumpswap_round_trip_quote(&quoted, now).unwrap();
+        assert_eq!(quote.sell_quote_net_raw, 99_470_150);
+        assert_eq!(quote.trading_net_pnl_raw, -529_850);
     }
 }
 

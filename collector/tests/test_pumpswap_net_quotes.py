@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import json
 import unittest
-from dataclasses import replace
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 
 from solders.pubkey import Pubkey
@@ -135,6 +136,41 @@ class PumpSwapNetQuoteTests(unittest.TestCase):
                          quote.trading_net_pnl_raw - 14_000)
         self.assertEqual(quote.rent_deposit_raw, 2_000_000)
         self.assertEqual(quote.cash_required_extra_raw, 2_014_000)
+
+    def test_round_trip_payload_carries_every_field_the_paper_daemon_parses(self):
+        """Contract with engine/src/bin/paper_runtime_daemon.rs
+        (parse_pumpswap_round_trip_quote): the daemon sizes entries on this
+        payload, so a renamed or dropped field must fail here, not in the
+        entry path where it silently becomes no-entry."""
+        quote = quote_pumpswap_round_trip(
+            self._snapshot(), 1_000_000,
+            buy_network_fee_raw=5_000, sell_network_fee_raw=5_000,
+        )
+        # persist_pumpswap_quote stores json.dumps(asdict(quote), ...).
+        payload = json.loads(json.dumps(asdict(quote), default=str))
+        required_ints = (
+            "quote_input_raw", "buy_base_gross_raw", "buy_transfer_fee_raw",
+            "base_received_raw", "sell_transfer_fee_raw",
+            "base_delivered_to_pool_raw", "sell_quote_gross_raw",
+            "buy_protocol_fee_raw", "buy_lp_fee_raw", "buy_creator_fee_raw",
+            "sell_protocol_fee_raw", "sell_lp_fee_raw", "sell_creator_fee_raw",
+            "sell_quote_net_raw", "trading_net_pnl_raw",
+            "trading_net_return_bps", "buy_network_fee_raw",
+            "sell_network_fee_raw",
+        )
+        for key in required_ints:
+            self.assertIsInstance(payload[key], int, key)
+        self.assertIsInstance(payload["costs_complete"], bool)
+        # The daemon cross-checks the collector's own arithmetic.
+        self.assertEqual(
+            payload["sell_quote_net_raw"] - payload["quote_input_raw"],
+            payload["trading_net_pnl_raw"],
+        )
+        self.assertEqual(
+            payload["sell_quote_gross_raw"] - payload["sell_quote_net_raw"],
+            payload["sell_protocol_fee_raw"] + payload["sell_lp_fee_raw"]
+            + payload["sell_creator_fee_raw"],
+        )
 
     def test_rejects_zero_reserves_and_invalid_costs(self):
         snapshot = self._snapshot()

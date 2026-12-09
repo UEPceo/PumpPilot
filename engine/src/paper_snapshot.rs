@@ -512,6 +512,13 @@ pub fn assess_jupiter_round_trip_quote(
 /// its own price impact, so this reserve is not a second impact charge.
 pub const PAPER_QUOTE_SLIPPAGE_RESERVE_BPS_PER_LEG: u16 = 50;
 
+/// A collector PumpSwap quote is a poller snapshot, refreshed at most once
+/// per PumpSwap quote cycle (180 s default), not a fresh decision-boundary
+/// quote. Route identity and the PumpSwap economics model both accept it up
+/// to one full refresh cycle old; the 1,500 ms sell-quote rugpull gate still
+/// measures the fresh Jupiter decision-boundary quote.
+pub const MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS: u64 = 180_000;
+
 /// All-in round-trip cost ceiling used by strategy entry. Tighter than the
 /// allocator's [`crate::portfolio_allocator::MAX_FEE_DRAG`] gross-PnL ceiling,
 /// and both must hold before a measured quote can authorize a PAPER model fill.
@@ -676,6 +683,217 @@ pub fn assess_jupiter_round_trip_quote_model(
         reasons.push("conservative_quote_paper_model_gate_closed");
     }
     Ok(JupiterPaperQuoteModelAssessment {
+        route_return_pct,
+        round_trip_cost_fraction,
+        stressed_net_return_pct,
+        slippage_reserve_bps_per_leg: PAPER_QUOTE_SLIPPAGE_RESERVE_BPS_PER_LEG,
+        paper_model_eligible,
+        reasons,
+    })
+}
+
+/// Fee-aware PumpSwap round-trip quote, as persisted by the collector
+/// (`collector/pumpswap_quotes.py: quote_pumpswap_round_trip`) and carried in
+/// `pumpfun_pumpswap_quote.quote`. The buy leg is an exact-input
+/// constant-product quote and the sell leg re-sells the whole received base
+/// balance back into the same pool at post-buy reserves, so the sell leg
+/// measures depth at the quoted size instead of assuming it. Amounts are raw
+/// lamports / raw base units. Only the base network fees are observed;
+/// priority fees, Jito tips and rent deposits are not measured by the
+/// collector quote and are covered only by the slippage reserve.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PumpswapRoundTripQuote {
+    pub quote_input_raw: u64,
+    pub buy_base_gross_raw: u64,
+    pub buy_transfer_fee_raw: u64,
+    pub base_received_raw: u64,
+    pub sell_transfer_fee_raw: u64,
+    pub base_delivered_to_pool_raw: u64,
+    pub sell_quote_gross_raw: u64,
+    pub buy_protocol_fee_raw: u64,
+    pub buy_lp_fee_raw: u64,
+    pub buy_creator_fee_raw: u64,
+    pub sell_protocol_fee_raw: u64,
+    pub sell_lp_fee_raw: u64,
+    pub sell_creator_fee_raw: u64,
+    pub sell_quote_net_raw: u64,
+    pub trading_net_pnl_raw: i64,
+    pub trading_net_return_bps: i64,
+    pub buy_network_fee_raw: Option<u64>,
+    pub sell_network_fee_raw: Option<u64>,
+    pub costs_complete: bool,
+    pub quote_age_ms: u64,
+}
+
+/// Conservative PAPER-only model for a dual-RPC PumpSwap round-trip quote.
+/// Mirrors `assess_jupiter_round_trip_quote_model`: the measured round-trip
+/// cost is a cost, never a profit, and eligibility needs an expected gross
+/// edge that clears it plus the minimum-net-edge buffer. This is a
+/// deterministic stress model, not an RPC transaction simulation or LIVE permission.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PumpswapPaperQuoteModelAssessment {
+    pub route_return_pct: f64,
+    /// Route loss, known network fees and the two-leg slippage reserve, as a
+    /// fraction of the modeled notional. A positive instantaneous route
+    /// return is not credited as negative cost.
+    pub round_trip_cost_fraction: Option<f64>,
+    /// Observational quote return after known fees and the slippage reserve.
+    /// A realistic round trip is negative here. Eligibility does not require it to be positive.
+    pub stressed_net_return_pct: Option<f64>,
+    pub slippage_reserve_bps_per_leg: u16,
+    pub paper_model_eligible: bool,
+    pub reasons: Vec<&'static str>,
+}
+
+/// Measured all-in cost of one PumpSwap round trip, as a fraction of
+/// `notional_lamports`. Fixed network fees are normalized by the notional
+/// actually modeled, so a smaller fill is a larger cost fraction. The route
+/// loss measured at the quote size is a conservative bound only for a fill
+/// no larger than the quote input, so a larger modeled notional is
+/// unmeasured and returns None. Returns None when the quote cannot be measured.
+pub fn pumpswap_round_trip_cost_fraction(
+    quote: &PumpswapRoundTripQuote,
+    notional_lamports: f64,
+) -> Option<f64> {
+    if !notional_lamports.is_finite() || notional_lamports <= 0.0
+        || notional_lamports > quote.quote_input_raw as f64
+        || quote.quote_input_raw == 0
+        || quote.sell_quote_net_raw == 0
+    {
+        return None;
+    }
+    let network_fees = [quote.buy_network_fee_raw, quote.sell_network_fee_raw];
+    if network_fees.iter().any(Option::is_none) {
+        return None;
+    }
+    let fee_lamports: u128 = network_fees.iter().map(|value| value.unwrap() as u128).sum();
+    let fee_fraction = fee_lamports as f64 / notional_lamports;
+    // Do not credit an instantaneous route gain. A real round trip is a cost.
+    let route_loss_fraction =
+        (1.0 - quote.sell_quote_net_raw as f64 / quote.quote_input_raw as f64).max(0.0);
+    let slippage_fraction = (PAPER_QUOTE_SLIPPAGE_RESERVE_BPS_PER_LEG as f64) * 2.0 / 10_000.0;
+    let cost = route_loss_fraction + fee_fraction + slippage_fraction;
+    if cost.is_finite() && cost >= 0.0 {
+        Some(cost)
+    } else {
+        None
+    }
+}
+
+/// Missing quote, stale quote, unreconciled collector arithmetic, unmeasured
+/// cost, cost above the existing ceilings, or non-positive expected net edge
+/// all return false.
+pub fn pumpswap_round_trip_quote_model_eligible(
+    quote: Option<&PumpswapRoundTripQuote>,
+    modeled_notional_lamports: f64,
+    expected_gross_edge_fraction: Option<f64>,
+    minimum_net_edge_fraction: Option<f64>,
+) -> bool {
+    quote
+        .and_then(|quote| {
+            assess_pumpswap_round_trip_quote_model(
+                quote,
+                modeled_notional_lamports,
+                expected_gross_edge_fraction,
+                minimum_net_edge_fraction,
+            )
+            .ok()
+        })
+        .is_some_and(|model| model.paper_model_eligible)
+}
+
+pub fn assess_pumpswap_round_trip_quote_model(
+    quote: &PumpswapRoundTripQuote,
+    modeled_notional_lamports: f64,
+    expected_gross_edge_fraction: Option<f64>,
+    minimum_net_edge_fraction: Option<f64>,
+) -> Result<PumpswapPaperQuoteModelAssessment, String> {
+    // Structural integrity: the collector's own arithmetic must reconcile,
+    // otherwise the payload is malformed or tampered with and no entry may
+    // be sized on it.
+    let buy_fee_total: u128 = quote.buy_protocol_fee_raw as u128
+        + quote.buy_lp_fee_raw as u128
+        + quote.buy_creator_fee_raw as u128;
+    let sell_fee_total: u128 = quote.sell_protocol_fee_raw as u128
+        + quote.sell_lp_fee_raw as u128
+        + quote.sell_creator_fee_raw as u128;
+    if quote.quote_input_raw == 0
+        || quote.buy_base_gross_raw == 0
+        || quote.base_received_raw == 0
+        || quote.base_received_raw > quote.buy_base_gross_raw
+        || quote.buy_base_gross_raw - quote.base_received_raw != quote.buy_transfer_fee_raw
+        || quote.base_delivered_to_pool_raw == 0
+        || quote.base_delivered_to_pool_raw > quote.base_received_raw
+        || quote.base_received_raw - quote.base_delivered_to_pool_raw
+            != quote.sell_transfer_fee_raw
+        || quote.sell_quote_gross_raw == 0
+        || quote.sell_quote_net_raw == 0
+        || quote.sell_quote_net_raw > quote.sell_quote_gross_raw
+        || quote.sell_quote_gross_raw as u128 - quote.sell_quote_net_raw as u128
+            != sell_fee_total
+        || buy_fee_total >= quote.quote_input_raw as u128
+        || quote.trading_net_pnl_raw
+            != quote.sell_quote_net_raw as i64 - quote.quote_input_raw as i64
+        || (quote.trading_net_return_bps
+            - (quote.trading_net_pnl_raw * 10_000) / quote.quote_input_raw as i64)
+            .abs()
+            > 1
+    {
+        return Err("invalid_pumpswap_round_trip_quote".into());
+    }
+    let route_return_pct =
+        (quote.sell_quote_net_raw as f64 / quote.quote_input_raw as f64 - 1.0) * 100.0;
+    if !route_return_pct.is_finite() {
+        return Err("invalid_pumpswap_round_trip_return".into());
+    }
+    let network_fees_complete =
+        quote.buy_network_fee_raw.is_some() && quote.sell_network_fee_raw.is_some();
+    let mut reasons = Vec::new();
+    if quote.quote_age_ms > MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS {
+        reasons.push("quote_stale");
+    }
+    if !network_fees_complete {
+        reasons.push("network_fees_incomplete");
+    }
+    // Priority fees, Jito tips and rent deposits are not observed by the
+    // collector PumpSwap quote (`costs_complete` is false in the normal
+    // case). They are covered only by the per-leg slippage reserve below,
+    // never credited as zero cost and never assumed away.
+    let stressed_net_return_pct = if network_fees_complete {
+        let fee_lamports: u128 = quote.buy_network_fee_raw.unwrap() as u128
+            + quote.sell_network_fee_raw.unwrap() as u128;
+        let fee_drag = fee_lamports as f64 / quote.quote_input_raw as f64 * 100.0;
+        Some(route_return_pct - fee_drag - 1.0)
+    } else {
+        None
+    };
+    let round_trip_cost_fraction =
+        pumpswap_round_trip_cost_fraction(quote, modeled_notional_lamports);
+    match (
+        round_trip_cost_fraction,
+        expected_gross_edge_fraction,
+        minimum_net_edge_fraction,
+    ) {
+        (Some(cost), _, _) if !paper_round_trip_cost_is_admissible(cost) => {
+            reasons.push("round_trip_cost_exceeds_limit");
+        }
+        (None, _, _) => {
+            reasons.push("round_trip_cost_unmeasured");
+        }
+        (Some(_), None, _) | (Some(_), _, None) => {
+            reasons.push("expected_net_edge_missing");
+        }
+        (Some(cost), Some(gross), Some(buffer)) => {
+            if !crate::cost_model::net_edge_clears(gross, cost, buffer) {
+                reasons.push("expected_net_edge_not_positive");
+            }
+        }
+    }
+    let paper_model_eligible = reasons.is_empty();
+    if !paper_model_eligible {
+        reasons.push("conservative_quote_paper_model_gate_closed");
+    }
+    Ok(PumpswapPaperQuoteModelAssessment {
         route_return_pct,
         round_trip_cost_fraction,
         stressed_net_return_pct,
@@ -1406,7 +1624,10 @@ mod tests {
         let expensive = indicative_round_trip(76_000_000, 400);
         let expensive = assess_jupiter_round_trip_quote_model(&expensive, Some(0.90), Some(0.01)).unwrap();
         assert!(expensive.round_trip_cost_fraction.unwrap() > 0.20);
-        assert!(expensive.round_trip_cost_fraction.unwrap() < crate::portfolio_allocator::MAX_FEE_DRAG);
+        assert!(
+            expensive.round_trip_cost_fraction.unwrap()
+                < crate::portfolio_allocator::MAX_FEE_DRAG
+        );
         assert!(!expensive.paper_model_eligible);
         assert!(expensive.reasons.contains(&"round_trip_cost_exceeds_limit"));
 
@@ -1417,6 +1638,170 @@ mod tests {
         assert!(beyond_allocator.round_trip_cost_fraction.unwrap() > crate::portfolio_allocator::MAX_FEE_DRAG);
         assert!(!beyond_allocator.paper_model_eligible);
         assert!(beyond_allocator.reasons.contains(&"round_trip_cost_exceeds_limit"));
+    }
+
+    fn pumpswap_round_trip(age_ms: u64) -> PumpswapRoundTripQuote {
+        // 0.1 SOL in, 99,470,150 lamports back after venue + transfer fees:
+        // route loss 0.52985%, known network fees 10,000 lamports, 1% reserve.
+        PumpswapRoundTripQuote {
+            quote_input_raw: 100_000_000,
+            buy_base_gross_raw: 1_000_000_000,
+            buy_transfer_fee_raw: 0,
+            base_received_raw: 1_000_000_000,
+            sell_transfer_fee_raw: 0,
+            base_delivered_to_pool_raw: 1_000_000_000,
+            sell_quote_gross_raw: 99_500_000,
+            buy_protocol_fee_raw: 20_000,
+            buy_lp_fee_raw: 5_000,
+            buy_creator_fee_raw: 5_000,
+            sell_protocol_fee_raw: 19_900,
+            sell_lp_fee_raw: 4_975,
+            sell_creator_fee_raw: 4_975,
+            sell_quote_net_raw: 99_470_150,
+            trading_net_pnl_raw: -529_850,
+            trading_net_return_bps: -53,
+            buy_network_fee_raw: Some(5_000),
+            sell_network_fee_raw: Some(5_000),
+            costs_complete: false,
+            quote_age_ms: age_ms,
+        }
+    }
+
+    #[test]
+    fn pumpswap_quote_model_measures_cost_and_stays_fail_closed() {
+        let quote = pumpswap_round_trip(60_000);
+        let notional = quote.quote_input_raw as f64;
+        let model = assess_pumpswap_round_trip_quote_model(
+            &quote, notional, Some(0.08), Some(0.01),
+        )
+        .unwrap();
+        assert!(model.route_return_pct < 0.0);
+        assert!(model.stressed_net_return_pct.unwrap() < 0.0);
+        let cost = model.round_trip_cost_fraction.unwrap();
+        assert!(
+            cost > 0.015 && cost < 0.016,
+            "measured cost {cost} should be the route loss plus fees and reserve"
+        );
+        assert!(
+            model.paper_model_eligible,
+            "positive expected edge must clear a realistic PumpSwap round-trip cost"
+        );
+        assert!(model.reasons.is_empty());
+        assert_eq!(model.slippage_reserve_bps_per_leg, 50);
+        assert!(pumpswap_round_trip_quote_model_eligible(
+            Some(&quote),
+            notional,
+            Some(0.08),
+            Some(0.01)
+        ));
+
+        let unpriced =
+            assess_pumpswap_round_trip_quote_model(&quote, notional, None, None).unwrap();
+        assert!(!unpriced.paper_model_eligible);
+        assert!(unpriced.reasons.contains(&"expected_net_edge_missing"));
+        assert!(!pumpswap_round_trip_quote_model_eligible(None, notional, Some(0.08), Some(0.01)));
+
+        let thin = assess_pumpswap_round_trip_quote_model(
+            &quote, notional, Some(0.02), Some(0.01),
+        )
+        .unwrap();
+        assert!(!thin.paper_model_eligible);
+        assert!(thin.reasons.contains(&"expected_net_edge_not_positive"));
+
+        // A fill larger than the quoted input is unmeasured at that size:
+        // the route loss at the smaller quote size is not a bound for it.
+        let oversized = assess_pumpswap_round_trip_quote_model(
+            &quote,
+            notional * 2.0,
+            Some(0.08),
+            Some(0.01),
+        )
+        .unwrap();
+        assert!(!oversized.paper_model_eligible);
+        assert!(oversized.reasons.contains(&"round_trip_cost_unmeasured"));
+        assert!(oversized.round_trip_cost_fraction.is_none());
+
+        // A smaller fill is a larger fee fraction, but still eligible here.
+        let smaller = assess_pumpswap_round_trip_quote_model(
+            &quote,
+            notional / 2.0,
+            Some(0.08),
+            Some(0.01),
+        )
+        .unwrap();
+        assert!(smaller.paper_model_eligible);
+        assert!(smaller.round_trip_cost_fraction.unwrap() > cost);
+
+        let stale = pumpswap_round_trip(MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS + 1);
+        let stale = assess_pumpswap_round_trip_quote_model(
+            &stale, notional, Some(0.08), Some(0.01),
+        )
+        .unwrap();
+        assert!(!stale.paper_model_eligible);
+        assert!(stale.reasons.contains(&"quote_stale"));
+
+        let mut missing_fees = pumpswap_round_trip(60_000);
+        missing_fees.sell_network_fee_raw = None;
+        let missing_fees = assess_pumpswap_round_trip_quote_model(
+            &missing_fees, notional, Some(0.08), Some(0.01),
+        )
+        .unwrap();
+        assert!(!missing_fees.paper_model_eligible);
+        assert!(missing_fees.reasons.contains(&"network_fees_incomplete"));
+        assert!(missing_fees.reasons.contains(&"round_trip_cost_unmeasured"));
+
+        // 24% route loss plus the 1% reserve exceeds the 20% strategy cost ceiling.
+        let mut expensive = pumpswap_round_trip(60_000);
+        expensive.sell_quote_gross_raw = 76_000_000;
+        expensive.sell_quote_net_raw = 76_000_000 - 29_850;
+        expensive.trading_net_pnl_raw =
+            expensive.sell_quote_net_raw as i64 - expensive.quote_input_raw as i64;
+        expensive.trading_net_return_bps =
+            (expensive.trading_net_pnl_raw * 10_000) / expensive.quote_input_raw as i64;
+        let expensive = assess_pumpswap_round_trip_quote_model(
+            &expensive, notional, Some(0.90), Some(0.01),
+        )
+        .unwrap();
+        assert!(expensive.round_trip_cost_fraction.unwrap() > 0.20);
+        assert!(expensive.round_trip_cost_fraction.unwrap() < crate::portfolio_allocator::MAX_FEE_DRAG);
+        assert!(!expensive.paper_model_eligible);
+        assert!(expensive.reasons.contains(&"round_trip_cost_exceeds_limit"));
+    }
+
+    #[test]
+    fn pumpswap_quote_model_rejects_unreconciled_collector_arithmetic() {
+        let notional = 100_000_000.0;
+        let mut tampered_pnl = pumpswap_round_trip(60_000);
+        tampered_pnl.trading_net_pnl_raw += 1;
+        assert_eq!(
+            assess_pumpswap_round_trip_quote_model(&tampered_pnl, notional, Some(0.08), Some(0.01))
+                .unwrap_err(),
+            "invalid_pumpswap_round_trip_quote"
+        );
+
+        let mut net_above_gross = pumpswap_round_trip(60_000);
+        net_above_gross.sell_quote_net_raw = net_above_gross.sell_quote_gross_raw + 1;
+        assert!(assess_pumpswap_round_trip_quote_model(
+            &net_above_gross, notional, Some(0.08), Some(0.01)
+        )
+        .is_err());
+
+        let mut fee_mismatch = pumpswap_round_trip(60_000);
+        fee_mismatch.sell_creator_fee_raw += 1;
+        assert!(assess_pumpswap_round_trip_quote_model(
+            &fee_mismatch, notional, Some(0.08), Some(0.01)
+        )
+        .is_err());
+
+        let mut lost_base = pumpswap_round_trip(60_000);
+        lost_base.base_received_raw -= 1;
+        assert!(assess_pumpswap_round_trip_quote_model(
+            &lost_base,
+            notional,
+            Some(0.08),
+            Some(0.01)
+        )
+        .is_err());
     }
 
     #[test]
