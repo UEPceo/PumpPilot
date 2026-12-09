@@ -407,11 +407,6 @@ impl PaperLedgerClient {
     }
 
 
-    /// Read the current first-open calibration gate. Missing/unavailable status must fail closed.
-    pub fn learning_calibration_status(&self) -> Result<String, PaperLedgerClientError> {
-        self.send("GET", "/internal/v1/runtime/calibration", b"")
-    }
-
     /// Read the collector's informational candidate queue. This endpoint cannot authorize entries.
     /// Fetch the HMAC-authenticated, versioned collector evidence envelope for one mint.
     pub fn strategy_input_evidence(
