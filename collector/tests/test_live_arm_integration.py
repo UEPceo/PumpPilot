@@ -46,9 +46,20 @@ class LiveArmIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         async with self.pool.acquire() as conn:
+            # live_arming_events is append-only by design: the trigger
+            # rejects DELETE, so cleanup disables it just for this
+            # teardown and re-enables it immediately afterwards.
             await conn.execute(
-                "DELETE FROM live_arming_events WHERE account_id=$1", self.account_id
+                "ALTER TABLE live_arming_events DISABLE TRIGGER live_arming_events_append_only"
             )
+            try:
+                await conn.execute(
+                    "DELETE FROM live_arming_events WHERE account_id=$1", self.account_id
+                )
+            finally:
+                await conn.execute(
+                    "ALTER TABLE live_arming_events ENABLE TRIGGER live_arming_events_append_only"
+                )
             await conn.execute(
                 "DELETE FROM live_execution_controls WHERE account_id=$1", self.account_id
             )
