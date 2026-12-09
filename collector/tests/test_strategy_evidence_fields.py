@@ -17,10 +17,14 @@ from collector.strategy_evidence import (
     apply_strategy_evidence,
     build_evidence_input,
     compute_strategy_evidence,
+    execution_provider_quorum,
+    execution_quorum_and_costs,
     fetch_strategy_evidence_rows,
     holder_concentration,
     holder_concentration_from_rpc,
+    jupiter_round_trip_cost_fraction,
     mint_controls_from_authority_rows,
+    missing_execution_completeness_fields,
     missing_rust_completeness_fields,
 )
 from collector.jupiter_route_quotes import SOL_MINT, JupiterQuoteError
@@ -631,3 +635,161 @@ def test_ladder_buy_failure_does_not_invent_depth(monkeypatch):
     monkeypatch.setattr("collector.sell_depth.fetch_order_quote", fake_quote)
     assert asyncio.run(quote_sell_depth_ladder("mint", 50_000_000, 2_000)) is None
     assert calls == [SOL_MINT]
+
+
+# --- Fix #1: provider quorum + measured round-trip cost in execution_data ---
+# The API used to emit neither, so the Rust decoder's fail-closed fallbacks
+# blocked every candidate. These tests pin the fail-closed rules: only
+# already-observed, fresh, agreeing provider evidence counts.
+
+def _quorum_feed(provider_id, *, now, blocked=False, connected=True, age_seconds=2):
+    return {
+        "provider_id": provider_id,
+        "connected": connected,
+        "integrity_blocked": blocked,
+        "last_heartbeat_at": now - timedelta(seconds=age_seconds),
+    }
+
+
+def _quorum_authority(provider_id, *, now, slot, age_seconds=10, **overrides):
+    row = {
+        "provider_id": provider_id,
+        "slot": slot,
+        "observed_at": now - timedelta(seconds=age_seconds),
+        "owner_program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "mint_authority": "mint-auth",
+        "freeze_authority": None,
+        "supply_raw": "1000000000",
+        "decimals": 6,
+        "initialized": True,
+    }
+    row.update(overrides)
+    return row
+
+
+def _quorum_route_quote(**overrides):
+    quote = {
+        "quote_size_lamports": 100_000_000,
+        "sell_out_amount_raw": "99000000",
+        "network_fee_total_lamports": 60_000,
+        "network_fees_complete": True,
+        "transfer_fee_complete": True,
+    }
+    quote.update(overrides)
+    return quote
+
+
+def _quorum_inputs(now, *, second_blocked=False, second_slot=110, **authority_overrides):
+    return {
+        "feed_rows": [
+            _quorum_feed("publicnode", now=now),
+            _quorum_feed("solana-public", now=now, blocked=second_blocked),
+        ],
+        "provider_ids": ("publicnode", "solana-public"),
+        "authority_rows": [
+            _quorum_authority("publicnode", now=now, slot=100),
+            _quorum_authority(
+                "solana-public", now=now, slot=second_slot, **authority_overrides
+            ),
+        ],
+        "graph_coverage_pct": 100.0,
+        "route_quote": _quorum_route_quote(),
+        "quote_fresh": True,
+        "now": now,
+    }
+
+
+def test_execution_quorum_and_cost_complete_quorum():
+    now = datetime.now(timezone.utc)
+    fields = execution_quorum_and_costs(**_quorum_inputs(now))
+    assert fields["provider_count"] == 2
+    assert fields["matching_provider_count"] == 2
+    assert fields["mismatched_provider_count"] == 0
+    assert fields["provider_agreement_coverage_pct"] == 100.0
+    assert fields["slot_gap_detected"] is False
+    # 1 - 99/100 route loss + 60_000/100_000_000 fees + 0.01 slippage reserve.
+    assert fields["round_trip_cost_fraction"] == pytest.approx(0.0206)
+    assert fields["minimum_net_edge_fraction"] == 0.01
+    assert fields["expected_gross_edge_fraction"] is None
+    assert fields["edge_estimate_status"] == "uncalibrated_no_closed_cohort"
+    assert fields["edge_estimate_source"] is None
+    execution_data = {
+        **fields,
+        "quote_age_ms": 2_000,
+        "sell_depth_to_position_ratio": 3.0,
+        "buy_price_impact_pct": "1.2",
+        "sell_price_impact_pct": "2.1",
+    }
+    assert missing_execution_completeness_fields(execution_data) == [
+        "execution_readiness.expected_gross_edge_fraction"
+    ]
+
+
+def test_execution_quorum_blocked_provider_mirrors_vps_state():
+    now = datetime.now(timezone.utc)
+    fields = execution_quorum_and_costs(**_quorum_inputs(now, second_blocked=True))
+    assert fields["provider_count"] == 1
+    assert fields["matching_provider_count"] == 0
+    assert fields["slot_gap_detected"] is True
+    missing = missing_execution_completeness_fields({
+        **fields, "quote_age_ms": 2_000, "sell_depth_to_position_ratio": 3.0,
+        "buy_price_impact_pct": "1.2", "sell_price_impact_pct": "2.1",
+    })
+    assert "execution_readiness.provider_count" in missing
+    assert "execution_readiness.matching_provider_count" in missing
+    assert "execution_readiness.slot_gap_detected" in missing
+
+
+def test_execution_quorum_authority_disagreement_counts_both_providers():
+    now = datetime.now(timezone.utc)
+    fields = execution_quorum_and_costs(
+        **_quorum_inputs(now, supply_raw="2000000000")
+    )
+    assert fields["provider_count"] == 2
+    assert fields["matching_provider_count"] == 0
+    assert fields["mismatched_provider_count"] == 2
+    # Slot continuity is separate from field agreement: slots are close.
+    assert fields["slot_gap_detected"] is False
+
+
+def test_execution_quorum_slot_spread_blocks_without_disagreement():
+    now = datetime.now(timezone.utc)
+    fields = execution_quorum_and_costs(**_quorum_inputs(now, second_slot=200))
+    assert fields["matching_provider_count"] == 0
+    assert fields["mismatched_provider_count"] == 0
+    assert fields["slot_gap_detected"] is True
+
+
+def test_execution_quorum_empty_inputs_stay_fail_closed():
+    now = datetime.now(timezone.utc)
+    fields = execution_provider_quorum([], ("publicnode", "solana-public"), [])
+    assert fields["provider_count"] == 0
+    assert fields["matching_provider_count"] == 0
+    assert fields["mismatched_provider_count"] == 0
+    assert fields["provider_agreement_coverage_pct"] is None
+    assert fields["slot_gap_detected"] is True
+
+
+def test_execution_cost_none_when_fees_incomplete():
+    assert jupiter_round_trip_cost_fraction(
+        _quorum_route_quote(network_fees_complete=False)
+    ) is None
+    assert jupiter_round_trip_cost_fraction(
+        _quorum_route_quote(transfer_fee_complete=False)
+    ) is None
+
+
+def test_execution_cost_zero_route_loss_when_sell_exceeds_buy():
+    cost = jupiter_round_trip_cost_fraction(
+        _quorum_route_quote(sell_out_amount_raw="101000000")
+    )
+    assert cost == pytest.approx(0.0006 + 0.01)
+
+
+def test_execution_cost_none_when_quote_stale():
+    now = datetime.now(timezone.utc)
+    inputs = _quorum_inputs(now)
+    inputs["quote_fresh"] = False
+    fields = execution_quorum_and_costs(**inputs)
+    assert fields["round_trip_cost_fraction"] is None
+    assert fields["provider_count"] == 2

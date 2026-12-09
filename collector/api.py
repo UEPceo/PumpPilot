@@ -31,7 +31,7 @@ from .provider_pair import configured_provider_ids, provider_pair_healthy
 from .sell_depth import intended_position_lamports, quote_sell_depth_ladder
 from .strategy_evidence import (
     apply_strategy_evidence, build_evidence_input, compute_strategy_evidence,
-    fetch_strategy_evidence_rows,
+    execution_quorum_and_costs, fetch_strategy_evidence_rows,
 )
 
 REFRESH_TTL_DAYS = 30
@@ -3263,7 +3263,26 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     quote_is_fresh = route_quote is not None and quote_age_ms <= 120_000
     execution_data = None
     if quote_is_fresh:
+        # Provider quorum and measured all-in round-trip cost (Fix #1):
+        # without these the Rust decoder applies fail-closed fallbacks and
+        # every candidate fails the execution gates. Gross edge stays None by
+        # design (uncalibrated, no closed cohort); see execution_quorum_and_costs.
+        # Graph coverage is passed only when graph evidence exists: the
+        # aggregate graph row is always present, so a 0.0 there would be a guess.
         execution_data = {
+            **execution_quorum_and_costs(
+                feed_rows=feed_rows,
+                provider_ids=provider_ids,
+                authority_rows=authority_rows,
+                graph_coverage_pct=(
+                    float(graph["provider_agreement_coverage_pct"])
+                    if graph is not None and int(graph["evidence_count"] or 0) > 0
+                    else None
+                ),
+                route_quote=route_quote,
+                quote_fresh=True,
+                now=now,
+            ),
             "quote_provider": route_quote["quote_provider"],
             "quote_age_ms": quote_age_ms,
             "quote_size_sol": str(Decimal(route_quote["quote_size_lamports"]) / Decimal(1_000_000_000)),

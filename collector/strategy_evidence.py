@@ -13,6 +13,7 @@ import math
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
+from .provider_pair import healthy_provider_ids
 from .sell_depth import executable_sell_depth_ratio
 from .token2022_extensions import TOKEN_2022_PROGRAM, TOKEN_PROGRAM
 
@@ -32,6 +33,31 @@ RECONCILED_FLOW_STATUSES = {
 }
 CREATOR_DUMP_60S_PCT = Decimal("10")
 CREATOR_DUMP_5M_PCT = Decimal("20")
+
+# Execution readiness the Rust decoder requires (Fix #1, 2026-12-09).
+# api.py never emitted the provider quorum or the measured all-in round-trip
+# cost in execution_data, so the decoder's fail-closed fallbacks made every
+# candidate fail with incomplete_execution_provider_quorum_and_slot_continuity
+# and incomplete_execution_exit_depth_and_all_in_costs. These helpers emit
+# only what the collector already observed; nothing here is a guess.
+EXECUTION_AUTHORITY_FIELDS = (
+    "owner_program", "mint_authority", "freeze_authority",
+    "supply_raw", "decimals", "initialized",
+)
+EXECUTION_AUTHORITY_SLOT_SPREAD_MAX = 32
+EXECUTION_AUTHORITY_FRESH_SECONDS = 120
+EXECUTION_FEED_HEARTBEAT_MAX_SECONDS = 30
+# 2 legs x 50 bps, mirroring Rust PAPER_QUOTE_SLIPPAGE_RESERVE_BPS_PER_LEG.
+EXECUTION_SLIPPAGE_RESERVE_FRACTION = 0.01
+# PAPER strategy-policy buffer, not a measurement: the minimum net edge the
+# engine requires above the measured cost. Conservative, matching the Rust
+# builder test fixture (0.01); strategy_lab uses 0.005. Changing it is a
+# strategy decision, not a collector fix. Rust still range-checks it (0-0.10).
+MINIMUM_NET_EDGE_FRACTION = 0.01
+# No calibrated strategy cohort exists (0 closed trades), so no gross edge
+# estimate can be produced honestly. A heuristic score or raw buy/sell ratio
+# is not an edge estimate (docs/STRATEGY_DECISION_PIPELINE.md).
+EDGE_ESTIMATE_STATUS_UNCALIBRATED = "uncalibrated_no_closed_cohort"
 
 # Rust reads these from launch_behaviour.data.checkpoint, not from the sibling fields.
 CHECKPOINT_OVERLAY_KEYS = (
@@ -787,6 +813,200 @@ def missing_rust_completeness_fields(components: dict) -> list[str]:
         "launch_behaviour.checkpoint.sell_quote_age_ms": _is_u32(checkpoint.get("sell_quote_age_ms")),
         "launch_behaviour.checkpoint.sell_price_impact_pct": _is_pct(checkpoint.get("sell_price_impact_pct")),
         "launch_behaviour.checkpoint.sell_depth_to_position_ratio_for_rugpull": _is_nonnegative(checkpoint.get("sell_depth_to_position_ratio")),
+    }
+    return [name for name, present in checks.items() if not present]
+
+
+def _authority_rows_by_provider(rows) -> dict:
+    by_provider = {}
+    for row in rows or []:
+        record = _record(row)
+        provider_id = record.get("provider_id")
+        if isinstance(provider_id, str) and provider_id and provider_id not in by_provider:
+            by_provider[provider_id] = record
+    return by_provider
+
+
+def _authority_observation_fresh(record: dict, now: datetime) -> bool:
+    observed_at = record.get("observed_at")
+    if not isinstance(observed_at, datetime):
+        return False
+    if observed_at.tzinfo is None:
+        observed_at = observed_at.replace(tzinfo=timezone.utc)
+    return 0 <= (now - observed_at).total_seconds() <= EXECUTION_AUTHORITY_FRESH_SECONDS
+
+
+def _authority_slot_spread(by_provider: dict) -> int | None:
+    if len(by_provider) != 2:
+        return None
+    slots = [_whole(record.get("slot")) for record in by_provider.values()]
+    if any(slot is None for slot in slots):
+        return None
+    return abs(slots[0] - slots[1])
+
+
+def execution_provider_quorum(
+    feed_rows,
+    provider_ids,
+    authority_rows,
+    graph_coverage_pct=None,
+    *,
+    now: datetime | None = None,
+) -> dict:
+    """Provider quorum for execution_data, fail-closed, from already-fetched rows.
+
+    provider_count counts only configured providers with a fresh healthy feed.
+    matching_provider_count is 2 only when the feed pair is healthy and the
+    two providers agree on mint authority, fresh, with slot spread <= 32.
+    mismatched_provider_count counts providers with a fresh authority
+    observation when no such agreement holds (0 when the fields agree); it is
+    a disagreement proxy, and the quorum still blocks either way.
+    slot_gap_detected is true unless both authority observations are fresh
+    with slot spread <= 32 and the feed pair is healthy.
+    Coverage is the wallet-graph agreement coverage when supplied, else None;
+    it is never 0 as a guess.
+    """
+    current = now or datetime.now(timezone.utc)
+    provider_ids = tuple(provider_ids or ())
+    healthy = healthy_provider_ids(
+        feed_rows or [], provider_ids, now=current,
+        max_age_seconds=EXECUTION_FEED_HEARTBEAT_MAX_SECONDS,
+    )
+    feed_pair_healthy = (
+        len(provider_ids) == 2
+        and provider_ids[0] != provider_ids[1]
+        and set(healthy) == set(provider_ids)
+    )
+    by_provider = _authority_rows_by_provider(authority_rows)
+    rows = list(by_provider.values())
+    fields_agree = (
+        len(rows) == 2
+        and rows[0].get("provider_id") != rows[1].get("provider_id")
+        and all(rows[0].get(field) == rows[1].get(field) for field in EXECUTION_AUTHORITY_FIELDS)
+    )
+    fresh = [_authority_observation_fresh(record, current) for record in rows]
+    slot_spread = _authority_slot_spread(by_provider)
+    authority_quorum = bool(
+        fields_agree and slot_spread is not None
+        and slot_spread <= EXECUTION_AUTHORITY_SLOT_SPREAD_MAX
+        and len(fresh) == 2 and all(fresh)
+    )
+    coverage = _finite(graph_coverage_pct)
+    if coverage is not None and not 0.0 <= coverage <= 100.0:
+        coverage = None
+    return {
+        "provider_count": len(healthy),
+        "matching_provider_count": 2 if feed_pair_healthy and authority_quorum else 0,
+        "mismatched_provider_count": (
+            0 if fields_agree else sum(1 for is_fresh in fresh if is_fresh)
+        ),
+        "provider_agreement_coverage_pct": coverage,
+        "slot_gap_detected": not (
+            feed_pair_healthy and len(fresh) == 2 and all(fresh)
+            and slot_spread is not None
+            and slot_spread <= EXECUTION_AUTHORITY_SLOT_SPREAD_MAX
+        ),
+    }
+
+
+def jupiter_round_trip_cost_fraction(route_quote) -> float | None:
+    """Measured all-in round-trip cost as a fraction of the quoted notional.
+
+    Port of Rust jupiter_round_trip_cost_fraction
+    (engine/src/paper_snapshot.rs): route loss max(0, 1 - sell_out/buy_in)
+    plus total network fees over the notional plus a 2x50 bps slippage
+    reserve. Returns None unless the quote's network fees AND transfer fee
+    are both complete: otherwise the all-in cost would be understated.
+    """
+    if route_quote is None:
+        return None
+    quote = _record(route_quote)
+    if quote.get("network_fees_complete") is not True:
+        return None
+    if quote.get("transfer_fee_complete") is not True:
+        return None
+    buy_in = _whole(quote.get("quote_size_lamports"))
+    sell_out = _whole(quote.get("sell_out_amount_raw"))
+    fees = _whole(quote.get("network_fee_total_lamports"))
+    if buy_in is None or buy_in <= 0:
+        return None
+    if sell_out is None or sell_out <= 0:
+        return None
+    if fees is None or fees < 0:
+        return None
+    route_loss = max(0.0, 1.0 - sell_out / buy_in)
+    cost = route_loss + fees / buy_in + EXECUTION_SLIPPAGE_RESERVE_FRACTION
+    if not math.isfinite(cost) or cost < 0:
+        return None
+    return cost
+
+
+def execution_quorum_and_costs(
+    *,
+    feed_rows,
+    provider_ids,
+    authority_rows,
+    graph_coverage_pct=None,
+    route_quote=None,
+    quote_fresh: bool,
+    now: datetime | None = None,
+) -> dict:
+    """Single entry point for the execution_data quorum/cost fields.
+
+    expected_gross_edge_fraction is None by design: no calibrated strategy
+    cohort exists (0 closed trades), so no honest gross edge estimate can be
+    produced. minimum_net_edge_fraction is the documented PAPER policy
+    buffer. Until a calibrated edge exists, the engine's stage-5 edge gate
+    still cannot pass; this fix removes only the quorum and measured-cost
+    blockers, fail-closed.
+    """
+    fields = execution_provider_quorum(
+        feed_rows, provider_ids, authority_rows, graph_coverage_pct, now=now,
+    )
+    fields["round_trip_cost_fraction"] = (
+        jupiter_round_trip_cost_fraction(route_quote) if quote_fresh else None
+    )
+    fields["expected_gross_edge_fraction"] = None
+    fields["minimum_net_edge_fraction"] = MINIMUM_NET_EDGE_FRACTION
+    fields["edge_estimate_status"] = EDGE_ESTIMATE_STATUS_UNCALIBRATED
+    fields["edge_estimate_source"] = None
+    return fields
+
+
+def missing_execution_completeness_fields(execution_data) -> list[str]:
+    """Execution fields that would still fail the Rust decoder/builder gates.
+
+    Mirrors engine/src/collector_strategy_input.rs adapt_collector_strategy_input
+    (quorum and exit-depth/cost gates) and strategy_input_builder.rs
+    execution_evidence_is_valid (cost/gross/buffer/impact ranges). The
+    sell-quote freshness check uses quote_age_ms, which the decoder turns
+    into sell_quote_fresh (<= 3_000 ms).
+    """
+    data = execution_data if isinstance(execution_data, dict) else {}
+    quote_age_ms = _whole(data.get("quote_age_ms"))
+    provider_count = data.get("provider_count")
+    matching = data.get("matching_provider_count")
+    mismatched = data.get("mismatched_provider_count")
+    coverage = _finite(data.get("provider_agreement_coverage_pct"))
+    cost = _finite(data.get("round_trip_cost_fraction"))
+    gross = _finite(data.get("expected_gross_edge_fraction"))
+    buffer = _finite(data.get("minimum_net_edge_fraction"))
+    depth = _finite(data.get("sell_depth_to_position_ratio"))
+    entry_impact = _finite(data.get("buy_price_impact_pct"))
+    exit_impact = _finite(data.get("sell_price_impact_pct"))
+    checks = {
+        "execution_readiness.provider_count": _is_u32(provider_count) and provider_count >= 2,
+        "execution_readiness.matching_provider_count": _is_u32(matching) and matching >= 2,
+        "execution_readiness.mismatched_provider_count": _is_u32(mismatched) and mismatched == 0,
+        "execution_readiness.provider_agreement_coverage_pct": coverage is not None and coverage == 100.0,
+        "execution_readiness.slot_gap_detected": data.get("slot_gap_detected") is False,
+        "execution_readiness.sell_quote_fresh": quote_age_ms is not None and quote_age_ms <= 3_000,
+        "execution_readiness.sell_depth_to_position_ratio": depth is not None and depth >= 2.0,
+        "execution_readiness.round_trip_cost_fraction": cost is not None and 0.0 <= cost <= 0.20,
+        "execution_readiness.expected_gross_edge_fraction": gross is not None and 0.0 < gross <= 1.0,
+        "execution_readiness.minimum_net_edge_fraction": buffer is not None and 0.0 <= buffer <= 0.10,
+        "execution_readiness.estimated_entry_impact_pct": entry_impact is not None and 0.0 <= entry_impact <= 3.0,
+        "execution_readiness.estimated_exit_impact_pct": exit_impact is not None and 0.0 <= exit_impact <= 5.0,
     }
     return [name for name, present in checks.items() if not present]
 

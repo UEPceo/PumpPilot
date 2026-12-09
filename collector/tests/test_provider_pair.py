@@ -1,7 +1,9 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from collector.provider_pair import configured_provider_ids, provider_pair_healthy
+from collector.provider_pair import (
+    configured_provider_ids, healthy_provider_ids, provider_pair_healthy,
+)
 
 
 class ConfiguredProviderPairTests(unittest.TestCase):
@@ -34,7 +36,21 @@ class ConfiguredProviderPairTests(unittest.TestCase):
         ]
         self.assertTrue(provider_pair_healthy(feeds, ("chainstack", "solana-public"), now=now))
 
-    def test_requires_exact_configured_pair(self):
+    def test_healthy_provider_ids_lists_only_fresh_healthy_feeds(self):
+        now = datetime.now(timezone.utc)
+        feeds = [
+            {"provider_id": "chainstack", "connected": True, "integrity_blocked": False,
+             "last_heartbeat_at": now - timedelta(seconds=2)},
+            {"provider_id": "solana-public", "connected": True, "integrity_blocked": True,
+             "last_heartbeat_at": now - timedelta(seconds=3)},
+        ]
+        self.assertEqual(
+            healthy_provider_ids(feeds, ("chainstack", "solana-public"), now=now),
+            ("chainstack",),
+        )
+        self.assertEqual(
+            healthy_provider_ids([], ("chainstack", "solana-public"), now=now), ()
+        )
         now = datetime.now(timezone.utc)
         feeds = [
             {"provider_id": "chainstack", "connected": True, "integrity_blocked": False,
