@@ -437,9 +437,21 @@ async def _record_quote_poll_result(
         )
 
 
-async def quote_loop(pool: asyncpg.Pool) -> None:
+def validate_quote_size_config() -> None:
+    """Fail fast unless PUMPFUN_CURVE_QUOTE_SIZE_SOL is a finite 0.001-5 SOL size.
+
+    The quote size is deterministic env config: a bad value can never become
+    good by retrying, so validate it at collector startup (worker.py) instead
+    of letting the background-task supervisor log and recreate this loop
+    every few seconds forever. The loop still calls this first, as
+    defence-in-depth for direct callers.
+    """
     if not QUOTE_SIZE_SOL.is_finite() or not Decimal("0.001") <= QUOTE_SIZE_SOL <= Decimal("5"):
         raise RuntimeError("PUMPFUN_CURVE_QUOTE_SIZE_SOL_must_be_between_0.001_and_5")
+
+
+async def quote_loop(pool: asyncpg.Pool) -> None:
+    validate_quote_size_config()
     timeout = aiohttp.ClientTimeout(total=12)
     connector = aiohttp.TCPConnector(limit=8, ttl_dns_cache=300)
     # Each fee-aware quote fans out to several independent RPC account reads.

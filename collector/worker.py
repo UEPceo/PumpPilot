@@ -28,13 +28,26 @@ from .strategy_quality import monitor_loop
 from .candidate_discovery import discovery_loop
 from .launch_checkpoints import run_with_pool as launch_checkpoint_loop
 from .market_observer import run_with_pool as market_observer_loop
-from .pumpfun_readonly import pumpfun_readonly_loop
-from .pumpfun_curve_quotes import quote_loop as pump_curve_quote_loop
+from .pumpfun_readonly import pumpfun_readonly_loop, validate_readonly_config
+from .pumpfun_curve_quotes import (
+    quote_loop as pump_curve_quote_loop,
+    validate_quote_size_config as validate_pump_curve_quote_size_config,
+)
 from .mint_authorities import observe_mint_with_quorum
 from .holder_samples import observe_holder_sample_with_quorum
-from .jupiter_route_quotes import quote_loop as jupiter_quote_loop
-from .pumpswap_quotes import pumpswap_quote_loop
-from .raw_retention import retention_loop
+from .jupiter_route_quotes import (
+    quote_loop as jupiter_quote_loop,
+    validate_quote_size_config as validate_jupiter_quote_size_config,
+)
+from .pumpswap_quotes import (
+    pumpswap_quote_loop,
+    validate_quote_size_config as validate_pumpswap_quote_size_config,
+)
+from .raw_retention import (
+    pending_expiry_settings_from_env,
+    retention_loop,
+    retention_settings_from_env,
+)
 from .migrate import assert_required_schema
 from .rpc_rate_limit import (
     wait_for_provider_slot as _wait_for_provider_slot,
@@ -1053,18 +1066,45 @@ def should_pause_pending_retries(
     return occupancy >= high_watermark
 
 
-async def reprocess_pending(
-    pool: asyncpg.Pool, providers: dict[str, Provider],
-    session: aiohttp.ClientSession, registry: dict,
-    semaphore: asyncio.Semaphore, decode_queue: asyncio.Queue | None = None,
-) -> None:
-    """Retry raw-first notifications in bounded batches without starving live intake."""
+def validate_pending_retry_config() -> None:
+    """Fail fast on deterministic pending-retry configuration errors."""
     if not 1 <= PENDING_RETRY_BATCH_SIZE <= 100 or PENDING_RETRY_INTERVAL_SECONDS <= 0:
         raise RuntimeError("collector pending retry batch/interval configuration is invalid")
     if not 60 <= PENDING_MAX_AGE_SECONDS <= 604800:
         raise RuntimeError("collector pending retry max age must be between 60 and 604800 seconds")
     if not 0 <= PENDING_RETRY_QUEUE_LOW_WATERMARK < PENDING_RETRY_QUEUE_HIGH_WATERMARK <= 1:
         raise RuntimeError("collector pending retry queue watermarks are invalid")
+
+
+def validate_startup_config() -> None:
+    """Fail fast on deterministic collector configuration errors.
+
+    Before the background-task supervisor (PR #364), these checks lived at
+    the top of the supervised loops, so a bad value killed the process at
+    startup. Under the supervisor they became task failures that get logged
+    and recreated every few seconds forever: a bad quote size, retention
+    window or retry setting can never become good by retrying. Validate them
+    here, before any task starts, so a bad config still fails fast at
+    startup. Transient failures (DB, RPC, HTTP) are deliberately NOT
+    validated here; the supervisor still restarts those.
+    """
+    validate_pump_curve_quote_size_config()
+    validate_pumpswap_quote_size_config()
+    validate_jupiter_quote_size_config()
+    retention_settings_from_env()
+    pending_expiry_settings_from_env()
+    validate_pending_retry_config()
+    validate_readonly_config()
+    LOG.info("collector startup configuration validated")
+
+
+async def reprocess_pending(
+    pool: asyncpg.Pool, providers: dict[str, Provider],
+    session: aiohttp.ClientSession, registry: dict,
+    semaphore: asyncio.Semaphore, decode_queue: asyncio.Queue | None = None,
+) -> None:
+    """Retry raw-first notifications in bounded batches without starving live intake."""
+    validate_pending_retry_config()
     retry_paused = False
     last_backpressure_log = 0.0
     failure_delay = 5.0
@@ -1526,6 +1566,7 @@ async def main() -> None:
     registry = load_registry()
     if MAX_HTTP_CONCURRENCY < 1 or MAX_PENDING_DECODE < 1:
         raise RuntimeError("collector concurrency and queue limits must be positive")
+    validate_startup_config()
     pool = await asyncpg.create_pool(database_url, min_size=2, max_size=12, command_timeout=10)
     async with pool.acquire() as conn:
         await assert_required_schema(conn)
