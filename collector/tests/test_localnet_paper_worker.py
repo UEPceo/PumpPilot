@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import os
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
@@ -73,7 +76,65 @@ class _Process:
         self.killed = True
 
 
+class _MainConnection(_Connection):
+    async def fetchval(self, query, *args):
+        self.last_query, self.last_args = query, args
+        return True
+
+
+class _MainPool(_Pool):
+    def __init__(self, connection):
+        super().__init__(connection)
+        self.closed = False
+
+    async def close(self):
+        self.closed = True
+
+
 class LocalnetPaperWorkerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_main_starts_polling_when_enabled(self):
+        """Regression: main() must no longer raise the Jupiter round-trip block.
+
+        With PAPER_LOCALNET_WORKER_ENABLED=true the worker reaches
+        paper_localnet_worker_ready and polls; the loop is stopped by making
+        asyncio.sleep raise, so the test never blocks. The fake pool returns
+        no rows, so the real fail-closed enqueue/claim predicates run and
+        queue nothing.
+        """
+        account_id = uuid4()
+        connection = _MainConnection(fetch_rows=[], fetch_row=None)
+        pool = _MainPool(connection)
+        env = {
+            "PAPER_LOCALNET_WORKER_ENABLED": "true",
+            "DATABASE_URL": "postgresql://paper@localhost/paper",
+            "PAPER_ACCOUNT_ID": str(account_id),
+            "PAPER_LOCALNET_WORKER_POLL_SECONDS": "10",
+        }
+        stdout = io.StringIO()
+        with patch.dict(os.environ, env, clear=False), patch(
+            "collector.localnet_paper_worker.asyncpg.create_pool",
+            new=AsyncMock(return_value=pool),
+        ), patch(
+            "collector.localnet_paper_worker.asyncio.sleep",
+            new=AsyncMock(side_effect=RuntimeError("stop_polling")),
+        ), redirect_stdout(stdout):
+            with self.assertRaisesRegex(RuntimeError, "stop_polling"):
+                await worker.main()
+        self.assertIn("paper_localnet_worker_ready", stdout.getvalue())
+        self.assertTrue(pool.closed)
+        # The enqueue pass ran with the verified route-binding predicates intact.
+        self.assertIn("evidence->'execution_route'->>'verified'='true'", connection.last_query)
+
+    async def test_main_still_requires_database_url_when_enabled(self):
+        """Removing the startup block must not weaken the remaining guards."""
+        env = {
+            "PAPER_LOCALNET_WORKER_ENABLED": "true",
+            "PAPER_ACCOUNT_ID": str(uuid4()),
+        }
+        with patch.dict(os.environ, env, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "DATABASE_URL_required"):
+                await worker.main()
+
     async def test_enqueue_query_filters_only_the_latest_decision_per_mint(self):
         account_id = uuid4()
         connection = _Connection(fetch_rows=[])
