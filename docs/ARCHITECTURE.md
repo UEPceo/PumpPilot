@@ -26,7 +26,7 @@ Rust execution adapter -> quote verificable -> wallet signer/policy -> RPC/Jito
 - **Data plane:** RPC/WebSocket independientes, Pump.fun/PumpSwap, transacciones confirmadas, swaps/quotes y OHLCV con timestamp/provenance. Cada fuente tiene límites, lag y health explícitos.
 - **Storage:** event log append-only, snapshots, ticks/trades, decisiones, órdenes paper, fills, posiciones y resultados. Retención y backup definidos. Nunca usar datos incompletos como evidencia positiva.
 - **Paper execution:** simular latencia, profundidad, impacto, slippage, fees, priority fees, tips, fallos, fills parciales y transacciones no vendibles. Marcar estimaciones frente a costes observados.
-- **Android:** estado del daemon, métricas, configuración validada, alertas, pausa global y kill switch autenticados. Si se pierde conexión, el VPS conserva políticas fail-safe; no se presupone que el móvil esté online.
+- **Android:** estado del daemon, métricas, configuración validada, alertas y pausa global autenticados. El kill switch existe en el servidor (latch durable + rutas HMAC + CLI, migración 064) pero la app aún no lo expone; pendiente superficie de cliente. Si se pierde conexión, el VPS conserva políticas fail-safe; no se presupone que el móvil esté online.
 - **Execution boundary:** módulo separado del feed de solo lectura. La wallet operativa, policies, firma, broadcast y reconciliación requieren revisión independiente y autorización explícita.
 
 ## Estado real del repositorio
@@ -50,13 +50,13 @@ Cada decisión registra versión de estrategia, parámetros, datos de entrada, t
 - V2: normalización de holders, flujos, creator/dev, bundles, liquidez ejecutable y wallet graph con procedencia y ventanas temporales.
 - V3: replay walk-forward sobre dataset real sin leakage, con métricas y costes.
 - V4: paper live end-to-end con órdenes/fills simulados, exits y reconciliación.
-- V5: Android control plane autenticado, alertas, pausa y kill switch.
+- V5: Android control plane autenticado, alertas y pausa. Kill switch solo en servidor (migración 064); falta exponerlo en la app.
 - V6: revisión de seguridad y ejecución LIVE limitada; requiere autorización explícita y pruebas de compra/venta con importes mínimos.
 
 ## Reglas operativas
 
 - Live desarmado por defecto; reinicio del VPS no reactiva órdenes.
-- Kill switch global y límites diarios/semanales persistidos.
+- Kill switch global persistido en servidor (migración 064): engancharlo desarma los controles LIVE y congela las cuentas PAPER; soltarlo no reanuda nada por sí solo. Límites diarios/semanales persistidos.
 - Si feed, quorum, reloj, storage, quote o reconciliación se degradan: congelar entradas y aplicar política de salida segura definida; no improvisar ventas sin quote.
 - Medir latencia p50/p95/p99 desde evento de origen hasta decisión, quote, envío y confirmación.
 - No afirmar rentabilidad, baja latencia ni cobertura de datos sin mediciones.

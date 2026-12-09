@@ -27,6 +27,10 @@ from .calibration_status import (
     COUNT_SQL, COUNT_TIMEOUT_SECONDS, unavailable_calibration,
 )
 from .entry_freeze import directive_freeze_command
+from .live_kill_switch import (
+    KillSwitchUnavailableError, engage_kill_switch, get_kill_switch_status,
+    release_kill_switch,
+)
 from .provider_pair import configured_provider_ids, provider_pair_healthy
 from .sell_depth import intended_position_lamports, quote_sell_depth_ladder
 from .strategy_evidence import (
@@ -2620,6 +2624,67 @@ async def internal_paper_entry_freeze(request: web.Request) -> web.Response:
     return web.json_response(state)
 
 
+async def internal_live_kill_switch_engage(request: web.Request) -> web.Response:
+    """Engage the global LIVE kill switch. HMAC-authenticated; never refuses.
+
+    Disarms every live control and freezes every paper account in one
+    transaction. Logs at CRITICAL inside the kill-switch module.
+    """
+    body = await _internal_json_body(request)
+    if set(body) != {"operator_id", "reason"}:
+        raise web.HTTPBadRequest(text="invalid_live_kill_switch_engage")
+    try:
+        result = await engage_kill_switch(
+            request.app[POOL_KEY],
+            operator_id=body["operator_id"], reason=body["reason"],
+        )
+    except KillSwitchUnavailableError:
+        raise web.HTTPServiceUnavailable(text="live_kill_switch_unavailable")
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_live_kill_switch_engage")
+    return web.json_response(result)
+
+
+async def internal_live_kill_switch_release(request: web.Request) -> web.Response:
+    """Release the kill switch. Requires explicit ``confirm: true``.
+
+    Release clears only the latch: paper accounts stay frozen and live
+    controls stay disabled until their own audited paths run.
+    """
+    body = await _internal_json_body(request)
+    if set(body) != {"operator_id", "reason", "confirm"}:
+        raise web.HTTPBadRequest(text="invalid_live_kill_switch_release")
+    if body["confirm"] is not True:
+        raise web.HTTPBadRequest(
+            text="kill_switch_release_requires_explicit_confirmation",
+        )
+    try:
+        result = await release_kill_switch(
+            request.app[POOL_KEY],
+            operator_id=body["operator_id"], reason=body["reason"], confirm=True,
+        )
+    except KillSwitchUnavailableError:
+        raise web.HTTPServiceUnavailable(text="live_kill_switch_unavailable")
+    except ValueError as exc:
+        if str(exc) == "kill_switch_release_requires_explicit_confirmation":
+            raise web.HTTPBadRequest(
+                text="kill_switch_release_requires_explicit_confirmation",
+            )
+        raise web.HTTPBadRequest(text="invalid_live_kill_switch_release")
+    return web.json_response(result)
+
+
+async def internal_live_kill_switch_status(request: web.Request) -> web.Response:
+    """Report the kill-switch latch state. HMAC-authenticated."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        result = await get_kill_switch_status(request.app[POOL_KEY])
+    except KillSwitchUnavailableError:
+        raise web.HTTPServiceUnavailable(text="live_kill_switch_unavailable")
+    return web.json_response(result)
+
+
 async def internal_paper_edge_history(request: web.Request) -> web.Response:
     raw = await request.read()
     await authenticate_internal_paper(request, raw)
@@ -4206,6 +4271,9 @@ def create_app(
     app.router.add_post("/internal/v1/paper/controller-state", internal_paper_controller_state_update)
     app.router.add_post("/internal/v1/paper/freeze", internal_paper_freeze)
     app.router.add_post("/internal/v1/paper/entry-freeze", internal_paper_entry_freeze)
+    app.router.add_post("/internal/v1/live/kill-switch/engage", internal_live_kill_switch_engage)
+    app.router.add_post("/internal/v1/live/kill-switch/release", internal_live_kill_switch_release)
+    app.router.add_get("/internal/v1/live/kill-switch/status", internal_live_kill_switch_status)
     app.router.add_post("/v1/lab/sessions", create_lab_session)
     app.router.add_get("/v1/lab/sessions/{session_id}/events", list_lab_events)
     app.router.add_post("/v1/lab/sessions/{session_id}/end", end_lab_session)

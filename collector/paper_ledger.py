@@ -550,6 +550,29 @@ async def apply_entry_freeze_command(pool, account_id: UUID, command: str) -> di
             return await apply_entry_freeze_on_connection(conn, account_id, command)
 
 
+async def freeze_paper_account_on_connection(conn, account_id: UUID, reason: str) -> None:
+    """Conn-level core of :func:`freeze_paper_account`; caller owns the transaction.
+
+    Lets the kill switch freeze every account atomically with its latch.
+    """
+    if not isinstance(reason, str) or not 1 <= len(reason) <= 160:
+        raise ValueError("invalid_freeze_reason")
+    result = await conn.execute(
+        """UPDATE paper_accounts SET paused=TRUE,entries_frozen=TRUE,
+                  entry_freeze_cause=CASE WHEN entry_freeze_cause='risk_limit'
+                    THEN 'risk_limit' ELSE 'integrity' END
+           WHERE account_id=$1""",
+        account_id,
+    )
+    if result.endswith(" 0"):
+        raise PaperAccountUnavailable("paper_account_unavailable")
+    await conn.execute(
+        """INSERT INTO paper_integrity_events(account_id,event_type,reason)
+           VALUES($1,'supervisor_freeze',$2)""",
+        account_id, reason,
+    )
+
+
 async def freeze_paper_account(pool, account_id: UUID, reason: str) -> None:
     """Durably latch paper account pause/freeze after any integrity or supervisor fault.
 
@@ -558,21 +581,6 @@ async def freeze_paper_account(pool, account_id: UUID, reason: str) -> None:
     pre-checks) and must not become clearable by a plain operator unpause.
     The integrity fault itself is still recorded in paper_integrity_events.
     """
-    if not isinstance(reason, str) or not 1 <= len(reason) <= 160:
-        raise ValueError("invalid_freeze_reason")
     async with pool.acquire() as conn:
         async with conn.transaction():
-            result = await conn.execute(
-                """UPDATE paper_accounts SET paused=TRUE,entries_frozen=TRUE,
-                          entry_freeze_cause=CASE WHEN entry_freeze_cause='risk_limit'
-                            THEN 'risk_limit' ELSE 'integrity' END
-                   WHERE account_id=$1""",
-                account_id,
-            )
-            if result.endswith(" 0"):
-                raise PaperAccountUnavailable("paper_account_unavailable")
-            await conn.execute(
-                """INSERT INTO paper_integrity_events(account_id,event_type,reason)
-                   VALUES($1,'supervisor_freeze',$2)""",
-                account_id, reason,
-            )
+            await freeze_paper_account_on_connection(conn, account_id, reason)
