@@ -32,7 +32,18 @@ The script backs up Postgres, applies migrations, and rebuilds the API, collecto
 
 ## 3. Reconcile the solana-public integrity latch
 
-Run this only after `publicnode` is connected and not integrity-blocked. The command blocks for about five minutes. Both confirmed slot series must move forward together and stay past the old regression watermark. It does not clear a manual integrity hold.
+The tool is `collector.reconcile_provider_quorum`. It proves confirmed-slot
+continuity for both providers over a window of several minutes (default 5):
+every sample must move forward, stay within a 32-slot gap, and sit past the
+unresolved regression watermark. A single `getSlot` is never evidence. It
+clears a latch caused only by `provider_slot_regression`; a manual integrity
+hold is never cleared by it and needs separate review.
+
+### Normal case: the peer provider is healthy
+
+Run this when the *peer* (`publicnode`) is connected and not
+integrity-blocked. The target may be latched; that is the point. The command
+blocks for about five minutes.
 
 ```bash
 cd /opt/PumpPilot
@@ -40,9 +51,47 @@ docker compose --env-file deployment/.env -f deployment/docker-compose.yml run -
   python -m collector.reconcile_provider_quorum --provider-id solana-public --observation-minutes 5
 ```
 
-Success prints `provider_integrity_reconciled`, `signing_enabled` false, and `auto_unblocked` false. If PublicNode is down or its slots disagree, the command exits and the latch stays set.
+Success prints `provider_integrity_reconciled`, `signing_enabled` false, and
+`auto_unblocked` false. If the peer is down or its slots disagree, the
+command exits and the latch stays set.
+
+### Deadlock escape: both providers are blocked
+
+If **both** providers latched on slot regressions (a few slots behind their
+own high-water marks), neither can be reconciled under the normal rule,
+because the witness must be unblocked. That is the deadlock the old version
+of this section documented as a dead end. Pass `--allow-blocked-peer`:
+
+```bash
+cd /opt/PumpPilot
+docker compose --env-file deployment/.env -f deployment/docker-compose.yml run --rm --no-deps collector \
+  python -m collector.reconcile_provider_quorum --provider-id solana-public --observation-minutes 5 --allow-blocked-peer
+docker compose --env-file deployment/.env -f deployment/docker-compose.yml run --rm --no-deps collector \
+  python -m collector.reconcile_provider_quorum --provider-id publicnode --observation-minutes 5 --allow-blocked-peer
+```
+
+Run the command once per provider to clear both latches. The flag only
+relaxes *who may witness*: the peer may be blocked too, but only when the
+peer's own unresolved alerts are all `provider_slot_regression` — a manual
+hold still refuses. The full continuity proof still applies to both
+providers, and the 32-slot gap and watermark checks still apply. Do not use
+the flag when only one provider is blocked; the normal path is the safer
+one and refuses a blocked witness on purpose.
+
+Do not confuse this tool with the older manual `collector.reconcile_provider`
+(`--provider-id … --verified-slot … --evidence-reference …`). That one
+clears a latch on operator-supplied backfill evidence alone, with no live
+slot proof, and must only be used after independently backfilling and
+verifying through the previous high-water slot. The quorum tool is the
+default path; the manual tool is the exception for cases the quorum tool
+cannot prove.
 
 ## 4. Unpause the paper account
+
+Preconditions: reconcile any provider integrity latch first (§3), and only
+unpause after the providers are healthy — otherwise the runtime re-freezes
+entries with `entry_freeze_cause=stale_or_missing_inputs` (see below). The
+command never clears a manual integrity hold.
 
 Use the account id already in `deployment/.env` as `PAPER_ACCOUNT_ID`. This clears `paused`, `entries_frozen`, and `entry_freeze_cause=integrity` only. It refuses a risk-limit freeze and any live control that is not `disabled`.
 
