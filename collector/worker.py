@@ -26,6 +26,7 @@ from .onchain_flows import classify_capital_flow_event
 from .onchain_transfers import decode_direct_transfers
 from .strategy_quality import monitor_loop
 from .candidate_discovery import discovery_loop
+from .database_url_guard import validated_database_url
 from .launch_checkpoints import run_with_pool as launch_checkpoint_loop
 from .market_observer import run_with_pool as market_observer_loop
 from .pumpfun_readonly import pumpfun_readonly_loop, validate_readonly_config
@@ -1588,9 +1589,7 @@ async def main() -> None:
         level=os.getenv("LOG_LEVEL", "INFO"),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    database_url = os.getenv("DATABASE_URL", "").strip()
-    if not database_url:
-        raise RuntimeError("DATABASE_URL is required")
+    database_url = validated_database_url(os.getenv("DATABASE_URL", ""))
     providers = load_providers()
     registry = load_registry()
     if MAX_HTTP_CONCURRENCY < 1 or MAX_PENDING_DECODE < 1:

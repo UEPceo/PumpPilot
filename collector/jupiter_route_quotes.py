@@ -44,6 +44,32 @@ class JupiterQuoteError(ValueError):
     pass
 
 
+_BASE58_ALPHABET = frozenset("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
+
+
+def paper_taker_pubkey() -> str | None:
+    """Return the PAPER-only taker pubkey for Jupiter quotes, or None.
+
+    Audit §6 F6: PAPER quotes were bound to the real Turnkey wallet pubkey
+    (``PUMPPILOT_PAPER_TAKER_PUBKEY`` defaulted to
+    ``TURNKEY_SOLANA_PUBLIC_KEY``), sharing one identity between PAPER
+    simulation and the live-capable wallet. The taker is only a label Jupiter
+    uses to assemble an unsigned order — no private key, signing or broadcast
+    happens here — so PAPER uses its own dedicated pubkey. Fail closed when
+    the configured PAPER taker equals the Turnkey pubkey; unset means quotes
+    are requested without a taker.
+    """
+    taker = os.getenv("PUMPPILOT_PAPER_TAKER_PUBKEY", "").strip() or None
+    if taker is None:
+        return None
+    if not 32 <= len(taker) <= 44 or any(char not in _BASE58_ALPHABET for char in taker):
+        raise JupiterQuoteError("paper_taker_public_key_invalid")
+    turnkey_pubkey = os.getenv("TURNKEY_SOLANA_PUBLIC_KEY", "").strip()
+    if turnkey_pubkey and taker == turnkey_pubkey:
+        raise JupiterQuoteError("paper_taker_must_differ_from_turnkey_pubkey")
+    return taker
+
+
 def _impact_pct(value) -> str | None:
     if value is None:
         return None
@@ -241,7 +267,7 @@ async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
     # measures the actual BUY/SELL acquisition rather than rate-limit spacing.
     # A public key is sufficient to ask Jupiter to assemble an unsigned order.
     # No private key, signing, /execute call or broadcast is performed here.
-    taker = os.getenv("PUMPPILOT_PAPER_TAKER_PUBKEY", "").strip() or None
+    taker = paper_taker_pubkey()
     async with JUPITER_PAIR_LOCK:
         await asyncio.sleep(_request_interval())
         observed_at = datetime.now(timezone.utc)

@@ -14,6 +14,8 @@ from uuid import UUID
 
 import asyncpg
 
+from .database_url_guard import validated_database_url
+
 
 def _required_account_id() -> UUID:
     try:
@@ -225,9 +227,7 @@ async def main() -> None:
     # execution_route and strategy_route both venue='pumpswap' and
     # verified='true', and _run_job still verifies the runner's localnet
     # identity and cluster before accepting any result.
-    database_url = os.environ.get("DATABASE_URL", "").strip()
-    if not database_url:
-        raise RuntimeError("DATABASE_URL_required")
+    database_url = validated_database_url(os.environ.get("DATABASE_URL", ""))
     account_id = _required_account_id()
     try:
         poll_seconds = int(os.environ.get("PAPER_LOCALNET_WORKER_POLL_SECONDS", "10"))

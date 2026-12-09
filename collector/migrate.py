@@ -7,6 +7,8 @@ from pathlib import Path
 
 import asyncpg
 
+from .database_url_guard import validated_database_url
+
 
 # CREATE INDEX CONCURRENTLY cannot run inside a transaction. Map each such
 # migration to the index name it must leave valid. A previous attempt may have
@@ -93,9 +95,7 @@ async def assert_required_schema(conn: asyncpg.Connection) -> None:
 
 
 async def main() -> None:
-    database_url = os.getenv("DATABASE_URL", "").strip()
-    if not database_url:
-        raise RuntimeError("DATABASE_URL is required")
+    database_url = validated_database_url(os.getenv("DATABASE_URL", ""))
     root = Path(__file__).with_name("migrations")
     # PostgreSQL statement_timeout below bounds ordinary SQL. The asyncpg
     # client timeout is disabled so a concurrent index can use its 30-minute

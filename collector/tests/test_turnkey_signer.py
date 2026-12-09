@@ -11,6 +11,7 @@ from solders.signature import Signature
 from solders.transaction import VersionedTransaction
 
 from collector.turnkey_signer import (
+    describe_turnkey_credential_exposure,
     reset_turnkey_status_cache_for_tests,
     turnkey_connection_status,
     sign_devnet_transaction,
@@ -264,6 +265,54 @@ class TurnkeyPreflightTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result["cluster"], "devnet")
         self.assertFalse(result["broadcasted"])
+
+
+class TurnkeyCredentialExposureTests(unittest.TestCase):
+    """Audit §6 F5: flag a Turnkey private key loaded without a signing path."""
+
+    def _env(self, **overrides):
+        base = {
+            "TURNKEY_API_PUBLIC_KEY": "",
+            "TURNKEY_API_PRIVATE_KEY": "",
+            "PUMPPILOT_DEVNET_PUMP_RUNNER_ENABLED": "false",
+            "PUMPPILOT_DEVNET_ORCA_RUNNER_ENABLED": "false",
+            "PUMPPILOT_DEVNET_SIGNING_APPROVED": "false",
+            "PUMPPILOT_EXECUTION_CLUSTER": "paper",
+        }
+        base.update(overrides)
+        return base
+
+    def test_unused_private_key_is_flagged_when_no_signing_path_is_enabled(self):
+        with patch.dict(os.environ, self._env(TURNKEY_API_PRIVATE_KEY="k" * 32)):
+            exposure = describe_turnkey_credential_exposure()
+        self.assertTrue(exposure["private_key_configured"])
+        self.assertFalse(exposure["signing_possible"])
+        self.assertTrue(exposure["unused_signing_credential"])
+
+    def test_enabled_devnet_signing_path_is_not_flagged(self):
+        with patch.dict(os.environ, self._env(
+            TURNKEY_API_PRIVATE_KEY="k" * 32,
+            PUMPPILOT_DEVNET_PUMP_RUNNER_ENABLED="true",
+            PUMPPILOT_DEVNET_SIGNING_APPROVED="true",
+            PUMPPILOT_EXECUTION_CLUSTER="devnet",
+        )):
+            exposure = describe_turnkey_credential_exposure()
+        self.assertTrue(exposure["signing_possible"])
+        self.assertFalse(exposure["unused_signing_credential"])
+
+    def test_no_private_key_is_not_an_exposure(self):
+        with patch.dict(os.environ, self._env()):
+            exposure = describe_turnkey_credential_exposure()
+        self.assertFalse(exposure["private_key_configured"])
+        self.assertFalse(exposure["unused_signing_credential"])
+
+    def test_exposure_report_never_contains_secret_values(self):
+        with patch.dict(os.environ, self._env(TURNKEY_API_PRIVATE_KEY="k" * 32)):
+            exposure = describe_turnkey_credential_exposure()
+        for value in exposure.values():
+            self.assertNotEqual(value, "k" * 32)
+            self.assertIsInstance(value, (bool, str))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@ This is an opt-in, server-side Devnet-only integration path. It is separate from
 
 ## Required server configuration
 
+- `PUMPPILOT_INTERNAL_DEVNET_SECRET` — dedicated HMAC secret for the Devnet routes, different from the PAPER secret (audit §6 F3). Devnet routes answer 503 until it is set.
 - `PUMPPILOT_DEVNET_PUMP_RUNNER_ENABLED=true`
 - `PUMPPILOT_EXECUTION_CLUSTER=devnet`
 - `PUMPPILOT_DEVNET_SIGNING_APPROVED=true`

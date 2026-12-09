@@ -112,11 +112,25 @@ class DevnetTurnkeySmokeTests(unittest.TestCase):
     def test_rejects_non_devnet_or_unapproved_signing_before_rpc(self):
         from collector.devnet_turnkey_smoke import run_turnkey_devnet_smoke
         with patch.dict(os.environ, {
+            "PUMPPILOT_DEVNET_SMOKE_BROADCAST_APPROVED": "true",
             "PUMPPILOT_DEVNET_SIGNING_APPROVED": "",
             "PUMPPILOT_EXECUTION_CLUSTER": "devnet",
         }, clear=False):
             import asyncio
             with self.assertRaisesRegex(DevnetSmokeError, "devnet_signing_not_approved"):
+                asyncio.run(run_turnkey_devnet_smoke("account", self.wallet))
+
+    def test_rejects_broadcast_without_explicit_smoke_approval(self):
+        # Audit §6 F4: signing approval alone must not broadcast. The
+        # broadcast gate is checked first, before any signing or RPC call.
+        from collector.devnet_turnkey_smoke import run_turnkey_devnet_smoke
+        with patch.dict(os.environ, {
+            "PUMPPILOT_DEVNET_SMOKE_BROADCAST_APPROVED": "",
+            "PUMPPILOT_DEVNET_SIGNING_APPROVED": "true",
+            "PUMPPILOT_EXECUTION_CLUSTER": "devnet",
+        }, clear=False):
+            import asyncio
+            with self.assertRaisesRegex(DevnetSmokeError, "devnet_smoke_broadcast_not_approved"):
                 asyncio.run(run_turnkey_devnet_smoke("account", self.wallet))
 
 
