@@ -8,6 +8,15 @@
 - Sizing devuelve cero ante inputs inválidos, riesgo >2% por operación o pérdida diaria >=3%.
 - Ejecución real no implementada.
 
+## Armado LIVE auditado (F2)
+- La única vía de armado es la CLI `python -m collector.live_arm` (migración 065). No hay endpoint HTTP de armado y el SQL manual queda sustituido por esta vía.
+- LIVE está deshabilitado por defecto: cada cuenta nueva recibe `mode='disabled'` sin cluster elegido (`cluster` NULL). Armar exige `--cluster` explícito (`mainnet-beta` o `devnet`); no hay default silencioso.
+- Armar exige límites de calibración explícitos: `--capital-sol`, `--max-trade-sol`, `--max-daily-loss-sol` y `--max-open-positions` (máx. 5, el techo PAPER). Ningún límite individual puede superar el capital desplegado.
+- Armar se niega si la cuenta PAPER está pausada/congelada o si el quorum de dos proveedores no está sano. Desarmar es una acción de seguridad y nunca se bloquea por salud de proveedores ni por pausa.
+- Cada cambio de estado queda en `live_arming_events` (append-only: UPDATE/DELETE rechazados por trigger) con operador, motivo, marca temporal, cluster, capital y límites; la fila de control refleja además quién armó, por qué y con cuánto capital. Re-armar con parámetros distintos exige desarmar primero.
+- Armar la fila de control no habilita ninguna ejecución por sí solo: ningún executor lee hoy `mode='armed'`, y la activación es una decisión explícita posterior del operador. El kill switch global (F1) es trabajo paralelo pendiente; nada debe activarse solo por esta vía de armado hasta que exista.
+- Los gates PAPER no se debilitan: el unpause de operador y la revisión de riesgo siguen rechazando cualquier cuenta cuyo modo live no sea `disabled`.
+
 ## Antes de conectar feeds
 Secret manager, rotación y mínimo privilegio; WSS autenticado con tokens cortos, rate limits y replay protection; límites de payload, validación de esquema, logs redactados, escaneo de dependencias/SBOM, TLS estricto, colas acotadas, parser fuzzing, circuit breaker y alertas de salud. No incluir claves API en APK, BuildConfig, recursos ni logs.
 
