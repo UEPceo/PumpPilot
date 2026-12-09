@@ -125,6 +125,44 @@ class MarketObserverRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(background.cancelled())
 
 
+class ClaimRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_claim_timeout_does_not_kill_observer_loop(self):
+        # asyncpg pool/command timeouts surface as asyncio.TimeoutError.
+        calls = {"claim": 0}
+
+        async def flaky_claim(pool):
+            calls["claim"] += 1
+            if calls["claim"] == 1:
+                raise asyncio.TimeoutError("pool acquire timed out")
+            return []
+
+        async def _noop():
+            return None
+
+        fake_task = asyncio.create_task(_noop())
+        await fake_task  # a finished real task: cancel() is a no-op, awaiting it is fine
+        with (
+            patch("collector.market_observer.claim_tokens", side_effect=flaky_claim),
+            patch("collector.market_observer.ensure_learning_calibration_session",
+                  new=AsyncMock()),
+            patch("collector.market_observer.start_ohlcv_task",
+                  new=AsyncMock(return_value=fake_task)),
+            patch("collector.market_observer.persist_preselection_observations",
+                  new=AsyncMock(return_value=0)),
+            patch("collector.market_observer.label_matured_observations",
+                  new=AsyncMock(return_value=0)),
+            patch("collector.market_observer.label_matured_ohlcv_observations",
+                  new=AsyncMock(return_value=0)),
+            patch("collector.market_observer.CLAIM_RETRY_DELAY_SECONDS", 0.01),
+            patch("collector.market_observer.POLL_INTERVAL_SECONDS", 0.01),
+        ):
+            # The loop must survive the failed claim and keep polling; the
+            # only way out is the wait_for timeout, i.e. the loop is alive.
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(run_with_pool(object()), timeout=0.5)
+        self.assertGreaterEqual(calls["claim"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()
 
