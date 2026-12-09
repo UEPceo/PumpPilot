@@ -1,5 +1,9 @@
 import asyncio
+import io
+import json
+import os
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import AsyncMock, patch
 
 from collector.raw_retention import (
@@ -7,10 +11,13 @@ from collector.raw_retention import (
     DEFAULT_PENDING_EXPIRY_HOURS,
     delete_expired_terminal_notifications,
     expire_stale_pending_notifications,
+    main,
+    parse_args,
     pending_expiry_settings_from_env,
     pending_expiry_status_list,
     retention_loop,
     retention_settings_from_env,
+    run_retention_once,
     terminal_status_list,
 )
 
@@ -39,9 +46,13 @@ class FakeAcquire:
 class FakePool:
     def __init__(self, conn):
         self.conn = conn
+        self.closed = False
 
     def acquire(self):
         return FakeAcquire(self.conn)
+
+    async def close(self):
+        self.closed = True
 
 
 class RetentionSettingsTests(unittest.TestCase):
@@ -98,6 +109,21 @@ class ExpireStalePendingTests(unittest.IsolatedAsyncioTestCase):
                           "'failed_transaction'", "'decode_error'"):
             self.assertNotIn(forbidden, sql)
 
+    async def test_expire_includes_attempts_exhausted_rows_and_keeps_their_reason(self):
+        # Rows whose attempts are exhausted keep decode_status 'pending'
+        # while the retry claim never reclaims them; excluding exhausted
+        # rows from expiry leaked them forever.
+        conn = FakeConnection()
+        conn.rows = [{"id": 9}]
+        expired = await expire_stale_pending_notifications(
+            FakePool(conn), expiry_seconds=48 * 3600, batch_size=5000,
+        )
+        self.assertEqual(expired, 1)
+        sql, _args = conn.calls[0]
+        self.assertNotIn("retry_exhausted = FALSE", sql)
+        self.assertIn("WHEN raw.retry_exhausted THEN raw.retry_exhaustion_reason", sql)
+        self.assertIn("ELSE $5 END", sql)
+
     async def test_expire_rejects_too_short_age(self):
         conn = FakeConnection()
         with self.assertRaises(RuntimeError):
@@ -149,6 +175,57 @@ class ExpireStalePendingTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await retention_loop(FakePool(FakeConnection()))
         self.assertEqual(order, ["expire", "delete"])
+
+
+class RetentionCliTests(unittest.IsolatedAsyncioTestCase):
+    def test_parse_args_defaults_to_database_url_env(self):
+        args = parse_args([])
+        self.assertIsNone(args.database_url)
+        args = parse_args(["--database-url", "postgresql://db/test"])
+        self.assertEqual(args.database_url, "postgresql://db/test")
+
+    def test_main_refuses_without_database_url(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(main([]), 2)
+
+    def test_main_refuses_invalid_settings(self):
+        env = {"DATABASE_URL": "postgresql://db/test",
+               "COLLECTOR_RAW_RETENTION_HOURS": "1"}
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(main([]), 2)
+
+    async def test_run_retention_once_expires_then_deletes_and_closes_pool(self):
+        conn = FakeConnection()
+        conn.rows = [{"id": 1}]
+        pool = FakePool(conn)
+        with patch(
+            "collector.raw_retention.asyncpg.create_pool",
+            new=AsyncMock(return_value=pool),
+        ) as create_pool:
+            result = await run_retention_once("postgresql://db/test")
+        create_pool.assert_awaited_once()
+        self.assertEqual(result, {"expired": 1, "deleted": 1})
+        self.assertTrue(pool.closed)
+        statements = [sql for sql, _ in conn.calls]
+        self.assertTrue(any("decode_status = $4" in sql for sql in statements))
+        self.assertTrue(any("DELETE FROM collector_raw_notifications" in sql
+                            for sql in statements))
+
+    def test_main_prints_counts_as_json(self):
+        conn = FakeConnection()
+        conn.rows = [{"id": 1}, {"id": 2}]
+        pool = FakePool(conn)
+        env = {"DATABASE_URL": "postgresql://db/test"}
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch(
+                "collector.raw_retention.asyncpg.create_pool",
+                new=AsyncMock(return_value=pool),
+            ),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(main([]), 0)
+        self.assertEqual(json.loads(out.getvalue()), {"deleted": 2, "expired": 2})
 
 
 if __name__ == "__main__":

@@ -79,12 +79,16 @@ class _FakeTransaction:
 class _FakeConn:
     def __init__(self):
         self.statements = []
+        self.executemany_calls = []
 
     def transaction(self):
         return _FakeTransaction()
 
     async def execute(self, sql, *args):
         self.statements.append((sql, args))
+
+    async def executemany(self, sql, args):
+        self.executemany_calls.append((sql, list(args)))
 
     async def fetchrow(self, sql, *args):
         self.statements.append((sql, args))
@@ -162,6 +166,39 @@ class GeckoOhlcvSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("collector_provider_rate_limits", sql)
         self.assertIn("next_request_at", sql)
         self.assertEqual(args, (module.MIN_REQUEST_INTERVAL_SECONDS,))
+
+    async def test_persist_refreshes_forming_candle_values_but_not_closed_ones(self):
+        from collector.gecko_ohlcv import persist_ohlcv
+        fetched = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+        forming_opened = datetime(2026, 12, 2, 11, 59, tzinfo=timezone.utc)
+        closed_opened = datetime(2026, 12, 2, 11, 58, tzinfo=timezone.utc)
+        candles = [
+            ("Pair1", "Mint1", 60, closed_opened,
+             Decimal("1.0"), Decimal("1.3"), Decimal("0.9"), Decimal("1.2"),
+             Decimal("800"), "geckoterminal", fetched, "{}"),
+            ("Pair1", "Mint1", 60, forming_opened,
+             Decimal("1.2"), Decimal("1.4"), Decimal("1.1"), Decimal("1.3"),
+             Decimal("1000"), "geckoterminal", fetched, "{}"),
+        ]
+        conn = _FakeConn()
+        self.assertEqual(await persist_ohlcv(_FakePool(conn), "Mint1", "Pair1",
+                                             candles, fetched), 2)
+        self.assertEqual(len(conn.executemany_calls), 1)
+        sql, rows = conn.executemany_calls[0]
+        self.assertEqual(rows, candles)
+        # The candle still in formation at fetch time gets fresh OHLCV
+        # values; a closed candle keeps its immutable values.
+        for column in ("open_usd", "high_usd", "low_usd", "close_usd", "volume_usd"):
+            self.assertIn(f"{column}=CASE WHEN", sql)
+        normalized = " ".join(sql.split())
+        self.assertIn(
+            "candle_opened_at + (collector_ohlcv_candles.timeframe_seconds "
+            "* interval '1 second') > EXCLUDED.fetched_at",
+            normalized,
+        )
+        self.assertIn("fetched_at=EXCLUDED.fetched_at", sql)
+        self.assertIn("raw_payload=EXCLUDED.raw_payload", sql)
+        self.assertIn("WHERE collector_ohlcv_candles.provider=EXCLUDED.provider", sql)
 
 
 class FakeContent:

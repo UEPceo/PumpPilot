@@ -11,12 +11,26 @@ never decode into a usable decision: strategy envelopes are only valid for
 it after the terminal retention window. Decoded events, quotes and the paper
 ledger are never touched. 'decode_error' rows are never expired: they are
 evidence of a decoder bug and need operator review.
+
+Rows whose retry attempts are already exhausted (max_decode_attempts,
+provider_not_configured, decode_error quarantine aside) still expire once
+older than the expiry age: exhaustion leaves decode_status 'pending', the
+retry claim never reclaims them, and without expiry they would accumulate
+forever. An already-exhausted row keeps its original exhaustion reason so
+the audit trail still shows why it stopped retrying.
+
+Standalone use (collector stopped, e.g. during maintenance):
+``python -m collector.raw_retention`` runs one bounded expire+delete cycle
+with the same env-validated settings as the loop and prints row counts.
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
+import json
 import logging
 import os
+import sys
 
 import asyncpg
 
@@ -104,10 +118,15 @@ async def expire_stale_pending_notifications(
 ) -> int:
     """Mark one bounded batch of orphaned pending rows as expired.
 
-    Only rows older than the expiry age, still in a retryable status, and
-    not already exhausted are touched. The row is kept (status 'expired',
-    retry_exhausted set) so the expiry is auditable; the terminal delete
-    removes it after the retention window. Returns the number of rows expired.
+    Only rows older than the expiry age and still in a retryable status are
+    touched, including rows whose attempts are already exhausted: exhaustion
+    leaves decode_status 'pending' while the retry claim never reclaims the
+    row, so excluding exhausted rows would leak them forever. An already
+    exhausted row keeps its original exhaustion reason (e.g.
+    'max_decode_attempts'); a fresh row is marked 'pending_expired'. The row
+    is kept (status 'expired', retry_exhausted set) so the expiry is
+    auditable; the terminal delete removes it after the retention window.
+    Returns the number of rows expired.
     """
     if expiry_seconds < MIN_PENDING_EXPIRY_HOURS * 3600 or not 1 <= batch_size <= MAX_BATCH_SIZE:
         raise RuntimeError("pending_expiry_arguments_rejected")
@@ -117,19 +136,19 @@ async def expire_stale_pending_notifications(
                  SELECT id FROM collector_raw_notifications
                  WHERE decode_status = ANY($1::text[])
                    AND received_at < now() - ($2::int * interval '1 second')
-                   AND retry_exhausted = FALSE
                  ORDER BY received_at
                  LIMIT $3
                )
                UPDATE collector_raw_notifications AS raw
                SET decode_status = $4,
                    retry_exhausted = TRUE,
-                   retry_exhaustion_reason = $5,
+                   retry_exhaustion_reason = CASE
+                     WHEN raw.retry_exhausted THEN raw.retry_exhaustion_reason
+                     ELSE $5 END,
                    last_decode_attempt_at = now()
                FROM doomed
                WHERE raw.id = doomed.id
                  AND raw.decode_status = ANY($1::text[])
-                 AND raw.retry_exhausted = FALSE
                RETURNING raw.id""",
             pending_expiry_status_list(), expiry_seconds, batch_size,
             EXPIRED_DECODE_STATUS, PENDING_EXPIRY_REASON,
@@ -189,3 +208,56 @@ async def retention_loop(pool: asyncpg.Pool) -> None:
         except Exception as exc:
             LOG.warning("raw_retention_cycle_failed error=%s", type(exc).__name__)
             await asyncio.sleep(60)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """CLI for one bounded retention cycle while the collector is stopped."""
+    parser = argparse.ArgumentParser(
+        description="Run one bounded raw-notification retention cycle "
+        "(expire stale pending rows, then delete expired terminal rows).",
+    )
+    parser.add_argument(
+        "--database-url", default=None,
+        help="PostgreSQL DSN; defaults to the DATABASE_URL environment variable",
+    )
+    return parser.parse_args(argv)
+
+
+async def run_retention_once(database_url: str) -> dict[str, int]:
+    """Run a single bounded expire+delete cycle. Returns row counts."""
+    retention_seconds, batch_size = retention_settings_from_env()
+    expiry_seconds, expiry_batch_size = pending_expiry_settings_from_env()
+    pool = await asyncpg.create_pool(
+        database_url, min_size=1, max_size=2, command_timeout=20,
+    )
+    try:
+        expired = await expire_stale_pending_notifications(
+            pool, expiry_seconds=expiry_seconds, batch_size=expiry_batch_size,
+        )
+        deleted = await delete_expired_terminal_notifications(
+            pool, retention_seconds=retention_seconds, batch_size=batch_size,
+        )
+    finally:
+        await pool.close()
+    LOG.info("raw_retention_once expired=%s deleted=%s", expired, deleted)
+    return {"expired": expired, "deleted": deleted}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """One-shot CLI entry point. Returns a process exit code."""
+    args = parse_args(argv)
+    database_url = (args.database_url or os.getenv("DATABASE_URL", "")).strip()
+    if not database_url:
+        print("DATABASE_URL is required (or pass --database-url)", file=sys.stderr)
+        return 2
+    try:
+        result = asyncio.run(run_retention_once(database_url))
+    except RuntimeError as exc:
+        print(f"raw_retention_configuration_invalid: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -17,6 +17,19 @@ def parse_args():
     return parser.parse_args()
 
 
+def require_no_manual_hold(alert_types: list[str]) -> None:
+    """Refuse when any unresolved alert is not a slot regression.
+
+    A manual_integrity_hold (or any unknown alert type) must never be
+    cleared by this manual path: it needs separate operator review, exactly
+    as the quorum tool refuses it. An empty list is allowed here -- a
+    blocked provider with no unresolved alerts is still the operator's
+    explicit, evidence-backed call -- but any non-regression alert refuses.
+    """
+    if any(alert_type != "provider_slot_regression" for alert_type in alert_types):
+        raise ValueError("manual_or_unknown_integrity_hold_requires_separate_review")
+
+
 async def main():
     args = parse_args()
     evidence = args.evidence_reference.strip()
@@ -50,6 +63,15 @@ async def main():
             )
             if not blocked:
                 raise SystemExit("provider is not integrity-blocked; no change made")
+            unresolved_alerts = await conn.fetch(
+                """SELECT alert_type FROM collector_integrity_alerts
+                   WHERE provider_id=$1 AND resolved_at IS NULL FOR UPDATE""",
+                args.provider_id,
+            )
+            try:
+                require_no_manual_hold([row["alert_type"] for row in unresolved_alerts])
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
             await conn.execute(
                 """UPDATE collector_provider_checkpoints SET
                    last_reconciled_slot=$2, updated_at=now() WHERE provider_id=$1""",
@@ -64,7 +86,8 @@ async def main():
             await conn.execute(
                 """UPDATE collector_integrity_alerts SET resolved_at=now(),
                    evidence_reference=$2
-                   WHERE provider_id=$1 AND resolved_at IS NULL""",
+                   WHERE provider_id=$1 AND alert_type='provider_slot_regression'
+                     AND resolved_at IS NULL""",
                 args.provider_id, evidence,
             )
         print(f"reconciled provider={args.provider_id} verified_slot={args.verified_slot}")

@@ -920,15 +920,31 @@ async def decode_and_persist(
             status = "failed_transaction"
         else:
             decoded_views = []
+            decode_failed = False
             for source, transaction in provider_transactions:
                 if (transaction.get("meta") or {}).get("err") is not None:
                     continue
                 observed_at = transaction_observed_at(transaction)
-                events = decode_transaction(transaction, registry)
+                try:
+                    events = decode_transaction(transaction, registry)
+                except Exception as exc:
+                    # The decoder itself failed on data that escaped the
+                    # per-instruction guards. That is evidence of a decoder
+                    # bug for operator review, not a retryable RPC miss: the
+                    # row must not burn the 20-attempt budget and leak as
+                    # pending. It is marked 'decode_error' below.
+                    decode_failed = True
+                    LOG.warning(
+                        "decode failed provider=%s signature=%s error_type=%s",
+                        source.provider_id, signature[:10], type(exc).__name__,
+                    )
+                    break
                 decoded_views.append((source, transaction, observed_at, events))
 
             fingerprints = {decoded_event_fingerprint(events) for _, _, _, events in decoded_views}
-            if len(fingerprints) > 1:
+            if decode_failed:
+                status = "decode_error"
+            elif len(fingerprints) > 1:
                 status = "pending"
                 LOG.warning("provider_decode_conflict signature=%s providers=%s",
                             signature[:10],
@@ -995,6 +1011,19 @@ async def decode_and_persist(
                decoder_version=$3 WHERE id=$1""",
             raw_id, status, DECODER_VERSION,
         )
+        if status == "decode_error":
+            # Quarantine the row: 'decode_error' is never expired by
+            # retention and never re-claimed by the retry loop, so an
+            # operator can inspect the raw transaction. The peer rows for
+            # the same signature/slot are marked below by the shared
+            # update, since the same transaction fails the same decoder.
+            await conn.execute(
+                """UPDATE collector_raw_notifications SET retry_exhausted=TRUE,
+                   retry_exhaustion_reason='decode_error',
+                   last_decode_attempt_at=now()
+                   WHERE id=$1 AND retry_exhausted=FALSE""",
+                raw_id,
+            )
         if len(provider_transactions) == expected_sources and status != "pending":
             # A fully cross-checked hydration covers every watched program in this
             # signature. Mark peer notification rows to avoid duplicate RPC work.

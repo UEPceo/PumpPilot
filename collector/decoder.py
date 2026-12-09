@@ -318,7 +318,13 @@ def decode_transaction(transaction: dict[str, Any], registry: dict[str, dict[str
             actor = account_map.get("user")
         if not actor or not mint:
             continue
-        exact_quote_amount = _exact_quote_in_argument(raw, definition)
+        try:
+            exact_quote_amount = _exact_quote_in_argument(raw, definition)
+        except ValueError:
+            # A malformed exact quote-in argument skips only this
+            # instruction, exactly like a malformed creator argument: one
+            # bad instruction must not abort the whole transaction decode.
+            continue
         # PumpSwap's exact quote-in amount is the pool quote-side input. It is
         # only the traded token's buy notional when the target mint is base_mint.
         # If the target token is quote_mint, this instruction is wallet-facing
