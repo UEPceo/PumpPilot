@@ -30,19 +30,21 @@ Set independent random values for `PUMPPILOT_JWT_SECRET` and `PUMPPILOT_INTERNAL
 
 ## Configured RPC pair health
 
-Market context, capital-flow health and learning-calibration readiness are evaluated against exactly the two provider IDs configured by `SOLANA_PROVIDER_A_ID` and `SOLANA_PROVIDER_B_ID`. Historical provider rows such as a retired Helius feed remain in the database for audit, but cannot accidentally block or satisfy the active pair. Both configured feeds must be registered, enabled, connected, unblocked and have a fresh heartbeat. A missing, duplicate, stale or integrity-blocked provider keeps the gate closed.
+Market context, capital-flow health and learning-calibration readiness are evaluated against exactly the two provider IDs configured by `SOLANA_PROVIDER_A_ID` and `SOLANA_PROVIDER_B_ID`. Historical provider rows such as a retired Helius feed remain in the database for audit, but cannot accidentally block or satisfy the active pair. Both configured feeds must be registered, enabled, connected, unblocked and have a fresh heartbeat for the event-quorum gate to open. A missing, duplicate, stale or integrity-blocked provider keeps the gate closed.
+
+That "both healthy" rule is the *gate*, not the *reconciliation* rule. Reconciling one provider's latch needs only the *peer* provider healthy (see "Mainnet RPC integrity reconciliation" below); if both are latched, use `--allow-blocked-peer` as documented in [PAPER_VPS_RECOVERY.md](../docs/PAPER_VPS_RECOVERY.md#3-reconcile-the-solana-public-integrity-latch). Demanding both healthy before reconciling either is impossible while a latch exists.
 
 The VPS example uses `publicnode` (PublicNode) and `solana-public` (Solana Foundation `api.mainnet-beta.solana.com`). The ID `solana-public` is not PublicNode. Keep these IDs on the hosts named below.
 
 ## Mainnet RPC integrity reconciliation
 
-If one mainnet RPC has an integrity latch from a historical slot regression, do not clear `integrity_blocked` manually. After deploying the current collector and confirming both configured providers are healthy, run:
+If one mainnet RPC has an integrity latch from a historical slot regression, do not clear `integrity_blocked` manually. After deploying the current collector and confirming the *peer* provider is healthy (the target may be latched), run:
 
 ```bash
 docker compose --env-file deployment/.env -f deployment/docker-compose.yml exec -T collector python -m collector.reconcile_provider_quorum --provider-id solana-public
 ```
 
-The command independently calls `getSlot(finalized)` on both configured HTTPS RPCs, requires distinct provider IDs and hostnames, fresh heartbeats, both provider checkpoints caught up to their high-water slots, and a maximum 32-slot gap. It only clears a target latch caused solely by `provider_slot_regression` inside a database transaction after every check passes. A `manual_integrity_hold` or unknown alert type is never auto-cleared and requires separate review. The integrity alert stores a SHA-256-linked evidence record with provider IDs, hostnames and verified slots. Any missing or inconsistent evidence exits without changing the latch.
+The command independently calls `getSlot` with `confirmed` commitment on both configured HTTPS RPCs, requires distinct provider IDs and hostnames, fresh heartbeats, both provider checkpoints caught up to their high-water slots, and a maximum 32-slot gap. It only clears a target latch caused solely by `provider_slot_regression` inside a database transaction after every check passes. A `manual_integrity_hold` or unknown alert type is never auto-cleared and requires separate review. The integrity alert stores a SHA-256-linked evidence record with provider IDs, hostnames and verified slots. Any missing or inconsistent evidence exits without changing the latch.
 
 This validates provider slot integrity; the separate `real-data-dual-rpc-observation` workflow must still demonstrate matching decoded on-chain events from both sources before the feed is accepted as event quorum.
 
@@ -84,7 +86,28 @@ SOLANA_PROVIDER_B_BEARER_TOKEN=
 
 The hosts must stay different. HTTP pacing defaults to 1.5 s between calls to one provider and a 60 s cooldown after HTTP 429. Do not treat either free endpoint as an uninterrupted feed.
 
-The collector Compose defaults are deliberately conservative: two HTTP workers, a 200-item in-memory decode queue, durable retry batches of two every 15 seconds, a 15-minute retry age, and a 60%/25% queue high/low watermark. Durable retries pause while fresh websocket work is backlogged. Token-risk sampling is limited to one mint per refresh cycle. Shutdown allows up to 180 seconds to drain queued work. These values preserve RPC headroom; do not increase concurrency or shorten provider pacing until observed request-unit and 429 telemetry justifies it. Raw notifications remain persisted even when they are not hydrated immediately.
+The collector Compose defaults are deliberately conservative: two HTTP workers, a 200-item in-memory decode queue, durable retry batches of twenty every 15 seconds, a 15-minute retry age, and a 60%/25% queue high/low watermark. Durable retries pause while fresh websocket work is backlogged. Pending raw rows older than 48 hours are marked `expired` (migration 062) in batches of 5000 and then removed by the existing terminal-row retention; terminal rows older than 48 hours are deleted in small batches. Token-risk sampling is limited to one mint per refresh cycle. Shutdown allows up to 180 seconds to drain queued work. These values preserve RPC headroom; do not increase concurrency or shorten provider pacing until observed request-unit and 429 telemetry justifies it. Raw notifications remain persisted even when they are not hydrated immediately.
+
+### Collector knobs: `.env.example` vs Compose vs code defaults
+
+Three sources can set a collector knob, and they have not always agreed.
+Precedence is: value in `deployment/.env` (interpolated by Compose) >
+Compose `:-default` > code default. A knob that Compose never passes can
+only ever take the code default, whatever `.env.example` says.
+
+| Knob | `deployment/.env.example` | Compose default | Code default | Actually runs when `.env` is copied from the example |
+| --- | --- | --- | --- | --- |
+| `COLLECTOR_PENDING_RETRY_BATCH_SIZE` | 20 | 20 | 20 | 20 (PR #356; Compose used to default to 2, which silently overrode the code default) |
+| `COLLECTOR_PENDING_EXPIRY_HOURS` / `COLLECTOR_PENDING_EXPIRY_BATCH` | 48 / 5000 | 48 / 5000 (now passed through) | 48 / 5000 | 48 / 5000 (Compose did not pass these before, so the example values never took effect) |
+| `TOKEN_RISK_REFRESH_SECONDS` | 180 | 60 | 180 | 180 from the example; 60 only when the variable is unset in `.env` |
+| `COLLECTOR_SLOT_REGRESSION_TOLERANCE_SLOTS` | — (not listed) | — (not passed) | 32 | 32; a slot dip of 32 or fewer slots never latches `integrity_blocked` (PR #353) |
+| `COLLECTOR_MAX_HTTP_CONCURRENCY`, `COLLECTOR_MAX_PENDING_DECODE`, `COLLECTOR_PENDING_RETRY_INTERVAL_SECONDS`, `COLLECTOR_PENDING_MAX_AGE_SECONDS`, `COLLECTOR_SHUTDOWN_GRACE_SECONDS`, `TOKEN_RISK_BATCH_SIZE`, `COLLECTOR_RPC_MIN_INTERVAL_SECONDS`, `COLLECTOR_RPC_429_COOLDOWN_SECONDS` | as in example | same as example | same | as in example |
+
+When adding a knob, add it in all three places (`.env.example`, Compose
+`environment:`, code default) or document why one source is deliberately
+absent. The standalone `docker-compose.collector.yml` / `.env.collector.example`
+at the repo root are a separate dev path and still default the retry batch
+to 2; they are not the VPS deployment.
 
 ## Safe update of an existing VPS deployment
 
@@ -94,7 +117,7 @@ After the relevant PRs have merged to `main`, the existing VPS checkout can be u
 cd /opt/PumpPilot && bash deployment/apply_vps_update.sh
 ```
 
-The script refuses to run outside the `main` branch or with a dirty working tree, requires `deployment/.env` permissions no broader than 0600, checks free space on the checkout, PostgreSQL volume and backup filesystem, and creates a verified custom-format PostgreSQL backup under `/var/backups/pumppilot/` before any schema change. It validates Compose, applies ordered migrations, then rebuilds and recreates only the API, collector and PAPER runtime. It verifies migrations 052–056 plus the raw `received_at` and decoded `observed_at` indexes, the validity of `idx_collector_raw_retry_fair`, the Jupiter transaction-hash columns and integrity constraint, the localnet queue and PAPER risk constraints, API health, required running services, the configured account's durable LIVE control remains `disabled`, PAPER-only execution cluster and Devnet signing/broadcast/runner flags. It also reports the configured PAPER account's pause/freeze state, recent integrity/freeze reasons, open positions, fills and closed outcomes; it never unfreezes or replaces an account.
+The script refuses to run outside the `main` branch or with a dirty working tree, requires `deployment/.env` permissions no broader than 0600, checks free space on the checkout, PostgreSQL volume and backup filesystem, and creates a verified custom-format PostgreSQL backup under `/var/backups/pumppilot/` before any schema change. Disk preflight is two rules, and it was the second one that blocked the 2026-12-09 deployment: at least 5 GiB free on each of the checkout, backup and PostgreSQL-volume filesystems, **and** the backup filesystem must hold the full logical database size plus 5 GiB free before the backup starts (custom-format dumps are compressed, but no compression ratio is assumed). On 2026-12-09 the VPS had 45 GiB free on a 96 GiB disk against a 47 GiB database, about 4.4 GiB short. It validates Compose, applies ordered migrations, then rebuilds and recreates only the API, collector and PAPER runtime. It verifies migrations 052–062 (including 057 mint-extension controls and 062 pending-row expiry), the raw `received_at` and decoded `observed_at` indexes, the validity of `idx_collector_raw_retry_fair`, the Jupiter transaction-hash columns and integrity constraint, the localnet queue and PAPER risk constraints, API health, required running services, the configured account's durable LIVE control remains `disabled`, PAPER-only execution cluster and Devnet signing/broadcast/runner flags. It also reports the configured PAPER account's pause/freeze state, recent integrity/freeze reasons, open positions, fills and closed outcomes; it never unfreezes or replaces an account.
 
 It reports the exact decoded-event quorum for `publicnode` + `solana-public` over the last ten minutes. A zero count is a warning, not a success condition; event quorum still has to be observed before entry gates can open. The script never clears an RPC integrity latch, starts the localnet acceptance worker, signs a transaction or broadcasts anything. Do not bypass a failed preflight or rerun blindly; inspect its exact failure first.
 
@@ -107,7 +130,7 @@ docker compose --env-file deployment/.env -f deployment/docker-compose.yml ps
 docker compose --env-file deployment/.env -f deployment/docker-compose.yml logs -f collector paper-runtime
 ```
 
-The API and collector image entrypoint applies ordered SQL migrations before the service process starts, including when Compose reuses an older one-shot migrate container. The first boot after the raw-table indexes can take tens of minutes; the API health check allows that startup and becomes healthy as soon as `/health` responds. The Rust paper runtime waits for API health and refuses readiness if account/ledger/learner recovery fails. A failed runtime must be investigated; do not bypass reconciliation. Terminal raw notifications older than 48 hours are deleted in small batches. Pending and retry rows are kept.
+The API and collector image entrypoint applies ordered SQL migrations before the service process starts, including when Compose reuses an older one-shot migrate container. The first boot after the raw-table indexes can take tens of minutes; the API health check allows that startup and becomes healthy as soon as `/health` responds. The Rust paper runtime waits for API health and refuses readiness if account/ledger/learner recovery fails. A failed runtime must be investigated; do not bypass reconciliation. Terminal raw notifications older than 48 hours are deleted in small batches. Pending rows older than 48 hours are first marked `expired` (migration 062) and then removed by the same terminal retention; they are not kept indefinitely. Retry rows are reprocessed in batches of 20 until their attempts are exhausted.
 
 ## PAPER localnet worker (opt-in, disabled by default)
 
@@ -170,6 +193,17 @@ The execution journal is stored in PostgreSQL migration 039, separate from PAPER
 
 - PostgreSQL has no published host port.
 - API is published only on `127.0.0.1:8080`; it is not directly internet-accessible.
+- **TLS reverse proxy: not present (open, audit E1; blocks #334).** There is no
+  reverse-proxy service in this repo and no TLS termination in front of the
+  API, so the configured Android endpoint is unreachable in practice. A proxy
+  added later must provide: TLS termination, WSS upgrade for the graph/lab
+  streams, authentication and rate limiting, and it must keep the internal
+  routes (`/internal/*`, HMAC-only) blocked even though they require HMAC.
+  Which proxy (Caddy, nginx, or Tailscale serve) and where its certificate
+  comes from is still an open design decision — there is no domain for this
+  VPS in the repo — so this runbook documents the requirement instead of
+  prescribing an implementation. Do not expose the plain HTTP port publicly
+  as a workaround.
 - RPC credentials remain in the collector environment and are not passed to Android.
 - PostgreSQL persists in the named `pumppilot-postgres` volume. Configure encrypted off-host backups and test restores.
 - Restrict SSH, firewall all unused ports, keep Docker/host patched, and use a TLS reverse proxy before pairing Android devices.

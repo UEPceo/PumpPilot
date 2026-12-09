@@ -9,23 +9,37 @@ Acceso a la VPS por red privada Tailscale, no por SSH expuesto a internet.
 - La API de PumpPilot sigue solo en `127.0.0.1:8080` y PostgreSQL sin puerto publicado. Tailscale no los expone; solo permite llegar a la VPS por su IP privada `100.x` para luego usar SSH / `docker compose` en local.
 - Alcance: solo PAPER. Nunca LIVE, nunca claves de Turnkey, seeds ni fondos. No se toca el volumen de PostgreSQL sin backup previo, y nunca se fusiona nada sin aprobación por PR.
 
-## Lo que ya está preparado por Muse
+## Estado actual (verificado el 8 dic 2026)
 
-1. Muse ha iniciado el alta en Tailscale y está pendiente de aprobación del propietario. Enlace de aprobación (válido 5 días):
-   https://login.tailscale.com/a/gd54755d18d2a3198
-   Sin esa aprobación en la consola de Tailscale, Muse no está en la red.
-2. Script de instalación para la VPS: `deployment/setup-tailscale.sh` (en este PR / en este paquete).
-3. Este runbook.
+Todo lo de esta sección ya está hecho; se conserva como registro, no como
+tarea pendiente.
+
+1. Muse está aprobado y conectado a la tailnet como dispositivo `muse`
+   (IP `100.87.226.71`, estado `Connected` verificado el 8 dic 2026). El
+   enlace de aprobación de esta sección ya no es necesario.
+2. La VPS está instalada con Tailscale a nivel de host como `pumppilot-vps`
+   (IP `100.105.105.41`, Ubuntu 24.04, host `vmi3814641`, `/opt/PumpPilot`).
+3. Tailscale SSH está desactivado (`tailscale set --ssh=false`): con `--ssh`
+   intercepta el puerto 22 y bloquea el login por clave; se usa el SSH
+   normal de OpenSSH.
+4. La clave Ed25519 de Muse está instalada como usuario `pumppilot-ops`
+   (grupo `docker`) y el login SSH por Tailscale está verificado desde el 8
+   dic 2026 a las 22:29. No hace falta crear otra clave ni otro usuario para
+   Muse.
+5. Script de instalación para la VPS: `deployment/setup-tailscale.sh`.
+6. Este runbook.
 
 ## Paso 1 — Propietario: aprobar a Muse en Tailscale
 
-1. Abrir el enlace de arriba y aprobar el dispositivo `muse`.
-2. Confirmar en la consola de Tailscale que `muse` aparece como conectado.
-3. Decirle a Muse que ya está aprobado. Muse lo verifica con `tailscale status`.
+Ya hecho el 8 dic 2026 (ver "Estado actual" arriba). Si Muse aparece como
+desconectado en la consola, es un problema de conectividad, no de
+aprobación: revisar `tailscale status` en ambos extremos antes de tocar la
+aprobación.
 
 ## Paso 2 — Propietario: instalar Tailscale en la VPS (una sola vez)
 
-Necesita un acceso inicial a la VPS por SSH / consola del proveedor, porque Tailscale aún no está instalado ahí. Es el único paso que no puede hacer Muse desde fuera.
+Ya hecho el 8 dic 2026 (ver "Estado actual" arriba). Los pasos siguientes
+se conservan solo para reinstalar desde cero o para otra VPS.
 
 En la VPS, como root o con sudo:
 
@@ -51,22 +65,25 @@ Anotar la IP Tailscale de la VPS (empieza por `100.`) y su nombre MagicDNS, por 
 
 ## Paso 3 — Propietario: crear el usuario SSH para Muse
 
-Si no se usó el script, o para dar acceso a otra persona:
+Ya hecho para Muse el 8 dic 2026 (ver "Estado actual" arriba). Los pasos
+siguientes son solo para dar acceso a otra persona:
 
 ```bash
-sudo useradd -m -s /bin/bash -G docker pumppilot-ops
-sudo mkdir -p /home/pumppilot-ops/.ssh
-sudo chmod 700 /home/pumppilot-ops/.ssh
-# Añadir la clave pública de Muse / del ingeniero a authorized_keys, permisos 600
+# Para otra persona: crear su propio usuario (no reutilizar pumppilot-ops)
+sudo useradd -m -s /bin/bash -G docker <usuario>
+sudo mkdir -p /home/<usuario>/.ssh
+sudo chmod 700 /home/<usuario>/.ssh
+# Añadir solo la clave pública del ingeniero a authorized_keys, permisos 600
 # Nunca pegar claves privadas en el chat ni en el repo.
-sudo chown -R pumppilot-ops:pumppilot-ops /home/pumppilot-ops/.ssh
+sudo chown -R <usuario>:<usuario> /home/<usuario>/.ssh
 ```
 
-Muse no tiene aún una clave SSH propia para la VPS. El propietario debe crearla / recibirla por un canal seguro y poner solo la parte pública en `authorized_keys`. La clave privada nunca se comparte por chat.
+La clave privada nunca se comparte por chat; el propietario la recibe por
+un canal seguro y pone solo la parte pública en `authorized_keys`.
 
-Una vez hecho, decirle a Muse:
+Una vez hecho, decirle al ingeniero:
 - nombre Tailscale o IP `100.x` de la VPS,
-- usuario SSH (`pumppilot-ops`),
+- su usuario SSH,
 - y cómo le llega la clave (o que la VPS ya la tiene puesta).
 
 ## Paso 4 — Muse: verificar el acceso

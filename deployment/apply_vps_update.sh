@@ -248,10 +248,12 @@ FROM (VALUES
   ('054_jupiter_unsigned_order_transactions.sql'),
   ('055_paper_strategy_risk_policy.sql'),
   ('056_verified_launch_metadata_completeness.sql'),
+  ('057_mint_extension_controls.sql'),
   ('058_raw_notification_received_at_index.sql'),
   ('059_decoded_events_observed_at_index.sql'),
   ('060_paper_entry_freeze_cause.sql'),
-  ('061_operator_paper_unpause.sql')
+  ('061_operator_paper_unpause.sql'),
+  ('062_raw_notification_expired_status.sql')
 ) AS expected(version)
 LEFT JOIN schema_migrations applied ON applied.version=expected.version
 WHERE applied.version IS NULL;
@@ -457,7 +459,7 @@ fi
 echo
 echo "=== VPS update verification ==="
 "${COMPOSE[@]}" ps
-echo "Required schema migrations, including 058 and 059: applied"
+echo "Required schema migrations, including 057, 058, 059, 060, 061 and 062: applied"
 echo "Retry fairness index: valid"
 echo "Raw received_at index: valid"
 echo "Decoded observed_at index: valid"
@@ -489,4 +491,4 @@ fi
 
 echo
 echo "No integrity latch was cleared, no localnet operation was started, and no transaction was signed or broadcast."
-echo "If solana-public remains integrity-blocked, reconcile it separately only after reviewing both providers' finalized slots."
+echo "If solana-public remains integrity-blocked, reconcile it separately only after reviewing both providers' confirmed slots."

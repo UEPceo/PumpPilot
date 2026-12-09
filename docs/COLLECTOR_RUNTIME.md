@@ -35,20 +35,72 @@ docker compose -f docker-compose.collector.yml logs -f collector
 ```
 Migration files are in `collector/migrations/`. `collector/migrate.py` records each applied filename in `schema_migrations`. The container runs as non-root, read-only, with all Linux capabilities dropped.
 
+Scope note: the commands in this section use the standalone collector files at the repo root (`docker-compose.collector.yml`, `.env.collector.example`). The VPS deployment uses `deployment/docker-compose.yml` and `deployment/.env` instead — see [VPS_DEPLOYMENT.md](../deployment/VPS_DEPLOYMENT.md). The two stacks share the image and migrations, not the compose file.
+
+## Worker supervision and startup validation
+
+`collector/worker.py:main()` runs the background loops under a supervisor
+(PR #364) instead of a bare `asyncio.gather`. The supervised tasks are the
+per-provider consumers, the decode workers, the pending reprocessor, the
+monitor/discovery loops, the quote loops and the retention loop. The
+supervisor waits with `asyncio.wait(..., return_when=FIRST_COMPLETED)`:
+
+- A task that raises is logged with its type and recreated from its factory
+  after a short backoff (`COLLECTOR_TASK_RESTART_DELAY_SECONDS`, default 5 s).
+- A task that returns normally (impossible for these loops) is logged and
+  recreated the same way.
+- A cancelled task cancels the rest and propagates cancellation, so a
+  cancellation of `main()` (for example via SIGINT) shuts the worker down
+  instead of restarting it. Note this is cancellation, not a SIGTERM
+  handler: `docker stop` still sends SIGTERM, which terminates the process
+  without draining — that gap (audit P2-10) is still open and is not fixed
+  here.
+
+Deterministic configuration errors do **not** go through the restart loop.
+`main()` calls `validate_startup_config()` before the supervisor starts, so a
+bad knob (for example an out-of-range retry batch) fails fast at startup
+instead of restarting every 5 s. Only failures that happen after a healthy
+start are supervised and retried.
+
+## Container entrypoint allowlist
+
+The API and collector images start through `collector.runtime_entry`, which
+applies ordered migrations and then execs the Compose command. The entrypoint
+only accepts a module of the exact form `collector.<name>`:
+
+- it must start with `collector.`, contain exactly one dot, and `<name>` must
+  be a valid Python identifier (no `.py` suffix, no `__init__`);
+- `collector.runtime_entry` itself is never accepted.
+
+Anything else exits with `collector_runtime_module_not_allowed` (or
+`collector_runtime_command_unrecognized` when the command shape itself is
+unparseable). The error message now prints the rejected module and the
+allowed form, e.g. `python -m collector.api`. In particular, `python -m
+collector.api.py` and `python collector/api.py` are rejected by design: the
+entrypoint never executes a file path, only a module.
+
 ## Integrity controls
-- A provider slot moving backwards relative to its persisted high-water checkpoint latches `integrity_blocked` and writes one unresolved alert per provider.
+- A provider slot moving backwards relative to its persisted high-water checkpoint latches `integrity_blocked` and writes one unresolved alert per provider — but only when the dip is larger than the tolerance. Slot regressions of 32 slots or fewer are tolerated and never latch (`COLLECTOR_SLOT_REGRESSION_TOLERANCE_SLOTS`, default 32, PR #353); the 1- and 5-slot dips seen on the free endpoints on 2026-12-09 no longer block the feed.
 - A subsequent heartbeat does not clear the latch.
 - A disconnected provider remains disconnected even if a previous reconciliation was recorded.
-- An operator may run `docker compose -f docker-compose.collector.yml run --rm collector python -m collector.reconcile_provider --provider-id ... --verified-slot ... --evidence-reference ...` only after independently backfilling and verifying through at least the previous high-water slot and confirming the provider has caught up. The command records the evidence reference and clears the latch; it does not fabricate backfill data.
+- An operator may clear a latch in one of two ways, and they are not equivalent:
+  - **Quorum tool (default):** `python -m collector.reconcile_provider_quorum --provider-id … [--observation-minutes 5] [--allow-blocked-peer]`. Proves confirmed-slot continuity for both providers over several minutes (every sample forward, gap ≤ 32 slots, past the regression watermark). The peer must normally be healthy; `--allow-blocked-peer` is only for the both-blocked deadlock, and only when the peer's unresolved alerts are all `provider_slot_regression` — a manual hold still refuses. See [PAPER_VPS_RECOVERY.md](PAPER_VPS_RECOVERY.md#3-reconcile-the-solana-public-integrity-latch).
+  - **Manual tool (exception):** `docker compose -f docker-compose.collector.yml run --rm collector python -m collector.reconcile_provider --provider-id ... --verified-slot ... --evidence-reference ...` only after independently backfilling and verifying through at least the previous high-water slot and confirming the provider has caught up. The command records the evidence reference and clears the latch; it does not fabricate backfill data, but it performs no live slot proof — the operator's evidence is the only check.
 - The worker does not infer missing slots from absence of program logs. Solana slots may be skipped. Authoritative block coverage and fork rollback reconciliation remain a separate adapter.
 
 ## Current limitations and release gates
 - No provider credentials are included; two provider accounts and endpoint pairs must be provisioned by the operator.
 - No live data connection has been exercised in this repository CI. Tests are deterministic and offline.
 - The worker uses confirmed commitment, not processed commitment, and is an observer only.
-- It does not yet backfill authoritative block coverage, reconcile forks automatically, calculate token balance deltas, price fees, obtain sell quotes or execute paper orders.
+- It does not yet backfill authoritative block coverage or reconcile forks automatically. (A manual backfill tool, `collector.backfill`, exists; authoritative coverage reconciliation is still a separate adapter.)
 - The authenticated graph query/stream API and consented lab session relay are implemented; Android client integration is tracked separately.
 - No transaction signing, wallet custody or live trading exists.
+
+What this section used to say is now out of date, so it is stated here
+explicitly: the worker *does* compute owner-level token balance deltas, the
+collector *does* obtain size-specific sell quotes (PumpSwap/Jupiter), and the
+paper runtime *is* a continuous supervised process (see below) — none of
+those are limitations any more.
 
 
 ## Authenticated graph API and lab relay (PR #9)
@@ -135,7 +187,7 @@ The API exposes server-to-server paper-ledger routes, disabled unless the API pr
 
 Each request signs the exact HTTP method, path, timestamp, nonce and SHA-256 body digest using HMAC-SHA256. Timestamps outside a 30-second window, malformed signatures and replayed nonces are rejected. Migration 011 stores one-time nonces with a short expiry. This secret is separate from the mobile JWT secret and must be generated independently, stored only in server/runtime secret stores, and never sent to Android or included in telemetry.
 
-The routes do not accept mobile bearer tokens. The API currently provides the authenticated persistence boundary; a Rust HTTP client and collector startup integration are separate follow-up work. Do not treat this as an active paper runtime until the Rust engine calls these routes, startup recovery is mandatory, and periodic reconciliation is running. Keep the API's internal routes blocked at any public reverse proxy even though HMAC is required.
+The routes do not accept mobile bearer tokens. The Rust engine now calls these routes from a continuous supervised paper runtime (see "Rust paper engine client" below): startup recovery is mandatory and periodic reconciliation runs. The earlier warning not to treat this as an active paper runtime no longer applies to the VPS stack. Keep the API's internal routes blocked at any public reverse proxy even though HMAC is required.
 
 
 ### Rust paper engine client
@@ -144,4 +196,4 @@ The Rust engine now includes a dependency-free HMAC-SHA256 HTTP client for the t
 
 PaperBook exposes copy-on-write open_persisted/close_persisted methods. They build a candidate in-memory state, persist the corresponding fill and position snapshot, and publish the candidate only after the API acknowledges the database commit. A lost response can be retried with the same idempotency key. The Rust HMAC implementation is checked against a fixed cross-language vector matching the Python API verifier.
 
-The client is not yet started by the collector Compose stack, and startup snapshot deserialization/restoration is not yet wired into a long-running Rust paper process. The HTTP calls are synchronous and intended for paper orchestration, not a latency-sensitive live execution path. Do not enable continuous paper operation until startup recovery, account-state restoration, adaptive-control persistence and a process supervisor are integrated.
+The client is started by the collector Compose stack as the `paper-runtime` service, which runs continuously (`PAPER_OBSERVATION_MINUTES: "0"`). Startup snapshot deserialization/restoration is wired into the long-running Rust paper process, and periodic reconciliation runs on `PAPER_RECONCILE_INTERVAL_SECONDS` (default 15 s). The HTTP calls are synchronous and intended for paper orchestration, not a latency-sensitive live execution path.

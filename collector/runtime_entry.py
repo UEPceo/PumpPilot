@@ -24,7 +24,12 @@ def parse_module_command(argv: list[str]) -> tuple[str, list[str]]:
     else:
         raise SystemExit("collector_runtime_command_unrecognized")
     if module == "collector.runtime_entry" or not _allowed_module(module):
-        raise SystemExit("collector_runtime_module_not_allowed")
+        raise SystemExit(
+            "collector_runtime_module_not_allowed: "
+            f"{module!r} is not an allowed entrypoint; "
+            "use 'python -m collector.<name>' where <name> is a single valid "
+            "identifier (exactly one dot, no '.py' suffix, e.g. collector.api)"
+        )
     return module, extra
 
 

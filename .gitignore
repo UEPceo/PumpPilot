@@ -9,3 +9,5 @@
 # Local secrets/configuration
 .env
 .env.*.local
+__pycache__/
+*.pyc

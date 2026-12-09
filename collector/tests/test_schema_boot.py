@@ -60,6 +60,14 @@ class SchemaBootTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             parse_module_command(["python", "-m", "os.system"])
 
+    def test_runtime_entry_rejection_names_the_module_and_the_allowed_form(self):
+        with self.assertRaisesRegex(
+            SystemExit,
+            r"collector_runtime_module_not_allowed.*collector\.api\.py.*"
+            r"python -m collector\.<name>",
+        ):
+            parse_module_command(["python", "-m", "collector.api.py"])
+
     def test_retention_keeps_retry_rows_and_rejects_a_short_window(self):
         self.assertEqual(
             terminal_status_list(),
@@ -91,9 +99,13 @@ class DeploymentEntrypointTests(unittest.TestCase):
         self.assertIn('command: ["python", "-m", "collector.api"]', compose)
         self.assertIn("start_period: 75m", compose)
         script = (root / "deployment" / "apply_vps_update.sh").read_text(encoding="utf-8")
+        self.assertIn("057_mint_extension_controls.sql", script)
         self.assertIn("058_raw_notification_received_at_index.sql", script)
+        self.assertIn("062_raw_notification_expired_status.sql", script)
         self.assertIn("idx_collector_raw_received_at", script)
         self.assertIn("idx_collector_decoded_events_observed_at", script)
+        self.assertNotIn("getSlot(finalized)", script)
+        self.assertNotIn("finalized slots", script)
 
 
 if __name__ == "__main__":
