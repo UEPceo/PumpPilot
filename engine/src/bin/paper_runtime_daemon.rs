@@ -444,8 +444,18 @@ fn open_candidate_paper_position(
         .map_err(|error| format!("paper_entry_strategy_input_fetch:{error}"))?;
     let decoded = decode_collector_strategy_input_json(envelope.as_bytes(), mint)
         .map_err(|error| format!("paper_entry_strategy_input_decode:{error:?}"))?;
-    let build = adapt_collector_strategy_input(decoded, mint, now_ms())
+    let mut build = adapt_collector_strategy_input(decoded, mint, now_ms())
         .map_err(|error| format!("paper_entry_strategy_input_rejected:{error:?}"))?;
+    // The rugpull screen's sell-quote freshness gate (<=1,500 ms) must measure the
+    // fresh decision-boundary quote fetched above, not the stored Jupiter poller
+    // quote (60 s poll, accepted up to 120 s) carried by the envelope. Refresh the
+    // snapshot before any gate reads it; the gate itself is unchanged and still
+    // judges the age at this decision instant.
+    build.refresh_rugpull_sell_quote(
+        quote.sell_output_lamports,
+        quote_age_with_elapsed_ms(quote.age_ms, quote_received_at),
+        quote.sell_price_impact_pct,
+    );
     if !build.missing_evidence.is_empty() {
         return Ok(None);
     }
@@ -679,12 +689,34 @@ fn process_candidate_preselection(
             let decoded = decode_collector_strategy_input_json(source_envelope.as_bytes(), mint)
                 .map_err(|error| format!("strategy_input_evidence_decode:{error:?}"))?;
             let (adapter_status, decision_json) = match adapt_collector_strategy_input(decoded, mint, now_ms()) {
-                Ok(build) => {
+                Ok(mut build) => {
                     // Use the same restored, outcome-trained learner as the position supervisor.
                     // Regime is inferred from validated candles; setup IDs are stable pattern buckets.
                     let indicators = analyze_indicators(&build.input.candles);
                     let regime = indicators.as_ref().map(|value| value.regime as u8).unwrap_or(0);
                     let setup = adaptive_setup_bucket(&build.input.candles);
+                    // The rugpull screen's sell-quote gate measures the stored Jupiter
+                    // poller quote, so it almost always reports SellQuoteStale. Spend
+                    // one fresh decision-boundary quote only when it is the sole
+                    // remaining rugpull blocker; the refreshed screen is judged on the
+                    // real quote, and every other missing-evidence entry still forces
+                    // WATCH. A failed fetch keeps the stored-quote screen, fail-closed.
+                    if pumppilot_engine::rugpull::fresh_sell_quote_could_unblock(&build.input.rugpull) {
+                        match client.paper_round_trip_quote(mint, quote_size_lamports, 3) {
+                            Ok(quote) => {
+                                let received_at = Instant::now();
+                                build.refresh_rugpull_sell_quote(
+                                    quote.sell_output_lamports,
+                                    quote_age_with_elapsed_ms(quote.age_ms, received_at),
+                                    quote.sell_price_impact_pct,
+                                );
+                            }
+                            Err(_) => {
+                                eprintln!("paper_runtime_preselection_rugpull_quote_unavailable mint={}",
+                                    &mint[..mint.len().min(10)]);
+                            }
+                        }
+                    }
                     // The builder's missing-evidence gate is authoritative. Never bypass it
                     // by invoking the learner directly on a partially populated StrategyInput.
                     let base_decision = build.evaluate();
