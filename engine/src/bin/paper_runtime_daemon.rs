@@ -189,9 +189,58 @@ fn record_degraded_heartbeat(
 }
 
 
-fn json_field<'a>(object: &'a str, key: &str) -> Option<&'a str> {
+/// Find the start offset of the raw JSON value for a top-level member key.
+/// Only keys at depth 1 (direct members of the passed object) match: a
+/// plain substring search returns the first occurrence anywhere, so a
+/// nested member of the same name shadows the top-level field. That is
+/// exactly the candidate-queue shape: `readiness_evidence` (which itself
+/// carries `strategy_input_ready` / `entry_authorized`) is emitted before
+/// the candidate's own top-level `strategy_input_ready` / `entry_authorized`,
+/// so the naive reader judged the nested readiness copy, not the column.
+fn json_top_level_value_start(object: &str, key: &str) -> Option<usize> {
     let needle = format!("\"{}\":", key);
-    let start = object.find(&needle)? + needle.len();
+    let bytes = object.as_bytes();
+    let mut index = 0usize;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'"' => {
+                if depth == 1 && object[index..].starts_with(&needle) {
+                    return Some(index + needle.len());
+                }
+                in_string = true;
+                index += 1;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                index += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn json_field<'a>(object: &'a str, key: &str) -> Option<&'a str> {
+    let start = json_top_level_value_start(object, key)?;
     let tail = object[start..].trim_start();
     if let Some(value) = tail.strip_prefix('"') {
         let end = value.find('"')?;
@@ -203,8 +252,7 @@ fn json_field<'a>(object: &'a str, key: &str) -> Option<&'a str> {
 }
 
 fn json_raw_value<'a>(object: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{}\":", key);
-    let start = object.find(&needle)? + needle.len();
+    let start = json_top_level_value_start(object, key)?;
     let tail = object[start..].trim_start();
     let offset = object.len() - tail.len();
     let bytes = tail.as_bytes();
@@ -1680,6 +1728,29 @@ mod tests {
     fn candidate_evidence_parser_rejects_unterminated_json() {
         let object = r#"{"readiness_evidence":{"nested":[1,2}"#;
         assert_eq!(json_raw_value(object, "readiness_evidence"), None);
+    }
+
+    #[test]
+    fn json_reader_reads_top_level_readiness_not_the_nested_copy() {
+        // Audit 2026-12-09 P2-2: the API emits readiness_evidence (which
+        // itself carries strategy_input_ready / entry_authorized) before
+        // the candidate's own top-level fields. A naive first-occurrence
+        // reader returns the nested copy; the gate must read the column.
+        let object = r#"{"mint":"11111111111111111111111111111111","state":"awaiting_engine_input","readiness_evidence":{"strategy_input_ready":true,"entry_authorized":true},"strategy_input_ready":false,"entry_authorized":false,"last_seen_at_ms":123}"#;
+        assert_eq!(json_field(object, "strategy_input_ready"), Some("false"));
+        assert_eq!(json_field(object, "entry_authorized"), Some("false"));
+        assert_eq!(json_field(object, "mint"), Some("11111111111111111111111111111111"));
+        assert_eq!(
+            json_raw_value(object, "readiness_evidence"),
+            Some(r#"{"strategy_input_ready":true,"entry_authorized":true}"#)
+        );
+        // A key that exists only nested is not a top-level member.
+        assert_eq!(json_field(r#"{"readiness_evidence":{"only_nested":true}}"#, "only_nested"), None);
+        // Nested string values never match, even when they contain the key.
+        assert_eq!(
+            json_field(r#"{"note":"strategy_input_ready\":true","strategy_input_ready":false}"#, "strategy_input_ready"),
+            Some("false")
+        );
     }
 
     #[test]
