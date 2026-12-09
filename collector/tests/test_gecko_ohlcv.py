@@ -1,8 +1,10 @@
+import asyncio
 import unittest
 from datetime import datetime, timezone
 from decimal import Decimal
+from unittest.mock import AsyncMock, patch
 
-from collector.gecko_ohlcv import parse_ohlcv_rows, _positive_decimal, fetch_ohlcv
+from collector.gecko_ohlcv import parse_ohlcv_rows, _positive_decimal, fetch_ohlcv, run_ohlcv_loop
 
 
 class GeckoOhlcvTests(unittest.TestCase):
@@ -97,6 +99,50 @@ class GeckoFetchDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         response = FakeResponse([payload[:9], payload[9:21], payload[21:]])
         result = await fetch_ohlcv(FakeSession(response), "Pool1")
         self.assertEqual(result, {"data": {"attributes": {"ohlcv_list": []}}})
+
+
+class ClaimRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_claim_timeout_does_not_kill_ohlcv_loop(self):
+        # asyncpg pool/command timeouts surface as asyncio.TimeoutError.
+        calls = {"claim": 0}
+
+        async def flaky_claim(pool):
+            calls["claim"] += 1
+            if calls["claim"] == 1:
+                raise asyncio.TimeoutError("pool acquire timed out")
+            return None
+
+        with (
+            patch("collector.gecko_ohlcv.claim_next_pair", side_effect=flaky_claim),
+            patch("collector.gecko_ohlcv.CLAIM_RETRY_DELAY_SECONDS", 0.01),
+        ):
+            # The loop must survive the failed claim and keep polling; the
+            # only way out is the wait_for timeout, i.e. the loop is alive.
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(run_ohlcv_loop(object(), object()), timeout=0.5)
+        self.assertGreaterEqual(calls["claim"], 2)
+
+    async def test_reservation_timeout_does_not_kill_ohlcv_loop(self):
+        calls = {"claim": 0, "reserve": 0}
+
+        async def flaky_claim(pool):
+            calls["claim"] += 1
+            return ("Mint1", "Pair1") if calls["claim"] == 1 else None
+
+        async def flaky_reserve(pool):
+            calls["reserve"] += 1
+            raise asyncio.TimeoutError("pool acquire timed out")
+
+        with (
+            patch("collector.gecko_ohlcv.claim_next_pair", side_effect=flaky_claim),
+            patch("collector.gecko_ohlcv.reserve_global_request_slot",
+                  side_effect=flaky_reserve),
+            patch("collector.gecko_ohlcv.CLAIM_RETRY_DELAY_SECONDS", 0.01),
+        ):
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(run_ohlcv_loop(object(), object()), timeout=0.5)
+        self.assertEqual(calls["reserve"], 1)
+        self.assertGreaterEqual(calls["claim"], 2)
 
 
 if __name__ == "__main__":

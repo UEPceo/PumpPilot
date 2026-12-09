@@ -24,6 +24,8 @@ LOG = logging.getLogger("pumppilot.market_observer")
 BASE_URL = "https://api.dexscreener.com"
 BATCH_SIZE = 30
 POLL_INTERVAL_SECONDS = max(2, int(os.getenv("MARKET_POLL_INTERVAL_SECONDS", "2")))
+# Short pause after a failed claim so a sick pool is not hammered in a hot loop.
+CLAIM_RETRY_DELAY_SECONDS = 5
 TOKEN_REFRESH_SECONDS = max(15, int(os.getenv("MARKET_TOKEN_REFRESH_SECONDS", "30")))
 SHADOW_LABEL_INTERVAL_SECONDS = max(15, int(os.getenv("SHADOW_LABEL_INTERVAL_SECONDS", "30")))
 
@@ -343,7 +345,17 @@ async def run_with_pool(pool: asyncpg.Pool) -> None:
         async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
             ohlcv_task = await start_ohlcv_task(pool, session)
             while True:
-                mints = await claim_tokens(pool)
+                try:
+                    mints = await claim_tokens(pool)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    # A claim failure (e.g. asyncpg pool/command timeout) must
+                    # not kill the observer loop and the whole collector
+                    # process: back off briefly and try again next round.
+                    LOG.warning("market snapshot claim failed type=%s", type(exc).__name__)
+                    await asyncio.sleep(CLAIM_RETRY_DELAY_SECONDS)
+                    continue
                 if mints:
                     try:
                         pairs = await fetch_pairs(session, mints)
