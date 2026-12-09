@@ -535,6 +535,20 @@ async def _record_pumpswap_quote_poll_result(pool, mint: str, result: str) -> No
             )
 
 
+def validate_quote_size_config() -> None:
+    """Fail fast unless PUMPSWAP_QUOTE_SIZE_SOL is a finite 0.001-5 SOL size.
+
+    The quote size is deterministic env config: a bad value can never become
+    good by retrying, so validate it at collector startup (worker.py) instead
+    of letting the background-task supervisor log and recreate this loop
+    every few seconds forever. The loop still calls this first, as
+    defence-in-depth for direct callers.
+    """
+    if (not PUMPSWAP_QUOTE_SIZE_SOL.is_finite()
+            or not Decimal("0.001") <= PUMPSWAP_QUOTE_SIZE_SOL <= Decimal("5")):
+        raise RuntimeError("PUMPSWAP_QUOTE_SIZE_SOL_must_be_between_0.001_and_5")
+
+
 async def pumpswap_quote_loop(pool) -> None:
     """Quote graduated PumpSwap SOL pools discovered from live market snapshots.
 
@@ -544,9 +558,7 @@ async def pumpswap_quote_loop(pool) -> None:
     Market snapshots select candidates only; all quote state and fees are then
     re-read from two independent RPC providers.
     """
-    if (not PUMPSWAP_QUOTE_SIZE_SOL.is_finite()
-            or not Decimal("0.001") <= PUMPSWAP_QUOTE_SIZE_SOL <= Decimal("5")):
-        raise RuntimeError("PUMPSWAP_QUOTE_SIZE_SOL_must_be_between_0.001_and_5")
+    validate_quote_size_config()
     timeout = aiohttp.ClientTimeout(total=15)
     connector = aiohttp.TCPConnector(limit=8, ttl_dns_cache=300)
     semaphore = asyncio.Semaphore(1)

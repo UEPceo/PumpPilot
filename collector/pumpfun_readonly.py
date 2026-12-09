@@ -123,6 +123,25 @@ async def poll_linked_wallets(pool: asyncpg.Pool, client: PumpFunReadOnlyClient)
     return saved
 
 
+def readonly_poll_seconds() -> int:
+    """Poll interval for the read-only API. A non-numeric value is a config error, not a transient failure."""
+    try:
+        return max(60, int(os.getenv("PUMPFUN_READ_POLL_SECONDS", "60")))
+    except ValueError as exc:
+        raise RuntimeError("PUMPFUN_READ_POLL_SECONDS_invalid") from exc
+
+
+def validate_readonly_config() -> None:
+    """Fail fast on a bad read-only poll interval, but only when the API is enabled.
+
+    Without PUMPFUN_API_KEY the loop parks forever and never reads the value,
+    so a stale bad value there must not fail startup.
+    """
+    if not os.getenv("PUMPFUN_API_KEY", "").strip():
+        return
+    readonly_poll_seconds()
+
+
 async def pumpfun_readonly_loop(pool: asyncpg.Pool) -> None:
     api_key = os.getenv("PUMPFUN_API_KEY", "").strip()
     if not api_key:
@@ -132,7 +151,7 @@ async def pumpfun_readonly_loop(pool: asyncpg.Pool) -> None:
     timeout = aiohttp.ClientTimeout(total=10, connect=4)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         client = PumpFunReadOnlyClient(api_key, session)
-        interval = max(60, int(os.getenv("PUMPFUN_READ_POLL_SECONDS", "60")))
+        interval = readonly_poll_seconds()
         while True:
             started = asyncio.get_running_loop().time()
             try:
