@@ -11,7 +11,7 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -587,11 +587,17 @@ impl PaperLedgerClient {
         let address = (self.host.as_str(), self.port).to_socket_addrs()
             .map_err(|e| PaperLedgerClientError(format!("internal runtime DNS: {e}")))?
             .next().ok_or_else(|| PaperLedgerClientError("internal runtime host did not resolve".into()))?;
-        let mut stream = TcpStream::connect_timeout(&address, timeout)
+        // The nominal timeout is a hard deadline for the whole request:
+        // connect, write and every response-read retry share it. Retrying
+        // a timed-out read with a fresh full timeout multiplied the
+        // nominal timeout by up to 3x, so a 5 s calibration read could
+        // block a cycle for 15 s and race the 60 s refresh cadence.
+        let deadline = Instant::now() + timeout;
+        let mut stream = TcpStream::connect_timeout(
+            &address, deadline.saturating_duration_since(Instant::now()),
+        )
             .map_err(|e| PaperLedgerClientError(format!("internal runtime connect: {e}")))?;
-        stream.set_read_timeout(Some(timeout))
-            .map_err(|e| PaperLedgerClientError(format!("internal runtime read timeout: {e}")))?;
-        stream.set_write_timeout(Some(timeout))
+        stream.set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())))
             .map_err(|e| PaperLedgerClientError(format!("internal runtime write timeout: {e}")))?;
         let header = format!(
             "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-PumpPilot-Timestamp: {}\r\nX-PumpPilot-Nonce: {}\r\nX-PumpPilot-Signature: {}\r\n\r\n",
@@ -604,6 +610,12 @@ impl PaperLedgerClient {
         let mut read_succeeded = false;
         let mut last_read_error = None;
         for attempt in 0..=2 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(PaperLedgerClientError("internal runtime read: timeout".into()));
+            }
+            stream.set_read_timeout(Some(remaining))
+                .map_err(|e| PaperLedgerClientError(format!("internal runtime read timeout: {e}")))?;
             let mut limited = (&mut stream).take((MAX_RESPONSE_BYTES + 1) as u64);
             match limited.read_to_end(&mut response) {
                 Ok(_) => { read_succeeded = true; break; }
@@ -852,6 +864,36 @@ mod tests {
         server.join().unwrap();
     }
 
+    #[test]
+    fn stalled_response_cannot_exceed_the_nominal_timeout() {
+        // Audit 2026-12-09 P2-3: the nominal timeout is a hard deadline
+        // for the whole request. The old code retried a timed-out read
+        // with a fresh full timeout, so a 500 ms read could take ~1.5 s
+        // (3 x 500 ms plus sleeps) and race the 60 s refresh cadence.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            // Hold the connection open without responding; the client's
+            // read must time out instead of hanging on a silent server.
+            thread::sleep(Duration::from_secs(10));
+            drop(socket);
+        });
+        let client = PaperLedgerClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            "test-runtime-secret-which-is-longer-than-32-bytes",
+            Duration::from_millis(500),
+        ).unwrap();
+        let started = Instant::now();
+        let error = client.send_with_timeout(
+            "GET", "/internal/v1/runtime/calibration", b"", Duration::from_millis(500),
+        ).expect_err("stalled server must time out");
+        let elapsed = started.elapsed();
+        assert!(error.0.contains("timeout"), "error names the timeout: {error}");
+        assert!(elapsed < Duration::from_millis(1100), "elapsed {elapsed:?} exceeds the deadline");
+        drop(server);
+    }
+
 
     fn mock_http_server(status: u16, body: &'static str) -> (u16, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1015,7 +1057,13 @@ mod tests {
     }
 
     #[test]
-    fn strategy_evidence_read_retries_transient_timeout_without_resending_request() {
+    #[test]
+    fn strategy_evidence_read_fails_fast_on_stall_without_resending_request() {
+        // Audit 2026-12-09 P2-3: the nominal timeout is a hard deadline
+        // for the whole request. A 50 ms budget cannot cover a 100 ms
+        // server stall: the read must fail fast instead of multiplying
+        // the timeout across retries, and the request must still be sent
+        // exactly once (never resent).
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
@@ -1030,26 +1078,30 @@ mod tests {
                     break;
                 }
             }
+            // Exactly one request: the client never resends, even on timeout.
+            assert_eq!(received.windows(3).filter(|w| *w == b"GET").count(), 1);
             thread::sleep(Duration::from_millis(100));
             let body = r#"{"evidence":"ready"}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(), body
             );
-            socket.write_all(response.as_bytes()).unwrap();
+            let _ = socket.write_all(response.as_bytes());
         });
         let client = PaperLedgerClient::new(
             &format!("http://127.0.0.1:{port}"),
             "runtime-client-secret-long-enough-for-hmac",
             Duration::from_millis(50),
         ).unwrap();
-        let response = client.send_with_timeout(
+        let started = Instant::now();
+        let error = client.send_with_timeout(
             "GET",
             "/internal/v1/market/11111111111111111111111111111111/strategy-input-evidence",
             b"",
             Duration::from_millis(50),
-        ).unwrap();
-        assert_eq!(response, r#"{"evidence":"ready"}"#);
+        ).expect_err("100 ms stall must exceed the 50 ms deadline");
+        assert!(error.0.contains("timeout"), "error names the timeout: {error}");
+        assert!(started.elapsed() < Duration::from_millis(500), "deadline multiplied: {:?}", started.elapsed());
         server.join().unwrap();
     }
 
