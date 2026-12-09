@@ -22,7 +22,7 @@ from collector.paper_ledger import create_paper_account
 
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
-JWT_SECRET = "test-jwt-secret"
+JWT_SECRET = "kill-switch-integration-jwt-secret"
 OPERATOR = "kill-switch-integration"
 REASON = "integration test halt"
 
@@ -147,6 +147,7 @@ class LiveKillSwitchIntegrationTests(unittest.IsolatedAsyncioTestCase):
         }
 
     async def test_engage_disarms_live_and_freezes_every_paper_account(self):
+        engaged_before = await self._event_count("engaged")
         result = await engage_kill_switch(
             self.pool, operator_id=OPERATOR, reason=REASON,
         )
@@ -173,7 +174,7 @@ class LiveKillSwitchIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(validated["entries_frozen"])
         self.assertEqual(validated["entry_freeze_cause"], "risk_limit")
 
-        self.assertEqual(await self._event_count("engaged"), 1)
+        self.assertEqual(await self._event_count("engaged") - engaged_before, 1)
         status = await get_kill_switch_status(self.pool)
         self.assertTrue(status["engaged"])
         self.assertEqual(status["reason"], REASON)
@@ -194,6 +195,7 @@ class LiveKillSwitchIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await assert_live_entries_allowed(conn)
 
     async def test_release_needs_confirmation_and_resumes_nothing(self):
+        released_before = await self._event_count("released")
         await engage_kill_switch(self.pool, operator_id=OPERATOR, reason=REASON)
         with self.assertRaisesRegex(
             ValueError, "kill_switch_release_requires_explicit_confirmation",
@@ -212,7 +214,7 @@ class LiveKillSwitchIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "released")
         self.assertFalse(result["engaged"])
         self.assertEqual(result["released_by"], OPERATOR)
-        self.assertEqual(await self._event_count("released"), 1)
+        self.assertEqual(await self._event_count("released") - released_before, 1)
 
         # Re-arm of the latch alone resumes nothing: paper accounts stay
         # frozen and live controls stay disabled.
@@ -229,7 +231,7 @@ class LiveKillSwitchIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.pool, operator_id=OPERATOR, reason="repeat release", confirm=True,
         )
         self.assertEqual(again["status"], "already_released")
-        self.assertEqual(await self._event_count("released"), 1)
+        self.assertEqual(await self._event_count("released") - released_before, 1)
 
     async def test_api_routes_are_hmac_authenticated(self):
         engage_path = "/internal/v1/live/kill-switch/engage"
