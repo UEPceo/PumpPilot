@@ -823,13 +823,23 @@ impl PaperBook {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 self.latch_integrity_freeze();
-                let _ = client.freeze_account(account_id, "snapshot_transport_or_validation_failure");
+                // A refused server freeze must not be silent: the local
+                // latch holds for this process, but a restart would restore
+                // the account unfrozen. Surface the failure in the error so
+                // the daemon logs and stops instead of continuing unfrozen.
+                // Only the stable reason code is embedded; the transport
+                // detail stays out of the daemon's fatal log line.
+                if client.freeze_account(account_id, "snapshot_transport_or_validation_failure").is_err() {
+                    return Err(format!("{error}:paper_freeze_failed:snapshot_transport_or_validation_failure"));
+                }
                 return Err(error.to_string());
             }
         };
         if self.reconcile_snapshot(snapshot).is_err() {
             self.latch_integrity_freeze();
-            let _ = client.freeze_account(account_id, "local_remote_reconciliation_divergence");
+            if client.freeze_account(account_id, "local_remote_reconciliation_divergence").is_err() {
+                return Err("paper_ledger_reconciliation_failed:paper_freeze_failed:local_remote_reconciliation_divergence".into());
+            }
             return Err("paper_ledger_reconciliation_failed".into());
         }
         Ok(())

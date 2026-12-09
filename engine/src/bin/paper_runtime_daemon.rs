@@ -174,6 +174,25 @@ fn adaptive_learning_refreshed_log(new_closed_outcomes: usize, total_closed_outc
     )
 }
 
+/// Freeze the PAPER account and fail closed when the freeze itself is
+/// refused. A `let _ =` here lets the daemon run on as if the account
+/// were frozen while the server still allows entries — fail-open if the
+/// API is down. The failure is logged loudly and returned, so callers
+/// stop the daemon instead of operating unfrozen after an integrity
+/// failure. Returns the freeze reason on failure for the caller to
+/// combine with the original error.
+fn freeze_account_checked(
+    client: &PaperLedgerClient, account_id: &str, reason: &str,
+) -> Result<(), String> {
+    client.freeze_account(account_id, reason).map_err(|error| {
+        eprintln!(
+            "paper_runtime_freeze_failed reason={} error={}",
+            reason, safe_heartbeat_error(&error.to_string())
+        );
+        format!("paper_freeze_failed:{reason}")
+    })
+}
+
 
 // The collector envelope is retained as audit evidence, but its root-level
 // entry_authorization_supported flag is metadata, not a credential. The API's
@@ -1588,7 +1607,9 @@ fn persist_and_apply_market_directives(
                     eprintln!("paper_runtime_review_exit_waiting_for_fresh_exact_quantity_sell_quote position_id={}", position_id);
                 }
                 Err(error) => {
-                    let _ = client.freeze_account(account_id, "paper_runtime_review_exit_persistence_failed");
+                    if let Err(freeze_error) = freeze_account_checked(client, account_id, "paper_runtime_review_exit_persistence_failed") {
+                        return Err(format!("paper_runtime_review_exit:{error}:{freeze_error}"));
+                    }
                     return Err(format!("paper_runtime_review_exit:{error}"));
                 }
             }
@@ -1690,7 +1711,9 @@ fn persist_and_apply_market_directives(
                 ) {
                     Ok(fill) => fill,
                     Err(error) => {
-                        let _ = client.freeze_account(account_id, "paper_partial_exit_persistence_failed");
+                        if let Err(freeze_error) = freeze_account_checked(client, account_id, "paper_partial_exit_persistence_failed") {
+                            return Err(format!("paper_partial_exit_persistence_failed:{error}:{freeze_error}"));
+                        }
                         eprintln!("paper_partial_exit_persistence_failed position_id={} error={}", position_id, error);
                         continue;
                     }
@@ -2117,21 +2140,25 @@ fn run() -> Result<(), String> {
     let mut book = match PaperBook::restore_persisted(&client, &account_id) {
         Ok(book) => book,
         Err(error) => {
-            let _ = client.freeze_account(&account_id, "startup_position_recovery_failed");
             record_startup_failure_heartbeat(
                 &client, &account_id, &instance_id, started_at_ms, &error,
             );
+            if let Err(freeze_error) = freeze_account_checked(&client, &account_id, "startup_position_recovery_failed") {
+                return Err(format!("startup_position_recovery_failed:{freeze_error}"));
+            }
             return Err(format!("startup_position_recovery_failed:{}", safe_heartbeat_error(&error)));
         }
     };
     let mut runtime = AdaptiveNetEdgeRuntime::default();
     for position in book.positions().into_iter().filter(|position| !position.closed) {
         if let Err(error) = runtime.restore_position_controller_state(&client, &account_id, &position.position_id) {
-            let _ = client.freeze_account(&account_id, "startup_adaptive_controller_state_recovery_failed");
             record_degraded_heartbeat(
                 &client, &account_id, &instance_id, started_at_ms, 0, &book,
                 &runtime, 0, 0, 0, 0, 0, &error,
             );
+            if let Err(freeze_error) = freeze_account_checked(&client, &account_id, "startup_adaptive_controller_state_recovery_failed") {
+                return Err(format!("startup_adaptive_controller_state_recovery_failed:{freeze_error}"));
+            }
             return Err(format!("startup_adaptive_controller_state_recovery_failed:{}:{}",
                                position.position_id, safe_heartbeat_error(&error)));
         }
@@ -2139,11 +2166,13 @@ fn run() -> Result<(), String> {
     let restored = match runtime.restore_learner_history(&client, &account_id) {
         Ok(count) => count,
         Err(error) => {
-            let _ = client.freeze_account(&account_id, "startup_edge_history_recovery_failed");
             record_degraded_heartbeat(
                 &client, &account_id, &instance_id, started_at_ms, 0, &book,
                 &runtime, 0, 0, 0, 0, 0, &error,
             );
+            if let Err(freeze_error) = freeze_account_checked(&client, &account_id, "startup_edge_history_recovery_failed") {
+                return Err(format!("startup_edge_history_recovery_failed:{freeze_error}"));
+            }
             return Err(format!("startup_edge_history_recovery_failed:{}", safe_heartbeat_error(&error)));
         }
     };
@@ -2201,13 +2230,15 @@ fn run() -> Result<(), String> {
         let reconcile_started = Instant::now();
         if let Err(error) = book.reconcile_persisted(&client, &account_id) {
             let reconcile_ms = reconcile_started.elapsed().as_millis();
-            let _ = client.freeze_account(&account_id, "paper_runtime_reconciliation_failed");
             record_degraded_heartbeat(
                 &client, &account_id, &instance_id, started_at_ms, cycles, &book,
                 &runtime, restored as u64, 0, 0, 0, 0, &error,
             );
             eprintln!("paper_runtime_integrity_failure={};reconcile_ms={reconcile_ms}",
                      safe_heartbeat_error(&error));
+            if let Err(freeze_error) = freeze_account_checked(&client, &account_id, "paper_runtime_reconciliation_failed") {
+                return Err(format!("paper_runtime_reconciliation_failed:{freeze_error}"));
+            }
             if max_cycles > 0 && cycles >= max_cycles { break Err(error); }
             continue;
         }
@@ -2220,7 +2251,8 @@ fn run() -> Result<(), String> {
         let learned_outcomes = match runtime.refresh_learner_history(&client, &account_id) {
             Ok(count) => count,
             Err(error) => {
-                let _ = client.freeze_account(&account_id, "adaptive_learning_history_refresh_failed");
+                freeze_account_checked(&client, &account_id, "adaptive_learning_history_refresh_failed")
+                    .map_err(|freeze_error| format!("adaptive_learning_history_refresh_failed:{freeze_error}"))?;
                 eprintln!("paper_runtime_adaptive_learning_refresh_failed={error}");
                 0
             }
@@ -2266,7 +2298,6 @@ fn run() -> Result<(), String> {
             match persist_and_apply_market_directives(&client, &account_id, &mut book, &mut runtime, market_concurrency) {
                 Ok(result) => result,
                 Err(error) => {
-                    let _ = client.freeze_account(&account_id, "market_observation_or_directive_persistence_failed");
                     record_degraded_heartbeat(
                         &client, &account_id, &instance_id, started_at_ms, cycles, &book,
                         &runtime, restored as u64, candidate_observations,
@@ -2274,6 +2305,9 @@ fn run() -> Result<(), String> {
                     );
                     eprintln!("paper_runtime_market_observation_failure={}",
                              safe_heartbeat_error(&error));
+                    if let Err(freeze_error) = freeze_account_checked(&client, &account_id, "market_observation_or_directive_persistence_failed") {
+                        return Err(format!("market_observation_or_directive_persistence_failed:{freeze_error}"));
+                    }
                     return Err(error);
                 }
             };
@@ -2281,12 +2315,14 @@ fn run() -> Result<(), String> {
         // outcomes to the learner. The learner refresh below reads only the server's
         // reconciled closed-outcome projection; open positions never become samples.
         if let Err(error) = book.reconcile_persisted(&client, &account_id) {
-            let _ = client.freeze_account(&account_id, "post_execution_paper_reconciliation_failed");
             record_degraded_heartbeat(
                 &client, &account_id, &instance_id, started_at_ms, cycles, &book,
                 &runtime, restored as u64, candidate_observations,
                 local_roundtrips_imported, 0, directives, &error,
             );
+            if let Err(freeze_error) = freeze_account_checked(&client, &account_id, "post_execution_paper_reconciliation_failed") {
+                return Err(format!("post_execution_paper_reconciliation_failed:{freeze_error}"));
+            }
             return Err(format!("post_execution_paper_reconciliation:{}", safe_heartbeat_error(&error)));
         }
 
@@ -2316,7 +2352,6 @@ fn run() -> Result<(), String> {
                 ).map_err(|error| format!("paper_runtime_cycle_heartbeat_failed:{error}"))?;
             },
             Err(error) => {
-                let _ = client.freeze_account(&account_id, "periodic_edge_history_recovery_failed");
                 record_degraded_heartbeat(
                     &client, &account_id, &instance_id, started_at_ms, cycles, &book,
                     &runtime, restored as u64, candidate_observations,
@@ -2324,6 +2359,9 @@ fn run() -> Result<(), String> {
                 );
                 eprintln!("paper_runtime_edge_history_failure={}",
                          safe_heartbeat_error(&error));
+                if let Err(freeze_error) = freeze_account_checked(&client, &account_id, "periodic_edge_history_recovery_failed") {
+                    return Err(format!("periodic_edge_history_recovery_failed:{freeze_error}"));
+                }
                 return Err(error);
             }
         }
@@ -2370,6 +2408,8 @@ fn main() -> ExitCode {
 mod candidate_queue_json_tests {
     use super::{adaptive_setup_bucket, candidate_objects, json_field, stale_strategy_input_observation};
     use pumppilot_engine::collector_strategy_input::CollectorAdapterError;
+    use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
+    use std::time::Duration;
 
     #[test]
     fn adaptive_setup_bucket_fails_to_pooled_bucket_on_insufficient_candles() {
@@ -2548,6 +2588,20 @@ mod candidate_queue_json_tests {
         assert!(log.contains("\"total_closed_outcomes\":42"));
         assert!(log.contains("\"entries_frozen_on_error\":false"));
         assert!(!log.contains("\"entries_frozen_on_error\":true"));
+    }
+
+    #[test]
+    fn refused_freeze_is_a_loud_error_not_a_silent_ignore() {
+        // Audit 2026-12-09 P1-5: a freeze the API refuses must fail
+        // closed with its reason, never `let _ =` it away. Point the
+        // client at a port nothing listens on so the freeze is refused.
+        let client = PaperLedgerClient::new(
+            "http://127.0.0.1:1", &"x".repeat(32), Duration::from_secs(1),
+        ).expect("test client builds");
+        let error = super::freeze_account_checked(
+            &client, "test-account-id", "test_freeze_refused",
+        ).expect_err("refused freeze must error");
+        assert_eq!(error, "paper_freeze_failed:test_freeze_refused");
     }
 
     #[test]
