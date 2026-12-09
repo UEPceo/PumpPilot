@@ -206,6 +206,72 @@ async def turnkey_wallet_status(request: web.Request) -> web.Response:
     return web.json_response(await _turnkey_status_for_response(str(account_id) if account_id else None))
 
 
+async def _paper_account_summary(conn, account_id) -> dict | None:
+    """Read-only PAPER account figures for the device telemetry endpoint.
+
+    Same derivation as paper_recovery.recover_account_snapshot (realized-only
+    equity: starting capital plus realized PnL, minus open cost basis and the
+    reserve fraction). No mark-to-market: open positions are carried at cost,
+    so the available capital is an estimate, labelled as such. No new scope
+    and no new route: telemetry already requires the device scope
+    ``strategy:read`` and already selects this same latest account.
+    """
+    row = await conn.fetchrow(
+        """SELECT a.account_id,a.account_mode,a.paused,a.entries_frozen,
+                  a.entry_freeze_cause,a.starting_capital_sol::text AS starting_capital_sol,
+                  a.reserve_fraction::text AS reserve_fraction,
+                  COALESCE(SUM(p.realized_net_pnl_sol),0)::text AS realized_net_pnl_total_sol,
+                  COALESCE(SUM(p.remaining_cost_basis_sol)
+                           FILTER (WHERE p.status='open'),0)::text AS open_cost_basis_exposure_sol,
+                  COUNT(*) FILTER (WHERE p.status='open') AS open_position_count,
+                  COUNT(*) FILTER (WHERE p.status='closed') AS closed_position_count,
+                  (SELECT COUNT(*) FROM paper_fills f
+                     JOIN paper_positions pp ON pp.position_id=f.position_id
+                    WHERE pp.account_id=a.account_id) AS fill_count,
+                  COALESCE((SELECT SUM(f.realized_net_pnl_sol)::text FROM paper_fills f
+                              JOIN paper_positions pp ON pp.position_id=f.position_id
+                             WHERE pp.account_id=a.account_id AND f.side='sell'
+                               AND f.occurred_at>=now()-interval '24 hours'), '0')
+                    AS daily_realized_pnl_24h_sol
+           FROM paper_accounts a
+           LEFT JOIN paper_positions p ON p.account_id=a.account_id
+           WHERE a.account_id=$1
+           GROUP BY a.account_id,a.account_mode,a.paused,a.entries_frozen,
+                    a.entry_freeze_cause,a.starting_capital_sol,a.reserve_fraction""",
+        account_id,
+    )
+    if row is None:
+        return None
+    try:
+        starting = Decimal(row["starting_capital_sol"])
+        realized = Decimal(row["realized_net_pnl_total_sol"])
+        open_exposure = Decimal(row["open_cost_basis_exposure_sol"])
+        reserve_fraction = Decimal(row["reserve_fraction"])
+        daily_pnl = Decimal(row["daily_realized_pnl_24h_sol"])
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    equity = starting + realized
+    reserve = equity * reserve_fraction
+    available = max(Decimal("0"), equity - open_exposure - reserve)
+    return {
+        "account_id": str(row["account_id"]),
+        "account_mode": row["account_mode"],
+        "paused": bool(row["paused"]),
+        "entries_frozen": bool(row["entries_frozen"]),
+        "entry_freeze_cause": row["entry_freeze_cause"],
+        "starting_capital_sol": str(starting),
+        "realized_net_pnl_total_sol": str(realized),
+        "open_cost_basis_exposure_sol": str(open_exposure),
+        "estimated_available_capital_sol": str(available),
+        "daily_realized_pnl_24h_sol": str(daily_pnl),
+        "open_position_count": int(row["open_position_count"]),
+        "closed_position_count": int(row["closed_position_count"]),
+        "fill_count": int(row["fill_count"]),
+        "mark_to_market_available": False,
+        "equity_basis": "realized_only_no_mark_to_market",
+    }
+
+
 async def strategy_telemetry(request: web.Request) -> web.Response:
     await authenticate(request, "strategy:read")
     async with request.app[POOL_KEY].acquire() as conn:
@@ -220,6 +286,9 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
                       strategy_health_updated_at,entries_frozen
                FROM paper_accounts ORDER BY created_at DESC LIMIT 1"""
         )
+        paper_account = None
+        if account is not None:
+            paper_account = await _paper_account_summary(conn, account["account_id"])
         health = None
         decisions = []
         if account is not None:
@@ -316,6 +385,7 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
         "strategy_health_reason": account["strategy_health_reason"] if account else None,
         "strategy_health_updated_at": _json_time(account["strategy_health_updated_at"]) if account else None,
         "entries_frozen": bool(account["entries_frozen"]) if account else True,
+        "paper_account": paper_account,
         "learning_calibration": learning_calibration,
         "health_report": dict(health) if health else None,
         "recent_decisions": [{

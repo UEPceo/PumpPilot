@@ -36,6 +36,9 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
 import java.math.BigDecimal
 
 private val Navy = Color(0xFF080D1A)
@@ -45,22 +48,154 @@ private val Muted = Color(0xFF94A3B8)
 private val Danger = Color(0xFFFF647C)
 private val Good = Color(0xFF54D6A0)
 
-class FeedRepository(private val apiBaseUrl: String, private val client: OkHttpClient = OkHttpClient.Builder()
-    .connectTimeout(5, TimeUnit.SECONDS).readTimeout(0, TimeUnit.MILLISECONDS)
-    .pingInterval(15, TimeUnit.SECONDS).build()) {
+class FeedRepository(
+    private val apiBaseUrl: String,
+    private val client: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS).readTimeout(0, TimeUnit.MILLISECONDS)
+        .pingInterval(15, TimeUnit.SECONDS).build(),
+    private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "pumppilot-feed-reconnect").apply { isDaemon = true }
+    },
+    private val reconnectPolicy: WsReconnectPolicy = WsReconnectPolicy(),
+) {
     private var socket: WebSocket? = null
-    fun connect(listener: WebSocketListener, bearerToken: String?, afterId: Long): Boolean {
+    private val lock = Any()
+    private var resilientActive = false
+    private var resilientListener: WebSocketListener? = null
+    private var reconnectAttempt = 0
+    private var pendingReconnect: ScheduledFuture<*>? = null
+
+    private fun isValidConnect(bearerToken: String?, afterId: Long): Boolean {
         if (!apiBaseUrl.startsWith("https://") || apiBaseUrl.contains(".invalid")) return false
         if (bearerToken.isNullOrBlank() || bearerToken.length > 4096 || bearerToken.any { it.isWhitespace() }) return false
         if (afterId < 0) return false
+        return true
+    }
+
+    fun connect(listener: WebSocketListener, bearerToken: String?, afterId: Long): Boolean {
+        if (!isValidConnect(bearerToken, afterId)) return false
         val url = apiBaseUrl.trimEnd('/').replaceFirst("https://", "wss://") + "/v1/graph/stream?after_id=" + afterId
         val request = Request.Builder().url(url)
             .header("Authorization", "Bearer " + bearerToken)
             .build()
-        socket = client.newWebSocket(request, listener)
+        synchronized(lock) { socket = client.newWebSocket(request, listener) }
         return true
     }
-    fun disconnect() { socket?.close(1000, "user_stop"); socket = null }
+
+    /**
+     * Single-shot [connect] plus auto-reconnect (audit C2): on failure or
+     * close while the feed is wanted, the socket is re-opened with
+     * exponential backoff ([WsReconnectPolicy]) and a fresh access token from
+     * [tokenProvider] (which may refresh the session; it runs on the
+     * reconnect scheduler thread, never on the UI thread). The backoff
+     * resets on every successful open. Reconnecting stops on [disconnect]
+     * or when [tokenProvider] can no longer produce a token (session
+     * expired/revoked), reported via [onGiveUp]. Both callbacks run on
+     * background threads; hop to the main thread before touching UI state.
+     */
+    fun connectWithReconnect(
+        listener: WebSocketListener,
+        initialToken: String?,
+        tokenProvider: () -> String?,
+        afterId: Long,
+        onReconnecting: (attempt: Int, delayMs: Long) -> Unit = { _, _ -> },
+        onGiveUp: (reason: String) -> Unit = {},
+    ): Boolean {
+        disconnect()
+        if (!isValidConnect(initialToken, afterId)) return false
+        val resilientListener = object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                synchronized(lock) { reconnectAttempt = 0 }
+                listener.onOpen(webSocket, response)
+            }
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                listener.onMessage(webSocket, text)
+            }
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                listener.onClosed(webSocket, code, reason)
+                scheduleReconnect(tokenProvider, afterId, onReconnecting, onGiveUp)
+            }
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                listener.onFailure(webSocket, t, response)
+                scheduleReconnect(tokenProvider, afterId, onReconnecting, onGiveUp)
+            }
+        }
+        synchronized(lock) {
+            this.resilientListener = resilientListener
+            resilientActive = true
+            reconnectAttempt = 0
+        }
+        return connect(resilientListener, initialToken, afterId)
+    }
+
+    private fun scheduleReconnect(
+        tokenProvider: () -> String?,
+        afterId: Long,
+        onReconnecting: (attempt: Int, delayMs: Long) -> Unit,
+        onGiveUp: (reason: String) -> Unit,
+    ) {
+        val (attempt, delayMs) = synchronized(lock) {
+            if (!resilientActive) return
+            reconnectAttempt += 1
+            reconnectAttempt to reconnectPolicy.delayForAttempt(reconnectAttempt - 1)
+        }
+        onReconnecting(attempt, delayMs)
+        val future = scheduler.schedule(Runnable {
+            val active = synchronized(lock) { resilientActive }
+            if (!active) return@Runnable
+            val token = try { tokenProvider() } catch (_: Exception) { null }
+            if (token.isNullOrBlank()) {
+                synchronized(lock) { resilientActive = false }
+                onGiveUp("Sesión caducada o revocada. Vuelve a vincular el dispositivo.")
+                return@Runnable
+            }
+            val listener = synchronized(lock) { resilientListener }
+            val opened = try {
+                listener != null && reconnectIfActive(listener, token, afterId)
+            } catch (_: Exception) {
+                false
+            }
+            if (!opened && synchronized(lock) { resilientActive }) {
+                // Local failure while the feed is still wanted: back off and try again.
+                scheduleReconnect(tokenProvider, afterId, onReconnecting, onGiveUp)
+            }
+        }, delayMs, TimeUnit.MILLISECONDS)
+        synchronized(lock) {
+            if (resilientActive) pendingReconnect = future else future.cancel(false)
+        }
+    }
+
+    /**
+     * Like [connect] but only opens the socket while resilient mode is still
+     * active, checked atomically with the socket swap under the same lock, so
+     * a concurrent [disconnect] cannot leak a live socket after the user
+     * stopped the feed.
+     */
+    private fun reconnectIfActive(listener: WebSocketListener, bearerToken: String, afterId: Long): Boolean {
+        if (!isValidConnect(bearerToken, afterId)) return false
+        val url = apiBaseUrl.trimEnd('/').replaceFirst("https://", "wss://") + "/v1/graph/stream?after_id=" + afterId
+        val request = Request.Builder().url(url)
+            .header("Authorization", "Bearer " + bearerToken)
+            .build()
+        synchronized(lock) {
+            if (!resilientActive) return false
+            socket = client.newWebSocket(request, listener)
+        }
+        return true
+    }
+
+    fun disconnect() {
+        val toClose: WebSocket?
+        synchronized(lock) {
+            resilientActive = false
+            pendingReconnect?.cancel(false)
+            pendingReconnect = null
+            resilientListener = null
+            toClose = socket
+            socket = null
+        }
+        toClose?.close(1000, "user_stop")
+    }
 }
 
 private data class ChatMessage(val role: String, val content: String)
@@ -174,6 +309,7 @@ fun PumpPilotScreen() {
     var brainHealth by remember { mutableStateOf("Sin informe") }
     var brainHealthReason by remember { mutableStateOf("") }
     var brainEntriesFrozen by remember { mutableStateOf(false) }
+    var paperAccount by remember { mutableStateOf<PaperAccountSnapshot?>(null) }
     var candidateSummary by remember { mutableStateOf("Candidatos: sin datos") }
     var calibrationSummary by remember { mutableStateOf("Calibración: esperando primer arranque") }
     var brainActions by remember { mutableStateOf(emptyList<String>()) }
@@ -194,12 +330,16 @@ fun PumpPilotScreen() {
         }
     }
 
-    LaunchedEffect(brainExpanded, accessToken, assistantClient) {
+    // Telemetry polls whenever a session exists, not only while the brain
+    // console is expanded: the MODO PAPER panel needs the live account
+    // snapshot from the same payload (audit C1).
+    LaunchedEffect(accessToken, assistantClient) {
         val token = accessToken
-        if (brainExpanded && !token.isNullOrBlank()) {
+        if (!token.isNullOrBlank()) {
             while (true) {
                 try {
                     val telemetry = withContext(Dispatchers.IO) { assistantClient.telemetry(token) }
+                    paperAccount = PaperAccountSnapshot.fromTelemetry(telemetry)
                     brainHealth = telemetry.optString("strategy_health_status", "Sin informe")
                     brainHealthReason = telemetry.optString("strategy_health_reason", "")
                     brainEntriesFrozen = telemetry.optBoolean("entries_frozen", true)
@@ -609,19 +749,38 @@ fun PumpPilotScreen() {
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     Handler(Looper.getMainLooper()).post {
                         connected = false
-                        running = false
-                        status = "Error WSS: " + (t.message ?: "desconocido")
+                        if (running) status = "Conexión WSS perdida — reintentando automáticamente…"
                     }
                 }
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     Handler(Looper.getMainLooper()).post {
                         connected = false
-                        running = false
-                        status = "Canal WSS cerrado"
+                        if (running) status = "Canal WSS cerrado — reintentando automáticamente…"
                     }
                 }
             }
-            val accepted = repository.connect(listener, token, cursor)
+            // Auto-reconnect (audit C2): a dropped socket re-opens with
+            // backoff and a fresh token while the user keeps the feed running.
+            // It only gives up when the session itself is gone.
+            val accepted = repository.connectWithReconnect(
+                listener = listener,
+                initialToken = token,
+                tokenProvider = { sessionManager.currentAccessToken() },
+                afterId = cursor,
+                onReconnecting = { attempt, delayMs ->
+                    Handler(Looper.getMainLooper()).post {
+                        if (running) status = "Reconectando al feed… intento " + attempt +
+                            " · reintento en " + (delayMs / 1000) + "s"
+                    }
+                },
+                onGiveUp = { reason ->
+                    Handler(Looper.getMainLooper()).post {
+                        running = false
+                        connected = false
+                        status = reason
+                    }
+                },
+            )
             if (!accepted) {
                 running = false
                 status = "Endpoint HTTPS no configurado o token inválido. Conexión rechazada."
@@ -653,6 +812,7 @@ fun PumpPilotScreen() {
                 when(tab) {
                     Tab.RADAR -> RadarScreen(
                         running, connected, status, pairingCode, authStatus, accessToken != null,
+                        paperAccount = paperAccount,
                         apiBaseUrl = apiBaseUrl,
                         endpointStatus = endpointStatus,
                         onEndpointSave = { saveApiEndpoint(it) },
@@ -811,6 +971,7 @@ private fun RadarScreen(
     pairingCode: String,
     authStatus: String,
     hasSession: Boolean,
+    paperAccount: PaperAccountSnapshot?,
     apiBaseUrl: String,
     endpointStatus: String,
     onEndpointSave: (String) -> Unit,
@@ -876,8 +1037,21 @@ private fun RadarScreen(
     }
     PanelCard {
         Text("MODO PAPER", color=Cyan, style=MaterialTheme.typography.labelMedium)
-        Text("Saldo PAPER no sincronizado", style=MaterialTheme.typography.titleLarge)
-        Text("El saldo real de la cuenta PAPER aparecerá cuando la app reciba el snapshot autenticado del VPS.", color=Muted)
+        val account = paperAccount
+        if (account == null) {
+            Text("Saldo PAPER sin sincronizar", style=MaterialTheme.typography.titleLarge)
+            Text("El saldo real de la cuenta PAPER aparecerá cuando la app reciba el snapshot autenticado del VPS.", color=Muted)
+        } else {
+            Text(PaperAccountSnapshot.formatSol(account.estimatedAvailableCapitalSol) + " SOL", style=MaterialTheme.typography.titleLarge)
+            Text("Saldo disponible estimado · capital inicial " + PaperAccountSnapshot.formatSol(account.startingCapitalSol) + " SOL", color=Muted)
+            Text("Posiciones abiertas: " + account.openPositionCount + " · Cerradas: " + account.closedPositionCount + " · Fills: " + account.fillCount, color=Muted)
+            Text("PnL realizado total: " + PaperAccountSnapshot.formatSol(account.realizedNetPnlTotalSol) + " SOL · 24 h: " + PaperAccountSnapshot.formatSol(account.dailyRealizedPnl24hSol) + " SOL", color=Muted)
+            Text("Exposición abierta (a coste): " + PaperAccountSnapshot.formatSol(account.openCostBasisExposureSol) + " SOL · sin mark-to-market", color=Muted)
+            if (account.paused || account.entriesFrozen) {
+                Text("CUENTA PAPER EN PAUSA · nuevas entradas congeladas" + (account.entryFreezeCause?.let { " · motivo: $it" } ?: ""), color=Danger, fontSize=12.sp)
+            }
+            if (account.accountMode != null) Text("Cuenta: " + account.accountMode + " · solo lectura", color=Muted, fontSize=12.sp)
+        }
     }
     PanelCard {
         Text("FILTROS DE SEGURIDAD", style=MaterialTheme.typography.titleMedium)
