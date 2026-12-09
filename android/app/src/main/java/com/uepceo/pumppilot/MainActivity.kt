@@ -140,14 +140,14 @@ class FeedRepository(
             reconnectAttempt to reconnectPolicy.delayForAttempt(reconnectAttempt - 1)
         }
         onReconnecting(attempt, delayMs)
-        val future = scheduler.schedule({
+        val future = scheduler.schedule(Runnable {
             val active = synchronized(lock) { resilientActive }
-            if (!active) return@schedule
+            if (!active) return@Runnable
             val token = try { tokenProvider() } catch (_: Exception) { null }
             if (token.isNullOrBlank()) {
                 synchronized(lock) { resilientActive = false }
                 onGiveUp("Sesión caducada o revocada. Vuelve a vincular el dispositivo.")
-                return@schedule
+                return@Runnable
             }
             val listener = synchronized(lock) { resilientListener }
             val opened = try {

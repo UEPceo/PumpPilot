@@ -441,6 +441,13 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await conn.execute(
                     "DELETE FROM paper_decisions WHERE account_id=$1", account_id
                 )
+                # Migration 027's paper_account_live_controls_default trigger
+                # creates one live_execution_controls row per account; it
+                # must go before the account itself (same as
+                # test_strategy_input_exposes_reconciled_account_risk...).
+                await conn.execute(
+                    "DELETE FROM live_execution_controls WHERE account_id=$1", account_id
+                )
                 await conn.execute(
                     "DELETE FROM paper_accounts WHERE account_id=$1", account_id
                 )
