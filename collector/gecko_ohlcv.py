@@ -24,8 +24,22 @@ AGGREGATE = 1
 TIMEFRAME_SECONDS = 60
 CANDLE_LIMIT = 1000
 POLL_INTERVAL_SECONDS = max(60, int(os.getenv("OHLCV_PAIR_REFRESH_SECONDS", "60")))
-# Public GeckoTerminal API documents approximately 10 requests/minute.
-MIN_REQUEST_INTERVAL_SECONDS = max(10.0, float(os.getenv("GECKO_MIN_REQUEST_INTERVAL_SECONDS", "10")) )
+# Cold-tier pairs (history pre-warming only, not gate-critical) are refreshed
+# at most once per OHLCV_COLD_PAIR_REFRESH_SECONDS; hot-tier pairs use
+# POLL_INTERVAL_SECONDS. This keeps the 120 s freshness gate reachable for
+# the pairs the strategy actually evaluates.
+COLD_POLL_INTERVAL_SECONDS = max(
+    POLL_INTERVAL_SECONDS,
+    int(os.getenv("OHLCV_COLD_PAIR_REFRESH_SECONDS", "600")),
+)
+# Public GeckoTerminal limits are documented inconsistently (~10 req/min on the
+# DEX API page, 30 calls/min in CoinGecko support). Stay at the conservative
+# end: 6 s spacing is 10 req/min in steady state. A 429 skips one extra slot
+# (see _is_rate_limited / delay_global_request_slot) instead of assuming the
+# higher figure.
+MIN_REQUEST_INTERVAL_SECONDS = max(
+    6.0, float(os.getenv("GECKO_MIN_REQUEST_INTERVAL_SECONDS", "6"))
+)
 MAX_RESPONSE_BYTES = 2_000_000
 
 
@@ -224,11 +238,16 @@ async def claim_next_pair(pool: asyncpg.Pool) -> tuple[str, str] | None:
                    FROM prioritized c
                    LEFT JOIN collector_ohlcv_poll_state p ON p.pair_address=c.pair_address
                    WHERE p.last_polled_at IS NULL
-                      OR p.last_polled_at < now()-($1::int*interval '1 second')
+                      OR p.last_polled_at < now() - (
+                           CASE WHEN c.priority <= 1
+                                THEN ($1::int * interval '1 second')
+                                ELSE ($2::int * interval '1 second') END
+                         )
                    ORDER BY c.priority ASC,p.last_polled_at ASC NULLS FIRST,
                             c.relevance DESC,c.pair_address
                    LIMIT 1""",
                 POLL_INTERVAL_SECONDS,
+                COLD_POLL_INTERVAL_SECONDS,
             )
             if row is None:
                 return None
@@ -305,6 +324,24 @@ async def reserve_global_request_slot(pool: asyncpg.Pool) -> datetime:
             )
 
 
+def _is_rate_limited(exc: BaseException) -> bool:
+    return isinstance(exc, RuntimeError) and str(exc).startswith("gecko_transient_http_429")
+
+
+async def delay_global_request_slot(pool: asyncpg.Pool, delay_seconds: float) -> None:
+    """Skip one shared-budget slot after a 429 so a too-aggressive spacing
+    self-corrects instead of burning the budget on failed requests."""
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """UPDATE collector_provider_rate_limits
+               SET next_request_at = GREATEST(next_request_at, now())
+                   + ($1::double precision * interval '1 second'),
+                   updated_at = now()
+               WHERE provider = 'geckoterminal'""",
+            float(delay_seconds),
+        )
+
+
 async def run_ohlcv_loop(pool: asyncpg.Pool, session: aiohttp.ClientSession) -> None:
     while True:
         target = await claim_next_pair(pool)
@@ -329,6 +366,11 @@ async def run_ohlcv_loop(pool: asyncpg.Pool, session: aiohttp.ClientSession) -> 
             raise
         except Exception as exc:
             reason = str(exc).replace("\\n", " ")[:140] or type(exc).__name__
+            if _is_rate_limited(exc):
+                try:
+                    await delay_global_request_slot(pool, MIN_REQUEST_INTERVAL_SECONDS)
+                except Exception:
+                    LOG.warning("ohlcv rate-limit backoff failed pair=%s", pair)
             await mark_ohlcv_error(pool, mint, pair, f"{type(exc).__name__}:{reason}")
             LOG.warning("ohlcv poll failed pair=%s type=%s reason=%s",
                         pair, type(exc).__name__, reason)
