@@ -551,14 +551,21 @@ async def apply_entry_freeze_command(pool, account_id: UUID, command: str) -> di
 
 
 async def freeze_paper_account(pool, account_id: UUID, reason: str) -> None:
-    """Durably latch paper account pause/freeze after any integrity or supervisor fault."""
+    """Durably latch paper account pause/freeze after any integrity or supervisor fault.
+
+    An existing risk_limit latch is preserved, never relabelled to integrity:
+    a risk freeze has its own audited recovery path (operator risk review with
+    pre-checks) and must not become clearable by a plain operator unpause.
+    The integrity fault itself is still recorded in paper_integrity_events.
+    """
     if not isinstance(reason, str) or not 1 <= len(reason) <= 160:
         raise ValueError("invalid_freeze_reason")
     async with pool.acquire() as conn:
         async with conn.transaction():
             result = await conn.execute(
                 """UPDATE paper_accounts SET paused=TRUE,entries_frozen=TRUE,
-                          entry_freeze_cause='integrity'
+                          entry_freeze_cause=CASE WHEN entry_freeze_cause='risk_limit'
+                            THEN 'risk_limit' ELSE 'integrity' END
                    WHERE account_id=$1""",
                 account_id,
             )

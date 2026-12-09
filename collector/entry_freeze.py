@@ -47,18 +47,20 @@ def next_entry_freeze_state(
         cause = None
     elif cause not in {STALE, RISK, INTEGRITY}:
         raise ValueError("entry_freeze_cause_rejected")
-    if paused and cause != RISK:
-        cause = INTEGRITY
-    if cause == INTEGRITY:
-        if command == "release_stale":
-            raise ValueError("stale_entry_freeze_not_releasable")
-        return True, True, INTEGRITY
+    # A paused account is never a releasable stale freeze, even when the
+    # stored cause is stale: the pause itself is an integrity-class latch.
     if command == "release_stale":
-        if cause != STALE:
+        if paused or cause != STALE:
             raise ValueError("stale_entry_freeze_not_releasable")
         return False, False, None
-    if command == "latch_pause":
-        return True, True, RISK
+    # A risk latch is never laundered into an integrity latch, even on an
+    # already paused account: risk_limit has its own audited recovery path
+    # (operator risk review) and must not become clearable by a plain
+    # operator unpause of an integrity pause.
     if command == "latch_risk" or cause == RISK:
         return paused, True, RISK
+    if paused:
+        return True, True, INTEGRITY
+    if command == "latch_pause":
+        return True, True, RISK
     return False, True, STALE

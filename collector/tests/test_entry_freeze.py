@@ -38,6 +38,23 @@ class EntryFreezeTests(unittest.TestCase):
             (True, True, INTEGRITY),
         )
 
+    def test_risk_latch_is_not_relabelled_to_integrity_on_a_paused_account(self):
+        # A risk freeze arriving while the account is already paused (stale or
+        # integrity cause) keeps the risk_limit cause, so it stays on the
+        # audited risk-review path instead of becoming clearable by a plain
+        # operator unpause of an integrity pause.
+        self.assertEqual(
+            next_entry_freeze_state(True, True, STALE, "latch_risk"),
+            (True, True, RISK),
+        )
+        self.assertEqual(
+            next_entry_freeze_state(True, True, INTEGRITY, "latch_risk"),
+            (True, True, RISK),
+        )
+        # ... while a paused stale freeze still cannot be released.
+        with self.assertRaisesRegex(ValueError, "stale_entry_freeze_not_releasable"):
+            next_entry_freeze_state(True, True, STALE, "release_stale")
+
     def test_pause_and_non_stale_freeze_are_risk_latches(self):
         self.assertEqual(
             directive_freeze_command("pause_strategy", "rolling_net_expectancy_below_threshold"),
