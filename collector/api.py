@@ -3469,11 +3469,19 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     # never changes the envelope, the digest, or any gate.
     rust_completeness_gaps = missing_rust_completeness_fields(canonical_components)
 
+    # The envelope timestamp is taken here, after the sell-depth ladder and
+    # evidence assembly, not at the start of the handler. The ladder alone
+    # takes ~8-11 s of paced Jupiter quotes, so a timestamp taken up front
+    # arrives stale against the Rust decoder's 10 s envelope window. The
+    # component observed_at_ms values keep the earlier evidence-collection
+    # time; they are honestly older and are allowed 120 s.
+    generated_at_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+
     return web.json_response({
         "schema_version": 1,
         "contract_id": "pumppilot.strategy-input.v1",
         "mint": mint,
-        "generated_at_ms": now_ms,
+        "generated_at_ms": generated_at_ms,
         "evidence_digest": evidence_digest,
         "component_statuses": component_statuses,
         "missing_components": missing_components,
