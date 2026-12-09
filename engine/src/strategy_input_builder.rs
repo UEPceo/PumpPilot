@@ -77,6 +77,39 @@ impl StrategyInputBuild {
             .retain(|entry| *entry != "complete_token_control_ownership_and_exit_risk");
         self.missing_evidence.len() < before
     }
+
+    /// Refresh the execution sell-quote freshness from a fresh,
+    /// decision-boundary sell quote — the round-trip quote fetched for the
+    /// entry itself — and drop the stale-execution-quote missing-evidence
+    /// entry when the refreshed execution evidence passes. Only the age
+    /// and freshness are re-measured: depth, costs and impacts still come
+    /// from the envelope's route quote for the same size. Without this the
+    /// build keeps the stale-execution-quote blocker even though the entry
+    /// economics were just assessed on a fresh quote, so no entry could
+    /// ever be evaluated. A still-stale quote, insufficient depth or
+    /// invalid costs keep the build WATCH-only. Returns true when the
+    /// execution entry was cleared.
+    pub fn refresh_execution_sell_quote(&mut self, age_ms: u64) -> bool {
+        self.input.execution.sell_quote_fresh = age_ms <= 3_000;
+        self.input.execution.sell_quote_age_ms = Some(age_ms);
+        if !execution_evidence_is_complete(&self.input.execution) {
+            return false;
+        }
+        let before = self.missing_evidence.len();
+        self.missing_evidence
+            .retain(|entry| *entry != "fresh_size_specific_exit_quote_depth_and_all_in_costs");
+        self.missing_evidence.len() < before
+    }
+}
+
+/// The full execution-evidence condition: a fresh size-specific exit
+/// quote with enough depth and valid all-in costs. Shared by the build
+/// and by the decision-boundary refresh so both judge the same gate.
+fn execution_evidence_is_complete(execution: &ExecutionReadiness) -> bool {
+    execution.sell_quote_fresh
+        && execution.sell_quote_age_ms.map(|age| age <= 3_000).unwrap_or(false)
+        && execution.sell_depth_to_position_ratio.map(|v| v.is_finite() && v >= 2.0).unwrap_or(false)
+        && execution_evidence_is_valid(execution)
 }
 
 fn execution_evidence_is_valid(execution: &ExecutionReadiness) -> bool {
@@ -156,10 +189,7 @@ pub fn build_strategy_input(parts: StrategyInputParts, now_ms: u64)
         || execution.slot_gap_detected {
         missing_evidence.push("independent_provider_quorum_and_slot_continuity");
     }
-    if !execution.sell_quote_fresh
-        || execution.sell_quote_age_ms.map(|age| age > 3_000).unwrap_or(true)
-        || execution.sell_depth_to_position_ratio.map(|v| !v.is_finite() || v < 2.0).unwrap_or(true)
-        || !execution_evidence_is_valid(&execution) {
+    if !execution_evidence_is_complete(&execution) {
         missing_evidence.push("fresh_size_specific_exit_quote_depth_and_all_in_costs");
     }
     let account_values = [
@@ -386,6 +416,40 @@ mod tests {
             }),
             strategy_cohort: Some(TraderCohort::Unproven),
         }
+    }
+
+    fn parts_with_stale_execution_sell_quote() -> StrategyInputParts {
+        // Same fixture, but the rugpull screen is fresh and only the
+        // envelope's execution sell quote is stale (60 s poller quote).
+        let mut parts = parts_with_stale_rugpull_sell_quote();
+        parts.rugpull.as_mut().unwrap().market.sell_quote_age_ms = Some(200);
+        let mut execution = valid_execution_readiness();
+        execution.sell_quote_fresh = false;
+        execution.sell_quote_age_ms = Some(60_000);
+        parts.execution = Some(execution);
+        parts
+    }
+
+    #[test]
+    fn fresh_sell_quote_clears_the_stale_execution_quote_entry() {
+        let mut built = build_strategy_input(parts_with_stale_execution_sell_quote(), 10_000).unwrap();
+        assert!(built.missing_evidence.contains(&"fresh_size_specific_exit_quote_depth_and_all_in_costs"));
+        assert!(!built.input.execution.sell_quote_fresh);
+        assert!(built.refresh_execution_sell_quote(200));
+        assert!(built.input.execution.sell_quote_fresh);
+        assert_eq!(built.input.execution.sell_quote_age_ms, Some(200));
+        assert!(!built.missing_evidence.contains(&"fresh_size_specific_exit_quote_depth_and_all_in_costs"));
+        // A fresh quote that is already stale is applied but still blocks honestly.
+        let mut built = build_strategy_input(parts_with_stale_execution_sell_quote(), 10_000).unwrap();
+        assert!(!built.refresh_execution_sell_quote(3_500));
+        assert!(!built.input.execution.sell_quote_fresh);
+        assert!(built.missing_evidence.contains(&"fresh_size_specific_exit_quote_depth_and_all_in_costs"));
+        // Fresh age but insufficient depth still blocks: only the age is re-measured.
+        let mut parts = parts_with_stale_execution_sell_quote();
+        parts.execution.as_mut().unwrap().sell_depth_to_position_ratio = Some(1.0);
+        let mut built = build_strategy_input(parts, 10_000).unwrap();
+        assert!(!built.refresh_execution_sell_quote(200));
+        assert!(built.missing_evidence.contains(&"fresh_size_specific_exit_quote_depth_and_all_in_costs"));
     }
 
     #[test]

@@ -748,6 +748,15 @@ fn open_candidate_paper_position(
         quote_age_with_elapsed_ms(quote.age_ms, quote_received_at),
         quote.sell_price_impact_pct,
     );
+    // The execution sell-quote freshness gate (<=3,000 ms) must measure the
+    // same fresh decision-boundary quote. The envelope's execution quote is
+    // a further ~8-11 s of sell-depth ladder old by the time it is decoded,
+    // so without this refresh the build keeps the stale-execution-quote
+    // blocker and no entry can ever be evaluated — even though the entry
+    // economics below are assessed on the fresh quote.
+    build.refresh_execution_sell_quote(
+        quote_age_with_elapsed_ms(quote.age_ms, quote_received_at),
+    );
     if !build.missing_evidence.is_empty() {
         return Ok(None);
     }
