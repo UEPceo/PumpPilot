@@ -247,6 +247,52 @@ pub fn assess_rugpull(x: &RugpullSnapshot) -> RugpullAssessment {
     }
 }
 
+/// Replace the market-exit sell-quote fields with the sell leg of a fresh,
+/// decision-boundary round-trip quote, so the 1,500 ms freshness gate in
+/// assess_rugpull() measures the quote that would actually exit the position
+/// instead of the stored Jupiter poller quote (60 s poll, accepted up to
+/// 120 s) carried by the strategy-input envelope.
+///
+/// Fail-closed: when the fresh quote has no sell output or its impact is not
+/// a valid percentage, the snapshot is left untouched and the screen keeps
+/// blocking on the stored evidence. The age itself is never validated here:
+/// a fresh quote that is already older than 1,500 ms must still fail the
+/// gate, honestly, through SellQuoteStale.
+pub fn refresh_sell_quote_from_fresh_quote(
+    snapshot: &mut RugpullSnapshot,
+    sell_output_lamports: u64,
+    age_ms: u64,
+    sell_price_impact_pct: f64,
+) -> bool {
+    if sell_output_lamports == 0 || !pct_ok(sell_price_impact_pct) {
+        return false;
+    }
+    snapshot.market.sell_quote_available = Some(true);
+    snapshot.market.sell_quote_age_ms = Some(age_ms);
+    snapshot.market.sell_price_impact_pct = Some(sell_price_impact_pct);
+    true
+}
+
+/// Whether a fresh sell quote is the only thing standing between this
+/// snapshot and a passing rugpull screen. Returns false when the screen
+/// already passes (no fetch worth spending) and when any non-sell-quote
+/// field blocks: every other field must already be present and non-blocking,
+/// because the fresh quote is the authority only on the sell leg. A missing
+/// impact is treated as suppliable by the fresh quote; an already excessive
+/// stored impact is adverse evidence and is not re-quoted away.
+pub fn fresh_sell_quote_could_unblock(snapshot: &RugpullSnapshot) -> bool {
+    if !assess_rugpull(snapshot).block_new_entries {
+        return false;
+    }
+    let mut probe = snapshot.clone();
+    probe.market.sell_quote_available = Some(true);
+    probe.market.sell_quote_age_ms = Some(0);
+    if probe.market.sell_price_impact_pct.is_none() {
+        probe.market.sell_price_impact_pct = Some(0.0);
+    }
+    !assess_rugpull(&probe).block_new_entries
+}
+
 /// A latched position guard. Once an emergency condition is observed it cannot silently clear.
 #[derive(Clone, Debug, Default)]
 pub struct PositionRugpullGuard { emergency_latched: bool }
@@ -325,5 +371,49 @@ mod tests {
     #[test] fn rejects_nan_and_out_of_range_features() {
         let mut x=safe(); x.market.sell_price_impact_pct=Some(f64::NAN);
         assert!(assess_rugpull(&x).block_new_entries);
+    }
+    #[test] fn fresh_quote_refresh_clears_stale_sell_quote_gate() {
+        let mut x=safe(); x.market.sell_quote_age_ms=Some(45_000);
+        let blocked=assess_rugpull(&x);
+        assert!(blocked.block_new_entries);
+        assert!(blocked.flags.contains(&RugpullFlag::SellQuoteStale));
+        assert!(refresh_sell_quote_from_fresh_quote(&mut x, 1_000_000, 200, 2.0));
+        let a=assess_rugpull(&x);
+        assert!(!a.block_new_entries);
+        assert_eq!(a.severity,RugpullSeverity::Clear);
+        assert!(!a.flags.contains(&RugpullFlag::SellQuoteStale));
+    }
+    #[test] fn stale_fresh_quote_still_blocks_on_the_unchanged_gate() {
+        let mut x=safe(); x.market.sell_quote_age_ms=Some(45_000);
+        assert!(refresh_sell_quote_from_fresh_quote(&mut x, 1_000_000, 2_000, 2.0));
+        let a=assess_rugpull(&x);
+        assert!(a.block_new_entries);
+        assert!(a.flags.contains(&RugpullFlag::SellQuoteStale));
+    }
+    #[test] fn invalid_fresh_quote_leaves_snapshot_untouched() {
+        let mut x=safe(); x.market.sell_quote_age_ms=Some(45_000);
+        assert!(!refresh_sell_quote_from_fresh_quote(&mut x, 0, 200, 2.0));
+        assert_eq!(x.market.sell_quote_age_ms,Some(45_000));
+        assert!(!refresh_sell_quote_from_fresh_quote(&mut x, 1_000_000, 200, f64::NAN));
+        assert!(!refresh_sell_quote_from_fresh_quote(&mut x, 1_000_000, 200, -1.0));
+        assert!(!refresh_sell_quote_from_fresh_quote(&mut x, 1_000_000, 200, 101.0));
+        assert_eq!(x.market.sell_quote_age_ms,Some(45_000));
+        assert!(assess_rugpull(&x).flags.contains(&RugpullFlag::SellQuoteStale));
+    }
+    #[test] fn fresh_sell_quote_could_unblock_probe() {
+        let mut x=safe(); x.market.sell_quote_age_ms=Some(45_000);
+        assert!(fresh_sell_quote_could_unblock(&x));
+        assert!(!fresh_sell_quote_could_unblock(&safe()));
+        let mut x=safe(); x.controls.mint_authority_active=Some(true);
+        assert!(!fresh_sell_quote_could_unblock(&x));
+        let mut x=safe(); x.market.sell_quote_age_ms=Some(45_000);
+        x.market.sell_depth_to_position_ratio=None;
+        assert!(!fresh_sell_quote_could_unblock(&x));
+        let mut x=safe(); x.market.sell_quote_age_ms=Some(45_000);
+        x.market.sell_price_impact_pct=Some(25.0);
+        assert!(!fresh_sell_quote_could_unblock(&x));
+        let mut x=safe(); x.market.sell_quote_age_ms=Some(45_000);
+        x.market.sell_price_impact_pct=None;
+        assert!(fresh_sell_quote_could_unblock(&x));
     }
 }
