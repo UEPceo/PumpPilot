@@ -48,6 +48,14 @@ class ProviderQuorumReconciliationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "independent_provider_integrity_blocked"):
             validate_reconciliation(**args)
 
+    def test_accepts_blocked_peer_when_allowed(self):
+        # Deadlock escape: both providers latched on slot regressions. The
+        # slot proof still applies; only the witness-latch gate is relaxed.
+        args = self.kwargs()
+        args["peer_integrity_blocked"] = True
+        args["peer_may_be_blocked"] = True
+        self.assertEqual(validate_reconciliation(**args), 478_900_000)
+
     def test_rejects_slot_gap_above_tolerance(self):
         args = self.kwargs()
         args["peer_slot"] = args["target_slot"] + 33
@@ -164,6 +172,58 @@ class SlotContinuityTests(unittest.IsolatedAsyncioTestCase):
         }
         with self.assertRaisesRegex(ValueError, "independent_provider_not_healthy"):
             require_live_pair(feeds, "solana-public", "chainstack", now, 120)
+
+    def test_live_pair_rejects_blocked_witness_by_default(self):
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc)
+        feeds = {
+            "solana-public": {
+                "enabled": True, "connected": True, "integrity_blocked": True,
+                "last_heartbeat_at": now,
+            },
+            "publicnode": {
+                "enabled": True, "connected": True, "integrity_blocked": True,
+                "last_heartbeat_at": now,
+            },
+        }
+        with self.assertRaisesRegex(ValueError, "independent_provider_not_healthy"):
+            require_live_pair(feeds, "solana-public", "publicnode", now, 120)
+
+    def test_live_pair_accepts_blocked_witness_when_allowed(self):
+        # The Dec 2026 deadlock: both providers blocked, both fresh/connected.
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc)
+        feeds = {
+            "solana-public": {
+                "enabled": True, "connected": True, "integrity_blocked": True,
+                "last_heartbeat_at": now,
+            },
+            "publicnode": {
+                "enabled": True, "connected": True, "integrity_blocked": True,
+                "last_heartbeat_at": now,
+            },
+        }
+        require_live_pair(
+            feeds, "solana-public", "publicnode", now, 120, allow_blocked_peer=True,
+        )
+
+    def test_live_pair_rejects_disconnected_witness_even_when_allowed(self):
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc)
+        feeds = {
+            "solana-public": {
+                "enabled": True, "connected": True, "integrity_blocked": True,
+                "last_heartbeat_at": now,
+            },
+            "publicnode": {
+                "enabled": True, "connected": False, "integrity_blocked": True,
+                "last_heartbeat_at": now,
+            },
+        }
+        with self.assertRaisesRegex(ValueError, "independent_provider_not_healthy"):
+            require_live_pair(
+                feeds, "solana-public", "publicnode", now, 120, allow_blocked_peer=True,
+            )
 
     async def test_collector_aborts_when_a_sample_read_fails(self):
         async def fail_sample():

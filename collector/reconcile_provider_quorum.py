@@ -5,6 +5,14 @@ sample has to move forward, stay within the slot gap, and sit past the
 unresolved regression watermark. A single getSlot, a manual hold, or a peer
 that is down or itself blocked cannot clear the latch. Nothing here runs
 unattended.
+
+Deadlock escape: if BOTH providers latched on slot regressions (each a few
+slots behind its own high-water mark), neither can be reconciled under the
+normal rule, because the witness must be unblocked. ``--allow-blocked-peer``
+lets the witness be blocked too, but only when the witness's own unresolved
+alerts are all ``provider_slot_regression`` — a manual hold still refuses.
+The full continuity proof still applies to both providers, and the operator
+runs the command once per provider to clear both latches.
 """
 from __future__ import annotations
 
@@ -34,13 +42,14 @@ def validate_reconciliation(
     peer_last_observed_slot: int | None,
     peer_integrity_blocked: bool,
     max_slot_gap: int = 32,
+    peer_may_be_blocked: bool = False,
 ) -> int:
     """Return the safe verified high-water slot or fail closed."""
     if not target_provider_id or not peer_provider_id or target_provider_id == peer_provider_id:
         raise ValueError("providers_must_be_independent")
     if not target_host or not peer_host or target_host.lower() == peer_host.lower():
         raise ValueError("rpc_hosts_must_be_independent")
-    if peer_integrity_blocked:
+    if peer_integrity_blocked and not peer_may_be_blocked:
         raise ValueError("independent_provider_integrity_blocked")
     if target_slot < high_water_slot or peer_slot < max(high_water_slot, peer_high_water_slot):
         raise ValueError("independent_finalized_slots_below_provider_high_water")
@@ -148,6 +157,12 @@ def parse_args() -> argparse.Namespace:
         "--observation-minutes", type=int, default=5,
         help="Minutes of monotonic confirmed slots required before the latch can clear",
     )
+    parser.add_argument(
+        "--allow-blocked-peer", action="store_true",
+        help="Allow the witness provider to be integrity-blocked too, only when "
+        "its unresolved alerts are all provider_slot_regression. Run once per "
+        "provider to clear both latches; the continuity proof still applies.",
+    )
     return parser.parse_args()
 
 
@@ -185,7 +200,10 @@ async def confirmed_slot(session: aiohttp.ClientSession, endpoint: str) -> int:
     return slot
 
 
-async def _load_and_require_live_pair(conn, target_id: str, peer_id: str, max_age_seconds: int) -> None:
+async def _load_and_require_live_pair(
+    conn, target_id: str, peer_id: str, max_age_seconds: int,
+    allow_blocked_peer: bool = False,
+) -> None:
     feeds = await conn.fetch(
         """SELECT provider_id,enabled,connected,integrity_blocked,last_heartbeat_at
            FROM collector_feeds WHERE provider_id=ANY($1::text[])""",
@@ -194,11 +212,34 @@ async def _load_and_require_live_pair(conn, target_id: str, peer_id: str, max_ag
     require_live_pair(
         {row["provider_id"]: row for row in feeds},
         target_id, peer_id, datetime.now(timezone.utc), max_age_seconds,
+        allow_blocked_peer=allow_blocked_peer,
     )
 
 
-def require_live_pair(feed_by_id: dict, target_id: str, peer_id: str, now: datetime, max_age_seconds: int) -> None:
-    """Both providers must be enabled, connected and fresh. Only the target may be blocked."""
+async def _require_peer_regression_only(conn, peer_id: str) -> None:
+    """When the witness is itself blocked, its latch must be slot-regression-only.
+
+    A manual hold on the witness refuses, exactly as it does for the target.
+    Callers only invoke this when the witness is actually blocked.
+    """
+    peer_alerts = await conn.fetch(
+        """SELECT alert_type FROM collector_integrity_alerts
+           WHERE provider_id=$1 AND resolved_at IS NULL""",
+        peer_id,
+    )
+    validate_unresolved_alert_types([row["alert_type"] for row in peer_alerts])
+
+
+def require_live_pair(
+    feed_by_id: dict, target_id: str, peer_id: str, now: datetime,
+    max_age_seconds: int, allow_blocked_peer: bool = False,
+) -> None:
+    """Both providers must be enabled, connected and fresh. Only the target may be blocked.
+
+    With allow_blocked_peer the witness may also be blocked (the deadlock
+    escape); the witness must still be enabled, connected and fresh, and its
+    own unresolved alerts must be slot-regression-only (checked separately).
+    """
     if set(feed_by_id) != {target_id, peer_id}:
         raise ValueError("configured_provider_feed_missing")
     target_feed = feed_by_id[target_id]
@@ -207,7 +248,10 @@ def require_live_pair(feed_by_id: dict, target_id: str, peer_id: str, now: datet
         raise ValueError("target_provider_not_enabled_and_connected")
     if not target_feed["integrity_blocked"]:
         raise ValueError("target_provider_is_not_integrity_blocked")
-    if not peer_feed["enabled"] or not peer_feed["connected"] or peer_feed["integrity_blocked"]:
+    if (
+        not peer_feed["enabled"] or not peer_feed["connected"]
+        or (peer_feed["integrity_blocked"] and not allow_blocked_peer)
+    ):
         raise ValueError("independent_provider_not_healthy")
     for provider_id, feed in feed_by_id.items():
         heartbeat = feed["last_heartbeat_at"]
@@ -254,8 +298,17 @@ async def main() -> None:
             # Refuse before the observation window when the peer cannot be a witness.
             try:
                 await _load_and_require_live_pair(
-                    conn, target["provider_id"], peer["provider_id"], args.max_heartbeat_age_seconds,
+                    conn, target["provider_id"], peer["provider_id"],
+                    args.max_heartbeat_age_seconds,
+                    allow_blocked_peer=args.allow_blocked_peer,
                 )
+                if args.allow_blocked_peer:
+                    peer_blocked = await conn.fetchval(
+                        "SELECT integrity_blocked FROM collector_feeds WHERE provider_id=$1",
+                        peer["provider_id"],
+                    )
+                    if peer_blocked:
+                        await _require_peer_regression_only(conn, peer["provider_id"])
             except ValueError as exc:
                 raise SystemExit(str(exc)) from exc
 
@@ -275,7 +328,9 @@ async def main() -> None:
         async with pool.acquire() as conn:
             try:
                 await _load_and_require_live_pair(
-                    conn, target["provider_id"], peer["provider_id"], args.max_heartbeat_age_seconds,
+                    conn, target["provider_id"], peer["provider_id"],
+                    args.max_heartbeat_age_seconds,
+                    allow_blocked_peer=args.allow_blocked_peer,
                 )
             except ValueError as exc:
                 raise SystemExit(str(exc)) from exc
@@ -308,6 +363,10 @@ async def main() -> None:
             # Compare confirmed samples with the regression watermark, not with
             # the moving notification tip. A live confirmed tip is ahead of any
             # earlier sample and must not make a recovered provider unresolvable.
+            peer_blocked = await conn.fetchval(
+                "SELECT integrity_blocked FROM collector_feeds WHERE provider_id=$1",
+                peer["provider_id"],
+            )
             try:
                 validate_reconciliation(
                     target_provider_id=target["provider_id"],
@@ -326,7 +385,8 @@ async def main() -> None:
                         int(peer_checkpoint["last_observed_slot"])
                         if peer_checkpoint["last_observed_slot"] is not None else None
                     ),
-                    peer_integrity_blocked=False,
+                    peer_integrity_blocked=bool(peer_blocked),
+                    peer_may_be_blocked=args.allow_blocked_peer,
                     max_slot_gap=args.max_slot_gap,
                 )
             except ValueError as exc:
@@ -349,6 +409,8 @@ async def main() -> None:
                 "verified_slot": verified_slot,
                 "max_slot_gap": max(abs(left - right) for left, right in samples),
                 "commitment": "confirmed",
+                "allow_blocked_peer": args.allow_blocked_peer,
+                "independent_provider_blocked_at_reconciliation": bool(peer_blocked),
                 "verified_at": now.isoformat(),
             }
             evidence_json = json.dumps(evidence, sort_keys=True, separators=(",", ":"), default=str)
@@ -369,12 +431,35 @@ async def main() -> None:
                 if int(locked["last_observed_slot"]) < watermark:
                     raise SystemExit("target_provider_regressed_below_watermark_during_commit")
                 peer_unusable = await conn.fetchval(
+                    """SELECT NOT enabled OR NOT connected
+                       FROM collector_feeds WHERE provider_id=$1""",
+                    peer["provider_id"],
+                ) if args.allow_blocked_peer else await conn.fetchval(
                     """SELECT NOT enabled OR NOT connected OR integrity_blocked
                        FROM collector_feeds WHERE provider_id=$1""",
                     peer["provider_id"],
                 )
                 if peer_unusable is not False:
                     raise SystemExit("independent_provider_not_healthy")
+                if args.allow_blocked_peer:
+                    # Re-check the witness latch at commit time: if it is still
+                    # blocked, its alerts must still be slot-regression-only.
+                    commit_peer_blocked = await conn.fetchval(
+                        "SELECT integrity_blocked FROM collector_feeds WHERE provider_id=$1",
+                        peer["provider_id"],
+                    )
+                    if commit_peer_blocked:
+                        commit_peer_alerts = await conn.fetch(
+                            """SELECT alert_type FROM collector_integrity_alerts
+                               WHERE provider_id=$1 AND resolved_at IS NULL FOR UPDATE""",
+                            peer["provider_id"],
+                        )
+                        try:
+                            validate_unresolved_alert_types(
+                                [row["alert_type"] for row in commit_peer_alerts]
+                            )
+                        except ValueError as exc:
+                            raise SystemExit(str(exc)) from exc
                 blocked = await conn.fetchval(
                     "SELECT integrity_blocked FROM collector_feeds WHERE provider_id=$1 FOR UPDATE",
                     target["provider_id"],
@@ -425,6 +510,7 @@ async def main() -> None:
             "regression_watermark_slot": watermark,
             "verified_slot": verified_slot,
             "commitment": "confirmed",
+            "allow_blocked_peer": args.allow_blocked_peer,
             "evidence_sha256": evidence_hash,
             "signing_enabled": False,
             "auto_unblocked": False,
