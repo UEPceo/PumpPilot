@@ -48,6 +48,29 @@ excursions, and a Reject/Watch counterfactual split (missed opportunity).
   the learner still sees only entered, closed positions. Shadow evidence
   must never be fed into the realized closed-trade learner.
 
+## Learner vs fallback buckets
+
+Only rows whose observation carries `regime`/`setup` evidence are buckets
+the Rust `NetEdgeLearner` tracks (`SetupKey { regime, setup }`). Rows
+without that evidence fall back to `decision_action` plus a 20-point
+decision-score band (e.g. `action=EnterPaper/score_band=80-99`). The two
+kinds are never mixed in the report:
+
+- Every normalized row carries `bucket_source`: `"learner"` or `"fallback"`.
+- The report top level carries `rows_by_bucket_source` (counts per source).
+- Each fold carries `rows_by_bucket_source` (training/test counts),
+  `selected_buckets_by_source` (the flat `selected_buckets` list split by
+  source), `training_metrics_by_bucket_source`, and
+  `test_metrics_selected_by_bucket_source`.
+- The pooled OOS section carries `by_bucket_source` and
+  `rows_by_bucket_source` next to the flat `by_bucket`.
+
+Read the `"learner"` section as the only part that speaks to the learner's
+buckets. A positive `"fallback"` result says the decision rule pointed at
+favourable price paths for rows the learner never bucketed; it says
+nothing about any `regime/setup` the learner tracks, and it must never be
+quoted as learner evidence.
+
 ## Method
 
 - Folds mirror `collector/strategy_research.py`: expanding window,
@@ -110,6 +133,25 @@ maintenance, run the same SELECT with `\copy` to a file once the VPS
 sequence has finished, then use `--input-json` (convert with
 `python -c "import json,sys; ..."` or any JSON-array/NDJSON export).
 
+## CLI flags
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--input-json <path>` | — (Postgres mode) | Offline export: a JSON array or NDJSON file of shadow rows. No database access. |
+| `--account-id <uuid>` | all accounts | Postgres mode only: restrict the SELECT to one `account_id`. |
+| `--since <ISO-8601>` | no lower bound | Postgres mode only: UTC ISO-8601 timestamp with timezone offset; rows with `observed_at_ms` at/after it. |
+| `--until <ISO-8601>` | no upper bound | Postgres mode only: UTC ISO-8601 timestamp with timezone offset; rows with `observed_at_ms` before it. |
+| `--output-dir <dir>` | `./artifacts/shadow-walk-forward` | Directory for `shadow-walk-forward.json` (created if missing). The full report is also printed to stdout. |
+| `--max-rows <n>` | `1000000` | Postgres mode only: hard cap on rows fetched; the run fails if the cap is hit, so narrow the time range instead of raising it blindly. Must be >= 1. |
+| `--min-bucket-samples <n>` | `30` | Minimum training rows for a bucket to be selected (the learner's `MIN_SAMPLES`). Must be >= 1. Lowering it does not validate a bucket; it only changes which buckets are reported. |
+| `--round-trip-cost-fraction <f>` | `0.0206` | Flat round-trip cost haircut subtracted from gross returns to give net returns. The repo's measured round-trip cost fraction; not a per-trade realized cost. Must be >= 0. |
+| `--cost-stress-multiplier <f>` | `1.5` | Multiplier applied to the cost haircut for the stressed net-return figures. Must be >= 0. |
+
+Exit code is 0 when the report status is `reported` (>= 500 pooled OOS
+observations), 3 when it is `insufficient_data`. Neither result authorizes
+live trading, and no flag writes to the production gates, sets a calibrated
+edge, or changes a threshold.
+
 ## Interpreting the report
 
 `artifacts/shadow-walk-forward/shadow-walk-forward.json` contains, per fold:
@@ -118,7 +160,10 @@ buckets only (pooled and per bucket), all-bucket OOS metrics for reference,
 and the entered vs not-entered counterfactual means. The pooled OOS section
 is the headline: per-bucket mean gross return, HAC LCB, mean net return
 after the flat cost haircut (unstressed and 1.5x stressed), win rate, and
-profit factor, each with `n`.
+profit factor, each with `n`. Every per-bucket section is also split by
+bucket source (`by_bucket_source`): read the `"learner"` side for learner
+buckets and keep `"fallback"` buckets separate — see "Learner vs fallback
+buckets" above.
 
 Read it as: "buckets whose training edge survived into later, untouched
 time, before costs" -- then check whether the net-after-haircut figures stay
