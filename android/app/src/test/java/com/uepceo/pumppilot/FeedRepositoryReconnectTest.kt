@@ -85,7 +85,13 @@ class FeedRepositoryReconnectTest {
         try {
             assertTrue(accepted)
             assertEquals(1, client.requests.size)
-            assertTrue(client.requests[0].url.toString().startsWith("wss://api.example.com/v1/graph/stream?after_id=42"))
+            // OkHttp's HttpUrl normalises wss:// to https:// on the captured
+            // request (RealWebSocket upgrades https to wss on connect), so
+            // assert host/path/query instead of the scheme prefix.
+            val url0 = client.requests[0].url
+            assertEquals("api.example.com", url0.host)
+            assertEquals("/v1/graph/stream", url0.encodedPath)
+            assertEquals("42", url0.queryParameter("after_id"))
             assertEquals("Bearer tok-1", client.requests[0].header("Authorization"))
             client.listeners[0].onFailure(client.socket, IOException("boom"), null)
             assertTrue(awaitRequests(client, 2))
