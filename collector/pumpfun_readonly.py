@@ -135,7 +135,17 @@ async def pumpfun_readonly_loop(pool: asyncpg.Pool) -> None:
         interval = max(60, int(os.getenv("PUMPFUN_READ_POLL_SECONDS", "60")))
         while True:
             started = asyncio.get_running_loop().time()
-            count = await poll_linked_wallets(pool, client)
-            LOG.info("pump.fun read-only portfolio cycle complete wallets=%s", count)
+            try:
+                count = await poll_linked_wallets(pool, client)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # A cycle failure (e.g. the initial wallets fetch or the
+                # error-row INSERT hitting a DB error) must not kill the
+                # loop and, through main()'s gather, the whole collector:
+                # log it, sleep out the interval, and try again next round.
+                LOG.warning("pump.fun read-only cycle failed error_type=%s", type(exc).__name__)
+            else:
+                LOG.info("pump.fun read-only portfolio cycle complete wallets=%s", count)
             elapsed = asyncio.get_running_loop().time() - started
             await asyncio.sleep(max(5, interval - elapsed))

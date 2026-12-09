@@ -10,8 +10,10 @@ import json
 import logging
 import os
 import time
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Any
 from urllib.parse import urlparse
 
 import aiohttp
@@ -27,11 +29,11 @@ from .candidate_discovery import discovery_loop
 from .launch_checkpoints import run_with_pool as launch_checkpoint_loop
 from .market_observer import run_with_pool as market_observer_loop
 from .pumpfun_readonly import pumpfun_readonly_loop
-from .pumpfun_curve_quotes import start_quote_task
+from .pumpfun_curve_quotes import quote_loop as pump_curve_quote_loop
 from .mint_authorities import observe_mint_with_quorum
 from .holder_samples import observe_holder_sample_with_quorum
-from .jupiter_route_quotes import start_quote_task as start_jupiter_quote_task
-from .pumpswap_quotes import start_pumpswap_quote_task
+from .jupiter_route_quotes import quote_loop as jupiter_quote_loop
+from .pumpswap_quotes import pumpswap_quote_loop
 from .raw_retention import retention_loop
 from .migrate import assert_required_schema
 from .rpc_rate_limit import (
@@ -46,6 +48,10 @@ MAX_PENDING_DECODE = int(os.getenv("COLLECTOR_MAX_PENDING_DECODE", "200"))
 HTTP_TIMEOUT_SECONDS = float(os.getenv("COLLECTOR_HTTP_TIMEOUT_SECONDS", "8"))
 COLLECTOR_RUN_SECONDS = int(os.getenv("COLLECTOR_RUN_SECONDS", "0"))
 SHUTDOWN_GRACE_SECONDS = float(os.getenv("COLLECTOR_SHUTDOWN_GRACE_SECONDS", "180"))
+# Backoff before the background-task supervisor recreates a task that failed.
+BACKGROUND_TASK_RESTART_DELAY_SECONDS = float(
+    os.getenv("COLLECTOR_TASK_RESTART_DELAY_SECONDS", "5")
+)
 PENDING_RETRY_BATCH_SIZE = int(os.getenv("COLLECTOR_PENDING_RETRY_BATCH_SIZE", "20"))
 PENDING_RETRY_INTERVAL_SECONDS = float(os.getenv("COLLECTOR_PENDING_RETRY_INTERVAL_SECONDS", "15"))
 PENDING_RETRY_QUEUE_HIGH_WATERMARK = float(os.getenv("COLLECTOR_PENDING_RETRY_QUEUE_HIGH_WATERMARK", "0.60"))
@@ -1447,6 +1453,67 @@ async def token_risk_observer_loop(pool, session, providers: list[Provider]) -> 
         await asyncio.sleep(TOKEN_RISK_REFRESH_SECONDS)
 
 
+async def supervise_background_tasks(
+    tasks: list[asyncio.Task],
+    entries: list[tuple[str, Callable[[], Coroutine[Any, Any, None]]]],
+    *,
+    restart_delay_seconds: float = BACKGROUND_TASK_RESTART_DELAY_SECONDS,
+) -> None:
+    """Supervise collector background tasks, restarting any that fail.
+
+    A bare ``asyncio.gather(*tasks)`` dies on the first task exception, and
+    a plain ``return_exceptions=True`` would never return at all while the
+    surviving infinite loops keep running, so a failure would be neither
+    logged in place nor recovered. Instead, wait for the first task to
+    finish: a cancelled task cancels the rest and propagates cancellation
+    (shutdown keeps working), a failed task is logged with its type and
+    recreated from its factory after a short backoff, and a task that
+    returns normally (impossible for these loops) is logged and recreated.
+    Restarted tasks are appended to ``tasks`` so main()'s shutdown path can
+    still cancel every live task.
+    """
+    factories = dict(entries)
+    live: dict[asyncio.Task, str] = {}
+    for task, (name, _factory) in zip(tasks, entries):
+        live[task] = name
+    try:
+        while live:
+            done, _ = await asyncio.wait(live, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                name = live.pop(task)
+                if task.cancelled():
+                    for other in live:
+                        other.cancel()
+                    await asyncio.gather(*live, return_exceptions=True)
+                    raise asyncio.CancelledError()
+                error = task.exception()
+                if error is None:
+                    LOG.warning(
+                        "collector background task returned unexpectedly task=%s; restarting",
+                        name,
+                    )
+                    await asyncio.sleep(restart_delay_seconds)
+                elif isinstance(error, asyncio.CancelledError):
+                    for other in live:
+                        other.cancel()
+                    await asyncio.gather(*live, return_exceptions=True)
+                    raise error
+                else:
+                    LOG.error(
+                        "collector background task failed task=%s error_type=%s",
+                        name, type(error).__name__, exc_info=error,
+                    )
+                    await asyncio.sleep(restart_delay_seconds)
+                restarted = asyncio.create_task(factories[name](), name=name)
+                tasks.append(restarted)
+                live[restarted] = name
+    except asyncio.CancelledError:
+        for task in live:
+            task.cancel()
+        await asyncio.gather(*live, return_exceptions=True)
+        raise
+
+
 async def main() -> None:
     logging.basicConfig(
         level=os.getenv("LOG_LEVEL", "INFO"),
@@ -1470,28 +1537,40 @@ async def main() -> None:
     decode_queue = asyncio.Queue(maxsize=MAX_PENDING_DECODE)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         provider_map = {p.provider_id: p for p in providers}
-        consumer_tasks = [
-            asyncio.create_task(consume_provider(pool, p, registry, session, decode_queue))
-            for p in providers
+        # One factory per background task, so the supervisor can recreate any
+        # task that fails. The quote loops are called directly (rather than
+        # via their start_*_task helpers) so a startup failure inside a loop
+        # is a task failure the supervisor can see and restart, not a
+        # failure of main() before supervision starts.
+        entries: list[tuple[str, Callable[[], Coroutine[Any, Any, None]]]] = [
+            *[
+                (f"consume-provider-{p.provider_id}",
+                 lambda p=p: consume_provider(pool, p, registry, session, decode_queue))
+                for p in providers
+            ],
+            *[
+                (f"decode-worker-{i}",
+                 lambda: decode_worker(pool, session, decode_queue, semaphore, registry, provider_map))
+                for i in range(MAX_HTTP_CONCURRENCY)
+            ],
+            ("reprocess-pending",
+             lambda: reprocess_pending(pool, provider_map, session, registry, semaphore, decode_queue)),
+            ("monitor-loop", lambda: monitor_loop(pool)),
+            ("discovery-loop", lambda: discovery_loop(pool)),
+            ("launch-checkpoint-loop", lambda: launch_checkpoint_loop(pool)),
+            ("market-observer-loop", lambda: market_observer_loop(pool)),
+            ("pumpfun-readonly-loop", lambda: pumpfun_readonly_loop(pool)),
+            ("token-risk-observer-loop", lambda: token_risk_observer_loop(pool, session, providers)),
+            ("pump-curve-quotes", lambda: pump_curve_quote_loop(pool)),
+            ("pumpswap-quotes", lambda: pumpswap_quote_loop(pool)),
+            ("jupiter-route-quotes", lambda: jupiter_quote_loop(pool, providers)),
+            ("raw-retention", lambda: retention_loop(pool)),
         ]
-        tasks = list(consumer_tasks)
-        tasks.extend(
-            asyncio.create_task(decode_worker(pool, session, decode_queue, semaphore, registry, provider_map))
-            for _ in range(MAX_HTTP_CONCURRENCY)
-        )
-        tasks.append(asyncio.create_task(
-            reprocess_pending(pool, provider_map, session, registry, semaphore, decode_queue)
-        ))
-        tasks.append(asyncio.create_task(monitor_loop(pool)))
-        tasks.append(asyncio.create_task(discovery_loop(pool)))
-        tasks.append(asyncio.create_task(launch_checkpoint_loop(pool)))
-        tasks.append(asyncio.create_task(market_observer_loop(pool)))
-        tasks.append(asyncio.create_task(pumpfun_readonly_loop(pool)))
-        tasks.append(asyncio.create_task(token_risk_observer_loop(pool, session, providers)))
-        tasks.append(await start_quote_task(pool))
-        tasks.append(await start_pumpswap_quote_task(pool))
-        tasks.append(await start_jupiter_quote_task(pool, providers))
-        tasks.append(asyncio.create_task(retention_loop(pool), name="raw-retention"))
+        tasks = [asyncio.create_task(factory(), name=name) for name, factory in entries]
+        consumer_tasks = [
+            task for task, (name, _factory) in zip(tasks, entries)
+            if name.startswith("consume-provider-")
+        ]
         try:
             if COLLECTOR_RUN_SECONDS > 0:
                 LOG.info("bounded observation started duration_seconds=%s", COLLECTOR_RUN_SECONDS)
@@ -1509,7 +1588,7 @@ async def main() -> None:
                 else:
                     raise RuntimeError("collector background task exited before observation window")
             else:
-                await asyncio.gather(*tasks)
+                await supervise_background_tasks(tasks, entries)
         finally:
             # Stop intake first. Keep decoder workers alive long enough to finish
             # notifications already persisted and queued, bounded by the grace period.
