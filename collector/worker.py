@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from urllib.parse import urlparse
@@ -66,6 +67,15 @@ SLOT_REGRESSION_TOLERANCE_SLOTS = max(
     0, min(256, int(os.getenv("COLLECTOR_SLOT_REGRESSION_TOLERANCE_SLOTS", "32")))
 )
 PROVIDER_IDLE_TIMEOUT_SECONDS = max(15, float(os.getenv("COLLECTOR_PROVIDER_IDLE_TIMEOUT_SECONDS", "30")) )
+# A provider can keep sending slot heartbeats while its logsSubscribe stream
+# goes silent: observed on publicnode, hours with zero logs while heartbeats
+# stayed at 0 s and provider_pair_healthy still passed it (it checks
+# connected/blocked/heartbeat only, never log delivery). The quorum then has
+# data from a single provider in practice. After this long without any
+# logsNotification, force a reconnect: re-subscribing revives log flow.
+PROVIDER_LOG_STALENESS_SECONDS = max(
+    60.0, float(os.getenv("COLLECTOR_PROVIDER_LOG_STALENESS_SECONDS", "300"))
+)
 TOKEN_RISK_REFRESH_SECONDS = max(30, int(os.getenv("TOKEN_RISK_REFRESH_SECONDS", "180")))
 TOKEN_RISK_BATCH_SIZE = max(1, min(10, int(os.getenv("TOKEN_RISK_BATCH_SIZE", "1"))))
 
@@ -96,6 +106,19 @@ def is_slot_regression(
     if previous_slot <= 0:
         return False
     return current_slot < previous_slot - tolerance_slots
+
+
+def provider_log_delivery_stale(
+    last_logs_at: float, now: float,
+    *, staleness_seconds: float = PROVIDER_LOG_STALENESS_SECONDS,
+) -> bool:
+    """True when no logsNotification arrived for longer than the threshold.
+
+    The clock starts at connect (or at the last logsNotification). A provider
+    whose slot heartbeats flow but whose log stream is silent is not healthy
+    for quorum purposes, even though the idle timeout never fires for it.
+    """
+    return now - last_logs_at > staleness_seconds
 
 
 def authorization_failure_reason(status: int) -> str | None:
@@ -1208,6 +1231,8 @@ async def consume_provider(
                         subscription_to_program[int(message["result"])] = request_to_program[request_id]
                         pending.remove(request_id)
                 delay = 1
+                last_logs_at = time.monotonic()
+                unknown_subscription_logged = False
                 while True:
                     # A quiet-but-open websocket can leave `connected=true` forever
                     # while slot heartbeats stop. Force reconnect when no slot/log
@@ -1221,6 +1246,26 @@ async def consume_provider(
                     subscription_id = params.get("subscription")
                     program_id = subscription_to_program.get(subscription_id)
                     result = params.get("result") or {}
+                    if method == "logsNotification":
+                        if program_id is not None:
+                            last_logs_at = time.monotonic()
+                        elif not unknown_subscription_logged:
+                            # A logsNotification for an unknown subscription is
+                            # discarded below; log it once per connection so a
+                            # silently broken subscription is visible, not lost.
+                            LOG.warning(
+                                "provider_unknown_log_subscription provider_id=%s "
+                                "subscription=%s", provider.provider_id, subscription_id,
+                            )
+                            unknown_subscription_logged = True
+                    if provider_log_delivery_stale(last_logs_at, time.monotonic()):
+                        LOG.warning(
+                            "provider_log_delivery_stale provider_id=%s "
+                            "seconds_since_last_log=%.0f reconnecting",
+                            provider.provider_id,
+                            time.monotonic() - last_logs_at,
+                        )
+                        raise RuntimeError("provider_log_delivery_stale")
                     if method == "slotNotification":
                         slot = result.get("slot")
                         if isinstance(slot, int):
