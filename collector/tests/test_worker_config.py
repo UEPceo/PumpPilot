@@ -146,7 +146,21 @@ class ProviderConfigTests(unittest.TestCase):
         self.assertFalse(is_slot_regression(0, 100))
         self.assertFalse(is_slot_regression(100, 100))
         self.assertFalse(is_slot_regression(100, 101))
-        self.assertTrue(is_slot_regression(101, 100))
+
+    def test_small_slot_regressions_are_tolerated_not_latched(self):
+        # The 1- and 5-slot regressions that latched both providers in Dec 2026.
+        self.assertFalse(is_slot_regression(479273943, 479273942))
+        self.assertFalse(is_slot_regression(477989433, 477989428))
+        # Deficit exactly at the 32-slot tolerance is still tolerated.
+        self.assertFalse(is_slot_regression(100, 68))
+        self.assertFalse(is_slot_regression(100, 68, tolerance_slots=32))
+
+    def test_large_slot_regression_still_latches(self):
+        # One slot past the tolerance latches, as does a large drop.
+        self.assertTrue(is_slot_regression(100, 67))
+        self.assertTrue(is_slot_regression(100, 67, tolerance_slots=32))
+        self.assertTrue(is_slot_regression(101, 100, tolerance_slots=0))
+        self.assertTrue(is_slot_regression(1000, 900))
 
     def test_rejects_insecure_transport(self):
         env = {
