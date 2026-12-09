@@ -706,6 +706,18 @@ fn parse_pumpswap_round_trip_quote(
     })
 }
 
+/// The PumpSwap round-trip quote must be for exactly the size the entry
+/// will use. The collector builds the PumpSwap quote from
+/// PUMPSWAP_QUOTE_SIZE_SOL while the daemon sizes the Jupiter round-trip
+/// quote and the entry from PAPER_QUOTE_SIZE_LAMPORTS; if they disagree,
+/// the PumpSwap economics were assessed at a different size than the
+/// entry. Fail closed: no entry on a size mismatch.
+fn pumpswap_quote_matches_entry_size(
+    quote: &PumpswapRoundTripQuote, quote_size_lamports: u64,
+) -> bool {
+    quote.quote_input_raw == quote_size_lamports
+}
+
 fn open_candidate_paper_position(
     client: &PaperLedgerClient,
     account_id: &str,
@@ -876,6 +888,13 @@ fn open_candidate_paper_position(
     else {
         return Ok(None);
     };
+    if !pumpswap_quote_matches_entry_size(&pumpswap_quote, quote_size_lamports) {
+        eprintln!(
+            "paper_runtime_entry_blocked=pumpswap_quote_size_mismatch quote_input_raw={} quote_size_lamports={}",
+            pumpswap_quote.quote_input_raw, quote_size_lamports
+        );
+        return Ok(None);
+    }
     let Ok(pumpswap_assessment) = assess_pumpswap_round_trip_quote_model(
         &pumpswap_quote,
         filled_size_sol * 1_000_000_000.0,
@@ -1841,6 +1860,21 @@ mod tests {
             pumpswap_quote_payload(),
             observed_at_ms
         )
+    }
+
+    #[test]
+    fn pumpswap_quote_must_match_the_entry_quote_size() {
+        // Audit 2026-12-09 P2-6: PAPER_QUOTE_SIZE_LAMPORTS sizes the entry
+        // while PUMPSWAP_QUOTE_SIZE_SOL sizes the PumpSwap quote. The
+        // fixture quote is for 0.1 SOL (100_000_000 lamports).
+        let now = 1_766_000_000_000u64;
+        let quote = parse_pumpswap_round_trip_quote(
+            &pumpswap_quote_fixture(now - 60_000), now,
+        ).expect("fixture parses");
+        assert_eq!(quote.quote_input_raw, 100_000_000);
+        assert!(pumpswap_quote_matches_entry_size(&quote, 100_000_000));
+        assert!(!pumpswap_quote_matches_entry_size(&quote, 50_000_000));
+        assert!(!pumpswap_quote_matches_entry_size(&quote, 200_000_000));
     }
 
     #[test]
