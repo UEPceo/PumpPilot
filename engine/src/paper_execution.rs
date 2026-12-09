@@ -190,7 +190,13 @@ impl Default for PortfolioRiskConfig {
     fn default() -> Self {
         Self {
             starting_capital_sol: 10.0,
-            max_open_positions: 5,
+            // One open position, not five: the account risk snapshot has no
+            // mark-to-market, so it goes "partial" with any open position and
+            // the Rust decoder drops the account component, which already
+            // blocks a second entry. The stored paper-account policy
+            // (migration 063) and docs/PORTFOLIO_CAPITAL_RISK.md agree.
+            // Restoring a higher cap needs executable mark-to-market first.
+            max_open_positions: 1,
             max_positions_per_mint: 1,
             max_single_position_fraction: 0.10,
             max_aggregate_exposure_fraction: 0.60,
@@ -1712,8 +1718,35 @@ mod tests {
         assert!(book.position(&first.position_id).is_some());
     }
 
-    #[test] fn portfolio_rejects_duplicate_mint_and_single_position_over_cap() {
+    #[test] fn portfolio_default_allows_exactly_one_open_position() {
+        // Audit 2026-12-09 P1-3: the default must match the real maximum (1).
+        // The account risk snapshot has no mark-to-market and goes partial
+        // with any open position, so a second entry was already unreachable.
+        assert_eq!(PortfolioRiskConfig::default().max_open_positions, 1);
         let mut book = PaperBook::default();
+        book.open(open_request()).unwrap();
+        let snapshot = book.portfolio_risk_snapshot().unwrap();
+        assert_eq!(snapshot.max_open_positions, 1);
+        assert_eq!(snapshot.remaining_position_slots, 0);
+        let mut second = open_request();
+        second.idempotency_key = "mint-B-entry-1".into();
+        second.mint = "mint-B".into();
+        assert_eq!(book.open(second), Err("portfolio_max_open_positions_reached"));
+    }
+
+    #[test] fn portfolio_rejects_duplicate_mint_and_single_position_over_cap() {
+        // Explicit 2-position config: with the default cap of 1 the second
+        // open would fail on the position cap before reaching the per-mint
+        // check, so the per-mint rejection needs headroom to be observable.
+        let mut book = PaperBook::default();
+        book.configure_portfolio(PortfolioRiskConfig {
+            starting_capital_sol: 10.0,
+            max_open_positions: 2,
+            max_positions_per_mint: 1,
+            max_single_position_fraction: 0.10,
+            max_aggregate_exposure_fraction: 0.60,
+            reserve_fraction: 0.30,
+        }).unwrap();
         let mut same_mint = open_request();
         book.open(same_mint.clone()).unwrap();
         same_mint.idempotency_key = "mint-A-entry-2".into();
