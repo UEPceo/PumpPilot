@@ -216,12 +216,15 @@ async def main() -> None:
     if os.environ.get("PAPER_LOCALNET_WORKER_ENABLED", "false").strip().lower() != "true":
         print("paper_localnet_worker_disabled", flush=True)
         return
-    # Fail closed: the current local_p0_roundtrip executor builds Pump/PumpSwap
-    # instructions, while PAPER candidate economics are assessed on Jupiter.
-    # Until a Jupiter /order BUY -> observed local balance -> fresh SELL runner
-    # exists, automatically executing this worker would validate a different
-    # venue from the strategy decision. Manual fixture tests remain available.
-    raise RuntimeError("paper_localnet_worker_blocked_jupiter_roundtrip_executor_not_implemented")
+    # The venue mismatch that blocked this worker is resolved upstream: the
+    # daemon now binds entry decisions to the PumpSwap route (PR #349) and
+    # assesses entry economics on the candidate's PumpSwap quote, setting
+    # verified=true only when route identity and the PumpSwap assessment pass
+    # (PR #360). The worker still fails closed below: _enqueue_latest_authorized
+    # and _claim_one only queue/claim decisions whose evidence carries
+    # execution_route and strategy_route both venue='pumpswap' and
+    # verified='true', and _run_job still verifies the runner's localnet
+    # identity and cluster before accepting any result.
     database_url = os.environ.get("DATABASE_URL", "").strip()
     if not database_url:
         raise RuntimeError("DATABASE_URL_required")

@@ -1,7 +1,16 @@
 """Delete only terminal raw notifications after a bounded retention window.
 
 Pending, unavailable and decode-error rows stay until retry or an operator
-review. This never touches decoded events, quotes, or the paper ledger.
+review -- except orphaned pending rows, which expire. The retry loop only
+claims rows younger than PENDING_MAX_AGE_SECONDS (15 minutes by default) and
+a lone-provider row can only reach a terminal status once both providers
+hydrate the same signature, so a pending row older than the expiry age can
+never decode into a usable decision: strategy envelopes are only valid for
+120 seconds. Expiry is two-phase and auditable: the row is first marked
+'expired' (never deleted outright), and the existing terminal delete removes
+it after the terminal retention window. Decoded events, quotes and the paper
+ledger are never touched. 'decode_error' rows are never expired: they are
+evidence of a decoder bug and need operator review.
 """
 from __future__ import annotations
 
@@ -17,12 +26,30 @@ TERMINAL_DECODE_STATUSES = (
     "decoded",
     "no_matching_instruction",
     "failed_transaction",
+    "expired",
 )
+# Statuses that can still be retried. 'decode_error' is deliberately absent:
+# it means the decoder itself failed and needs an operator, not expiry.
+PENDING_EXPIRY_STATUSES = (
+    "pending",
+    "transaction_unavailable",
+)
+EXPIRED_DECODE_STATUS = "expired"
+PENDING_EXPIRY_REASON = "pending_expired"
 MIN_RETENTION_HOURS = 24
 MAX_RETENTION_HOURS = 24 * 14
 DEFAULT_RETENTION_HOURS = 48
 DEFAULT_BATCH_SIZE = 2000
 MAX_BATCH_SIZE = 5000
+# A pending row older than this has outlived every retry window by orders of
+# magnitude (retry claims only rows younger than 15 minutes) and carries no
+# trading value. 48 hours matches the terminal retention window, so an
+# expired row is already older than the terminal retention window by
+# received_at, so the terminal delete removes it on the next loop cycle.
+MIN_PENDING_EXPIRY_HOURS = 24
+MAX_PENDING_EXPIRY_HOURS = 24 * 14
+DEFAULT_PENDING_EXPIRY_HOURS = 48
+DEFAULT_PENDING_EXPIRY_BATCH_SIZE = 5000
 
 
 def retention_settings_from_env(environ: dict[str, str] | None = None) -> tuple[int, int]:
@@ -40,8 +67,74 @@ def retention_settings_from_env(environ: dict[str, str] | None = None) -> tuple[
     return hours * 3600, batch
 
 
+def pending_expiry_settings_from_env(
+    environ: dict[str, str] | None = None,
+) -> tuple[int, int]:
+    """Return (expiry_seconds, batch_size) for orphaned pending rows.
+
+    Invalid values fail closed, exactly like the terminal retention settings.
+    """
+    env = os.environ if environ is None else environ
+    try:
+        hours = int(env.get(
+            "COLLECTOR_PENDING_EXPIRY_HOURS", str(DEFAULT_PENDING_EXPIRY_HOURS),
+        ))
+        batch = int(env.get(
+            "COLLECTOR_PENDING_EXPIRY_BATCH", str(DEFAULT_PENDING_EXPIRY_BATCH_SIZE),
+        ))
+    except ValueError as exc:
+        raise RuntimeError("pending_expiry_configuration_invalid") from exc
+    if not MIN_PENDING_EXPIRY_HOURS <= hours <= MAX_PENDING_EXPIRY_HOURS:
+        raise RuntimeError("pending_expiry_hours_out_of_range")
+    if not 1 <= batch <= MAX_BATCH_SIZE:
+        raise RuntimeError("pending_expiry_batch_out_of_range")
+    return hours * 3600, batch
+
+
 def terminal_status_list() -> list[str]:
     return list(TERMINAL_DECODE_STATUSES)
+
+
+def pending_expiry_status_list() -> list[str]:
+    return list(PENDING_EXPIRY_STATUSES)
+
+
+async def expire_stale_pending_notifications(
+    pool: asyncpg.Pool, *, expiry_seconds: int, batch_size: int,
+) -> int:
+    """Mark one bounded batch of orphaned pending rows as expired.
+
+    Only rows older than the expiry age, still in a retryable status, and
+    not already exhausted are touched. The row is kept (status 'expired',
+    retry_exhausted set) so the expiry is auditable; the terminal delete
+    removes it after the retention window. Returns the number of rows expired.
+    """
+    if expiry_seconds < MIN_PENDING_EXPIRY_HOURS * 3600 or not 1 <= batch_size <= MAX_BATCH_SIZE:
+        raise RuntimeError("pending_expiry_arguments_rejected")
+    async with pool.acquire() as conn:
+        expired = await conn.fetch(
+            """WITH doomed AS (
+                 SELECT id FROM collector_raw_notifications
+                 WHERE decode_status = ANY($1::text[])
+                   AND received_at < now() - ($2::int * interval '1 second')
+                   AND retry_exhausted = FALSE
+                 ORDER BY received_at
+                 LIMIT $3
+               )
+               UPDATE collector_raw_notifications AS raw
+               SET decode_status = $4,
+                   retry_exhausted = TRUE,
+                   retry_exhaustion_reason = $5,
+                   last_decode_attempt_at = now()
+               FROM doomed
+               WHERE raw.id = doomed.id
+                 AND raw.decode_status = ANY($1::text[])
+                 AND raw.retry_exhausted = FALSE
+               RETURNING raw.id""",
+            pending_expiry_status_list(), expiry_seconds, batch_size,
+            EXPIRED_DECODE_STATUS, PENDING_EXPIRY_REASON,
+        )
+    return len(expired)
 
 
 async def delete_expired_terminal_notifications(
@@ -71,18 +164,26 @@ async def delete_expired_terminal_notifications(
 
 async def retention_loop(pool: asyncpg.Pool) -> None:
     retention_seconds, batch_size = retention_settings_from_env()
+    expiry_seconds, expiry_batch_size = pending_expiry_settings_from_env()
     LOG.info(
-        "raw_retention_started retention_hours=%s batch=%s statuses=%s",
+        "raw_retention_started retention_hours=%s batch=%s statuses=%s "
+        "pending_expiry_hours=%s expiry_batch=%s",
         retention_seconds // 3600, batch_size, ",".join(TERMINAL_DECODE_STATUSES),
+        expiry_seconds // 3600, expiry_batch_size,
     )
     while True:
         try:
+            expired = await expire_stale_pending_notifications(
+                pool, expiry_seconds=expiry_seconds, batch_size=expiry_batch_size,
+            )
+            if expired:
+                LOG.info("raw_retention_expired rows=%s", expired)
             deleted = await delete_expired_terminal_notifications(
                 pool, retention_seconds=retention_seconds, batch_size=batch_size,
             )
             if deleted:
                 LOG.info("raw_retention_deleted rows=%s", deleted)
-            await asyncio.sleep(15 if deleted >= batch_size else 60)
+            await asyncio.sleep(15 if (expired >= expiry_batch_size or deleted >= batch_size) else 60)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

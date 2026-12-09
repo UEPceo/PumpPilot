@@ -56,12 +56,14 @@ class SchemaBootTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             parse_module_command(["python", "collector/api.py"])
         with self.assertRaises(SystemExit):
+            parse_module_command(["python", "-m", "collector.api.py"])
+        with self.assertRaises(SystemExit):
             parse_module_command(["python", "-m", "os.system"])
 
     def test_retention_keeps_retry_rows_and_rejects_a_short_window(self):
         self.assertEqual(
             terminal_status_list(),
-            ["decoded", "no_matching_instruction", "failed_transaction"],
+            ["decoded", "no_matching_instruction", "failed_transaction", "expired"],
         )
         self.assertNotIn("pending", TERMINAL_DECODE_STATUSES)
         self.assertNotIn("transaction_unavailable", TERMINAL_DECODE_STATUSES)

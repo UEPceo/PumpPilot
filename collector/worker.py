@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from urllib.parse import urlparse
@@ -45,14 +46,36 @@ MAX_PENDING_DECODE = int(os.getenv("COLLECTOR_MAX_PENDING_DECODE", "200"))
 HTTP_TIMEOUT_SECONDS = float(os.getenv("COLLECTOR_HTTP_TIMEOUT_SECONDS", "8"))
 COLLECTOR_RUN_SECONDS = int(os.getenv("COLLECTOR_RUN_SECONDS", "0"))
 SHUTDOWN_GRACE_SECONDS = float(os.getenv("COLLECTOR_SHUTDOWN_GRACE_SECONDS", "180"))
-PENDING_RETRY_BATCH_SIZE = int(os.getenv("COLLECTOR_PENDING_RETRY_BATCH_SIZE", "2"))
+PENDING_RETRY_BATCH_SIZE = int(os.getenv("COLLECTOR_PENDING_RETRY_BATCH_SIZE", "20"))
 PENDING_RETRY_INTERVAL_SECONDS = float(os.getenv("COLLECTOR_PENDING_RETRY_INTERVAL_SECONDS", "15"))
 PENDING_RETRY_QUEUE_HIGH_WATERMARK = float(os.getenv("COLLECTOR_PENDING_RETRY_QUEUE_HIGH_WATERMARK", "0.60"))
 PENDING_RETRY_QUEUE_LOW_WATERMARK = float(os.getenv("COLLECTOR_PENDING_RETRY_QUEUE_LOW_WATERMARK", "0.25"))
 PENDING_MAX_AGE_SECONDS = int(os.getenv("COLLECTOR_PENDING_MAX_AGE_SECONDS", "900"))
 GET_TRANSACTION_MAX_ATTEMPTS = max(1, min(3, int(os.getenv("COLLECTOR_GET_TRANSACTION_MAX_ATTEMPTS", "2"))))
 RECONNECT_MAX_SECONDS = 30
+# A slotNotification a few slots below the high-water mark is normal on a
+# public RPC: reconnects land on a different load-balanced backend node, and
+# a skipped slot or a minor fork choice can report a tip behind the max ever
+# seen. Latching integrity on ANY backwards step (the old behaviour) blocked
+# both providers on 1- and 5-slot regressions that carried no fork evidence.
+# Only a deficit larger than the tolerance latches. 32 matches the slot-spread
+# the rest of the collector already treats as agreement (mint-authority
+# quorum, reconcile max_slot_gap). A real fork still latches, and dual-provider
+# agreement gates still apply to the data itself; this only stops the
+# heartbeat from crying wolf.
+SLOT_REGRESSION_TOLERANCE_SLOTS = max(
+    0, min(256, int(os.getenv("COLLECTOR_SLOT_REGRESSION_TOLERANCE_SLOTS", "32")))
+)
 PROVIDER_IDLE_TIMEOUT_SECONDS = max(15, float(os.getenv("COLLECTOR_PROVIDER_IDLE_TIMEOUT_SECONDS", "30")) )
+# A provider can keep sending slot heartbeats while its logsSubscribe stream
+# goes silent: observed on publicnode, hours with zero logs while heartbeats
+# stayed at 0 s and provider_pair_healthy still passed it (it checks
+# connected/blocked/heartbeat only, never log delivery). The quorum then has
+# data from a single provider in practice. After this long without any
+# logsNotification, force a reconnect: re-subscribing revives log flow.
+PROVIDER_LOG_STALENESS_SECONDS = max(
+    60.0, float(os.getenv("COLLECTOR_PROVIDER_LOG_STALENESS_SECONDS", "300"))
+)
 TOKEN_RISK_REFRESH_SECONDS = max(30, int(os.getenv("TOKEN_RISK_REFRESH_SECONDS", "180")))
 TOKEN_RISK_BATCH_SIZE = max(1, min(10, int(os.getenv("TOKEN_RISK_BATCH_SIZE", "1"))))
 
@@ -70,8 +93,32 @@ class Provider:
         return urlparse(self.ws_url).hostname or "configured-provider"
 
 
-def is_slot_regression(previous_slot: int, current_slot: int) -> bool:
-    return previous_slot > 0 and current_slot < previous_slot
+def is_slot_regression(
+    previous_slot: int, current_slot: int,
+    tolerance_slots: int = SLOT_REGRESSION_TOLERANCE_SLOTS,
+) -> bool:
+    """True only when the slot falls back by more than the tolerance.
+
+    A heartbeat a few slots behind the high-water mark is out-of-order /
+    stale-backend noise, not evidence of a fork. A deficit of exactly the
+    tolerance is still tolerated; anything larger latches.
+    """
+    if previous_slot <= 0:
+        return False
+    return current_slot < previous_slot - tolerance_slots
+
+
+def provider_log_delivery_stale(
+    last_logs_at: float, now: float,
+    *, staleness_seconds: float = PROVIDER_LOG_STALENESS_SECONDS,
+) -> bool:
+    """True when no logsNotification arrived for longer than the threshold.
+
+    The clock starts at connect (or at the last logsNotification). A provider
+    whose slot heartbeats flow but whose log stream is silent is not healthy
+    for quorum purposes, even though the idle timeout never fires for it.
+    """
+    return now - last_logs_at > staleness_seconds
 
 
 def authorization_failure_reason(status: int) -> str | None:
@@ -178,6 +225,15 @@ async def update_heartbeat(pool: asyncpg.Pool, provider_id: str, slot: int) -> N
             )
             previous_slot = int(checkpoint["latest_seen_slot"]) if checkpoint else 0
             regression = is_slot_regression(previous_slot, slot)
+            if not regression and previous_slot > 0 and slot < previous_slot:
+                # Benign out-of-order heartbeat: visible in logs, no alert,
+                # no latch. The high-water mark stays put (GREATEST below).
+                LOG.warning(
+                    "provider_slot_regression_tolerated provider_id=%s "
+                    "observed_slot=%s high_water_slot=%s tolerance_slots=%s",
+                    provider_id, slot, previous_slot,
+                    SLOT_REGRESSION_TOLERANCE_SLOTS,
+                )
             if regression:
                 unresolved = await conn.fetchval(
                     """SELECT EXISTS(SELECT 1 FROM collector_integrity_alerts
@@ -1175,6 +1231,8 @@ async def consume_provider(
                         subscription_to_program[int(message["result"])] = request_to_program[request_id]
                         pending.remove(request_id)
                 delay = 1
+                last_logs_at = time.monotonic()
+                unknown_subscription_logged = False
                 while True:
                     # A quiet-but-open websocket can leave `connected=true` forever
                     # while slot heartbeats stop. Force reconnect when no slot/log
@@ -1188,6 +1246,26 @@ async def consume_provider(
                     subscription_id = params.get("subscription")
                     program_id = subscription_to_program.get(subscription_id)
                     result = params.get("result") or {}
+                    if method == "logsNotification":
+                        if program_id is not None:
+                            last_logs_at = time.monotonic()
+                        elif not unknown_subscription_logged:
+                            # A logsNotification for an unknown subscription is
+                            # discarded below; log it once per connection so a
+                            # silently broken subscription is visible, not lost.
+                            LOG.warning(
+                                "provider_unknown_log_subscription provider_id=%s "
+                                "subscription=%s", provider.provider_id, subscription_id,
+                            )
+                            unknown_subscription_logged = True
+                    if provider_log_delivery_stale(last_logs_at, time.monotonic()):
+                        LOG.warning(
+                            "provider_log_delivery_stale provider_id=%s "
+                            "seconds_since_last_log=%.0f reconnecting",
+                            provider.provider_id,
+                            time.monotonic() - last_logs_at,
+                        )
+                        raise RuntimeError("provider_log_delivery_stale")
                     if method == "slotNotification":
                         slot = result.get("slot")
                         if isinstance(slot, int):

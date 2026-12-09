@@ -49,6 +49,34 @@ impl StrategyInputBuild {
         }
         evaluate_entry(&self.input)
     }
+    /// Refresh the rugpull screen's sell-quote fields from a fresh,
+    /// decision-boundary sell quote (see rugpull::refresh_sell_quote_from_fresh_quote)
+    /// and drop the rugpull missing-evidence entry when the refreshed screen passes.
+    /// Every other missing-evidence entry is untouched: a still-stale execution
+    /// quote or uncalibrated edge keeps the build WATCH-only, as designed.
+    /// Returns true when the rugpull entry was cleared.
+    pub fn refresh_rugpull_sell_quote(
+        &mut self,
+        sell_output_lamports: u64,
+        age_ms: u64,
+        sell_price_impact_pct: f64,
+    ) -> bool {
+        if !crate::rugpull::refresh_sell_quote_from_fresh_quote(
+            &mut self.input.rugpull,
+            sell_output_lamports,
+            age_ms,
+            sell_price_impact_pct,
+        ) {
+            return false;
+        }
+        if assess_rugpull(&self.input.rugpull).block_new_entries {
+            return false;
+        }
+        let before = self.missing_evidence.len();
+        self.missing_evidence
+            .retain(|entry| *entry != "complete_token_control_ownership_and_exit_risk");
+        self.missing_evidence.len() < before
+    }
 }
 
 fn execution_evidence_is_valid(execution: &ExecutionReadiness) -> bool {
@@ -164,6 +192,7 @@ pub fn build_strategy_input(parts: StrategyInputParts, now_ms: u64)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rugpull::{MarketExitRisk, OwnershipRisk, TokenControlRisk};
 
     fn valid_execution_readiness() -> ExecutionReadiness {
         ExecutionReadiness {
@@ -306,5 +335,76 @@ mod tests {
         let single_provider = build_strategy_input(single_provider, 10_000).unwrap();
         assert!(single_provider.missing_evidence.contains(&"fresh_evidence_backed_onchain_graph"));
         assert_eq!(single_provider.evaluate().action, EntryAction::Watch);
+    }
+
+    fn safe_rugpull_stale_sell_quote() -> RugpullSnapshot {
+        RugpullSnapshot {
+            observed_at_ms: 9_990,
+            controls: TokenControlRisk { mint_authority_active: Some(false), freeze_authority_active: Some(false),
+                permanent_delegate: Some(false), transfer_hook_present: Some(false), default_frozen: Some(false),
+                non_transferable: Some(false), transfer_fee_pct: Some(0.0), metadata_mutable: Some(false) },
+            ownership: OwnershipRisk { creator_sold_supply_pct_60s: Some(0.0), creator_sold_supply_pct_5m: Some(0.0),
+                related_wallet_supply_pct: Some(5.0), related_wallet_sold_supply_pct_5m: Some(0.0),
+                top1_holder_pct: Some(5.0), top5_holder_pct: Some(20.0), top10_holder_pct: Some(35.0),
+                creator_funding_cluster_detected: Some(false) },
+            market: MarketExitRisk { liquidity_now_quote: Some(100.0), liquidity_60s_ago_quote: Some(100.0),
+                price_drawdown_60s_pct: Some(2.0), organic_buyers_30s: Some(20), wash_trading_suspected: Some(false),
+                sell_quote_available: Some(true), sell_quote_age_ms: Some(45_000), sell_price_impact_pct: Some(2.0),
+                sell_depth_to_position_ratio: Some(5.0), feed_gap_detected: false },
+        }
+    }
+
+    fn parts_with_stale_rugpull_sell_quote() -> StrategyInputParts {
+        StrategyInputParts {
+            snapshot: Some(crate::TokenSnapshot {
+                age_seconds: 90, liquidity_sol: Some(50.0), market_cap_sol: Some(500.0),
+                mint_authority_active: Some(false), freeze_authority_active: Some(false),
+                top10_holder_pct: Some(20.0), creator_rug_rate: Some(0.0),
+                buy_sell_ratio: Some(1.5), volume_5m_sol: Some(20.0),
+                volume_1h_sol: Some(100.0), source_lag_ms: 100,
+            }),
+            onchain_graph: Some(OnchainGraphEvidence {
+                edge_count: 2, connected_wallets: 2, event_count: 4,
+                evidence_count: 4, provider_confirmed_evidence_count: 4,
+                provider_agreement_coverage_pct: Some(100.0),
+                relation_types: 2, latest_event_age_ms: Some(60_000),
+            }),
+            behaviour: Some(LaunchBehaviour {
+                age_seconds: 90, feed_gap_detected: false, creator_prior_launches_60m: None,
+                creator_sold_within_60s: None, creator_bundle_supply_pct: None,
+                first_block_external_buyers: None, sniper_wallets_first_3_blocks: None,
+                organic_buyers_30s: None, unique_buyers_5m: None, top10_holder_pct: None,
+                sell_depth_to_position_ratio: None, wash_trade_suspected: None, metadata_host: None,
+            }),
+            rugpull: Some(safe_rugpull_stale_sell_quote()),
+            candles: Some(Vec::new()),
+            execution: Some(valid_execution_readiness()),
+            account: Some(AccountRisk {
+                equity_sol: 10.0, risk_fraction: 0.005, stop_distance_fraction: 0.15,
+                max_position_sol: 0.25, current_exposure_sol: 0.0,
+                max_exposure_sol: 1.0, daily_loss_fraction: 0.0,
+            }),
+            strategy_cohort: Some(TraderCohort::Unproven),
+        }
+    }
+
+    #[test]
+    fn fresh_sell_quote_clears_only_the_rugpull_missing_evidence_entry() {
+        let mut built = build_strategy_input(parts_with_stale_rugpull_sell_quote(), 10_000).unwrap();
+        assert!(built.missing_evidence.contains(&"complete_token_control_ownership_and_exit_risk"));
+        assert!(built.refresh_rugpull_sell_quote(1_000_000, 200, 2.0));
+        assert!(!built.missing_evidence.contains(&"complete_token_control_ownership_and_exit_risk"));
+        // The refresh is scoped to the rugpull screen: other evidence gaps still force WATCH.
+        assert!(built.missing_evidence.contains(&"complete_launch_behaviour_evidence"));
+        assert!(built.missing_evidence.contains(&"at_least_35_valid_ohlcv_candles"));
+        assert_eq!(built.evaluate().action, EntryAction::Watch);
+        // An invalid fresh quote leaves the screen (and the entry) untouched.
+        let mut built = build_strategy_input(parts_with_stale_rugpull_sell_quote(), 10_000).unwrap();
+        assert!(!built.refresh_rugpull_sell_quote(0, 200, 2.0));
+        assert!(built.missing_evidence.contains(&"complete_token_control_ownership_and_exit_risk"));
+        // A fresh quote that is already stale is applied but still blocks honestly.
+        let mut built = build_strategy_input(parts_with_stale_rugpull_sell_quote(), 10_000).unwrap();
+        assert!(!built.refresh_rugpull_sell_quote(1_000_000, 2_000, 2.0));
+        assert!(built.missing_evidence.contains(&"complete_token_control_ownership_and_exit_risk"));
     }
 }

@@ -924,6 +924,12 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 ).encode("utf-8")
             ).hexdigest())
             self.assertTrue(payload["missing_components"])
+            self.assertIn("missing_rust_completeness_fields", payload)
+            self.assertIsInstance(payload["missing_rust_completeness_fields"], list)
+            self.assertIn(
+                "token_control.permanent_delegate",
+                payload["missing_rust_completeness_fields"],
+            )
             components = payload["components"]
             account_risk = components["account_risk_snapshot"]
             self.assertEqual(account_risk["status"], "available")
