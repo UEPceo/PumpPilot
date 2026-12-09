@@ -41,6 +41,9 @@ MIN_REQUEST_INTERVAL_SECONDS = max(
     6.0, float(os.getenv("GECKO_MIN_REQUEST_INTERVAL_SECONDS", "6"))
 )
 MAX_RESPONSE_BYTES = 2_000_000
+# Short pause after a failed claim/reservation so a sick pool is not hammered
+# in a hot loop.
+CLAIM_RETRY_DELAY_SECONDS = 5
 
 
 def _positive_decimal(value: Any) -> Decimal | None:
@@ -344,12 +347,31 @@ async def delay_global_request_slot(pool: asyncpg.Pool, delay_seconds: float) ->
 
 async def run_ohlcv_loop(pool: asyncpg.Pool, session: aiohttp.ClientSession) -> None:
     while True:
-        target = await claim_next_pair(pool)
+        try:
+            target = await claim_next_pair(pool)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # A claim failure (e.g. asyncpg pool/command timeout) must not
+            # kill the OHLCV task: back off briefly and try again next round.
+            LOG.warning("ohlcv claim failed type=%s", type(exc).__name__)
+            await asyncio.sleep(CLAIM_RETRY_DELAY_SECONDS)
+            continue
         if target is None:
             await asyncio.sleep(5)
             continue
         mint, pair = target
-        scheduled_at = await reserve_global_request_slot(pool)
+        try:
+            scheduled_at = await reserve_global_request_slot(pool)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # Same guard for the rate-limit reservation: a transient DB
+            # failure must not kill the OHLCV task either.
+            LOG.warning("ohlcv rate-limit reservation failed pair=%s type=%s",
+                        pair, type(exc).__name__)
+            await asyncio.sleep(CLAIM_RETRY_DELAY_SECONDS)
+            continue
         delay = (scheduled_at - datetime.now(timezone.utc)).total_seconds()
         if delay > 0:
             await asyncio.sleep(delay)
