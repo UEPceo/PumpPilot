@@ -8,11 +8,14 @@ from collector.shadow_walk_forward import (
     FOLD_FRACTIONS,
     MIN_BUCKET_SAMPLES,
     bucket_key,
+    bucket_metrics_by_source,
+    bucket_source,
     build_report,
     dataset_digest,
     load_rows_from_json,
     normalize_shadow_row,
     prepare_rows,
+    rows_by_bucket_source,
     run_walk_forward,
     score_band,
     select_buckets,
@@ -73,6 +76,56 @@ class BucketKeyTests(unittest.TestCase):
             bucket_key({"regime": 2, "setup": None,
                         "decision_action": "Watch", "decision_score": 10}),
             "action=Watch/score_band=0-19")
+
+
+class BucketSourceTests(unittest.TestCase):
+    def test_learner_source_only_with_int_regime_and_setup(self):
+        self.assertEqual(bucket_source({"regime": 2, "setup": 17}), "learner")
+
+    def test_fallback_source_without_regime_or_setup(self):
+        self.assertEqual(bucket_source({"regime": None, "setup": None}),
+                         "fallback")
+        self.assertEqual(bucket_source({"regime": 2, "setup": None}),
+                         "fallback")
+        self.assertEqual(bucket_source({"regime": None, "setup": 17}),
+                         "fallback")
+
+    def test_bool_regime_or_setup_is_fallback_not_learner(self):
+        self.assertEqual(bucket_source({"regime": True, "setup": 17}),
+                         "fallback")
+        self.assertEqual(bucket_source({"regime": 2, "setup": False}),
+                         "fallback")
+
+    def test_normalized_row_carries_bucket_source(self):
+        learner, _ = normalize_shadow_row(row(regime=1, setup=3))
+        self.assertEqual(learner["bucket_source"], "learner")
+        fallback, _ = normalize_shadow_row(row())
+        self.assertEqual(fallback["bucket_source"], "fallback")
+
+    def test_bucket_metrics_by_source_splits_learner_from_fallback(self):
+        rows, _ = prepare_rows(
+            series(count=5, gross=0.04, regime=2, setup=17)
+            + series(count=5, gross=-0.02, start_offset_ms=5 * 60_000,
+                     index_base=100))
+        split = bucket_metrics_by_source(
+            rows, round_trip_cost_fraction=0.0206, cost_stress_multiplier=1.5)
+        self.assertEqual(set(split), {"learner", "fallback"})
+        self.assertEqual(list(split["learner"]), ["regime=2/setup=17"])
+        self.assertEqual(list(split["fallback"]),
+                         ["action=EnterPaper/score_band=80-99"])
+        self.assertAlmostEqual(
+            split["learner"]["regime=2/setup=17"]["mean_gross_return"], 0.04)
+        self.assertAlmostEqual(
+            split["fallback"]["action=EnterPaper/score_band=80-99"]
+            ["mean_gross_return"], -0.02)
+
+    def test_bucket_metrics_by_source_keeps_both_keys_when_one_is_empty(self):
+        rows, _ = prepare_rows(series(count=5, gross=0.04, regime=2, setup=17))
+        split = bucket_metrics_by_source(
+            rows, round_trip_cost_fraction=0.0206, cost_stress_multiplier=1.5)
+        self.assertEqual(split["fallback"], {})
+        self.assertEqual(rows_by_bucket_source(rows),
+                         {"learner": 5, "fallback": 0})
 
 
 class NormalizeTests(unittest.TestCase):
@@ -239,6 +292,55 @@ class WalkForwardTests(unittest.TestCase):
                          "uncalibrated_no_closed_cohort")
         self.assertIsNone(report["expected_gross_edge_fraction"])
 
+    def test_learner_and_fallback_buckets_reported_separately(self):
+        # Good learner bucket and good fallback bucket, same returns: both
+        # must be selected, but never merged into one bucket class.
+        learner_good = [row(index=i, offset_ms=i * 60_000,
+                            gross=0.03 if i % 2 == 0 else 0.05,
+                            action="EnterPaper", score=80, regime=2, setup=17)
+                        for i in range(1000)]
+        fallback_good = [row(index=10000 + i, offset_ms=i * 60_000,
+                             gross=0.03 if i % 2 == 0 else 0.05,
+                             action="EnterPaper", score=80,
+                             observation=f"fb-{i:04d}")
+                         for i in range(1000)]
+        prepared, _ = prepare_rows(learner_good + fallback_good)
+        report = run_walk_forward(prepared)
+        self.assertEqual(report["status"], "reported")
+        for fold in report["folds"]:
+            by_source = fold["selected_buckets_by_source"]
+            self.assertEqual(set(by_source), {"learner", "fallback"})
+            self.assertEqual(by_source["learner"], ["regime=2/setup=17"])
+            self.assertEqual(by_source["fallback"],
+                             ["action=EnterPaper/score_band=80-99"])
+            # The per-source selection partitions the flat selection.
+            self.assertEqual(sorted(by_source["learner"] + by_source["fallback"]),
+                             sorted(fold["selected_buckets"]))
+            self.assertEqual(
+                fold["rows_by_bucket_source"]["training"],
+                {"learner": fold["training_rows"] // 2,
+                 "fallback": fold["training_rows"] // 2})
+            selected_by_source = fold["test_metrics_selected_by_bucket_source"]
+            self.assertEqual(set(selected_by_source), {"learner", "fallback"})
+            self.assertIn("regime=2/setup=17",
+                          selected_by_source["learner"])
+            self.assertIn("action=EnterPaper/score_band=80-99",
+                          selected_by_source["fallback"])
+        pooled = report["pooled_out_of_sample"]
+        self.assertEqual(set(pooled["by_bucket_source"]), {"learner", "fallback"})
+        self.assertEqual(list(pooled["by_bucket_source"]["learner"]),
+                         ["regime=2/setup=17"])
+        self.assertEqual(list(pooled["by_bucket_source"]["fallback"]),
+                         ["action=EnterPaper/score_band=80-99"])
+        self.assertEqual(pooled["rows_by_bucket_source"],
+                         {"learner": pooled["metrics"]["n"] // 2,
+                          "fallback": pooled["metrics"]["n"] // 2})
+        self.assertEqual(
+            pooled["by_bucket_source"]["learner"]["regime=2/setup=17"]["n"]
+            + pooled["by_bucket_source"]["fallback"]
+            ["action=EnterPaper/score_band=80-99"]["n"],
+            pooled["metrics"]["n"])
+
     def test_counterfactual_split_separates_entered_from_not_entered(self):
         entered = [row(index=i, offset_ms=i * 60_000, gross=0.04,
                        action="EnterPaper", score=80)
@@ -283,6 +385,8 @@ class WalkForwardTests(unittest.TestCase):
                             for item in report["does_not_prove"]))
         self.assertEqual(report["row_counts"]["rows_loaded"], 2000)
         self.assertEqual(report["rows_by_horizon_seconds"], {300: 2000})
+        self.assertEqual(report["rows_by_bucket_source"],
+                         {"learner": 2000, "fallback": 0})
 
 
 class DigestAndLoadTests(unittest.TestCase):

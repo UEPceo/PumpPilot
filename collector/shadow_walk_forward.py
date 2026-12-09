@@ -22,6 +22,13 @@ evaluation. This is a research-only reporting tool:
   carries no regime/setup. A bucket needs at least 30 training samples
   (the learner's ``MIN_SAMPLES``) and a positive HAC 95% lower bound on the
   training window to be selected for out-of-sample evaluation.
+* Learner and fallback buckets are never mixed in the report: every row
+  carries ``bucket_source`` (``"learner"`` when regime/setup evidence
+  exists, ``"fallback"`` otherwise), and per-fold and pooled metrics are
+  broken down by source (``by_bucket_source`` / ``selected_buckets_by_source``).
+  Fallback buckets are a reporting stand-in for rows the learner never
+  bucketed; they are NOT learner buckets, and a positive fallback result
+  says nothing about any ``regime/setup`` the learner tracks.
 * Folds mirror ``collector/strategy_research.py``: expanding window,
   timestamp-quantile boundaries ``(0.50, 0.65), (0.65, 0.80), (0.80, 1.00)``,
   selection on the training window only, test window strictly after it.
@@ -125,6 +132,22 @@ def bucket_key(row: dict) -> str:
     return f"action={row.get('decision_action')}/score_band={score_band(int(row['decision_score']))}"
 
 
+def bucket_source(row: dict) -> str:
+    """``"learner"`` when the row carries regime/setup evidence, else ``"fallback"``.
+
+    Only ``"learner"`` buckets are buckets the Rust ``NetEdgeLearner`` tracks
+    (``SetupKey { regime, setup }``). Fallback buckets group rows the learner
+    never bucketed by decision action + score band; they must never be read
+    as learner evidence.
+    """
+    regime = row.get("regime")
+    setup = row.get("setup")
+    if isinstance(regime, int) and not isinstance(regime, bool) \
+            and isinstance(setup, int) and not isinstance(setup, bool):
+        return "learner"
+    return "fallback"
+
+
 def _finite_float(value, *, minimum: float | None = None,
                  maximum: float | None = None) -> float | None:
     try:
@@ -215,6 +238,7 @@ def normalize_shadow_row(row: dict) -> tuple[dict | None, str | None]:
             "regime": regime, "setup": setup,
             "decision_action": action, "decision_score": score,
         }),
+        "bucket_source": bucket_source({"regime": regime, "setup": setup}),
         "regime": regime,
         "setup": setup,
         "gross_return": gross,
@@ -324,6 +348,32 @@ def bucket_metrics(rows: list[dict], *, round_trip_cost_fraction: float,
     }
 
 
+def bucket_metrics_by_source(rows: list[dict], *,
+                             round_trip_cost_fraction: float,
+                             cost_stress_multiplier: float) -> dict[str, dict[str, dict]]:
+    """Per-bucket metrics split by bucket source (``"learner"`` / ``"fallback"``).
+
+    Both keys are always present (empty dict when the source has no rows), so
+    a reader can never mistake a fallback-only result for learner evidence.
+    """
+    result: dict[str, dict[str, dict]] = {"learner": {}, "fallback": {}}
+    for source in ("learner", "fallback"):
+        source_rows = [row for row in rows if row["bucket_source"] == source]
+        if source_rows:
+            result[source] = bucket_metrics(
+                source_rows, round_trip_cost_fraction=round_trip_cost_fraction,
+                cost_stress_multiplier=cost_stress_multiplier)
+    return result
+
+
+def rows_by_bucket_source(rows: list[dict]) -> dict[str, int]:
+    """Row counts per bucket source; both keys always present."""
+    counts = {"learner": 0, "fallback": 0}
+    for row in rows:
+        counts[row["bucket_source"]] += 1
+    return counts
+
+
 def select_buckets(train_metrics: dict[str, dict], *, min_bucket_samples: int) -> list[str]:
     """Research analogue of the learner's AllowValidated rule, on gross edge.
 
@@ -381,6 +431,9 @@ def run_walk_forward(rows: list[dict], *, folds=FOLD_FRACTIONS,
                                   min_bucket_samples=min_bucket_samples)
         selected_test_rows = [row for row in test_rows if row["bucket"] in selected]
         pooled_oos_rows.extend(selected_test_rows)
+        train_by_source = bucket_metrics_by_source(
+            train_rows, round_trip_cost_fraction=round_trip_cost_fraction,
+            cost_stress_multiplier=cost_stress_multiplier)
         # Counterfactual split of the test window: what the rule would have
         # entered vs what it rejected/watched (missed opportunity / false watch).
         entered = [row for row in test_rows
@@ -395,13 +448,27 @@ def run_walk_forward(rows: list[dict], *, folds=FOLD_FRACTIONS,
             "test_end_ms": test_end,
             "training_rows": len(train_rows),
             "test_rows": len(test_rows),
+            "rows_by_bucket_source": {
+                "training": rows_by_bucket_source(train_rows),
+                "test": rows_by_bucket_source(test_rows),
+            },
             "selected_buckets": selected,
+            "selected_buckets_by_source": {
+                source: [bucket for bucket in selected
+                         if bucket in train_by_source[source]]
+                for source in ("learner", "fallback")
+            },
             "training_metrics_by_bucket": train_by_bucket,
+            "training_metrics_by_bucket_source": train_by_source,
             "test_metrics_selected_buckets": series_metrics(
                 selected_test_rows,
                 round_trip_cost_fraction=round_trip_cost_fraction,
                 cost_stress_multiplier=cost_stress_multiplier),
             "test_metrics_selected_by_bucket": bucket_metrics(
+                selected_test_rows,
+                round_trip_cost_fraction=round_trip_cost_fraction,
+                cost_stress_multiplier=cost_stress_multiplier),
+            "test_metrics_selected_by_bucket_source": bucket_metrics_by_source(
                 selected_test_rows,
                 round_trip_cost_fraction=round_trip_cost_fraction,
                 cost_stress_multiplier=cost_stress_multiplier),
@@ -423,6 +490,9 @@ def run_walk_forward(rows: list[dict], *, folds=FOLD_FRACTIONS,
                             round_trip_cost_fraction=round_trip_cost_fraction,
                             cost_stress_multiplier=cost_stress_multiplier)
     pooled_by_bucket = bucket_metrics(
+        pooled_oos_rows, round_trip_cost_fraction=round_trip_cost_fraction,
+        cost_stress_multiplier=cost_stress_multiplier)
+    pooled_by_bucket_source = bucket_metrics_by_source(
         pooled_oos_rows, round_trip_cost_fraction=round_trip_cost_fraction,
         cost_stress_multiplier=cost_stress_multiplier)
     oos_n = pooled["n"]
@@ -447,6 +517,8 @@ def run_walk_forward(rows: list[dict], *, folds=FOLD_FRACTIONS,
         "pooled_out_of_sample": {
             "metrics": pooled,
             "by_bucket": pooled_by_bucket,
+            "by_bucket_source": pooled_by_bucket_source,
+            "rows_by_bucket_source": rows_by_bucket_source(pooled_oos_rows),
         },
         "no_trade_baseline": {"trades": 0, "net_pnl_fraction": 0.0},
         "does_not_prove": list(DOES_NOT_PROVE),
@@ -524,6 +596,7 @@ def build_report(rows: list[dict], *, min_bucket_samples: int,
         "rows_by_decision_action": dict(sorted(actions.items())),
         "rows_by_label_source": dict(sorted(sources.items())),
         "rows_by_account": dict(sorted(accounts.items())),
+        "rows_by_bucket_source": rows_by_bucket_source(prepared),
         "execution": {
             "fills": False,
             "signing": False,
