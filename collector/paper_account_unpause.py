@@ -1,4 +1,11 @@
-"""Clear one PAPER integrity pause. This does not arm live trading or signing."""
+"""Clear one PAPER integrity pause. This does not arm live trading or signing.
+
+An unpause is refused unless the two-provider quorum is healthy at preflight
+time (both feeds connected, not integrity-blocked, heartbeat fresh): clearing
+an integrity pause while the providers that caused it are still blocked
+would re-arm entries on unreconciled state. The payload reports the live
+controls actually stored for the account; nothing here hardcodes them.
+"""
 from __future__ import annotations
 
 import argparse
@@ -6,8 +13,11 @@ import asyncio
 import json
 import os
 import uuid
+from datetime import datetime, timezone
 
 import asyncpg
+
+from .provider_pair import provider_pair_healthy
 
 
 def decide_unpause(
@@ -18,6 +28,7 @@ def decide_unpause(
     entry_freeze_cause: str | None,
     live_mode: str | None,
     reason: str,
+    providers_healthy: bool,
 ) -> str:
     """Return ``unpause`` or ``already_clear``. Any other state fails closed."""
     if account_mode not in {"research", "validated"}:
@@ -35,6 +46,8 @@ def decide_unpause(
         raise ValueError("unpause_cause_not_integrity")
     if not paused and not entries_frozen and cause is None:
         return "already_clear"
+    if not providers_healthy:
+        raise ValueError("unpause_provider_quorum_unhealthy")
     return "unpause"
 
 
@@ -45,12 +58,34 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+async def _provider_quorum_healthy(conn: asyncpg.Connection) -> bool:
+    """Preflight: the exact two enabled provider feeds must be healthy.
+
+    This is a point-in-time preflight, not a lock: feeds can degrade after
+    the check, but an unpause must never start from already-blocked
+    providers. The collector_feeds rows are the source of truth, so the
+    tool needs no provider env vars to verify them.
+    """
+    feeds = await conn.fetch(
+        """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
+           FROM collector_feeds WHERE enabled=TRUE ORDER BY provider_id"""
+    )
+    if len(feeds) != 2:
+        return False
+    provider_ids = [row["provider_id"] for row in feeds]
+    return provider_pair_healthy(
+        [dict(row) for row in feeds], provider_ids,
+        now=datetime.now(timezone.utc), max_age_seconds=30,
+    )
+
+
 async def unpause_account(pool: asyncpg.Pool, account_id: uuid.UUID, reason: str) -> dict:
     async with pool.acquire() as conn:
+        providers_healthy = await _provider_quorum_healthy(conn)
         async with conn.transaction():
             row = await conn.fetchrow(
                 """SELECT a.account_mode,a.paused,a.entries_frozen,a.entry_freeze_cause,
-                          c.mode AS live_mode
+                          c.mode AS live_mode,c.cluster AS live_cluster
                    FROM paper_accounts a
                    LEFT JOIN live_execution_controls c ON c.account_id=a.account_id
                    WHERE a.account_id=$1
@@ -66,6 +101,7 @@ async def unpause_account(pool: asyncpg.Pool, account_id: uuid.UUID, reason: str
                 entry_freeze_cause=row["entry_freeze_cause"],
                 live_mode=row["live_mode"],
                 reason=reason,
+                providers_healthy=providers_healthy,
             )
             if decision == "unpause":
                 await conn.execute(
@@ -86,9 +122,10 @@ async def unpause_account(pool: asyncpg.Pool, account_id: uuid.UUID, reason: str
         "paused": False,
         "entries_frozen": False,
         "entry_freeze_cause": None,
-        "live_mode": "disabled",
-        "signing_enabled": False,
-        "broadcast_enabled": False,
+        "live_mode": row["live_mode"],
+        "cluster": row["live_cluster"],
+        "signing_enabled": row["live_mode"] == "armed",
+        "broadcast_enabled": row["live_mode"] == "armed",
     }
 
 

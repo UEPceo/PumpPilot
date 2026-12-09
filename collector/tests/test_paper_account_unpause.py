@@ -11,6 +11,7 @@ def _kwargs(**overrides):
         "entry_freeze_cause": "integrity",
         "live_mode": "disabled",
         "reason": "owner requested paper restart",
+        "providers_healthy": True,
     }
     values.update(overrides)
     return values
@@ -25,6 +26,19 @@ class PaperUnpauseDecisionTests(unittest.TestCase):
             decide_unpause(**_kwargs(paused=False, entries_frozen=False, entry_freeze_cause=None)),
             "already_clear",
         )
+
+    def test_already_clear_account_needs_no_healthy_providers(self):
+        self.assertEqual(
+            decide_unpause(**_kwargs(
+                paused=False, entries_frozen=False, entry_freeze_cause=None,
+                providers_healthy=False,
+            )),
+            "already_clear",
+        )
+
+    def test_unpause_is_refused_while_the_provider_quorum_is_unhealthy(self):
+        with self.assertRaisesRegex(ValueError, "unpause_provider_quorum_unhealthy"):
+            decide_unpause(**_kwargs(providers_healthy=False))
 
     def test_risk_limit_and_stale_freeze_are_not_this_command(self):
         with self.assertRaisesRegex(ValueError, "risk_limit_freeze_requires_separate_review"):
