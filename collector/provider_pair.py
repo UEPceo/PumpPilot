@@ -15,6 +15,44 @@ def configured_provider_ids(environ: Mapping[str, str] | None = None) -> tuple[s
     return (provider_a, provider_b)
 
 
+def _feed_row_healthy(row: Mapping, *, now: datetime, max_age_seconds: int) -> bool:
+    """One feed row is healthy: connected, not integrity-blocked, fresh heartbeat."""
+    heartbeat = row.get("last_heartbeat_at")
+    if (
+        row.get("connected") is not True
+        or row.get("integrity_blocked") is not False
+        or not isinstance(heartbeat, datetime)
+        or heartbeat.tzinfo is None
+    ):
+        return False
+    age = now - heartbeat
+    return timedelta(seconds=-30) <= age <= timedelta(seconds=max_age_seconds)
+
+
+def healthy_provider_ids(
+    feeds: Sequence[Mapping],
+    provider_ids: Sequence[str],
+    *,
+    now: datetime | None = None,
+    max_age_seconds: int = 30,
+) -> tuple[str, ...]:
+    """Configured provider ids with a fresh healthy feed row.
+
+    Unrelated historical feed rows are ignored; a provider with no healthy
+    row is absent from the result instead of being counted as zero by a guess.
+    """
+    current = now or datetime.now(timezone.utc)
+    wanted = set(provider_ids)
+    healthy = []
+    for row in feeds:
+        row = dict(row) if not isinstance(row, dict) else row
+        provider_id = row.get("provider_id")
+        if provider_id in wanted and provider_id not in healthy:
+            if _feed_row_healthy(row, now=current, max_age_seconds=max_age_seconds):
+                healthy.append(provider_id)
+    return tuple(healthy)
+
+
 def provider_pair_healthy(
     feeds: Sequence[Mapping],
     provider_ids: Sequence[str],
@@ -27,18 +65,6 @@ def provider_pair_healthy(
         return False
     if {row["provider_id"] for row in feeds} != set(provider_ids):
         return False
-    current = now or datetime.now(timezone.utc)
-    max_age = timedelta(seconds=max_age_seconds)
-    for row in feeds:
-        heartbeat = row["last_heartbeat_at"]
-        if (
-            row["connected"] is not True
-            or row["integrity_blocked"] is not False
-            or not isinstance(heartbeat, datetime)
-            or heartbeat.tzinfo is None
-        ):
-            return False
-        age = current - heartbeat
-        if age < timedelta(seconds=-30) or age > max_age:
-            return False
-    return True
+    return set(healthy_provider_ids(
+        feeds, provider_ids, now=now, max_age_seconds=max_age_seconds,
+    )) == set(provider_ids)

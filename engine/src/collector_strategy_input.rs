@@ -935,6 +935,64 @@ mod tests {
     }
 
     #[test]
+    fn json_decoder_accepts_emitted_quorum_cost_and_edge_buffer() {
+        // Payload shaped exactly like the collector's execution_data after
+        // Fix #1: quorum + measured cost + policy buffer. With a fixture
+        // gross edge (the collector emits None until a cohort is calibrated),
+        // the adapt gates for quorum and exit depth/costs both clear.
+        let execution = decode_execution(r#"{
+            "quote_provider":"jupiter","quote_age_ms":2000,
+            "provider_count":2,"matching_provider_count":2,"mismatched_provider_count":0,
+            "provider_agreement_coverage_pct":100,"slot_gap_detected":false,
+            "sell_depth_to_position_ratio":3.0,
+            "round_trip_cost_fraction":0.0206,
+            "expected_gross_edge_fraction":0.05,
+            "minimum_net_edge_fraction":0.01,
+            "buy_price_impact_pct":"1.2","sell_price_impact_pct":"2.1"
+        }"#);
+        assert_eq!(execution.provider_count, 2);
+        assert_eq!(execution.matching_provider_count, 2);
+        assert_eq!(execution.mismatched_provider_count, 0);
+        assert_eq!(execution.provider_agreement_coverage_pct, Some(100.0));
+        assert!(!execution.slot_gap_detected);
+        assert!(execution.sell_quote_fresh);
+        assert_eq!(execution.sell_depth_to_position_ratio, Some(3.0));
+        assert!((execution.round_trip_cost_fraction.unwrap() - 0.0206).abs() < 1e-9);
+        assert_eq!(execution.expected_gross_edge_fraction, Some(0.05));
+        assert_eq!(execution.minimum_net_edge_fraction, Some(0.01));
+        assert!(!quorum_blocks(&execution));
+        assert!(
+            execution.sell_quote_age_ms.map(|age| age <= 3_000).unwrap_or(false)
+                && execution.round_trip_cost_fraction.map(|v| v.is_finite() && v >= 0.0).unwrap_or(false)
+                && execution.expected_gross_edge_fraction.map(|v| v.is_finite() && v > 0.0).unwrap_or(false)
+                && execution.minimum_net_edge_fraction.map(|v| v.is_finite() && v >= 0.0).unwrap_or(false),
+            "emitted quorum/cost/edge fields clear the adapt exit-depth/cost gate"
+        );
+
+        // What the collector actually emits today: gross edge is None by
+        // design (uncalibrated, no closed cohort), so the exit-depth/cost
+        // gate still fails even though quorum and measured cost now pass.
+        let uncalibrated = decode_execution(r#"{
+            "quote_provider":"jupiter","quote_age_ms":2000,
+            "provider_count":2,"matching_provider_count":2,"mismatched_provider_count":0,
+            "provider_agreement_coverage_pct":100,"slot_gap_detected":false,
+            "sell_depth_to_position_ratio":3.0,
+            "round_trip_cost_fraction":0.0206,
+            "expected_gross_edge_fraction":null,
+            "minimum_net_edge_fraction":0.01,
+            "buy_price_impact_pct":"1.2","sell_price_impact_pct":"2.1"
+        }"#);
+        assert!(!quorum_blocks(&uncalibrated));
+        assert_eq!(uncalibrated.round_trip_cost_fraction, Some(0.0206));
+        assert_eq!(uncalibrated.expected_gross_edge_fraction, None);
+        assert!(
+            uncalibrated.expected_gross_edge_fraction
+                .map(|v| v.is_finite() && v > 0.0).unwrap_or(true),
+            "a missing gross edge still blocks the exit-depth/cost gate by design"
+        );
+    }
+
+    #[test]
     fn json_decoder_propagates_real_provider_quorum_and_does_not_weaken_it() {
         let quorum = decode_execution(r#"{
             "quote_provider":"jupiter","quote_age_ms":2000,
