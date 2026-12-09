@@ -280,7 +280,27 @@ async def persist_ohlcv(pool: asyncpg.Pool, mint: str, pair: str,
                        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb)
                        ON CONFLICT(pair_address,timeframe_seconds,candle_opened_at)
                        DO UPDATE SET fetched_at=EXCLUDED.fetched_at,
-                         raw_payload=EXCLUDED.raw_payload
+                         raw_payload=EXCLUDED.raw_payload,
+                         open_usd=CASE WHEN collector_ohlcv_candles.candle_opened_at
+                           + (collector_ohlcv_candles.timeframe_seconds * interval '1 second')
+                           > EXCLUDED.fetched_at THEN EXCLUDED.open_usd
+                           ELSE collector_ohlcv_candles.open_usd END,
+                         high_usd=CASE WHEN collector_ohlcv_candles.candle_opened_at
+                           + (collector_ohlcv_candles.timeframe_seconds * interval '1 second')
+                           > EXCLUDED.fetched_at THEN EXCLUDED.high_usd
+                           ELSE collector_ohlcv_candles.high_usd END,
+                         low_usd=CASE WHEN collector_ohlcv_candles.candle_opened_at
+                           + (collector_ohlcv_candles.timeframe_seconds * interval '1 second')
+                           > EXCLUDED.fetched_at THEN EXCLUDED.low_usd
+                           ELSE collector_ohlcv_candles.low_usd END,
+                         close_usd=CASE WHEN collector_ohlcv_candles.candle_opened_at
+                           + (collector_ohlcv_candles.timeframe_seconds * interval '1 second')
+                           > EXCLUDED.fetched_at THEN EXCLUDED.close_usd
+                           ELSE collector_ohlcv_candles.close_usd END,
+                         volume_usd=CASE WHEN collector_ohlcv_candles.candle_opened_at
+                           + (collector_ohlcv_candles.timeframe_seconds * interval '1 second')
+                           > EXCLUDED.fetched_at THEN EXCLUDED.volume_usd
+                           ELSE collector_ohlcv_candles.volume_usd END
                        WHERE collector_ohlcv_candles.provider=EXCLUDED.provider""",
                     candles,
                 )

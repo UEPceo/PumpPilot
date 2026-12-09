@@ -246,6 +246,37 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual([i for i, _ in _instructions(tx)], [0, 1, 2])
 
 
+    def test_malformed_exact_quote_in_instruction_skips_only_that_instruction(self):
+        # A buy_exact_quote_in_v2 with truncated data raises inside the
+        # helper; decode_transaction must skip that instruction instead of
+        # aborting the whole transaction decode.
+        from collector.decoder import _exact_quote_in_argument
+        amm = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+        exact = next(v for v in self.registry.values()
+                     if v["program_id"] == amm and v["name"] == "buy_exact_quote_in_v2")
+        with self.assertRaises(ValueError):
+            _exact_quote_in_argument(bytes(exact["discriminator"]), exact)
+        amm_keys = [f"amm-{i}" for i in range(len(exact["accounts"]))]
+        amm_keys[1] = "UserWallet111111111111111111111111111111"
+        amm_keys[3] = "TradeTokenMint1111111111111111111111111111"
+        amm_keys[4] = "So11111111111111111111111111111111111111112"
+        bad_ix = {"programId": amm, "accounts": amm_keys,
+                  "data": b58encode(bytes(exact["discriminator"]))}
+        program = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+        buy = next(v for v in self.registry.values()
+                   if v["program_id"] == program and v["name"] == "buy")
+        buy_keys = [f"key-{i}" for i in range(len(buy["accounts"]))]
+        good_ix = {"programId": program, "accounts": buy_keys,
+                   "data": b58encode(bytes(buy["discriminator"]))}
+        tx = {"result": {"transaction": {"message": {
+            "accountKeys": amm_keys + buy_keys,
+            "instructions": [bad_ix, good_ix]}},
+            "meta": {"err": None, "innerInstructions": []}, "slot": 100}}
+        events = decode_transaction(tx, self.registry)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["instruction_name"], "buy")
+        self.assertEqual(events[0]["relation"], "bought")
+
     def test_exact_quote_in_argument_reads_only_exact_quote_in_instruction(self):
         from collector.decoder import _exact_quote_in_argument
         definition = {
