@@ -112,7 +112,7 @@ MWA is an interactive wallet-signing protocol, not a remote custody service. A m
 
 ## Data and state model
 
-Migration 027 adds `paper_wallet_links` and `live_execution_controls`. The latter defaults to `disabled`, zero trade limits and explicit confirmation. No application code can arm it yet. The paper ledger remains the only execution ledger until a separate live ledger is designed and audited.
+Migration 027 adds `paper_wallet_links` and `live_execution_controls`. The latter defaults to `disabled`, zero trade limits and explicit confirmation. Migration 065 adds the only audited arming path (`python -m collector.live_arm`): arming requires an explicit cluster, an operator, a reason, capital and limits within that capital, and records every state change in append-only `live_arming_events`. Arming the control row enables no execution by itself; the paper ledger remains the only execution ledger until a separate live ledger is designed and audited.
 
 
 ## Execution provider choice
