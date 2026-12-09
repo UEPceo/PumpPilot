@@ -65,8 +65,14 @@ fn runtime_observation_health<'a>(
     candidate_observations: usize,
     candidate_error: Option<&'a str>,
     local_roundtrip_error: Option<&'a str>,
+    new_entries_frozen: bool,
+    strategy_paused: bool,
 ) -> (&'static str, Option<&'a str>) {
-    if let Some(error) = candidate_error.or(local_roundtrip_error) {
+    if new_entries_frozen {
+        ("degraded", Some("paper_account_entries_frozen"))
+    } else if strategy_paused {
+        ("degraded", Some("paper_strategy_paused"))
+    } else if let Some(error) = candidate_error.or(local_roundtrip_error) {
         ("degraded", Some(error))
     } else if candidate_observations == 0 {
         // A healthy process with no fresh candidates is not a healthy market-data pipeline.
@@ -74,6 +80,21 @@ fn runtime_observation_health<'a>(
         ("degraded", Some("no_fresh_candidate_observations"))
     } else {
         ("healthy", None)
+    }
+}
+
+/// The startup heartbeat must not claim `ready` while the restored
+/// account is frozen or the strategy is paused: a frozen account cannot
+/// take new entries, so the runtime starts degraded, not ready.
+fn startup_heartbeat_status(
+    new_entries_frozen: bool, strategy_paused: bool,
+) -> (&'static str, Option<&'static str>) {
+    if new_entries_frozen {
+        ("degraded", Some("paper_account_entries_frozen_at_startup"))
+    } else if strategy_paused {
+        ("degraded", Some("paper_strategy_paused_at_startup"))
+    } else {
+        ("ready", None)
     }
 }
 
@@ -2131,11 +2152,14 @@ fn run() -> Result<(), String> {
         println!("P0_STRATEGY_PREFLIGHT_APPROVED mint={}", mint);
         return Ok(());
     }
+    let (startup_status, startup_error) = startup_heartbeat_status(
+        book.risk_state().new_entries_frozen, book.risk_state().strategy_paused,
+    );
     client.record_runtime_heartbeat(
-        &account_id, &instance_id, "ready", started_at_ms, now_ms(), 0,
+        &account_id, &instance_id, startup_status, started_at_ms, now_ms(), 0,
         book.positions().len().min(u32::MAX as usize) as u32,
         restored as u64, runtime.learner.recorded_count() as u64,
-        0, 0, 0, 0, None,
+        0, 0, 0, 0, startup_error,
     ).map_err(|error| format!("paper_runtime_startup_heartbeat_failed:{error}"))?;
     match client.runtime_calibration_status() {
         Ok(status) => {
@@ -2150,8 +2174,8 @@ fn run() -> Result<(), String> {
     }
     let mut last_calibration_refresh = Instant::now();
     println!(
-        "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"ready\",\"mode\":\"paper_only\",\"restored_positions\":{},\"restored_closed_outcomes\":{},\"new_entries_frozen\":{},\"strategy_paused\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
-        book.positions().len(), restored, book.risk_state().new_entries_frozen,
+        "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"{}\",\"mode\":\"paper_only\",\"restored_positions\":{},\"restored_closed_outcomes\":{},\"new_entries_frozen\":{},\"strategy_paused\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
+        startup_status, book.positions().len(), restored, book.risk_state().new_entries_frozen,
         book.risk_state().strategy_paused
     );
 
@@ -2273,6 +2297,8 @@ fn run() -> Result<(), String> {
                     candidate_observations,
                     candidate_error.as_deref(),
                     local_roundtrip_error.as_deref(),
+                    book.risk_state().new_entries_frozen,
+                    book.risk_state().strategy_paused,
                 );
                 let heartbeat_error = heartbeat_error.map(safe_heartbeat_error);
                 println!(
@@ -2408,16 +2434,43 @@ mod candidate_queue_json_tests {
     #[test]
     fn empty_candidate_intake_is_not_reported_as_healthy() {
         assert_eq!(
-            super::runtime_observation_health(0, None, None),
+            super::runtime_observation_health(0, None, None, false, false),
             ("degraded", Some("no_fresh_candidate_observations")),
         );
         assert_eq!(
-            super::runtime_observation_health(2, None, None),
+            super::runtime_observation_health(2, None, None, false, false),
             ("healthy", None),
         );
         assert_eq!(
-            super::runtime_observation_health(2, Some("candidate_queue_unavailable"), None),
+            super::runtime_observation_health(2, Some("candidate_queue_unavailable"), None, false, false),
             ("degraded", Some("candidate_queue_unavailable")),
+        );
+    }
+
+    #[test]
+    fn frozen_or_paused_account_is_never_reported_as_healthy_or_ready() {
+        // Audit 2026-12-09 P2-4: a frozen account cannot take new entries,
+        // so neither the startup heartbeat nor a cycle heartbeat may claim
+        // ready/healthy while it is frozen or paused.
+        assert_eq!(
+            super::runtime_observation_health(2, None, None, true, false),
+            ("degraded", Some("paper_account_entries_frozen")),
+        );
+        assert_eq!(
+            super::runtime_observation_health(2, None, None, false, true),
+            ("degraded", Some("paper_strategy_paused")),
+        );
+        assert_eq!(
+            super::startup_heartbeat_status(false, false),
+            ("ready", None),
+        );
+        assert_eq!(
+            super::startup_heartbeat_status(true, false),
+            ("degraded", Some("paper_account_entries_frozen_at_startup")),
+        );
+        assert_eq!(
+            super::startup_heartbeat_status(false, true),
+            ("degraded", Some("paper_strategy_paused_at_startup")),
         );
     }
 
