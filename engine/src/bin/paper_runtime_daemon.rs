@@ -163,10 +163,30 @@ fn calibration_refresh_failure_log(error: &str) -> String {
     )
 }
 
-/// Log line for a successful adaptive-learning refresh. The refresh
-/// succeeded, so no entries were frozen on error: the field must read
-/// false. It previously hardcoded true, so every successful refresh
-/// logged as if the account had been frozen.
+/// Evaluate the runtime learning-calibration gate and return
+/// (ready, error). Calibration is a gate with consequences, not a log
+/// line: while it is not ready, the daemon observes only and evaluates
+/// no PAPER entry, and the cycle heartbeat is degraded. A failed
+/// refresh fails closed (not ready): the daemon must not assume
+/// calibration from a stale read. The bounded client timeout (P2-3)
+/// keeps this read from racing the 60 s refresh cadence.
+fn evaluate_learning_calibration(client: &PaperLedgerClient) -> (bool, Option<String>) {
+    match client.runtime_calibration_status() {
+        Ok(status) => {
+            let ready = json_field(&status, "ready") == Some("true");
+            let remaining = json_field(&status, "remaining_seconds").unwrap_or("unknown");
+            println!(
+                "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"learning_calibration_evaluated\",\"ready\":{},\"remaining_seconds\":\"{}\"}}",
+                ready, remaining,
+            );
+            (ready, if ready { None } else { Some("learning_calibration_not_ready".to_string()) })
+        }
+        Err(error) => {
+            eprintln!("{}", calibration_refresh_failure_log(&error.to_string()));
+            (false, Some("learning_calibration_refresh_failed".to_string()))
+        }
+    }
+}
 fn adaptive_learning_refreshed_log(new_closed_outcomes: usize, total_closed_outcomes: usize) -> String {
     format!(
         "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"adaptive_learning_refreshed\",\"new_closed_outcomes\":{},\"total_closed_outcomes\":{},\"entries_frozen_on_error\":false}}",
@@ -778,9 +798,19 @@ fn open_candidate_paper_position(
     candidate_observation_id: &str,
     quote_size_lamports: u64,
     pumpfun_pumpswap_quote: &str,
+    calibration_ready: bool,
 ) -> Result<Option<String>, String> {
     if book.risk_state().new_entries_frozen || book.risk_state().strategy_paused
         || book.positions().iter().any(|position| !position.closed && position.mint == mint) {
+        return Ok(None);
+    }
+    // The learning-calibration gate has consequences: while the runtime
+    // has not observed enough to trust the learner, no PAPER entry is
+    // evaluated. WATCH observations still persist (they are the
+    // calibration data); only the entry attempt is deferred.
+    if !calibration_ready {
+        eprintln!("paper_runtime_candidate_entry_deferred mint={} reason=learning_calibration_not_ready",
+            &mint[..mint.len().min(10)]);
         return Ok(None);
     }
     let mut quote = client.paper_round_trip_quote(mint, quote_size_lamports, 3)
@@ -1025,7 +1055,7 @@ fn open_candidate_paper_position(
 
 fn process_candidate_preselection(
     client: &PaperLedgerClient, account_id: &str, book: &mut PaperBook,
-    runtime: &mut AdaptiveNetEdgeRuntime,
+    runtime: &mut AdaptiveNetEdgeRuntime, calibration_ready: bool,
 ) -> Result<(usize, Option<String>), String> {
     let candidate_batch_size: usize = env::var("PAPER_CANDIDATE_BATCH_SIZE")
         .unwrap_or_else(|_| "20".into()).parse()
@@ -1323,7 +1353,7 @@ fn process_candidate_preselection(
             ).map_err(|error| format!("candidate_entry_pending_watch_persist:{error}"))?;
             match open_candidate_paper_position(
                 client, account_id, book, runtime, mint, &observation_id, quote_size_lamports,
-                pumpfun_pumpswap_quote,
+                pumpfun_pumpswap_quote, calibration_ready,
             ) {
                 Ok(Some(position_id)) => {
                     client.record_candidate_strategy_decision(
@@ -2190,17 +2220,8 @@ fn run() -> Result<(), String> {
         restored as u64, runtime.learner.recorded_count() as u64,
         0, 0, 0, 0, startup_error,
     ).map_err(|error| format!("paper_runtime_startup_heartbeat_failed:{error}"))?;
-    match client.runtime_calibration_status() {
-        Ok(status) => {
-            let ready = json_field(&status, "ready") == Some("true");
-            let remaining = json_field(&status, "remaining_seconds").unwrap_or("unknown");
-            println!(
-                "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"learning_calibration_evaluated\",\"ready\":{},\"remaining_seconds\":\"{}\"}}",
-                ready, remaining,
-            );
-        }
-        Err(error) => eprintln!("{}", calibration_refresh_failure_log(&error.to_string())),
-    }
+    let (mut calibration_ready, mut calibration_error) =
+        evaluate_learning_calibration(&client);
     let mut last_calibration_refresh = Instant::now();
     println!(
         "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"{}\",\"mode\":\"paper_only\",\"restored_positions\":{},\"restored_closed_outcomes\":{},\"new_entries_frozen\":{},\"strategy_paused\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
@@ -2213,17 +2234,7 @@ fn run() -> Result<(), String> {
         thread::sleep(Duration::from_secs(interval));
         cycles += 1;
         if last_calibration_refresh.elapsed() >= Duration::from_secs(60) {
-            match client.runtime_calibration_status() {
-                Ok(status) => {
-                    let ready = json_field(&status, "ready") == Some("true");
-                    let remaining = json_field(&status, "remaining_seconds").unwrap_or("unknown");
-                    println!(
-                        "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"learning_calibration_evaluated\",\"ready\":{},\"remaining_seconds\":\"{}\"}}",
-                        ready, remaining,
-                    );
-                }
-                Err(error) => eprintln!("{}", calibration_refresh_failure_log(&error.to_string())),
-            }
+            (calibration_ready, calibration_error) = evaluate_learning_calibration(&client);
             last_calibration_refresh = Instant::now();
         }
         let cycle_started = Instant::now();
@@ -2264,7 +2275,7 @@ fn run() -> Result<(), String> {
         }
 
         let (candidate_observations, candidate_error) =
-            match process_candidate_preselection(&client, &account_id, &mut book, &mut runtime) {
+            match process_candidate_preselection(&client, &account_id, &mut book, &mut runtime, calibration_ready) {
                 Ok((count, error)) => (count, error),
                 Err(error) => {
                     // Candidate ingestion is advisory only. Existing positions continue to be
@@ -2329,14 +2340,22 @@ fn run() -> Result<(), String> {
         // Append only newly committed outcomes after the full position snapshot reconciles.
         match runtime.refresh_learner_history(&client, &account_id) {
             Ok(outcomes) => {
-                let (heartbeat_status, heartbeat_error) = runtime_observation_health(
+                let (mut heartbeat_status, heartbeat_error) = runtime_observation_health(
                     candidate_observations,
                     candidate_error.as_deref(),
                     local_roundtrip_error.as_deref(),
                     book.risk_state().new_entries_frozen,
                     book.risk_state().strategy_paused,
                 );
-                let heartbeat_error = heartbeat_error.map(safe_heartbeat_error);
+                let mut heartbeat_error = heartbeat_error.map(safe_heartbeat_error);
+                // The calibration gate has consequences for the heartbeat
+                // too: while the runtime is not calibrated it is degraded,
+                // not healthy, even when the cycle itself ran cleanly.
+                if !calibration_ready {
+                    heartbeat_status = "degraded";
+                    heartbeat_error = calibration_error.clone()
+                        .or_else(|| Some("learning_calibration_not_ready".to_string()));
+                }
                 println!(
                     "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"{}\",\"cycle\":{},\"positions\":{},\"new_closed_outcomes\":{},\"directives_persisted\":{},\"entries_frozen\":{},\"strategy_paused\":{},\"reconcile_ms\":{},\"market_context_fetch_ms\":{},\"position_processing_ms\":{},\"cycle_ms\":{},\"market_context_concurrency\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
                     heartbeat_status, cycles, book.positions().len(), outcomes, directives, book.risk_state().new_entries_frozen,
@@ -2409,6 +2428,9 @@ mod candidate_queue_json_tests {
     use super::{adaptive_setup_bucket, candidate_objects, json_field, stale_strategy_input_observation};
     use pumppilot_engine::collector_strategy_input::CollectorAdapterError;
     use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
     use std::time::Duration;
 
     #[test]
@@ -2511,6 +2533,70 @@ mod candidate_queue_json_tests {
         assert_eq!(
             super::startup_heartbeat_status(false, true),
             ("degraded", Some("paper_strategy_paused_at_startup")),
+        );
+    }
+
+    fn serve_one_calibration_response(body: &'static str) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            if let Ok((mut socket, _)) = listener.accept() {
+                let mut received = Vec::new();
+                let mut chunk = [0u8; 512];
+                loop {
+                    match socket.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => {
+                            received.extend_from_slice(&chunk[..count]);
+                            if received.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+                        }
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(), body
+                );
+                let _ = socket.write_all(response.as_bytes());
+            }
+        });
+        port
+    }
+
+    fn calibration_client(port: u16) -> PaperLedgerClient {
+        PaperLedgerClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            "test-runtime-secret-which-is-longer-than-32-bytes",
+            Duration::from_secs(2),
+        ).unwrap()
+    }
+
+    #[test]
+    fn learning_calibration_gate_has_consequences() {
+        // Audit 2026-12-09 P1-2: `ready` is a gate, not a log line. A
+        // ready calibration reports ready with no error; a not-ready one
+        // fails closed with the not-ready reason; an unavailable endpoint
+        // fails closed with the refresh-failed reason.
+        let port = serve_one_calibration_response(
+            r#"{"ready":true,"remaining_seconds":0}"#,
+        );
+        assert_eq!(
+            super::evaluate_learning_calibration(&calibration_client(port)),
+            (true, None),
+        );
+        let port = serve_one_calibration_response(
+            r#"{"ready":false,"remaining_seconds":3600}"#,
+        );
+        assert_eq!(
+            super::evaluate_learning_calibration(&calibration_client(port)),
+            (false, Some("learning_calibration_not_ready".to_string())),
+        );
+        // No server listening: the refresh fails and the gate stays closed.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        assert_eq!(
+            super::evaluate_learning_calibration(&calibration_client(closed_port)),
+            (false, Some("learning_calibration_refresh_failed".to_string())),
         );
     }
 
