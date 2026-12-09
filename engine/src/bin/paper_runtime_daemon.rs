@@ -359,6 +359,48 @@ fn stale_strategy_input_observation(component: &'static str) -> (String, String)
     )
 }
 
+/// A stale envelope is its own observation, not a generic fetch failure:
+/// the collector produced evidence but it aged past the decoder's 10 s
+/// window before evaluation. Persisting it as `stale_envelope` keeps the
+/// most common evaluation failure visible in DB observations instead of
+/// collapsing it into `collector_strategy_input_unavailable`.
+fn stale_envelope_observation() -> (String, String) {
+    (
+        "{\"status\":\"stale_envelope\"}".to_string(),
+        incomplete_strategy_decision_json(&["stale_collector_strategy_input_envelope"]),
+    )
+}
+
+/// Map a typed adapter rejection to the durable observation it deserves.
+/// Returns None for rejections that stay hard evaluation errors (schema,
+/// mint, clock, provenance, malformed data): those mean the envelope
+/// itself cannot be trusted, not that its evidence went stale.
+fn strategy_input_adapter_observation(
+    error: &CollectorAdapterError,
+) -> Option<(String, String)> {
+    match error {
+        CollectorAdapterError::MissingComponents(missing) => {
+            // Keep every typed blocker in the durable strategy observation.
+            // A generic WATCH reason hid which source component must be
+            // collected next.
+            let missing_json = missing.iter().map(|name| format!("\"{}\"", name))
+                .collect::<Vec<_>>().join(",");
+            Some((
+                format!("{{\"status\":\"incomplete\",\"missing_components\":[{}]}}", missing_json),
+                incomplete_strategy_decision_json(&missing),
+            ))
+        }
+        CollectorAdapterError::StaleComponent(component) => {
+            // Stale evidence is a normal research observation, not a worker
+            // crash. Persist WATCH with the exact stale component; never
+            // promote it to entry.
+            Some(stale_strategy_input_observation(component))
+        }
+        CollectorAdapterError::StaleEnvelope => Some(stale_envelope_observation()),
+        _ => None,
+    }
+}
+
 fn incomplete_strategy_decision_json(missing: &[&'static str]) -> String {
     let reasons = missing.iter().map(|name| format!("\"{}\"", name))
         .collect::<Vec<_>>().join(",");
@@ -1142,22 +1184,10 @@ fn process_candidate_preselection(
                         decision_json,
                     )
                 }
-                Err(CollectorAdapterError::MissingComponents(missing)) => {
-                    // Keep every typed blocker in the durable strategy observation. A generic
-                    // WATCH reason hid which source component must be collected next.
-                    let missing_json = missing.iter().map(|name| format!("\"{}\"", name))
-                        .collect::<Vec<_>>().join(",");
-                    (
-                        format!("{{\"status\":\"incomplete\",\"missing_components\":[{}]}}", missing_json),
-                        incomplete_strategy_decision_json(&missing),
-                    )
-                }
-                Err(CollectorAdapterError::StaleComponent(component)) => {
-                    // Stale evidence is a normal research observation, not a worker crash.
-                    // Persist WATCH with the exact stale component; never promote it to entry.
-                    stale_strategy_input_observation(component)
-                }
-                Err(error) => return Err(format!("strategy_input_adapter_rejected:{error:?}")),
+                Err(error) => match strategy_input_adapter_observation(&error) {
+                    Some(observation) => observation,
+                    None => return Err(format!("strategy_input_adapter_rejected:{error:?}")),
+                },
             };
     
             Ok((source_envelope, quote_assessment_json, adapter_status, decision_json))
@@ -2260,6 +2290,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod candidate_queue_json_tests {
     use super::{adaptive_setup_bucket, candidate_objects, json_field, stale_strategy_input_observation};
+    use pumppilot_engine::collector_strategy_input::CollectorAdapterError;
 
     #[test]
     fn adaptive_setup_bucket_fails_to_pooled_bucket_on_insufficient_candles() {
@@ -2288,6 +2319,28 @@ mod candidate_queue_json_tests {
         assert!(decision.contains("\"action\":\"Watch\""));
         assert!(decision.contains("onchain_graph"));
         assert!(!decision.contains("EnterPaper"));
+    }
+
+    #[test]
+    fn stale_envelope_persists_as_its_own_visible_observation() {
+        // Audit 2026-12-09 P2-1: a stale envelope must not collapse into
+        // the generic unavailable observation; it is the most common
+        // evaluation failure and needs its own status and reason.
+        let (adapter, decision) = super::strategy_input_adapter_observation(
+            &CollectorAdapterError::StaleEnvelope,
+        ).expect("stale envelope maps to an observation");
+        assert!(adapter.contains("\"status\":\"stale_envelope\""));
+        assert!(decision.contains("\"action\":\"Watch\""));
+        assert!(decision.contains("stale_collector_strategy_input_envelope"));
+        assert!(!decision.contains("EnterPaper"));
+        assert!(!adapter.contains("unavailable"));
+        // Untrustworthy envelopes stay hard errors, not observations.
+        assert!(super::strategy_input_adapter_observation(
+            &CollectorAdapterError::InvalidEnvelopeClock,
+        ).is_none());
+        assert!(super::strategy_input_adapter_observation(
+            &CollectorAdapterError::MissingComponents(vec!["ohlcv_history"]),
+        ).expect("missing components map").0.contains("\"status\":\"incomplete\""));
     }
 
     #[test]
