@@ -142,6 +142,17 @@ fn calibration_refresh_failure_log(error: &str) -> String {
     )
 }
 
+/// Log line for a successful adaptive-learning refresh. The refresh
+/// succeeded, so no entries were frozen on error: the field must read
+/// false. It previously hardcoded true, so every successful refresh
+/// logged as if the account had been frozen.
+fn adaptive_learning_refreshed_log(new_closed_outcomes: usize, total_closed_outcomes: usize) -> String {
+    format!(
+        "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"adaptive_learning_refreshed\",\"new_closed_outcomes\":{},\"total_closed_outcomes\":{},\"entries_frozen_on_error\":false}}",
+        new_closed_outcomes, total_closed_outcomes
+    )
+}
+
 
 // The collector envelope is retained as audit evidence, but its root-level
 // entry_authorization_supported flag is metadata, not a credential. The API's
@@ -2191,10 +2202,9 @@ fn run() -> Result<(), String> {
             }
         };
         if learned_outcomes > 0 {
-            println!(
-                "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"adaptive_learning_refreshed\",\"new_closed_outcomes\":{},\"total_closed_outcomes\":{},\"entries_frozen_on_error\":true}}",
-                learned_outcomes, runtime.learner.recorded_count()
-            );
+            println!("{}", adaptive_learning_refreshed_log(
+                learned_outcomes, runtime.learner.recorded_count(),
+            ));
         }
 
         let (candidate_observations, candidate_error) =
@@ -2473,6 +2483,18 @@ mod candidate_queue_json_tests {
             super::calibration_refresh_failure_log("internal runtime read: Resource temporarily unavailable (os error 11)"),
             "paper_runtime_learning_calibration_refresh_failed=candidate_api_read_failure;endpoint=/internal/v1/runtime/calibration",
         );
+    }
+
+    #[test]
+    fn successful_learning_refresh_does_not_claim_entries_frozen() {
+        // Audit 2026-12-09 P2-5: the refresh succeeded, so the log must
+        // not claim entries were frozen on error.
+        let log = super::adaptive_learning_refreshed_log(3, 42);
+        assert!(log.contains("\"event\":\"adaptive_learning_refreshed\""));
+        assert!(log.contains("\"new_closed_outcomes\":3"));
+        assert!(log.contains("\"total_closed_outcomes\":42"));
+        assert!(log.contains("\"entries_frozen_on_error\":false"));
+        assert!(!log.contains("\"entries_frozen_on_error\":true"));
     }
 
     #[test]
