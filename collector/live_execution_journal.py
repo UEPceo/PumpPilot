@@ -123,19 +123,25 @@ async def reserve_execution(conn, request: dict[str, Any]) -> dict[str, Any]:
     account_id = UUID(str(request["account_id"]))
     closes = request.get("closes_execution_id")
     closes_uuid = UUID(str(closes)) if closes is not None else None
-    await conn.execute(
+    inserted_id = await conn.fetchval(
         """INSERT INTO live_executions
            (execution_id,idempotency_key,account_id,cluster,wallet,venue,leg,pool,
             input_mint,output_mint,input_amount_raw,minimum_output_raw,
             closes_execution_id,status,request_evidence)
            VALUES($1,$2,$3,'mainnet-beta',$4,$5,$6,$7,$8,$9,$10,$11,$12,'planned',$13::jsonb)
-           ON CONFLICT (idempotency_key) DO NOTHING""",
+           ON CONFLICT (idempotency_key) DO NOTHING
+           RETURNING execution_id""",
         execution_id, request["idempotency_key"], account_id, request["wallet"],
         request["venue"], request["leg"], request["pool"],
         request["input_mint"], request["output_mint"], int(request["input_amount_raw"]),
         int(request["minimum_output_raw"]), closes_uuid,
         json.dumps(request["request_evidence"], separators=(",", ":"), ensure_ascii=False),
     )
+    # RETURNING yields the id only when this call inserted the row; on
+    # conflict it yields nothing, so a retry is a replay even while the
+    # execution is still 'planned'. (Deriving replay from the status is
+    # wrong: a fresh reservation is 'planned' too.)
+    replayed = inserted_id is None
     row = await conn.fetchrow(
         """SELECT execution_id,idempotency_key,account_id,cluster,wallet,venue,leg,pool,
                   input_mint,output_mint,input_amount_raw,minimum_output_raw,
@@ -170,7 +176,7 @@ async def reserve_execution(conn, request: dict[str, Any]) -> dict[str, Any]:
     return {
         "execution_id": str(row["execution_id"]),
         "status": row["status"],
-        "idempotent_replay": row["status"] != "planned",
+        "idempotent_replay": replayed,
     }
 
 

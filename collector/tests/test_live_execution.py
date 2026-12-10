@@ -106,7 +106,7 @@ class _MemoryJournal:
         for row in self.rows.values():
             if row["idempotency_key"] == key:
                 return {"execution_id": row["execution_id"], "status": row["status"],
-                        "idempotent_replay": row["status"] != "planned"}
+                        "idempotent_replay": True}
         row = {
             "execution_id": request["execution_id"], "idempotency_key": key,
             "account_id": request["account_id"], "cluster": "mainnet-beta",
