@@ -16,6 +16,12 @@ from collector.provider_pair import configured_provider_ids
 LOG = logging.getLogger("pumppilot.candidate_discovery")
 DISCOVERY_INTERVAL_SECONDS = 10
 CANDIDATE_LOOKBACK_MINUTES = 10
+# The Jupiter poller refreshes sell quotes every 30 s, so a 3 s freshness bar
+# rejected almost every candidate on quote age alone. 30 s matches the
+# poller cadence; the daemon still re-validates with a fresh quote before
+# Enter (it requests one whenever the rugpull screen is the only blocker),
+# and the strategy's own exitability stage is untouched.
+SELL_QUOTE_MAX_AGE_MS = 30_000
 EXCLUDED_QUOTE_MINTS = tuple(QUOTE_MINTS)
 
 
@@ -110,7 +116,7 @@ def assess_candidate(row: dict) -> dict:
             score += 10
     if row.get("sell_quote_available") is not True:
         missing.append("executable_size_specific_sell_quote")
-    elif (row.get("sell_quote_age_ms") is None or row["sell_quote_age_ms"] > 3000
+    elif (row.get("sell_quote_age_ms") is None or row["sell_quote_age_ms"] > SELL_QUOTE_MAX_AGE_MS
           or row.get("sell_depth_to_position_ratio") is None
           or row["sell_depth_to_position_ratio"] < 2
           or row.get("sell_price_impact_pct") is None

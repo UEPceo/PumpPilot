@@ -1651,8 +1651,8 @@ fn persist_and_apply_market_directives(
     runtime: &mut AdaptiveNetEdgeRuntime, market_concurrency: usize,
 ) -> Result<(usize, u128, u128), String> {
     let positions = book.positions().into_iter().filter(|position| !position.closed)
-        .map(|position| (position.position_id.clone(), position.mint.clone())).collect::<Vec<_>>();
-    let mints = positions.iter().map(|(_, mint)| mint.clone()).collect::<Vec<_>>();
+        .map(|position| (position.position_id.clone(), position.mint.clone(), position.entry_bucket)).collect::<Vec<_>>();
+    let mints = positions.iter().map(|(_, mint, _)| mint.clone()).collect::<Vec<_>>();
     let market_fetch_started = Instant::now();
     let contexts = load_market_contexts(&mints, market_concurrency, |mint| {
         let client = client.clone();
@@ -1669,7 +1669,7 @@ fn persist_and_apply_market_directives(
     let paused_before = book.risk_state().strategy_paused;
     let mut cycle_freeze: Option<&str> = None;
 
-    for (position_id, mint) in positions {
+    for (position_id, mint, entry_bucket) in positions {
         let context = contexts.get(&mint).cloned().unwrap_or_else(unhealthy_context);
         let history = ohlcv_histories.get(&mint).cloned().unwrap_or_else(unavailable_ohlcv);
         let candles = history.candles.iter().map(|(_, candle)| *candle).collect::<Vec<_>>();
@@ -1700,10 +1700,15 @@ fn persist_and_apply_market_directives(
             net_quote_flow_ratio_pct: context.onchain_net_flow_ratio_pct,
             top_wallet_flow_share_pct: context.onchain_top_wallet_share_pct,
         };
-        let setup_key = SetupKey { regime: indicator_analysis.as_ref().map(|value| value.regime as u8).unwrap_or(0), setup: 0 };
+        // Supervise the exact entry bucket when the position persisted one.
+        // A legacy position without a bucket uses the explicit pooled setup
+        // bucket 0 in the current indicator regime rather than guessing its
+        // entry pattern.
+        let setup_key = entry_bucket.unwrap_or(SetupKey {
+            regime: indicator_analysis.as_ref().map(|value| value.regime as u8).unwrap_or(0),
+            setup: 0,
+        });
         let decision = if indicator_analysis.is_some() {
-            // The position has no persisted strategy-setup label yet, so use the
-            // explicit pooled setup bucket 0 rather than guessing its entry pattern.
             runtime.evaluate_position_indicators(&position_id, &observation, &candles, setup_key)
         } else {
             runtime.evaluate_position_market_with_edge(&position_id, &observation, setup_key)
@@ -2310,8 +2315,25 @@ fn run() -> Result<(), String> {
                                position.position_id, safe_heartbeat_error(&error)));
         }
     }
-    let restored = match runtime.restore_learner_history(&client, &account_id) {
-        Ok(count) => count,
+    // Startup prefers the durable learner snapshot and falls back to the
+    // full keyset replay when no snapshot exists or it fails validation.
+    // A snapshot load is followed by a keyset catch-up from its cursor,
+    // so closes committed after the snapshot are picked up, never lost.
+    let restored = match runtime.restore_learner_history_with_snapshot(&client, &account_id) {
+        Ok(outcome) => {
+            println!("{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"learner_history_restored\",\"source\":\"{}\",\"restored\":{},\"refreshed_after_snapshot\":{}}}",
+                if outcome.used_snapshot { "snapshot" } else { "replay" },
+                outcome.restored_count, outcome.refreshed_after_snapshot);
+            // Persist a fresh snapshot when the state came from a replay
+            // or new outcomes arrived after the snapshot. Best-effort:
+            // a failed save never fails startup, the replay stays available.
+            if !outcome.used_snapshot || outcome.refreshed_after_snapshot > 0 {
+                if let Err(error) = runtime.persist_learner_snapshot(&client, &account_id) {
+                    eprintln!("paper_runtime_learner_snapshot_persist_degraded={}", safe_heartbeat_error(&error));
+                }
+            }
+            outcome.restored_count
+        }
         Err(error) => {
             record_degraded_heartbeat(
                 &client, &account_id, &instance_id, started_at_ms, 0, &book,
@@ -2407,6 +2429,11 @@ fn run() -> Result<(), String> {
             println!("{}", adaptive_learning_refreshed_log(
                 learned_outcomes, runtime.learner.recorded_count(),
             ));
+            // Persist the updated state so the next restart loads the
+            // snapshot instead of replaying history. Best-effort only.
+            if let Err(error) = runtime.persist_learner_snapshot(&client, &account_id) {
+                eprintln!("paper_runtime_learner_snapshot_persist_degraded={}", safe_heartbeat_error(&error));
+            }
         }
 
         let (candidate_observations, candidate_error) =

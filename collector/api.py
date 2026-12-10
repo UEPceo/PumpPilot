@@ -29,6 +29,7 @@ from .calibration_status import (
     COUNT_SQL, COUNT_TIMEOUT_SECONDS, unavailable_calibration,
 )
 from .entry_freeze import directive_freeze_command
+from .learner_snapshot import MAX_LEARNER_SNAPSHOT_BYTES, validate_learner_snapshot
 from .live_kill_switch import (
     engage_kill_switch, kill_switch_status, release_kill_switch,
 )
@@ -2803,6 +2804,93 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
     })
 
 
+async def internal_paper_learner_snapshot(request: web.Request) -> web.Response:
+    """Return the latest durable learner snapshot for the account (D6).
+
+    The runtime loads this on startup instead of replaying the whole
+    closed-trade history, then catches up from ``last_edge_outcome_id``
+    with the keyset edge-history refresh. A missing row is a 404, never
+    an empty snapshot: the caller falls back to the full replay.
+    """
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_learner_snapshot_account")
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        account = await conn.fetchval(
+            "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        row = await conn.fetchrow(
+            """SELECT snapshot,last_edge_outcome_id,recorded_count,updated_at
+               FROM paper_learner_snapshots WHERE account_id=$1""",
+            account_id,
+        )
+    if row is None:
+        raise web.HTTPNotFound(text="learner_snapshot_not_found")
+    snapshot = row["snapshot"]
+    if not isinstance(snapshot, str):
+        snapshot = json.dumps(snapshot)
+    return web.json_response({
+        "version": 1,
+        "snapshot_json": snapshot,
+        "last_edge_outcome_id": row["last_edge_outcome_id"],
+        "recorded_count": row["recorded_count"],
+        "updated_at": _json_time(row["updated_at"]),
+    })
+
+
+async def internal_paper_learner_snapshot_update(request: web.Request) -> web.Response:
+    """Persist the versioned learner snapshot for the account (D6).
+
+    The document is re-validated fail-closed before storage; a later
+    snapshot overwrites the row. The write is idempotent for an
+    identical document. This only ever stores learner state the runtime
+    built from reconciled closed trades; it invents no edge, fill or
+    outcome and never touches LIVE state.
+    """
+    body = await _internal_json_body(request)
+    if set(body) != {"account_id", "snapshot_json"}:
+        raise web.HTTPBadRequest(text="invalid_learner_snapshot_fields")
+    try:
+        if not isinstance(body["account_id"], str) or not isinstance(body["snapshot_json"], str):
+            raise ValueError()
+        account_id = uuid.UUID(body["account_id"])
+        snapshot_json = body["snapshot_json"]
+        if not 1 <= len(snapshot_json) <= MAX_LEARNER_SNAPSHOT_BYTES:
+            raise ValueError()
+        document = json.loads(snapshot_json)
+        validated = validate_learner_snapshot(document)
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_learner_snapshot")
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        account = await conn.fetchval(
+            "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        await conn.execute(
+            """INSERT INTO paper_learner_snapshots
+               (account_id,version,snapshot,last_edge_outcome_id,recorded_count,updated_at)
+               VALUES($1,1,$2::jsonb,$3,$4,now())
+               ON CONFLICT(account_id) DO UPDATE SET
+                 version=EXCLUDED.version, snapshot=EXCLUDED.snapshot,
+                 last_edge_outcome_id=EXCLUDED.last_edge_outcome_id,
+                 recorded_count=EXCLUDED.recorded_count, updated_at=now()""",
+            account_id, snapshot_json,
+            validated["last_edge_outcome_id"], validated["recorded_count"],
+        )
+    return web.json_response({
+        "persisted": True,
+        "recorded_count": validated["recorded_count"],
+        "last_edge_outcome_id": validated["last_edge_outcome_id"],
+    })
+
 
 async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -> dict:
     if start_if_missing:
@@ -4417,6 +4505,8 @@ def create_app(
     app.router.add_post("/internal/v1/paper/exit", internal_paper_exit)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/snapshot", internal_paper_account_snapshot)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/edge-history", internal_paper_edge_history)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/learner-snapshot", internal_paper_learner_snapshot)
+    app.router.add_post("/internal/v1/paper/learner-snapshot", internal_paper_learner_snapshot_update)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/trade-scores", internal_paper_trade_scores)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/strategy-health", internal_strategy_health)
     app.router.add_get("/internal/v1/candidates/queue", internal_candidate_queue)

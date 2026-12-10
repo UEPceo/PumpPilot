@@ -95,6 +95,18 @@ entrypoint never executes a file path, only a module.
 - It does not yet backfill authoritative block coverage or reconcile forks automatically. (A manual backfill tool, `collector.backfill`, exists; authoritative coverage reconciliation is still a separate adapter.)
 - The authenticated graph query/stream API and consented lab session relay are implemented; Android client integration is tracked separately.
 - No transaction signing, wallet custody or live trading exists.
+- All Solana RPC readers share one per-provider limiter (`collector/rpc_rate_limit.py`).
+  The limiter does not raise the total rate (one slot per provider per
+  `COLLECTOR_RPC_MIN_INTERVAL_SECONDS`); it only orders access: `getTransaction`
+  decode (live intake and pending retry) has priority over background loops
+  (curve/fee quotes, mint-authority and holder evidence, Jupiter mint checks),
+  which defer while a decode caller waits, up to
+  `COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS` (default 5 s). The pending
+  retry claims half-decoded signatures first (one `getTransaction` completes
+  the dual-provider pair). Preselection accepts sell quotes up to 30 s old
+  (the Jupiter poller cadence); the daemon still re-validates with a fresh
+  quote before Enter. Stage 1 still requires 100% dual-provider agreement
+  for Enter; none of this relaxes it.
 
 What this section used to say is now out of date, so it is stated here
 explicitly: the worker *does* compute owner-level token balance deltas, the

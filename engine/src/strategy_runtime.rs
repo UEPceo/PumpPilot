@@ -1,9 +1,11 @@
 //! Wires closed-trade net-edge learning into paper entry and adaptive position control.
-//! This is an in-process paper runtime adapter; durable learner-history storage is a separate gate.
+//! This is an in-process paper runtime adapter; the learner state is durable
+//! through the versioned snapshot (`snapshot_json` / `restore_learner_history_with_snapshot`).
 use crate::adaptive::{AdaptiveController, AdaptiveDecision, MarketRegime, PositionAction, RegimeObservation};
 use crate::edge_optimizer::{ClosedTradeOutcome, EdgeAction, EdgeAssessment, NetEdgeLearner, SetupKey};
 use crate::paper_execution::PaperBook;
 use crate::paper_ledger_client::PaperLedgerClient;
+use crate::paper_snapshot::{field, integer_field, object, parse_json_value_large, Value};
 use crate::strategy::{evaluate_entry, EntryAction, StrategyDecision, StrategyInput};
 use crate::indicator_intelligence::{analyze as analyze_indicators, AdaptiveIndicatorLearner};
 use crate::portfolio_allocator::{
@@ -11,6 +13,16 @@ use crate::portfolio_allocator::{
     PortfolioState, StrategyInput as PortfolioStrategyInput, MIN_CASH_RESERVE,
 };
 use std::collections::HashMap;
+
+/// Outcome of a learner-history restore: how many closed outcomes the
+/// runtime now represents, whether they came from the durable snapshot,
+/// and how many outcomes the keyset catch-up refresh added after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LearnerRestoreOutcome {
+    pub restored_count: usize,
+    pub used_snapshot: bool,
+    pub refreshed_after_snapshot: usize,
+}
 
 
 
@@ -324,6 +336,115 @@ impl AdaptiveNetEdgeRuntime {
         decision
     }
 
+    /// Serialize the whole learner state as one versioned JSON document
+    /// (D6). The net-edge learner, the indicator model and the keyset
+    /// resume cursor are all preserved. Position hysteresis is NOT part
+    /// of this document: per-position controllers are restored through
+    /// the existing `controller-state` endpoints.
+    pub fn snapshot_json(&self) -> String {
+        let cursor = match self.last_edge_outcome_id {
+            Some(id) => id.to_string(),
+            None => "null".into(),
+        };
+        format!(
+            "{{\"version\":1,\"last_edge_outcome_id\":{},\"net_edge\":{},\"indicator\":{}}}",
+            cursor, self.learner.snapshot_json(), self.indicator_learner.snapshot_json(),
+        )
+    }
+
+    /// Restore a document produced by `snapshot_json`. The two learners
+    /// are validated independently and fail closed; the cursor is taken
+    /// from the document.
+    pub fn restore_snapshot_json(&mut self, input: &str) -> Result<(), String> {
+        let value = parse_json_value_large(input)?;
+        let root = object(&value)?;
+        if integer_field(root, "version")? != crate::edge_optimizer::LEARNER_SNAPSHOT_VERSION {
+            return Err("unsupported_learner_snapshot_version".into());
+        }
+        let cursor = match field(root, "last_edge_outcome_id")? {
+            Value::Null => None,
+            Value::Number(_) | Value::String(_) => {
+                let cursor = integer_field(root, "last_edge_outcome_id")?;
+                if cursor < 1 {
+                    return Err("invalid_learner_snapshot_cursor".into());
+                }
+                Some(cursor as u64)
+            }
+            _ => return Err("invalid_learner_snapshot_cursor".into()),
+        };
+        let learner = NetEdgeLearner::restore_snapshot_value(field(root, "net_edge")?)?;
+        let indicator_learner =
+            AdaptiveIndicatorLearner::restore_snapshot_value(field(root, "indicator")?)?;
+        self.learner = learner;
+        self.indicator_learner = indicator_learner;
+        self.last_edge_outcome_id = cursor;
+        Ok(())
+    }
+
+    /// Persist the current learner state to the versioned snapshot table.
+    /// Best-effort by callers: a failed save must never freeze entries
+    /// or stop the daemon, because the full replay remains available.
+    pub fn persist_learner_snapshot(
+        &self, client: &PaperLedgerClient, account_id: &str,
+    ) -> Result<(), String> {
+        client.save_learner_snapshot(account_id, &self.snapshot_json())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Restore learner state, preferring the durable snapshot and falling
+    /// back to the full keyset replay when no snapshot exists, it fails
+    /// to parse, or its envelope cross-checks disagree. After a snapshot
+    /// load, the keyset refresh catches up from the snapshot cursor, so
+    /// closes committed after the snapshot (including between the save
+    /// and this load) are picked up, never re-fetched and never lost.
+    /// A failed catch-up also falls back to the full replay; only when
+    /// the replay fails too does this return an error.
+    pub fn restore_learner_history_with_snapshot(
+        &mut self, client: &PaperLedgerClient, account_id: &str,
+    ) -> Result<LearnerRestoreOutcome, String> {
+        let snapshot_state = client.learner_snapshot(account_id).ok().and_then(|snapshot| {
+            let mut candidate = AdaptiveNetEdgeRuntime::default();
+            candidate.restore_snapshot_json(&snapshot.snapshot_json).ok()?;
+            if candidate.last_edge_outcome_id != snapshot.last_edge_outcome_id {
+                return None;
+            }
+            if candidate.learner.recorded_count() != snapshot.recorded_count {
+                return None;
+            }
+            Some(candidate)
+        });
+        if let Some(candidate) = snapshot_state {
+            self.learner = candidate.learner;
+            self.indicator_learner = candidate.indicator_learner;
+            self.last_edge_outcome_id = candidate.last_edge_outcome_id;
+            let restored = self.learner.recorded_count();
+            return match self.refresh_learner_history(client, account_id) {
+                Ok(added) => Ok(LearnerRestoreOutcome {
+                    restored_count: restored + added,
+                    used_snapshot: true,
+                    refreshed_after_snapshot: added,
+                }),
+                Err(_) => {
+                    // The snapshot itself was valid; only the catch-up
+                    // failed. Replay from scratch rather than leaving the
+                    // runtime on a stale snapshot.
+                    let total = self.restore_learner_history(client, account_id)?;
+                    Ok(LearnerRestoreOutcome {
+                        restored_count: total,
+                        used_snapshot: false,
+                        refreshed_after_snapshot: 0,
+                    })
+                }
+            };
+        }
+        let total = self.restore_learner_history(client, account_id)?;
+        Ok(LearnerRestoreOutcome {
+            restored_count: total,
+            used_snapshot: false,
+            refreshed_after_snapshot: 0,
+        })
+    }
+
     /// Rebuild learner state from every page of the reconciled PostgreSQL fill ledger.
     /// The learner is replaced only after the complete history has been fetched and validated.
     /// Pages are walked by keyset cursor (`outcome_id`): a close committed between
@@ -440,18 +561,22 @@ impl AdaptiveNetEdgeRuntime {
             .or_insert_with(AdaptiveController::default).evaluate(observation)
     }
 
-    /// Enrich market deterioration with reconciled closed-trade expectancy pooled across
-    /// the current regime. Position snapshots do not yet retain the entry pattern bucket.
-    /// Shadow outcomes and quote-only observations never enter this learner.
+    /// Enrich market deterioration with reconciled closed-trade expectancy.
+    /// A persisted entry bucket (`setup != 0`) consults that exact bucket;
+    /// a legacy position without a bucket (`setup == 0`) falls back to the
+    /// explicit pooled regime assessment. Shadow outcomes and quote-only
+    /// observations never enter this learner.
     pub fn evaluate_position_market_with_edge(
         &mut self,
         position_id: &str,
         observation: &RegimeObservation,
         key: SetupKey,
     ) -> AdaptiveDecision {
-        // Position snapshots do not yet persist their original pattern bucket. Pool only
-        // reconciled outcomes from the same regime rather than querying synthetic setup=0.
-        let edge = self.learner.assess_regime(key.regime);
+        let edge = if key.setup == 0 {
+            self.learner.assess_regime(key.regime)
+        } else {
+            self.learner.assess(key)
+        };
         let mut enriched = observation.clone();
         enriched.strategy_closed_trade_count = edge.sample_count.min(u32::MAX as usize) as u32;
         enriched.strategy_expectancy_bps = match edge.action {
@@ -606,6 +731,56 @@ mod tests {
         );
         assert!(decision.actions.contains(&PositionAction::PauseStrategy));
         assert!(decision.reasons.contains(&"rolling_net_expectancy_below_threshold"));
+    }
+
+    #[test]
+    fn exact_entry_bucket_blocks_position_when_only_its_setup_cools() {
+        let mut runtime = AdaptiveNetEdgeRuntime::default();
+        let key = SetupKey { regime: 1, setup: 3 };
+        // Setup 3 cools down: 15 wins, then 5 consecutive losses (20 samples).
+        for index in 0..15u64 {
+            runtime.learner.record_closed(ClosedTradeOutcome {
+                key,
+                position_id: format!("closed-setup3-win-{index}"),
+                net_return_fraction: 0.02,
+                closed_at_ms: 1_000 + index,
+            }).unwrap();
+        }
+        for index in 0..5u64 {
+            runtime.learner.record_closed(ClosedTradeOutcome {
+                key,
+                position_id: format!("closed-setup3-loss-{index}"),
+                net_return_fraction: -0.02,
+                closed_at_ms: 2_000 + index,
+            }).unwrap();
+        }
+        // The rest of regime 1 keeps winning afterwards, so the pooled regime
+        // assessment stays positive while setup 3 alone is on cooldown.
+        for index in 0..15u64 {
+            let other = SetupKey { regime: 1, setup: [1u16, 2, 4, 5][index as usize % 4] };
+            runtime.learner.record_closed(ClosedTradeOutcome {
+                key: other,
+                position_id: format!("closed-other-setup-win-{index}"),
+                net_return_fraction: 0.02,
+                closed_at_ms: 3_000 + index,
+            }).unwrap();
+        }
+        let exact = runtime.evaluate_position_market_with_edge(
+            "open-position-setup3",
+            &healthy_observation(),
+            key,
+        );
+        assert!(exact.actions.contains(&PositionAction::PauseStrategy));
+        assert!(exact.reasons.contains(&"rolling_net_expectancy_below_threshold"));
+        // Legacy position without a bucket (setup 0) keeps the explicit pooled
+        // regime fallback: the regime as a whole is still positive.
+        let pooled = runtime.evaluate_position_market_with_edge(
+            "open-position-legacy",
+            &healthy_observation(),
+            SetupKey { regime: 1, setup: 0 },
+        );
+        assert!(!pooled.actions.contains(&PositionAction::PauseStrategy));
+        assert!(!pooled.reasons.contains(&"rolling_net_expectancy_below_threshold"));
     }
 
     #[test]
@@ -809,6 +984,84 @@ mod tests {
             risk_multiplier: 1.0, reason: "positive_lower_bound_net_edge" };
         let d = apply_edge_gate(d, &a);
         assert_eq!(d.action, EntryAction::EnterPaperResearch);
+    }
+
+    fn feed_outcomes(runtime: &mut AdaptiveNetEdgeRuntime, start: u64, count: u64) {
+        use crate::indicator_intelligence::{IndicatorTrainingSample, FEATURE_COUNT};
+        for i in start..start + count {
+            let key = SetupKey { regime: (i % 3) as u8, setup: 7 + (i % 2) as u16 };
+            let ret = if i % 5 == 0 { -0.01 } else { 0.02 };
+            runtime.learner.record_closed(ClosedTradeOutcome {
+                key, position_id: format!("pos-{i}"),
+                net_return_fraction: ret, closed_at_ms: 1000 + i,
+            }).unwrap();
+            runtime.indicator_learner.record_closed(IndicatorTrainingSample {
+                key, position_id: format!("pos-{i}"), values: [0.25; FEATURE_COUNT],
+                net_return_fraction: ret, closed_at_ms: 1000 + i,
+            }).unwrap();
+        }
+    }
+
+    fn assert_same_learned_state(left: &AdaptiveNetEdgeRuntime, right: &AdaptiveNetEdgeRuntime) {
+        assert_eq!(left.learner.recorded_count(), right.learner.recorded_count());
+        assert_eq!(left.indicator_learner.recorded_count(), right.indicator_learner.recorded_count());
+        for regime in 0..3u8 {
+            for setup in [7u16, 8] {
+                let key = SetupKey { regime, setup };
+                assert_eq!(left.learner.assess(key), right.learner.assess(key));
+                assert_eq!(
+                    left.indicator_learner.assess(key, &[0.25; crate::indicator_intelligence::FEATURE_COUNT]),
+                    right.indicator_learner.assess(key, &[0.25; crate::indicator_intelligence::FEATURE_COUNT]),
+                );
+            }
+        }
+        assert_eq!(left.snapshot_json(), right.snapshot_json());
+    }
+
+    #[test]
+    fn snapshot_restores_exactly_the_replayed_learner_state() {
+        let mut replayed = AdaptiveNetEdgeRuntime::default();
+        feed_outcomes(&mut replayed, 0, 130);
+        let document = replayed.snapshot_json();
+        let mut restored = AdaptiveNetEdgeRuntime::default();
+        restored.restore_snapshot_json(&document).unwrap();
+        assert_same_learned_state(&replayed, &restored);
+    }
+
+    #[test]
+    fn snapshot_catch_up_after_concurrent_close_matches_full_replay() {
+        // A close committed after the snapshot was saved (concurrent with
+        // the load) is appended on top of the restored state, exactly as
+        // the keyset catch-up refresh does after a snapshot load.
+        let mut snapshotted = AdaptiveNetEdgeRuntime::default();
+        feed_outcomes(&mut snapshotted, 0, 120);
+        let document = snapshotted.snapshot_json();
+        let mut caught_up = AdaptiveNetEdgeRuntime::default();
+        caught_up.restore_snapshot_json(&document).unwrap();
+        feed_outcomes(&mut caught_up, 120, 10);
+        let mut replayed = AdaptiveNetEdgeRuntime::default();
+        feed_outcomes(&mut replayed, 0, 130);
+        assert_same_learned_state(&replayed, &caught_up);
+    }
+
+    #[test]
+    fn corrupt_snapshot_documents_fail_closed() {
+        let mut runtime = AdaptiveNetEdgeRuntime::default();
+        feed_outcomes(&mut runtime, 0, 10);
+        let document = runtime.snapshot_json();
+        let mut restored = AdaptiveNetEdgeRuntime::default();
+        assert!(restored.restore_snapshot_json(
+            &document.replacen("\"version\":1", "\"version\":2", 1)
+        ).is_err());
+        // Cursor inside the document disagrees with nothing else, but a
+        // cursor of zero was never produced by the ledger.
+        assert!(restored.restore_snapshot_json(
+            &document.replacen("\"last_edge_outcome_id\":null", "\"last_edge_outcome_id\":0", 1)
+        ).is_err());
+        assert!(restored.restore_snapshot_json("not json").is_err());
+        assert!(restored.restore_snapshot_json("{\"version\":1}").is_err());
+        // A failed restore leaves the runtime untouched.
+        assert_eq!(restored.learner.recorded_count(), 0);
     }
 
     // Brain tanda 2, piece 1: the learner is the only producer of the

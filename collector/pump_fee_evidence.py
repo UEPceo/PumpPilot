@@ -64,7 +64,7 @@ async def _post_rpc_json(session, url: str, headers: dict, body: dict, error_pre
     last_status = None
     for attempt in range(3):
         try:
-            await wait_for_rpc_url(url)
+            await wait_for_rpc_url(url, priority="background")
             async with session.post(url, headers=headers, json=body) as response:
                 if response.status == 200:
                     return await response.json(content_type=None)

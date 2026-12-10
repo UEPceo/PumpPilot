@@ -372,7 +372,7 @@ async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, 
     for attempt in range(GET_TRANSACTION_MAX_ATTEMPTS):
         retry_delay = min(0.5 * (2 ** attempt), 2.0)
         try:
-            await _wait_for_provider_slot(provider.provider_id)
+            await _wait_for_provider_slot(provider.provider_id, priority="decode")
             headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
             async with session.post(provider.http_url, json=request, headers=headers) as response:
                 forbidden = authorization_failure_reason(response.status)
@@ -1174,7 +1174,21 @@ async def reprocess_pending(
                                     secs => LEAST(300.0, 30.0 * power(2.0, LEAST(r.decode_attempts, 4)))
                                   )
                              )
-                           ORDER BY r.provider_id, r.last_decode_attempt_at ASC NULLS FIRST,
+                           -- Complete a half-decoded pair first: a pending row whose
+                           -- sibling provider already decoded the same signature needs
+                           -- one getTransaction to become dual-provider evidence. A
+                           -- fresh signature needs two, so claiming the pair first
+                           -- recovers the most signal per slot without touching the
+                           -- dual-provider requirement itself.
+                           ORDER BY CASE WHEN r.decode_status IN ('pending','transaction_unavailable')
+                                              AND EXISTS (
+                                                SELECT 1 FROM collector_raw_notifications s
+                                                WHERE s.signature=r.signature
+                                                  AND s.provider_id<>r.provider_id
+                                                  AND s.decode_status IN ('decoded','no_matching_instruction')
+                                              )
+                                         THEN 0 ELSE 1 END,
+                                    r.provider_id, r.last_decode_attempt_at ASC NULLS FIRST,
                                     r.received_at DESC, r.id
                            LIMIT $1 FOR UPDATE SKIP LOCKED""",
                         PENDING_RETRY_BATCH_SIZE, list(providers.keys()), DECODER_VERSION,
