@@ -97,7 +97,11 @@ impl fmt::Display for BackendError {
 impl std::error::Error for BackendError {}
 
 impl ExecutionIntent {
-    pub fn validate(&self) -> Result<(), BackendError> {
+    /// Field-level validation shared by every cluster. It deliberately does
+    /// not decide whether the cluster itself is supported: `validate`
+    /// rejects Mainnet, while the live path validates through
+    /// `live_execution::validate_live_intent` with a Mainnet permit.
+    pub fn validate_fields(&self) -> Result<(), BackendError> {
         if self.mint.len() < 32 || self.mint.len() > 44
             || self.owner.len() < 32 || self.owner.len() > 44
             || self.input_amount_raw == 0 || self.minimum_output_raw == 0
@@ -110,6 +114,11 @@ impl ExecutionIntent {
             || self.idempotency_key.trim().is_empty() {
             return Err(BackendError::InvalidIntent);
         }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), BackendError> {
+        self.validate_fields()?;
         if self.cluster == ExecutionCluster::MainnetBeta {
             // Mainnet has no implementation in this contract. Do not silently
             // route it through a local or Devnet adapter.

@@ -59,6 +59,12 @@ services:
       PUMPPILOT_DEVNET_PUMP_RUNNER_ENABLED: ${PUMPPILOT_DEVNET_PUMP_RUNNER_ENABLED:-false}
       PUMPPILOT_DEVNET_PUMP_BROADCAST_APPROVED: ${PUMPPILOT_DEVNET_PUMP_BROADCAST_APPROVED:-false}
       PUMPPILOT_DEVNET_SIGNING_APPROVED: ${PUMPPILOT_DEVNET_SIGNING_APPROVED:-false}
+      # Mainnet LIVE execution is disabled unless explicitly armed AND approved.
+      # The gate (collector/live_gates.py) also requires mode='armed' in
+      # live_execution_controls and a released kill switch (migration 064).
+      # Never enable these without the audited arming path (docs/LIVE_EXECUTION.md).
+      PUMPPILOT_LIVE_SIGNING_APPROVED: ${PUMPPILOT_LIVE_SIGNING_APPROVED:-false}
+      PUMPPILOT_LIVE_BROADCAST_APPROVED: ${PUMPPILOT_LIVE_BROADCAST_APPROVED:-false}
       PUMPPILOT_EXECUTION_CLUSTER: ${PUMPPILOT_EXECUTION_CLUSTER:-paper}
       PUMPPILOT_DEVNET_RPC_URL_A: ${PUMPPILOT_DEVNET_RPC_URL_A:-}
       PUMPPILOT_DEVNET_RPC_URL_B: ${PUMPPILOT_DEVNET_RPC_URL_B:-}
@@ -80,6 +86,9 @@ services:
       # Audit §6 F8: 0.0.0.0 inside this container is required so paper-runtime
       # and the localnet worker can reach the API over the Docker network.
       # Host exposure stays loopback-only via the 127.0.0.1 port mapping below.
+      # Turnkey sub-organization account that owns the Mainnet signing key.
+      # Required only for LIVE signing; the gate refuses without it.
+      TURNKEY_MAINNET_ACCOUNT_ID: ${TURNKEY_MAINNET_ACCOUNT_ID:-}
       COLLECTOR_API_HOST: 0.0.0.0
       COLLECTOR_API_PORT: "8080"
     ports:
