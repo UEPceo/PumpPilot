@@ -847,6 +847,7 @@ fn parse_pumpswap_round_trip_quote(
         buy_jito_tip_raw: field_u64_opt("buy_jito_tip_raw"),
         sell_jito_tip_raw: field_u64_opt("sell_jito_tip_raw"),
         costs_complete,
+        execution_ready: boolean("execution_ready")?,
         quote_age_ms: now.saturating_sub(observed_at_ms),
     })
 }
@@ -2061,7 +2062,7 @@ mod tests {
     fn pumpswap_quote_payload() -> &'static str {
         // Same round-trip numbers as the `PumpswapRoundTripQuote` model
         // fixture in `paper_snapshot`: 0.1 SOL in, 99,470,150 lamports back.
-        r#"{"quote_input_raw":100000000,"buy_base_gross_raw":1000000000,"buy_transfer_fee_raw":0,"base_received_raw":1000000000,"sell_transfer_fee_raw":0,"base_delivered_to_pool_raw":1000000000,"sell_quote_gross_raw":99500000,"buy_protocol_fee_raw":20000,"buy_lp_fee_raw":5000,"buy_creator_fee_raw":5000,"sell_protocol_fee_raw":19900,"sell_lp_fee_raw":4975,"sell_creator_fee_raw":4975,"sell_quote_net_raw":99470150,"trading_net_pnl_raw":-529850,"trading_net_return_bps":-53,"buy_network_fee_raw":5000,"sell_network_fee_raw":5000,"costs_complete":false}"#
+        r#"{"quote_input_raw":100000000,"buy_base_gross_raw":1000000000,"buy_transfer_fee_raw":0,"base_received_raw":1000000000,"sell_transfer_fee_raw":0,"base_delivered_to_pool_raw":1000000000,"sell_quote_gross_raw":99500000,"buy_protocol_fee_raw":20000,"buy_lp_fee_raw":5000,"buy_creator_fee_raw":5000,"sell_protocol_fee_raw":19900,"sell_lp_fee_raw":4975,"sell_creator_fee_raw":4975,"sell_quote_net_raw":99470150,"trading_net_pnl_raw":-529850,"trading_net_return_bps":-53,"buy_network_fee_raw":5000,"sell_network_fee_raw":5000,"costs_complete":false,"execution_ready":false}"#
     }
 
     fn pumpswap_quote_fixture(observed_at_ms: u64) -> String {
@@ -2210,6 +2211,7 @@ mod tests {
         assert_eq!(quote.buy_network_fee_raw, Some(5_000));
         assert_eq!(quote.sell_network_fee_raw, Some(5_000));
         assert!(!quote.costs_complete);
+        assert!(!quote.execution_ready);
         assert_eq!(quote.quote_age_ms, 60_000);
         // A quote without priority/tip evidence must not pass economics,
         // even when its base network fee fields are present.
