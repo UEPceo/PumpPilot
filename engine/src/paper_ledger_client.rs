@@ -147,8 +147,9 @@ impl PaperLedgerClient {
             .map(|reason| format!("\"{}\"", escape_json(reason)))
             .collect::<Vec<_>>().join(",");
         let decision_json = format!(
-            "{{\"action\":\"{}\",\"score\":{},\"research_mode\":{},\"stages_passed\":{},\"stages_total\":{},\"reasons\":[{}]}}",
+            "{{\"action\":\"{}\",\"score\":{},\"research_mode\":{},\"calibration_mode\":{},\"stages_passed\":{},\"stages_total\":{},\"reasons\":[{}]}}",
             action, request.decision.score, request.decision.research_mode,
+            request.decision.calibration_mode,
             request.decision.stages_passed, request.decision.stages_total, reasons
         );
         let body = format!(
@@ -185,8 +186,9 @@ impl PaperLedgerClient {
             .map(|reason| format!("\"{}\"", escape_json(reason)))
             .collect::<Vec<_>>().join(",");
         let decision_json = format!(
-            "{{\"action\":\"{}\",\"score\":{},\"research_mode\":{},\"stages_passed\":{},\"stages_total\":{},\"reasons\":[{}]}}",
+            "{{\"action\":\"{}\",\"score\":{},\"research_mode\":{},\"calibration_mode\":{},\"stages_passed\":{},\"stages_total\":{},\"reasons\":[{}]}}",
             action, request.decision.score, request.decision.research_mode,
+            request.decision.calibration_mode,
             request.decision.stages_passed, request.decision.stages_total, reasons
         );
         let request_json = format!(
@@ -930,7 +932,7 @@ mod tests {
                 action: EntryAction::EnterPaper, score: 80,
                 estimated_position_sol: 0.1, pattern: Pattern::BullishBreakout,
                 reasons: vec!["synthetic_test"], stages_passed: 7,
-                stages_total: 7, research_mode: false,
+                stages_total: 7, research_mode: false, calibration_mode: false,
             },
             entry_quote_price: 1.0, quote_age_ms: 100, quote_fresh: true,
             fill_fraction: 1.0, fee_fraction: 0.001, slippage_fraction: 0.002,

@@ -65,6 +65,65 @@ def _json(value: dict[str, Any]) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+# PAPER calibration mode (D1): the singleton row is the authoritative gate.
+# The daemon only pre-checks the mode from the calibration payload; this
+# module enforces it in the same transaction as the entry insert, so a race
+# between the daemon's view and the ledger state fails closed here.
+_CALIBRATION_MODE_COLUMNS = (
+    "enabled,enabled_at,enabled_by,enable_reason,expires_at,max_trades,"
+    "trades_opened,max_notional_sol,notional_opened_sol,max_loss_sol,"
+    "realized_loss_sol,disabled_at,disabled_reason"
+)
+
+
+async def _calibration_mode_row(conn):
+    """Fetch the singleton calibration-mode row, locked for the transaction."""
+    return await conn.fetchrow(
+        f"SELECT {_CALIBRATION_MODE_COLUMNS} FROM paper_calibration_mode WHERE id=1 FOR UPDATE",
+    )
+
+
+def calibration_mode_rejection(row, *, now: datetime, committed_cost=None) -> str | None:
+    """Fail-closed entry verdict for the calibration mode row.
+
+    Returns None when an entry may proceed, otherwise the error code the
+    ledger raises. A missing or disabled row, an expired window, and every
+    exhausted budget all reject; the notional cap is checked against this
+    trade too, so a trade that would cross it is rejected, not partially
+    counted.
+    """
+    if row is None or not row["enabled"]:
+        return "calibration_mode_disabled"
+    if row["expires_at"] is None or now >= row["expires_at"]:
+        return "calibration_mode_disabled"
+    if int(row["trades_opened"]) >= int(row["max_trades"]):
+        return "calibration_budget_exhausted"
+    if committed_cost is not None and _decimal(
+        row["notional_opened_sol"], "notional_opened_sol"
+    ) + committed_cost > _decimal(row["max_notional_sol"], "max_notional_sol"):
+        return "calibration_budget_exhausted"
+    if _decimal(row["realized_loss_sol"], "realized_loss_sol") >= _decimal(
+        row["max_loss_sol"], "max_loss_sol"
+    ):
+        return "calibration_budget_exhausted"
+    return None
+
+
+def calibration_mode_is_active(row, *, now: datetime) -> bool:
+    """Effective enablement: enabled, unexpired, and within every budget."""
+    return calibration_mode_rejection(row, now=now) is None
+
+
+async def _calibration_mode_disable(conn, *, reason: str) -> None:
+    """Latch the mode off with a reason. Re-enabling is a new operator decision."""
+    await conn.execute(
+        """UPDATE paper_calibration_mode
+           SET enabled=FALSE, disabled_at=now(), disabled_reason=$1, updated_at=now()
+           WHERE id=1""",
+        reason,
+    )
+
+
 async def create_paper_account(pool, account_mode: str, label: str = "PumpPilot paper account") -> UUID:
     if account_mode not in {"research", "validated"}:
         raise ValueError("invalid_account_mode")
@@ -131,6 +190,13 @@ async def record_entry(
     research = decision.get("research_mode")
     if action not in {"EnterPaper", "EnterPaperResearch"} or research != (action == "EnterPaperResearch"):
         raise ValueError("decision_not_authorized_for_paper_entry")
+    calibration_mode = decision.get("calibration_mode", False)
+    if not isinstance(calibration_mode, bool):
+        raise ValueError("invalid_calibration_mode")
+    if calibration_mode and not research:
+        # Calibration entries are research-only by construction; the ledger
+        # CHECKs on paper_decisions/paper_positions enforce the same rule.
+        raise ValueError("calibration_mode_research_account_only")
     if not isinstance(evidence, dict) or not isinstance(position, dict) or not isinstance(fill, dict):
         raise ValueError("invalid_paper_payload")
     # Every persisted position must carry an immutable learner cohort key.
@@ -200,6 +266,19 @@ async def record_entry(
                 _decimal(fill["filled_size_sol"], "filled_size_sol")
                 + _decimal(fill["fee_sol"], "fee_sol")
             )
+            if calibration_mode:
+                # Authoritative calibration gate: the mode row is locked here,
+                # in the same transaction as the insert, so the daemon's
+                # 60 s payload view can never authorize an entry the ledger
+                # would reject. Expiry is judged against server time, never
+                # the client-supplied observed_at: a backdated observation
+                # must not outlive the mode window.
+                mode = await _calibration_mode_row(conn)
+                rejection = calibration_mode_rejection(
+                    mode, now=datetime.now(timezone.utc), committed_cost=committed_cost
+                )
+                if rejection is not None:
+                    raise ValueError(rejection)
             starting_capital = _decimal(account["starting_capital_sol"], "starting_capital_sol")
             realized = await conn.fetchval(
                 "SELECT COALESCE(SUM(realized_net_pnl_sol),0) FROM paper_positions WHERE account_id=$1",
@@ -234,11 +313,11 @@ async def record_entry(
 
             decision_id = await conn.fetchval(
                 """INSERT INTO paper_decisions
-                   (account_id,mint,action,score,research_mode,stages_passed,stages_total,
+                   (account_id,mint,action,score,research_mode,calibration_mode,stages_passed,stages_total,
                     reasons,evidence,engine_version,observed_at)
-                   VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10,$11)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11,$12)
                    RETURNING decision_id""",
-                account_id, mint, action, int(decision["score"]), research,
+                account_id, mint, action, int(decision["score"]), research, calibration_mode,
                 int(decision["stages_passed"]), int(decision["stages_total"]),
                 _json({"items": decision.get("reasons", [])}), _json(evidence),
                 engine_version, observed_at,
@@ -247,12 +326,13 @@ async def record_entry(
                 """INSERT INTO paper_positions
                    (position_id,account_id,decision_id,mint,position_mode,status,
                     remaining_token_quantity,remaining_cost_basis_sol,realized_net_pnl_sol,
-                    requested_reduction_bps,exit_review_required)
-                   VALUES($1,$2,$3,$4,$5,'open',$6,$7,$8,0,FALSE)""",
+                    requested_reduction_bps,exit_review_required,calibration_mode)
+                   VALUES($1,$2,$3,$4,$5,'open',$6,$7,$8,0,FALSE,$9)""",
                 position_id, account_id, decision_id, mint, expected_mode,
                 str(position["remaining_token_quantity"]),
                 str(position["remaining_cost_basis_sol"]),
                 str(position.get("realized_net_pnl_sol", 0)),
+                calibration_mode,
             )
             await conn.execute(
                 """INSERT INTO paper_order_requests
@@ -271,6 +351,23 @@ async def record_entry(
                 str(fill["effective_price"]), str(fill["fee_sol"]),
                 str(fill["slippage_fraction"]),
             )
+            if calibration_mode:
+                # Counters move in the same transaction as the entry. A bound
+                # reached by this trade latches the mode off right here; the
+                # counters are monotonic within one calibration window and are
+                # never reset automatically.
+                new_trades = int(mode["trades_opened"]) + 1
+                new_notional = _decimal(mode["notional_opened_sol"], "notional_opened_sol") + committed_cost
+                await conn.execute(
+                    """UPDATE paper_calibration_mode
+                       SET trades_opened=$1, notional_opened_sol=$2, updated_at=now()
+                       WHERE id=1""",
+                    new_trades, str(new_notional),
+                )
+                if new_trades >= int(mode["max_trades"]):
+                    await _calibration_mode_disable(conn, reason="budget_exhausted:max_trades")
+                elif new_notional >= _decimal(mode["max_notional_sol"], "max_notional_sol"):
+                    await _calibration_mode_disable(conn, reason="budget_exhausted:max_notional_sol")
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """SELECT fill_index,position_id,side,filled_size_sol,token_quantity,
@@ -336,7 +433,7 @@ async def record_exit(
             if account is None:
                 raise PaperAccountUnavailable("paper_account_unavailable")
             current = await conn.fetchrow(
-                """SELECT account_id,status FROM paper_positions
+                """SELECT account_id,status,calibration_mode FROM paper_positions
                    WHERE position_id=$1 FOR UPDATE""",
                 position_id,
             )
@@ -400,6 +497,24 @@ async def record_exit(
                 str(fill["slippage_fraction"]), str(fill["realized_net_pnl_sol"]),
                 exit_reason, exit_context_json,
             )
+            if current["calibration_mode"]:
+                # Fold only the incremental realized PnL of this exit fill
+                # into the loss budget, and only when it is a loss: gains
+                # never extend the budget, so the accumulator is monotonic.
+                # This runs on every exit (partial or full), never twice for
+                # the same fill: the idempotency replay above returns early.
+                incremental_pnl = _decimal(fill["realized_net_pnl_sol"], "fill_realized_net_pnl")
+                if incremental_pnl < 0:
+                    mode = await _calibration_mode_row(conn)
+                    if mode is not None:
+                        new_loss = _decimal(mode["realized_loss_sol"], "realized_loss_sol") - incremental_pnl
+                        await conn.execute(
+                            """UPDATE paper_calibration_mode
+                               SET realized_loss_sol=$1, updated_at=now() WHERE id=1""",
+                            str(new_loss),
+                        )
+                        if new_loss >= _decimal(mode["max_loss_sol"], "max_loss_sol"):
+                            await _calibration_mode_disable(conn, reason="budget_exhausted:max_loss_sol")
             if closed:
                 # Serialize final-close outcome sequence per account so the BIGSERIAL
                 # cursor cannot skip a transaction that commits after a later ID.

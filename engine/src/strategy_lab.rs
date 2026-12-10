@@ -107,7 +107,7 @@ fn fixture()->StrategyInput {
             estimated_entry_impact_pct:Some(1.0),estimated_exit_impact_pct:Some(2.0)},
         account:AccountRisk{equity_sol:10.0,risk_fraction:0.005,stop_distance_fraction:0.15,
             max_position_sol:0.25,current_exposure_sol:0.0,max_exposure_sol:1.0,daily_loss_fraction:0.0},
-        strategy_cohort:Some(TraderCohort::ConsistentlyProfitable),
+        strategy_cohort:Some(TraderCohort::ConsistentlyProfitable),calibration_mode_allowed:false,
     }
 }
 

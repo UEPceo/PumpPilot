@@ -542,7 +542,7 @@ mod tests {
         StrategyDecision {
             action: EntryAction::EnterPaper, score: 90, estimated_position_sol: 0.2,
             pattern: Pattern::BullishBreakout, reasons: vec![], stages_passed: 7,
-            stages_total: 7, research_mode: false,
+            stages_total: 7, research_mode: false, calibration_mode: false,
         }
     }
 

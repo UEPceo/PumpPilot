@@ -53,6 +53,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             stages_passed: 7,
             stages_total: 7,
             research_mode: false,
+            calibration_mode: false,
         };
         let open_request = PaperOpenRequest {
             idempotency_key: format!("{trade_id}:entry"),

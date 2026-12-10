@@ -137,6 +137,35 @@ class NormalizeTests(unittest.TestCase):
         self.assertAlmostEqual(normalized["gross_return"], 0.02)
         self.assertEqual(normalized["horizon_seconds"], 300)
 
+    def test_calibration_mode_label_defaults_false_and_rejects_non_bool(self):
+        # PAPER calibration mode (D1): rows whose decision passed stage 5
+        # via the exemption carry the label; old exports without the field
+        # read as standard rows, never as calibration rows.
+        normalized, reason = normalize_shadow_row(
+            {**row(), "calibration_mode": True})
+        self.assertIsNone(reason)
+        self.assertTrue(normalized["calibration_mode"])
+        normalized, reason = normalize_shadow_row(row())
+        self.assertIsNone(reason)
+        self.assertFalse(normalized["calibration_mode"])
+        normalized, reason = normalize_shadow_row(
+            {**row(), "calibration_mode": "yes"})
+        self.assertIsNone(normalized)
+        self.assertEqual(reason, "invalid_calibration_mode")
+
+    def test_report_counts_calibration_cohort_separately(self):
+        rows = series(count=3, gross=0.04) + [
+            {**row(index=100 + i, offset_ms=(3 + i) * 60_000,
+                   action="EnterPaperResearch", gross=0.02),
+             "calibration_mode": True}
+            for i in range(2)
+        ]
+        report = build_report(rows, min_bucket_samples=MIN_BUCKET_SAMPLES,
+                              round_trip_cost_fraction=0.0,
+                              cost_stress_multiplier=1.0)
+        self.assertEqual(report["rows_by_calibration_mode"],
+                         {"calibration_mode": 2, "standard": 3})
+
     def test_rejects_invalid_rows_without_clipping(self):
         bad = [
             ("unsupported_horizon", row(horizon=60)),

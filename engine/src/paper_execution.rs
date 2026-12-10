@@ -672,7 +672,7 @@ impl PaperBook {
         };
         // Assemble the candidate from its typed source evidence plus the latest collector
         // snapshot. This is the enforced construction path before any persisted paper entry.
-        let assembled = build_strategy_input(StrategyInputParts {
+        let mut assembled = build_strategy_input(StrategyInputParts {
             snapshot: Some(input.snapshot.clone()),
             onchain_graph: Some(graph_evidence),
             behaviour: Some(input.behaviour.clone()),
@@ -683,6 +683,11 @@ impl PaperBook {
             strategy_cohort: input.strategy_cohort.clone(),
         }, SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64)
             .map_err(|missing| format!("strategy_input_missing_components:{}", missing.join(",")))?;
+        // PAPER calibration mode (D1): the reassembled build starts with
+        // the mode off; carry the caller's flag so the stage-5 exemption
+        // survives reassembly. The ledger still enforces the mode and its
+        // budgets atomically at the entry boundary.
+        assembled.apply_calibration_mode(input.calibration_mode_allowed);
         if assembled.missing_evidence.is_empty() {
             request.decision = runtime.evaluate_entry_with_onchain_flow(&assembled.input, key, &flow_evidence);
         } else {
@@ -1229,7 +1234,7 @@ pub fn run_portfolio_lab_smoke() -> bool {
     let decision = StrategyDecision {
         action: EntryAction::EnterPaper, score: 85, estimated_position_sol: 0.2,
         pattern: crate::market::Pattern::BullishBreakout, reasons: vec![],
-        stages_passed: 7, stages_total: 7, research_mode: false,
+        stages_passed: 7, stages_total: 7, research_mode: false, calibration_mode: false,
     };
     let mut book = PaperBook::default();
     if book.configure_portfolio(PortfolioRiskConfig {
@@ -1397,6 +1402,7 @@ fn realistic_strategy_input(
             daily_loss_fraction: 0.0,
         },
         strategy_cohort: Some(TraderCohort::ConsistentlyProfitable),
+        calibration_mode_allowed: false,
     };
     let decision = evaluate_entry(&input);
     if decision.action == EntryAction::EnterPaper && decision.estimated_position_sol > 0.0 {
@@ -1414,23 +1420,23 @@ pub fn run_realistic_quote_paper_outcome_smoke() -> bool {
     let quote = realistic_negative_round_trip_quote();
     let gross = 0.08;
     let buffer = 0.01;
-    if jupiter_round_trip_quote_model_eligible(None, Some(gross), Some(buffer)) {
+    if jupiter_round_trip_quote_model_eligible(None, Some(gross), Some(buffer), false) {
         return false;
     }
     let mut stale = quote.clone();
     stale.age_ms = 3_001;
-    if jupiter_round_trip_quote_model_eligible(Some(&stale), Some(gross), Some(buffer)) {
+    if jupiter_round_trip_quote_model_eligible(Some(&stale), Some(gross), Some(buffer), false) {
         return false;
     }
     let mut expensive = quote.clone();
     expensive.sell_output_lamports = 76_000_000;
-    if jupiter_round_trip_quote_model_eligible(Some(&expensive), Some(0.90), Some(buffer)) {
+    if jupiter_round_trip_quote_model_eligible(Some(&expensive), Some(0.90), Some(buffer), false) {
         return false;
     }
-    if jupiter_round_trip_quote_model_eligible(Some(&quote), Some(0.02), Some(buffer)) {
+    if jupiter_round_trip_quote_model_eligible(Some(&quote), Some(0.02), Some(buffer), false) {
         return false;
     }
-    let model = match assess_jupiter_round_trip_quote_model(&quote, Some(gross), Some(buffer)) {
+    let model = match assess_jupiter_round_trip_quote_model(&quote, Some(gross), Some(buffer), false) {
         Ok(model) if model.paper_model_eligible && model.route_return_pct < 0.0 => model,
         _ => return false,
     };
@@ -1449,7 +1455,7 @@ pub fn run_realistic_quote_paper_outcome_smoke() -> bool {
         decision: StrategyDecision {
             action: EntryAction::Watch, score: 0, estimated_position_sol: 0.0,
             pattern: crate::market::Pattern::InsufficientData, reasons: vec![],
-            stages_passed: 0, stages_total: 7, research_mode: false,
+            stages_passed: 0, stages_total: 7, research_mode: false, calibration_mode: false,
         },
         entry_quote_price: 11.0,
         quote_age_ms: quote.age_ms,
@@ -1506,7 +1512,7 @@ pub fn run_lab_smoke() -> bool {
     let decision = StrategyDecision {
         action: EntryAction::EnterPaper, score: 85, estimated_position_sol: 0.2,
         pattern: crate::market::Pattern::BullishBreakout, reasons: vec![],
-        stages_passed: 7, stages_total: 7, research_mode: false,
+        stages_passed: 7, stages_total: 7, research_mode: false, calibration_mode: false,
     };
     let mut book = PaperBook::default();
     let open = PaperOpenRequest {
@@ -1555,7 +1561,7 @@ mod tests {
     use crate::strategy::{EntryAction, StrategyDecision};
     fn decision()->StrategyDecision {
         StrategyDecision{action:EntryAction::EnterPaper,score:85,estimated_position_sol:0.2,
-            pattern:crate::market::Pattern::BullishBreakout,reasons:vec![],stages_passed:7,stages_total:7,research_mode:false}
+            pattern:crate::market::Pattern::BullishBreakout,reasons:vec![],stages_passed:7,stages_total:7,research_mode:false,calibration_mode:false}
     }
     fn open_request()->PaperOpenRequest {
         PaperOpenRequest{idempotency_key:"mint-A-entry-1".into(),mint:"mint-A".into(),decision:decision(),
