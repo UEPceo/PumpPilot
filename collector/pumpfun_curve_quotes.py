@@ -1,8 +1,9 @@
-"""Read-only, dual-RPC Pump bonding-curve quote observer.
+"""Read-only, dual-RPC Pump bonding-curve and graduation quote observer.
 
-Quotes are gross curve math from confirmed on-chain state. Protocol/creator fees,
-Token-2022 transfer fees, ATA/rent, priority fees and execution are NOT included;
-therefore these observations are never executable orders or paper fills.
+Net quote payloads include the observed Pump fee schedule, Token-2022 transfer
+fees, base network fee assumptions and account-scoped dual-RPC priority-fee
+estimates. ATA/rent cash requirements remain unknown; no transaction is built
+or simulated, so these observations are never executable orders or fills.
 """
 from __future__ import annotations
 
@@ -282,6 +283,7 @@ def quote_curve_net_round_trip(
             "priority_fee_provenance": priority_fee_provenance,
             "priority_fee_error": priority_fee_error,
             "jito_tip_policy": "not_routed_in_paper",
+            "network_fee_assumption": "5000_lamports_per_transaction_one_signer",
             "complete": False,
         },
         "execution_ready": False,
