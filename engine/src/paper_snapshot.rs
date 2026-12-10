@@ -859,6 +859,7 @@ pub struct PumpswapRoundTripQuote {
     pub buy_jito_tip_raw: Option<u64>,
     pub sell_jito_tip_raw: Option<u64>,
     pub costs_complete: bool,
+    pub execution_ready: bool,
     pub quote_age_ms: u64,
 }
 
@@ -1892,6 +1893,7 @@ mod tests {
             buy_jito_tip_raw: Some(0),
             sell_jito_tip_raw: Some(0),
             costs_complete: true,
+            execution_ready: false,
             quote_age_ms: age_ms,
         }
     }
