@@ -2211,7 +2211,8 @@ mod tests {
         assert_eq!(quote.sell_network_fee_raw, Some(5_000));
         assert!(!quote.costs_complete);
         assert_eq!(quote.quote_age_ms, 60_000);
-        // The parsed payload must pass the economics model at the quoted size.
+        // A quote without priority/tip evidence must not pass economics,
+        // even when its base network fee fields are present.
         let assessment = assess_pumpswap_round_trip_quote_model(
             &quote,
             100_000_000.0,
@@ -2220,7 +2221,11 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(assessment.paper_model_eligible);
+        assert!(!assessment.paper_model_eligible);
+        assert!(assessment.reasons.contains(&"priority_fees_incomplete"));
+        assert!(assessment.reasons.contains(&"jito_tips_incomplete"));
+        assert!(assessment.reasons.contains(&"execution_costs_incomplete"));
+        assert!(assessment.reasons.contains(&"round_trip_cost_unmeasured"));
     }
 
     #[test]
