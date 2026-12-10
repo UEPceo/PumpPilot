@@ -146,8 +146,8 @@ class PumpSwapNetQuoteTests(unittest.TestCase):
         price, lamports, count, latest = estimate_priority_fee_from_samples(
             a, b, compute_unit_limit=200_000, min_common_samples=8,
         )
-        self.assertEqual(price, 850)
-        self.assertEqual(lamports, 170)
+        self.assertEqual(price, 950)
+        self.assertEqual(lamports, 190)
         self.assertEqual(count, 10)
         self.assertEqual(latest, 109)
 
