@@ -411,18 +411,22 @@ impl AdaptiveNetEdgeRuntime {
             .or_insert_with(AdaptiveController::default).evaluate(observation)
     }
 
-    /// Enrich market deterioration with reconciled closed-trade expectancy pooled across
-    /// the current regime. Position snapshots do not yet retain the entry pattern bucket.
-    /// Shadow outcomes and quote-only observations never enter this learner.
+    /// Enrich market deterioration with reconciled closed-trade expectancy.
+    /// A persisted entry bucket (`setup != 0`) consults that exact bucket;
+    /// a legacy position without a bucket (`setup == 0`) falls back to the
+    /// explicit pooled regime assessment. Shadow outcomes and quote-only
+    /// observations never enter this learner.
     pub fn evaluate_position_market_with_edge(
         &mut self,
         position_id: &str,
         observation: &RegimeObservation,
         key: SetupKey,
     ) -> AdaptiveDecision {
-        // Position snapshots do not yet persist their original pattern bucket. Pool only
-        // reconciled outcomes from the same regime rather than querying synthetic setup=0.
-        let edge = self.learner.assess_regime(key.regime);
+        let edge = if key.setup == 0 {
+            self.learner.assess_regime(key.regime)
+        } else {
+            self.learner.assess(key)
+        };
         let mut enriched = observation.clone();
         enriched.strategy_closed_trade_count = edge.sample_count.min(u32::MAX as usize) as u32;
         enriched.strategy_expectancy_bps = match edge.action {
@@ -577,6 +581,56 @@ mod tests {
         );
         assert!(decision.actions.contains(&PositionAction::PauseStrategy));
         assert!(decision.reasons.contains(&"rolling_net_expectancy_below_threshold"));
+    }
+
+    #[test]
+    fn exact_entry_bucket_blocks_position_when_only_its_setup_cools() {
+        let mut runtime = AdaptiveNetEdgeRuntime::default();
+        let key = SetupKey { regime: 1, setup: 3 };
+        // Setup 3 cools down: 15 wins, then 5 consecutive losses (20 samples).
+        for index in 0..15u64 {
+            runtime.learner.record_closed(ClosedTradeOutcome {
+                key,
+                position_id: format!("closed-setup3-win-{index}"),
+                net_return_fraction: 0.02,
+                closed_at_ms: 1_000 + index,
+            }).unwrap();
+        }
+        for index in 0..5u64 {
+            runtime.learner.record_closed(ClosedTradeOutcome {
+                key,
+                position_id: format!("closed-setup3-loss-{index}"),
+                net_return_fraction: -0.02,
+                closed_at_ms: 2_000 + index,
+            }).unwrap();
+        }
+        // The rest of regime 1 keeps winning afterwards, so the pooled regime
+        // assessment stays positive while setup 3 alone is on cooldown.
+        for index in 0..15u64 {
+            let other = SetupKey { regime: 1, setup: [1u16, 2, 4, 5][index as usize % 4] };
+            runtime.learner.record_closed(ClosedTradeOutcome {
+                key: other,
+                position_id: format!("closed-other-setup-win-{index}"),
+                net_return_fraction: 0.02,
+                closed_at_ms: 3_000 + index,
+            }).unwrap();
+        }
+        let exact = runtime.evaluate_position_market_with_edge(
+            "open-position-setup3",
+            &healthy_observation(),
+            key,
+        );
+        assert!(exact.actions.contains(&PositionAction::PauseStrategy));
+        assert!(exact.reasons.contains(&"rolling_net_expectancy_below_threshold"));
+        // Legacy position without a bucket (setup 0) keeps the explicit pooled
+        // regime fallback: the regime as a whole is still positive.
+        let pooled = runtime.evaluate_position_market_with_edge(
+            "open-position-legacy",
+            &healthy_observation(),
+            SetupKey { regime: 1, setup: 0 },
+        );
+        assert!(!pooled.actions.contains(&PositionAction::PauseStrategy));
+        assert!(!pooled.reasons.contains(&"rolling_net_expectancy_below_threshold"));
     }
 
     #[test]

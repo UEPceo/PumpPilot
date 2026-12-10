@@ -1627,8 +1627,8 @@ fn persist_and_apply_market_directives(
     runtime: &mut AdaptiveNetEdgeRuntime, market_concurrency: usize,
 ) -> Result<(usize, u128, u128), String> {
     let positions = book.positions().into_iter().filter(|position| !position.closed)
-        .map(|position| (position.position_id.clone(), position.mint.clone())).collect::<Vec<_>>();
-    let mints = positions.iter().map(|(_, mint)| mint.clone()).collect::<Vec<_>>();
+        .map(|position| (position.position_id.clone(), position.mint.clone(), position.entry_bucket)).collect::<Vec<_>>();
+    let mints = positions.iter().map(|(_, mint, _)| mint.clone()).collect::<Vec<_>>();
     let market_fetch_started = Instant::now();
     let contexts = load_market_contexts(&mints, market_concurrency, |mint| {
         let client = client.clone();
@@ -1645,7 +1645,7 @@ fn persist_and_apply_market_directives(
     let paused_before = book.risk_state().strategy_paused;
     let mut cycle_freeze: Option<&str> = None;
 
-    for (position_id, mint) in positions {
+    for (position_id, mint, entry_bucket) in positions {
         let context = contexts.get(&mint).cloned().unwrap_or_else(unhealthy_context);
         let history = ohlcv_histories.get(&mint).cloned().unwrap_or_else(unavailable_ohlcv);
         let candles = history.candles.iter().map(|(_, candle)| *candle).collect::<Vec<_>>();
@@ -1676,10 +1676,15 @@ fn persist_and_apply_market_directives(
             net_quote_flow_ratio_pct: context.onchain_net_flow_ratio_pct,
             top_wallet_flow_share_pct: context.onchain_top_wallet_share_pct,
         };
-        let setup_key = SetupKey { regime: indicator_analysis.as_ref().map(|value| value.regime as u8).unwrap_or(0), setup: 0 };
+        // Supervise the exact entry bucket when the position persisted one.
+        // A legacy position without a bucket uses the explicit pooled setup
+        // bucket 0 in the current indicator regime rather than guessing its
+        // entry pattern.
+        let setup_key = entry_bucket.unwrap_or(SetupKey {
+            regime: indicator_analysis.as_ref().map(|value| value.regime as u8).unwrap_or(0),
+            setup: 0,
+        });
         let decision = if indicator_analysis.is_some() {
-            // The position has no persisted strategy-setup label yet, so use the
-            // explicit pooled setup bucket 0 rather than guessing its entry pattern.
             runtime.evaluate_position_indicators(&position_id, &observation, &candles, setup_key)
         } else {
             runtime.evaluate_position_market_with_edge(&position_id, &observation, setup_key)

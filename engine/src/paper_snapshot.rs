@@ -153,6 +153,23 @@ fn number(map: &HashMap<String, Value>, key: &str) -> Result<f64, String> {
     Ok(value)
 }
 
+/// Optional unsigned integer: a missing field or explicit `null` means the
+/// position predates the bucket (legacy pooled fallback). A present value
+/// must be plain digits in range; anything else fails the snapshot closed.
+fn optional_exact_unsigned<T: std::str::FromStr>(map: &HashMap<String, Value>, key: &str) -> Result<Option<T>, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) | Some(Value::Number(value)) => {
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(format!("recovery_field_invalid_integer:{key}"));
+            }
+            value.parse::<T>().map(Some)
+                .map_err(|_| format!("recovery_field_integer_out_of_range:{key}"))
+        }
+        Some(_) => Err(format!("recovery_field_not_integer:{key}")),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LocalExecutionRoundTrip {
     pub idempotency_key: String,
@@ -1463,6 +1480,11 @@ pub fn parse_recovery_snapshot(input: &str) -> Result<PaperRecoverySnapshot, Str
         if reduction.fract() != 0.0 || !(0.0..=10_000.0).contains(&reduction) {
             return Err("invalid_recovered_reduction_bps".into());
         }
+        let entry_regime: Option<u8> = optional_exact_unsigned(p, "entry_regime")?;
+        let entry_setup: Option<u16> = optional_exact_unsigned(p, "entry_setup")?;
+        if entry_regime.is_some() != entry_setup.is_some() {
+            return Err("invalid_recovered_entry_bucket".into());
+        }
         positions.push(RecoveredPaperPosition {
             position_id: string(p, "position_id")?,
             mint: string(p, "mint")?,
@@ -1473,6 +1495,8 @@ pub fn parse_recovery_snapshot(input: &str) -> Result<PaperRecoverySnapshot, Str
             research_mode: position_mode == "research",
             exit_review_required: boolean(p, "exit_review_required")?,
             requested_reduction_bps: reduction as u16,
+            entry_regime,
+            entry_setup,
         });
     }
     let mut seen_idempotency_keys = Vec::new();
@@ -1488,7 +1512,7 @@ pub fn parse_recovery_snapshot(input: &str) -> Result<PaperRecoverySnapshot, Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    const SNAPSHOT: &str = r#"{"account":{"account_mode":"validated","paused":false,"entries_frozen":true},"positions":[{"position_id":"p-1","mint":"mint-1","position_mode":"validated","status":"open","remaining_token_quantity":"1.25","remaining_cost_basis_sol":"0.2","realized_net_pnl_sol":"-0.01","requested_reduction_bps":2500,"exit_review_required":true}],"seen_idempotency_keys":["entry-1","exit-1"],"reconciliation":"passed","source":"postgresql_fill_ledger"}"#;
+    const SNAPSHOT: &str = r#"{"account":{"account_mode":"validated","paused":false,"entries_frozen":true},"positions":[{"position_id":"p-1","mint":"mint-1","position_mode":"validated","status":"open","remaining_token_quantity":"1.25","remaining_cost_basis_sol":"0.2","realized_net_pnl_sol":"-0.01","requested_reduction_bps":2500,"exit_review_required":true,"entry_regime":1,"entry_setup":3}],"seen_idempotency_keys":["entry-1","exit-1"],"reconciliation":"passed","source":"postgresql_fill_ledger"}"#;
 
     #[test]
     fn round_trip_quote_requires_fresh_complete_simulated_execution_for_paper() {
@@ -1921,8 +1945,23 @@ mod tests {
         assert_eq!(s.positions.len(), 1);
         assert_eq!(s.positions[0].realized_net_pnl_sol, -0.01);
         assert_eq!(s.positions[0].requested_reduction_bps, 2500);
+        assert_eq!(s.positions[0].entry_regime, Some(1));
+        assert_eq!(s.positions[0].entry_setup, Some(3));
         assert!(s.entries_frozen);
         assert_eq!(s.seen_idempotency_keys.len(), 2);
+    }
+
+    #[test] fn snapshot_position_without_entry_bucket_restores_pooled_fallback() {
+        // Legacy positions (opened before the bucket was persisted) carry no
+        // bucket fields at all; a half bucket is rejected fail-closed.
+        let legacy = SNAPSHOT.replace(",\"entry_regime\":1,\"entry_setup\":3", "");
+        let s = parse_recovery_snapshot(&legacy).unwrap();
+        assert_eq!(s.positions[0].entry_regime, None);
+        assert_eq!(s.positions[0].entry_setup, None);
+        let half = SNAPSHOT.replace(",\"entry_setup\":3", "");
+        assert!(parse_recovery_snapshot(&half).is_err());
+        let out_of_range = SNAPSHOT.replace("\"entry_regime\":1", "\"entry_regime\":256");
+        assert!(parse_recovery_snapshot(&out_of_range).is_err());
     }
     #[test] fn rejects_unreconciled_or_malformed_snapshot() {
         assert!(parse_recovery_snapshot(r#"{"reconciliation":"failed"}"#).is_err());
