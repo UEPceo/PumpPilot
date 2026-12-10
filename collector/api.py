@@ -2279,8 +2279,9 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
                       BOOL_AND(initialized) AS initialized
                FROM collector_mint_authority_observations
                WHERE mint=$1 AND observed_at<=now()
-                 AND observed_at>=now()-interval '45 seconds'""",
-            mint,
+                 AND observed_at>=now()-interval '45 seconds'
+                 AND provider_id=ANY($2::text[])""",
+            mint, list(provider_ids),
         )
     decimals_verified = bool(
         decimals is not None
