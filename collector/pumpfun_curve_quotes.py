@@ -552,6 +552,7 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                                             snapshot.pool.base_vault,
                                             snapshot.pool.quote_vault,
                                         ],
+                                        reference_slot=max(snapshot.provider_a_slot, snapshot.provider_b_slot),
                                     )
                                 except Exception as priority_exc:
                                     priority_error = _safe_fee_error_code(priority_exc)
