@@ -625,7 +625,15 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("r.received_at >= now() - ($4::int * interval '1 second')", pool.connection.query)
         self.assertNotIn("row_number() OVER", pool.connection.query)
         self.assertNotIn("collector_decoded_event_sources", pool.connection.query)
-        self.assertIn("ORDER BY r.provider_id, r.last_decode_attempt_at ASC NULLS FIRST", pool.connection.query)
+        # Pair completion outranks provider grouping: a pending row whose
+        # sibling provider already decoded the signature is claimed first.
+        query = pool.connection.query
+        self.assertIn("ORDER BY CASE WHEN r.decode_status IN ('pending','transaction_unavailable')", query)
+        self.assertIn("s.decode_status IN ('decoded','no_matching_instruction')", query)
+        self.assertLess(
+            query.index("ORDER BY CASE WHEN"),
+            query.index("r.provider_id, r.last_decode_attempt_at ASC NULLS FIRST"),
+        )
         self.assertIn("make_interval", pool.connection.query)
         self.assertIn("r.received_at >= now() - ($4::int * interval '1 second')", pool.connection.query)
         self.assertIn("r.signature = ANY($6::text[])", pool.connection.query)

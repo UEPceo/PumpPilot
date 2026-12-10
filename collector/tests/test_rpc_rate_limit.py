@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, patch
 
 from collector.rpc_rate_limit import (
     _PROVIDER_RATE_STATES,
+    ProviderRateState,
     provider_id_for_url,
     record_provider_rate_limit,
     wait_for_provider_slot,
@@ -42,6 +43,80 @@ class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
             provider_id_for_url("https://other-rpc.example/path"),
             "other-rpc.example",
         )
+
+    async def test_unknown_priority_is_rejected(self):
+        with self.assertRaises(ValueError):
+            await wait_for_provider_slot("helius", priority="urgent")
+
+    async def test_decode_waiters_counter_is_released_after_slot(self):
+        with patch.dict(
+            "os.environ", {"COLLECTOR_RPC_MIN_INTERVAL_SECONDS": "0.05"}, clear=True
+        ):
+            await wait_for_provider_slot("helius", priority="decode")
+        self.assertEqual(_PROVIDER_RATE_STATES["helius"].decode_waiters, 0)
+
+    async def test_background_defers_to_waiting_decode_under_contention(self):
+        env = {
+            "COLLECTOR_RPC_MIN_INTERVAL_SECONDS": "0.05",
+            "COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS": "5",
+        }
+        with patch.dict("os.environ", env, clear=True):
+            loop = asyncio.get_running_loop()
+            background_slots = 0
+            decode_slots = 0
+            stop = asyncio.Event()
+
+            async def background_loop():
+                nonlocal background_slots
+                while not stop.is_set():
+                    await wait_for_provider_slot("helius", priority="background")
+                    background_slots += 1
+                    await asyncio.sleep(0)
+
+            async def decode_burst():
+                nonlocal decode_slots
+                for _ in range(4):
+                    await wait_for_provider_slot("helius", priority="decode")
+                    decode_slots += 1
+
+            background = asyncio.create_task(background_loop())
+            await asyncio.sleep(0.1)
+            background_before = background_slots
+            start = loop.time()
+            await asyncio.wait_for(decode_burst(), timeout=5)
+            decode_elapsed = loop.time() - start
+            background_during = background_slots - background_before
+            stop.set()
+            await asyncio.wait_for(background, timeout=5)
+            self.assertEqual(decode_slots, 4)
+            # At most one background slot can slip through while the decode
+            # burst is being registered; the rest of the burst must own the
+            # shared budget.
+            self.assertLessEqual(background_during, 1)
+            self.assertLess(decode_elapsed, 2.0)
+            # Background work is deferred, not starved: it progresses once
+            # the decode burst drains.
+            self.assertGreater(background_slots, background_before)
+
+    async def test_background_proceeds_after_defer_cap_when_decode_keeps_waiting(self):
+        env = {
+            "COLLECTOR_RPC_MIN_INTERVAL_SECONDS": "0.05",
+            "COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS": "0.2",
+        }
+        with patch.dict("os.environ", env, clear=True):
+            # Simulate a decode caller stuck waiting for a slot.
+            state = _PROVIDER_RATE_STATES.get("helius")
+            if state is None:
+                state = ProviderRateState(asyncio.Lock())
+                _PROVIDER_RATE_STATES["helius"] = state
+            state.decode_waiters = 1
+            loop = asyncio.get_running_loop()
+            start = loop.time()
+            await asyncio.wait_for(
+                wait_for_provider_slot("helius", priority="background"), timeout=5
+            )
+            self.assertGreaterEqual(loop.time() - start, 0.15)
+            _PROVIDER_RATE_STATES["helius"].decode_waiters = 0
 
 
 if __name__ == "__main__":

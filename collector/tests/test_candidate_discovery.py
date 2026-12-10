@@ -98,6 +98,47 @@ class CandidateDiscoveryTests(unittest.TestCase):
         self.assertIn("holder_concentration_above_preselection_limits", result["missing_evidence"])
         self.assertFalse(result["entry_authorized"])
 
+    def test_sell_quote_within_poller_cadence_routes_to_engine(self):
+        # The Jupiter poller refreshes every 30 s, so a 15 s old quote is
+        # fresh enough for preselection; the daemon re-validates with a
+        # fresh quote before Enter.
+        row = {
+            "market_data_age_ms": 1000, "price_usd": "0.00001", "liquidity_usd": "10000",
+            "dual_provider_flow_events": 12, "unique_buyers_5m": 5,
+            "candles_1m_count": 24, "launch_completeness": "complete",
+            "checkpoint_completeness": "complete",
+            "creator_sold_supply_pct": "0", "related_wallet_sold_supply_pct": "0",
+            "top1_holder_pct": "10", "top5_holder_pct": "25", "top10_holder_pct": "40",
+            "sell_quote_available": True,
+            "sell_quote_age_ms": 15_000, "sell_depth_to_position_ratio": 3,
+            "sell_price_impact_pct": 2,
+            "graph_edge_count": 4, "graph_evidence_count": 8, "graph_latest_event_age_ms": 500,
+        }
+        result = assess_candidate(row)
+        self.assertEqual(result["candidate_state"], "awaiting_engine_input")
+        self.assertEqual(result["missing_evidence"], [])
+        self.assertFalse(result["strategy_input_ready"])
+        self.assertFalse(result["entry_authorized"])
+
+    def test_sell_quote_beyond_poller_cadence_stays_awaiting_evidence(self):
+        row = {
+            "market_data_age_ms": 1000, "price_usd": "0.00001", "liquidity_usd": "10000",
+            "dual_provider_flow_events": 12, "unique_buyers_5m": 5,
+            "candles_1m_count": 24, "launch_completeness": "complete",
+            "checkpoint_completeness": "complete",
+            "creator_sold_supply_pct": "0", "related_wallet_sold_supply_pct": "0",
+            "top1_holder_pct": "10", "top5_holder_pct": "25", "top10_holder_pct": "40",
+            "sell_quote_available": True,
+            "sell_quote_age_ms": 45_000, "sell_depth_to_position_ratio": 3,
+            "sell_price_impact_pct": 2,
+            "graph_edge_count": 4, "graph_evidence_count": 8, "graph_latest_event_age_ms": 500,
+        }
+        result = assess_candidate(row)
+        self.assertEqual(result["candidate_state"], "awaiting_evidence")
+        self.assertIn("fresh_exit_quote_depth_and_impact", result["missing_evidence"])
+        self.assertFalse(result["strategy_input_ready"])
+        self.assertFalse(result["entry_authorized"])
+
     def test_stale_market_and_unreconciled_flow_are_missing(self):
         result = assess_candidate({
             "market_data_age_ms": 90000, "price_usd": "1", "liquidity_usd": "10000",
