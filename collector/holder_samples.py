@@ -102,7 +102,7 @@ async def _rpc(session, provider, method: str, params: list) -> dict:
         _HOLDER_PROVIDER_FORBIDDEN_UNTIL.pop(provider.provider_id, None)
     request = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
     headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
-    await wait_for_provider_slot(provider.provider_id)
+    await wait_for_provider_slot(provider.provider_id, priority="background")
     async with session.post(provider.http_url, json=request, headers=headers) as response:
         if response.status in (401, 403):
             _record_holder_provider_forbidden(provider.provider_id)
