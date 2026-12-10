@@ -46,6 +46,7 @@ PUMPSWAP_QUOTE_RETRY_MAX_SECONDS = max(120, int(os.getenv("PUMPSWAP_QUOTE_RETRY_
 PUMPSWAP_PRIORITY_FEE_CU_LIMIT = 1_400_000
 PUMPSWAP_PRIORITY_FEE_PERCENTILE = 90
 PUMPSWAP_PRIORITY_FEE_MIN_COMMON_SAMPLES = 8
+PUMPSWAP_PRIORITY_FEE_MAX_SAMPLE_AGE_SLOTS = 20
 PUMPSWAP_JITO_TIP_POLICY = "not_routed_in_paper"
 
 WSOL_MINT = "So11111111111111111111111111111111111111112"
@@ -336,6 +337,8 @@ def estimate_priority_fee_from_samples(
     samples_a: list[dict[str, Any]], samples_b: list[dict[str, Any]], *,
     compute_unit_limit: int = PUMPSWAP_PRIORITY_FEE_CU_LIMIT,
     min_common_samples: int = PUMPSWAP_PRIORITY_FEE_MIN_COMMON_SAMPLES,
+    reference_slot: int | None = None,
+    max_sample_age_slots: int = PUMPSWAP_PRIORITY_FEE_MAX_SAMPLE_AGE_SLOTS,
 ) -> tuple[int, int, int, int]:
     """Return (micro-lamports/CU, lamports, common sample count, latest slot).
 
@@ -346,7 +349,13 @@ def estimate_priority_fee_from_samples(
     if (isinstance(compute_unit_limit, bool) or not isinstance(compute_unit_limit, int)
             or not 1 <= compute_unit_limit <= 1_400_000
             or isinstance(min_common_samples, bool) or not isinstance(min_common_samples, int)
-            or min_common_samples < 1):
+            or min_common_samples < 1
+            or (reference_slot is not None and (
+                isinstance(reference_slot, bool) or not isinstance(reference_slot, int)
+                or reference_slot <= 0
+            ))
+            or isinstance(max_sample_age_slots, bool) or not isinstance(max_sample_age_slots, int)
+            or max_sample_age_slots < 1):
         raise PumpSwapQuoteError("priority_fee_estimator_config_invalid")
 
     def index(rows: list[dict[str, Any]]) -> dict[int, int]:
@@ -376,18 +385,23 @@ def estimate_priority_fee_from_samples(
         rank = (PUMPSWAP_PRIORITY_FEE_PERCENTILE * len(positive) + 99) // 100
         return positive[min(len(positive), max(1, rank)) - 1]
 
+    latest_common_slot = common[-1]
+    if (reference_slot is not None
+            and latest_common_slot < reference_slot - max_sample_age_slots):
+        raise PumpSwapQuoteError("priority_fee_samples_stale")
     price = max(
         percentile([a[slot] for slot in common]),
         percentile([b[slot] for slot in common]),
     )
     priority_lamports = (price * compute_unit_limit + 999_999) // 1_000_000
-    return price, priority_lamports, len(common), common[-1]
+    return price, priority_lamports, len(common), latest_common_slot
 
 
 async def fetch_dual_rpc_priority_fee_quote(
     session: aiohttp.ClientSession, *, rpc_a: str, rpc_b: str,
     bearer_a: str = "", bearer_b: str = "", writable_accounts: list[str],
     compute_unit_limit: int = PUMPSWAP_PRIORITY_FEE_CU_LIMIT,
+    reference_slot: int,
 ) -> dict[str, int]:
     """Fetch account-scoped priority samples from both RPCs and require quorum."""
     _validate_rpc_pair(rpc_a, rpc_b)
@@ -416,6 +430,7 @@ async def fetch_dual_rpc_priority_fee_quote(
     price, lamports, count, latest = estimate_priority_fee_from_samples(
         payload_a.get("result"), payload_b.get("result"),
         compute_unit_limit=compute_unit_limit,
+        reference_slot=reference_slot,
     )
     return {
         "price_micro_lamports_per_cu": price,
@@ -728,6 +743,7 @@ async def pumpswap_quote_loop(pool) -> None:
                                     snapshot.pool.base_vault,
                                     snapshot.pool.quote_vault,
                                 ],
+                                reference_slot=max(snapshot.provider_a_slot, snapshot.provider_b_slot),
                             )
                             # PAPER does not route Jito bundles. Explicit zero tips
                             # are therefore policy-grounded, not missing estimates.
