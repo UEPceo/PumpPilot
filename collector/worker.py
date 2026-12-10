@@ -98,6 +98,18 @@ PROVIDER_LOG_STALENESS_SECONDS = max(
 )
 TOKEN_RISK_REFRESH_SECONDS = max(30, int(os.getenv("TOKEN_RISK_REFRESH_SECONDS", "180")))
 TOKEN_RISK_BATCH_SIZE = max(1, min(10, int(os.getenv("TOKEN_RISK_BATCH_SIZE", "1"))))
+# Deferred mint/holder enrichment for freshly decoded `created` events. The
+# decode hot path only enqueues the mint (never awaits RPC); a dedicated
+# background loop drains the queue with its own retry budget, so a slow or
+# failing provider can delay enrichment but never stalls a decode worker.
+# The token-risk observer loop remains the backstop: it re-selects any mint
+# with a recent decoded event that still lacks dual-provider authority or
+# holders, so a dropped queue entry is still covered.
+DEFERRED_TOKEN_RISK_QUEUE_SIZE = max(1, int(os.getenv("DEFERRED_TOKEN_RISK_QUEUE_SIZE", "200")))
+DEFERRED_TOKEN_RISK_MAX_ATTEMPTS = max(1, min(10, int(os.getenv("DEFERRED_TOKEN_RISK_MAX_ATTEMPTS", "3"))))
+DEFERRED_TOKEN_RISK_RETRY_DELAY_SECONDS = max(
+    0.0, float(os.getenv("DEFERRED_TOKEN_RISK_RETRY_DELAY_SECONDS", "30"))
+)
 
 
 
@@ -973,33 +985,14 @@ async def decode_and_persist(
                             swap_counts.get((event["actor_wallet"], event["mint"]), 1),
                         )
                         if inserted and event.get("relation") == "created":
-                            try:
-                                authority_evidence = await observe_mint_with_quorum(
-                                    pool, session, list((providers or {source.provider_id: source}).values()),
-                                    event["mint"],
-                                )
-                                LOG.info(
-                                    "mint authority observation mint=%s status=%s providers=%s",
-                                    event["mint"][:10], authority_evidence.get("status"),
-                                    authority_evidence.get("provider_count", 0),
-                                )
-                                if authority_evidence.get("status") == "available":
-                                    holder_evidence = await observe_holder_sample_with_quorum(
-                                        pool, session,
-                                        list((providers or {source.provider_id: source}).values()),
-                                        event["mint"], authority_evidence["owner_program"],
-                                        authority_evidence["supply_raw"],
-                                    )
-                                    LOG.info(
-                                        "holder sample mint=%s status=%s providers=%s",
-                                        event["mint"][:10], holder_evidence.get("status"),
-                                        holder_evidence.get("provider_count", 0),
-                                    )
-                            except Exception as authority_error:
-                                LOG.warning(
-                                    "mint authority observation incomplete mint=%s error_type=%s",
-                                    event["mint"][:10], type(authority_error).__name__,
-                                )
+                            # Mint/holder enrichment is deferred, never inline:
+                            # the quorum used to cost up to 8 RPC calls (~6 s
+                            # of pacing) on one of the two decode workers per
+                            # launch. Enqueueing is non-blocking; the deferred
+                            # loop enriches the mint with its own budget, and
+                            # the token-risk observer loop covers any mint the
+                            # queue drops.
+                            enqueue_deferred_token_risk(event["mint"])
                 status = (
                     "decoded" if events else "no_matching_instruction"
                 ) if len(provider_transactions) == expected_sources else "pending"
@@ -1435,6 +1428,100 @@ async def decode_worker(
             queue.task_done()
 
 
+_DEFERRED_TOKEN_RISK_QUEUE: asyncio.Queue[str] = asyncio.Queue(
+    maxsize=DEFERRED_TOKEN_RISK_QUEUE_SIZE
+)
+_DEFERRED_TOKEN_RISK_PENDING: set[str] = set()
+
+
+def enqueue_deferred_token_risk(mint: str) -> bool:
+    """Queue a freshly created mint for deferred authority/holder enrichment.
+
+    Non-blocking: called from the decode hot path, it never awaits RPC or the
+    queue. Returns False when the mint is already queued or the queue is full;
+    in both cases the token-risk observer loop still covers the mint (it
+    selects any mint with a decoded event in the last 2 hours that lacks
+    dual-provider authority/holders or whose coverage is stale).
+    """
+    if mint in _DEFERRED_TOKEN_RISK_PENDING:
+        return False
+    try:
+        _DEFERRED_TOKEN_RISK_QUEUE.put_nowait(mint)
+    except asyncio.QueueFull:
+        LOG.warning(
+            "deferred token risk queue full mint=%s; observer backstop covers it",
+            mint[:10],
+        )
+        return False
+    _DEFERRED_TOKEN_RISK_PENDING.add(mint)
+    return True
+
+
+async def refresh_deferred_token_risk(
+    pool, session, providers: list[Provider], mint: str,
+) -> dict:
+    """Enrich one deferred mint with a bounded retry budget.
+
+    A partial result (authority unavailable, holders blocked) is not retried
+    here: the token-risk observer loop re-selects the mint while its coverage
+    is missing or stale. Only a raised exception consumes a retry; after the
+    last attempt the mint is left to the observer loop.
+    """
+    last_result: dict = {
+        "mint": mint,
+        "authority_status": "deferred_exhausted",
+        "holder_status": "not_attempted",
+    }
+    for attempt in range(1, DEFERRED_TOKEN_RISK_MAX_ATTEMPTS + 1):
+        try:
+            return await observe_token_risk_for_mint(pool, session, providers, mint)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOG.warning(
+                "deferred token risk attempt failed mint=%s attempt=%s/%s error_type=%s",
+                mint[:10], attempt, DEFERRED_TOKEN_RISK_MAX_ATTEMPTS, type(exc).__name__,
+            )
+            last_result = {
+                "mint": mint,
+                "authority_status": "deferred_exhausted",
+                "holder_status": "not_attempted",
+            }
+            if attempt < DEFERRED_TOKEN_RISK_MAX_ATTEMPTS:
+                await asyncio.sleep(DEFERRED_TOKEN_RISK_RETRY_DELAY_SECONDS)
+    return last_result
+
+
+async def deferred_token_risk_loop(pool, session, providers: list[Provider]) -> None:
+    """Drain the deferred mint/holder enrichment queue with its own budget.
+
+    Runs under the background-task supervisor like the other collector loops.
+    It processes one mint at a time and never shares a decode worker, so
+    enrichment can lag under RPC pressure without slowing decode. Mints
+    dropped from a full queue or exhausted here are still covered by the
+    token-risk observer loop.
+    """
+    while True:
+        mint = await _DEFERRED_TOKEN_RISK_QUEUE.get()
+        try:
+            result = await refresh_deferred_token_risk(pool, session, providers, mint)
+            LOG.info(
+                "deferred token risk mint=%s authority=%s holders=%s",
+                mint[:10], result.get("authority_status"), result.get("holder_status"),
+            )
+        except asyncio.CancelledError:
+            _DEFERRED_TOKEN_RISK_PENDING.discard(mint)
+            raise
+        except Exception as exc:
+            LOG.warning(
+                "deferred token risk failed mint=%s error_type=%s",
+                mint[:10], type(exc).__name__,
+            )
+        finally:
+            _DEFERRED_TOKEN_RISK_PENDING.discard(mint)
+            _DEFERRED_TOKEN_RISK_QUEUE.task_done()
+
+
 async def observe_token_risk_for_mint(pool, session, providers: list[Provider], mint: str) -> dict:
     """Refresh dual-RPC mint controls and the explicitly partial top-20 holder sample."""
     authority = await observe_mint_with_quorum(pool, session, providers, mint)
@@ -1630,6 +1717,7 @@ async def main() -> None:
             ("market-observer-loop", lambda: market_observer_loop(pool)),
             ("pumpfun-readonly-loop", lambda: pumpfun_readonly_loop(pool)),
             ("token-risk-observer-loop", lambda: token_risk_observer_loop(pool, session, providers)),
+            ("deferred-token-risk-loop", lambda: deferred_token_risk_loop(pool, session, providers)),
             ("pump-curve-quotes", lambda: pump_curve_quote_loop(pool)),
             ("pumpswap-quotes", lambda: pumpswap_quote_loop(pool)),
             ("jupiter-route-quotes", lambda: jupiter_quote_loop(pool, providers)),
