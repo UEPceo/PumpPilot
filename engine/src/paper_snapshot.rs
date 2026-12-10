@@ -854,6 +854,10 @@ pub struct PumpswapRoundTripQuote {
     pub trading_net_return_bps: i64,
     pub buy_network_fee_raw: Option<u64>,
     pub sell_network_fee_raw: Option<u64>,
+    pub buy_priority_fee_raw: Option<u64>,
+    pub sell_priority_fee_raw: Option<u64>,
+    pub buy_jito_tip_raw: Option<u64>,
+    pub sell_jito_tip_raw: Option<u64>,
     pub costs_complete: bool,
     pub quote_age_ms: u64,
 }
@@ -895,11 +899,16 @@ pub fn pumpswap_round_trip_cost_fraction(
     {
         return None;
     }
-    let network_fees = [quote.buy_network_fee_raw, quote.sell_network_fee_raw];
-    if network_fees.iter().any(Option::is_none) {
+    let execution_fees = [
+        quote.buy_network_fee_raw, quote.sell_network_fee_raw,
+        quote.buy_priority_fee_raw, quote.sell_priority_fee_raw,
+        quote.buy_jito_tip_raw, quote.sell_jito_tip_raw,
+    ];
+    if !quote.costs_complete || execution_fees.iter().any(Option::is_none) {
         return None;
     }
-    let fee_lamports: u128 = network_fees.iter().map(|value| value.unwrap() as u128).sum();
+    let fee_lamports: u128 = execution_fees.iter()
+        .map(|value| value.unwrap() as u128).sum();
     let fee_fraction = fee_lamports as f64 / notional_lamports;
     // Do not credit an instantaneous route gain. A real round trip is a cost.
     let route_loss_fraction =
@@ -984,6 +993,12 @@ pub fn assess_pumpswap_round_trip_quote_model(
     }
     let network_fees_complete =
         quote.buy_network_fee_raw.is_some() && quote.sell_network_fee_raw.is_some();
+    let priority_fees_complete =
+        quote.buy_priority_fee_raw.is_some() && quote.sell_priority_fee_raw.is_some();
+    let jito_tips_complete =
+        quote.buy_jito_tip_raw.is_some() && quote.sell_jito_tip_raw.is_some();
+    let execution_costs_complete = quote.costs_complete
+        && network_fees_complete && priority_fees_complete && jito_tips_complete;
     let mut reasons = Vec::new();
     if quote.quote_age_ms > MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS {
         reasons.push("quote_stale");
@@ -991,13 +1006,23 @@ pub fn assess_pumpswap_round_trip_quote_model(
     if !network_fees_complete {
         reasons.push("network_fees_incomplete");
     }
-    // Priority fees, Jito tips and rent deposits are not observed by the
-    // collector PumpSwap quote (`costs_complete` is false in the normal
-    // case). They are covered only by the per-leg slippage reserve below,
-    // never credited as zero cost and never assumed away.
-    let stressed_net_return_pct = if network_fees_complete {
-        let fee_lamports: u128 = quote.buy_network_fee_raw.unwrap() as u128
-            + quote.sell_network_fee_raw.unwrap() as u128;
+    if !priority_fees_complete {
+        reasons.push("priority_fees_incomplete");
+    }
+    if !jito_tips_complete {
+        reasons.push("jito_tips_incomplete");
+    }
+    if !execution_costs_complete {
+        reasons.push("execution_costs_incomplete");
+    }
+    // A fixed slippage reserve is an additional adverse-fill allowance,
+    // never a replacement for missing priority or bundle-tip estimates.
+    let stressed_net_return_pct = if execution_costs_complete {
+        let fee_lamports: u128 = [
+            quote.buy_network_fee_raw.unwrap(), quote.sell_network_fee_raw.unwrap(),
+            quote.buy_priority_fee_raw.unwrap(), quote.sell_priority_fee_raw.unwrap(),
+            quote.buy_jito_tip_raw.unwrap(), quote.sell_jito_tip_raw.unwrap(),
+        ].iter().map(|value| *value as u128).sum();
         let fee_drag = fee_lamports as f64 / quote.quote_input_raw as f64 * 100.0;
         Some(route_return_pct - fee_drag - 1.0)
     } else {
@@ -1862,7 +1887,11 @@ mod tests {
             trading_net_return_bps: -53,
             buy_network_fee_raw: Some(5_000),
             sell_network_fee_raw: Some(5_000),
-            costs_complete: false,
+            buy_priority_fee_raw: Some(2_000),
+            sell_priority_fee_raw: Some(2_000),
+            buy_jito_tip_raw: Some(0),
+            sell_jito_tip_raw: Some(0),
+            costs_complete: true,
             quote_age_ms: age_ms,
         }
     }
@@ -1962,7 +1991,29 @@ mod tests {
         .unwrap();
         assert!(!missing_fees.paper_model_eligible);
         assert!(missing_fees.reasons.contains(&"network_fees_incomplete"));
+        assert!(missing_fees.reasons.contains(&"execution_costs_incomplete"));
         assert!(missing_fees.reasons.contains(&"round_trip_cost_unmeasured"));
+
+        let mut missing_priority = pumpswap_round_trip(60_000);
+        missing_priority.buy_priority_fee_raw = None;
+        missing_priority.costs_complete = false;
+        let missing_priority = assess_pumpswap_round_trip_quote_model(
+            &missing_priority, notional, Some(0.08), Some(0.01), false)
+        .unwrap();
+        assert!(!missing_priority.paper_model_eligible);
+        assert!(missing_priority.reasons.contains(&"priority_fees_incomplete"));
+        assert!(missing_priority.reasons.contains(&"execution_costs_incomplete"));
+        assert!(missing_priority.reasons.contains(&"round_trip_cost_unmeasured"));
+
+        let mut missing_tip = pumpswap_round_trip(60_000);
+        missing_tip.sell_jito_tip_raw = None;
+        missing_tip.costs_complete = false;
+        let missing_tip = assess_pumpswap_round_trip_quote_model(
+            &missing_tip, notional, Some(0.08), Some(0.01), false)
+        .unwrap();
+        assert!(!missing_tip.paper_model_eligible);
+        assert!(missing_tip.reasons.contains(&"jito_tips_incomplete"));
+        assert!(missing_tip.reasons.contains(&"execution_costs_incomplete"));
 
         // 24% route loss plus the 1% reserve exceeds the 20% strategy cost ceiling.
         let mut expensive = pumpswap_round_trip(60_000);
