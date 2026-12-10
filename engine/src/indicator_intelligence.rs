@@ -2,7 +2,11 @@
 //! Features are normalized, regime-aware and recorded with closed-trade outcomes.
 //! The model is deliberately unable to increase risk or authorize live execution.
 use crate::market::{atr_percent, ema, rsi, volume_ratio, Candle};
-use crate::edge_optimizer::SetupKey;
+use crate::edge_optimizer::{SetupKey, LEARNER_SNAPSHOT_VERSION};
+use crate::paper_snapshot::{
+    array, field, integer_field, json_escape, json_number, number, object,
+    parse_json_value_large, Value,
+};
 
 pub const FEATURE_COUNT: usize = 16;
 const MIN_TRAINING_SAMPLES: usize = 100;
@@ -262,6 +266,145 @@ impl AdaptiveIndicatorLearner {
     pub fn recorded_count(&self) -> usize {
         self.buckets.iter().map(|b| b.samples).sum()
     }
+
+    /// Latest close timestamp across all buckets, 0 when nothing was recorded.
+    pub fn last_closed_at_ms(&self) -> u64 {
+        self.buckets.iter().map(|bucket| bucket.last_closed_at_ms).max().unwrap_or(0)
+    }
+
+    /// Serialize the full linear-model state as a versioned JSON document.
+    /// Weights, residual MSE, per-bucket sample counts, last close and the
+    /// dedup set are all preserved, so restoring this document reproduces
+    /// exactly the model that replaying the whole history would build
+    /// (same `assess` for any feature vector, same `recorded_count`).
+    /// Buckets keep insertion order; the document is deterministic.
+    pub fn snapshot_json(&self) -> String {
+        let mut out = String::from("{\"version\":1,\"last_closed_at_ms\":");
+        out.push_str(&self.last_closed_at_ms().to_string());
+        out.push_str(",\"buckets\":[");
+        for (index, bucket) in self.buckets.iter().enumerate() {
+            if index > 0 { out.push(','); }
+            out.push_str(&format!(
+                "{{\"regime\":{},\"setup\":{},\"weights\":[",
+                bucket.key.regime, bucket.key.setup,
+            ));
+            for (weight_index, weight) in bucket.weights.iter().enumerate() {
+                if weight_index > 0 { out.push(','); }
+                out.push_str(&json_number(*weight).unwrap_or_else(|_| "0".into()));
+            }
+            out.push_str(&format!(
+                "],\"samples\":{},\"residual_mse\":{},\"last_closed_at_ms\":{},\"seen_position_ids\":[",
+                bucket.samples,
+                json_number(bucket.residual_mse).unwrap_or_else(|_| "0".into()),
+                bucket.last_closed_at_ms,
+            ));
+            for (seen_index, id) in bucket.seen.iter().enumerate() {
+                if seen_index > 0 { out.push(','); }
+                out.push('"');
+                out.push_str(&json_escape(id));
+                out.push('"');
+            }
+            out.push_str("]}");
+        }
+        out.push_str("]}");
+        out
+    }
+
+    /// Restore a document produced by `snapshot_json`. Every invariant
+    /// that `record_closed` enforces (weight clamps, sample counts,
+    /// dedup-set size, last close) is re-checked; a mismatch fails
+    /// closed. The stored weights are taken as-is: replaying the same
+    /// samples through SGD reproduces them exactly, but the snapshot
+    /// must not depend on replay order to be loadable.
+    pub fn restore_snapshot_json(input: &str) -> Result<Self, String> {
+        let value = parse_json_value_large(input)?;
+        Self::restore_snapshot_value(&value)
+    }
+
+    pub(crate) fn restore_snapshot_value(value: &Value) -> Result<Self, String> {
+        let root = object(value)?;
+        if integer_field(root, "version")? != LEARNER_SNAPSHOT_VERSION {
+            return Err("unsupported_learner_snapshot_version".into());
+        }
+        let bucket_values = array(field(root, "buckets")?)?;
+        if bucket_values.len() > MAX_BUCKETS {
+            return Err("learner_snapshot_bucket_capacity".into());
+        }
+        let mut buckets = Vec::new();
+        let mut keys = std::collections::HashSet::new();
+        for raw in bucket_values {
+            let bucket_map = object(raw)?;
+            let regime = integer_field(bucket_map, "regime")?;
+            let setup = integer_field(bucket_map, "setup")?;
+            if !(0..=255).contains(&regime) || !(0..=65535).contains(&setup) {
+                return Err("invalid_learner_snapshot_bucket_key".into());
+            }
+            let key = SetupKey { regime: regime as u8, setup: setup as u16 };
+            if !keys.insert(key) {
+                return Err("duplicate_learner_snapshot_bucket".into());
+            }
+            let weight_values = array(field(bucket_map, "weights")?)?;
+            if weight_values.len() != FEATURE_COUNT + 1 {
+                return Err("invalid_learner_snapshot_weight_count".into());
+            }
+            let mut weights = [0.0; FEATURE_COUNT + 1];
+            for (index, raw_weight) in weight_values.iter().enumerate() {
+                let weight = match raw_weight {
+                    Value::Number(raw) | Value::String(raw) => raw.parse::<f64>()
+                        .map_err(|_| "invalid_learner_snapshot_weight")?,
+                    _ => return Err("invalid_learner_snapshot_weight".into()),
+                };
+                // record_closed clamps feature weights to [-2, 2] and the
+                // bias to [-0.25, 0.25]; anything outside was never produced.
+                let bound = if index == FEATURE_COUNT { 0.25 } else { 2.0 };
+                if !weight.is_finite() || !(-bound..=bound).contains(&weight) {
+                    return Err("invalid_learner_snapshot_weight".into());
+                }
+                weights[index] = weight;
+            }
+            let samples = integer_field(bucket_map, "samples")?;
+            if samples < 1 {
+                return Err("invalid_learner_snapshot_sample_count".into());
+            }
+            let residual_mse = number(bucket_map, "residual_mse")?;
+            if !residual_mse.is_finite() || residual_mse < 0.0 {
+                return Err("invalid_learner_snapshot_residual_mse".into());
+            }
+            let last_closed_at_ms = integer_field(bucket_map, "last_closed_at_ms")?;
+            if last_closed_at_ms <= 0 {
+                return Err("invalid_learner_snapshot_last_closed_at".into());
+            }
+            let seen_values = array(field(bucket_map, "seen_position_ids")?)?;
+            if seen_values.len() > MAX_SEEN_IDS || seen_values.len() > samples as usize {
+                return Err("invalid_learner_snapshot_seen_position_ids".into());
+            }
+            let mut seen = Vec::new();
+            let mut seen_set = std::collections::HashSet::new();
+            for raw_id in seen_values {
+                let Value::String(id) = raw_id else {
+                    return Err("invalid_learner_snapshot_seen_position_id".into());
+                };
+                if id.is_empty() || id.len() > 128 || !seen_set.insert(id.clone()) {
+                    return Err("invalid_learner_snapshot_seen_position_id".into());
+                }
+                seen.push(id.clone());
+            }
+            buckets.push(ModelBucket {
+                key,
+                weights,
+                samples: samples as usize,
+                residual_mse,
+                last_closed_at_ms: last_closed_at_ms as u64,
+                seen,
+            });
+        }
+        let last_closed = integer_field(root, "last_closed_at_ms")?;
+        let computed_last = buckets.iter().map(|bucket| bucket.last_closed_at_ms).max().unwrap_or(0);
+        if last_closed < 0 || last_closed as u64 != computed_last {
+            return Err("learner_snapshot_last_closed_mismatch".into());
+        }
+        Ok(Self { buckets })
+    }
 }
 
 #[cfg(test)]
@@ -312,5 +455,25 @@ mod tests {
         learner.record_closed(sample(2,0.01)).unwrap();
         assert_eq!(learner.record_closed(sample(2,0.01)), Err("duplicate_indicator_training_position"));
         assert_eq!(learner.record_closed(sample(1,0.01)), Err("out_of_order_indicator_training_sample"));
+    }
+    #[test]
+    fn snapshot_round_trips_and_rejects_tampering() {
+        let mut learner=AdaptiveIndicatorLearner::default();
+        for i in 1..=150 { learner.record_closed(sample(i, if i % 5 == 0 { -0.02 } else { 0.03 })).unwrap(); }
+        let document = learner.snapshot_json();
+        let restored = AdaptiveIndicatorLearner::restore_snapshot_json(&document).unwrap();
+        assert_eq!(restored.recorded_count(), learner.recorded_count());
+        assert_eq!(
+            restored.assess(key(), &[0.5;FEATURE_COUNT]),
+            learner.assess(key(), &[0.5;FEATURE_COUNT]),
+        );
+        assert_eq!(restored.snapshot_json(), document);
+        assert!(AdaptiveIndicatorLearner::restore_snapshot_json(
+            &document.replacen("\"version\":1", "\"version\":2", 1)
+        ).is_err());
+        // A weight outside the clamp range was never produced by record_closed.
+        let tampered = document.replacen("\"weights\":[", "\"weights\":[99.0,", 1);
+        assert!(AdaptiveIndicatorLearner::restore_snapshot_json(&tampered).is_err());
+        assert!(AdaptiveIndicatorLearner::restore_snapshot_json("{\"version\":1}").is_err());
     }
 }
