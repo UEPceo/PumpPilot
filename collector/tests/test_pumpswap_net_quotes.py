@@ -181,6 +181,7 @@ class PumpSwapNetQuoteTests(unittest.TestCase):
         self.assertFalse(quote.execution_ready)
         self.assertEqual(quote.jito_tip_policy, "not_routed_in_paper")
         self.assertEqual(quote.priority_fee_compute_unit_limit, 1_400_000)
+        self.assertIsNone(quote.priority_fee_error)
 
     def test_round_trip_payload_carries_every_field_the_paper_daemon_parses(self):
         """Contract with engine/src/bin/paper_runtime_daemon.rs
