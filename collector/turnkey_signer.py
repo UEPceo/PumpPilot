@@ -32,6 +32,9 @@ def _configuration() -> dict[str, str]:
         "api_base_url": os.getenv("TURNKEY_API_BASE_URL", "https://api.turnkey.com").strip(),
         "paper_account_id": os.getenv("TURNKEY_PAPER_ACCOUNT_ID", "").strip(),
         "devnet_pump_account_id": os.getenv("TURNKEY_DEVNET_PUMP_ACCOUNT_ID", "").strip(),
+        # Mainnet signing account. The user must supply this binding; nothing
+        # in the repo invents it. The gate refuses to sign without it.
+        "mainnet_account_id": os.getenv("TURNKEY_MAINNET_ACCOUNT_ID", "").strip(),
     }
 
 
@@ -70,7 +73,7 @@ async def turnkey_connection_status(
 ) -> dict[str, Any]:
     """Return redacted Turnkey connectivity and key-match status; never signs."""
     global _cache, _cache_at, _cache_account_id, _cache_account_binding
-    if account_binding not in {"paper_account_id", "devnet_pump_account_id"}:
+    if account_binding not in {"paper_account_id", "devnet_pump_account_id", "mainnet_account_id"}:
         raise ValueError("turnkey_account_binding_field_invalid")
     async with _cache_lock:
         now = time.monotonic()
@@ -85,11 +88,13 @@ async def turnkey_connection_status(
                     "organization_id", "private_key_id", "public_key", account_binding)
         bound_account_id = config[account_binding]
         missing = [key for key in required if not config[key]]
-        base_url = config["api_base_url"]
+        execution_cluster = os.getenv("PUMPPILOT_EXECUTION_CLUSTER", "").strip().lower()
         cluster = (
-            "devnet" if os.getenv("PUMPPILOT_EXECUTION_CLUSTER", "").strip().lower() == "devnet"
+            "devnet" if execution_cluster == "devnet"
+            else "mainnet-beta" if execution_cluster == "mainnet-beta"
             else "disabled"
         )
+        base_url = config["api_base_url"]
         if (config["parent_organization_id"] and config["organization_id"]
                 and config["parent_organization_id"] == config["organization_id"]):
             result = {
@@ -469,6 +474,194 @@ async def sign_devnet_orca_transaction(
     return {
         **signed,
         "transaction_policy": policy,
+        "broadcasted": False,
+        "execution_enabled": False,
+    }
+
+
+async def _sign_validated_mainnet_transaction(
+    unsigned_transaction_b64: str,
+    *,
+    expected_account_id: str,
+    expected_public_key: str,
+) -> dict[str, Any]:
+    """Sign one Mainnet transaction with Turnkey; never broadcasts or submits it.
+
+    This is deliberately unavailable unless the LIVE signing approval flag is
+    explicitly enabled AND the execution cluster is mainnet-beta AND the
+    Mainnet account binding matches. The caller (the LIVE runner) must also
+    have passed the durable gate (armed account, released kill switch,
+    limits) immediately before calling; this function re-checks only the
+    deploy-time flags and bindings it can see.
+    """
+    if os.getenv("PUMPPILOT_LIVE_SIGNING_APPROVED", "").strip().lower() != "true":
+        raise RuntimeError("live_signing_not_approved")
+    if os.getenv("PUMPPILOT_EXECUTION_CLUSTER", "").strip().lower() != "mainnet-beta":
+        raise RuntimeError("signing_cluster_must_be_mainnet")
+    if not expected_account_id or not expected_public_key:
+        raise RuntimeError("expected_wallet_binding_required")
+    if not isinstance(unsigned_transaction_b64, str) or not unsigned_transaction_b64:
+        raise RuntimeError("unsigned_transaction_missing")
+    try:
+        raw = base64.b64decode(unsigned_transaction_b64, validate=True)
+    except Exception:
+        raise RuntimeError("unsigned_transaction_base64_invalid") from None
+    if not raw or len(raw) > 1232:
+        raise RuntimeError("unsigned_transaction_size_invalid")
+
+    config = _configuration()
+    if config["public_key"] != expected_public_key:
+        raise RuntimeError("turnkey_public_key_binding_mismatch")
+    if config["mainnet_account_id"] != expected_account_id:
+        raise RuntimeError("turnkey_account_binding_mismatch")
+
+    status = await turnkey_connection_status(
+        expected_account_id=expected_account_id, force_refresh=True,
+        account_binding="mainnet_account_id",
+    )
+    if not status.get("available") or status.get("wallet_public_key") != expected_public_key:
+        raise RuntimeError("turnkey_signer_preflight_not_available")
+
+    transaction = _decode_versioned_transaction(raw)
+    signer = _create_turnkey_signer(config)
+    if str(signer.pubkey) != expected_public_key:
+        raise RuntimeError("turnkey_signer_pubkey_mismatch")
+    if not await asyncio.wait_for(signer.is_available(), timeout=10.0):
+        raise RuntimeError("turnkey_signer_unavailable")
+    signed = await asyncio.wait_for(signer.sign_transaction(transaction), timeout=20.0)
+    encoded = getattr(signed, "encoded_transaction", None)
+    signature = getattr(signed, "signature", None)
+    complete = getattr(signed, "is_complete", False)
+    if not isinstance(encoded, str) or not encoded or signature is None or complete is not True:
+        raise RuntimeError("turnkey_signed_transaction_incomplete")
+    try:
+        signed_bytes = base64.b64decode(encoded, validate=True)
+    except Exception:
+        raise RuntimeError("turnkey_signed_transaction_encoding_invalid") from None
+    if not signed_bytes or len(signed_bytes) > 1232:
+        raise RuntimeError("turnkey_signed_transaction_size_invalid")
+    return {
+        "provider": "turnkey",
+        "cluster": "mainnet-beta",
+        "wallet_public_key": expected_public_key,
+        "signed_transaction": encoded,
+        "signature": str(signature),
+        "is_complete": True,
+        "broadcasted": False,
+        "execution_enabled": False,
+    }
+
+
+async def sign_mainnet_pump_transaction(
+    unsigned_transaction_b64: str,
+    *,
+    expected_account_id: str,
+    expected_public_key: str,
+    expected_mint: str,
+    expected_quote_mint: str,
+    expected_curve_or_pool: str,
+    expected_amount: int | str,
+    expected_limit_amount: int | str,
+    venue: str,
+    leg: str,
+    expected_pool_base_vault: str | None = None,
+    expected_pool_quote_vault: str | None = None,
+    expected_base_token_program: str | None = None,
+    expected_quote_token_program: str | None = None,
+) -> dict[str, Any]:
+    """Validate one exact Pump/PumpSwap swap before Mainnet-only Turnkey signing.
+
+    The structural validator is shared with the Devnet path: program IDs,
+    PDA derivations, account bindings and instruction amounts are identical
+    on Mainnet and Devnet, so its checks are cluster-agnostic. Only the
+    returned policy label is re-emitted as mainnet-beta; the cluster binding
+    itself is enforced by the LIVE runner (genesis hash + gates), not by this
+    guard. The wrapper never broadcasts.
+    """
+    if expected_public_key != _configuration()["public_key"]:
+        raise RuntimeError("turnkey_public_key_binding_mismatch")
+    from .devnet_pump_signer_guard import validate_pump_devnet_transaction
+
+    try:
+        policy = validate_pump_devnet_transaction(
+            unsigned_transaction_b64,
+            expected_wallet=expected_public_key,
+            expected_mint=expected_mint,
+            expected_quote_mint=expected_quote_mint,
+            expected_curve_or_pool=expected_curve_or_pool,
+            expected_amount=expected_amount,
+            expected_limit_amount=expected_limit_amount,
+            venue=venue,
+            leg=leg,
+            expected_pool_base_vault=expected_pool_base_vault,
+            expected_pool_quote_vault=expected_pool_quote_vault,
+            expected_base_token_program=expected_base_token_program,
+            expected_quote_token_program=expected_quote_token_program,
+        )
+    except Exception as exc:
+        raise RuntimeError(str(exc)) from None
+    signed = await _sign_validated_mainnet_transaction(
+        unsigned_transaction_b64,
+        expected_account_id=expected_account_id,
+        expected_public_key=expected_public_key,
+    )
+    if signed.get("cluster") != "mainnet-beta" or signed.get("broadcasted") is not False:
+        raise RuntimeError("turnkey_mainnet_signer_response_contract_violation")
+    return {
+        **signed,
+        "transaction_policy": {**policy, "cluster": "mainnet-beta"},
+        "broadcasted": False,
+        "execution_enabled": False,
+    }
+
+
+async def sign_mainnet_jupiter_transaction(
+    unsigned_transaction_b64: str,
+    *,
+    expected_account_id: str,
+    expected_public_key: str,
+    resolved_lookup_tables: dict[str, list[str]] | None = None,
+) -> dict[str, Any]:
+    """Validate one exact Jupiter order transaction before Mainnet Turnkey signing.
+
+    The Jupiter guard binds the transaction to the taker, the explicit program
+    allowlist and the dual-RPC-resolved lookup tables. Amounts are bound at
+    plan-build time (``live_order_preflight.parse_execution_order``) and
+    re-checked by the runner against the execution request; this signer
+    re-validates structure only. It never broadcasts.
+    """
+    if expected_public_key != _configuration()["public_key"]:
+        raise RuntimeError("turnkey_public_key_binding_mismatch")
+    from .live_jupiter_transaction_guard import validate_jupiter_unsigned_transaction
+
+    raw_allowlist = os.getenv("PUMPPILOT_LIVE_ALLOWED_PROGRAM_IDS", "").strip()
+    allowed_program_ids = {
+        item.strip() for item in raw_allowlist.split(",") if item.strip()
+    }
+    if not allowed_program_ids:
+        raise RuntimeError("jupiter_program_allowlist_missing")
+    try:
+        raw = base64.b64decode(unsigned_transaction_b64, validate=True)
+    except Exception:
+        raise RuntimeError("unsigned_transaction_base64_invalid") from None
+    try:
+        policy = validate_jupiter_unsigned_transaction(
+            raw, expected_taker=expected_public_key,
+            allowed_program_ids=allowed_program_ids,
+            resolved_lookup_tables=resolved_lookup_tables,
+        )
+    except Exception as exc:
+        raise RuntimeError(str(exc)) from None
+    signed = await _sign_validated_mainnet_transaction(
+        unsigned_transaction_b64,
+        expected_account_id=expected_account_id,
+        expected_public_key=expected_public_key,
+    )
+    if signed.get("cluster") != "mainnet-beta" or signed.get("broadcasted") is not False:
+        raise RuntimeError("turnkey_mainnet_signer_response_contract_violation")
+    return {
+        **signed,
+        "transaction_policy": {**policy, "cluster": "mainnet-beta"},
         "broadcasted": False,
         "execution_enabled": False,
     }

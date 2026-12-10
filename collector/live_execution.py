@@ -1,0 +1,976 @@
+"""Mainnet LIVE execution runner.
+
+Accepts a single exact unsigned swap plan (Jupiter order or Pump/PumpSwap).
+It validates the plan against the execution request, re-checks the durable
+LIVE gate immediately before signing and immediately before broadcast,
+enforces the dynamic risk limits (open positions, daily realized loss,
+exact-quantity exits), signs via Turnkey Mainnet, dual-simulates, broadcasts
+at most once, then reconciles finalized metadata from two independent
+Mainnet RPCs. It never writes PAPER fills and never invents a fill: a fill
+exists only after two providers agree on finalized metadata.
+
+This mirrors ``devnet_pump_runner`` step for step, with the Mainnet genesis
+hash, the LIVE gates and the LIVE journal. The Devnet runner is untouched.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import os
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
+from uuid import UUID
+
+import aiohttp
+
+from .live_execution_journal import (
+    append_execution_event,
+    count_live_open_positions,
+    live_daily_realized_pnl_lamports,
+    load_execution,
+    load_open_buy_for_sell,
+    reserve_execution,
+    transition_execution,
+)
+from .live_gates import (
+    MAINNET_GENESIS_HASH,
+    LiveGateError,
+    require_live_gate,
+)
+from .live_order_preflight import (
+    SOL_MINT,
+    check_dual_rpc_blockhash_expiry,
+    fetch_execution_order,
+)
+from .live_rpc import (
+    LiveExecutionError,
+    RpcEndpoint,
+    broadcast_idempotently,
+    fetch_finalized_transaction_pair,
+    observe_signature_on_two_rpcs,
+    reconcile_dual_finalized_swaps,
+    resolve_mainnet_rpc_endpoints,
+    simulate_signed_on_two_rpcs,
+    verify_signed_transaction_pair,
+    wait_finalized_on_two_rpcs,
+)
+from .live_sell_preflight import reconcile_dual_rpc_owner_token_balance
+
+JUPITER_AGGREGATOR_PROGRAM_ID = "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"
+LAMPORTS_PER_SOL = 1_000_000_000
+
+
+@dataclass(frozen=True)
+class LiveSubmissionPermit:
+    """Python runner equivalent of engine::MainnetSubmissionPermit (no expiry slot).
+
+    Expiry is enforced by the fresh gate re-read immediately before broadcast,
+    not by this object: a permit built from a stale gate read cannot survive
+    the re-check. The Rust contract keeps its own slot-bounded permit.
+    """
+    operator_armed: bool
+    kill_switch_disengaged: bool
+    expected_genesis_hash: str
+
+    def validate(self) -> None:
+        if self.operator_armed is not True:
+            raise LiveExecutionError("live_submission_not_armed")
+        if self.kill_switch_disengaged is not True:
+            raise LiveExecutionError("live_submission_kill_switch_engaged")
+        if self.expected_genesis_hash != MAINNET_GENESIS_HASH:
+            raise LiveExecutionError("live_submission_genesis_mismatch")
+
+
+def validate_live_submission_receipt(
+    receipt: dict[str, Any], *, expected_message_digest: str,
+    expected_signature: str, simulation: dict[str, Any],
+    permit: LiveSubmissionPermit,
+) -> None:
+    permit.validate()
+    if (not isinstance(receipt, dict) or receipt.get("cluster") != "mainnet-beta"
+            or receipt.get("accepted") is not True or receipt.get("finalized") is not False
+            or receipt.get("message_digest") != expected_message_digest
+            or receipt.get("signature") != expected_signature
+            or not re.fullmatch(r"[0-9a-f]{64}", expected_message_digest or "")
+            or not isinstance(expected_signature, str)
+            or not 64 <= len(expected_signature) <= 88
+            or not re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]+", expected_signature)):
+        raise LiveExecutionError("live_submission_receipt_contract_invalid")
+    if (not isinstance(simulation, dict) or simulation.get("signature") != expected_signature
+            or simulation.get("signature_verified") is not True
+            or not isinstance(simulation.get("rpc_a"), dict)
+            or not isinstance(simulation.get("rpc_b"), dict)):
+        raise LiveExecutionError("live_submission_receipt_simulation_invalid")
+    slots = [simulation["rpc_a"].get("slot"), simulation["rpc_b"].get("slot")]
+    if any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in slots) or abs(slots[0] - slots[1]) > 32:
+        raise LiveExecutionError("live_submission_receipt_simulation_invalid")
+
+
+def _failure(exc: Exception) -> str:
+    value = str(exc)
+    return value if 1 <= len(value) <= 96 and re.fullmatch(r"[a-z0-9_]+", value) else type(exc).__name__.lower()
+
+
+def _sha(value: str) -> str:
+    return hashlib.sha256(base64.b64decode(value, validate=True)).hexdigest()
+
+
+def _require_live_broadcast_approval(confirm: bool) -> None:
+    if confirm is not True:
+        raise LiveExecutionError("live_explicit_confirmation_required")
+    if os.getenv("PUMPPILOT_LIVE_BROADCAST_APPROVED", "").strip().lower() != "true":
+        raise LiveExecutionError("live_broadcast_not_approved")
+
+
+async def _broadcast_live(session, rpc_a, rpc_b, signed_b64, signature, *,
+                          wallet, simulation, permit: LiveSubmissionPermit):
+    from solders.transaction import VersionedTransaction
+    permit.validate()
+    raw = base64.b64decode(signed_b64, validate=True)
+    tx = VersionedTransaction.from_bytes(raw)
+    if str(tx.signatures[0]) != signature or str(tx.message.account_keys[0]) != wallet:
+        raise LiveExecutionError("live_signed_transaction_binding_mismatch")
+    result = await broadcast_idempotently(
+        session, rpc_a, rpc_b, signed_b64, signature,
+        expected_wallet=wallet, simulation_evidence=simulation,
+        execution_status="simulated", confirm_live_execution=True,
+    )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Unsigned plan builders
+# ---------------------------------------------------------------------------
+
+async def build_unsigned_live_jupiter_plan(
+    session: aiohttp.ClientSession, *, request: dict[str, Any],
+) -> dict[str, Any]:
+    """Fetch one exact Jupiter order for the request leg; never signs or simulates a fill.
+
+    For a SELL the wallet's token balance is reconciled on two RPCs first, so
+    the order is only built for tokens the wallet actually holds. The order
+    parser already binds input/output mints, taker and exact input amount;
+    this builder additionally requires the router's minimum output to meet
+    the request floor.
+    """
+    if request.get("cluster") != "mainnet-beta":
+        raise ValueError("live_jupiter_plan_request_must_be_mainnet")
+    leg = request.get("leg")
+    if leg not in {"buy", "sell"}:
+        raise ValueError("live_jupiter_plan_leg_invalid")
+    wallet = request.get("wallet")
+    mint = request.get("input_mint") if leg == "sell" else request.get("output_mint")
+    if leg == "buy":
+        if request.get("input_mint") != SOL_MINT or request.get("output_mint") == SOL_MINT:
+            raise ValueError("live_jupiter_buy_mint_direction_invalid")
+        input_mint, output_mint = SOL_MINT, request["output_mint"]
+    else:
+        if request.get("output_mint") != SOL_MINT or request.get("input_mint") == SOL_MINT:
+            raise ValueError("live_jupiter_sell_mint_direction_invalid")
+        input_mint, output_mint = request["input_mint"], SOL_MINT
+        await reconcile_dual_rpc_owner_token_balance(
+            session, mint=input_mint, owner=wallet,
+            required_amount_raw=int(request["input_amount_raw"]),
+        )
+    order = await fetch_execution_order(
+        session, input_mint=input_mint, output_mint=output_mint,
+        amount=int(request["input_amount_raw"]), taker=wallet,
+    )
+    if order["min_out_amount"] < int(request["minimum_output_raw"]):
+        raise LiveExecutionError("live_jupiter_minimum_output_below_request_floor")
+    # Blockhash freshness is checked again immediately before signing; this
+    # call only rejects a plan that is already stale at build time.
+    await check_dual_rpc_blockhash_expiry(session, order["last_valid_block_height"])
+    return {
+        "status": "unsigned_live_plan", "cluster": "mainnet-beta",
+        "signed": False, "simulated": False, "broadcast": False,
+        "execution_ready": False, "paper_fill_created": False,
+        "unsigned_transaction_base64": order["transaction"],
+        "wallet": wallet, "mint": mint, "quote_mint": SOL_MINT,
+        "curve_or_pool": JUPITER_AGGREGATOR_PROGRAM_ID, "venue": "jupiter", "leg": leg,
+        "input_mint": input_mint, "output_mint": output_mint,
+        "input_amount_raw": str(request["input_amount_raw"]),
+        "minimum_output_raw": str(request["minimum_output_raw"]),
+        "jupiter_request_id": order["request_id"],
+        "jupiter_router": order["router"],
+        "jupiter_route_labels": order["route_labels"],
+        "jupiter_out_amount": str(order["out_amount"]),
+        "jupiter_min_out_amount": str(order["min_out_amount"]),
+        "jupiter_price_impact": order["price_impact"],
+        "last_valid_block_height": order["last_valid_block_height"],
+        "lookup_table_evidence": order["lookup_table_evidence"],
+        "transaction_integrity": order["transaction_integrity"],
+    }
+
+
+def build_unsigned_live_pump_plan(*, request: dict[str, Any], accounts: dict[str, str],
+                                  account_evidence: dict[str, Any], venue: str, leg: str,
+                                  recent_blockhash: str) -> dict[str, Any]:
+    """Compile one exact unsigned Pump/PumpSwap transaction; never signs or simulates."""
+    from .pump_instruction_builder import build_unsigned_swap_transaction
+    if not isinstance(request, dict) or request.get("cluster") != "mainnet-beta":
+        raise ValueError("live_pump_plan_request_must_be_mainnet")
+    if venue not in {"pump", "pumpswap"} or leg not in {"buy", "sell"}:
+        raise ValueError("live_pump_venue_or_leg_invalid")
+    if not isinstance(accounts, dict) or not isinstance(account_evidence, dict):
+        raise ValueError("live_pump_plan_account_map_invalid")
+    wallet = accounts.get("user")
+    mint = accounts.get("base_mint")
+    quote_mint = accounts.get("quote_mint")
+    curve_or_pool = accounts.get("bonding_curve") if venue == "pump" else accounts.get("pool")
+    if (wallet != request.get("wallet") or curve_or_pool != request.get("pool")
+            or mint is None or quote_mint is None
+            or quote_mint != "So11111111111111111111111111111111111111112"):
+        raise ValueError("live_pump_plan_request_account_binding_mismatch")
+    if (accounts.get("base_token_program") is None or accounts.get("quote_token_program") is None):
+        raise ValueError("live_pump_plan_token_program_missing")
+    input_amount = int(request.get("input_amount_raw", 0))
+    minimum_output = int(request.get("minimum_output_raw", 0))
+    if input_amount <= 0 or minimum_output <= 0:
+        raise ValueError("live_pump_plan_amount_invalid")
+    if leg == "buy":
+        if request.get("input_mint") != quote_mint or request.get("output_mint") != mint:
+            raise ValueError("live_pump_buy_mint_direction_invalid")
+        amount_raw, limit_amount_raw = minimum_output, input_amount
+    else:
+        if request.get("input_mint") != mint or request.get("output_mint") != quote_mint:
+            raise ValueError("live_pump_sell_mint_direction_invalid")
+        amount_raw, limit_amount_raw = input_amount, minimum_output
+    unsigned_b64 = build_unsigned_swap_transaction(
+        venue=venue, leg=leg, accounts=accounts,
+        amount_raw=amount_raw, limit_amount_raw=limit_amount_raw,
+        recent_blockhash=recent_blockhash,
+    )
+    plan = {
+        "status": "unsigned_live_plan", "cluster": "mainnet-beta",
+        "signed": False, "simulated": False, "broadcast": False,
+        "execution_ready": False, "paper_fill_created": False,
+        "unsigned_transaction_base64": unsigned_b64,
+        "wallet": wallet, "mint": mint, "quote_mint": quote_mint,
+        "curve_or_pool": curve_or_pool, "venue": venue, "leg": leg,
+        "amount_raw": str(amount_raw), "limit_amount_raw": str(limit_amount_raw),
+        "input_mint": request["input_mint"], "output_mint": request["output_mint"],
+        "input_amount_raw": str(input_amount), "minimum_output_raw": str(minimum_output),
+        "base_token_program": accounts["base_token_program"],
+        "quote_token_program": accounts["quote_token_program"],
+        "pool_base_vault": accounts.get("pool_base_token_account"),
+        "pool_quote_vault": accounts.get("pool_quote_token_account"),
+        "account_evidence": account_evidence,
+    }
+    _account_evidence_entries(plan)
+    bound_request = dict(request)
+    request_evidence = dict(request.get("request_evidence") or {})
+    request_evidence.update({"venue": venue, "leg": leg, "account_evidence": account_evidence})
+    bound_request["request_evidence"] = request_evidence
+    return {"request": bound_request, "unsigned_plan": plan}
+
+
+# ---------------------------------------------------------------------------
+# Pump account evidence (Mainnet mirrors of the Devnet account quorum)
+# ---------------------------------------------------------------------------
+
+def _account_evidence_entries(plan: dict[str, Any]) -> list[dict[str, str]]:
+    evidence = plan.get("account_evidence")
+    if not isinstance(evidence, dict):
+        raise LiveExecutionError("live_pump_dual_rpc_account_evidence_missing")
+    required = {"mint", "quote_mint", "curve_or_pool", "global_or_global_config", "fee_config",
+                "user_base_token_account", "buyback_fee_recipient"}
+    if plan.get("venue") == "pumpswap":
+        required |= {"base_vault", "quote_vault", "user_quote_token_account"}
+        if not plan.get("pool_base_vault") or not plan.get("pool_quote_vault"):
+            raise LiveExecutionError("live_pump_pool_vault_bindings_missing")
+    elif plan.get("venue") == "pump":
+        required |= {"curve_base_vault"}
+    if not required.issubset(evidence):
+        raise LiveExecutionError("live_pump_required_account_evidence_missing")
+    entries = []
+    for role in sorted(required):
+        item = evidence.get(role)
+        if not isinstance(item, dict):
+            raise LiveExecutionError("live_pump_account_evidence_invalid")
+        address, owner, digest = item.get("address"), item.get("owner"), item.get("sha256")
+        if (not isinstance(address, str) or not 32 <= len(address) <= 64
+            or not isinstance(owner, str) or not 32 <= len(owner) <= 64
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+            raise LiveExecutionError("live_pump_account_evidence_invalid")
+        pump_program = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+        pumpswap_program = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+        fee_program = "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojZV"
+        token_programs = {"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                         "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"}
+        expected_owner = {
+            "mint": token_programs,
+            "quote_mint": token_programs,
+            "curve_or_pool": {pump_program if plan.get("venue") == "pump" else pumpswap_program},
+            "global_or_global_config": {pump_program if plan.get("venue") == "pump" else pumpswap_program},
+            "fee_config": {fee_program},
+            "base_vault": token_programs,
+            "quote_vault": token_programs,
+            "curve_base_vault": token_programs,
+            "user_base_token_account": token_programs,
+            "user_quote_token_account": token_programs,
+            "buyback_fee_recipient": ({ "11111111111111111111111111111111" } if plan.get("venue") == "pump" and plan.get("quote_mint") == "So11111111111111111111111111111111111111112" else token_programs),
+        }[role]
+        if owner not in expected_owner:
+            raise LiveExecutionError("live_pump_account_expected_owner_invalid")
+        entries.append({"role": role, "address": address, "owner": owner, "sha256": digest})
+    by_role = {item["role"]: item["address"] for item in entries}
+    by_owner = {item["role"]: item["owner"] for item in entries}
+    if (by_role["mint"] != plan.get("mint") or by_role["quote_mint"] != plan.get("quote_mint")
+            or by_role["curve_or_pool"] != plan.get("curve_or_pool")):
+        raise LiveExecutionError("live_pump_account_address_binding_mismatch")
+    from .devnet_pump_signer_guard import BUYBACK_FEE_RECIPIENTS, _ata
+    if by_owner["mint"] != plan.get("base_token_program") or by_owner["quote_mint"] != plan.get("quote_token_program"):
+        raise LiveExecutionError("live_pump_mint_token_program_binding_mismatch")
+    if plan.get("venue") == "pump":
+        if by_owner["curve_base_vault"] != by_owner["mint"] or by_owner["user_base_token_account"] != by_owner["mint"]:
+            raise LiveExecutionError("live_pump_base_token_program_binding_mismatch")
+        if by_role["curve_base_vault"] != _ata(plan["curve_or_pool"], plan["mint"], by_owner["curve_base_vault"]):
+            raise LiveExecutionError("live_pump_curve_base_vault_binding_mismatch")
+        if by_role["user_base_token_account"] != _ata(plan["wallet"], plan["mint"], by_owner["user_base_token_account"]):
+            raise LiveExecutionError("live_pump_user_base_ata_binding_mismatch")
+        if plan.get("quote_mint") == "So11111111111111111111111111111111111111112":
+            if by_role["buyback_fee_recipient"] not in BUYBACK_FEE_RECIPIENTS:
+                raise LiveExecutionError("live_pump_buyback_recipient_not_allowed")
+        else:
+            allowed = {_ata(recipient, plan["quote_mint"], by_owner["buyback_fee_recipient"]) for recipient in BUYBACK_FEE_RECIPIENTS}
+            if by_role["buyback_fee_recipient"] not in allowed:
+                raise LiveExecutionError("live_pump_buyback_recipient_not_allowed")
+    else:
+        if (by_owner["base_vault"] != by_owner["mint"] or by_owner["quote_vault"] != by_owner["quote_mint"]
+                or by_owner["user_base_token_account"] != by_owner["mint"]
+                or by_owner["user_quote_token_account"] != by_owner["quote_mint"]
+                or by_owner["buyback_fee_recipient"] != by_owner["quote_mint"]):
+            raise LiveExecutionError("live_pump_pumpswap_token_program_binding_mismatch")
+        if by_role["base_vault"] != plan.get("pool_base_vault") or by_role["quote_vault"] != plan.get("pool_quote_vault"):
+            raise LiveExecutionError("live_pump_pool_vault_evidence_binding_mismatch")
+        if by_role["user_base_token_account"] != _ata(plan["wallet"], plan["mint"], by_owner["user_base_token_account"]):
+            raise LiveExecutionError("live_pump_user_base_ata_binding_mismatch")
+        if by_role["user_quote_token_account"] != _ata(plan["wallet"], plan["quote_mint"], by_owner["user_quote_token_account"]):
+            raise LiveExecutionError("live_pump_user_quote_ata_binding_mismatch")
+        allowed = {_ata(recipient, plan["quote_mint"], by_owner["buyback_fee_recipient"]) for recipient in BUYBACK_FEE_RECIPIENTS}
+        if by_role["buyback_fee_recipient"] not in allowed:
+            raise LiveExecutionError("live_pump_buyback_recipient_not_allowed")
+    return entries
+
+
+async def fetch_mainnet_pump_account_evidence(session, rpc_a: RpcEndpoint, rpc_b: RpcEndpoint,
+                                              venue: str, accounts: dict[str, str]) -> dict[str, Any]:
+    """Fetch the exact account manifest from both Mainnet RPCs and hash matching bytes."""
+    from .devnet_pump_signer_guard import (
+        PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID, PUMP_FEE_PROGRAM_ID,
+        SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
+    )
+    from .live_rpc import _rpc
+    if venue not in {"pump", "pumpswap"}:
+        raise LiveExecutionError("live_pump_venue_invalid")
+    if accounts.get("quote_mint") != "So11111111111111111111111111111111111111112":
+        raise LiveExecutionError("live_pump_quote_mint_not_supported_yet")
+    base_program, quote_program = accounts.get("base_token_program"), accounts.get("quote_token_program")
+    if base_program not in {TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID} or quote_program not in {TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID}:
+        raise LiveExecutionError("live_pump_token_program_invalid")
+    if venue == "pump":
+        roles = {
+            "mint": (accounts["base_mint"], base_program),
+            "quote_mint": (accounts["quote_mint"], quote_program),
+            "curve_or_pool": (accounts["bonding_curve"], PUMP_PROGRAM_ID),
+            "global_or_global_config": (accounts["global"], PUMP_PROGRAM_ID),
+            "fee_config": (accounts["fee_config"], PUMP_FEE_PROGRAM_ID),
+            "curve_base_vault": (accounts["associated_base_bonding_curve"], base_program),
+            "user_base_token_account": (accounts["associated_base_user"], base_program),
+            "buyback_fee_recipient": (accounts["buyback_fee_recipient"], SYSTEM_PROGRAM_ID),
+        }
+    else:
+        roles = {
+            "mint": (accounts["base_mint"], base_program),
+            "quote_mint": (accounts["quote_mint"], quote_program),
+            "curve_or_pool": (accounts["pool"], PUMPSWAP_PROGRAM_ID),
+            "global_or_global_config": (accounts["global_config"], PUMPSWAP_PROGRAM_ID),
+            "fee_config": (accounts["fee_config"], PUMP_FEE_PROGRAM_ID),
+            "base_vault": (accounts["pool_base_token_account"], base_program),
+            "quote_vault": (accounts["pool_quote_token_account"], quote_program),
+            "user_base_token_account": (accounts["user_base_token_account"], base_program),
+            "user_quote_token_account": (accounts["user_quote_token_account"], quote_program),
+            "buyback_fee_recipient": (accounts["buyback_fee_recipient"], quote_program),
+        }
+    entries = sorted(
+        [{"role": role, "address": address, "owner": owner} for role, (address, owner) in roles.items()],
+        key=lambda item: item["role"],
+    )
+    addresses = [item["address"] for item in entries]
+    options = {"encoding": "base64", "commitment": "confirmed"}
+    result_a, result_b = await asyncio.gather(
+        _rpc(session, rpc_a, "getMultipleAccounts", [addresses, options]),
+        _rpc(session, rpc_b, "getMultipleAccounts", [addresses, options]),
+    )
+    slot_a = result_a.get("context", {}).get("slot") if isinstance(result_a, dict) else None
+    slot_b = result_b.get("context", {}).get("slot") if isinstance(result_b, dict) else None
+    if (isinstance(slot_a, bool) or not isinstance(slot_a, int) or slot_a <= 0
+            or isinstance(slot_b, bool) or not isinstance(slot_b, int) or slot_b <= 0
+            or abs(slot_a - slot_b) > 32):
+        raise LiveExecutionError("live_pump_account_slot_quorum_invalid")
+    values_a, values_b = result_a.get("value"), result_b.get("value")
+    if (not isinstance(values_a, list) or not isinstance(values_b, list)
+            or len(values_a) != len(entries) or len(values_b) != len(entries)):
+        raise LiveExecutionError("live_pump_account_response_shape_invalid")
+    evidence = {}
+    for expected, account_a, account_b in zip(entries, values_a, values_b):
+        if not isinstance(account_a, dict) or not isinstance(account_b, dict):
+            raise LiveExecutionError("live_pump_account_missing_on_provider")
+        if account_a.get("owner") != expected["owner"] or account_b.get("owner") != expected["owner"]:
+            raise LiveExecutionError("live_pump_account_owner_mismatch")
+        data_a, data_b = account_a.get("data"), account_b.get("data")
+        if (not isinstance(data_a, list) or len(data_a) < 2 or data_a[1] != "base64"
+            or not isinstance(data_a[0], str) or not isinstance(data_b, list)
+            or len(data_b) < 2 or data_b[1] != "base64" or not isinstance(data_b[0], str)):
+            raise LiveExecutionError("live_pump_account_data_encoding_invalid")
+        try:
+            raw_a, raw_b = base64.b64decode(data_a[0], validate=True), base64.b64decode(data_b[0], validate=True)
+        except Exception:
+            raise LiveExecutionError("live_pump_account_data_decode_failed") from None
+        if not raw_a or raw_a != raw_b:
+            raise LiveExecutionError("live_pump_account_data_disagreement")
+        evidence[expected["role"]] = {
+            "address": expected["address"], "owner": expected["owner"],
+            "sha256": hashlib.sha256(raw_a).hexdigest(),
+        }
+    return {"account_evidence": evidence, "rpc_a_slot": slot_a, "rpc_b_slot": slot_b}
+
+
+async def verify_pump_mainnet_accounts_on_two_rpcs(session, rpc_a: RpcEndpoint, rpc_b: RpcEndpoint,
+                                                   plan: dict[str, Any]) -> dict[str, Any]:
+    """Require matching account owners and bytes for all execution-critical accounts."""
+    from .live_rpc import _rpc
+    entries = _account_evidence_entries(plan)
+    addresses = [item["address"] for item in entries]
+    options = {"encoding": "base64", "commitment": "confirmed"}
+    result_a, result_b = await asyncio.gather(
+        _rpc(session, rpc_a, "getMultipleAccounts", [addresses, options]),
+        _rpc(session, rpc_b, "getMultipleAccounts", [addresses, options]),
+    )
+    context_a = result_a.get("context") if isinstance(result_a, dict) else None
+    context_b = result_b.get("context") if isinstance(result_b, dict) else None
+    slot_a = context_a.get("slot") if isinstance(context_a, dict) else None
+    slot_b = context_b.get("slot") if isinstance(context_b, dict) else None
+    if (isinstance(slot_a, bool) or not isinstance(slot_a, int) or slot_a <= 0
+            or isinstance(slot_b, bool) or not isinstance(slot_b, int) or slot_b <= 0
+            or abs(slot_a - slot_b) > 32):
+        raise LiveExecutionError("live_pump_account_slot_quorum_invalid")
+    values_a = result_a.get("value") if isinstance(result_a, dict) else None
+    values_b = result_b.get("value") if isinstance(result_b, dict) else None
+    if not isinstance(values_a, list) or not isinstance(values_b, list) or len(values_a) != len(entries) or len(values_b) != len(entries):
+        raise LiveExecutionError("live_pump_account_response_shape_invalid")
+    verified = []
+    raw_by_role: dict[str, bytes] = {}
+    for expected, account_a, account_b in zip(entries, values_a, values_b):
+        if not isinstance(account_a, dict) or not isinstance(account_b, dict):
+            raise LiveExecutionError("live_pump_account_missing_on_provider")
+        if account_a.get("owner") != expected["owner"] or account_b.get("owner") != expected["owner"]:
+            raise LiveExecutionError("live_pump_account_owner_mismatch")
+        data_a, data_b = account_a.get("data"), account_b.get("data")
+        if (not isinstance(data_a, list) or len(data_a) < 1 or not isinstance(data_a[0], str)
+            or not isinstance(data_b, list) or len(data_b) < 1 or not isinstance(data_b[0], str)
+            or data_a[1] != "base64" or data_b[1] != "base64"):
+            raise LiveExecutionError("live_pump_account_data_encoding_invalid")
+        try:
+            raw_a = base64.b64decode(data_a[0], validate=True)
+            raw_b = base64.b64decode(data_b[0], validate=True)
+        except Exception:
+            raise LiveExecutionError("live_pump_account_data_decode_failed") from None
+        digest_a, digest_b = hashlib.sha256(raw_a).hexdigest(), hashlib.sha256(raw_b).hexdigest()
+        if digest_a != expected["sha256"] or digest_b != expected["sha256"] or raw_a != raw_b:
+            raise LiveExecutionError("live_pump_account_data_disagreement")
+        raw_by_role[expected["role"]] = raw_a
+        verified.append({"role": expected["role"], "address": expected["address"],
+                         "owner": expected["owner"], "sha256": digest_a})
+    from .pump_account_decoders import (
+        decode_pump_fee_config, decode_pump_global_fees, decode_pumpswap_global_config,
+    )
+    fee_evidence = next(item for item in entries if item["role"] == "fee_config")
+    global_evidence = next(item for item in entries if item["role"] == "global_or_global_config")
+    decode_pump_fee_config(raw_by_role["fee_config"], actual_owner=fee_evidence["owner"])
+    if plan.get("venue") == "pump":
+        decode_pump_global_fees(raw_by_role["global_or_global_config"], actual_owner=global_evidence["owner"])
+    else:
+        decode_pumpswap_global_config(raw_by_role["global_or_global_config"], actual_owner=global_evidence["owner"])
+    if plan.get("venue") == "pumpswap":
+        from .pump_account_decoders import decode_pumpswap_pool, decode_pumpswap_vault
+        pool_evidence = next(item for item in entries if item["role"] == "curve_or_pool")
+        pool_state = decode_pumpswap_pool(
+            raw_by_role["curve_or_pool"], actual_owner=pool_evidence["owner"],
+            address=pool_evidence["address"], expected_base_mint=plan["mint"],
+            expected_quote_mint=plan["quote_mint"],
+        )
+        if (pool_state.base_vault != next(item["address"] for item in entries if item["role"] == "base_vault")
+            or pool_state.quote_vault != next(item["address"] for item in entries if item["role"] == "quote_vault")):
+            raise LiveExecutionError("live_pump_pool_vault_address_mismatch")
+        base_vault = next(item for item in entries if item["role"] == "base_vault")
+        quote_vault = next(item for item in entries if item["role"] == "quote_vault")
+        decode_pumpswap_vault(
+            raw_by_role["base_vault"], actual_owner=base_vault["owner"],
+            expected_mint=plan["mint"], expected_authority=pool_state.address,
+        )
+        decode_pumpswap_vault(
+            raw_by_role["quote_vault"], actual_owner=quote_vault["owner"],
+            expected_mint=plan["quote_mint"], expected_authority=pool_state.address,
+        )
+        user_base = next(item for item in entries if item["role"] == "user_base_token_account")
+        user_quote = next(item for item in entries if item["role"] == "user_quote_token_account")
+        buyback = next(item for item in entries if item["role"] == "buyback_fee_recipient")
+        decode_pumpswap_vault(
+            raw_by_role["user_base_token_account"], actual_owner=user_base["owner"],
+            expected_mint=plan["mint"], expected_authority=plan["wallet"],
+        )
+        decode_pumpswap_vault(
+            raw_by_role["user_quote_token_account"], actual_owner=user_quote["owner"],
+            expected_mint=plan["quote_mint"], expected_authority=plan["wallet"],
+        )
+        from .devnet_pump_signer_guard import BUYBACK_FEE_RECIPIENTS, _ata
+        recipient = next((wallet for wallet in BUYBACK_FEE_RECIPIENTS
+                          if _ata(wallet, plan["quote_mint"], buyback["owner"]) == buyback["address"]), None)
+        if recipient is None:
+            raise LiveExecutionError("live_pump_buyback_recipient_not_allowed")
+        decode_pumpswap_vault(
+            raw_by_role["buyback_fee_recipient"], actual_owner=buyback["owner"],
+            expected_mint=plan["quote_mint"], expected_authority=recipient,
+        )
+    else:
+        from .pump_account_decoders import decode_pumpswap_vault
+        curve_base = next(item for item in entries if item["role"] == "curve_base_vault")
+        user_base = next(item for item in entries if item["role"] == "user_base_token_account")
+        decode_pumpswap_vault(
+            raw_by_role["curve_base_vault"], actual_owner=curve_base["owner"],
+            expected_mint=plan["mint"], expected_authority=plan["curve_or_pool"],
+        )
+        decode_pumpswap_vault(
+            raw_by_role["user_base_token_account"], actual_owner=user_base["owner"],
+            expected_mint=plan["mint"], expected_authority=plan["wallet"],
+        )
+    return {"rpc_a_slot": slot_a, "rpc_b_slot": slot_b, "accounts": verified,
+            "dual_rpc_account_quorum": True}
+
+
+# ---------------------------------------------------------------------------
+# Plan validation, gates, dynamic limits
+# ---------------------------------------------------------------------------
+
+def _validate_unsigned_live_plan(plan: dict[str, Any], request: dict[str, Any]) -> None:
+    required = {"status", "cluster", "signed", "simulated", "broadcast", "execution_ready",
+                "paper_fill_created", "unsigned_transaction_base64", "wallet", "mint",
+                "quote_mint", "curve_or_pool", "venue", "leg",
+                "input_mint", "output_mint", "input_amount_raw", "minimum_output_raw"}
+    if not isinstance(plan, dict) or not required.issubset(plan):
+        raise LiveExecutionError("live_unsigned_plan_incomplete")
+    if (plan["cluster"] != "mainnet-beta" or plan["status"] != "unsigned_live_plan"
+            or plan["signed"] is not False or plan["simulated"] is not False
+            or plan["broadcast"] is not False or plan["execution_ready"] is not False
+            or plan["paper_fill_created"] is not False):
+        raise LiveExecutionError("live_plan_state_invalid")
+    if (plan["wallet"] != request.get("wallet") or plan["curve_or_pool"] != request.get("pool")
+            or plan["input_mint"] != request.get("input_mint") or plan["output_mint"] != request.get("output_mint")
+            or str(plan["input_amount_raw"]) != str(request.get("input_amount_raw"))
+            or str(plan["minimum_output_raw"]) != str(request.get("minimum_output_raw"))):
+        raise LiveExecutionError("live_plan_request_mismatch")
+    if request.get("cluster") != "mainnet-beta":
+        raise LiveExecutionError("live_plan_cluster_must_be_mainnet")
+    if plan["quote_mint"] != SOL_MINT:
+        raise LiveExecutionError("live_quote_mint_not_supported_yet")
+    venue, leg = plan["venue"], plan["leg"]
+    if venue not in {"jupiter", "pump", "pumpswap"} or leg not in {"buy", "sell"}:
+        raise LiveExecutionError("live_plan_venue_or_leg_invalid")
+    if venue == "jupiter":
+        if plan["curve_or_pool"] != JUPITER_AGGREGATOR_PROGRAM_ID:
+            raise LiveExecutionError("live_jupiter_pool_binding_invalid")
+        for field in ("jupiter_request_id", "jupiter_router", "jupiter_route_labels",
+                      "jupiter_out_amount", "jupiter_min_out_amount", "last_valid_block_height",
+                      "lookup_table_evidence", "transaction_integrity"):
+            if field not in plan:
+                raise LiveExecutionError("live_jupiter_plan_incomplete")
+        if int(plan["jupiter_min_out_amount"]) < int(request["minimum_output_raw"]):
+            raise LiveExecutionError("live_jupiter_minimum_output_below_request_floor")
+        if int(plan["jupiter_out_amount"]) <= 0:
+            raise LiveExecutionError("live_jupiter_output_amount_invalid")
+    else:
+        for field in ("amount_raw", "limit_amount_raw", "base_token_program",
+                      "quote_token_program", "account_evidence"):
+            if field not in plan:
+                raise LiveExecutionError("live_pump_plan_incomplete")
+        if leg == "buy":
+            amount_ok = (
+                str(plan["limit_amount_raw"]) == str(plan["input_amount_raw"])
+                and str(plan["amount_raw"]) == str(plan["minimum_output_raw"])
+            )
+            expected_pair = (plan["quote_mint"], plan["mint"])
+        else:
+            amount_ok = (
+                str(plan["amount_raw"]) == str(plan["input_amount_raw"])
+                and str(plan["limit_amount_raw"]) == str(plan["minimum_output_raw"])
+            )
+            expected_pair = (plan["mint"], plan["quote_mint"])
+        if not amount_ok:
+            raise LiveExecutionError("live_pump_amount_direction_binding_mismatch")
+        if (plan["input_mint"], plan["output_mint"]) != expected_pair:
+            raise LiveExecutionError("live_pump_leg_mint_direction_mismatch")
+        _account_evidence_entries(plan)
+
+
+async def _gate_or_deny(conn, execution_id: UUID, account_id: str, *, phase: str,
+                        amount_lamports: int | None, require_signing: bool = False,
+                        require_broadcast: bool = False):
+    """Evaluate the durable gate; on denial, journal it, then raise.
+
+    The denial is journaled as a ``gate_denied`` event on the execution;
+    arming/kill-switch audit rows live in ``live_arming_events`` /
+    ``live_kill_switch_events`` and are written by their own CLIs.
+    """
+    try:
+        return await require_live_gate(
+            conn, account_id, amount_lamports=amount_lamports,
+            require_signing=require_signing, require_broadcast=require_broadcast,
+        )
+    except LiveGateError as exc:
+        try:
+            await append_execution_event(
+                conn, execution_id, "gate_denied", "live_gate",
+                {"reason": exc.code, "phase": phase},
+            )
+        except Exception:
+            pass
+        raise LiveExecutionError(exc.code) from None
+
+
+async def _enforce_dynamic_limits(conn, *, state, request: dict[str, Any]) -> None:
+    """Per-trade dynamic limits, enforced before signing.
+
+    BUYs: open positions and daily realized loss. SELLs are exits and are
+    never blocked by loss/position limits (blocking an exit would trap
+    funds); instead a SELL must close one reconciled BUY for its exact
+    filled quantity, and that BUY must not already be closed.
+    """
+    from .live_execution_journal import is_buy_closed
+    if request["leg"] == "buy":
+        open_positions = await count_live_open_positions(conn, state.account_id)
+        if open_positions >= state.max_open_positions:
+            raise LiveExecutionError("live_open_position_limit_reached")
+        day_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        pnl = await live_daily_realized_pnl_lamports(conn, state.account_id, day_start=day_start)
+        max_loss_lamports = int(state.max_daily_loss_sol * LAMPORTS_PER_SOL)
+        if pnl <= -max_loss_lamports:
+            raise LiveExecutionError("live_daily_loss_limit_reached")
+        return
+    buy = await load_open_buy_for_sell(
+        conn, buy_execution_id=str(request["closes_execution_id"]),
+        account_id=str(request["account_id"]),
+    )
+    if buy is None or buy["status"] != "reconciled":
+        raise LiveExecutionError("live_sell_buy_not_reconciled")
+    evidence = buy.get("final_evidence") or {}
+    actual = evidence.get("actual_output_amount_raw")
+    if actual is None or int(actual) != int(request["input_amount_raw"]):
+        raise LiveExecutionError("live_sell_amount_mismatch")
+    if await is_buy_closed(conn, str(request["closes_execution_id"])):
+        raise LiveExecutionError("live_buy_already_closed")
+
+
+async def _sign_live_plan(session, *, unsigned_plan: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]:
+    """Sign the exact validated plan with Turnkey Mainnet.
+
+    Jupiter plans re-resolve lookup tables and re-check blockhash expiry
+    immediately before signing; the plan-time evidence is never trusted
+    across the sign boundary.
+    """
+    venue = unsigned_plan["venue"]
+    if venue == "jupiter":
+        await check_dual_rpc_blockhash_expiry(session, unsigned_plan["last_valid_block_height"])
+        from solders.transaction import VersionedTransaction
+        raw = base64.b64decode(unsigned_plan["unsigned_transaction_base64"], validate=True)
+        tx = VersionedTransaction.from_bytes(raw)
+        from .live_jupiter_alt_resolver import resolve_jupiter_lookup_tables
+        resolved, _ = await resolve_jupiter_lookup_tables(
+            session, getattr(tx.message, "address_table_lookups", ()),
+        )
+        from .turnkey_signer import sign_mainnet_jupiter_transaction
+        return await sign_mainnet_jupiter_transaction(
+            unsigned_plan["unsigned_transaction_base64"],
+            expected_account_id=str(request["account_id"]),
+            expected_public_key=unsigned_plan["wallet"],
+            resolved_lookup_tables=resolved,
+        )
+    from .turnkey_signer import sign_mainnet_pump_transaction
+    return await sign_mainnet_pump_transaction(
+        unsigned_plan["unsigned_transaction_base64"],
+        expected_account_id=str(request["account_id"]),
+        expected_public_key=unsigned_plan["wallet"],
+        expected_mint=unsigned_plan["mint"],
+        expected_quote_mint=unsigned_plan["quote_mint"],
+        expected_curve_or_pool=unsigned_plan["curve_or_pool"],
+        expected_amount=unsigned_plan["amount_raw"],
+        expected_limit_amount=unsigned_plan["limit_amount_raw"],
+        venue=venue, leg=unsigned_plan["leg"],
+        expected_pool_base_vault=unsigned_plan.get("pool_base_vault"),
+        expected_pool_quote_vault=unsigned_plan.get("pool_quote_vault"),
+        expected_base_token_program=unsigned_plan["base_token_program"],
+        expected_quote_token_program=unsigned_plan["quote_token_program"],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Runner
+# ---------------------------------------------------------------------------
+
+async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: dict[str, Any],
+                             session: aiohttp.ClientSession,
+                             rpc_a: RpcEndpoint | None = None, rpc_b: RpcEndpoint | None = None,
+                             confirm_live_execution: bool = False) -> dict[str, Any]:
+    """Execute one exact Mainnet order end to end, behind the LIVE gates."""
+    _validate_unsigned_live_plan(unsigned_plan, request)
+    if rpc_a is None or rpc_b is None:
+        rpc_a, rpc_b = resolve_mainnet_rpc_endpoints()
+    reservation = await reserve_execution(conn, request)
+    eid = UUID(str(request["execution_id"]))
+    phase = reservation["status"]
+    if phase not in {"planned", "signed", "simulated"}:
+        return {"status": "existing_execution_requires_recovery", "execution_id": reservation["execution_id"],
+                "stored_status": phase, "broadcasted": False}
+    stored = await load_execution(conn, eid)
+    if stored is None:
+        raise RuntimeError("live_execution_journal_record_missing")
+    signature = None
+    try:
+        # Gate 1 (signing) + dynamic limits, before anything is signed.
+        amount_lamports = int(request["input_amount_raw"]) if request["leg"] == "buy" else None
+        state = await _gate_or_deny(
+            conn, eid, str(request["account_id"]), phase=phase,
+            amount_lamports=amount_lamports, require_signing=True,
+        )
+        await append_execution_event(
+            conn, eid, "gate_passed", "live_gate",
+            {"phase": phase, "step": "pre_sign", "max_trade_sol": str(state.max_trade_sol)},
+        )
+        await _enforce_dynamic_limits(conn, state=state, request=request)
+        if unsigned_plan["venue"] in {"pump", "pumpswap"}:
+            account_quorum = await verify_pump_mainnet_accounts_on_two_rpcs(
+                session, rpc_a, rpc_b, unsigned_plan,
+            )
+        else:
+            account_quorum = {"dual_rpc_account_quorum": False, "venue": "jupiter"}
+        signed = await _sign_live_plan(session, unsigned_plan=unsigned_plan, request=request)
+        signed_b64 = signed["signed_transaction"]
+        signature = verify_signed_transaction_pair(
+            unsigned_plan["unsigned_transaction_base64"], signed_b64, unsigned_plan["wallet"],
+        )
+        unsigned_hash = _sha(unsigned_plan["unsigned_transaction_base64"])
+        signed_hash = _sha(signed_b64)
+        if phase == "planned":
+            await transition_execution(conn, eid, "planned", "signed", signature=signature,
+                                       unsigned_hash=unsigned_hash, signed_hash=signed_hash)
+            phase = "signed"
+        elif stored.get("signature") != signature or stored.get("unsigned_transaction_sha256") != unsigned_hash or stored.get("signed_transaction_sha256") != signed_hash:
+            raise RuntimeError("live_resumed_signature_conflict")
+        await append_execution_event(
+            conn, eid, "turnkey_signed", "turnkey",
+            {"cluster": "mainnet-beta", "signed_hash": signed_hash, "broadcasted": False},
+            signature=signature,
+        )
+        simulation = await simulate_signed_on_two_rpcs(session, rpc_a, rpc_b, signed_b64)
+        if phase == "signed":
+            await transition_execution(conn, eid, "signed", "simulated")
+            phase = "simulated"
+        await append_execution_event(
+            conn, eid, "dual_simulation_passed", "dual_rpc",
+            {"rpc_a": simulation["rpc_a"], "rpc_b": simulation["rpc_b"],
+             "signature_verified": True, "account_quorum": account_quorum},
+            signature=signature,
+        )
+        # Gate 2 (broadcast), re-read immediately before broadcast.
+        await _gate_or_deny(
+            conn, eid, str(request["account_id"]), phase=phase,
+            amount_lamports=amount_lamports, require_broadcast=True,
+        )
+        await append_execution_event(
+            conn, eid, "gate_passed", "live_gate",
+            {"phase": phase, "step": "pre_broadcast"},
+        )
+        permit = LiveSubmissionPermit(
+            operator_armed=True, kill_switch_disengaged=True,
+            expected_genesis_hash=MAINNET_GENESIS_HASH,
+        )
+        try:
+            _require_live_broadcast_approval(confirm_live_execution)
+            result = await _broadcast_live(
+                session, rpc_a, rpc_b, signed_b64, signature,
+                wallet=unsigned_plan["wallet"], simulation=simulation, permit=permit,
+            )
+            receipt = {"cluster": "mainnet-beta", "message_digest": signed_hash,
+                       "signature": result.get("signature"),
+                       "accepted": result.get("status") in {"broadcast_accepted", "already_submitted",
+                                                            "submission_observed_after_transport_error"},
+                       "finalized": False}
+            validate_live_submission_receipt(
+                receipt, expected_message_digest=signed_hash,
+                expected_signature=signature, simulation=simulation, permit=permit,
+            )
+        except LiveExecutionError as exc:
+            code = _failure(exc)
+            if code in {"live_explicit_confirmation_required", "live_broadcast_not_approved"}:
+                return {"status": "awaiting_manual_live_approval", "execution_id": str(eid),
+                        "signature": signature, "broadcasted": False, "required_gate": code}
+            if code == "live_broadcast_unknown_do_not_retry":
+                await transition_execution(conn, eid, "simulated", "unknown", failure_code=code)
+                await append_execution_event(
+                    conn, eid, "recovery_observed", "dual_rpc",
+                    {"status": "submission_unknown", "retry_forbidden": True}, signature=signature,
+                )
+                return {"status": "unknown", "execution_id": str(eid), "signature": signature,
+                        "broadcasted": "unknown"}
+            raise
+        phase = "broadcast"
+        await append_execution_event(
+            conn, eid, "broadcast_accepted", "rpc_a",
+            {"status": result["status"], "broadcasted_now": result["broadcasted_now"]},
+            signature=signature,
+        )
+        await transition_execution(conn, eid, "simulated", "broadcast")
+        await wait_finalized_on_two_rpcs(session, rpc_a, rpc_b, signature)
+        tx_a, tx_b = await fetch_finalized_transaction_pair(session, rpc_a, rpc_b, signature)
+        reconciled = reconcile_dual_finalized_swaps(
+            tx_a, tx_b, expected_signature=signature, expected_wallet=unsigned_plan["wallet"],
+            input_mint=unsigned_plan["input_mint"], output_mint=unsigned_plan["output_mint"],
+            input_amount_raw=unsigned_plan["input_amount_raw"],
+            minimum_output_raw=unsigned_plan["minimum_output_raw"],
+        )
+        evidence = {"finalized_slot": reconciled["finalized_slot"],
+                    "network_fee_lamports": reconciled["network_fee_lamports"],
+                    "wallet_native_delta_lamports": reconciled["wallet_native_delta_lamports"],
+                    "input_amount_raw": str(reconciled["input_amount_raw"]),
+                    "actual_output_amount_raw": str(reconciled["actual_output_amount_raw"]),
+                    "minimum_output_raw": str(reconciled["minimum_output_raw"]),
+                    "dual_rpc_reconciled": True, "venue": unsigned_plan["venue"],
+                    "leg": unsigned_plan["leg"]}
+        await append_execution_event(
+            conn, eid, "provider_finalized", "rpc_a",
+            {"slot": reconciled["finalized_slot"]}, signature=signature,
+            slot=reconciled["finalized_slot"],
+        )
+        await append_execution_event(
+            conn, eid, "provider_finalized", "rpc_b",
+            {"slot": reconciled["finalized_slot"]}, signature=signature,
+            slot=reconciled["finalized_slot"],
+        )
+        await transition_execution(conn, eid, "broadcast", "finalized", final_evidence=evidence)
+        await append_execution_event(
+            conn, eid, "balances_reconciled", "dual_rpc", evidence,
+            signature=signature, slot=reconciled["finalized_slot"],
+        )
+        await transition_execution(conn, eid, "finalized", "reconciled", final_evidence=evidence)
+        return {"status": "reconciled", "execution_id": str(eid), "signature": signature,
+                "broadcasted": True, **reconciled, "paper_fill_created": False, "live_enabled": False}
+    except Exception as exc:
+        code = _failure(exc)
+        if phase in {"planned", "signed", "simulated"}:
+            try:
+                await transition_execution(conn, eid, phase, "failed", failure_code=code)
+                await append_execution_event(
+                    conn, eid, "execution_failed", "runner",
+                    {"failure_code": code, "broadcasted": False},
+                )
+            except Exception:
+                pass
+            return {"status": "failed_before_broadcast", "execution_id": str(eid),
+                    "failure_code": code, "broadcasted": False}
+        if phase in {"broadcast", "finalized"}:
+            try:
+                stored = await load_execution(conn, eid)
+                current = stored["status"] if stored else phase
+                await append_execution_event(
+                    conn, eid, "recovery_observed", "runner",
+                    {"failure_code": code, "manual_recovery_required": True}, signature=signature,
+                )
+                if current in {"simulated", "broadcast", "finalized"}:
+                    await transition_execution(conn, eid, current, "unknown", failure_code=code)
+            except Exception:
+                pass
+            return {"status": "unknown_requires_recovery", "execution_id": str(eid),
+                    "signature": signature, "failure_code": code, "broadcasted": "possibly"}
+        raise
+
+
+async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint | None = None,
+                                 rpc_b: RpcEndpoint | None = None,
+                                 session: aiohttp.ClientSession | None = None,
+                                 timeout_seconds: int = 180):
+    """Resume an interrupted LIVE execution from the stored journal phase.
+
+    Never rebroadcasts: if the signature was never observed, the execution is
+    left alone for manual recovery. Only broadcast/finalized/unknown runs with
+    an observed signature are driven to finalized + reconciled.
+    """
+    if rpc_a is None or rpc_b is None:
+        rpc_a, rpc_b = resolve_mainnet_rpc_endpoints()
+    execution = await load_execution(conn, execution_id)
+    if execution is None:
+        raise ValueError("live_execution_not_found")
+    status = execution["status"]
+    signature = execution.get("signature")
+    if status == "reconciled":
+        return {"status": "reconciled", "execution_id": str(execution_id),
+                "signature": signature, "recovered": True, "rebroadcasted": False}
+    if not signature or status in {"planned", "signed", "simulated", "failed"}:
+        return {"status": "not_submitted_or_not_recoverable", "execution_id": str(execution_id),
+                "stored_status": status, "rebroadcasted": False}
+    own_session = session is None
+    if own_session:
+        session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20))
+    try:
+        observed = await observe_signature_on_two_rpcs(session, rpc_a, rpc_b, signature)
+        if not observed["rpc_a_observed"] and not observed["rpc_b_observed"]:
+            return {"status": "not_observed_no_rebroadcast", "execution_id": str(execution_id),
+                    "signature": signature, "rebroadcasted": False}
+        await wait_finalized_on_two_rpcs(session, rpc_a, rpc_b, signature, timeout_seconds=timeout_seconds)
+        tx_a, tx_b = await fetch_finalized_transaction_pair(session, rpc_a, rpc_b, signature)
+        reconciled = reconcile_dual_finalized_swaps(
+            tx_a, tx_b, expected_signature=signature, expected_wallet=execution["wallet"],
+            input_mint=execution["input_mint"], output_mint=execution["output_mint"],
+            input_amount_raw=execution["input_amount_raw"],
+            minimum_output_raw=execution["minimum_output_raw"],
+        )
+    finally:
+        if own_session:
+            await session.close()
+    evidence = {"finalized_slot": reconciled["finalized_slot"],
+                "network_fee_lamports": reconciled["network_fee_lamports"],
+                "wallet_native_delta_lamports": reconciled["wallet_native_delta_lamports"],
+                "input_amount_raw": str(reconciled["input_amount_raw"]),
+                "actual_output_amount_raw": str(reconciled["actual_output_amount_raw"]),
+                "minimum_output_raw": str(reconciled["minimum_output_raw"]),
+                "dual_rpc_reconciled": True, "recovered_after_restart": True}
+    if status not in {"broadcast", "unknown", "finalized"}:
+        return {"status": "recovery_state_not_supported", "stored_status": status,
+                "rebroadcasted": False}
+    await append_execution_event(
+        conn, execution_id, "recovery_observed", "dual_rpc",
+        {"status": "finalized_and_reconciled", "slot": reconciled["finalized_slot"]},
+        signature=signature, slot=reconciled["finalized_slot"],
+    )
+    await append_execution_event(
+        conn, execution_id, "provider_finalized", "rpc_a",
+        {"slot": reconciled["finalized_slot"]}, signature=signature,
+        slot=reconciled["finalized_slot"],
+    )
+    await append_execution_event(
+        conn, execution_id, "provider_finalized", "rpc_b",
+        {"slot": reconciled["finalized_slot"]}, signature=signature,
+        slot=reconciled["finalized_slot"],
+    )
+    if status in {"broadcast", "unknown"}:
+        await transition_execution(conn, execution_id, status, "finalized", final_evidence=evidence)
+    await append_execution_event(
+        conn, execution_id, "balances_reconciled", "dual_rpc", evidence,
+        signature=signature, slot=reconciled["finalized_slot"],
+    )
+    await transition_execution(conn, execution_id, "finalized", "reconciled", final_evidence=evidence)
+    return {"status": "reconciled", "execution_id": str(execution_id), "signature": signature,
+            "recovered": True, "rebroadcasted": False, **reconciled,
+            "paper_fill_created": False, "live_enabled": False}

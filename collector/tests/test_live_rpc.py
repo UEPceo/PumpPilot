@@ -1,0 +1,333 @@
+import base64
+import os
+import unittest
+from unittest.mock import patch
+
+from solders.hash import Hash
+from solders.instruction import Instruction
+from solders.keypair import Keypair
+from solders.message import MessageV0
+from solders.pubkey import Pubkey
+from solders.signature import Signature
+from solders.transaction import VersionedTransaction
+
+from collector.live_rpc import (
+    MAINNET_GENESIS_HASH,
+    LiveExecutionError,
+    RpcEndpoint,
+    _validate_rpc_pair,
+    broadcast_idempotently,
+    reconcile_dual_finalized_swaps,
+    reconcile_finalized_swap,
+    resolve_mainnet_rpc_endpoints,
+    simulate_signed_on_two_rpcs,
+    verify_signed_transaction_pair,
+)
+
+WALLET = "Wallet111111111111111111111111111111111111"
+WSOL = "So11111111111111111111111111111111111111112"
+TOKEN = "Token1111111111111111111111111111111111111"
+RPC_A = RpcEndpoint(url="https://a.example", bearer="")
+RPC_B = RpcEndpoint(url="https://b.example", bearer="")
+
+
+def _tx(meta, signature="signature-1", slot=123):
+    return {
+        "slot": slot,
+        "transaction": {
+            "signatures": [signature],
+            "message": {"accountKeys": [WALLET]},
+        },
+        "meta": meta,
+    }
+
+
+class LiveRpcPairTests(unittest.TestCase):
+    def test_requires_two_https_endpoints_with_distinct_hosts(self):
+        _validate_rpc_pair("https://a.example", "https://b.example")
+        with self.assertRaisesRegex(LiveExecutionError, "https_required"):
+            _validate_rpc_pair("http://a.example", "https://b.example")
+        with self.assertRaisesRegex(LiveExecutionError, "two_independent"):
+            _validate_rpc_pair("https://a.example", "https://a.example/x")
+
+    def test_resolve_requires_both_mainnet_providers(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(LiveExecutionError, "provider_missing"):
+                resolve_mainnet_rpc_endpoints()
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_HTTP": "https://a.example",
+            "SOLANA_PROVIDER_B_HTTP": "https://a.example",
+        }, clear=True):
+            with self.assertRaisesRegex(LiveExecutionError, "two_independent"):
+                resolve_mainnet_rpc_endpoints()
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_HTTP": "https://a.example",
+            "SOLANA_PROVIDER_A_BEARER_TOKEN": "token-a",
+            "SOLANA_PROVIDER_B_HTTP": "https://b.example",
+        }, clear=True):
+            a, b = resolve_mainnet_rpc_endpoints()
+            self.assertEqual(a, RpcEndpoint(url="https://a.example", bearer="token-a"))
+            self.assertEqual(b, RpcEndpoint(url="https://b.example", bearer=""))
+
+    def test_mainnet_genesis_hash_is_the_well_known_value(self):
+        self.assertEqual(
+            MAINNET_GENESIS_HASH, "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2"
+        )
+
+
+class LiveSignedTransactionTests(unittest.TestCase):
+    def _signed_pair(self, memo_data=b"live-test"):
+        keypair = Keypair()
+        memo_program = Pubkey.from_string("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr")
+        message = MessageV0.try_compile(
+            keypair.pubkey(), [Instruction(memo_program, memo_data, [])], [], Hash.default()
+        )
+        unsigned = VersionedTransaction.populate(message, [Signature.default()])
+        signed = VersionedTransaction(message, [keypair])
+        return (
+            base64.b64encode(bytes(unsigned)).decode("ascii"),
+            base64.b64encode(bytes(signed)).decode("ascii"),
+            str(keypair.pubkey()),
+        )
+
+    def test_accepts_turnkey_signature_over_exact_unsigned_message(self):
+        unsigned, signed, wallet = self._signed_pair()
+        signature = verify_signed_transaction_pair(unsigned, signed, wallet)
+        self.assertTrue(signature)
+
+    def test_rejects_changed_message_after_signing(self):
+        unsigned, _signed, wallet = self._signed_pair()
+        other = VersionedTransaction.populate(
+            MessageV0.try_compile(
+                Pubkey.from_string(wallet),
+                [Instruction(
+                    Pubkey.from_string("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"),
+                    b"other", [],
+                )],
+                [], Hash.default(),
+            ),
+            [Signature.default()],
+        )
+        with self.assertRaisesRegex(LiveExecutionError, "signed_message_changed"):
+            verify_signed_transaction_pair(
+                base64.b64encode(bytes(other)).decode("ascii"), _signed, wallet
+            )
+
+
+class LiveReconciliationTests(unittest.TestCase):
+    def test_reconciles_buy_using_native_debit_when_wsol_ata_is_closed(self):
+        tx = _tx({
+            "err": None,
+            "fee": 5000,
+            "preBalances": [10_000_000_000],
+            "postBalances": [9_998_995_000],
+            "preTokenBalances": [],
+            "postTokenBalances": [{
+                "owner": WALLET, "mint": TOKEN,
+                "uiTokenAmount": {"amount": "950000"},
+            }],
+        })
+        result = reconcile_finalized_swap(
+            tx, expected_signature="signature-1", expected_wallet=WALLET,
+            input_mint=WSOL, output_mint=TOKEN,
+            input_amount_raw="1000000", minimum_output_raw="900000",
+        )
+        self.assertTrue(result["reconciled"])
+        self.assertEqual(result["actual_output_amount_raw"], 950000)
+        self.assertFalse(result["paper_fill_created"])
+
+    def test_reconciles_sell_using_native_credit_when_wsol_ata_is_closed(self):
+        tx = _tx({
+            "err": None,
+            "fee": 5000,
+            "preBalances": [10_000_000_000],
+            "postBalances": [10_000_905_000],
+            "preTokenBalances": [{
+                "owner": WALLET, "mint": TOKEN,
+                "uiTokenAmount": {"amount": "1000000"},
+            }],
+            "postTokenBalances": [{
+                "owner": WALLET, "mint": TOKEN,
+                "uiTokenAmount": {"amount": "0"},
+            }],
+        })
+        result = reconcile_finalized_swap(
+            tx, expected_signature="signature-1", expected_wallet=WALLET,
+            input_mint=TOKEN, output_mint=WSOL,
+            input_amount_raw="1000000", minimum_output_raw="900000",
+        )
+        self.assertTrue(result["reconciled"])
+        self.assertEqual(result["actual_output_amount_raw"], 910000)
+
+    def test_rejects_token_input_amount_mismatch(self):
+        tx = _tx({
+            "err": None, "fee": 5000,
+            "preBalances": [10_000_000], "postBalances": [10_000_000],
+            "preTokenBalances": [{
+                "owner": WALLET, "mint": TOKEN,
+                "uiTokenAmount": {"amount": "1000000"},
+            }],
+            "postTokenBalances": [{
+                "owner": WALLET, "mint": TOKEN,
+                "uiTokenAmount": {"amount": "1"},
+            }],
+        })
+        with self.assertRaisesRegex(LiveExecutionError, "exact_token_input_delta_mismatch"):
+            reconcile_finalized_swap(
+                tx, expected_signature="signature-1", expected_wallet=WALLET,
+                input_mint=TOKEN, output_mint=WSOL,
+                input_amount_raw="1000000", minimum_output_raw="100",
+            )
+
+    def test_requires_two_rpc_metadata_agreement(self):
+        meta = {
+            "err": None, "fee": 5000,
+            "preBalances": [10_000_000_000],
+            "postBalances": [9_998_995_000],
+            "preTokenBalances": [],
+            "postTokenBalances": [{
+                "owner": WALLET, "mint": TOKEN,
+                "uiTokenAmount": {"amount": "950000"},
+            }],
+        }
+        tx_a = _tx(meta, slot=123)
+        tx_b = _tx({**meta}, slot=123)
+        result = reconcile_dual_finalized_swaps(
+            tx_a, tx_b, expected_signature="signature-1", expected_wallet=WALLET,
+            input_mint=WSOL, output_mint=TOKEN,
+            input_amount_raw="1000000", minimum_output_raw="900000",
+        )
+        self.assertTrue(result["dual_rpc_reconciled"])
+        tx_b["meta"]["fee"] = 6000
+        with self.assertRaisesRegex(LiveExecutionError, "provider_metadata_disagreement"):
+            reconcile_dual_finalized_swaps(
+                tx_a, tx_b, expected_signature="signature-1", expected_wallet=WALLET,
+                input_mint=WSOL, output_mint=TOKEN,
+                input_amount_raw="1000000", minimum_output_raw="900000",
+            )
+
+
+class _FakeRpcResponse:
+    def __init__(self, payload, status=200):
+        self._payload = payload
+        self.status = status
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def json(self, content_type=None):
+        return self._payload
+
+
+class _FakeRpcSession:
+    """Deterministic Mainnet RPC pair. Genesis is mainnet; signatures finalize once sent."""
+
+    def __init__(self, *, signature, fail_send=False, genesis=MAINNET_GENESIS_HASH):
+        self.signature = signature
+        self.fail_send = fail_send
+        self.genesis = genesis
+        self.sent = False
+
+    def post(self, url, json=None, headers=None):
+        method = (json or {}).get("method")
+        params = (json or {}).get("params") or []
+        if method == "getGenesisHash":
+            result = self.genesis
+        elif method == "simulateTransaction":
+            result = {"context": {"slot": 100},
+                      "value": {"err": None, "unitsConsumed": 1000}}
+        elif method == "isBlockhashValid":
+            result = {"value": True}
+        elif method == "getSignatureStatuses":
+            if self.sent:
+                result = {"value": [{"confirmationStatus": "finalized", "slot": 123, "err": None}]}
+            else:
+                result = {"value": [None]}
+        elif method == "sendTransaction":
+            if self.fail_send:
+                raise RuntimeError("transport down")
+            self.sent = True
+            result = self.signature
+        else:
+            raise AssertionError(f"unexpected method {method}")
+        return _FakeRpcResponse({"jsonrpc": "2.0", "id": 1, "result": result})
+
+
+def _signed_memo_pair():
+    keypair = Keypair()
+    memo_program = Pubkey.from_string("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr")
+    message = MessageV0.try_compile(
+        keypair.pubkey(), [Instruction(memo_program, b"live-test", [])], [], Hash.default()
+    )
+    unsigned = VersionedTransaction.populate(message, [Signature.default()])
+    signed = VersionedTransaction(message, [keypair])
+    return (
+        base64.b64encode(bytes(unsigned)).decode("ascii"),
+        base64.b64encode(bytes(signed)).decode("ascii"),
+        str(keypair.pubkey()),
+        str(signed.signatures[0]),
+    )
+
+
+class LiveBroadcastTests(unittest.IsolatedAsyncioTestCase):
+    async def test_broadcasts_once_after_dual_mainnet_simulation(self):
+        _unsigned, signed_b64, wallet, signature = _signed_memo_pair()
+        session = _FakeRpcSession(signature=signature)
+        simulation = await simulate_signed_on_two_rpcs(session, RPC_A, RPC_B, signed_b64)
+        self.assertTrue(simulation["signature_verified"])
+        with patch.dict(os.environ, {"PUMPPILOT_LIVE_BROADCAST_APPROVED": "true"}, clear=False):
+            result = await broadcast_idempotently(
+                session, RPC_A, RPC_B, signed_b64, signature,
+                expected_wallet=wallet, simulation_evidence=simulation,
+                execution_status="simulated", confirm_live_execution=True,
+            )
+        self.assertEqual(result["status"], "broadcast_accepted")
+        self.assertTrue(result["broadcasted_now"])
+
+    async def test_broadcast_refuses_without_explicit_confirmation_and_flag(self):
+        _unsigned, signed_b64, wallet, signature = _signed_memo_pair()
+        session = _FakeRpcSession(signature=signature)
+        simulation = await simulate_signed_on_two_rpcs(session, RPC_A, RPC_B, signed_b64)
+        with patch.dict(os.environ, {"PUMPPILOT_LIVE_BROADCAST_APPROVED": "true"}, clear=False):
+            with self.assertRaisesRegex(LiveExecutionError, "explicit_execution_confirmation_required"):
+                await broadcast_idempotently(
+                    session, RPC_A, RPC_B, signed_b64, signature,
+                    expected_wallet=wallet, simulation_evidence=simulation,
+                    execution_status="simulated", confirm_live_execution=False,
+                )
+        with patch.dict(os.environ, {"PUMPPILOT_LIVE_BROADCAST_APPROVED": "false"}, clear=False):
+            with self.assertRaisesRegex(LiveExecutionError, "broadcast_not_approved"):
+                await broadcast_idempotently(
+                    session, RPC_A, RPC_B, signed_b64, signature,
+                    expected_wallet=wallet, simulation_evidence=simulation,
+                    execution_status="simulated", confirm_live_execution=True,
+                )
+
+    async def test_broadcast_rejects_devnet_genesis(self):
+        _unsigned, signed_b64, _wallet, _signature = _signed_memo_pair()
+        session = _FakeRpcSession(
+            signature="1" * 64,
+            genesis="EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
+        )
+        with self.assertRaisesRegex(LiveExecutionError, "genesis_mismatch"):
+            await simulate_signed_on_two_rpcs(session, RPC_A, RPC_B, signed_b64)
+
+    async def test_ambiguous_transport_becomes_unknown_never_retried(self):
+        _unsigned, signed_b64, wallet, signature = _signed_memo_pair()
+        session = _FakeRpcSession(signature=signature, fail_send=True)
+        simulation = await simulate_signed_on_two_rpcs(session, RPC_A, RPC_B, signed_b64)
+        with patch.dict(os.environ, {"PUMPPILOT_LIVE_BROADCAST_APPROVED": "true"}, clear=False):
+            with self.assertRaisesRegex(LiveExecutionError, "broadcast_unknown_do_not_retry"):
+                await broadcast_idempotently(
+                    session, RPC_A, RPC_B, signed_b64, signature,
+                    expected_wallet=wallet, simulation_evidence=simulation,
+                    execution_status="simulated", confirm_live_execution=True,
+                )
+        self.assertFalse(session.sent)
+
+
+if __name__ == "__main__":
+    unittest.main()

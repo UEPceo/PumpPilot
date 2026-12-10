@@ -14,8 +14,9 @@ Mainnet without the audited arming path and the kill switch.
 | Audited arming path (audit F2) | Merged (PR #384): `collector/live_arm.py` CLI + `live_arming_events` audit (migration 065); cluster must be explicitly chosen, no silent mainnet-beta default |
 | Calibration risk limits | Merged (PR #387): USD limits + total-loss halt latch, `collector/live_risk.py` + `engine/src/live_risk.rs` (migration 064) |
 | Gate evaluation | Implemented: `collector/live_gates.py` (Python) and `engine/src/live_execution.rs` (Rust contract) |
-| Mainnet execution runner (build/sign/broadcast/confirm/reconcile) | Follow-up PR: `collector/live_execution.py` + `collector/live_rpc.py` + `collector/live_execution_journal.py` (migration 067) |
-| Turnkey Mainnet signing | Follow-up PR: `collector/turnkey_signer.py` (`sign_mainnet_*`), requires `TURNKEY_MAINNET_ACCOUNT_ID` |
+| Mainnet execution runner (build/sign/broadcast/confirm/reconcile) | Implemented: `collector/live_execution.py` + `collector/live_rpc.py` + `collector/live_execution_journal.py` (migration 067) |
+| Turnkey Mainnet signing | Implemented: `collector/turnkey_signer.py` (`sign_mainnet_*`), requires `TURNKEY_MAINNET_ACCOUNT_ID` |
+| Dynamic risk limits (open positions, daily realized loss, exact-quantity exits) | Implemented in the runner (`_enforce_dynamic_limits`), enforced from the live journal before signing |
 | Daemon/worker wiring (live worker claiming decisions) | Not wired: the runner is callable in-process; no HTTP trigger, no daemon loop calls it |
 | LIVE fills feeding the learner/outcomes | Not wired: reconciled fills live in the live journal only |
 
@@ -83,7 +84,7 @@ separately by the operator and owns the total-loss halt latch; a halted
 account cannot trade however its arming mode reads. The runner must check
 that latch before signing (follow-up integration).
 
-## Execution path (follow-up PR)
+## Execution path
 
 The runner (`collector/live_execution.py::execute_live_order`, Jupiter order
 path and Pump/PumpSwap path) mirrors the Devnet runner and is built on top
@@ -98,11 +99,23 @@ reserve (idempotency claim) -> gate -> build/verify accounts on two RPCs
   -> dual reconcile of exact deltas -> journal reconciled
 ```
 
-`collector/live_rpc.py` will be the Mainnet RPC layer (genesis-checked, dual
+`collector/live_rpc.py` is the Mainnet RPC layer (genesis-checked, dual
 provider). The Devnet primitives are untouched and separate. Recovery resumes
 an interrupted run from the stored journal phase without rebroadcasting.
 Each execution is reserved by `idempotency_key` before anything is signed, so
 a retry replays the same execution instead of creating a second one.
+
+Dynamic limits are enforced before signing: a BUY is refused when open
+positions already reach `max_open_positions` or the day's realized loss
+reaches `max_daily_loss_sol`; a SELL is refused unless it closes one
+reconciled BUY for its exact filled quantity, and that BUY must not already
+be closed. Exits are never blocked by loss limits. Turnkey Mainnet signing
+(`sign_mainnet_jupiter_transaction` / `sign_mainnet_pump_transaction`) requires
+`PUMPPILOT_LIVE_SIGNING_APPROVED=true`, `PUMPPILOT_EXECUTION_CLUSTER=mainnet-beta`
+and the `TURNKEY_MAINNET_ACCOUNT_ID` binding; the Pump structural guard is
+shared with Devnet (program IDs and PDA derivations are identical on both
+clusters) and its policy label is re-emitted as mainnet-beta, with cluster
+binding enforced by the runner's genesis check and gates.
 
 ## What is still missing before LIVE can execute
 
@@ -116,8 +129,9 @@ a retry replays the same execution instead of creating a second one.
    `PUMPPILOT_LIVE_BROADCAST_APPROVED=true` must be set explicitly at deploy
    time. They default to `false`/`paper` in compose and `.env.example`.
 3. **VPS deploy** — migrations 064 (calibration risk limits), 065 (arming
-   audit) and 066 (kill switch) must be applied and the code deployed
-   (`deployment/apply_vps_update.sh`); no deploy has been done from this work.
+   audit), 066 (kill switch) and 067 (live journal) must be applied and the
+   code deployed (`deployment/apply_vps_update.sh`); no deploy has been done
+   from this work.
 4. **Operator arming decision** — arm via `collector/live_arm.py` and
    release the kill switch via `collector/live_kill_switch.py`, with reasons.
    Activation is a separate explicit user decision.
