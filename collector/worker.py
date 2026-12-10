@@ -50,6 +50,7 @@ from .raw_retention import (
     retention_settings_from_env,
 )
 from .migrate import assert_required_schema
+from .provider_pair import configured_tiebreaker_id
 from .rpc_rate_limit import (
     wait_for_provider_slot as _wait_for_provider_slot,
     record_provider_rate_limit as _record_provider_rate_limit,
@@ -224,6 +225,26 @@ async def register_provider(pool: asyncpg.Pool, provider: Provider) -> None:
             """INSERT INTO collector_provider_checkpoints(provider_id)
                VALUES($1) ON CONFLICT(provider_id) DO NOTHING""",
             provider.provider_id,
+        )
+
+
+async def register_tiebreaker_provider(pool: asyncpg.Pool, provider_id: str) -> None:
+    """Record the optional tiebreaker provider (Alchemy) in collector_feeds.
+
+    Only the feed row is registered, with endpoint_label
+    'alchemy-tiebreaker' and enabled=TRUE, so the row is visible and its
+    integrity_blocked flag can be consulted. No checkpoint row and no
+    heartbeat: C has no live websocket subscription in PR 1, so its
+    `connected` flag only reflects the last on-demand call. C never joins
+    the A/B quorum pair.
+    """
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """INSERT INTO collector_feeds(provider_id, endpoint_label, enabled)
+               VALUES($1,'alchemy-tiebreaker',TRUE)
+               ON CONFLICT(provider_id) DO UPDATE SET
+                 endpoint_label=EXCLUDED.endpoint_label, enabled=TRUE, updated_at=now()""",
+            provider_id,
         )
 
 
@@ -1701,6 +1722,10 @@ async def main() -> None:
         await assert_required_schema(conn)
     for provider in providers:
         await register_provider(pool, provider)
+    tiebreaker = configured_tiebreaker_id()
+    if tiebreaker is not None:
+        await register_tiebreaker_provider(pool, tiebreaker[0])
+        LOG.info("tiebreaker provider registered provider_id=%s", tiebreaker[0])
     timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
     connector = aiohttp.TCPConnector(limit=MAX_HTTP_CONCURRENCY, ttl_dns_cache=300)
     semaphore = asyncio.Semaphore(MAX_HTTP_CONCURRENCY)

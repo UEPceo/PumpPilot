@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 
 import asyncpg
 
-from .provider_pair import provider_pair_healthy
+from .provider_pair import configured_provider_ids, provider_pair_healthy
 
 
 def decide_unpause(
@@ -63,18 +63,29 @@ async def _provider_quorum_healthy(conn: asyncpg.Connection) -> bool:
 
     This is a point-in-time preflight, not a lock: feeds can degrade after
     the check, but an unpause must never start from already-blocked
-    providers. The collector_feeds rows are the source of truth, so the
-    tool needs no provider env vars to verify them.
+    providers. The collector_feeds rows are the source of truth for feed
+    health; the configured pair ids come from the environment so unrelated
+    enabled rows (such as the tiebreaker) are ignored.
+
+    The query is restricted to the configured A/B pair: the optional
+    tiebreaker provider (Alchemy) also has an enabled collector_feeds row,
+    and counting it would make this preflight fail whenever C is
+    registered, even with a healthy pair.
     """
+    provider_ids = configured_provider_ids()
+    if len(provider_ids) != 2:
+        return False
     feeds = await conn.fetch(
         """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
-           FROM collector_feeds WHERE enabled=TRUE ORDER BY provider_id"""
+           FROM collector_feeds
+           WHERE enabled=TRUE AND provider_id=ANY($1::text[])
+           ORDER BY provider_id""",
+        list(provider_ids),
     )
     if len(feeds) != 2:
         return False
-    provider_ids = [row["provider_id"] for row in feeds]
     return provider_pair_healthy(
-        [dict(row) for row in feeds], provider_ids,
+        [dict(row) for row in feeds], list(provider_ids),
         now=datetime.now(timezone.utc), max_age_seconds=30,
     )
 

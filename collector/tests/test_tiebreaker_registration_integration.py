@@ -1,0 +1,102 @@
+import asyncio
+import os
+import unittest
+from datetime import datetime, timezone
+from unittest.mock import patch
+
+import asyncpg
+
+from collector import migrate
+from collector.paper_account_unpause import _provider_quorum_healthy
+from collector.provider_pair import provider_pair_healthy
+from collector.worker import register_tiebreaker_provider
+
+
+DATABASE_URL = os.getenv("DATABASE_URL", "")
+
+PROVIDER_A = "tiebreak-test-a"
+PROVIDER_B = "tiebreak-test-b"
+TIEBREAKER = "tiebreak-test-c"
+
+
+@unittest.skipUnless(DATABASE_URL, "requires PostgreSQL integration service")
+class TiebreakerRegistrationIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await migrate.main()
+        self.pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=2)
+        now = datetime.now(timezone.utc)
+        async with self.pool.acquire() as conn:
+            # Other integration tests leave their own enabled feeds behind,
+            # so disable everything else first and bring up this test's own pair.
+            await conn.execute("UPDATE collector_feeds SET enabled=FALSE")
+            for provider_id in (PROVIDER_A, PROVIDER_B):
+                await conn.execute(
+                    """INSERT INTO collector_feeds
+                         (provider_id,endpoint_label,enabled,connected,
+                          integrity_blocked,last_heartbeat_at)
+                       VALUES($1,'tiebreaker-test',TRUE,TRUE,FALSE,$2)
+                       ON CONFLICT(provider_id) DO UPDATE SET
+                         enabled=TRUE,connected=TRUE,integrity_blocked=FALSE,
+                         last_heartbeat_at=EXCLUDED.last_heartbeat_at""",
+                    provider_id, now,
+                )
+
+    async def asyncTearDown(self):
+        await self.pool.close()
+
+    async def test_tiebreaker_row_does_not_break_the_pair_quorum(self):
+        await register_tiebreaker_provider(self.pool, TIEBREAKER)
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT provider_id,endpoint_label,enabled
+                   FROM collector_feeds WHERE provider_id=$1""",
+                TIEBREAKER,
+            )
+            self.assertEqual(row["endpoint_label"], "alchemy-tiebreaker")
+            self.assertTrue(row["enabled"])
+            # No checkpoint row: C has no live subscription and no heartbeat.
+            checkpoint = await conn.fetchval(
+                """SELECT COUNT(*) FROM collector_provider_checkpoints
+                   WHERE provider_id=$1""",
+                TIEBREAKER,
+            )
+            self.assertEqual(checkpoint, 0)
+            feeds = await conn.fetch(
+                """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
+                   FROM collector_feeds
+                   WHERE enabled=TRUE AND provider_id=ANY($1::text[])
+                   ORDER BY provider_id""",
+                [PROVIDER_A, PROVIDER_B],
+            )
+            self.assertEqual(len(feeds), 2)
+            self.assertTrue(provider_pair_healthy(
+                [dict(feed) for feed in feeds], (PROVIDER_A, PROVIDER_B),
+                now=datetime.now(timezone.utc), max_age_seconds=30,
+            ))
+
+    async def test_unpause_preflight_ignores_the_tiebreaker_row(self):
+        await register_tiebreaker_provider(self.pool, TIEBREAKER)
+        env = {
+            "SOLANA_PROVIDER_A_ID": PROVIDER_A,
+            "SOLANA_PROVIDER_B_ID": PROVIDER_B,
+        }
+        with patch.dict("os.environ", env, clear=True):
+            async with self.pool.acquire() as conn:
+                # Three enabled rows exist now (pair + tiebreaker); the
+                # preflight must still see a healthy pair, not fail on the
+                # extra row.
+                self.assertTrue(await _provider_quorum_healthy(conn))
+
+    async def test_register_tiebreaker_is_idempotent(self):
+        await register_tiebreaker_provider(self.pool, TIEBREAKER)
+        await register_tiebreaker_provider(self.pool, TIEBREAKER)
+        async with self.pool.acquire() as conn:
+            count = await conn.fetchval(
+                "SELECT COUNT(*) FROM collector_feeds WHERE provider_id=$1",
+                TIEBREAKER,
+            )
+            self.assertEqual(count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
