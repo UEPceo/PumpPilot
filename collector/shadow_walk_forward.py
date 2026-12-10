@@ -19,16 +19,28 @@ evaluation. This is a research-only reporting tool:
   a bucket is ``regime/setup`` from the observation evidence
   (``evidence->'adaptive_edge'``) when present, and falls back to
   ``decision_action`` plus a 20-point decision-score band when the evidence
-  carries no regime/setup. A bucket needs at least 30 training samples
-  (the learner's ``MIN_SAMPLES``) and a positive HAC 95% lower bound on the
-  training window to be selected for out-of-sample evaluation.
+  carries no regime/setup. A bucket is always scoped to one horizon: the
+  bucket key is ``(horizon_seconds, bucket)``, so 5m, 15m and 60m rows of
+  the same bucket are never averaged together. A bucket needs at least 30
+  training samples (the learner's ``MIN_SAMPLES``), a positive mean net
+  return after the flat cost haircut, and a positive HAC 95% lower bound
+  on net return in its training window to be selected for out-of-sample
+  evaluation -- the research mirror of the learner's ``AllowValidated``
+  rule, which requires mean net > 0 and LCB95 HAC net > 0 on realized net
+  returns. The learner's five-consecutive-losses Block has no shadow
+  analogue (shadow rows are not a closed-trade sequence) and is not
+  mirrored here.
 * Learner and fallback buckets are never mixed in the report: every row
   carries ``bucket_source`` (``"learner"`` when regime/setup evidence
   exists, ``"fallback"`` otherwise), and per-fold and pooled metrics are
-  broken down by source (``by_bucket_source`` / ``selected_buckets_by_source``).
+  broken down by source and by horizon (``by_horizon_and_source`` /
+  ``selected_buckets_by_source`` / ``learner_buckets_by_horizon``).
   Fallback buckets are a reporting stand-in for rows the learner never
   bucketed; they are NOT learner buckets, and a positive fallback result
-  says nothing about any ``regime/setup`` the learner tracks.
+  says nothing about any ``regime/setup`` the learner tracks. The report
+  also carries ``learner_coverage`` (top level and per fold) with an
+  explicit warning when no row carries regime/setup evidence, so a
+  vacuous learner section can never be mistaken for learner evidence.
 * Folds mirror ``collector/strategy_research.py``: expanding window,
   timestamp-quantile boundaries ``(0.50, 0.65), (0.65, 0.80), (0.80, 1.00)``,
   selection on the training window only, test window strictly after it.
@@ -382,19 +394,103 @@ def rows_by_bucket_source(rows: list[dict]) -> dict[str, int]:
     return counts
 
 
+def bucket_metrics_by_horizon(rows: list[dict], *,
+                              round_trip_cost_fraction: float,
+                              cost_stress_multiplier: float) -> dict[int, dict[str, dict]]:
+    """Per-bucket metrics split by horizon: the bucket key is ``(horizon, bucket)``.
+
+    Horizons are never mixed inside one bucket: a bucket that is positive
+    at 60m and negative at 5m is measured (and selected) independently at
+    each horizon. Only horizons present in ``rows`` appear as keys.
+    """
+    grouped: dict[int, list[dict]] = defaultdict(list)
+    for row in rows:
+        grouped[row["horizon_seconds"]].append(row)
+    return {
+        horizon: bucket_metrics(
+            horizon_rows, round_trip_cost_fraction=round_trip_cost_fraction,
+            cost_stress_multiplier=cost_stress_multiplier)
+        for horizon, horizon_rows in sorted(grouped.items())
+    }
+
+
+def bucket_metrics_by_horizon_and_source(
+        rows: list[dict], *, round_trip_cost_fraction: float,
+        cost_stress_multiplier: float) -> dict[int, dict[str, dict[str, dict]]]:
+    """Per-bucket metrics split by horizon and by bucket source.
+
+    Both source keys (``"learner"`` / ``"fallback"``) are always present
+    under every horizon, so a reader can never mistake a fallback-only
+    result for learner evidence at any horizon.
+    """
+    result: dict[int, dict[str, dict[str, dict]]] = {}
+    for horizon in sorted({row["horizon_seconds"] for row in rows}):
+        horizon_rows = [row for row in rows
+                        if row["horizon_seconds"] == horizon]
+        result[horizon] = bucket_metrics_by_source(
+            horizon_rows, round_trip_cost_fraction=round_trip_cost_fraction,
+            cost_stress_multiplier=cost_stress_multiplier)
+    return result
+
+
+LEARNER_COVERAGE_ZERO_WARNING = (
+    "no_learner_rows: no row carries regime/setup evidence, so the learner "
+    "section of this report is empty; fallback results say nothing about "
+    "any regime/setup the learner tracks")
+
+
+def learner_coverage(rows: list[dict]) -> dict:
+    """How much of ``rows`` the learner actually bucketed.
+
+    ``learner_fraction`` is the share of rows with ``bucket_source ==
+    "learner"``. When it is 0 the report carries an explicit warning:
+    a learner section built on zero rows is vacuous, and only the
+    fallback reading (decision-rule signal, not learner evidence) applies.
+    """
+    total = len(rows)
+    learner_rows = sum(1 for row in rows if row["bucket_source"] == "learner")
+    return {
+        "learner_rows": learner_rows,
+        "total_rows": total,
+        "learner_fraction": (learner_rows / total) if total else 0.0,
+        "warning": LEARNER_COVERAGE_ZERO_WARNING if learner_rows == 0 else None,
+    }
+
+
 def select_buckets(train_metrics: dict[str, dict], *, min_bucket_samples: int) -> list[str]:
-    """Research analogue of the learner's AllowValidated rule, on gross edge.
+    """Research analogue of the learner's AllowValidated rule, on net edge.
 
     A bucket is selected only from its training window, only with at least
-    ``min_bucket_samples`` training rows and a positive HAC 95% lower bound
-    on gross return. A constant training series yields no LCB and fails closed.
+    ``min_bucket_samples`` training rows, a positive mean net return after
+    the flat cost haircut, and a positive HAC 95% lower bound on net
+    return -- mirroring ``NetEdgeLearner::assess`` (``AllowValidated``),
+    which requires mean net > 0 and LCB95 HAC net > 0 on realized net
+    returns. Selecting on gross edge would admit buckets the learner
+    itself would reject once costs are applied. A constant training
+    series yields no LCB and fails closed.
     """
     return [
         bucket for bucket, metrics in sorted(train_metrics.items())
         if metrics["n"] >= min_bucket_samples
-        and metrics["lcb95_hac_gross"] is not None
-        and metrics["lcb95_hac_gross"] > 0
+        and metrics["mean_net_return"] is not None
+        and metrics["mean_net_return"] > 0
+        and metrics["lcb95_hac_net"] is not None
+        and metrics["lcb95_hac_net"] > 0
     ]
+
+
+def select_buckets_by_horizon(train_by_horizon: dict[int, dict[str, dict]],
+                              *, min_bucket_samples: int) -> dict[int, list[str]]:
+    """Per-horizon selection: the same bucket may be selected at one horizon only.
+
+    Returns ``{horizon_seconds: [bucket, ...]}`` with a key for every
+    horizon present in the training metrics. Selection is the net-edge
+    rule of :func:`select_buckets`, applied independently per horizon.
+    """
+    return {
+        horizon: select_buckets(metrics, min_bucket_samples=min_bucket_samples)
+        for horizon, metrics in sorted(train_by_horizon.items())
+    }
 
 
 def run_walk_forward(rows: list[dict], *, folds=FOLD_FRACTIONS,
@@ -407,6 +503,7 @@ def run_walk_forward(rows: list[dict], *, folds=FOLD_FRACTIONS,
                 "reason": "no_shadow_rows",
                 "calibration_status": "uncalibrated_no_closed_cohort",
                 "expected_gross_edge_fraction": None,
+                "learner_coverage": learner_coverage(rows),
                 "folds": [], "pooled_out_of_sample": None,
                 "does_not_prove": list(DOES_NOT_PROVE)}
     timestamps = sorted({row["observed_at_ms"] for row in rows})
@@ -415,6 +512,7 @@ def run_walk_forward(rows: list[dict], *, folds=FOLD_FRACTIONS,
                 "reason": "fewer_than_30_distinct_observation_timestamps",
                 "calibration_status": "uncalibrated_no_closed_cohort",
                 "expected_gross_edge_fraction": None,
+                "learner_coverage": learner_coverage(rows),
                 "distinct_timestamps": len(timestamps),
                 "folds": [], "pooled_out_of_sample": None,
                 "does_not_prove": list(DOES_NOT_PROVE)}
@@ -432,16 +530,30 @@ def run_walk_forward(rows: list[dict], *, folds=FOLD_FRACTIONS,
         train_rows = [row for row in rows if row["observed_at_ms"] <= train_end]
         test_rows = [row for row in rows
                      if train_end < row["observed_at_ms"] <= test_end]
-        train_by_bucket = bucket_metrics(
+        # Metrics and selection are per (horizon, bucket): horizons are
+        # never mixed inside one bucket.
+        train_by_horizon = bucket_metrics_by_horizon(
             train_rows, round_trip_cost_fraction=round_trip_cost_fraction,
             cost_stress_multiplier=cost_stress_multiplier)
-        selected = select_buckets(train_by_bucket,
-                                  min_bucket_samples=min_bucket_samples)
-        selected_test_rows = [row for row in test_rows if row["bucket"] in selected]
+        train_by_horizon_and_source = bucket_metrics_by_horizon_and_source(
+            train_rows, round_trip_cost_fraction=round_trip_cost_fraction,
+            cost_stress_multiplier=cost_stress_multiplier)
+        selected_by_horizon = select_buckets_by_horizon(
+            train_by_horizon, min_bucket_samples=min_bucket_samples)
+        # Flat union, kept for continuity: a bucket selected at any horizon
+        # appears here, but selection itself is per horizon (above).
+        selected = sorted({bucket for buckets in selected_by_horizon.values()
+                           for bucket in buckets})
+        selected_by_source = {
+            source: sorted({bucket for horizon, buckets in selected_by_horizon.items()
+                            for bucket in buckets
+                            if bucket in train_by_horizon_and_source[horizon][source]})
+            for source in ("learner", "fallback")
+        }
+        selected_test_rows = [row for row in test_rows
+                             if row["bucket"] in selected_by_horizon.get(
+                                 row["horizon_seconds"], [])]
         pooled_oos_rows.extend(selected_test_rows)
-        train_by_source = bucket_metrics_by_source(
-            train_rows, round_trip_cost_fraction=round_trip_cost_fraction,
-            cost_stress_multiplier=cost_stress_multiplier)
         # Counterfactual split of the test window: what the rule would have
         # entered vs what it rejected/watched (missed opportunity / false watch).
         entered = [row for row in test_rows
@@ -461,25 +573,33 @@ def run_walk_forward(rows: list[dict], *, folds=FOLD_FRACTIONS,
                 "test": rows_by_bucket_source(test_rows),
             },
             "selected_buckets": selected,
-            "selected_buckets_by_source": {
-                source: [bucket for bucket in selected
-                         if bucket in train_by_source[source]]
-                for source in ("learner", "fallback")
+            "selected_buckets_by_source": selected_by_source,
+            "selected_buckets_by_horizon": selected_by_horizon,
+            "training_metrics_by_horizon": train_by_horizon,
+            "training_metrics_by_horizon_and_source": train_by_horizon_and_source,
+            # Learner buckets only, per horizon: the only section that
+            # speaks to the learner's SetupKey buckets at each horizon.
+            "learner_buckets_by_horizon": {
+                horizon: dict(by_source["learner"])
+                for horizon, by_source in train_by_horizon_and_source.items()
             },
-            "training_metrics_by_bucket": train_by_bucket,
-            "training_metrics_by_bucket_source": train_by_source,
+            "learner_coverage": {
+                "training": learner_coverage(train_rows),
+                "test": learner_coverage(test_rows),
+            },
             "test_metrics_selected_buckets": series_metrics(
                 selected_test_rows,
                 round_trip_cost_fraction=round_trip_cost_fraction,
                 cost_stress_multiplier=cost_stress_multiplier),
-            "test_metrics_selected_by_bucket": bucket_metrics(
+            "test_metrics_selected_by_horizon": bucket_metrics_by_horizon(
                 selected_test_rows,
                 round_trip_cost_fraction=round_trip_cost_fraction,
                 cost_stress_multiplier=cost_stress_multiplier),
-            "test_metrics_selected_by_bucket_source": bucket_metrics_by_source(
-                selected_test_rows,
-                round_trip_cost_fraction=round_trip_cost_fraction,
-                cost_stress_multiplier=cost_stress_multiplier),
+            "test_metrics_selected_by_horizon_and_source": (
+                bucket_metrics_by_horizon_and_source(
+                    selected_test_rows,
+                    round_trip_cost_fraction=round_trip_cost_fraction,
+                    cost_stress_multiplier=cost_stress_multiplier)),
             "test_metrics_all_buckets": series_metrics(
                 test_rows, round_trip_cost_fraction=round_trip_cost_fraction,
                 cost_stress_multiplier=cost_stress_multiplier),
@@ -497,10 +617,10 @@ def run_walk_forward(rows: list[dict], *, folds=FOLD_FRACTIONS,
     pooled = series_metrics(pooled_oos_rows,
                             round_trip_cost_fraction=round_trip_cost_fraction,
                             cost_stress_multiplier=cost_stress_multiplier)
-    pooled_by_bucket = bucket_metrics(
+    pooled_by_horizon = bucket_metrics_by_horizon(
         pooled_oos_rows, round_trip_cost_fraction=round_trip_cost_fraction,
         cost_stress_multiplier=cost_stress_multiplier)
-    pooled_by_bucket_source = bucket_metrics_by_source(
+    pooled_by_horizon_and_source = bucket_metrics_by_horizon_and_source(
         pooled_oos_rows, round_trip_cost_fraction=round_trip_cost_fraction,
         cost_stress_multiplier=cost_stress_multiplier)
     oos_n = pooled["n"]
@@ -510,6 +630,7 @@ def run_walk_forward(rows: list[dict], *, folds=FOLD_FRACTIONS,
                    else f"pooled_out_of_sample_observations_below_{MIN_OOS_OBSERVATIONS}"),
         "calibration_status": "uncalibrated_no_closed_cohort",
         "expected_gross_edge_fraction": None,
+        "learner_coverage": learner_coverage(rows),
         "data_interval_ms": {"start": dataset_start_ms, "end": dataset_end_ms},
         "distinct_timestamps": len(timestamps),
         "min_bucket_samples": min_bucket_samples,
@@ -524,8 +645,8 @@ def run_walk_forward(rows: list[dict], *, folds=FOLD_FRACTIONS,
         "folds": fold_reports,
         "pooled_out_of_sample": {
             "metrics": pooled,
-            "by_bucket": pooled_by_bucket,
-            "by_bucket_source": pooled_by_bucket_source,
+            "by_horizon": pooled_by_horizon,
+            "by_horizon_and_source": pooled_by_horizon_and_source,
             "rows_by_bucket_source": rows_by_bucket_source(pooled_oos_rows),
         },
         "no_trade_baseline": {"trades": 0, "net_pnl_fraction": 0.0},
@@ -608,6 +729,8 @@ def build_report(rows: list[dict], *, min_bucket_samples: int,
         "rows_by_label_source": dict(sorted(sources.items())),
         "rows_by_account": dict(sorted(accounts.items())),
         "rows_by_bucket_source": rows_by_bucket_source(prepared),
+        "learner_coverage": report.get("learner_coverage",
+                                       learner_coverage(prepared)),
         # Calibration cohort (D1) is measurable separately from any other
         # research sample, but it is still counterfactual shadow data: it
         # never sets expected_gross_edge_fraction on its own.

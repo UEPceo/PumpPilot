@@ -25,7 +25,8 @@ carries the learner's `regime`/`setup` bucket when the observation has one.
 That join is what the tool uses for bucketing; when regime/setup is absent it
 falls back to `decision_action` plus a 20-point decision-score band.
 
-From this, a walk-forward gross-edge estimate per bucket **is computable**
+From this, a walk-forward gross- and net-edge estimate per
+`(horizon, bucket)` **is computable**
 without inventing data: chronological folds, training-only bucket selection,
 OOS mean gross return with a Newey-West/Bartlett HAC 95% lower bound (the
 same statistic as the Rust Edge Optimizer, via
@@ -57,30 +58,46 @@ decision-score band (e.g. `action=EnterPaper/score_band=80-99`). The two
 kinds are never mixed in the report:
 
 - Every normalized row carries `bucket_source`: `"learner"` or `"fallback"`.
-- The report top level carries `rows_by_bucket_source` (counts per source).
+- The report top level carries `rows_by_bucket_source` (counts per source)
+  and `learner_coverage` (learner rows, total rows, learner fraction, and
+  an explicit warning when the learner fraction is 0).
 - Each fold carries `rows_by_bucket_source` (training/test counts),
   `selected_buckets_by_source` (the flat `selected_buckets` list split by
-  source), `training_metrics_by_bucket_source`, and
-  `test_metrics_selected_by_bucket_source`.
-- The pooled OOS section carries `by_bucket_source` and
-  `rows_by_bucket_source` next to the flat `by_bucket`.
+  source), `learner_buckets_by_horizon` (learner training metrics per
+  horizon), and `learner_coverage` (training/test coverage with warning
+  when 0).
+- The pooled OOS section carries `by_horizon_and_source` and
+  `rows_by_bucket_source` next to the per-horizon `by_horizon`.
 
 Read the `"learner"` section as the only part that speaks to the learner's
 buckets. A positive `"fallback"` result says the decision rule pointed at
 favourable price paths for rows the learner never bucketed; it says
 nothing about any `regime/setup` the learner tracks, and it must never be
-quoted as learner evidence.
+quoted as learner evidence. **When `learner_coverage.learner_fraction`
+is 0, the learner section is empty by construction** -- the report says so
+in the warning; the only valid reading is the fallback one.
 
 ## Method
 
 - Folds mirror `collector/strategy_research.py`: expanding window,
   timestamp-quantile boundaries `(0.50, 0.65), (0.65, 0.80), (0.80, 1.00)`,
   selection on the training window only, test window strictly after it.
+- A bucket is the pair `(horizon_seconds, bucket)`: metrics and selection
+  are computed per horizon, so 5m / 15m / 60m rows of the same bucket are
+  never averaged together. A bucket can be selected at 60m and rejected
+  at 5m; the fold reports `selected_buckets_by_horizon` and
+  `training_metrics_by_horizon` for that, and the flat `selected_buckets`
+  list is only the union across horizons.
 - A bucket is selected only with >= 30 training samples (the learner's
-  `MIN_SAMPLES`) and a positive HAC 95% lower bound on gross return in
-  training. A constant training series yields no lower bound and fails
-  closed. Invalid rows are rejected, never clipped or imputed; duplicates
-  by `(account_id, observation_id, horizon_seconds)` are dropped.
+  `MIN_SAMPLES`), a positive mean **net** return after the flat cost
+  haircut, and a positive HAC 95% lower bound on **net** return in
+  training -- the research mirror of the learner's `AllowValidated` rule
+  (`NetEdgeLearner::assess`, mean net > 0 and LCB95 HAC net > 0 on
+  realized net returns). Selecting on gross edge would admit buckets the
+  learner itself would reject once costs are applied. A constant training
+  series yields no lower bound and fails closed. Invalid rows are
+  rejected, never clipped or imputed; duplicates by
+  `(account_id, observation_id, horizon_seconds)` are dropped.
 - Report status is `reported` only with >= 500 pooled OOS observations
   (the validation floor in `docs/ADAPTIVE_INDICATOR_INTELLIGENCE.md`);
   otherwise `insufficient_data`. The runner exits 0 on `reported`, 3 on
@@ -155,15 +172,18 @@ edge, or changes a threshold.
 ## Interpreting the report
 
 `artifacts/shadow-walk-forward/shadow-walk-forward.json` contains, per fold:
-selected buckets, training metrics by bucket, OOS metrics for selected
-buckets only (pooled and per bucket), all-bucket OOS metrics for reference,
-and the entered vs not-entered counterfactual means. The pooled OOS section
-is the headline: per-bucket mean gross return, HAC LCB, mean net return
-after the flat cost haircut (unstressed and 1.5x stressed), win rate, and
-profit factor, each with `n`. Every per-bucket section is also split by
-bucket source (`by_bucket_source`): read the `"learner"` side for learner
-buckets and keep `"fallback"` buckets separate — see "Learner vs fallback
-buckets" above.
+selected buckets (flat union and `selected_buckets_by_horizon`), training
+metrics by horizon, OOS metrics for selected buckets only (pooled and per
+horizon), all-bucket OOS metrics for reference, and the entered vs
+not-entered counterfactual means. The pooled OOS section is the headline:
+per-bucket mean gross return, HAC LCB, mean net return after the flat cost
+haircut (unstressed and 1.5x stressed), win rate, and profit factor, each
+with `n`, broken down by horizon (`by_horizon`) and by horizon and bucket
+source (`by_horizon_and_source`). Every per-bucket section is split by
+horizon first: read a bucket's figures at one horizon at a time, and read
+the `"learner"` side for learner buckets -- see "Learner vs fallback
+buckets" above. Check `learner_coverage` first: if the learner fraction
+is 0, there is no learner evidence in the report at all.
 
 Read it as: "buckets whose training edge survived into later, untouched
 time, before costs" -- then check whether the net-after-haircut figures stay
