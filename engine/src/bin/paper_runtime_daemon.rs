@@ -842,6 +842,10 @@ fn parse_pumpswap_round_trip_quote(
         trading_net_return_bps: field_i64("trading_net_return_bps")?,
         buy_network_fee_raw: field_u64_opt("buy_network_fee_raw"),
         sell_network_fee_raw: field_u64_opt("sell_network_fee_raw"),
+        buy_priority_fee_raw: field_u64_opt("buy_priority_fee_raw"),
+        sell_priority_fee_raw: field_u64_opt("sell_priority_fee_raw"),
+        buy_jito_tip_raw: field_u64_opt("buy_jito_tip_raw"),
+        sell_jito_tip_raw: field_u64_opt("sell_jito_tip_raw"),
         costs_complete,
         quote_age_ms: now.saturating_sub(observed_at_ms),
     })
