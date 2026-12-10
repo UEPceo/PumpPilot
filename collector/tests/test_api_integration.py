@@ -1085,6 +1085,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await conn.execute(
                     "DELETE FROM paper_learner_snapshots WHERE account_id=$1", account_id
                 )
+                await conn.execute("DELETE FROM live_execution_controls WHERE account_id=$1", account_id)
                 await conn.execute("DELETE FROM paper_accounts WHERE account_id=$1", account_id)
 
     async def test_strategy_input_exposes_reconciled_account_risk_and_unproven_bootstrap_cohort(self):
