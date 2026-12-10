@@ -50,7 +50,7 @@ from .raw_retention import (
     retention_settings_from_env,
 )
 from .migrate import assert_required_schema
-from .provider_pair import configured_tiebreaker_id
+from .provider_pair import TIEBREAKER_ENDPOINT_LABEL, configured_tiebreaker_id
 from .rpc_rate_limit import (
     wait_for_provider_slot as _wait_for_provider_slot,
     record_provider_rate_limit as _record_provider_rate_limit,
@@ -241,10 +241,10 @@ async def register_tiebreaker_provider(pool: asyncpg.Pool, provider_id: str) -> 
     async with pool.acquire() as conn:
         await conn.execute(
             """INSERT INTO collector_feeds(provider_id, endpoint_label, enabled)
-               VALUES($1,'alchemy-tiebreaker',TRUE)
+               VALUES($1,$2,TRUE)
                ON CONFLICT(provider_id) DO UPDATE SET
                  endpoint_label=EXCLUDED.endpoint_label, enabled=TRUE, updated_at=now()""",
-            provider_id,
+            provider_id, TIEBREAKER_ENDPOINT_LABEL,
         )
 
 

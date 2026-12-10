@@ -2,7 +2,6 @@ import asyncio
 import os
 import unittest
 from datetime import datetime, timezone
-from unittest.mock import patch
 
 import asyncpg
 
@@ -42,6 +41,14 @@ class TiebreakerRegistrationIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 )
 
     async def asyncTearDown(self):
+        # Do not leave enabled rows behind: other integration tests in the
+        # same database derive their own pair from the enabled feeds.
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE collector_feeds SET enabled=FALSE
+                   WHERE provider_id=ANY($1::text[])""",
+                [PROVIDER_A, PROVIDER_B, TIEBREAKER],
+            )
         await self.pool.close()
 
     async def test_tiebreaker_row_does_not_break_the_pair_quorum(self):
@@ -76,16 +83,13 @@ class TiebreakerRegistrationIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unpause_preflight_ignores_the_tiebreaker_row(self):
         await register_tiebreaker_provider(self.pool, TIEBREAKER)
-        env = {
-            "SOLANA_PROVIDER_A_ID": PROVIDER_A,
-            "SOLANA_PROVIDER_B_ID": PROVIDER_B,
-        }
-        with patch.dict("os.environ", env, clear=True):
-            async with self.pool.acquire() as conn:
-                # Three enabled rows exist now (pair + tiebreaker); the
-                # preflight must still see a healthy pair, not fail on the
-                # extra row.
-                self.assertTrue(await _provider_quorum_healthy(conn))
+        async with self.pool.acquire() as conn:
+            # Three enabled rows exist now (pair + tiebreaker); the
+            # preflight must still see a healthy pair, not fail on the
+            # extra row. No provider env vars are set: the preflight
+            # derives the pair from the feed rows, excluding the
+            # tiebreaker by its endpoint label.
+            self.assertTrue(await _provider_quorum_healthy(conn))
 
     async def test_register_tiebreaker_is_idempotent(self):
         await register_tiebreaker_provider(self.pool, TIEBREAKER)

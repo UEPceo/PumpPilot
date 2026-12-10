@@ -5,6 +5,11 @@ import os
 from datetime import datetime, timedelta, timezone
 from typing import Mapping, Sequence
 
+# Feed-row label of the optional tiebreaker provider (Alchemy). Consumers
+# that must see exactly the A/B pair exclude rows carrying this label
+# instead of counting every enabled row.
+TIEBREAKER_ENDPOINT_LABEL = "alchemy-tiebreaker"
+
 
 def configured_provider_ids(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
     env = os.environ if environ is None else environ
