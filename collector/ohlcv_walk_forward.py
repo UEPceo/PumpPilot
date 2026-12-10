@@ -147,6 +147,52 @@ def dataset_digest(rows: list[dict]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def apply_execution_evidence_promotion_gate(report: dict) -> dict:
+    """Separate OHLCV research success from promotion-grade execution evidence.
+
+    The current replay uses indicative candle closes, backward-as-of displayed
+    liquidity and fixed fee/slippage assumptions. It has no size-specific
+    executable quotes, reconciled fills, or complete launch-failure cohort.
+    Those inputs can support research screening but cannot promote a strategy.
+    """
+    if not isinstance(report, dict):
+        raise TypeError("walk_forward_report_must_be_object")
+    research_status = report.get("status", "unknown")
+    report["research_status"] = research_status
+    report["promotion_eligible"] = False
+    report["promotion_gate"] = {
+        "status": "blocked",
+        "eligible": False,
+        "blockers": [
+            "historical_size_specific_execution_quotes_missing",
+            "priority_fee_and_jito_costs_not_reconciled_per_fill",
+            "creator_and_token_2022_transfer_costs_not_reconciled_per_fill",
+            "launch_failures_and_unsellable_tokens_not_in_complete_cohort",
+            "actual_entry_exit_fills_not_reconciled",
+        ],
+        "required_evidence": [
+            "causal_historical_quotes_at_allocator_notional",
+            "complete_network_priority_tip_and_token_transfer_costs",
+            "failed_launches_rugs_and_unsellable_exit_outcomes",
+            "strict_temporal_train_test_split_with_reconciled_round_trips",
+        ],
+    }
+    report["execution_cost_model"] = {
+        "type": "fixed_research_assumptions",
+        "promotion_grade": False,
+        "execution_quotes": False,
+        "per_fill_fee_schedule": False,
+        "per_fill_priority_fee": False,
+        "per_fill_jito_tip": False,
+        "per_fill_token_2022_transfer_fee": False,
+        "per_fill_sell_depth_and_impact": False,
+    }
+    if research_status == "passed":
+        # A passing screening statistic must never look like a promoted tier.
+        report["status"] = "research_only_not_promotable"
+    return report
+
+
 async def run(args) -> int:
     database_url = os.getenv("DATABASE_URL", "").strip()
     if not database_url:
@@ -195,6 +241,7 @@ async def run(args) -> int:
         min_volume_ratio=D(str(args.min_volume_ratio)),
         volume_lookback=args.volume_lookback,
     )
+    report = apply_execution_evidence_promotion_gate(report)
     report.update({
         "service": "pumppilot-closed-ohlcv-walk-forward",
         "mode": "real_closed_geckoterminal_1m_ohlcv_fictitious_usd_paper",
@@ -230,7 +277,7 @@ async def run(args) -> int:
     path = output / "closed-ohlcv-walk-forward.json"
     path.write_text(json.dumps(report, indent=2, sort_keys=True, default=str), encoding="utf-8")
     print(json.dumps(report, indent=2, sort_keys=True, default=str))
-    return 0 if report.get("status") == "passed" else 3
+    return 0 if report.get("research_status") == "passed" else 3
 
 
 def parse_args():
