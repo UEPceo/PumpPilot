@@ -118,6 +118,7 @@ class PumpSwapRoundTripQuote:
     priority_fee_compute_unit_limit: int
     priority_fee_common_samples: int
     priority_fee_latest_common_slot: int | None
+    priority_fee_error: str | None
     jito_tip_policy: str
     execution_ready: bool
 
@@ -551,7 +552,7 @@ def quote_pumpswap_round_trip(
         buy_jito_tip_raw, sell_jito_tip_raw,
         buy_rent_raw, sell_rent_raw,
         costs_complete, all_in_pnl, rent_deposit, rent_deposit, None, cash_required,
-        None, PUMPSWAP_PRIORITY_FEE_CU_LIMIT, 0, None,
+        None, PUMPSWAP_PRIORITY_FEE_CU_LIMIT, 0, None, None,
         PUMPSWAP_JITO_TIP_POLICY, False,
     )
 
