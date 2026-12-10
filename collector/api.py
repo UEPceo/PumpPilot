@@ -2764,6 +2764,11 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
         # on the next page instead of aborting the whole refresh on a
         # changed total (offset pagination could never guarantee that:
         # page and count(*) were two separate queries with no snapshot).
+        # Fetch one row past the page: has_more is true only when such a
+        # row exists. Comparing len(rows) == limit instead would report
+        # has_more on a final page that happens to hold exactly `limit`
+        # rows, sending the client on a wasted empty round trip (and
+        # breaking the keyset pagination contract).
         rows = await conn.fetch(
             """SELECT o.outcome_id,o.position_id,o.regime,o.setup,o.net_return_fraction,o.indicator_features,
                       s.profit_score,s.grade AS profit_grade,
@@ -2773,15 +2778,16 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
                WHERE o.account_id=$1 AND o.outcome_id>$2
                ORDER BY outcome_id
                LIMIT $3""",
-            account_id, after_outcome_id, limit,
+            account_id, after_outcome_id, limit + 1,
         )
-    has_more = len(rows) == limit
+    has_more = len(rows) > limit
+    page = rows[:limit]
     return web.json_response({
         "reconciliation": "passed",
         "source": "postgresql_reconciled_paper_edge_outcomes",
         "limit": limit,
         "has_more": has_more,
-        "next_cursor": rows[-1]["outcome_id"] if rows else None,
+        "next_cursor": page[-1]["outcome_id"] if page else None,
         "outcomes": [{
             "outcome_id": row["outcome_id"],
             "position_id": row["position_id"],
@@ -2793,7 +2799,7 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
             "closed_at_ms": row["closed_at_ms"],
             "indicator_features": (json.loads(row["indicator_features"])
                 if isinstance(row["indicator_features"], str) else row["indicator_features"]),
-        } for row in rows],
+        } for row in page],
     })
 
 
