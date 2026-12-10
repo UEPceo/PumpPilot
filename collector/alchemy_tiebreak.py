@@ -20,7 +20,8 @@ most 20 tiebreaks per minute and a configurable monthly CU budget
 counted in memory per UTC month and logged per call; there is no migration
 in this PR. Caveat: a restart resets the in-memory counter, so the Alchemy
 dashboard remains the authoritative meter (a persistent counter lands in
-PR 4).
+PR 4). PR 3 shares the same budget through ``try_account_cus`` for the
+reconcile witness (20 CU per ``getSlot``).
 """
 from __future__ import annotations
 
@@ -47,6 +48,7 @@ from .rpc_rate_limit import (
 LOG = logging.getLogger("pumppilot.collector")
 
 GET_TRANSACTION_CU = 40
+GET_SLOT_CU = 20
 TIEBREAK_MAX_PER_MINUTE = 20
 TIEBREAK_WINDOW_SECONDS = 60.0
 TIEBREAK_REQUEST_TIMEOUT_SECONDS = 5.0
@@ -93,6 +95,36 @@ def _monthly_cu_budget() -> int:
         return DEFAULT_MONTHLY_CU_BUDGET
 
 
+def monthly_cu_budget() -> int:
+    """Configured monthly CU budget for the tiebreaker (PR 3 shares it)."""
+    return _monthly_cu_budget()
+
+
+def cumulative_monthly_cu() -> int:
+    """CUs charged to the tiebreaker so far this UTC month (0 after rollover)."""
+    global _tiebreak_month, _tiebreak_cumulative_cu
+    month = _current_month()
+    if _tiebreak_month != month:
+        _tiebreak_month = month
+        _tiebreak_cumulative_cu = 0
+    return _tiebreak_cumulative_cu
+
+
+def try_account_cus(cost: int) -> bool:
+    """Charge ``cost`` CUs to the shared monthly budget; False when it would exceed.
+
+    Shared by the decode tiebreak (40 CU per getTransaction) and the
+    reconcile witness (20 CU per getSlot). The charge happens before the
+    call, so a failed call still counts: the budget caps attempted usage,
+    not only successful calls.
+    """
+    global _tiebreak_cumulative_cu
+    if cumulative_monthly_cu() + cost > monthly_cu_budget():
+        return False
+    _tiebreak_cumulative_cu += cost
+    return True
+
+
 def _current_month() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m")
 
@@ -122,15 +154,6 @@ def _decision_key(transaction: dict, registry: dict) -> tuple | None:
         failed,
         json.dumps(events, sort_keys=True, separators=(",", ":")),
     )
-
-
-def _monthly_budget_reached() -> bool:
-    global _tiebreak_month, _tiebreak_cumulative_cu
-    month = _current_month()
-    if _tiebreak_month != month:
-        _tiebreak_month = month
-        _tiebreak_cumulative_cu = 0
-    return _tiebreak_cumulative_cu + GET_TRANSACTION_CU > _monthly_cu_budget()
 
 
 async def _fetch_tiebreaker_transaction(
@@ -201,7 +224,6 @@ async def resolve_decode_dispute(
     reached, Alchemy silent, slot mismatch, or no A/B view matching
     Alchemy. ``None`` means the caller keeps its current flow untouched.
     """
-    global _tiebreak_cumulative_cu
     tiebreaker = configured_tiebreaker_id()
     if tiebreaker is None or not provider_transactions:
         return None
@@ -215,7 +237,7 @@ async def resolve_decode_dispute(
             signature[:10], _tiebreak_cumulative_cu,
         )
         return None
-    if _monthly_budget_reached():
+    if not try_account_cus(GET_TRANSACTION_CU):
         LOG.info(
             "alchemy_tiebreak_skipped signature=%s reason=monthly_budget cumulative_cu=%s",
             signature[:10], _tiebreak_cumulative_cu,
@@ -223,7 +245,6 @@ async def resolve_decode_dispute(
         return None
 
     _tiebreak_call_times.append(now)
-    _tiebreak_cumulative_cu += GET_TRANSACTION_CU
 
     alchemy_tx = await _fetch_tiebreaker_transaction(session, http_url, signature)
     if alchemy_tx is None:

@@ -13,6 +13,14 @@ lets the witness be blocked too, but only when the witness's own unresolved
 alerts are all ``provider_slot_regression`` — a manual hold still refuses.
 The full continuity proof still applies to both providers, and the operator
 runs the command once per provider to clear both latches.
+
+Optional third reading: ``--witness-provider alchemy`` samples a third
+``getSlot`` (confirmed) from the configured tiebreaker C alongside the pair,
+at the same 30 s cadence. The witness is an extra column of proof, never a
+substitute for the peer: it must advance monotonically, stay within the slot
+gap of both providers, and sit past the watermark, or the run fails closed.
+Its slots land in the same SHA-256 evidence. Without the flag nothing
+changes; without C configured the flag refuses before the window opens.
 """
 from __future__ import annotations
 
@@ -26,6 +34,10 @@ from urllib.parse import urlsplit
 
 import aiohttp
 import asyncpg
+
+from .alchemy_tiebreak import GET_SLOT_CU, cumulative_monthly_cu, try_account_cus
+from .provider_pair import configured_tiebreaker_id
+from .rpc_rate_limit import BACKGROUND_PRIORITY, record_rpc_rate_limit, wait_for_rpc_url
 
 
 def validate_reconciliation(
@@ -131,21 +143,194 @@ def validate_slot_continuity(
     return samples[-1]
 
 
-async def collect_slot_samples(sample_slot, *, sample_count: int, interval_seconds: int, sleep) -> list[tuple[int, int]]:
-    """Sample both providers across the window. A failed read aborts the proof."""
+async def collect_slot_samples(sample_slot, *, sample_count: int, interval_seconds: int, sleep) -> list[tuple[int, ...]]:
+    """Sample the providers across the window. A failed read aborts the proof.
+
+    Each sample is a tuple of one slot per sampled provider (target and
+    peer, plus the witness when one is configured). Every element must be
+    an integer slot; anything else aborts the proof.
+    """
     if sample_count < 5 or interval_seconds < 30:
         raise ValueError("slot_continuity_window_too_short")
     samples = []
     for index in range(sample_count):
         if index:
             await sleep(interval_seconds)
-        target_slot, peer_slot = await sample_slot()
-        if isinstance(target_slot, bool) or isinstance(peer_slot, bool):
+        sample = await sample_slot()
+        if not isinstance(sample, tuple):
             raise ValueError("slot_continuity_slot_invalid")
-        if not isinstance(target_slot, int) or not isinstance(peer_slot, int):
-            raise ValueError("slot_continuity_slot_invalid")
-        samples.append((target_slot, peer_slot))
+        for slot in sample:
+            if isinstance(slot, bool) or not isinstance(slot, int):
+                raise ValueError("slot_continuity_slot_invalid")
+        samples.append(tuple(sample))
     return samples
+
+
+def build_evidence_reference(evidence: dict) -> tuple[str, str]:
+    """Return (sha256 hex, ``sha256:<hash>;<json>``) for one evidence dict.
+
+    The reference must stay within 1024 characters; anything longer fails
+    closed instead of silently truncating the audit trail.
+    """
+    evidence_json = json.dumps(evidence, sort_keys=True, separators=(",", ":"), default=str)
+    evidence_hash = hashlib.sha256(evidence_json.encode("utf-8")).hexdigest()
+    evidence_reference = f"sha256:{evidence_hash};{evidence_json}"
+    if len(evidence_reference) > 1024:
+        raise ValueError("integrity_evidence_reference_too_long")
+    return evidence_hash, evidence_reference
+
+
+class WitnessRpcUnavailableError(RuntimeError):
+    """A witness read failed; the run fails closed with this message as reason."""
+
+
+def validate_witness_continuity(
+    witness_slots: list[int],
+    *,
+    target_slots: list[int],
+    peer_slots: list[int],
+    max_slot_gap: int,
+    minimum_samples: int,
+    watermark_slot: int,
+) -> tuple[int, int]:
+    """Return the first and last witness slots after a monotonic window.
+
+    The witness is an extra column of proof, judged exactly like the pair:
+    one sample is never evidence. A backwards step, a gap against either
+    provider, a stuck feed, or a slot that has not yet passed the regression
+    watermark fails closed.
+    """
+    if isinstance(minimum_samples, bool) or not isinstance(minimum_samples, int) or minimum_samples < 5:
+        raise ValueError("witness_slot_continuity_window_too_short")
+    if len(witness_slots) < minimum_samples:
+        raise ValueError("witness_slot_continuity_window_incomplete")
+    if len(target_slots) != len(witness_slots) or len(peer_slots) != len(witness_slots):
+        raise ValueError("witness_slot_invalid")
+    if isinstance(max_slot_gap, bool) or not isinstance(max_slot_gap, int) or max_slot_gap < 0:
+        raise ValueError("slot_continuity_gap_invalid")
+    if isinstance(watermark_slot, bool) or not isinstance(watermark_slot, int) or watermark_slot < 0:
+        raise ValueError("slot_continuity_watermark_invalid")
+    previous_witness = None
+    for witness_slot, target_slot, peer_slot in zip(witness_slots, target_slots, peer_slots):
+        if (
+            isinstance(witness_slot, bool) or not isinstance(witness_slot, int)
+            or isinstance(target_slot, bool) or not isinstance(target_slot, int)
+            or isinstance(peer_slot, bool) or not isinstance(peer_slot, int)
+        ):
+            raise ValueError("witness_slot_invalid")
+        if witness_slot < watermark_slot:
+            raise ValueError("witness_slot_below_regression_watermark")
+        if abs(witness_slot - target_slot) > max_slot_gap or abs(witness_slot - peer_slot) > max_slot_gap:
+            raise ValueError("witness_slot_gap_exceeded")
+        if previous_witness is not None and witness_slot < previous_witness:
+            raise ValueError("witness_slot_regressed_during_observation")
+        previous_witness = witness_slot
+    if witness_slots[-1] <= witness_slots[0]:
+        raise ValueError("witness_slot_continuity_did_not_advance")
+    return witness_slots[0], witness_slots[-1]
+
+
+def witness_evidence_fields(
+    witness_id: str, witness_host: str, witness_slots: list[int],
+    *, target_slots: list[int], peer_slots: list[int],
+) -> dict:
+    """Pure evidence fields for the witness column of one reconcile run."""
+    max_gap = max(
+        max(abs(witness_slot - target_slot), abs(witness_slot - peer_slot))
+        for witness_slot, target_slot, peer_slot in zip(witness_slots, target_slots, peer_slots)
+    )
+    return {
+        "witness_provider_id": witness_id,
+        "witness_rpc_host": witness_host,
+        "witness_confirmed_slot_first": witness_slots[0],
+        "witness_confirmed_slot_last": witness_slots[-1],
+        "witness_max_slot_gap": max_gap,
+    }
+
+
+def resolve_witness_provider(
+    witness_provider_id: str | None, *, target_host: str, peer_host: str, environ=None,
+) -> tuple[str, str, str] | None:
+    """Return (provider_id, http_url, host) for the requested witness, or None without a flag.
+
+    Fail-closed: the flag names the configured tiebreaker C and nothing
+    else; C must be configured, and its host must differ from both pair
+    hosts. Without the flag the run never touches C.
+    """
+    if not witness_provider_id:
+        return None
+    tiebreaker = configured_tiebreaker_id(environ)
+    if tiebreaker is None:
+        raise ValueError("witness_provider_not_configured")
+    provider_id, http_url = tiebreaker
+    if provider_id != witness_provider_id:
+        raise ValueError("witness_provider_must_be_tiebreaker")
+    try:
+        host = endpoint_host(http_url)
+    except ValueError as exc:
+        raise ValueError("witness_rpc_host_invalid") from exc
+    if host == target_host.lower() or host == peer_host.lower():
+        raise ValueError("witness_rpc_host_must_be_independent")
+    return provider_id, http_url, host
+
+
+async def witness_confirmed_slot(session: aiohttp.ClientSession, url: str) -> int:
+    """Read getSlot confirmed from the witness, charging 20 CU. Fail-closed.
+
+    The CU charge happens before the call, like the decode tiebreak: the
+    budget caps attempted usage, not only successful calls. A 429 records
+    the limiter cooldown; any other failure raises
+    ``WitnessRpcUnavailableError`` so the run aborts instead of reconciling
+    without the witness it was asked for.
+    """
+    if not try_account_cus(GET_SLOT_CU):
+        raise WitnessRpcUnavailableError("witness_monthly_cu_budget_exceeded")
+    try:
+        await wait_for_rpc_url(url, priority=BACKGROUND_PRIORITY)
+        async with session.post(
+            url,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getSlot",
+                "params": [{"commitment": "confirmed"}],
+            },
+        ) as response:
+            if response.status == 429:
+                record_rpc_rate_limit(url, response.headers.get("Retry-After"))
+                raise WitnessRpcUnavailableError("witness_rpc_unavailable")
+            if response.status in (401, 403):
+                raise WitnessRpcUnavailableError("witness_rpc_unavailable")
+            if response.status != 200:
+                raise WitnessRpcUnavailableError("witness_rpc_unavailable")
+            payload = await response.json(content_type=None)
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        raise WitnessRpcUnavailableError("witness_rpc_unavailable") from exc
+    if not isinstance(payload, dict) or payload.get("error"):
+        raise WitnessRpcUnavailableError("witness_rpc_unavailable")
+    result = payload.get("result")
+    if isinstance(result, bool) or not isinstance(result, int) or result < 0:
+        raise WitnessRpcUnavailableError("witness_rpc_unavailable")
+    return int(result)
+
+
+def build_slot_sampler(session, target_endpoint, peer_endpoint, witness_endpoint=None):
+    """Return a sample_slot() gathering target+peer, plus the witness when set.
+
+    The returned tuple has one slot per sampled provider, in the order
+    (target, peer, witness). Without a witness it is exactly the pair
+    ``(target, peer)`` the window has always sampled.
+    """
+    async def sample_slot():
+        reads = [
+            confirmed_slot(session, target_endpoint),
+            confirmed_slot(session, peer_endpoint),
+        ]
+        if witness_endpoint is not None:
+            reads.append(witness_confirmed_slot(session, witness_endpoint))
+        return tuple(await asyncio.gather(*reads))
+
+    return sample_slot
 
 
 def parse_args() -> argparse.Namespace:
@@ -162,6 +347,14 @@ def parse_args() -> argparse.Namespace:
         help="Allow the witness provider to be integrity-blocked too, only when "
         "its unresolved alerts are all provider_slot_regression. Run once per "
         "provider to clear both latches; the continuity proof still applies.",
+    )
+    parser.add_argument(
+        "--witness-provider", default=None,
+        help="Optional third provider (the configured tiebreaker C, e.g. "
+        "alchemy) sampled alongside the pair as an extra column of proof. "
+        "The witness must advance monotonically and stay within the slot "
+        "gap of both providers or the run fails closed; it never replaces "
+        "the peer. Without C configured the flag refuses before the window.",
     )
     return parser.parse_args()
 
@@ -292,6 +485,17 @@ async def main() -> None:
         raise SystemExit("target_provider_not_in_configured_independent_pair")
     peer = next(p for p in providers if p["provider_id"] != args.provider_id)
 
+    # Resolve the witness before the observation window: without C
+    # configured the flag refuses here, never mid-window.
+    try:
+        witness = resolve_witness_provider(
+            args.witness_provider, target_host=target["host"], peer_host=peer["host"],
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    witness_first = witness_last = None
+    witness_slots: list[int] = []
+
     pool = await asyncpg.create_pool(database_url, min_size=1, max_size=2, command_timeout=20)
     try:
         async with pool.acquire() as conn:
@@ -314,16 +518,22 @@ async def main() -> None:
 
         timeout = aiohttp.ClientTimeout(total=10)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async def sample_slot():
-                return await asyncio.gather(
-                    confirmed_slot(session, target["endpoint"]),
-                    confirmed_slot(session, peer["endpoint"]),
-                )
-
-            samples = await collect_slot_samples(
-                sample_slot, sample_count=sample_count,
-                interval_seconds=sample_interval, sleep=asyncio.sleep,
+            sample_slot = build_slot_sampler(
+                session, target["endpoint"], peer["endpoint"],
+                witness[1] if witness is not None else None,
             )
+
+            try:
+                samples = await collect_slot_samples(
+                    sample_slot, sample_count=sample_count,
+                    interval_seconds=sample_interval, sleep=asyncio.sleep,
+                )
+            except WitnessRpcUnavailableError as exc:
+                raise SystemExit(str(exc)) from exc
+
+        pair_samples = [(sample[0], sample[1]) for sample in samples]
+        if witness is not None:
+            witness_slots = [sample[2] for sample in samples]
 
         async with pool.acquire() as conn:
             try:
@@ -343,9 +553,18 @@ async def main() -> None:
                 validate_unresolved_alert_types([row["alert_type"] for row in alerts])
                 watermark = regression_watermark([int(row["expected_min_slot"]) for row in alerts])
                 target_slot, peer_slot = validate_slot_continuity(
-                    samples, max_slot_gap=args.max_slot_gap,
+                    pair_samples, max_slot_gap=args.max_slot_gap,
                     minimum_samples=sample_count, watermark_slot=watermark,
                 )
+                if witness is not None:
+                    witness_first, witness_last = validate_witness_continuity(
+                        witness_slots,
+                        target_slots=[sample[0] for sample in pair_samples],
+                        peer_slots=[sample[1] for sample in pair_samples],
+                        max_slot_gap=args.max_slot_gap,
+                        minimum_samples=sample_count,
+                        watermark_slot=watermark,
+                    )
             except ValueError as exc:
                 raise SystemExit(str(exc)) from exc
 
@@ -407,17 +626,22 @@ async def main() -> None:
                 "observation_minutes": args.observation_minutes,
                 "regression_watermark_slot": watermark,
                 "verified_slot": verified_slot,
-                "max_slot_gap": max(abs(left - right) for left, right in samples),
+                "max_slot_gap": max(abs(left - right) for left, right in pair_samples),
                 "commitment": "confirmed",
                 "allow_blocked_peer": args.allow_blocked_peer,
                 "independent_provider_blocked_at_reconciliation": bool(peer_blocked),
                 "verified_at": now.isoformat(),
             }
-            evidence_json = json.dumps(evidence, sort_keys=True, separators=(",", ":"), default=str)
-            evidence_hash = hashlib.sha256(evidence_json.encode("utf-8")).hexdigest()
-            evidence_reference = f"sha256:{evidence_hash};{evidence_json}"
-            if len(evidence_reference) > 1024:
-                raise SystemExit("integrity_evidence_reference_too_long")
+            if witness is not None:
+                evidence.update(witness_evidence_fields(
+                    witness[0], witness[2], witness_slots,
+                    target_slots=[sample[0] for sample in pair_samples],
+                    peer_slots=[sample[1] for sample in pair_samples],
+                ))
+            try:
+                evidence_hash, evidence_reference = build_evidence_reference(evidence)
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
 
             async with conn.transaction():
                 locked = await conn.fetchrow(
@@ -511,6 +735,10 @@ async def main() -> None:
             "verified_slot": verified_slot,
             "commitment": "confirmed",
             "allow_blocked_peer": args.allow_blocked_peer,
+            "witness_provider_id": witness[0] if witness is not None else None,
+            "witness_confirmed_slot_last": witness_last,
+            "witness_cu_spent": len(witness_slots) * GET_SLOT_CU if witness is not None else 0,
+            "witness_cumulative_monthly_cu": cumulative_monthly_cu(),
             "evidence_sha256": evidence_hash,
             "signing_enabled": False,
             "auto_unblocked": False,
