@@ -105,6 +105,11 @@ pub struct PaperPosition {
     pub research_mode: bool,
     pub exit_review_required: bool,
     pub requested_reduction_bps: u16,
+    /// Learner bucket (`regime` + `setup`) in force at entry, persisted with
+    /// the position. `None` for positions opened before this field existed
+    /// (or by a path that never evaluated a setup key); supervision of those
+    /// positions falls back to the explicit pooled regime bucket.
+    pub entry_bucket: Option<SetupKey>,
 }
 
 pub const ENTRY_FREEZE_STALE: &str = "stale_or_missing_inputs";
@@ -134,6 +139,10 @@ pub struct RecoveredPaperPosition {
     pub remaining_token_quantity: f64, pub remaining_cost_basis_sol: f64,
     pub realized_net_pnl_sol: f64, pub closed: bool, pub research_mode: bool,
     pub exit_review_required: bool, pub requested_reduction_bps: u16,
+    /// Entry learner bucket restored from the snapshot. Both `None` for
+    /// positions opened before the bucket was persisted (explicit pooled
+    /// fallback); exactly one set is rejected by the snapshot parser.
+    pub entry_regime: Option<u8>, pub entry_setup: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -311,11 +320,17 @@ impl PaperBook {
         request: PaperOpenRequest,
         evidence_json: &str,
         engine_version: &str,
+        key: SetupKey,
     ) -> Result<PaperFill, String> {
         let mut candidate = self.clone();
         let fill = candidate.open(request.clone())?;
         let position = candidate.position(&fill.position_id)
             .cloned().ok_or("paper_position_missing")?;
+        let mut position = position;
+        // Persist the entry bucket with the position so later supervision and
+        // restart recovery consult the exact bucket, not the pooled regime.
+        position.entry_bucket = Some(key);
+        candidate.positions.insert(position.position_id.clone(), position.clone());
         client.record_entry(
             account_id, &request, &fill, &position, evidence_json, engine_version,
         ).map_err(|error| error.to_string())?;
@@ -362,7 +377,11 @@ impl PaperBook {
         mut request: PaperOpenRequest,
     ) -> Result<PaperFill, &'static str> {
         request.decision = runtime.evaluate_entry(input, key);
-        self.open(request)
+        let fill = self.open(request)?;
+        if let Some(position) = self.positions.get_mut(&fill.position_id) {
+            position.entry_bucket = Some(key);
+        }
+        Ok(fill)
     }
 
     /// Import a fully reconciled local-validator BUY→SELL round trip into the
@@ -567,6 +586,7 @@ impl PaperBook {
                 research_mode: decision.research_mode,
                 exit_review_required: false,
                 requested_reduction_bps: 0,
+                entry_bucket: Some(key),
             };
             client.record_entry(account_id, &entry_request, &entry_fill, &open_position, &evidence, engine_version)
                 .map_err(|error| error.to_string())?;
@@ -609,6 +629,7 @@ impl PaperBook {
             research_mode,
             exit_review_required: false,
             requested_reduction_bps: 0,
+            entry_bucket: Some(key),
         };
         client.record_exit(account_id, &exit_request, &exit_fill, &closed_position)
             .map_err(|error| error.to_string())?;
@@ -752,7 +773,7 @@ impl PaperBook {
         if !matches!(request.decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch) {
             return Err("adaptive_strategy_did_not_authorize_entry_observation_persisted".into());
         }
-        self.open_persisted(client, account_id, request, &enriched_evidence, engine_version)
+        self.open_persisted(client, account_id, request, &enriched_evidence, engine_version, key)
     }
 
     pub fn risk_state(&self) -> &PaperRiskState { &self.risk_state }
@@ -871,6 +892,7 @@ impl PaperBook {
                     && local.research_mode == other.research_mode
                     && local.exit_review_required == other.exit_review_required
                     && local.requested_reduction_bps == other.requested_reduction_bps
+                    && local.entry_bucket == other.entry_bucket
                     && close(local.remaining_token_quantity, other.remaining_token_quantity)
                     && close(local.remaining_cost_basis_sol, other.remaining_cost_basis_sol)
                     && close(local.realized_net_pnl_sol, other.realized_net_pnl_sol)
@@ -913,6 +935,11 @@ impl PaperBook {
                 return Err("invalid_recovered_position");
             }
             let id = item.position_id.clone();
+            let entry_bucket = match (item.entry_regime, item.entry_setup) {
+                (Some(regime), Some(setup)) => Some(SetupKey { regime, setup }),
+                (None, None) => None,
+                _ => return Err("invalid_recovered_entry_bucket"),
+            };
             let position = PaperPosition {
                 position_id: id.clone(), mint: item.mint,
                 remaining_token_quantity: item.remaining_token_quantity,
@@ -920,6 +947,7 @@ impl PaperBook {
                 realized_net_pnl_sol: item.realized_net_pnl_sol, closed: item.closed,
                 research_mode: item.research_mode, exit_review_required: item.exit_review_required,
                 requested_reduction_bps: item.requested_reduction_bps,
+                entry_bucket,
             };
             if book.positions.insert(id, position).is_some() {
                 return Err("duplicate_recovered_position");
@@ -1096,6 +1124,9 @@ impl PaperBook {
             remaining_cost_basis_sol: filled_size + fee, realized_net_pnl_sol: 0.0,
             closed: false, research_mode: request.decision.research_mode,
             exit_review_required: false, requested_reduction_bps: 0,
+            // The raw open path never evaluates a setup key; the adaptive
+            // entry paths stamp the bucket on the position after opening.
+            entry_bucket: None,
         });
         self.open_requests.insert(request.idempotency_key.clone(), (request, fill.clone()));
         Ok(fill)
@@ -1545,6 +1576,62 @@ mod tests {
         assert!(run_realistic_quote_paper_outcome_smoke());
     }
 
+    /// D7: the entry bucket travels with the position. An adaptive open with
+    /// `SetupKey{regime:1, setup:3}` stamps the bucket on the book position,
+    /// a recovery snapshot carrying the same bucket restores it, and a legacy
+    /// snapshot without a bucket restores `None` (explicit pooled fallback).
+    #[test]
+    fn adaptive_open_persists_entry_bucket_and_recovery_restores_it() {
+        let quote = realistic_negative_round_trip_quote();
+        let gross = 0.08;
+        let buffer = 0.01;
+        let cost = assess_jupiter_round_trip_quote_model(&quote, Some(gross), Some(buffer), false)
+            .ok().and_then(|model| model.round_trip_cost_fraction)
+            .expect("realistic round-trip cost");
+        let input = realistic_strategy_input(cost, gross, buffer)
+            .expect("realistic strategy input");
+        let runtime = AdaptiveNetEdgeRuntime::default();
+        let key = SetupKey { regime: 1, setup: 3 };
+        let mut book = PaperBook::default();
+        let request = PaperOpenRequest {
+            idempotency_key: "bucket-paper-entry".into(),
+            mint: "lab-bucket-mint".into(),
+            decision: StrategyDecision {
+                action: EntryAction::Watch, score: 0, estimated_position_sol: 0.0,
+                pattern: crate::market::Pattern::InsufficientData, reasons: vec![],
+                stages_passed: 0, stages_total: 7, research_mode: false, calibration_mode: false,
+            },
+            entry_quote_price: 11.0,
+            quote_age_ms: quote.age_ms,
+            quote_fresh: true,
+            fill_fraction: 1.0,
+            fee_fraction: 0.001,
+            slippage_fraction: 0.005,
+        };
+        let fill = book.open_adaptive(&runtime, &input, key, request)
+            .expect("adaptive open stamps the entry bucket");
+        assert_eq!(book.position(&fill.position_id).unwrap().entry_bucket, Some(key));
+        let recovered = |entry_regime: Option<u8>, entry_setup: Option<u16>| {
+            PaperRecoverySnapshot {
+                account_mode: "validated".into(), paused: false, entries_frozen: false,
+                entry_freeze_cause: String::new(),
+                positions: vec![RecoveredPaperPosition {
+                    position_id: fill.position_id.clone(), mint: "lab-bucket-mint".into(),
+                    remaining_token_quantity: fill.token_quantity,
+                    remaining_cost_basis_sol: fill.filled_size_sol + fill.fee_sol,
+                    realized_net_pnl_sol: 0.0, closed: false, research_mode: false,
+                    exit_review_required: false, requested_reduction_bps: 0,
+                    entry_regime, entry_setup,
+                }],
+                seen_idempotency_keys: vec![],
+            }
+        };
+        let restored = PaperBook::from_recovery(recovered(Some(1), Some(3))).unwrap();
+        assert_eq!(restored.position(&fill.position_id).unwrap().entry_bucket, Some(key));
+        let legacy = PaperBook::from_recovery(recovered(None, None)).unwrap();
+        assert_eq!(legacy.position(&fill.position_id).unwrap().entry_bucket, None);
+    }
+
     #[test]
     fn p0_buy_commit_failpoint_is_localnet_origin_only() {
         use crate::paper_execution_evidence::SimulationOrigin;
@@ -1576,6 +1663,7 @@ mod tests {
                 remaining_token_quantity: 2.0, remaining_cost_basis_sol: 0.2,
                 realized_net_pnl_sol: -0.01, closed: false, research_mode: false,
                 exit_review_required: true, requested_reduction_bps: 2500,
+                entry_regime: None, entry_setup: None,
             }],
             seen_idempotency_keys: vec!["old-entry".into(), "old-exit".into()],
         };
@@ -1661,6 +1749,7 @@ mod tests {
                 position_id: "x".into(), mint: "mint".into(), remaining_token_quantity: f64::NAN,
                 remaining_cost_basis_sol: 0.1, realized_net_pnl_sol: 0.0, closed: false,
                 research_mode: false, exit_review_required: false, requested_reduction_bps: 0,
+                entry_regime: None, entry_setup: None,
             }], seen_idempotency_keys: vec![] };
         assert_eq!(PaperBook::from_recovery(snapshot).err(), Some("invalid_recovered_position"));
     }
@@ -1672,6 +1761,7 @@ mod tests {
                 remaining_token_quantity: 1.0, remaining_cost_basis_sol: 0.1,
                 realized_net_pnl_sol: -0.02, closed: false, research_mode: false,
                 exit_review_required: true, requested_reduction_bps: 1500,
+                entry_regime: None, entry_setup: None,
             }],
             seen_idempotency_keys: vec!["entry-1".into(), "exit-1".into()],
         };
@@ -1688,6 +1778,7 @@ mod tests {
                 remaining_token_quantity: 1.0, remaining_cost_basis_sol: 0.1,
                 realized_net_pnl_sol: 0.0, closed: false, research_mode: false,
                 exit_review_required: false, requested_reduction_bps: 0,
+                entry_regime: None, entry_setup: None,
             }],
             seen_idempotency_keys: vec!["entry-1".into()],
         };
@@ -1699,6 +1790,7 @@ mod tests {
                 remaining_token_quantity: 0.5, remaining_cost_basis_sol: 0.05,
                 realized_net_pnl_sol: 0.0, closed: false, research_mode: false,
                 exit_review_required: false, requested_reduction_bps: 0,
+                entry_regime: None, entry_setup: None,
             }],
             seen_idempotency_keys: vec!["entry-1".into()],
         };

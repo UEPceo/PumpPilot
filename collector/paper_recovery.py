@@ -94,6 +94,10 @@ def _recover_position(position: Any, fills: list[Any]) -> dict[str, Any]:
         "realized_net_pnl_sol": str(realized_pnl),
         "requested_reduction_bps": int(position["requested_reduction_bps"]),
         "exit_review_required": bool(position["exit_review_required"]),
+        # Entry learner bucket; None for positions opened before migration 069
+        # (supervision falls back to the pooled regime bucket).
+        "entry_regime": position["entry_regime"],
+        "entry_setup": position["entry_setup"],
         "version": int(position["version"]),
         "opened_at": position["opened_at"].isoformat(),
         "closed_at": position["closed_at"].isoformat() if position["closed_at"] else None,
@@ -130,6 +134,7 @@ async def recover_account_snapshot(pool, account_id: UUID) -> dict[str, Any]:
                 """SELECT position_id,mint,position_mode,status,remaining_token_quantity,
                           remaining_cost_basis_sol,realized_net_pnl_sol,
                           requested_reduction_bps,exit_review_required,version,
+                          entry_regime,entry_setup,
                           opened_at,closed_at
                    FROM paper_positions WHERE account_id=$1
                    ORDER BY opened_at,position_id""",

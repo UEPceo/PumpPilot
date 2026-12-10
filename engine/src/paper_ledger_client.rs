@@ -656,11 +656,19 @@ impl PaperLedgerClient {
 }
 
 fn position_json(position: &PaperPosition) -> Result<String, PaperLedgerClientError> {
+    // The entry bucket travels with the position so the server can persist
+    // it alongside the ledger row; `null` keeps legacy positions (opened
+    // before the bucket existed) on the explicit pooled fallback.
+    let (entry_regime, entry_setup) = match position.entry_bucket {
+        Some(key) => (key.regime.to_string(), key.setup.to_string()),
+        None => ("null".to_string(), "null".to_string()),
+    };
     Ok(format!(
-        "{{\"position_id\":\"{}\",\"remaining_token_quantity\":{},\"remaining_cost_basis_sol\":{},\"realized_net_pnl_sol\":{},\"closed\":{},\"requested_reduction_bps\":{},\"exit_review_required\":{}}}",
+        "{{\"position_id\":\"{}\",\"remaining_token_quantity\":{},\"remaining_cost_basis_sol\":{},\"realized_net_pnl_sol\":{},\"closed\":{},\"requested_reduction_bps\":{},\"exit_review_required\":{},\"entry_regime\":{},\"entry_setup\":{}}}",
         escape_json(&position.position_id), number(position.remaining_token_quantity)?,
         number(position.remaining_cost_basis_sol)?, number(position.realized_net_pnl_sol)?,
-        position.closed, position.requested_reduction_bps, position.exit_review_required
+        position.closed, position.requested_reduction_bps, position.exit_review_required,
+        entry_regime, entry_setup
     ))
 }
 
@@ -960,10 +968,15 @@ mod tests {
         let mut book = crate::paper_execution::PaperBook::default();
         let request = valid_open_request();
         let result = book.open_persisted(
-            &client, "account-uuid", request, "{}", "unit-test-engine"
+            &client, "account-uuid", request, "{}", "unit-test-engine",
+            crate::edge_optimizer::SetupKey { regime: 1, setup: 3 },
         );
         assert!(result.is_ok());
         assert_eq!(book.positions().len(), 1);
+        assert_eq!(
+            book.positions()[0].entry_bucket,
+            Some(crate::edge_optimizer::SetupKey { regime: 1, setup: 3 }),
+        );
         server.join().unwrap();
     }
 
@@ -977,7 +990,8 @@ mod tests {
         ).unwrap();
         let mut book = crate::paper_execution::PaperBook::default();
         let result = book.open_persisted(
-            &client, "account-uuid", valid_open_request(), "{}", "unit-test-engine"
+            &client, "account-uuid", valid_open_request(), "{}", "unit-test-engine",
+            crate::edge_optimizer::SetupKey { regime: 1, setup: 3 },
         );
         assert!(result.is_err());
         assert!(book.positions().is_empty());

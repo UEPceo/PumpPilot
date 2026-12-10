@@ -113,6 +113,27 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 0,
             )
 
+    async def test_entry_persists_entry_bucket_and_snapshot_recovers_it(self):
+        payload = self.entry_payload("entry-bucket-persisted")
+        await self.persist_entry(payload)
+        recovered = await recover_account_snapshot(self.pool, self.account_id)
+        self.assertEqual(len(recovered["positions"]), 1)
+        position = recovered["positions"][0]
+        self.assertEqual(position["entry_regime"], 2)
+        self.assertEqual(position["entry_setup"], 17)
+
+    async def test_entry_rejects_position_bucket_mismatching_evidence(self):
+        payload = self.entry_payload("entry-bucket-mismatch")
+        payload["position"]["entry_regime"] = 1
+        payload["position"]["entry_setup"] = 17
+        with self.assertRaisesRegex(ValueError, "position_entry_bucket_mismatch"):
+            await self.persist_entry(payload)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(
+                await conn.fetchval("SELECT COUNT(*) FROM paper_positions WHERE account_id=$1", self.account_id),
+                0,
+            )
+
     async def test_concurrent_distinct_entries_cannot_exceed_open_position_limit(self):
         async with self.pool.acquire() as conn:
             await conn.execute(

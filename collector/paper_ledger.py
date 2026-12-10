@@ -212,6 +212,15 @@ async def record_entry(
             or not isinstance(setup, int) or isinstance(setup, bool)
             or not 0 <= setup <= 65535):
         raise ValueError("adaptive_edge_metadata_invalid")
+    # The engine also carries the bucket on the position payload; when it is
+    # present it must agree with the evidence cohort key, otherwise the
+    # persisted row would supervise a different bucket than the entry used.
+    # Older engines omit the fields entirely and still store the evidence
+    # bucket below.
+    for field, expected in (("entry_regime", regime), ("entry_setup", setup)):
+        present = position.get(field)
+        if present is not None and present != expected:
+            raise ValueError("position_entry_bucket_mismatch")
     if not isinstance(engine_version, str) or not 1 <= len(engine_version) <= 64:
         raise ValueError("invalid_engine_version")
     _number(fill.get("filled_size_sol"), "filled_size_sol")
@@ -326,13 +335,14 @@ async def record_entry(
                 """INSERT INTO paper_positions
                    (position_id,account_id,decision_id,mint,position_mode,status,
                     remaining_token_quantity,remaining_cost_basis_sol,realized_net_pnl_sol,
-                    requested_reduction_bps,exit_review_required,calibration_mode)
-                   VALUES($1,$2,$3,$4,$5,'open',$6,$7,$8,0,FALSE,$9)""",
+                    requested_reduction_bps,exit_review_required,calibration_mode,
+                    entry_regime,entry_setup)
+                   VALUES($1,$2,$3,$4,$5,'open',$6,$7,$8,0,FALSE,$9,$10,$11)""",
                 position_id, account_id, decision_id, mint, expected_mode,
                 str(position["remaining_token_quantity"]),
                 str(position["remaining_cost_basis_sol"]),
                 str(position.get("realized_net_pnl_sol", 0)),
-                calibration_mode,
+                calibration_mode, regime, setup,
             )
             await conn.execute(
                 """INSERT INTO paper_order_requests
