@@ -316,8 +316,12 @@ impl PaperLedgerClient {
     }
 
     /// Fetch one bounded page of reconciled closed-trade learner outcomes.
+    /// Keyset pagination: `after_outcome_id` is the last outcome_id of the
+    /// previous page (None starts from the beginning). A close committed
+    /// between pages carries a higher outcome_id, so it is picked up by
+    /// the next fetch instead of aborting the refresh on a changed total.
     pub fn edge_history_page(
-        &self, account_id: &str, offset: usize, limit: usize,
+        &self, account_id: &str, after_outcome_id: Option<u64>, limit: usize,
     ) -> Result<PaperEdgeHistoryPage, PaperLedgerClientError> {
         if account_id.is_empty() || account_id.len() > 64 || limit == 0 || limit > 1000 {
             return Err(PaperLedgerClientError("invalid edge history request".into()));
@@ -326,10 +330,16 @@ impl PaperLedgerClient {
         if safe_id != account_id {
             return Err(PaperLedgerClientError("invalid paper account id".into()));
         }
-        let path = format!(
-            "/internal/v1/paper/accounts/{}/edge-history?offset={}&limit={}",
-            safe_id, offset, limit
-        );
+        let path = match after_outcome_id {
+            Some(cursor) => format!(
+                "/internal/v1/paper/accounts/{}/edge-history?after_outcome_id={}&limit={}",
+                safe_id, cursor, limit
+            ),
+            None => format!(
+                "/internal/v1/paper/accounts/{}/edge-history?limit={}",
+                safe_id, limit
+            ),
+        };
         let body = self.send("GET", &path, b"")?;
         parse_edge_history_page(&body).map_err(PaperLedgerClientError)
     }
@@ -1026,11 +1036,11 @@ mod tests {
     #[test]
     fn runtime_rebuilds_learner_from_authenticated_persisted_history() {
         let outcomes = (0..40).map(|i| format!(
-            "{{\"position_id\":\"restored-{i}\",\"regime\":1,\"setup\":7,\"net_return_fraction\":\"{}\",\"closed_at_ms\":{}}}",
-            if i % 2 == 0 { "0.019" } else { "0.021" }, i + 1
+            "{{\"outcome_id\":{},\"position_id\":\"restored-{i}\",\"regime\":1,\"setup\":7,\"net_return_fraction\":\"{}\",\"closed_at_ms\":{}}}",
+            i + 1, if i % 2 == 0 { "0.019" } else { "0.021" }, i + 1
         )).collect::<Vec<_>>().join(",");
         let body = format!(
-            "{{\"reconciliation\":\"passed\",\"source\":\"postgresql_reconciled_paper_edge_outcomes\",\"offset\":0,\"limit\":500,\"total\":40,\"has_more\":false,\"outcomes\":[{}]}}",
+            "{{\"reconciliation\":\"passed\",\"source\":\"postgresql_reconciled_paper_edge_outcomes\",\"limit\":500,\"has_more\":false,\"next_cursor\":40,\"outcomes\":[{}]}}",
             outcomes
         );
         let (port, server) = mock_http_server_owned(200, body);
@@ -1050,6 +1060,140 @@ mod tests {
         // The mock response is the reconciled closed-outcome ledger projection;
         // the restored learner must not depend on process-local state.
         assert_eq!(runtime.learner.recorded_count(), 40);
+        server.join().unwrap();
+    }
+
+    /// A close committed between two pages must not abort the refresh.
+    /// Regression test for the offset-pagination failure
+    /// (`edge_history_changed_during_refresh`): the server walks the
+    /// monotonic outcome_id cursor, so a row inserted after page 1 is
+    /// simply returned by page 2 and the restore completes with every
+    /// outcome, no duplicates, no error.
+    #[test]
+    fn learner_refresh_survives_outcome_inserted_between_pages() {
+        use std::sync::{Arc, Mutex};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct StopOnDrop(Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        fn outcome_row(id: u64) -> String {
+            format!(
+                "{{\"outcome_id\":{id},\"position_id\":\"keyset-{id}\",\"regime\":1,\"setup\":7,\
+                 \"net_return_fraction\":\"{}\",\"closed_at_ms\":{id}}}",
+                if id % 2 == 0 { "0.019" } else { "0.021" }
+            )
+        }
+
+        // The ledger starts with outcomes 1-3. Outcome 4 is committed
+        // after the first page is served, exactly as a live close would.
+        let store: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(vec![1, 2, 3]));
+        let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let _stop_guard = StopOnDrop(Arc::clone(&stop));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let server_store = Arc::clone(&store);
+        let server_requests = Arc::clone(&requests);
+        let server_stop = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            let mut served_pages = 0usize;
+            while !server_stop.load(Ordering::SeqCst) {
+                let (mut socket, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut received = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match socket.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(count) => {
+                            received.extend_from_slice(&chunk[..count]);
+                            if received.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let target = String::from_utf8_lossy(&received)
+                    .lines().next().unwrap_or("")
+                    .split_whitespace().nth(1).unwrap_or("").to_string();
+                server_requests.lock().unwrap().push(target.clone());
+                let after = target.split("after_outcome_id=").nth(1)
+                    .and_then(|rest| rest.split('&').next())
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let limit = target.split("limit=").nth(1)
+                    .and_then(|rest| rest.split('&').next())
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(500);
+                // The server returns at most 2 rows per page even though the
+                // client asks for 500: a page smaller than the limit is legal,
+                // `has_more` is what drives the walk.
+                let mut guard = server_store.lock().unwrap();
+                served_pages += 1;
+                let rows: Vec<u64> = guard.iter().copied()
+                    .filter(|id| *id > after).take(2).collect();
+                if served_pages == 1 {
+                    // A close commits between page 1 and page 2.
+                    guard.push(4);
+                }
+                let more = guard.iter().any(|id| *id > rows.last().copied().unwrap_or(after));
+                let has_more = !rows.is_empty() && more;
+                let next_cursor = rows.last().copied();
+                let body = format!(
+                    "{{\"reconciliation\":\"passed\",\"source\":\"postgresql_reconciled_paper_edge_outcomes\",\
+                     \"limit\":{},\"has_more\":{},\"next_cursor\":{},\"outcomes\":[{}]}}",
+                    limit, has_more,
+                    next_cursor.map(|id| id.to_string()).unwrap_or_else(|| "null".into()),
+                    rows.iter().map(|id| outcome_row(*id)).collect::<Vec<_>>().join(","),
+                );
+                drop(guard);
+                let response = format!(
+                    "HTTP/1.1 200 Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(), body
+                );
+                let _ = socket.write_all(response.as_bytes());
+            }
+        });
+        let client = PaperLedgerClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            &"runtime-client-secret-long-enough-for-hmac".to_string(),
+            Duration::from_secs(2),
+        ).unwrap();
+        let mut runtime = crate::strategy_runtime::AdaptiveNetEdgeRuntime::default();
+        assert_eq!(runtime.restore_learner_history(&client, "account-uuid").unwrap(), 4);
+        assert_eq!(runtime.learner.recorded_count(), 4);
+        // The walk resumed by cursor, not by offset: page 2 asked for
+        // rows after outcome 2, and the inserted outcome 4 came along.
+        let seen = requests.lock().unwrap();
+        assert_eq!(seen.len(), 2, "restore walked exactly two pages: {seen:?}");
+        assert!(seen[0].contains("limit=500") && !seen[0].contains("after_outcome_id"),
+            "first page starts from the beginning: {}", seen[0]);
+        assert!(seen[1].contains("after_outcome_id=2"),
+            "second page resumed after outcome 2: {}", seen[1]);
+        drop(seen);
+        // A later close is picked up by the incremental refresh, which
+        // resumes from the stored cursor instead of re-walking history.
+        store.lock().unwrap().push(5);
+        assert_eq!(runtime.refresh_learner_history(&client, "account-uuid").unwrap(), 1);
+        assert_eq!(runtime.learner.recorded_count(), 5);
+        let seen = requests.lock().unwrap();
+        assert_eq!(seen.len(), 3, "refresh fetched exactly one page: {seen:?}");
+        assert!(seen[2].contains("after_outcome_id=4"),
+            "refresh resumed after outcome 4: {}", seen[2]);
+        drop(seen);
+        drop(_stop_guard);
         server.join().unwrap();
     }
 

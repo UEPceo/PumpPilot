@@ -237,6 +237,11 @@ pub struct AdaptiveNetEdgeRuntime {
     pub learner: NetEdgeLearner,
     pub indicator_learner: AdaptiveIndicatorLearner,
     pub controller: AdaptiveController,
+    /// Last outcome_id consumed from the reconciled edge-history ledger.
+    /// The ledger table is append-only on a monotonic BIGSERIAL key, so
+    /// this cursor is the exact resume point for the next refresh; a
+    /// close committed between pages is picked up, never re-fetched.
+    last_edge_outcome_id: Option<u64>,
     position_controllers: HashMap<String, AdaptiveController>,
     position_state_timestamps: HashMap<String, u64>,
 }
@@ -292,23 +297,23 @@ impl AdaptiveNetEdgeRuntime {
 
     /// Rebuild learner state from every page of the reconciled PostgreSQL fill ledger.
     /// The learner is replaced only after the complete history has been fetched and validated.
+    /// Pages are walked by keyset cursor (`outcome_id`): a close committed between
+    /// pages is picked up by the next fetch, so the refresh can no longer abort on a
+    /// total that changed mid-walk.
     pub fn restore_learner_history(
         &mut self, client: &PaperLedgerClient, account_id: &str,
     ) -> Result<usize, String> {
         let mut rebuilt = NetEdgeLearner::default();
         let mut rebuilt_indicators = AdaptiveIndicatorLearner::default();
-        let mut offset = 0usize;
-        let mut expected_total = None;
+        let mut after: Option<u64> = None;
+        let mut total = 0usize;
         loop {
-            let page = client.edge_history_page(account_id, offset, 500)
+            let page = client.edge_history_page(account_id, after, 500)
                 .map_err(|error| error.to_string())?;
-            if page.offset != offset {
-                return Err("edge_history_offset_mismatch".into());
-            }
-            match expected_total {
-                Some(total) if total != page.total => return Err("edge_history_changed_during_bootstrap".into()),
-                None => expected_total = Some(page.total),
-                _ => {}
+            if let (Some(cursor), Some(prev)) = (page.next_cursor, after) {
+                if cursor <= prev {
+                    return Err("edge_history_cursor_not_advancing".into());
+                }
             }
             let count = page.outcomes.len();
             for outcome in page.outcomes {
@@ -317,44 +322,36 @@ impl AdaptiveNetEdgeRuntime {
             for sample in page.indicator_samples {
                 rebuilt_indicators.record_closed(sample).map_err(|e| e.to_string())?;
             }
-            offset = offset.checked_add(count).ok_or("edge_history_offset_overflow")?;
+            total = total.checked_add(count).ok_or("edge_history_offset_overflow")?;
+            after = page.next_cursor;
             if !page.has_more {
-                if Some(offset) != expected_total {
-                    return Err("edge_history_incomplete".into());
-                }
                 break;
             }
             if count == 0 { return Err("edge_history_empty_nonterminal_page".into()); }
         }
-        let total = offset;
         self.learner = rebuilt;
         self.indicator_learner = rebuilt_indicators;
+        self.last_edge_outcome_id = after;
         Ok(total)
     }
 
     /// Append only newly committed outcomes after the last durable cursor. The API uses
-    /// a monotonic outcome_id order; a total-count regression or changing total is fail-closed.
+    /// a monotonic outcome_id order, so the cursor is the exact resume point and a
+    /// close committed between pages is picked up by the next fetch.
     pub fn refresh_learner_history(
         &mut self, client: &PaperLedgerClient, account_id: &str,
     ) -> Result<usize, String> {
         let mut next_learner = self.learner.clone();
         let mut next_indicators = self.indicator_learner.clone();
-        let mut offset = next_learner.recorded_count();
+        let mut after = self.last_edge_outcome_id;
         let mut added = 0usize;
-        let mut expected_total = None;
         loop {
-            let page = client.edge_history_page(account_id, offset, 500)
+            let page = client.edge_history_page(account_id, after, 500)
                 .map_err(|error| error.to_string())?;
-            if page.offset != offset {
-                return Err("edge_history_offset_mismatch".into());
-            }
-            if page.total < offset {
-                return Err("edge_history_total_regressed".into());
-            }
-            match expected_total {
-                Some(total) if total != page.total => return Err("edge_history_changed_during_refresh".into()),
-                None => expected_total = Some(page.total),
-                _ => {}
+            if let (Some(cursor), Some(prev)) = (page.next_cursor, after) {
+                if cursor <= prev {
+                    return Err("edge_history_cursor_not_advancing".into());
+                }
             }
             let count = page.outcomes.len();
             for outcome in page.outcomes {
@@ -363,18 +360,16 @@ impl AdaptiveNetEdgeRuntime {
             for sample in page.indicator_samples {
                 next_indicators.record_closed(sample).map_err(|e| e.to_string())?;
             }
-            offset = offset.checked_add(count).ok_or("edge_history_offset_overflow")?;
             added = added.checked_add(count).ok_or("edge_history_added_overflow")?;
+            after = page.next_cursor;
             if !page.has_more {
-                if Some(offset) != expected_total {
-                    return Err("edge_history_incomplete".into());
-                }
                 break;
             }
             if count == 0 { return Err("edge_history_empty_nonterminal_page".into()); }
         }
         self.learner = next_learner;
         self.indicator_learner = next_indicators;
+        self.last_edge_outcome_id = after;
         Ok(added)
     }
 
