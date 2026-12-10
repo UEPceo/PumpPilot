@@ -120,6 +120,36 @@ impl StrategyInputBuild {
             .retain(|entry| *entry != "fresh_size_specific_exit_quote_depth_and_all_in_costs");
         self.missing_evidence.len() < before
     }
+
+    /// Apply the learner-produced gross edge to an assembled build (brain
+    /// tanda 2, piece 1): when the closed-trade learner validates the
+    /// setup bucket, its HAC 95% lower bound is the strategy's expected
+    /// gross edge. The collector never supplies this value (it stays None
+    /// by design), so the fill only applies when the execution evidence
+    /// has no edge yet and never overwrites collector evidence. A filled
+    /// edge that clears the full execution-evidence condition (fresh
+    /// quote, depth, admissible cost, valid impacts, edge above cost +
+    /// buffer via `net_edge_clears`) drops the exit-quote/cost entry; a
+    /// filled edge that does not clear it is recorded but leaves the
+    /// entry in place, and the build stays WATCH-only. `None` is a
+    /// no-op. Returns true when the entry was cleared.
+    pub fn apply_learner_edge(&mut self, edge: Option<f64>) -> bool {
+        let Some(edge) = edge else { return false; };
+        if self.input.execution.expected_gross_edge_fraction.is_some() {
+            return false;
+        }
+        if !edge.is_finite() || edge <= 0.0 || edge > 1.0 {
+            return false;
+        }
+        self.input.execution.expected_gross_edge_fraction = Some(edge);
+        if !execution_evidence_is_complete(&self.input.execution) {
+            return false;
+        }
+        let before = self.missing_evidence.len();
+        self.missing_evidence
+            .retain(|entry| *entry != "fresh_size_specific_exit_quote_depth_and_all_in_costs");
+        self.missing_evidence.len() < before
+    }
 }
 
 /// The calibration-mode (D1) execution-evidence condition: the same
@@ -563,5 +593,58 @@ mod tests {
         let mut built = build_strategy_input(parts, 10_000).unwrap();
         assert!(!built.apply_calibration_mode(true));
         assert!(built.missing_evidence.contains(&"fresh_size_specific_exit_quote_depth_and_all_in_costs"));
+    }
+
+    // Brain tanda 2, piece 1: the learner-produced edge fills the
+    // uncalibrated execution evidence and clears the exit-quote/cost
+    // entry only when it clears cost + buffer via net_edge_clears.
+    fn parts_with_uncalibrated_edge_and_fresh_quote() -> StrategyInputParts {
+        let mut parts = parts_with_uncalibrated_edge();
+        let execution = parts.execution.as_mut().unwrap();
+        execution.sell_quote_fresh = true;
+        execution.sell_quote_age_ms = Some(200);
+        parts
+    }
+
+    #[test]
+    fn learner_edge_clears_exit_quote_entry_only_when_net_edge_clears() {
+        let mut built = build_strategy_input(parts_with_uncalibrated_edge_and_fresh_quote(), 10_000).unwrap();
+        assert!(built.missing_evidence.contains(&"fresh_size_specific_exit_quote_depth_and_all_in_costs"));
+        assert_eq!(built.input.execution.expected_gross_edge_fraction, None);
+        // Edge 5% clears cost 2% + buffer 1%: the entry is dropped.
+        assert!(built.apply_learner_edge(Some(0.05)));
+        assert_eq!(built.input.execution.expected_gross_edge_fraction, Some(0.05));
+        assert!(!built.missing_evidence.contains(&"fresh_size_specific_exit_quote_depth_and_all_in_costs"));
+        // Every other missing-evidence entry is untouched.
+        assert!(built.missing_evidence.contains(&"complete_launch_behaviour_evidence"));
+        assert!(built.missing_evidence.contains(&"at_least_35_valid_ohlcv_candles"));
+    }
+
+    #[test]
+    fn learner_edge_below_cost_plus_buffer_leaves_entry_in_place() {
+        let mut built = build_strategy_input(parts_with_uncalibrated_edge_and_fresh_quote(), 10_000).unwrap();
+        // Edge 2.5% does not clear cost 2% + buffer 1%: recorded, but the
+        // entry stays and the build stays WATCH-only.
+        assert!(!built.apply_learner_edge(Some(0.025)));
+        assert_eq!(built.input.execution.expected_gross_edge_fraction, Some(0.025));
+        assert!(built.missing_evidence.contains(&"fresh_size_specific_exit_quote_depth_and_all_in_costs"));
+        // A calibrated edge takes the normal path: the calibration
+        // exemption no longer applies once an edge value exists.
+        assert!(!built.apply_calibration_mode(true));
+        assert!(built.missing_evidence.contains(&"fresh_size_specific_exit_quote_depth_and_all_in_costs"));
+    }
+
+    #[test]
+    fn learner_edge_never_overwrites_collector_edge_and_none_is_noop() {
+        let mut built = build_strategy_input(parts_with_stale_execution_sell_quote(), 10_000).unwrap();
+        assert_eq!(built.input.execution.expected_gross_edge_fraction, Some(0.08));
+        assert!(!built.apply_learner_edge(Some(0.05)));
+        assert_eq!(built.input.execution.expected_gross_edge_fraction, Some(0.08));
+        let mut uncalibrated = build_strategy_input(parts_with_uncalibrated_edge_and_fresh_quote(), 10_000).unwrap();
+        assert!(!uncalibrated.apply_learner_edge(None));
+        assert_eq!(uncalibrated.input.execution.expected_gross_edge_fraction, None);
+        assert!(uncalibrated.missing_evidence.contains(&"fresh_size_specific_exit_quote_depth_and_all_in_costs"));
+        assert!(!uncalibrated.apply_learner_edge(Some(f64::NAN)));
+        assert_eq!(uncalibrated.input.execution.expected_gross_edge_fraction, None);
     }
 }
