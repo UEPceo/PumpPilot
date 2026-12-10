@@ -145,6 +145,7 @@ class PumpSwapNetQuoteTests(unittest.TestCase):
              for i, fee in enumerate([0, 150, 250, 350, 450, 550, 650, 750, 850, 950], 100)]
         price, lamports, count, latest = estimate_priority_fee_from_samples(
             a, b, compute_unit_limit=200_000, min_common_samples=8,
+            reference_slot=109,
         )
         self.assertEqual(price, 950)
         self.assertEqual(lamports, 190)
@@ -156,6 +157,20 @@ class PumpSwapNetQuoteTests(unittest.TestCase):
         b = [{"slot": i + 20, "prioritizationFee": 0} for i in range(1, 9)]
         with self.assertRaisesRegex(PumpSwapQuoteError, "common_samples_insufficient"):
             estimate_priority_fee_from_samples(a, b)
+
+    def test_priority_fee_rejects_stale_common_slot_samples(self):
+        rows = [{"slot": i, "prioritizationFee": 0} for i in range(1, 9)]
+        with self.assertRaisesRegex(PumpSwapQuoteError, "priority_fee_samples_stale"):
+            estimate_priority_fee_from_samples(
+                rows, rows, reference_slot=100, max_sample_age_slots=20,
+            )
+
+    def test_priority_fee_accepts_recent_samples_against_reference_slot(self):
+        rows = [{"slot": i, "prioritizationFee": 0} for i in range(80, 88)]
+        self.assertEqual(
+            estimate_priority_fee_from_samples(rows, rows, reference_slot=100),
+            (0, 0, 8, 87),
+        )
 
     def test_priority_fee_accepts_observed_zero_only_with_complete_quorum(self):
         rows = [{"slot": i, "prioritizationFee": 0} for i in range(1, 9)]
