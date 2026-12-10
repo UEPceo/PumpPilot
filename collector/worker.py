@@ -51,6 +51,7 @@ from .raw_retention import (
 )
 from .migrate import assert_required_schema
 from .provider_pair import TIEBREAKER_ENDPOINT_LABEL, configured_tiebreaker_id
+from .alchemy_tiebreak import resolve_decode_dispute
 from .rpc_rate_limit import (
     wait_for_provider_slot as _wait_for_provider_slot,
     record_provider_rate_limit as _record_provider_rate_limit,
@@ -901,6 +902,35 @@ async def mark_decode_attempt_started(pool: asyncpg.Pool, raw_id: int) -> int | 
     return int(value) if value is not None else None
 
 
+def _decode_views_disputed(
+    provider_transactions: list[tuple[Provider, dict]],
+    expected_sources: int,
+    slots_match: bool,
+    failure_states: list[bool],
+) -> bool:
+    """True when the A/B views disagree enough to ask the tiebreaker.
+
+    A dispute is a missing provider, a slot mismatch, differing failure
+    states, or differing raw payloads (same raw payload always decodes to
+    the same fingerprint). Single-source mode (``expected_sources != 2``)
+    never disputes: there is no A/B pair to break the tie for, and its
+    behaviour stays exactly as today.
+    """
+    if expected_sources != 2:
+        return False
+    if len(provider_transactions) < expected_sources:
+        return True
+    if not slots_match:
+        return True
+    if len(set(failure_states)) > 1:
+        return True
+    raw_payloads = {
+        json.dumps(transaction, sort_keys=True)
+        for _, transaction in provider_transactions
+    }
+    return len(raw_payloads) > 1
+
+
 async def decode_and_persist(
     pool: asyncpg.Pool, session: aiohttp.ClientSession, provider: Provider,
     raw_id: int, signature: str, slot: int, received_at: datetime,
@@ -944,6 +974,26 @@ async def decode_and_persist(
             or transaction.get("slot") == slot
             for _, transaction in provider_transactions
         )
+        if _decode_views_disputed(
+            provider_transactions, expected_sources, slots_match, failure_states,
+        ):
+            # A/B disagree about this signature: ask the optional Alchemy
+            # tiebreaker once. It returns None when C is absent, capped, or
+            # unable to decide, and the flow below then runs exactly as today.
+            resolved = await resolve_decode_dispute(
+                session, signature, slot, provider_transactions, registry=registry,
+            )
+            if resolved is not None:
+                provider_transactions = resolved
+                failure_states = [
+                    (transaction.get("meta") or {}).get("err") is not None
+                    for _, transaction in provider_transactions
+                ]
+                slots_match = all(
+                    not isinstance(transaction.get("slot"), int)
+                    or transaction.get("slot") == slot
+                    for _, transaction in provider_transactions
+                )
         if not slots_match or len(set(failure_states)) > 1:
             status = "pending"
             LOG.warning("provider_transaction_conflict signature=%s providers=%s slot_match=%s",
