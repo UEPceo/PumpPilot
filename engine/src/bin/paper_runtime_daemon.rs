@@ -921,6 +921,22 @@ fn open_candidate_paper_position(
     build.refresh_execution_sell_quote(
         quote_age_with_elapsed_ms(quote.age_ms, quote_received_at),
     );
+    // Brain tanda 2, piece 1 — learner edge producer: when the
+    // closed-trade learner validates this exact setup bucket, its HAC
+    // 95% lower bound is the strategy's gross edge. The fill runs before
+    // the calibration-mode exemption so a calibrated edge takes the
+    // normal net-edge path (#392: with a calibrated edge the exemption
+    // is a no-op). Without a validated cohort the edge stays None and
+    // the entry stays fail-closed (or calibration-governed). Indicators
+    // are only read when valid; the entry-boundary check below still
+    // owns the invalid-history error.
+    if let Some(indicators) = analyze_indicators(&build.input.candles) {
+        let key = SetupKey {
+            regime: indicators.regime as u8,
+            setup: adaptive_setup_bucket(&build.input.candles) as u16,
+        };
+        build.apply_learner_edge(runtime.learner_edge_for(key));
+    }
     // PAPER calibration mode (D1): set the stage-5 exemption flag and
     // drop the exit-quote/cost blocker when the edge is uncalibrated and
     // the measured cost is admissible. The learning-calibration readiness
@@ -1263,6 +1279,14 @@ fn process_candidate_preselection(
                             }
                         }
                     }
+                    // Brain tanda 2, piece 1 — learner edge producer:
+                    // same fill as the persisted entry boundary, for the
+                    // same setup key the runtime evaluation below uses,
+                    // before the calibration-mode exemption and before
+                    // build.evaluate(), so a validated bucket can clear
+                    // the exit-quote/cost entry via net_edge_clears.
+                    // Without a validated cohort the edge stays None.
+                    build.apply_learner_edge(runtime.learner_edge_for(SetupKey { regime, setup }));
                     // PAPER calibration mode (D1): apply the mode to the
                     // assembled build before evaluation, so the stage-5
                     // exemption can clear the exit-quote/cost entry when

@@ -232,6 +232,28 @@ pub fn evaluate_entry_with_edge(
     apply_edge_gate(base, &assessment)
 }
 
+/// Derive the gross edge the strategy may use from the closed-trade
+/// `NetEdgeLearner` for one setup bucket (brain tanda 2, piece 1). The
+/// HAC 95% lower confidence bound is returned only when `assess(key)`
+/// is `AllowValidated` — at least 30 reconciled closed trades, positive
+/// mean net return, positive lower bound, no five-loss cooldown. Every
+/// other assessment yields `None`: no cohort, insufficient sample,
+/// negative mean, or edge not statistically clear never invents an edge,
+/// so stage 5 stays fail-closed. The thresholds are the learner's own;
+/// nothing is lowered here, and `net_edge_clears` (cost model) still
+/// decides whether the bound clears cost + buffer at the entry boundary.
+pub fn learner_edge_for(learner: &NetEdgeLearner, key: SetupKey) -> Option<f64> {
+    let assessment = learner.assess(key);
+    if assessment.action != EdgeAction::AllowValidated {
+        return None;
+    }
+    let lcb = assessment.lower_confidence_bound?;
+    if !lcb.is_finite() || lcb <= 0.0 || lcb > 1.0 {
+        return None;
+    }
+    Some(lcb)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AdaptiveNetEdgeRuntime {
     pub learner: NetEdgeLearner,
@@ -247,6 +269,13 @@ pub struct AdaptiveNetEdgeRuntime {
 }
 
 impl AdaptiveNetEdgeRuntime {
+    /// Gross edge for one setup bucket from this runtime's closed-trade
+    /// learner: `Some(HAC 95% LCB)` only when the bucket is
+    /// `AllowValidated`, `None` otherwise. See `learner_edge_for`.
+    pub fn learner_edge_for(&self, key: SetupKey) -> Option<f64> {
+        learner_edge_for(&self.learner, key)
+    }
+
     pub fn evaluate_entry_with_onchain_flow(
         &self, input: &StrategyInput, key: SetupKey, evidence: &OnchainFlowEvidence,
     ) -> StrategyDecision {
@@ -780,5 +809,160 @@ mod tests {
             risk_multiplier: 1.0, reason: "positive_lower_bound_net_edge" };
         let d = apply_edge_gate(d, &a);
         assert_eq!(d.action, EntryAction::EnterPaperResearch);
+    }
+
+    // Brain tanda 2, piece 1: the learner is the only producer of the
+    // gross edge the strategy consumes. The edge is the HAC 95% lower
+    // bound, and it exists only for a validated bucket.
+    fn learner_with_trades(n: usize, returns: &[f64]) -> NetEdgeLearner {
+        let key = SetupKey { regime: 2, setup: 17 };
+        let mut learner = NetEdgeLearner::default();
+        for i in 0..n {
+            learner.record_closed(ClosedTradeOutcome {
+                key,
+                position_id: format!("edge-producer-{i}"),
+                net_return_fraction: returns[i % returns.len()],
+                closed_at_ms: i as u64 + 1,
+            }).unwrap();
+        }
+        learner
+    }
+
+    #[test]
+    fn learner_edge_is_hac_lower_bound_only_when_allow_validated() {
+        let key = SetupKey { regime: 2, setup: 17 };
+        let learner = learner_with_trades(40, &[0.019, 0.021]);
+        assert_eq!(learner.assess(key).action, EdgeAction::AllowValidated);
+        let edge = learner_edge_for(&learner, key);
+        assert!(edge.is_some());
+        let edge = edge.unwrap();
+        assert!(edge > 0.0);
+        // The bound is conservative: never above the realized mean (+2%).
+        assert!(edge <= 0.02);
+    }
+
+    #[test]
+    fn learner_edge_is_none_below_minimum_sample() {
+        let key = SetupKey { regime: 2, setup: 17 };
+        let learner = learner_with_trades(29, &[0.02]);
+        assert_eq!(learner.assess(key).action, EdgeAction::ReduceResearchOnly);
+        assert_eq!(learner_edge_for(&learner, key), None);
+    }
+
+    #[test]
+    fn learner_edge_is_none_with_negative_mean() {
+        let key = SetupKey { regime: 2, setup: 17 };
+        let learner = learner_with_trades(40, &[-0.01]);
+        assert_eq!(learner.assess(key).action, EdgeAction::Block);
+        assert_eq!(learner_edge_for(&learner, key), None);
+    }
+
+    #[test]
+    fn learner_edge_is_none_when_edge_not_statistically_clear() {
+        let key = SetupKey { regime: 2, setup: 17 };
+        // Positive mean (+0.25%) but clustered losses: the HAC bound does
+        // not clear zero, so the bucket stays research-only and no edge
+        // is produced.
+        let learner = learner_with_trades(40, &[0.02, 0.02, 0.02, 0.02, -0.015, -0.015, -0.015, -0.015]);
+        let assessment = learner.assess(key);
+        assert_eq!(assessment.action, EdgeAction::ReduceResearchOnly);
+        assert_eq!(learner_edge_for(&learner, key), None);
+    }
+
+    #[test]
+    fn learner_edge_is_none_for_unknown_setup() {
+        let key = SetupKey { regime: 2, setup: 17 };
+        let learner = NetEdgeLearner::default();
+        assert_eq!(learner_edge_for(&learner, key), None);
+    }
+
+    fn stage_five_fixture() -> StrategyInput {
+        use crate::behavior::{LaunchBehaviour, TraderCohort};
+        use crate::market::Candle;
+        use crate::rugpull::{MarketExitRisk, OwnershipRisk, RugpullSnapshot, TokenControlRisk};
+        use crate::strategy::{AccountRisk, ExecutionReadiness, OnchainGraphEvidence};
+        use crate::TokenSnapshot;
+        let candles = vec![
+            Candle{open:10.0,high:10.2,low:9.9,close:10.1,volume:10.0},
+            Candle{open:10.1,high:10.3,low:10.0,close:10.2,volume:10.0},
+            Candle{open:10.2,high:10.4,low:10.1,close:10.3,volume:10.0},
+            Candle{open:10.3,high:10.5,low:10.2,close:10.4,volume:10.0},
+            Candle{open:10.4,high:10.6,low:10.3,close:10.5,volume:10.0},
+            Candle{open:10.5,high:11.2,low:10.4,close:11.0,volume:20.0},
+        ];
+        StrategyInput {
+            onchain_graph: OnchainGraphEvidence {
+                edge_count: 4, connected_wallets: 3, event_count: 12,
+                evidence_count: 12, provider_confirmed_evidence_count: 12,
+                provider_agreement_coverage_pct: Some(100.0),
+                relation_types: 3, latest_event_age_ms: Some(250),
+            },
+            snapshot: TokenSnapshot{age_seconds:90,liquidity_sol:Some(50.0),market_cap_sol:Some(500.0),
+                mint_authority_active:Some(false),freeze_authority_active:Some(false),top10_holder_pct:Some(20.0),
+                creator_rug_rate:Some(0.0),buy_sell_ratio:Some(1.5),volume_5m_sol:Some(20.0),
+                volume_1h_sol:Some(100.0),source_lag_ms:100},
+            behaviour: LaunchBehaviour{age_seconds:90,feed_gap_detected:false,creator_prior_launches_60m:Some(0),
+                creator_sold_within_60s:Some(false),creator_bundle_supply_pct:Some(2.0),
+                first_block_external_buyers:Some(3),sniper_wallets_first_3_blocks:Some(1),
+                organic_buyers_30s:Some(15),unique_buyers_5m:Some(40),top10_holder_pct:Some(20.0),
+                sell_depth_to_position_ratio:Some(3.0),wash_trade_suspected:Some(false),metadata_host:None},
+            rugpull: RugpullSnapshot {
+                observed_at_ms:10_000,
+                controls:TokenControlRisk{mint_authority_active:Some(false),freeze_authority_active:Some(false),
+                    permanent_delegate:Some(false),transfer_hook_present:Some(false),default_frozen:Some(false),
+                    non_transferable:Some(false),transfer_fee_pct:Some(0.0),metadata_mutable:Some(false)},
+                ownership:OwnershipRisk{creator_sold_supply_pct_60s:Some(0.0),creator_sold_supply_pct_5m:Some(0.0),
+                    related_wallet_supply_pct:Some(5.0),related_wallet_sold_supply_pct_5m:Some(0.0),
+                    top1_holder_pct:Some(5.0),top5_holder_pct:Some(20.0),top10_holder_pct:Some(35.0),
+                    creator_funding_cluster_detected:Some(false)},
+                market:MarketExitRisk{liquidity_now_quote:Some(100.0),liquidity_60s_ago_quote:Some(100.0),
+                    price_drawdown_60s_pct:Some(2.0),organic_buyers_30s:Some(20),wash_trading_suspected:Some(false),
+                    sell_quote_available:Some(true),sell_quote_age_ms:Some(200),sell_price_impact_pct:Some(2.0),
+                    sell_depth_to_position_ratio:Some(5.0),feed_gap_detected:false},
+            },
+            candles,
+            // No edge yet: the collector leaves it None by design. Cost
+            // 2% + buffer 0.5% means a produced edge must clear 2.5%.
+            execution:ExecutionReadiness{provider_count:2,matching_provider_count:2,mismatched_provider_count:0,
+                provider_agreement_coverage_pct:Some(100.0),slot_gap_detected:false,sell_quote_fresh:true,sell_quote_age_ms:Some(500),
+                sell_depth_to_position_ratio:Some(3.0),round_trip_cost_fraction:Some(0.02),expected_gross_edge_fraction:None,minimum_net_edge_fraction:Some(0.005),
+                estimated_entry_impact_pct:Some(1.0),estimated_exit_impact_pct:Some(2.0)},
+            account:AccountRisk{equity_sol:10.0,risk_fraction:0.005,stop_distance_fraction:0.15,
+                max_position_sol:0.25,current_exposure_sol:0.0,max_exposure_sol:1.0,daily_loss_fraction:0.0},
+            strategy_cohort:Some(TraderCohort::ConsistentlyProfitable),
+            calibration_mode_allowed:false,
+        }
+    }
+
+    #[test]
+    fn stage_five_passes_only_with_learner_produced_edge() {
+        let key = SetupKey { regime: 2, setup: 17 };
+        // No cohort: the edge stays None and stage 5 fails closed.
+        let input = stage_five_fixture();
+        let unvalidated = learner_with_trades(10, &[0.04]);
+        assert_eq!(learner_edge_for(&unvalidated, key), None);
+        let decision = evaluate_entry_with_edge(&input, key, &unvalidated);
+        assert_eq!(decision.action, EntryAction::Watch);
+        assert!(decision.reasons.contains(&"exitability_or_net_edge_after_all_in_costs_failed"));
+        assert_eq!(decision.stages_passed, 6);
+        // Validated cohort (+4% consistent): the learner produces an edge
+        // above cost + buffer, and stage 5 passes end to end.
+        let learner = learner_with_trades(40, &[0.039, 0.041]);
+        let edge = learner_edge_for(&learner, key).expect("validated learner must produce an edge");
+        assert!(edge > 0.025);
+        let mut input = stage_five_fixture();
+        input.execution.expected_gross_edge_fraction = Some(edge);
+        let decision = evaluate_entry_with_edge(&input, key, &learner);
+        assert_eq!(decision.action, EntryAction::EnterPaper);
+        assert!(!decision.research_mode);
+        assert_eq!(decision.stages_passed, 7);
+        assert!(decision.estimated_position_sol > 0.0);
+        // Negative cohort: no edge is produced and stage 5 still blocks.
+        let losing = learner_with_trades(40, &[-0.01]);
+        assert_eq!(learner_edge_for(&losing, key), None);
+        let input = stage_five_fixture();
+        let decision = evaluate_entry_with_edge(&input, key, &losing);
+        assert_eq!(decision.action, EntryAction::Watch);
+        assert_eq!(decision.stages_passed, 6);
     }
 }
