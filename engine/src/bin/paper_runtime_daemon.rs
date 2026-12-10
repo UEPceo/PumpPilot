@@ -823,6 +823,11 @@ fn parse_pumpswap_round_trip_quote(
         Some("false") => false,
         _ => return None,
     };
+    let execution_ready = match json_field(quote, "execution_ready") {
+        Some("true") => true,
+        Some("false") => false,
+        _ => return None,
+    };
     Some(PumpswapRoundTripQuote {
         quote_input_raw: field_u64("quote_input_raw")?,
         buy_base_gross_raw: field_u64("buy_base_gross_raw")?,
@@ -847,7 +852,7 @@ fn parse_pumpswap_round_trip_quote(
         buy_jito_tip_raw: field_u64_opt("buy_jito_tip_raw"),
         sell_jito_tip_raw: field_u64_opt("sell_jito_tip_raw"),
         costs_complete,
-        execution_ready: boolean("execution_ready")?,
+        execution_ready,
         quote_age_ms: now.saturating_sub(observed_at_ms),
     })
 }
