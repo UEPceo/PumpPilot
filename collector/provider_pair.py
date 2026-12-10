@@ -5,6 +5,11 @@ import os
 from datetime import datetime, timedelta, timezone
 from typing import Mapping, Sequence
 
+# Feed-row label of the optional tiebreaker provider (Alchemy). Consumers
+# that must see exactly the A/B pair exclude rows carrying this label
+# instead of counting every enabled row.
+TIEBREAKER_ENDPOINT_LABEL = "alchemy-tiebreaker"
+
 
 def configured_provider_ids(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
     env = os.environ if environ is None else environ
@@ -13,6 +18,25 @@ def configured_provider_ids(environ: Mapping[str, str] | None = None) -> tuple[s
     if not provider_a or not provider_b or provider_a == provider_b:
         return ()
     return (provider_a, provider_b)
+
+
+def configured_tiebreaker_id(environ: Mapping[str, str] | None = None) -> tuple[str, str] | None:
+    """Optional third provider (Alchemy) used only as tiebreaker/witness.
+
+    Returns ``(provider_id, http_url)`` or ``None`` when C is not
+    configured. Fail-closed: a missing or empty id, a missing or
+    non-HTTPS URL, or an id that collides with the A/B pair all return
+    ``None``. C never joins the quorum pair: it has no websocket, no
+    heartbeat and no vote in ``provider_pair_healthy()``.
+    """
+    env = os.environ if environ is None else environ
+    provider_c = str(env.get("SOLANA_PROVIDER_C_ID", "")).strip()
+    http_url = str(env.get("SOLANA_PROVIDER_C_HTTP", "")).strip()
+    if not provider_c or not http_url or not http_url.startswith("https://"):
+        return None
+    if provider_c in configured_provider_ids(environ):
+        return None
+    return (provider_c, http_url)
 
 
 def _feed_row_healthy(row: Mapping, *, now: datetime, max_age_seconds: int) -> bool:

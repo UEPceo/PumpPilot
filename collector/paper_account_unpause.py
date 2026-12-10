@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 
 import asyncpg
 
-from .provider_pair import provider_pair_healthy
+from .provider_pair import TIEBREAKER_ENDPOINT_LABEL, provider_pair_healthy
 
 
 def decide_unpause(
@@ -65,10 +65,18 @@ async def _provider_quorum_healthy(conn: asyncpg.Connection) -> bool:
     the check, but an unpause must never start from already-blocked
     providers. The collector_feeds rows are the source of truth, so the
     tool needs no provider env vars to verify them.
+
+    Rows carrying the tiebreaker endpoint label are excluded: the optional
+    tiebreaker provider (Alchemy) also has an enabled collector_feeds row,
+    and counting it would make this preflight fail whenever C is
+    registered, even with a healthy pair.
     """
     feeds = await conn.fetch(
         """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
-           FROM collector_feeds WHERE enabled=TRUE ORDER BY provider_id"""
+           FROM collector_feeds
+           WHERE enabled=TRUE AND endpoint_label IS DISTINCT FROM $1
+           ORDER BY provider_id""",
+        TIEBREAKER_ENDPOINT_LABEL,
     )
     if len(feeds) != 2:
         return False

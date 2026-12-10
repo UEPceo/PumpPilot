@@ -58,7 +58,7 @@ def _provider_rate_state(provider_id: str) -> ProviderRateState:
 
 def provider_id_for_url(url: str) -> str:
     """Resolve configured provider identity; use hostname only for unknown endpoints."""
-    for suffix in ("A", "B"):
+    for suffix in ("A", "B", "C"):
         configured = os.getenv(f"SOLANA_PROVIDER_{suffix}_HTTP", "").strip()
         if configured and configured == url:
             return os.getenv(f"SOLANA_PROVIDER_{suffix}_ID", suffix.lower()).strip() or suffix.lower()

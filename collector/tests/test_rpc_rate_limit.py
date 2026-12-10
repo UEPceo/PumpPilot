@@ -44,6 +44,34 @@ class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
             "other-rpc.example",
         )
 
+    async def test_tiebreaker_url_resolves_to_the_configured_id(self):
+        env = {
+            "SOLANA_PROVIDER_A_ID": "publicnode",
+            "SOLANA_PROVIDER_A_HTTP": "https://solana-rpc.publicnode.com",
+            "SOLANA_PROVIDER_B_ID": "solana-public",
+            "SOLANA_PROVIDER_B_HTTP": "https://api.mainnet-beta.solana.com",
+            "SOLANA_PROVIDER_C_ID": "alchemy",
+            "SOLANA_PROVIDER_C_HTTP": "https://solana-mainnet.g.alchemy.com/v2/key",
+        }
+        with patch.dict("os.environ", env, clear=True):
+            self.assertEqual(
+                provider_id_for_url("https://solana-mainnet.g.alchemy.com/v2/key"),
+                "alchemy",
+            )
+            # The pair still resolves to its own ids.
+            self.assertEqual(
+                provider_id_for_url("https://solana-rpc.publicnode.com"), "publicnode")
+            self.assertEqual(
+                provider_id_for_url("https://api.mainnet-beta.solana.com"), "solana-public")
+
+    async def test_tiebreaker_url_without_id_falls_back_to_the_suffix(self):
+        env = {
+            "SOLANA_PROVIDER_C_HTTP": "https://solana-mainnet.g.alchemy.com/v2/key",
+        }
+        with patch.dict("os.environ", env, clear=True):
+            self.assertEqual(
+                provider_id_for_url("https://solana-mainnet.g.alchemy.com/v2/key"), "c")
+
     async def test_unknown_priority_is_rejected(self):
         with self.assertRaises(ValueError):
             await wait_for_provider_slot("helius", priority="urgent")
