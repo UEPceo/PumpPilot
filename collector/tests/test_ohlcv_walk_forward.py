@@ -27,6 +27,34 @@ class OhlcvWalkForwardTests(unittest.TestCase):
         row.update(overrides)
         return row
 
+    def test_research_pass_is_never_reported_as_promotion_eligible(self):
+        from collector.ohlcv_walk_forward import apply_execution_evidence_promotion_gate
+
+        report = apply_execution_evidence_promotion_gate({
+            "status": "passed",
+            "out_of_sample": {"trades": 600, "profit_factor": "1.5"},
+        })
+        self.assertEqual(report["research_status"], "passed")
+        self.assertEqual(report["status"], "research_only_not_promotable")
+        self.assertFalse(report["promotion_eligible"])
+        self.assertFalse(report["promotion_gate"]["eligible"])
+        self.assertIn(
+            "historical_size_specific_execution_quotes_missing",
+            report["promotion_gate"]["blockers"],
+        )
+        self.assertFalse(report["execution_cost_model"]["promotion_grade"])
+
+    def test_failed_research_gate_remains_failed_and_not_promotable(self):
+        from collector.ohlcv_walk_forward import apply_execution_evidence_promotion_gate
+
+        report = apply_execution_evidence_promotion_gate({
+            "status": "profitability_gate_failed",
+        })
+        self.assertEqual(report["status"], "profitability_gate_failed")
+        self.assertEqual(report["research_status"], "profitability_gate_failed")
+        self.assertFalse(report["promotion_eligible"])
+
+
     def test_loads_closed_ohlcv_with_backward_asof_liquidity(self):
         series, quality = load_ohlcv_series([self.row()])
         self.assertEqual(quality["rows_loaded"], 1)
