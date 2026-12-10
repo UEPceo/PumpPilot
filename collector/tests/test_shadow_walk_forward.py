@@ -8,10 +8,12 @@ from collector.shadow_walk_forward import (
     FOLD_FRACTIONS,
     MIN_BUCKET_SAMPLES,
     bucket_key,
+    bucket_metrics_by_horizon,
     bucket_metrics_by_source,
     bucket_source,
     build_report,
     dataset_digest,
+    learner_coverage,
     load_rows_from_json,
     normalize_shadow_row,
     prepare_rows,
@@ -19,6 +21,7 @@ from collector.shadow_walk_forward import (
     run_walk_forward,
     score_band,
     select_buckets,
+    select_buckets_by_horizon,
     series_metrics,
 )
 
@@ -280,6 +283,91 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(select_buckets(metrics, min_bucket_samples=30), [])
 
 
+class LearnerAlignedSelectionTests(unittest.TestCase):
+    def test_gross_positive_but_net_nonpositive_bucket_is_not_selected(self):
+        # Gross +1%/+3% alternating: mean gross 0.02, HAC LCB gross > 0 --
+        # but after the 0.0206 flat cost haircut the mean net is -0.0006
+        # and the HAC LCB net is <= 0, so the learner's AllowValidated
+        # mirror (mean net > 0 and LCB95 HAC net > 0) must reject it.
+        varied = [0.01 if i % 2 == 0 else 0.03 for i in range(40)]
+        rows, _ = prepare_rows(
+            [row(index=i, offset_ms=i * 60_000, gross=value)
+             for i, value in enumerate(varied)])
+        from collector.shadow_walk_forward import bucket_metrics
+        metrics = bucket_metrics(rows, round_trip_cost_fraction=0.0206,
+                                 cost_stress_multiplier=1.5)
+        bucket = rows[0]["bucket"]
+        self.assertIsNotNone(metrics[bucket]["lcb95_hac_gross"])
+        self.assertGreater(metrics[bucket]["lcb95_hac_gross"], 0)
+        self.assertLess(metrics[bucket]["mean_net_return"], 0)
+        self.assertIsNotNone(metrics[bucket]["lcb95_hac_net"])
+        self.assertLessEqual(metrics[bucket]["lcb95_hac_net"], 0)
+        self.assertEqual(select_buckets(metrics, min_bucket_samples=30), [])
+
+    def test_same_bucket_selected_only_at_positive_horizon(self):
+        # Same learner bucket, same observations: negative at 5m, positive
+        # at 60m. The bucket key is (horizon, bucket), so it must be
+        # selected at 60m only -- never on its mixed-horizon average.
+        rows = []
+        for i in range(100):
+            rows.append(row(index=i, offset_ms=i * 60_000,
+                            gross=-0.03 if i % 2 == 0 else -0.01,
+                            horizon=300, action="EnterPaper", score=80,
+                            regime=2, setup=17))
+            rows.append(row(index=i, offset_ms=i * 60_000,
+                            gross=0.03 if i % 2 == 0 else 0.05,
+                            horizon=3600, action="EnterPaper", score=80,
+                            regime=2, setup=17,
+                            observation=f"obs-{i:04d}"))
+        prepared, _ = prepare_rows(rows)
+        report = run_walk_forward(prepared)
+        self.assertEqual(len(report["folds"]), len(FOLD_FRACTIONS))
+        for fold in report["folds"]:
+            selected_by_horizon = fold["selected_buckets_by_horizon"]
+            self.assertEqual(selected_by_horizon[300], [])
+            self.assertEqual(selected_by_horizon[3600],
+                             ["regime=2/setup=17"])
+            # Flat union still lists the bucket (selected at 60m).
+            self.assertIn("regime=2/setup=17", fold["selected_buckets"])
+            # OOS metrics for the bucket exist only at 60m.
+            test_by_horizon = fold["test_metrics_selected_by_horizon"]
+            self.assertNotIn("regime=2/setup=17",
+                             test_by_horizon.get(300, {}))
+            self.assertIn("regime=2/setup=17", test_by_horizon[3600])
+            # Learner buckets by horizon keep the two horizons apart
+            # (train counts per fold are odd/even, so compare to 2 places).
+            learner_by_horizon = fold["learner_buckets_by_horizon"]
+            self.assertAlmostEqual(
+                learner_by_horizon[300]["regime=2/setup=17"]
+                ["mean_gross_return"], -0.02, places=2)
+            self.assertAlmostEqual(
+                learner_by_horizon[3600]["regime=2/setup=17"]
+                ["mean_gross_return"], 0.04, places=2)
+
+    def test_no_learner_rows_reports_zero_coverage_with_warning(self):
+        prepared, _ = prepare_rows(series(count=100, gross=0.04))
+        self.assertEqual(learner_coverage(prepared)["learner_fraction"], 0)
+        self.assertIsNotNone(learner_coverage(prepared)["warning"])
+        report = build_report(
+            series(count=100, gross=0.04),
+            min_bucket_samples=MIN_BUCKET_SAMPLES,
+            round_trip_cost_fraction=0.0206, cost_stress_multiplier=1.5)
+        coverage = report["learner_coverage"]
+        self.assertEqual(coverage["learner_rows"], 0)
+        self.assertEqual(coverage["total_rows"], 100)
+        self.assertEqual(coverage["learner_fraction"], 0)
+        self.assertIsNotNone(coverage["warning"])
+        self.assertIn("no_learner_rows", coverage["warning"])
+        self.assertEqual(report["rows_by_bucket_source"],
+                         {"learner": 0, "fallback": 100})
+        for fold in report["folds"]:
+            training_coverage = fold["learner_coverage"]["training"]
+            self.assertEqual(training_coverage["learner_rows"], 0)
+            self.assertEqual(training_coverage["learner_fraction"], 0)
+            self.assertIsNotNone(training_coverage["warning"])
+            self.assertEqual(fold["learner_buckets_by_horizon"], {300: {}})
+
+
 class WalkForwardTests(unittest.TestCase):
     def _mixed_rows(self, *, count_per_bucket=1000):
         # Good bucket: alternating +3%/+5% gross; bad bucket: -3%/-1%.
@@ -349,24 +437,38 @@ class WalkForwardTests(unittest.TestCase):
                 fold["rows_by_bucket_source"]["training"],
                 {"learner": fold["training_rows"] // 2,
                  "fallback": fold["training_rows"] // 2})
-            selected_by_source = fold["test_metrics_selected_by_bucket_source"]
-            self.assertEqual(set(selected_by_source), {"learner", "fallback"})
+            # Selection is per (horizon, bucket): both buckets selected at 300s.
+            self.assertEqual(fold["selected_buckets_by_horizon"],
+                             {300: ["action=EnterPaper/score_band=80-99",
+                                    "regime=2/setup=17"]})
+            selected_by_horizon_source = \
+                fold["test_metrics_selected_by_horizon_and_source"]
+            self.assertEqual(set(selected_by_horizon_source), {300})
+            self.assertEqual(set(selected_by_horizon_source[300]),
+                             {"learner", "fallback"})
             self.assertIn("regime=2/setup=17",
-                          selected_by_source["learner"])
+                          selected_by_horizon_source[300]["learner"])
             self.assertIn("action=EnterPaper/score_band=80-99",
-                          selected_by_source["fallback"])
+                          selected_by_horizon_source[300]["fallback"])
+            # Learner buckets by horizon: only the learner bucket, at 300s.
+            self.assertEqual(
+                list(fold["learner_buckets_by_horizon"][300]),
+                ["regime=2/setup=17"])
         pooled = report["pooled_out_of_sample"]
-        self.assertEqual(set(pooled["by_bucket_source"]), {"learner", "fallback"})
-        self.assertEqual(list(pooled["by_bucket_source"]["learner"]),
-                         ["regime=2/setup=17"])
-        self.assertEqual(list(pooled["by_bucket_source"]["fallback"]),
-                         ["action=EnterPaper/score_band=80-99"])
+        self.assertEqual(set(pooled["by_horizon_and_source"]), {300})
+        self.assertEqual(
+            list(pooled["by_horizon_and_source"][300]["learner"]),
+            ["regime=2/setup=17"])
+        self.assertEqual(
+            list(pooled["by_horizon_and_source"][300]["fallback"]),
+            ["action=EnterPaper/score_band=80-99"])
         self.assertEqual(pooled["rows_by_bucket_source"],
                          {"learner": pooled["metrics"]["n"] // 2,
                           "fallback": pooled["metrics"]["n"] // 2})
         self.assertEqual(
-            pooled["by_bucket_source"]["learner"]["regime=2/setup=17"]["n"]
-            + pooled["by_bucket_source"]["fallback"]
+            pooled["by_horizon_and_source"][300]["learner"]
+            ["regime=2/setup=17"]["n"]
+            + pooled["by_horizon_and_source"][300]["fallback"]
             ["action=EnterPaper/score_band=80-99"]["n"],
             pooled["metrics"]["n"])
 
