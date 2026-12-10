@@ -320,7 +320,7 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             nonce = "nonce-" + uuid.uuid4().hex
             signature = internal_request_signature(secret, timestamp, nonce, "GET", path, b"")
             response = await client.get(
-                path + "?offset=0&limit=10",
+                path + "?limit=10",
                 headers={
                     "X-PumpPilot-Timestamp": timestamp,
                     "X-PumpPilot-Nonce": nonce,
@@ -330,10 +330,103 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status, 200)
             body = await response.json()
             self.assertEqual(body["reconciliation"], "passed")
-            self.assertEqual(body["total"], 1)
+            self.assertNotIn("total", body)
+            self.assertNotIn("offset", body)
+            self.assertFalse(body["has_more"])
+            async with self.pool.acquire() as conn:
+                outcome_id = await conn.fetchval(
+                    "SELECT outcome_id FROM paper_edge_outcomes WHERE position_id=$1",
+                    "paper-edge-api-001",
+                )
+            self.assertEqual(body["next_cursor"], outcome_id)
             self.assertEqual(body["outcomes"][0]["position_id"], "paper-edge-api-001")
             self.assertEqual(body["outcomes"][0]["regime"], 2)
             self.assertEqual(body["outcomes"][0]["setup"], 17)
+        finally:
+            await client.close()
+
+    async def test_edge_history_keyset_pagination_survives_outcome_inserted_between_pages(self):
+        async def close_position(key):
+            payload = self.entry_payload(key)
+            payload["evidence"]["adaptive_edge"] = {"regime": 2, "setup": 17}
+            await self.persist_entry(payload)
+            await record_exit(
+                self.pool, account_id=self.account_id,
+                position_id=payload["position"]["position_id"],
+                request={"idempotency_key": f"{key}:exit"},
+                fill={"filled_size_sol": "0.055", "token_quantity": "0.0398",
+                      "effective_price": "1.397", "fee_sol": "0.000055",
+                      "slippage_fraction": "0.002", "realized_net_pnl_sol": "0.004"},
+                position={"remaining_token_quantity": "0", "remaining_cost_basis_sol": "0",
+                          "realized_net_pnl_sol": "0.004", "closed": True},
+            )
+
+        await close_position("paper-keyset-001")
+        await close_position("paper-keyset-002")
+        secret = "internal-paper-integration-secret-000000"
+        app = create_app(self.pool, "jwt-integration-secret-000000000000000000", secret)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            path = f"/internal/v1/paper/accounts/{self.account_id}/edge-history"
+
+            async def signed_get(query):
+                timestamp = str(int(time.time()))
+                nonce = "nonce-" + uuid.uuid4().hex
+                signature = internal_request_signature(secret, timestamp, nonce, "GET", path, b"")
+                response = await client.get(
+                    path + query,
+                    headers={
+                        "X-PumpPilot-Timestamp": timestamp,
+                        "X-PumpPilot-Nonce": nonce,
+                        "X-PumpPilot-Signature": signature,
+                    },
+                )
+                self.assertEqual(response.status, 200)
+                return await response.json()
+
+            # Page 1 returns only the first outcome and a cursor to resume from.
+            first = await signed_get("?limit=1")
+            self.assertEqual(len(first["outcomes"]), 1)
+            self.assertEqual(first["outcomes"][0]["position_id"], "paper-keyset-001")
+            self.assertTrue(first["has_more"])
+            self.assertIsInstance(first["next_cursor"], int)
+
+            # A close commits between page 1 and page 2. With offset
+            # pagination this changed `total` and aborted the whole
+            # refresh; with the keyset cursor the next page simply picks
+            # it up, with no duplicates and no error.
+            await close_position("paper-keyset-003")
+
+            second = await signed_get(f"?after_outcome_id={first['next_cursor']}&limit=1")
+            self.assertEqual(len(second["outcomes"]), 1)
+            self.assertEqual(second["outcomes"][0]["position_id"], "paper-keyset-002")
+            self.assertTrue(second["has_more"])
+            self.assertGreater(second["next_cursor"], first["next_cursor"])
+
+            third = await signed_get(f"?after_outcome_id={second['next_cursor']}&limit=1")
+            self.assertEqual(len(third["outcomes"]), 1)
+            self.assertEqual(third["outcomes"][0]["position_id"], "paper-keyset-003")
+            self.assertFalse(third["has_more"])
+            self.assertGreater(third["next_cursor"], second["next_cursor"])
+            self.assertNotIn("total", third)
+            self.assertNotIn("offset", third)
+
+            # Invalid cursors fail closed with the same pagination error.
+            for bad_query in ("?after_outcome_id=-1&limit=1", "?after_outcome_id=abc&limit=1",
+                              "?limit=0", "?limit=1001"):
+                timestamp = str(int(time.time()))
+                nonce = "nonce-" + uuid.uuid4().hex
+                signature = internal_request_signature(secret, timestamp, nonce, "GET", path, b"")
+                response = await client.get(
+                    path + bad_query,
+                    headers={
+                        "X-PumpPilot-Timestamp": timestamp,
+                        "X-PumpPilot-Nonce": nonce,
+                        "X-PumpPilot-Signature": signature,
+                    },
+                )
+                self.assertEqual(response.status, 400, bad_query)
         finally:
             await client.close()
 

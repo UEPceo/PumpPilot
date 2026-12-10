@@ -757,13 +757,15 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         # The learner must consume the ledger-derived closed outcome, not a
         # client-supplied label or an open/partial position.
-        history_path = f"/internal/v1/paper/accounts/{self.account_id}/edge-history?offset=0&limit=10"
+        history_path = f"/internal/v1/paper/accounts/{self.account_id}/edge-history?limit=10"
         history = await self.client.get(
             history_path, headers=self.signed_headers("GET", history_path.split("?")[0])
         )
         self.assertEqual(history.status, 200)
         learned = await history.json()
-        self.assertEqual(learned["total"], 1)
+        self.assertEqual(len(learned["outcomes"]), 1)
+        self.assertFalse(learned["has_more"])
+        self.assertIsInstance(learned["next_cursor"], int)
         self.assertEqual(learned["outcomes"][0]["position_id"], self.key)
         self.assertEqual(learned["outcomes"][0]["regime"], 2)
         self.assertEqual(learned["outcomes"][0]["setup"], 7)

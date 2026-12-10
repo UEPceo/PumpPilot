@@ -1491,11 +1491,11 @@ pub fn run_realistic_quote_paper_outcome_smoke() -> bool {
     if !net_return.is_finite() || !(-1.0..=10.0).contains(&net_return) { return false; }
     if position.realized_net_pnl_sol.signum() != net_return.signum() { return false; }
     let body = format!(
-        r#"{{"reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes","offset":0,"limit":1,"total":1,"has_more":false,"outcomes":[{{"position_id":"{}","regime":{},"setup":{},"net_return_fraction":{},"closed_at_ms":1700000000000,"indicator_features":null}}]}}"#,
+        r#"{{"reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes","limit":1,"has_more":false,"next_cursor":1,"outcomes":[{{"outcome_id":1,"position_id":"{}","regime":{},"setup":{},"net_return_fraction":{},"closed_at_ms":1700000000000,"indicator_features":null}}]}}"#,
         fill.position_id, key.regime, key.setup, net_return,
     );
     let Ok(page) = parse_edge_history_page(&body) else { return false; };
-    if page.total != 1 || page.has_more || page.outcomes.len() != 1 { return false; }
+    if page.next_cursor != Some(1) || page.has_more || page.outcomes.len() != 1 { return false; }
     if page.outcomes[0].position_id != fill.position_id { return false; }
     if page.outcomes[0].net_return_fraction.signum() != position.realized_net_pnl_sol.signum() {
         return false;

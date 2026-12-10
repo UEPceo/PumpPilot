@@ -329,8 +329,7 @@ pub fn parse_local_execution_evidence_page(input: &str) -> Result<Vec<LocalExecu
 pub struct PaperEdgeHistoryPage {
     pub outcomes: Vec<crate::edge_optimizer::ClosedTradeOutcome>,
     pub indicator_samples: Vec<crate::indicator_intelligence::IndicatorTrainingSample>,
-    pub offset: usize,
-    pub total: usize,
+    pub next_cursor: Option<u64>,
     pub has_more: bool,
 }
 
@@ -1312,14 +1311,37 @@ pub fn parse_edge_history_page(input: &str) -> Result<PaperEdgeHistoryPage, Stri
         }
         Ok(v as usize)
     };
-    let offset = integer("offset")?;
-    let total = integer("total")?;
+    let limit = integer("limit")?;
+    if !(1..=1000).contains(&limit) {
+        return Err("invalid_edge_history_limit".into());
+    }
     let has_more = boolean(root, "has_more")?;
+    let next_cursor = match root.get("next_cursor") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(_)) => {
+            let v = number(root, "next_cursor")?;
+            if v < 1.0 || v.fract() != 0.0 || v > u64::MAX as f64 {
+                return Err("invalid_edge_history_next_cursor".into());
+            }
+            Some(v as u64)
+        }
+        Some(_) => return Err("invalid_edge_history_next_cursor".into()),
+    };
     let mut outcomes = Vec::new();
     let mut indicator_samples = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let mut last_outcome_id: Option<u64> = None;
     for value in array(field(root, "outcomes")?)? {
         let row = object(value)?;
+        let outcome_id = number(row, "outcome_id")?;
+        if outcome_id < 1.0 || outcome_id.fract() != 0.0 || outcome_id > u64::MAX as f64 {
+            return Err("invalid_edge_history_outcome_id".into());
+        }
+        let outcome_id = outcome_id as u64;
+        if last_outcome_id.map(|last| outcome_id <= last).unwrap_or(false) {
+            return Err("edge_history_outcome_ids_not_monotonic".into());
+        }
+        last_outcome_id = Some(outcome_id);
         let regime = number(row, "regime")?;
         let setup = number(row, "setup")?;
         let closed_at_ms = number(row, "closed_at_ms")?;
@@ -1396,11 +1418,21 @@ pub fn parse_edge_history_page(input: &str) -> Result<PaperEdgeHistoryPage, Stri
             key, position_id, net_return_fraction, closed_at_ms: closed_at_ms as u64,
         });
     }
-    let next_offset = offset.checked_add(outcomes.len()).ok_or("edge_history_offset_overflow")?;
-    if next_offset > total || (has_more != (next_offset < total)) {
+    if outcomes.len() > limit {
+        return Err("edge_history_page_exceeds_limit".into());
+    }
+    // Keyset pagination: the cursor is the last outcome_id of the page,
+    // so a close committed between pages is picked up by the next fetch
+    // instead of aborting the refresh on a changed total. A page that
+    // claims more rows must carry the cursor to fetch them, and a page
+    // with no rows cannot claim more.
+    if has_more && outcomes.is_empty() {
         return Err("inconsistent_edge_history_pagination".into());
     }
-    Ok(PaperEdgeHistoryPage { outcomes, indicator_samples, offset, total, has_more })
+    if next_cursor != last_outcome_id {
+        return Err("inconsistent_edge_history_pagination".into());
+    }
+    Ok(PaperEdgeHistoryPage { outcomes, indicator_samples, next_cursor, has_more })
 }
 
 pub fn parse_recovery_snapshot(input: &str) -> Result<PaperRecoverySnapshot, String> {
@@ -1899,14 +1931,14 @@ mod tests {
     }
     #[test] fn parses_paginated_reconciled_edge_history() {
         let body = r#"{ "reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
-            "offset":0,"limit":2,"total":3,"has_more":true,
+            "limit":2,"has_more":true,"next_cursor":2,
             "outcomes":[
-              {"position_id":"closed-1","regime":2,"setup":17,"net_return_fraction":"0.0125","closed_at_ms":1000},
-              {"position_id":"closed-2","regime":2,"setup":17,"net_return_fraction":"-0.004","closed_at_ms":2000}
+              {"outcome_id":1,"position_id":"closed-1","regime":2,"setup":17,"net_return_fraction":"0.0125","closed_at_ms":1000},
+              {"outcome_id":2,"position_id":"closed-2","regime":2,"setup":17,"net_return_fraction":"-0.004","closed_at_ms":2000}
             ]}"#;
         let page = parse_edge_history_page(body).unwrap();
         assert_eq!(page.outcomes.len(), 2);
-        assert_eq!(page.total, 3);
+        assert_eq!(page.next_cursor, Some(2));
         assert!(page.has_more);
         assert_eq!(page.outcomes[0].key.regime, 2);
         assert_eq!(page.outcomes[1].net_return_fraction, -0.004);
@@ -1916,8 +1948,8 @@ mod tests {
         let values = (0..16).map(|_| "0.25").collect::<Vec<_>>().join(",");
         let body = format!(
             r#"{{"reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
-                "offset":0,"limit":1,"total":1,"has_more":false,
-                "outcomes":[{{"position_id":"indicator-closed-1","regime":2,"setup":17,
+                "limit":1,"has_more":false,"next_cursor":1,
+                "outcomes":[{{"outcome_id":1,"position_id":"indicator-closed-1","regime":2,"setup":17,
                 "net_return_fraction":"0.0125","closed_at_ms":1000,
                 "indicator_features":{{"version":1,"regime":2,"values":[{}]}}}}]}}"#,
             values
@@ -1934,18 +1966,48 @@ mod tests {
 
     #[test] fn rejects_malformed_persisted_indicator_training_vectors() {
         let body = r#"{"reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
-            "offset":0,"limit":1,"total":1,"has_more":false,
-            "outcomes":[{"position_id":"indicator-bad","regime":2,"setup":17,
+            "limit":1,"has_more":false,"next_cursor":1,
+            "outcomes":[{"outcome_id":1,"position_id":"indicator-bad","regime":2,"setup":17,
             "net_return_fraction":"0.0125","closed_at_ms":1000,
             "indicator_features":{"version":1,"regime":2,"values":[0.5]}}]}"#;
         assert!(parse_edge_history_page(body).is_err());
     }
 
     #[test] fn rejects_inconsistent_edge_history_pages() {
+        // Cursor must be the last outcome_id of the page.
         let body = r#"{ "reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
-            "offset":0,"limit":2,"total":1,"has_more":true,
-            "outcomes":[{"position_id":"x","regime":2,"setup":17,"net_return_fraction":"0.1","closed_at_ms":1}]}"#;
+            "limit":2,"has_more":true,"next_cursor":9,
+            "outcomes":[{"outcome_id":1,"position_id":"x","regime":2,"setup":17,"net_return_fraction":"0.1","closed_at_ms":1}]}"#;
         assert!(parse_edge_history_page(body).is_err());
+        // Outcome ids must be strictly increasing within a page.
+        let body = r#"{ "reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
+            "limit":2,"has_more":false,"next_cursor":1,
+            "outcomes":[
+              {"outcome_id":2,"position_id":"x","regime":2,"setup":17,"net_return_fraction":"0.1","closed_at_ms":1},
+              {"outcome_id":1,"position_id":"y","regime":2,"setup":17,"net_return_fraction":"0.1","closed_at_ms":2}]}"#;
+        assert!(parse_edge_history_page(body).is_err());
+        // A page that claims more rows cannot be empty.
+        let body = r#"{ "reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
+            "limit":2,"has_more":true,"next_cursor":null,"outcomes":[]}"#;
+        assert!(parse_edge_history_page(body).is_err());
+        // A page cannot carry more rows than its limit.
+        let body = r#"{ "reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
+            "limit":1,"has_more":false,"next_cursor":2,
+            "outcomes":[
+              {"outcome_id":1,"position_id":"x","regime":2,"setup":17,"net_return_fraction":"0.1","closed_at_ms":1},
+              {"outcome_id":2,"position_id":"y","regime":2,"setup":17,"net_return_fraction":"0.1","closed_at_ms":2}]}"#;
+        assert!(parse_edge_history_page(body).is_err());
+    }
+
+    #[test] fn accepts_terminal_empty_edge_history_page() {
+        // A walk that ends exactly on a page boundary fetches one empty
+        // terminal page; it carries no cursor and claims no more rows.
+        let body = r#"{ "reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
+            "limit":500,"has_more":false,"next_cursor":null,"outcomes":[]}"#;
+        let page = parse_edge_history_page(body).unwrap();
+        assert!(page.outcomes.is_empty());
+        assert_eq!(page.next_cursor, None);
+        assert!(!page.has_more);
     }
 
     #[test] fn parses_fresh_chronological_ohlcv_history() {
@@ -2052,8 +2114,8 @@ mod tests {
 
     #[test] fn validates_persisted_profit_score_against_net_return() {
         let valid = r#"{"reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
-            "offset":0,"limit":500,"total":1,"has_more":false,"outcomes":[{
-            "position_id":"closed-1","regime":1,"setup":7,"net_return_fraction":"0.05",
+            "limit":500,"has_more":false,"next_cursor":1,"outcomes":[{
+            "outcome_id":1,"position_id":"closed-1","regime":1,"setup":7,"net_return_fraction":"0.05",
             "profit_score":88,"closed_at_ms":1700000000000,"indicator_features":null}]}"#;
         assert!(parse_edge_history_page(valid).is_ok());
         let invalid = valid.replace("\"profit_score\":88", "\"profit_score\":87");

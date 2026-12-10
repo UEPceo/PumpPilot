@@ -2744,9 +2744,10 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
     await authenticate_internal_paper(request, raw)
     try:
         account_id = uuid.UUID(request.match_info["account_id"])
-        offset = int(request.query.get("offset", "0"))
+        after_raw = request.query.get("after_outcome_id")
+        after_outcome_id = int(after_raw) if after_raw is not None else 0
         limit = int(request.query.get("limit", "500"))
-        if offset < 0 or not 1 <= limit <= 1000:
+        if after_outcome_id < 0 or not 1 <= limit <= 1000:
             raise ValueError()
     except (ValueError, TypeError):
         raise web.HTTPBadRequest(text="invalid_edge_history_pagination")
@@ -2757,27 +2758,36 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
         )
         if account is None:
             raise web.HTTPNotFound(text="paper_account_not_found")
+        # Keyset pagination on the monotonic BIGSERIAL outcome_id: one
+        # query, no count(*). A close committed between two pages carries
+        # a higher outcome_id than the cursor, so the client picks it up
+        # on the next page instead of aborting the whole refresh on a
+        # changed total (offset pagination could never guarantee that:
+        # page and count(*) were two separate queries with no snapshot).
+        # Fetch one row past the page: has_more is true only when such a
+        # row exists. Comparing len(rows) == limit instead would report
+        # has_more on a final page that happens to hold exactly `limit`
+        # rows, sending the client on a wasted empty round trip (and
+        # breaking the keyset pagination contract).
         rows = await conn.fetch(
             """SELECT o.outcome_id,o.position_id,o.regime,o.setup,o.net_return_fraction,o.indicator_features,
                       s.profit_score,s.grade AS profit_grade,
                       (EXTRACT(EPOCH FROM o.closed_at)*1000)::BIGINT AS closed_at_ms
                FROM paper_edge_outcomes o
                LEFT JOIN paper_trade_scores s ON s.position_id=o.position_id
-               WHERE o.account_id=$1
+               WHERE o.account_id=$1 AND o.outcome_id>$2
                ORDER BY outcome_id
-               OFFSET $2 LIMIT $3""",
-            account_id, offset, limit,
+               LIMIT $3""",
+            account_id, after_outcome_id, limit + 1,
         )
-        total = await conn.fetchval(
-            "SELECT count(*) FROM paper_edge_outcomes WHERE account_id=$1", account_id
-        )
+    has_more = len(rows) > limit
+    page = rows[:limit]
     return web.json_response({
         "reconciliation": "passed",
         "source": "postgresql_reconciled_paper_edge_outcomes",
-        "offset": offset,
         "limit": limit,
-        "total": total,
-        "has_more": offset + len(rows) < total,
+        "has_more": has_more,
+        "next_cursor": page[-1]["outcome_id"] if page else None,
         "outcomes": [{
             "outcome_id": row["outcome_id"],
             "position_id": row["position_id"],
@@ -2789,7 +2799,7 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
             "closed_at_ms": row["closed_at_ms"],
             "indicator_features": (json.loads(row["indicator_features"])
                 if isinstance(row["indicator_features"], str) else row["indicator_features"]),
-        } for row in rows],
+        } for row in page],
     })
 
 
