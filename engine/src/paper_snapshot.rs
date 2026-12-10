@@ -5,12 +5,15 @@ use crate::paper_execution::{PaperRecoverySnapshot, RecoveredPaperPosition};
 use crate::market::Candle;
 
 #[derive(Debug, Clone, PartialEq)]
-enum Value { Object(HashMap<String, Value>), Array(Vec<Value>), String(String), Number(String), Bool(bool), Null }
+pub(crate) enum Value { Object(HashMap<String, Value>), Array(Vec<Value>), String(String), Number(String), Bool(bool), Null }
 
-struct Parser<'a> { input: &'a str, pos: usize, depth: usize }
+pub(crate) struct Parser<'a> { input: &'a str, pos: usize, depth: usize, large: bool }
 
 impl<'a> Parser<'a> {
-    fn new(input: &'a str) -> Self { Self { input, pos: 0, depth: 0 } }
+    pub(crate) fn new(input: &'a str) -> Self { Self { input, pos: 0, depth: 0, large: false } }
+    /// Parser for the versioned learner snapshot, whose dedup sets legitimately
+    /// grow with closed-trade history. Same grammar, larger size budgets only.
+    pub(crate) fn new_large(input: &'a str) -> Self { Self { input, pos: 0, depth: 0, large: true } }
     fn ws(&mut self) { while self.pos < self.input.len() && self.input.as_bytes()[self.pos].is_ascii_whitespace() { self.pos += 1; } }
     fn byte(&self) -> Option<u8> { self.input.as_bytes().get(self.pos).copied() }
     fn take(&mut self, expected: u8) -> Result<(), String> {
@@ -49,7 +52,7 @@ impl<'a> Parser<'a> {
                 out.push(ch);
                 self.pos += ch.len_utf8();
             }
-            if out.len() > 4096 { return Err("recovery_json_string_too_long".into()); }
+            if out.len() > if self.large { 1_048_576 } else { 4096 } { return Err("recovery_json_string_too_long".into()); }
         }
     }
     fn value(&mut self) -> Result<Value, String> {
@@ -85,7 +88,8 @@ impl<'a> Parser<'a> {
                 if self.byte() == Some(b']') { self.pos += 1; Value::Array(values) }
                 else {
                     loop {
-                        if values.len() >= 20_000 { return Err("too_many_recovery_json_items".into()); }
+                        let limit = if self.large { 1_000_000 } else { 20_000 };
+                        if values.len() >= limit { return Err("too_many_recovery_json_items".into()); }
                         values.push(self.value()?);
                         self.ws();
                         match self.byte() {
@@ -115,7 +119,8 @@ impl<'a> Parser<'a> {
         Ok(result)
     }
     fn finish(mut self) -> Result<Value, String> {
-        if self.input.len() > 1_048_576 { return Err("recovery_json_too_large".into()); }
+        let limit = if self.large { 10_485_760 } else { 1_048_576 };
+        if self.input.len() > limit { return Err("recovery_json_too_large".into()); }
         let value = self.value()?;
         self.ws();
         if self.pos != self.input.len() { return Err("trailing_recovery_json_data".into()); }
@@ -123,27 +128,74 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Parse any JSON value with the shared strict grammar (normal size budgets).
+pub(crate) fn parse_json_value(input: &str) -> Result<Value, String> {
+    Parser::new(input).finish()
+}
+
+/// Parse any JSON value with the snapshot size budgets (up to 10 MiB).
+pub(crate) fn parse_json_value_large(input: &str) -> Result<Value, String> {
+    Parser::new_large(input).finish()
+}
+
+/// Escape a string for embedding in a hand-built JSON document. The learner
+/// snapshot is built without a serializer dependency, like every other
+/// JSON payload in this crate.
+pub(crate) fn json_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Format a finite f64 so it round-trips exactly through the strict parser.
+/// Rust's Display for f64 never emits scientific notation and is shortest-round-trip.
+pub(crate) fn json_number(value: f64) -> Result<String, String> {
+    if !value.is_finite() { return Err("non_finite_snapshot_number".into()); }
+    Ok(value.to_string())
+}
+
+/// Read an integer-valued JSON number field, rejecting fractions and overflow.
+pub(crate) fn integer_field(map: &HashMap<String, Value>, key: &str) -> Result<i64, String> {
+    let value = number(map, key)?;
+    if value.fract() != 0.0 || value < i64::MIN as f64 || value > i64::MAX as f64 {
+        return Err(format!("recovery_field_not_integer:{key}"));
+    }
+    Ok(value as i64)
+}
+
 /// Strictly parse a JSON object using the recovery parser (no external dependency).
 pub fn json_object_is_valid(input: &str) -> bool {
     matches!(Parser::new(input).finish(), Ok(Value::Object(_)))
 }
 
-fn object(value: &Value) -> Result<&HashMap<String, Value>, String> {
+pub(crate) fn object(value: &Value) -> Result<&HashMap<String, Value>, String> {
     if let Value::Object(v) = value { Ok(v) } else { Err("recovery_field_not_object".into()) }
 }
-fn array(value: &Value) -> Result<&[Value], String> {
+pub(crate) fn array(value: &Value) -> Result<&[Value], String> {
     if let Value::Array(v) = value { Ok(v) } else { Err("recovery_field_not_array".into()) }
 }
-fn field<'a>(map: &'a HashMap<String, Value>, key: &str) -> Result<&'a Value, String> {
+pub(crate) fn field<'a>(map: &'a HashMap<String, Value>, key: &str) -> Result<&'a Value, String> {
     map.get(key).ok_or_else(|| format!("recovery_field_missing:{key}"))
 }
-fn string(map: &HashMap<String, Value>, key: &str) -> Result<String, String> {
+pub(crate) fn string(map: &HashMap<String, Value>, key: &str) -> Result<String, String> {
     if let Value::String(v) = field(map, key)? { Ok(v.clone()) } else { Err(format!("recovery_field_not_string:{key}")) }
 }
-fn boolean(map: &HashMap<String, Value>, key: &str) -> Result<bool, String> {
+pub(crate) fn boolean(map: &HashMap<String, Value>, key: &str) -> Result<bool, String> {
     if let Value::Bool(v) = field(map, key)? { Ok(*v) } else { Err(format!("recovery_field_not_boolean:{key}")) }
 }
-fn number(map: &HashMap<String, Value>, key: &str) -> Result<f64, String> {
+pub(crate) fn number(map: &HashMap<String, Value>, key: &str) -> Result<f64, String> {
     let raw = match field(map, key)? {
         Value::String(v) | Value::Number(v) => v,
         _ => return Err(format!("recovery_field_not_numeric:{key}")),
@@ -348,6 +400,56 @@ pub struct PaperEdgeHistoryPage {
     pub indicator_samples: Vec<crate::indicator_intelligence::IndicatorTrainingSample>,
     pub next_cursor: Option<u64>,
     pub has_more: bool,
+}
+
+/// Versioned durable learner snapshot envelope, as served by
+/// `GET /internal/v1/paper/accounts/{account_id}/learner-snapshot`.
+/// `snapshot_json` is the opaque versioned runtime snapshot document
+/// (see `AdaptiveNetEdgeRuntime::snapshot_json`); the envelope repeats
+/// the resume cursor and the net-edge count so the client can cross-check
+/// them against the document before trusting it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LearnerSnapshot {
+    pub snapshot_json: String,
+    pub last_edge_outcome_id: Option<u64>,
+    pub recorded_count: usize,
+}
+
+pub fn parse_learner_snapshot(input: &str) -> Result<LearnerSnapshot, String> {
+    let root = parse_json_value(input)?;
+    let root = object(&root)?;
+    if integer_field(root, "version")? != 1 {
+        return Err("unsupported_learner_snapshot_version".into());
+    }
+    let snapshot_json = string(root, "snapshot_json")?;
+    if snapshot_json.is_empty() || snapshot_json.len() > 10_485_760 {
+        return Err("invalid_learner_snapshot_document".into());
+    }
+    // The document itself must be a JSON object; its inner schema is
+    // validated by the runtime restore, which fails closed on any mismatch.
+    if !matches!(parse_json_value_large(&snapshot_json), Ok(Value::Object(_))) {
+        return Err("invalid_learner_snapshot_document".into());
+    }
+    let last_edge_outcome_id = match field(root, "last_edge_outcome_id")? {
+        Value::Null => None,
+        Value::Number(_) | Value::String(_) => {
+            let cursor = integer_field(root, "last_edge_outcome_id")?;
+            if cursor < 1 {
+                return Err("invalid_learner_snapshot_cursor".into());
+            }
+            Some(cursor as u64)
+        }
+        _ => return Err("invalid_learner_snapshot_cursor".into()),
+    };
+    let recorded = integer_field(root, "recorded_count")?;
+    if recorded < 0 {
+        return Err("invalid_learner_snapshot_recorded_count".into());
+    }
+    Ok(LearnerSnapshot {
+        snapshot_json,
+        last_edge_outcome_id,
+        recorded_count: recorded as usize,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1967,6 +2069,29 @@ mod tests {
         assert!(parse_recovery_snapshot(r#"{"reconciliation":"failed"}"#).is_err());
         assert!(parse_recovery_snapshot(r#"{"reconciliation":"passed","source":"postgresql_fill_ledger","account":{"account_mode":"validated","paused":false,"entries_frozen":false},"positions":[],"seen_idempotency_keys":[],"extra":NaN}"#).is_err());
         assert!(parse_recovery_snapshot(&SNAPSHOT.replace("\"1.25\"", "\"NaN\"")).is_err());
+    }
+    #[test] fn parses_learner_snapshot_envelope_and_rejects_mismatch() {
+        let document = "{\"version\":1,\"last_edge_outcome_id\":null,\
+            \"net_edge\":{\"version\":1,\"total_recorded\":0,\"last_closed_at_ms\":0,\
+            \"seen_position_ids\":[],\"buckets\":[]},\
+            \"indicator\":{\"version\":1,\"last_closed_at_ms\":0,\"buckets\":[]}}";
+        let envelope = format!(
+            "{{\"version\":1,\"snapshot_json\":\"{}\",\"last_edge_outcome_id\":null,\"recorded_count\":0}}",
+            document.replace('\\', "\\\\").replace('"', "\\\""),
+        );
+        let snapshot = parse_learner_snapshot(&envelope).unwrap();
+        assert_eq!(snapshot.snapshot_json, document);
+        assert_eq!(snapshot.last_edge_outcome_id, None);
+        assert_eq!(snapshot.recorded_count, 0);
+        assert!(parse_learner_snapshot(
+            &envelope.replacen("\"version\":1", "\"version\":2", 1)
+        ).is_err());
+        assert!(parse_learner_snapshot(
+            &envelope.replacen("\"recorded_count\":0", "\"recorded_count\":-1", 1)
+        ).is_err());
+        assert!(parse_learner_snapshot(
+            "{\"version\":1,\"snapshot_json\":\"not json\",\"last_edge_outcome_id\":null,\"recorded_count\":0}"
+        ).is_err());
     }
     #[test] fn parses_paginated_reconciled_edge_history() {
         let body = r#"{ "reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",

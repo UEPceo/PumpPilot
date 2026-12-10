@@ -2,14 +2,21 @@
 //! Outcomes must be realized net returns after all fees, slippage and failed-fill costs.
 //! This module does not predict returns and never changes production thresholds automatically.
 use std::collections::{HashSet, VecDeque};
+use crate::paper_snapshot::{
+    array, field, integer_field, json_escape, json_number, object,
+    parse_json_value_large, Value,
+};
 use crate::statistics::mean_hac_lower_bound_95;
 
 const WINDOW: usize = 200;
 const MIN_SAMPLES: usize = 30;
 const MAX_BUCKETS: usize = 128;
 const MAX_CONSECUTIVE_LOSSES: u8 = 5;
+/// Version of the durable learner snapshot document (D6). A reader must
+/// reject any other version rather than guess at an unknown schema.
+pub const LEARNER_SNAPSHOT_VERSION: i64 = 1;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SetupKey {
     pub regime: u8,
     pub setup: u16,
@@ -118,6 +125,184 @@ impl NetEdgeLearner {
     }
 
     pub fn recorded_count(&self) -> usize { self.total_recorded }
+
+    /// Latest close timestamp across all buckets, 0 when nothing was recorded.
+    pub fn last_closed_at_ms(&self) -> u64 {
+        self.buckets.iter()
+            .flat_map(|bucket| bucket.outcomes.back().map(|(ts, _)| *ts))
+            .max().unwrap_or(0)
+    }
+
+    /// Serialize the full learner state as a versioned JSON document.
+    /// The windowed outcomes, the dedup set and the counters are all
+    /// preserved, so restoring this document is exactly equivalent to
+    /// replaying the whole history through `record_closed` (same
+    /// `assess` per bucket, same `recorded_count`). Buckets keep their
+    /// insertion order and `seen_position_ids` is sorted, so the
+    /// document is deterministic for a given state.
+    pub fn snapshot_json(&self) -> String {
+        let mut seen: Vec<&String> = self.seen_position_ids.iter().collect();
+        seen.sort();
+        let mut out = String::from("{\"version\":1,\"total_recorded\":");
+        out.push_str(&self.total_recorded.to_string());
+        out.push_str(",\"last_closed_at_ms\":");
+        out.push_str(&self.last_closed_at_ms().to_string());
+        out.push_str(",\"seen_position_ids\":[");
+        for (index, id) in seen.iter().enumerate() {
+            if index > 0 { out.push(','); }
+            out.push('"');
+            out.push_str(&json_escape(id));
+            out.push('"');
+        }
+        out.push_str("],\"buckets\":[");
+        for (index, bucket) in self.buckets.iter().enumerate() {
+            if index > 0 { out.push(','); }
+            let last = bucket.outcomes.back().map(|(ts, _)| *ts).unwrap_or(0);
+            out.push_str(&format!(
+                "{{\"regime\":{},\"setup\":{},\"consecutive_losses\":{},\"last_closed_at_ms\":{},\"outcomes\":[",
+                bucket.key.regime, bucket.key.setup, bucket.consecutive_losses, last,
+            ));
+            for (outcome_index, (ts, value)) in bucket.outcomes.iter().enumerate() {
+                if outcome_index > 0 { out.push(','); }
+                out.push_str(&format!("[{},{}]", ts, json_number(*value).unwrap_or_else(|_| "0".into())));
+            }
+            out.push_str("]}");
+        }
+        out.push_str("]}");
+        out
+    }
+
+    /// Restore a document produced by `snapshot_json`. Every invariant
+    /// that `record_closed` enforces is re-checked here, including the
+    /// derived counters (`consecutive_losses`, `last_closed_at_ms`,
+    /// `seen_position_ids.len() == total_recorded`); a mismatch fails
+    /// closed so a corrupt or hand-edited snapshot can never silently
+    /// change what the learner believes. Restoring bypasses the
+    /// per-bucket ordering check of `record_closed` only in the sense
+    /// that the window contents are taken as stored, already ordered.
+    pub fn restore_snapshot_json(input: &str) -> Result<Self, String> {
+        let value = parse_json_value_large(input)?;
+        Self::restore_snapshot_value(&value)
+    }
+
+    pub(crate) fn restore_snapshot_value(value: &Value) -> Result<Self, String> {
+        let root = object(value)?;
+        if integer_field(root, "version")? != LEARNER_SNAPSHOT_VERSION {
+            return Err("unsupported_learner_snapshot_version".into());
+        }
+        let total_recorded = integer_field(root, "total_recorded")?;
+        if total_recorded < 0 {
+            return Err("invalid_learner_snapshot_recorded_count".into());
+        }
+        let seen_values = array(field(root, "seen_position_ids")?)?;
+        let mut seen_position_ids = HashSet::new();
+        for raw in seen_values {
+            let Value::String(id) = raw else {
+                return Err("invalid_learner_snapshot_seen_position_id".into());
+            };
+            if id.is_empty() || id.len() > 128 || !seen_position_ids.insert(id.clone()) {
+                return Err("invalid_learner_snapshot_seen_position_id".into());
+            }
+        }
+        if seen_position_ids.len() != total_recorded as usize {
+            return Err("learner_snapshot_seen_count_mismatch".into());
+        }
+        let bucket_values = array(field(root, "buckets")?)?;
+        if bucket_values.len() > MAX_BUCKETS {
+            return Err("learner_snapshot_bucket_capacity".into());
+        }
+        let mut buckets = Vec::new();
+        let mut keys = HashSet::new();
+        for raw in bucket_values {
+            let bucket_map = object(raw)?;
+            let regime = integer_field(bucket_map, "regime")?;
+            let setup = integer_field(bucket_map, "setup")?;
+            if !(0..=255).contains(&regime) || !(0..=65535).contains(&setup) {
+                return Err("invalid_learner_snapshot_bucket_key".into());
+            }
+            let key = SetupKey { regime: regime as u8, setup: setup as u16 };
+            if !keys.insert(key) {
+                return Err("duplicate_learner_snapshot_bucket".into());
+            }
+            let consecutive_losses = integer_field(bucket_map, "consecutive_losses")?;
+            if !(0..=255).contains(&consecutive_losses) {
+                return Err("invalid_learner_snapshot_consecutive_losses".into());
+            }
+            let stored_last = integer_field(bucket_map, "last_closed_at_ms")?;
+            if stored_last < 0 {
+                return Err("invalid_learner_snapshot_last_closed_at".into());
+            }
+            let outcome_values = array(field(bucket_map, "outcomes")?)?;
+            if outcome_values.len() > WINDOW {
+                return Err("learner_snapshot_bucket_window_overflow".into());
+            }
+            let mut outcomes: VecDeque<(u64, f64)> = VecDeque::new();
+            let mut previous_ts: Option<u64> = None;
+            for pair in outcome_values {
+                let items = array(pair)?;
+                if items.len() != 2 {
+                    return Err("invalid_learner_snapshot_outcome".into());
+                }
+                let ts = match &items[0] {
+                    Value::Number(raw) | Value::String(raw) => raw.parse::<f64>()
+                        .map_err(|_| "invalid_learner_snapshot_outcome_timestamp")?,
+                    _ => return Err("invalid_learner_snapshot_outcome_timestamp".into()),
+                };
+                let value = match &items[1] {
+                    Value::Number(raw) | Value::String(raw) => raw.parse::<f64>()
+                        .map_err(|_| "invalid_learner_snapshot_outcome_value")?,
+                    _ => return Err("invalid_learner_snapshot_outcome_value".into()),
+                };
+                if ts.fract() != 0.0 || ts <= 0.0 || ts > u64::MAX as f64
+                    || !value.is_finite() || !(-1.0..=10.0).contains(&value) {
+                    return Err("invalid_learner_snapshot_outcome".into());
+                }
+                let ts = ts as u64;
+                if previous_ts.map(|prev| ts <= prev).unwrap_or(false) {
+                    return Err("learner_snapshot_outcomes_out_of_order".into());
+                }
+                previous_ts = Some(ts);
+                outcomes.push_back((ts, value));
+            }
+            let last = outcomes.back().map(|(ts, _)| *ts).unwrap_or(0);
+            if last as i64 != stored_last {
+                return Err("learner_snapshot_last_closed_mismatch".into());
+            }
+            // The loss streak is derived from the window tail; a stored
+            // value that disagrees with the outcomes is corrupt, not stale.
+            // One exception: when the whole 200-sample window is losses,
+            // the live counter also counts losses evicted from the window,
+            // so any stored streak at or above the window size is valid.
+            let mut recomputed: u8 = 0;
+            for (_, value) in outcomes.iter().rev() {
+                if *value < 0.0 { recomputed = recomputed.saturating_add(1); }
+                else { break; }
+            }
+            let window_all_losses = outcomes.len() == WINDOW
+                && outcomes.iter().all(|(_, value)| *value < 0.0);
+            let streak_matches = if window_all_losses {
+                (consecutive_losses as usize) >= WINDOW
+            } else {
+                recomputed == consecutive_losses as u8
+            };
+            if !streak_matches {
+                return Err("learner_snapshot_consecutive_losses_mismatch".into());
+            }
+            buckets.push(Bucket {
+                key,
+                outcomes,
+                consecutive_losses: consecutive_losses as u8,
+            });
+        }
+        let last_closed = integer_field(root, "last_closed_at_ms")?;
+        let computed_last = buckets.iter()
+            .flat_map(|bucket| bucket.outcomes.back().map(|(ts, _)| *ts))
+            .max().unwrap_or(0);
+        if last_closed < 0 || last_closed as u64 != computed_last {
+            return Err("learner_snapshot_last_closed_mismatch".into());
+        }
+        Ok(Self { buckets, seen_position_ids, total_recorded: total_recorded as usize })
+    }
 
     /// Conservative pooled expectancy across all validated setups in one market regime.
     /// Used for open-position supervision when the original setup label is not available
@@ -364,5 +549,46 @@ mod tests {
         let mut l = NetEdgeLearner::default(); feed(&mut l, 40, 0.02);
         let other = SetupKey { regime: 3, setup: 17 };
         assert_eq!(l.assess(other).action, EdgeAction::ReduceResearchOnly);
+    }
+
+    #[test]
+    fn snapshot_round_trips_and_rejects_tampering() {
+        let mut learner = NetEdgeLearner::default();
+        // Two buckets, one past the 200-sample window (eviction exercised).
+        for i in 0..250u64 {
+            learner.record_closed(ClosedTradeOutcome {
+                key: key(), position_id: format!("w-{i}"),
+                net_return_fraction: if i % 7 == 0 { -0.01 } else { 0.02 },
+                closed_at_ms: i + 1,
+            }).unwrap();
+        }
+        for i in 0..40u64 {
+            learner.record_closed(ClosedTradeOutcome {
+                key: SetupKey { regime: 1, setup: 3 }, position_id: format!("o-{i}"),
+                net_return_fraction: 0.015, closed_at_ms: 1000 + i,
+            }).unwrap();
+        }
+        let document = learner.snapshot_json();
+        let restored = NetEdgeLearner::restore_snapshot_json(&document).unwrap();
+        assert_eq!(restored.recorded_count(), learner.recorded_count());
+        assert_eq!(restored.assess(key()), learner.assess(key()));
+        assert_eq!(
+            restored.assess(SetupKey { regime: 1, setup: 3 }),
+            learner.assess(SetupKey { regime: 1, setup: 3 }),
+        );
+        // Deterministic: restoring and re-serializing reproduces the document.
+        assert_eq!(restored.snapshot_json(), document);
+        // A tampered version, count or streak fails closed.
+        assert!(NetEdgeLearner::restore_snapshot_json(
+            &document.replacen("\"version\":1", "\"version\":2", 1)
+        ).is_err());
+        assert!(NetEdgeLearner::restore_snapshot_json(
+            &document.replacen("\"total_recorded\":290", "\"total_recorded\":291", 1)
+        ).is_err());
+        assert!(NetEdgeLearner::restore_snapshot_json(
+            &document.replacen("\"consecutive_losses\":0", "\"consecutive_losses\":3", 1)
+        ).is_err());
+        assert!(NetEdgeLearner::restore_snapshot_json("not json").is_err());
+        assert!(NetEdgeLearner::restore_snapshot_json("{\"version\":1}").is_err());
     }
 }

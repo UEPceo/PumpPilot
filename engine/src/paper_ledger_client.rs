@@ -6,7 +6,7 @@
 use crate::paper_execution::{PaperCloseRequest, PaperFill, PaperOpenRequest, PaperPosition, PaperSide};
 use crate::strategy::EntryAction;
 use crate::paper_execution::PaperRecoverySnapshot;
-use crate::paper_snapshot::{parse_recovery_snapshot, parse_edge_history_page, parse_market_context, parse_position_controller_state, parse_ohlcv_history, parse_jupiter_round_trip_quote, parse_jupiter_position_exit_quote, PaperEdgeHistoryPage, MarketContextSnapshot, PaperPositionControllerState, OhlcvHistory, JupiterRoundTripQuote, JupiterPositionExitQuote};
+use crate::paper_snapshot::{parse_recovery_snapshot, parse_edge_history_page, parse_market_context, parse_position_controller_state, parse_ohlcv_history, parse_jupiter_round_trip_quote, parse_jupiter_position_exit_quote, parse_learner_snapshot, PaperEdgeHistoryPage, MarketContextSnapshot, PaperPositionControllerState, OhlcvHistory, JupiterRoundTripQuote, JupiterPositionExitQuote, LearnerSnapshot};
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -15,6 +15,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Bounds for the versioned learner snapshot only. The snapshot carries
+/// the full dedup set, so it legitimately exceeds the 64 KiB request /
+/// 1 MiB response budgets of every other internal call. The server
+/// enforces the same 10 MiB cap, so this cannot be used to smuggle an
+/// unbounded payload through the client.
+const MAX_LEARNER_SNAPSHOT_BYTES: usize = 10 * 1024 * 1024;
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
@@ -315,6 +321,50 @@ impl PaperLedgerClient {
         self.send("POST", "/internal/v1/paper/entry-freeze", body.as_bytes()).map(|_| ())
     }
 
+    /// Fetch the latest durable learner snapshot for the account.
+    /// A missing snapshot (or any fetch failure) is an ordinary error:
+    /// callers fall back to the full keyset replay.
+    pub fn learner_snapshot(
+        &self, account_id: &str,
+    ) -> Result<LearnerSnapshot, PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64 {
+            return Err(PaperLedgerClientError("invalid learner snapshot request".into()));
+        }
+        let safe_id = escape_path_segment(account_id);
+        if safe_id != account_id {
+            return Err(PaperLedgerClientError("invalid paper account id".into()));
+        }
+        let path = format!(
+            "/internal/v1/paper/accounts/{}/learner-snapshot", safe_id,
+        );
+        let body = self.send_with_limits(
+            "GET", &path, b"", self.timeout,
+            MAX_LEARNER_SNAPSHOT_BYTES, MAX_LEARNER_SNAPSHOT_BYTES,
+        )?;
+        parse_learner_snapshot(&body).map_err(PaperLedgerClientError)
+    }
+
+    /// Persist the versioned learner snapshot for the account. The server
+    /// re-validates the document schema and stores it as a single row;
+    /// a later snapshot overwrites it. The body is the escaped snapshot
+    /// document, so the snapshot JSON itself is never re-serialized.
+    pub fn save_learner_snapshot(
+        &self, account_id: &str, snapshot_json: &str,
+    ) -> Result<(), PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64
+            || snapshot_json.is_empty() || snapshot_json.len() > MAX_LEARNER_SNAPSHOT_BYTES {
+            return Err(PaperLedgerClientError("invalid learner snapshot save request".into()));
+        }
+        let body = format!(
+            "{{\"account_id\":\"{}\",\"snapshot_json\":\"{}\"}}",
+            escape_json(account_id), escape_json(snapshot_json)
+        );
+        self.send_with_limits(
+            "POST", "/internal/v1/paper/learner-snapshot", body.as_bytes(), self.timeout,
+            MAX_LEARNER_SNAPSHOT_BYTES, MAX_RESPONSE_BYTES,
+        ).map(|_| ())
+    }
+
     /// Fetch one bounded page of reconciled closed-trade learner outcomes.
     /// Keyset pagination: `after_outcome_id` is the last outcome_id of the
     /// previous page (None starts from the beginning). A close committed
@@ -568,11 +618,18 @@ impl PaperLedgerClient {
     fn send_with_timeout(
         &self, method: &str, path: &str, body: &[u8], timeout: Duration,
     ) -> Result<String, PaperLedgerClientError> {
+        self.send_with_limits(method, path, body, timeout, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES)
+    }
+
+    fn send_with_limits(
+        &self, method: &str, path: &str, body: &[u8], timeout: Duration,
+        max_request_bytes: usize, max_response_bytes: usize,
+    ) -> Result<String, PaperLedgerClientError> {
         let allowed_path = path.starts_with("/internal/v1/paper/")
             || path.starts_with("/internal/v1/market/")
             || path.starts_with("/internal/v1/candidates/")
             || path.starts_with("/internal/v1/runtime/");
-        if body.len() > MAX_REQUEST_BYTES || !allowed_path {
+        if body.len() > max_request_bytes || !allowed_path {
             return Err(PaperLedgerClientError("internal service request exceeds bounds".into()));
         }
         let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)
@@ -623,7 +680,7 @@ impl PaperLedgerClient {
             }
             stream.set_read_timeout(Some(remaining))
                 .map_err(|e| PaperLedgerClientError(format!("internal runtime read timeout: {e}")))?;
-            let mut limited = (&mut stream).take((MAX_RESPONSE_BYTES + 1) as u64);
+            let mut limited = (&mut stream).take((max_response_bytes + 1) as u64);
             match limited.read_to_end(&mut response) {
                 Ok(_) => { read_succeeded = true; break; }
                 Err(error) if attempt < 2 && matches!(
@@ -648,7 +705,7 @@ impl PaperLedgerClient {
                 .unwrap_or_else(|| "transient read retry limit reached".into());
             return Err(PaperLedgerClientError(format!("internal runtime read: {reason}")));
         }
-        if response.len() > MAX_RESPONSE_BYTES {
+        if response.len() > max_response_bytes {
             return Err(PaperLedgerClientError("internal runtime response too large".into()));
         }
         parse_http_response(&response)
@@ -876,6 +933,91 @@ mod tests {
             &format!("http://127.0.0.1:{port}"), secret, Duration::from_secs(2)
         ).unwrap();
         assert_eq!(client.account_snapshot("account-1").unwrap(), "{}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn learner_snapshot_round_trips_through_stub_server() {
+        // Empty but valid runtime document: no closed trades yet.
+        let document = "{\"version\":1,\"last_edge_outcome_id\":null,\
+            \"net_edge\":{\"version\":1,\"total_recorded\":0,\"last_closed_at_ms\":0,\
+            \"seen_position_ids\":[],\"buckets\":[]},\
+            \"indicator\":{\"version\":1,\"last_closed_at_ms\":0,\"buckets\":[]}}";
+        let envelope = format!(
+            "{{\"version\":1,\"snapshot_json\":\"{}\",\"last_edge_outcome_id\":null,\"recorded_count\":0}}",
+            escape_json(document),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut received = Vec::new();
+            let mut chunk = [0u8; 512];
+            loop {
+                let count = socket.read(&mut chunk).unwrap();
+                if count == 0 { break; }
+                received.extend_from_slice(&chunk[..count]);
+                if received.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+            }
+            let text = String::from_utf8_lossy(&received);
+            assert!(text.contains("GET /internal/v1/paper/accounts/account-1/learner-snapshot HTTP/1.1"));
+            let body = envelope.as_bytes();
+            socket.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len(),
+            ).as_bytes()).unwrap();
+            socket.write_all(body).unwrap();
+        });
+        let client = PaperLedgerClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            "test-runtime-secret-which-is-longer-than-32-bytes",
+            Duration::from_secs(2),
+        ).unwrap();
+        let snapshot = client.learner_snapshot("account-1").unwrap();
+        assert_eq!(snapshot.recorded_count, 0);
+        assert_eq!(snapshot.last_edge_outcome_id, None);
+        assert_eq!(snapshot.snapshot_json, document);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn learner_snapshot_save_posts_escaped_document() {
+        let document = "{\"version\":1,\"last_edge_outcome_id\":null,\
+            \"net_edge\":{\"version\":1,\"total_recorded\":0,\"last_closed_at_ms\":0,\
+            \"seen_position_ids\":[],\"buckets\":[]},\
+            \"indicator\":{\"version\":1,\"last_closed_at_ms\":0,\"buckets\":[]}}";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expected = document.to_string();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut received = Vec::new();
+            let mut chunk = [0u8; 512];
+            loop {
+                let count = socket.read(&mut chunk).unwrap();
+                if count == 0 { break; }
+                received.extend_from_slice(&chunk[..count]);
+                if let Some(split) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let header = String::from_utf8_lossy(&received[..split]);
+                    let length = header.lines()
+                        .find(|line| line.to_ascii_lowercase().starts_with("content-length:"))
+                        .and_then(|line| line.split_once(':'))
+                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if received.len() >= split + 4 + length { break; }
+                }
+            }
+            let text = String::from_utf8_lossy(&received);
+            assert!(text.contains("POST /internal/v1/paper/learner-snapshot HTTP/1.1"));
+            assert!(text.contains(&format!("\"snapshot_json\":\"{}\"", escape_json(&expected))));
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+        });
+        let client = PaperLedgerClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            "test-runtime-secret-which-is-longer-than-32-bytes",
+            Duration::from_secs(2),
+        ).unwrap();
+        client.save_learner_snapshot("account-1", document).unwrap();
         server.join().unwrap();
     }
 

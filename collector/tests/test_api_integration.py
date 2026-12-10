@@ -1,4 +1,6 @@
 import asyncio
+import copy
+import json
 import os
 import secrets
 import time
@@ -984,6 +986,107 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             and edge["pumpswap_quote"]["pool_address"] == pool_address
             for edge in graph["edges"]
         ))
+
+    async def test_learner_snapshot_round_trips_and_rejects_invalid_documents(self):
+        account_id = await self.pool.fetchval(
+            """INSERT INTO paper_accounts(account_mode,label)
+               VALUES('research','learner-snapshot-test') RETURNING account_id"""
+        )
+        document = {
+            "version": 1,
+            "last_edge_outcome_id": 41,
+            "net_edge": {
+                "version": 1,
+                "total_recorded": 2,
+                "last_closed_at_ms": 2000,
+                "seen_position_ids": ["p-1", "p-2"],
+                "buckets": [{
+                    "regime": 2, "setup": 17, "consecutive_losses": 0,
+                    "last_closed_at_ms": 2000,
+                    "outcomes": [[1000, 0.02], [2000, 0.01]],
+                }],
+            },
+            "indicator": {
+                "version": 1,
+                "last_closed_at_ms": 2000,
+                "buckets": [{
+                    "regime": 2, "setup": 17,
+                    "weights": [0.01] * 16 + [0.001],
+                    "samples": 2, "residual_mse": 0.001,
+                    "last_closed_at_ms": 2000,
+                    "seen_position_ids": ["p-1", "p-2"],
+                }],
+            },
+        }
+
+        def headers(method, path, body=b""):
+            timestamp = str(int(time.time()))
+            nonce = secrets.token_urlsafe(24)
+            return {
+                "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce,
+                "X-PumpPilot-Signature": internal_request_signature(
+                    self.internal_secret, timestamp, nonce, method, path, body,
+                ),
+            }
+
+        get_path = f"/internal/v1/paper/accounts/{account_id}/learner-snapshot"
+        post_path = "/internal/v1/paper/learner-snapshot"
+        try:
+            missing = await self.client.get(get_path, headers=headers("GET", get_path))
+            self.assertEqual(missing.status, 404)
+            body = json.dumps({
+                "account_id": str(account_id),
+                "snapshot_json": json.dumps(document),
+            }).encode()
+            saved = await self.client.post(
+                post_path, data=body, headers=headers("POST", post_path, body),
+            )
+            self.assertEqual(saved.status, 200)
+            saved_payload = await saved.json()
+            self.assertTrue(saved_payload["persisted"])
+            self.assertEqual(saved_payload["recorded_count"], 2)
+            self.assertEqual(saved_payload["last_edge_outcome_id"], 41)
+            fetched = await self.client.get(get_path, headers=headers("GET", get_path))
+            self.assertEqual(fetched.status, 200)
+            payload = await fetched.json()
+            self.assertEqual(payload["version"], 1)
+            self.assertEqual(json.loads(payload["snapshot_json"]), document)
+            self.assertEqual(payload["recorded_count"], 2)
+            self.assertEqual(payload["last_edge_outcome_id"], 41)
+            # A document whose stored streak disagrees with its outcomes
+            # is rejected and leaves the stored snapshot untouched.
+            tampered = copy.deepcopy(document)
+            tampered["net_edge"]["buckets"][0]["consecutive_losses"] = 1
+            body = json.dumps({
+                "account_id": str(account_id),
+                "snapshot_json": json.dumps(tampered),
+            }).encode()
+            rejected = await self.client.post(
+                post_path, data=body, headers=headers("POST", post_path, body),
+            )
+            self.assertEqual(rejected.status, 400)
+            fetched = await self.client.get(get_path, headers=headers("GET", get_path))
+            self.assertEqual((await fetched.json())["recorded_count"], 2)
+            # A newer snapshot overwrites the row.
+            document["last_edge_outcome_id"] = 42
+            body = json.dumps({
+                "account_id": str(account_id),
+                "snapshot_json": json.dumps(document),
+            }).encode()
+            saved = await self.client.post(
+                post_path, data=body, headers=headers("POST", post_path, body),
+            )
+            self.assertEqual(saved.status, 200)
+            fetched = await self.client.get(get_path, headers=headers("GET", get_path))
+            self.assertEqual((await fetched.json())["last_edge_outcome_id"], 42)
+        finally:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    "DELETE FROM paper_learner_snapshots WHERE account_id=$1", account_id
+                )
+                await conn.execute("DELETE FROM live_execution_controls WHERE account_id=$1", account_id)
+                await conn.execute("DELETE FROM paper_accounts WHERE account_id=$1", account_id)
 
     async def test_strategy_input_exposes_reconciled_account_risk_and_unproven_bootstrap_cohort(self):
         account_id = await self.pool.fetchval(

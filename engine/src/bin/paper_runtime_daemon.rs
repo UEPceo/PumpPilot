@@ -2291,8 +2291,25 @@ fn run() -> Result<(), String> {
                                position.position_id, safe_heartbeat_error(&error)));
         }
     }
-    let restored = match runtime.restore_learner_history(&client, &account_id) {
-        Ok(count) => count,
+    // Startup prefers the durable learner snapshot and falls back to the
+    // full keyset replay when no snapshot exists or it fails validation.
+    // A snapshot load is followed by a keyset catch-up from its cursor,
+    // so closes committed after the snapshot are picked up, never lost.
+    let restored = match runtime.restore_learner_history_with_snapshot(&client, &account_id) {
+        Ok(outcome) => {
+            println!("{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"learner_history_restored\",\"source\":\"{}\",\"restored\":{},\"refreshed_after_snapshot\":{}}}",
+                if outcome.used_snapshot { "snapshot" } else { "replay" },
+                outcome.restored_count, outcome.refreshed_after_snapshot);
+            // Persist a fresh snapshot when the state came from a replay
+            // or new outcomes arrived after the snapshot. Best-effort:
+            // a failed save never fails startup, the replay stays available.
+            if !outcome.used_snapshot || outcome.refreshed_after_snapshot > 0 {
+                if let Err(error) = runtime.persist_learner_snapshot(&client, &account_id) {
+                    eprintln!("paper_runtime_learner_snapshot_persist_degraded={}", safe_heartbeat_error(&error));
+                }
+            }
+            outcome.restored_count
+        }
         Err(error) => {
             record_degraded_heartbeat(
                 &client, &account_id, &instance_id, started_at_ms, 0, &book,
@@ -2388,6 +2405,11 @@ fn run() -> Result<(), String> {
             println!("{}", adaptive_learning_refreshed_log(
                 learned_outcomes, runtime.learner.recorded_count(),
             ));
+            // Persist the updated state so the next restart loads the
+            // snapshot instead of replaying history. Best-effort only.
+            if let Err(error) = runtime.persist_learner_snapshot(&client, &account_id) {
+                eprintln!("paper_runtime_learner_snapshot_persist_degraded={}", safe_heartbeat_error(&error));
+            }
         }
 
         let (candidate_observations, candidate_error) =
