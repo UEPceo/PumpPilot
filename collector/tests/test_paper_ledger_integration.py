@@ -517,6 +517,88 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_strategy_observation_persists_calibration_mode_label(self):
+        # PAPER calibration mode (D1): the optional calibration_mode flag
+        # is accepted, stored, and part of the idempotency comparison;
+        # a non-boolean value is rejected by the strict decision shape.
+        secret = "internal-paper-integration-secret-000000"
+        app = create_app(self.pool, "jwt-integration-secret-000000000000000000", secret)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            path = "/internal/v1/paper/observation"
+
+            async def post(body, method="POST"):
+                raw = json.dumps(body, separators=(",", ":")).encode()
+                timestamp = str(int(time.time()))
+                nonce = "nonce-" + uuid.uuid4().hex
+                signature = internal_request_signature(secret, timestamp, nonce, method, path, raw)
+                return await client.post(path, data=raw, headers={
+                    "Content-Type": "application/json", "X-PumpPilot-Timestamp": timestamp,
+                    "X-PumpPilot-Nonce": nonce, "X-PumpPilot-Signature": signature,
+                })
+
+            body = {
+                "account_id": str(self.account_id),
+                "observation_id": "candidate-observation-calibration-001",
+                "mint": "TokenMint111111111111111111111111111111111",
+                "decision": {
+                    "action": "EnterPaperResearch", "score": 86, "research_mode": True,
+                    "calibration_mode": True,
+                    "stages_passed": 7, "stages_total": 7,
+                    "reasons": ["calibration_mode_edge_uncalibrated"],
+                },
+                "evidence": {
+                    "indicator_intelligence": {"version": 1, "values": [0.1] * 16},
+                    "provider_agreement_coverage_pct": 100.0,
+                },
+                "engine_version": "test-calibration-mode",
+                "observed_at_ms": 1796198400000,
+            }
+            response = await post(body)
+            self.assertEqual(response.status, 201)
+            replay = await post(body)
+            self.assertEqual(replay.status, 200)
+            self.assertTrue((await replay.json())["idempotent_replay"])
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    "SELECT action,research_mode,calibration_mode FROM paper_strategy_observations WHERE account_id=$1 AND observation_id=$2",
+                    self.account_id, body["observation_id"],
+                )
+            self.assertEqual(row["action"], "EnterPaperResearch")
+            self.assertTrue(row["research_mode"])
+            self.assertTrue(row["calibration_mode"])
+            # Same observation with the flag flipped conflicts.
+            conflicting = dict(body)
+            conflicting["decision"] = dict(body["decision"], calibration_mode=False)
+            self.assertEqual((await post(conflicting)).status, 409)
+            # A non-boolean flag is an invalid decision shape.
+            invalid = dict(body)
+            invalid["observation_id"] = "candidate-observation-calibration-002"
+            invalid["decision"] = dict(body["decision"], calibration_mode="yes")
+            self.assertEqual((await post(invalid)).status, 400)
+            # The runtime calibration payload carries the mode object
+            # (seeded disabled) for the daemon's pre-check.
+            timestamp = str(int(time.time()))
+            nonce = "nonce-" + uuid.uuid4().hex
+            calibration_path = "/internal/v1/runtime/calibration"
+            signature = internal_request_signature(
+                secret, timestamp, nonce, "GET", calibration_path, b"")
+            response = await client.get(calibration_path, headers={
+                "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce, "X-PumpPilot-Signature": signature,
+            })
+            self.assertEqual(response.status, 200)
+            payload = await response.json()
+            mode = payload["calibration_mode"]
+            self.assertFalse(mode["enabled"])
+            self.assertEqual(mode["max_trades"], 30)
+            self.assertEqual(mode["max_notional_sol"], 1.0)
+            self.assertEqual(mode["max_loss_sol"], 0.5)
+            self.assertEqual(mode["trades_opened"], 0)
+        finally:
+            await client.close()
+
     async def test_authenticated_position_directive_persists_reduction_and_is_idempotent(self):
         payload = self.entry_payload("paper-directive-001")
         await self.persist_entry(payload)
@@ -968,6 +1050,187 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             sum(Decimal(row["net_return_fraction"]) < 0 for row in learner_rows), 5
         )
+
+    # PAPER calibration mode (D1): the singleton row is the authoritative
+    # gate; the ledger enforces it in the same transaction as the entry.
+
+    async def set_calibration_mode(self, *, enabled, max_trades=30,
+                                   max_notional_sol="1.0", max_loss_sol="0.5",
+                                   trades_opened=0, notional_opened_sol="0",
+                                   realized_loss_sol="0", expires_in_days=3):
+        # enabled_at is 2 days ago; the window lasts expires_in_days from
+        # then, so the default (3) expires tomorrow and 1 expires yesterday.
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE paper_calibration_mode
+                   SET enabled=$1, enabled_at=now() - interval '2 days',
+                       enabled_by='integration-test',
+                       enable_reason='integration test',
+                       expires_at=now() - interval '2 days' + ($2 || ' days')::interval,
+                       max_trades=$3, max_notional_sol=$4, max_loss_sol=$5,
+                       trades_opened=$6, notional_opened_sol=$7,
+                       realized_loss_sol=$8, disabled_at=NULL, disabled_reason=NULL,
+                       updated_at=now()
+                   WHERE id=1""",
+                enabled, str(expires_in_days), max_trades,
+                Decimal(max_notional_sol), Decimal(max_loss_sol),
+                trades_opened, Decimal(notional_opened_sol),
+                Decimal(realized_loss_sol),
+            )
+
+    async def calibration_mode_row(self):
+        async with self.pool.acquire() as conn:
+            return await conn.fetchrow("SELECT * FROM paper_calibration_mode WHERE id=1")
+
+    def calibration_entry_payload(self, key):
+        payload = self.entry_payload(key)
+        payload["decision"] = {
+            "action": "EnterPaperResearch", "score": 86, "research_mode": True,
+            "calibration_mode": True,
+            "stages_passed": 7, "stages_total": 7,
+            "reasons": ["calibration_mode_edge_uncalibrated"],
+        }
+        return payload
+
+    async def persist_calibration_entry(self, payload, account_id):
+        return await record_entry(
+            self.pool, account_id=account_id,
+            decision=payload["decision"], evidence=payload["evidence"],
+            request=payload["request"], fill=payload["fill"],
+            position=payload["position"], engine_version="integration-test",
+            observed_at=datetime.now(timezone.utc),
+        )
+
+    async def test_calibration_entry_rejected_when_mode_disabled(self):
+        research_id = await create_paper_account(self.pool, "research", "integration calibration research")
+        await self.set_calibration_mode(enabled=False)
+        payload = self.calibration_entry_payload("paper-calibration-disabled-001")
+        with self.assertRaisesRegex(ValueError, "calibration_mode_disabled"):
+            await self.persist_calibration_entry(payload, research_id)
+        async with self.pool.acquire() as conn:
+            self.assertEqual(
+                await conn.fetchval("SELECT COUNT(*) FROM paper_positions WHERE account_id=$1", research_id), 0)
+            self.assertEqual(
+                await conn.fetchval("SELECT COUNT(*) FROM paper_decisions WHERE account_id=$1", research_id), 0)
+
+    async def test_calibration_entry_rejected_when_expired(self):
+        research_id = await create_paper_account(self.pool, "research", "integration calibration research")
+        # enabled_at 2 days ago, window of 1 day: expires_at is yesterday.
+        await self.set_calibration_mode(enabled=True, expires_in_days=1)
+        payload = self.calibration_entry_payload("paper-calibration-expired-001")
+        with self.assertRaisesRegex(ValueError, "calibration_mode_disabled"):
+            await self.persist_calibration_entry(payload, research_id)
+
+    async def test_calibration_flag_requires_research_entry(self):
+        research_id = await create_paper_account(self.pool, "research", "integration calibration research")
+        await self.set_calibration_mode(enabled=True)
+        payload = self.entry_payload("paper-calibration-nonresearch-001")
+        payload["decision"]["calibration_mode"] = True
+        with self.assertRaisesRegex(ValueError, "calibration_mode_research_account_only"):
+            await self.persist_calibration_entry(payload, research_id)
+
+    async def test_calibration_entry_counts_and_labels_when_enabled(self):
+        research_id = await create_paper_account(self.pool, "research", "integration calibration research")
+        await self.set_calibration_mode(enabled=True)
+        payload = self.calibration_entry_payload("paper-calibration-enabled-001")
+        await self.persist_calibration_entry(payload, research_id)
+        async with self.pool.acquire() as conn:
+            decision = await conn.fetchrow(
+                "SELECT action,research_mode,calibration_mode FROM paper_decisions WHERE account_id=$1",
+                research_id)
+            position = await conn.fetchrow(
+                "SELECT calibration_mode FROM paper_positions WHERE account_id=$1",
+                research_id)
+        self.assertEqual(decision["action"], "EnterPaperResearch")
+        self.assertTrue(decision["research_mode"])
+        self.assertTrue(decision["calibration_mode"])
+        self.assertTrue(position["calibration_mode"])
+        mode = await self.calibration_mode_row()
+        self.assertTrue(mode["enabled"])
+        self.assertEqual(mode["trades_opened"], 1)
+        self.assertEqual(Decimal(mode["notional_opened_sol"]), Decimal("0.05005"))
+
+    async def test_calibration_entry_rejected_when_notional_budget_exhausted(self):
+        research_id = await create_paper_account(self.pool, "research", "integration calibration research")
+        await self.set_calibration_mode(enabled=True, notional_opened_sol="0.99")
+        payload = self.calibration_entry_payload("paper-calibration-notional-001")
+        # 0.99 already counted + 0.05005 for this trade crosses the 1.0 cap.
+        with self.assertRaisesRegex(ValueError, "calibration_budget_exhausted"):
+            await self.persist_calibration_entry(payload, research_id)
+        mode = await self.calibration_mode_row()
+        self.assertTrue(mode["enabled"])
+        self.assertEqual(Decimal(mode["notional_opened_sol"]), Decimal("0.99"))
+
+    async def test_calibration_mode_latches_off_when_trade_budget_reached(self):
+        research_id = await create_paper_account(self.pool, "research", "integration calibration research")
+        await self.set_calibration_mode(enabled=True, max_trades=1)
+        payload = self.calibration_entry_payload("paper-calibration-trades-001")
+        await self.persist_calibration_entry(payload, research_id)
+        mode = await self.calibration_mode_row()
+        self.assertFalse(mode["enabled"])
+        self.assertEqual(mode["disabled_reason"], "budget_exhausted:max_trades")
+        second = self.calibration_entry_payload("paper-calibration-trades-002")
+        with self.assertRaisesRegex(ValueError, "calibration_mode_disabled"):
+            await self.persist_calibration_entry(second, research_id)
+
+    async def test_calibration_exits_fold_realized_losses_and_latch_at_max_loss(self):
+        research_id = await create_paper_account(self.pool, "research", "integration calibration research")
+        await self.set_calibration_mode(enabled=True, max_loss_sol="0.03")
+        payload = self.calibration_entry_payload("paper-calibration-loss-001")
+        await self.persist_calibration_entry(payload, research_id)
+        # Partial exit losing 0.01: counted, mode stays enabled.
+        await record_exit(
+            self.pool, account_id=research_id,
+            position_id=payload["position"]["position_id"],
+            request={"idempotency_key": "paper-calibration-loss-001:exit-1"},
+            fill={
+                "filled_size_sol": "0.02", "token_quantity": "0.0199",
+                "effective_price": "0.50", "fee_sol": "0.00002",
+                "slippage_fraction": "0.01", "realized_net_pnl_sol": "-0.01",
+            },
+            position={
+                "remaining_token_quantity": "0.0199", "remaining_cost_basis_sol": "0.025025",
+                "realized_net_pnl_sol": "-0.01", "closed": False,
+            },
+        )
+        mode = await self.calibration_mode_row()
+        self.assertTrue(mode["enabled"])
+        self.assertEqual(Decimal(mode["realized_loss_sol"]), Decimal("0.01"))
+        # Final exit losing 0.02 more: cumulative 0.03 reaches the cap and latches off.
+        await record_exit(
+            self.pool, account_id=research_id,
+            position_id=payload["position"]["position_id"],
+            request={"idempotency_key": "paper-calibration-loss-001:exit-2"},
+            fill={
+                "filled_size_sol": "0.03", "token_quantity": "0.0199",
+                "effective_price": "0.50", "fee_sol": "0.00003",
+                "slippage_fraction": "0.01", "realized_net_pnl_sol": "-0.02",
+            },
+            position={
+                "remaining_token_quantity": "0", "remaining_cost_basis_sol": "0",
+                "realized_net_pnl_sol": "-0.03", "closed": True,
+            },
+        )
+        mode = await self.calibration_mode_row()
+        self.assertFalse(mode["enabled"])
+        self.assertEqual(Decimal(mode["realized_loss_sol"]), Decimal("0.03"))
+        self.assertEqual(mode["disabled_reason"], "budget_exhausted:max_loss_sol")
+
+    async def test_standard_research_entry_unaffected_when_mode_disabled(self):
+        research_id = await create_paper_account(self.pool, "research", "integration calibration research")
+        await self.set_calibration_mode(enabled=False)
+        payload = self.entry_payload("paper-calibration-standard-001")
+        payload["decision"] = {
+            "action": "EnterPaperResearch", "score": 86, "research_mode": True,
+            "stages_passed": 7, "stages_total": 7, "reasons": [],
+        }
+        await self.persist_calibration_entry(payload, research_id)
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT research_mode,calibration_mode FROM paper_decisions WHERE account_id=$1",
+                research_id)
+        self.assertTrue(row["research_mode"])
+        self.assertFalse(row["calibration_mode"])
 
 if __name__ == "__main__":
     unittest.main()

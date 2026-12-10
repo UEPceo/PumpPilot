@@ -93,7 +93,8 @@ FETCH_SHADOW_ROWS_SQL = """SELECT s.account_id, s.observation_id, s.mint,
             THEN (o.evidence->'adaptive_edge'->>'regime')::int END AS regime,
        CASE WHEN o.evidence->'adaptive_edge'->>'setup' ~ '^[0-9]+$'
             THEN (o.evidence->'adaptive_edge'->>'setup')::int END AS setup,
-       o.stages_passed
+       o.stages_passed,
+       o.calibration_mode
 FROM paper_strategy_shadow_outcomes s
 JOIN paper_strategy_observations o
   ON o.account_id = s.account_id AND o.observation_id = s.observation_id
@@ -226,6 +227,12 @@ def normalize_shadow_row(row: dict) -> tuple[dict | None, str | None]:
     for value in (regime, setup):
         if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
             return None, "invalid_regime_or_setup"
+    # Calibration cohort label (D1): rows whose decision passed stage 5 via
+    # the calibration exemption. Old JSON exports predate the column and
+    # carry no flag; they read as non-calibration rows, never as calibration.
+    calibration_mode = row.get("calibration_mode", False)
+    if not isinstance(calibration_mode, bool):
+        return None, "invalid_calibration_mode"
     normalized = {
         "account_id": account_id,
         "observation_id": observation_id,
@@ -248,6 +255,7 @@ def normalize_shadow_row(row: dict) -> tuple[dict | None, str | None]:
         "max_gap_seconds": max_gap,
         "label_source": label_source,
         "stages_passed": row.get("stages_passed"),
+        "calibration_mode": calibration_mode,
     }
     return normalized, None
 
@@ -582,11 +590,14 @@ def build_report(rows: list[dict], *, min_bucket_samples: int,
     actions: dict[str, int] = defaultdict(int)
     sources: dict[str, int] = defaultdict(int)
     accounts: dict[str, int] = defaultdict(int)
+    calibration_rows = 0
     for row in prepared:
         horizons[row["horizon_seconds"]] += 1
         actions[row["decision_action"]] += 1
         sources[row["label_source"]] += 1
         accounts[row["account_id"]] += 1
+        if row["calibration_mode"]:
+            calibration_rows += 1
     report.update({
         "service": "pumppilot-shadow-walk-forward",
         "mode": "real_shadow_outcomes_counterfactual_price_paths_no_fills",
@@ -597,6 +608,13 @@ def build_report(rows: list[dict], *, min_bucket_samples: int,
         "rows_by_label_source": dict(sorted(sources.items())),
         "rows_by_account": dict(sorted(accounts.items())),
         "rows_by_bucket_source": rows_by_bucket_source(prepared),
+        # Calibration cohort (D1) is measurable separately from any other
+        # research sample, but it is still counterfactual shadow data: it
+        # never sets expected_gross_edge_fraction on its own.
+        "rows_by_calibration_mode": {
+            "calibration_mode": calibration_rows,
+            "standard": len(prepared) - calibration_rows,
+        },
         "execution": {
             "fills": False,
             "signing": False,

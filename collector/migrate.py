@@ -21,6 +21,10 @@ CONCURRENT_INDEX_MIGRATIONS = {
 REQUIRED_SCHEMA_COLUMNS = (
     ("collector_jupiter_route_quotes", "buy_transaction_sha256"),
     ("collector_jupiter_route_quotes", "sell_transaction_sha256"),
+    ("paper_calibration_mode", "enabled"),
+    ("paper_decisions", "calibration_mode"),
+    ("paper_positions", "calibration_mode"),
+    ("paper_strategy_observations", "calibration_mode"),
 )
 
 

@@ -45,6 +45,7 @@ impl StrategyInputBuild {
                 stages_passed: 0,
                 stages_total: 7,
                 research_mode: false,
+                calibration_mode: false,
             };
         }
         evaluate_entry(&self.input)
@@ -100,6 +101,43 @@ impl StrategyInputBuild {
             .retain(|entry| *entry != "fresh_size_specific_exit_quote_depth_and_all_in_costs");
         self.missing_evidence.len() < before
     }
+
+    /// Apply the PAPER calibration mode to an assembled build (D1): set
+    /// the stage-5 exemption flag on the input and drop the
+    /// exit-quote/cost missing-evidence entry when the mode allows it and
+    /// the calibration execution evidence passes — fresh quote, enough
+    /// depth, measured admissible cost, valid impacts, and an uncalibrated
+    /// edge. With a calibrated edge this is a no-op: the normal net-edge
+    /// condition still applies. Every other missing-evidence entry is
+    /// untouched. Returns true when the entry was cleared.
+    pub fn apply_calibration_mode(&mut self, allowed: bool) -> bool {
+        self.input.calibration_mode_allowed = allowed;
+        if !allowed || !execution_evidence_is_complete_for_calibration(&self.input.execution) {
+            return false;
+        }
+        let before = self.missing_evidence.len();
+        self.missing_evidence
+            .retain(|entry| *entry != "fresh_size_specific_exit_quote_depth_and_all_in_costs");
+        self.missing_evidence.len() < before
+    }
+}
+
+/// The calibration-mode (D1) execution-evidence condition: the same
+/// freshness, depth, cost and impact checks as
+/// `execution_evidence_is_complete`, but with the positive-net-edge
+/// requirement replaced by "edge uncalibrated, cost measured and
+/// admissible". A calibrated edge never takes this path.
+fn execution_evidence_is_complete_for_calibration(execution: &ExecutionReadiness) -> bool {
+    execution.sell_quote_fresh
+        && execution.sell_quote_age_ms.map(|age| age <= 3_000).unwrap_or(false)
+        && execution.sell_depth_to_position_ratio.map(|v| v.is_finite() && v >= 2.0).unwrap_or(false)
+        && execution.expected_gross_edge_fraction.is_none()
+        && execution.round_trip_cost_fraction
+            .map(|v| v.is_finite() && (0.0..=0.20).contains(&v)).unwrap_or(false)
+        && execution.estimated_entry_impact_pct
+            .map(|v| v.is_finite() && (0.0..=3.0).contains(&v)).unwrap_or(false)
+        && execution.estimated_exit_impact_pct
+            .map(|v| v.is_finite() && (0.0..=5.0).contains(&v)).unwrap_or(false)
 }
 
 /// The full execution-evidence condition: a fresh size-specific exit
@@ -214,6 +252,10 @@ pub fn build_strategy_input(parts: StrategyInputParts, now_ms: u64)
         input: StrategyInput {
             snapshot, onchain_graph, behaviour, rugpull, candles, execution, account,
             strategy_cohort: parts.strategy_cohort,
+            // Calibration mode is never implied by assembly: the daemon sets
+            // it explicitly via apply_calibration_mode after reading the
+            // ledger's mode row from the calibration payload.
+            calibration_mode_allowed: false,
         },
         missing_evidence,
     })
@@ -470,5 +512,56 @@ mod tests {
         let mut built = build_strategy_input(parts_with_stale_rugpull_sell_quote(), 10_000).unwrap();
         assert!(!built.refresh_rugpull_sell_quote(1_000_000, 2_000, 2.0));
         assert!(built.missing_evidence.contains(&"complete_token_control_ownership_and_exit_risk"));
+    }
+
+    // PAPER calibration mode (D1): assembly never implies the mode; the
+    // daemon applies it explicitly, and only an uncalibrated edge with a
+    // measured, admissible cost clears the exit-quote/cost entry.
+    fn parts_with_uncalibrated_edge() -> StrategyInputParts {
+        let mut parts = parts_with_stale_execution_sell_quote();
+        let mut execution = valid_execution_readiness();
+        execution.expected_gross_edge_fraction = None;
+        parts.execution = Some(execution);
+        parts
+    }
+
+    #[test]
+    fn calibration_mode_clears_exit_quote_entry_only_with_uncalibrated_edge_and_admissible_cost() {
+        let mut built = build_strategy_input(parts_with_uncalibrated_edge(), 10_000).unwrap();
+        assert!(!built.input.calibration_mode_allowed);
+        assert!(built.missing_evidence.contains(&"fresh_size_specific_exit_quote_depth_and_all_in_costs"));
+        assert!(built.apply_calibration_mode(true));
+        assert!(built.input.calibration_mode_allowed);
+        assert!(!built.missing_evidence.contains(&"fresh_size_specific_exit_quote_depth_and_all_in_costs"));
+        // Disabling the mode clears the flag but does not re-add the entry:
+        // the build is re-assembled from source on the next poll.
+        assert!(!built.apply_calibration_mode(false));
+        assert!(!built.input.calibration_mode_allowed);
+    }
+
+    #[test]
+    fn calibration_mode_does_not_clear_entry_with_calibrated_edge_or_over_ceiling_cost() {
+        // Calibrated edge with a stale quote: the entry is present and the
+        // exemption does not apply — with a calibrated edge the normal
+        // net-edge condition governs, and apply_calibration_mode is a
+        // no-op for the entry (only the flag is set).
+        let mut built = build_strategy_input(parts_with_stale_execution_sell_quote(), 10_000).unwrap();
+        assert!(built.missing_evidence.contains(&"fresh_size_specific_exit_quote_depth_and_all_in_costs"));
+        assert!(!built.apply_calibration_mode(true));
+        assert!(built.input.calibration_mode_allowed);
+        assert!(built.missing_evidence.contains(&"fresh_size_specific_exit_quote_depth_and_all_in_costs"));
+        // Over-ceiling cost: the exemption never bypasses the cost ceiling.
+        let mut parts = parts_with_uncalibrated_edge();
+        parts.execution.as_mut().unwrap().round_trip_cost_fraction = Some(0.25);
+        let mut built = build_strategy_input(parts, 10_000).unwrap();
+        assert!(!built.apply_calibration_mode(true));
+        assert!(built.missing_evidence.contains(&"fresh_size_specific_exit_quote_depth_and_all_in_costs"));
+        // Stale quote: freshness is still required.
+        let mut parts = parts_with_uncalibrated_edge();
+        parts.execution.as_mut().unwrap().sell_quote_fresh = false;
+        parts.execution.as_mut().unwrap().sell_quote_age_ms = Some(60_000);
+        let mut built = build_strategy_input(parts, 10_000).unwrap();
+        assert!(!built.apply_calibration_mode(true));
+        assert!(built.missing_evidence.contains(&"fresh_size_specific_exit_quote_depth_and_all_in_costs"));
     }
 }

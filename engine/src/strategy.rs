@@ -62,6 +62,11 @@ pub struct StrategyInput {
     pub account: AccountRisk,
     /// Optional profile derived only from fully closed, net-of-cost trades.
     pub strategy_cohort: Option<TraderCohort>,
+    /// PAPER calibration mode (D1): when true, stage 5 may pass with an
+    /// uncalibrated edge (see `evaluate_entry`). The ledger enforces the
+    /// mode and its budgets; this flag is only the daemon's pre-check view
+    /// of it. Defaults to false everywhere it is constructed.
+    pub calibration_mode_allowed: bool,
 }
 
 impl StrategyInput {
@@ -92,6 +97,10 @@ pub struct StrategyDecision {
     pub stages_passed: u8,
     pub stages_total: u8,
     pub research_mode: bool,
+    /// Stage 5 passed only via the PAPER calibration exemption (uncalibrated
+    /// edge, measured admissible cost). Always forces research mode; never
+    /// implies an edge value — `expected_gross_edge_fraction` stays None.
+    pub calibration_mode: bool,
 }
 
 fn valid_positive(v: Option<f64>) -> bool {
@@ -203,6 +212,9 @@ pub fn evaluate_entry(x: &StrategyInput) -> StrategyDecision {
     let all_in_cost = x.execution.round_trip_cost_fraction;
     let edge_buffer = x.execution.minimum_net_edge_fraction;
     let gross_edge = x.execution.expected_gross_edge_fraction;
+    let cost_measured_ok = all_in_cost
+        .map(|cost| cost.is_finite() && (0.0..=0.20).contains(&cost))
+        .unwrap_or(false);
     let cost_ok = all_in_cost.zip(edge_buffer).zip(gross_edge)
         .map(|((cost, buffer), edge)| {
             cost.is_finite() && (0.0..=0.20).contains(&cost)
@@ -210,16 +222,27 @@ pub fn evaluate_entry(x: &StrategyInput) -> StrategyDecision {
                 && edge.is_finite() && (0.0..=1.0).contains(&edge)
                 && edge > cost + buffer
         }).unwrap_or(false);
-    if x.execution.sell_quote_fresh && quote_age_ok && depth_ok && impact_ok && cost_ok {
+    // Calibration mode (D1): with no calibrated edge yet, a measured,
+    // admissible round-trip cost is enough for stage 5 on a research
+    // account. The exemption is recorded on the decision, never an
+    // invented edge number, and it can only ever produce
+    // EnterPaperResearch (see research_mode below). When the mode is off,
+    // or an edge value exists, this path is unreachable.
+    let calibration_exempt =
+        x.calibration_mode_allowed && gross_edge.is_none() && cost_measured_ok;
+    if x.execution.sell_quote_fresh && quote_age_ok && depth_ok && impact_ok && (cost_ok || calibration_exempt) {
         stages += 1;
         score += 15;
+        if calibration_exempt {
+            reasons.push("calibration_mode_edge_uncalibrated");
+        }
     } else {
         reasons.push("exitability_or_net_edge_after_all_in_costs_failed");
         watch = true;
     }
 
     // 7. Strategy health. A losing/unproven strategy may observe but not open new risk.
-    let research_mode = match x.strategy_cohort {
+    let mut research_mode = match x.strategy_cohort {
         Some(TraderCohort::ConsistentlyProfitable) => { stages += 1; score += 5; false }
         Some(TraderCohort::Losing) => {
             reasons.push("strategy_closed_trade_cohort_losing");
@@ -232,6 +255,12 @@ pub fn evaluate_entry(x: &StrategyInput) -> StrategyDecision {
             true
         }
     };
+    // A calibration exemption can only ever authorize a research entry:
+    // even a ConsistentlyProfitable cohort cannot turn an uncalibrated
+    // stage 5 into a non-research EnterPaper.
+    if calibration_exempt {
+        research_mode = true;
+    }
 
     // 6. Account risk. Reject instead of silently clipping invalid risk parameters.
     let entry = x.candles.last().map(|c| c.close).unwrap_or(f64::NAN);
@@ -287,6 +316,7 @@ pub fn evaluate_entry(x: &StrategyInput) -> StrategyDecision {
         stages_passed: stages,
         stages_total: total,
         research_mode,
+        calibration_mode: calibration_exempt,
     }
 }
 
@@ -347,6 +377,7 @@ mod tests {
             account:AccountRisk{equity_sol:10.0,risk_fraction:0.005,stop_distance_fraction:0.15,
                 max_position_sol:0.25,current_exposure_sol:0.0,max_exposure_sol:1.0,daily_loss_fraction:0.0},
             strategy_cohort:Some(TraderCohort::ConsistentlyProfitable),
+            calibration_mode_allowed:false,
         }
     }
 
@@ -458,5 +489,54 @@ mod tests {
     #[test] fn missing_critical_launch_fields_reject() {
         let mut x=fixture(); x.behaviour.creator_bundle_supply_pct=None;
         assert_eq!(evaluate_entry(&x).action,EntryAction::Reject);
+    }
+    // PAPER calibration mode (D1): stage 5 passes on a measured, admissible
+    // cost with no calibrated edge — research-only, labelled, never by
+    // inventing an edge value.
+    #[test] fn calibration_mode_allows_entry_with_uncalibrated_edge() {
+        let mut x=fixture();
+        x.execution.expected_gross_edge_fraction=None;
+        x.calibration_mode_allowed=true;
+        let d=evaluate_entry(&x);
+        assert_eq!(d.action,EntryAction::EnterPaperResearch);
+        assert!(d.research_mode);
+        assert!(d.calibration_mode);
+        assert!(d.reasons.contains(&"calibration_mode_edge_uncalibrated"));
+        assert_eq!(d.stages_passed, d.stages_total);
+    }
+    #[test] fn uncalibrated_edge_without_calibration_mode_is_watch_only() {
+        let mut x=fixture();
+        x.execution.expected_gross_edge_fraction=None;
+        let d=evaluate_entry(&x);
+        assert_eq!(d.action,EntryAction::Watch);
+        assert!(!d.calibration_mode);
+        assert!(d.reasons.contains(&"exitability_or_net_edge_after_all_in_costs_failed"));
+    }
+    #[test] fn calibration_mode_does_not_bypass_cost_ceiling() {
+        let mut x=fixture();
+        x.execution.expected_gross_edge_fraction=None;
+        x.execution.round_trip_cost_fraction=Some(0.25);
+        x.calibration_mode_allowed=true;
+        let d=evaluate_entry(&x);
+        assert_eq!(d.action,EntryAction::Watch);
+        assert!(!d.calibration_mode);
+    }
+    #[test] fn calibration_mode_never_produces_non_research_entry() {
+        // Even a ConsistentlyProfitable cohort cannot turn an uncalibrated
+        // stage 5 into EnterPaper; the fixture already has that cohort.
+        let mut x=fixture();
+        x.execution.expected_gross_edge_fraction=None;
+        x.calibration_mode_allowed=true;
+        let d=evaluate_entry(&x);
+        assert_ne!(d.action,EntryAction::EnterPaper);
+        assert!(d.research_mode);
+    }
+    #[test] fn calibration_mode_ignored_when_edge_is_calibrated() {
+        let mut x=fixture();
+        x.calibration_mode_allowed=true;
+        let d=evaluate_entry(&x);
+        assert_eq!(d.action,EntryAction::EnterPaper);
+        assert!(!d.calibration_mode);
+        assert!(!d.reasons.contains(&"calibration_mode_edge_uncalibrated"));
     }
 }

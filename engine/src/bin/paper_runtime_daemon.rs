@@ -8,7 +8,7 @@ use pumppilot_engine::paper_execution::{
 use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
 use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, decode_collector_strategy_input_json, CollectorAdapterError};
 use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
-use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, assess_jupiter_round_trip_quote, assess_jupiter_round_trip_quote_model, assess_pumpswap_round_trip_quote_model, jupiter_round_trip_cost_fraction, paper_exit_quote_model_eligible, paper_round_trip_cost_admits_entry, PumpswapRoundTripQuote, MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS};
+use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, assess_jupiter_round_trip_quote, assess_jupiter_round_trip_quote_model, assess_pumpswap_round_trip_quote_model, jupiter_round_trip_cost_fraction, paper_exit_quote_model_eligible, paper_round_trip_cost_admits_entry, paper_round_trip_cost_is_admissible, PumpswapRoundTripQuote, MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS};
 use pumppilot_engine::indicator_intelligence::{analyze as analyze_indicators, IndicatorAlignment};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -170,20 +170,43 @@ fn calibration_refresh_failure_log(error: &str) -> String {
 /// refresh fails closed (not ready): the daemon must not assume
 /// calibration from a stale read. The bounded client timeout (P2-3)
 /// keeps this read from racing the 60 s refresh cadence.
-fn evaluate_learning_calibration(client: &PaperLedgerClient) -> (bool, Option<String>) {
+/// Result of the periodic learning-calibration read: the feed/provider
+/// health gate (`ready`) and the PAPER calibration-mode flag from the
+/// same payload. The mode never bypasses `ready` — it only excuses an
+/// uncalibrated edge once the feed/provider gate passes. A failed or
+/// unreadable read reports the mode as disabled (fail-closed).
+#[derive(Debug, PartialEq)]
+struct LearningCalibrationEvaluation {
+    ready: bool,
+    calibration_mode_enabled: bool,
+    error: Option<String>,
+}
+
+fn evaluate_learning_calibration(client: &PaperLedgerClient) -> LearningCalibrationEvaluation {
     match client.runtime_calibration_status() {
         Ok(status) => {
             let ready = json_field(&status, "ready") == Some("true");
             let remaining = json_field(&status, "remaining_seconds").unwrap_or("unknown");
+            let calibration_mode_enabled = json_raw_value(&status, "calibration_mode")
+                .and_then(|mode| json_field(mode, "enabled"))
+                == Some("true");
             println!(
-                "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"learning_calibration_evaluated\",\"ready\":{},\"remaining_seconds\":\"{}\"}}",
-                ready, remaining,
+                "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"learning_calibration_evaluated\",\"ready\":{},\"calibration_mode_enabled\":{},\"remaining_seconds\":\"{}\"}}",
+                ready, calibration_mode_enabled, remaining,
             );
-            (ready, if ready { None } else { Some("learning_calibration_not_ready".to_string()) })
+            LearningCalibrationEvaluation {
+                ready,
+                calibration_mode_enabled,
+                error: if ready { None } else { Some("learning_calibration_not_ready".to_string()) },
+            }
         }
         Err(error) => {
             eprintln!("{}", calibration_refresh_failure_log(&error.to_string()));
-            (false, Some("learning_calibration_refresh_failed".to_string()))
+            LearningCalibrationEvaluation {
+                ready: false,
+                calibration_mode_enabled: false,
+                error: Some("learning_calibration_refresh_failed".to_string()),
+            }
         }
     }
 }
@@ -799,6 +822,7 @@ fn open_candidate_paper_position(
     quote_size_lamports: u64,
     pumpfun_pumpswap_quote: &str,
     calibration_ready: bool,
+    calibration_mode_allowed: bool,
 ) -> Result<Option<String>, String> {
     if book.risk_state().new_entries_frozen || book.risk_state().strategy_paused
         || book.positions().iter().any(|position| !position.closed && position.mint == mint) {
@@ -850,6 +874,12 @@ fn open_candidate_paper_position(
     build.refresh_execution_sell_quote(
         quote_age_with_elapsed_ms(quote.age_ms, quote_received_at),
     );
+    // PAPER calibration mode (D1): set the stage-5 exemption flag and
+    // drop the exit-quote/cost blocker when the edge is uncalibrated and
+    // the measured cost is admissible. The learning-calibration readiness
+    // gate above is untouched: the mode never excuses a feed or provider
+    // problem, only the missing edge.
+    build.apply_calibration_mode(calibration_mode_allowed);
     if !build.missing_evidence.is_empty() {
         return Ok(None);
     }
@@ -857,6 +887,7 @@ fn open_candidate_paper_position(
         &quote,
         build.input.execution.expected_gross_edge_fraction,
         build.input.execution.minimum_net_edge_fraction,
+        build.input.calibration_mode_allowed,
     )?;
     if !assessment.paper_model_eligible {
         return Ok(None);
@@ -939,13 +970,16 @@ fn open_candidate_paper_position(
     let resized_cost = jupiter_round_trip_cost_fraction(
         &quote, filled_size_sol * 1_000_000_000.0,
     );
+    let calibration_admits_resized_cost = build.input.calibration_mode_allowed
+        && build.input.execution.expected_gross_edge_fraction.is_none()
+        && resized_cost.map(paper_round_trip_cost_is_admissible).unwrap_or(false);
     let admits_resized_cost = match (
         resized_cost,
         build.input.execution.expected_gross_edge_fraction,
         build.input.execution.minimum_net_edge_fraction,
     ) {
         (Some(cost), Some(gross), Some(buffer)) => paper_round_trip_cost_admits_entry(cost, gross, buffer),
-        _ => false,
+        _ => calibration_admits_resized_cost,
     };
     if !admits_resized_cost {
         return Ok(None);
@@ -981,6 +1015,7 @@ fn open_candidate_paper_position(
         filled_size_sol * 1_000_000_000.0,
         build.input.execution.expected_gross_edge_fraction,
         build.input.execution.minimum_net_edge_fraction,
+        build.input.calibration_mode_allowed,
     ) else {
         return Ok(None);
     };
@@ -1036,8 +1071,8 @@ fn open_candidate_paper_position(
     );
     let route_binding_json = pumpswap_route_binding_json(&route_binding);
     let evidence = format!(
-        "{{\"source\":\"conservative_dual_quote_paper_model\",\"candidate_observation_id\":\"{}\",\"quote_id\":{},\"quote_age_ms\":{},\"quote_size_lamports\":{},\"buy_output_raw\":{},\"sell_output_lamports\":{},\"network_fees_complete\":true,\"transfer_fee_complete\":true,\"quote_only\":true,\"indicative_only\":true,\"transaction_built\":false,\"simulated\":false,\"execution_ready\":false,\"model_only\":true,\"live_execution_authorized\":false,\"slippage_reserve_bps_per_leg\":50,\"round_trip_cost_fraction\":{},\"stressed_net_return_pct\":{},\"pumpswap_round_trip_quote_assessment\":{},\"execution_route\":{},\"strategy_route\":{}}}",
-        candidate_observation_id, quote.quote_id, quote.age_ms, quote.quote_size_lamports,
+        "{{\"source\":\"conservative_dual_quote_paper_model\",\"calibration_mode\":{},\"candidate_observation_id\":\"{}\",\"quote_id\":{},\"quote_age_ms\":{},\"quote_size_lamports\":{},\"buy_output_raw\":{},\"sell_output_lamports\":{},\"network_fees_complete\":true,\"transfer_fee_complete\":true,\"quote_only\":true,\"indicative_only\":true,\"transaction_built\":false,\"simulated\":false,\"execution_ready\":false,\"model_only\":true,\"live_execution_authorized\":false,\"slippage_reserve_bps_per_leg\":50,\"round_trip_cost_fraction\":{},\"stressed_net_return_pct\":{},\"pumpswap_round_trip_quote_assessment\":{},\"execution_route\":{},\"strategy_route\":{}}}",
+        build.input.calibration_mode_allowed, candidate_observation_id, quote.quote_id, quote.age_ms, quote.quote_size_lamports,
         quote.buy_output_raw, quote.sell_output_lamports,
         round_trip_cost_fraction, actual_stressed_net_return_pct,
         &pumpswap_assessment_json, &route_binding_json, &route_binding_json,
@@ -1056,6 +1091,7 @@ fn open_candidate_paper_position(
 fn process_candidate_preselection(
     client: &PaperLedgerClient, account_id: &str, book: &mut PaperBook,
     runtime: &mut AdaptiveNetEdgeRuntime, calibration_ready: bool,
+    calibration_mode_allowed: bool,
 ) -> Result<(usize, Option<String>), String> {
     let candidate_batch_size: usize = env::var("PAPER_CANDIDATE_BATCH_SIZE")
         .unwrap_or_else(|_| "20".into()).parse()
@@ -1180,6 +1216,13 @@ fn process_candidate_preselection(
                             }
                         }
                     }
+                    // PAPER calibration mode (D1): apply the mode to the
+                    // assembled build before evaluation, so the stage-5
+                    // exemption can clear the exit-quote/cost entry when
+                    // the edge is uncalibrated and the cost is measured
+                    // and admissible. The learner-readiness gate is
+                    // untouched: this only excuses the missing edge.
+                    build.apply_calibration_mode(calibration_mode_allowed);
                     // The builder's missing-evidence gate is authoritative. Never bypass it
                     // by invoking the learner directly on a partially populated StrategyInput.
                     let base_decision = build.evaluate();
@@ -1240,6 +1283,7 @@ fn process_candidate_preselection(
                                     &quote,
                                     build.input.execution.expected_gross_edge_fraction,
                                     build.input.execution.minimum_net_edge_fraction,
+                                    build.input.calibration_mode_allowed,
                                 ) {
                                     Ok(model) => {
                                         quote_paper_model_eligible = model.paper_model_eligible;
@@ -1284,8 +1328,9 @@ fn process_candidate_preselection(
                     let reasons = decision.reasons.iter().map(|reason| format!("\"{}\"", reason))
                         .collect::<Vec<_>>().join(",");
                     let decision_json = format!(
-                        "{{\"action\":\"{:?}\",\"score\":{},\"research_mode\":{},\"stages_passed\":{},\"stages_total\":{},\"reasons\":[{}]}}",
+                        "{{\"action\":\"{:?}\",\"score\":{},\"research_mode\":{},\"calibration_mode\":{},\"stages_passed\":{},\"stages_total\":{},\"reasons\":[{}]}}",
                         decision.action, decision.score, decision.research_mode,
+                        decision.calibration_mode,
                         decision.stages_passed, decision.stages_total, reasons
                     );
                     (
@@ -1353,7 +1398,7 @@ fn process_candidate_preselection(
             ).map_err(|error| format!("candidate_entry_pending_watch_persist:{error}"))?;
             match open_candidate_paper_position(
                 client, account_id, book, runtime, mint, &observation_id, quote_size_lamports,
-                pumpfun_pumpswap_quote, calibration_ready,
+                pumpfun_pumpswap_quote, calibration_ready, calibration_mode_allowed,
             ) {
                 Ok(Some(position_id)) => {
                     client.record_candidate_strategy_decision(
@@ -2092,6 +2137,7 @@ mod tests {
             100_000_000.0,
             Some(0.08),
             Some(0.01),
+            false,
         )
         .unwrap();
         assert!(assessment.paper_model_eligible);
@@ -2220,8 +2266,7 @@ fn run() -> Result<(), String> {
         restored as u64, runtime.learner.recorded_count() as u64,
         0, 0, 0, 0, startup_error,
     ).map_err(|error| format!("paper_runtime_startup_heartbeat_failed:{error}"))?;
-    let (mut calibration_ready, mut calibration_error) =
-        evaluate_learning_calibration(&client);
+    let mut calibration = evaluate_learning_calibration(&client);
     let mut last_calibration_refresh = Instant::now();
     println!(
         "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"{}\",\"mode\":\"paper_only\",\"restored_positions\":{},\"restored_closed_outcomes\":{},\"new_entries_frozen\":{},\"strategy_paused\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
@@ -2234,7 +2279,14 @@ fn run() -> Result<(), String> {
         thread::sleep(Duration::from_secs(interval));
         cycles += 1;
         if last_calibration_refresh.elapsed() >= Duration::from_secs(60) {
-            (calibration_ready, calibration_error) = evaluate_learning_calibration(&client);
+            let previous_mode = calibration.calibration_mode_enabled;
+            calibration = evaluate_learning_calibration(&client);
+            if calibration.calibration_mode_enabled != previous_mode {
+                eprintln!(
+                    "paper_runtime_calibration_mode_transition enabled={} ready={}",
+                    calibration.calibration_mode_enabled, calibration.ready
+                );
+            }
             last_calibration_refresh = Instant::now();
         }
         let cycle_started = Instant::now();
@@ -2275,7 +2327,7 @@ fn run() -> Result<(), String> {
         }
 
         let (candidate_observations, candidate_error) =
-            match process_candidate_preselection(&client, &account_id, &mut book, &mut runtime, calibration_ready) {
+            match process_candidate_preselection(&client, &account_id, &mut book, &mut runtime, calibration.ready, calibration.calibration_mode_enabled) {
                 Ok((count, error)) => (count, error),
                 Err(error) => {
                     // Candidate ingestion is advisory only. Existing positions continue to be
@@ -2351,9 +2403,9 @@ fn run() -> Result<(), String> {
                 // The calibration gate has consequences for the heartbeat
                 // too: while the runtime is not calibrated it is degraded,
                 // not healthy, even when the cycle itself ran cleanly.
-                if !calibration_ready {
+                if !calibration.ready {
                     heartbeat_status = "degraded";
-                    heartbeat_error = calibration_error.clone()
+                    heartbeat_error = calibration.error.clone()
                         .or_else(|| Some("learning_calibration_not_ready".to_string()));
                 }
                 println!(
@@ -2581,14 +2633,19 @@ mod candidate_queue_json_tests {
         );
         assert_eq!(
             super::evaluate_learning_calibration(&calibration_client(port)),
-            (true, None),
+            super::LearningCalibrationEvaluation {
+                ready: true, calibration_mode_enabled: false, error: None,
+            },
         );
         let port = serve_one_calibration_response(
             r#"{"ready":false,"remaining_seconds":3600}"#,
         );
         assert_eq!(
             super::evaluate_learning_calibration(&calibration_client(port)),
-            (false, Some("learning_calibration_not_ready".to_string())),
+            super::LearningCalibrationEvaluation {
+                ready: false, calibration_mode_enabled: false,
+                error: Some("learning_calibration_not_ready".to_string()),
+            },
         );
         // No server listening: the refresh fails and the gate stays closed.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2596,8 +2653,32 @@ mod candidate_queue_json_tests {
         drop(listener);
         assert_eq!(
             super::evaluate_learning_calibration(&calibration_client(closed_port)),
-            (false, Some("learning_calibration_refresh_failed".to_string())),
+            super::LearningCalibrationEvaluation {
+                ready: false, calibration_mode_enabled: false,
+                error: Some("learning_calibration_refresh_failed".to_string()),
+            },
         );
+    }
+
+    #[test]
+    fn learning_calibration_read_parses_calibration_mode() {
+        // PAPER calibration mode (D1) rides in the same payload: an enabled
+        // mode is visible to the daemon, a missing object reads as disabled
+        // (fail-closed), and the mode never flips the readiness gate.
+        let port = serve_one_calibration_response(
+            r#"{"ready":false,"remaining_seconds":3600,"calibration_mode":{"enabled":true,"max_trades":30,"trades_opened":0}}"#,
+        );
+        let evaluation = super::evaluate_learning_calibration(&calibration_client(port));
+        assert!(!evaluation.ready);
+        assert!(evaluation.calibration_mode_enabled);
+        assert_eq!(evaluation.error, Some("learning_calibration_not_ready".to_string()));
+        let port = serve_one_calibration_response(
+            r#"{"ready":true,"remaining_seconds":0}"#,
+        );
+        let evaluation = super::evaluate_learning_calibration(&calibration_client(port));
+        assert!(evaluation.ready);
+        assert!(!evaluation.calibration_mode_enabled);
+        assert_eq!(evaluation.error, None);
     }
 
     #[test]
