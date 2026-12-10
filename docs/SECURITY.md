@@ -76,3 +76,8 @@ Amenazas: proveedor comprometido, metadata maliciosa, rotación de wallets, camb
   containers can reach it over the Docker network; host exposure stays
   loopback-only through the `127.0.0.1` port mapping. The API logs a warning
   whenever it binds all interfaces.
+
+## LIVE kill switch (implemented, audit §6 F1)
+- Kill switch: `live_kill_switch` (migration 066), a single global row engaged by default. `collector/live_kill_switch.py` CLI (`engage`, `release`, `status`) requires an operator name and a reason for every mutation and writes an append-only row to `live_kill_switch_events` in the same transaction. Engaging also disarms every armed account in the same transaction (with a `live_arming_events` row per account, so the arming audit stays consistent); releasing does not re-arm.
+- Gate evaluation: `collector/live_gates.py` (`evaluate_live_gate` / `require_live_gate`) and the Rust mirror in `engine/src/live_execution.rs` (`MainnetSubmissionPermit`, `evaluate_live_gate`). The gate denies unless the account is armed by a user, cluster is `mainnet-beta`, limits are configured, the amount is within `max_trade_sol`, the kill switch is released, and — for signing/broadcast — `PUMPPILOT_EXECUTION_CLUSTER=mainnet-beta` plus `PUMPPILOT_LIVE_SIGNING_APPROVED` / `PUMPPILOT_LIVE_BROADCAST_APPROVED` are `true` and `TURNKEY_MAINNET_ACCOUNT_ID` is set. All three env flags default to `false`/empty in compose and `.env.example`.
+- The executor re-reads the gate immediately before signing and before broadcast. The audited arming path itself (audit §6 F2) is `collector/live_arm.py` (PR #384) with its append-only `live_arming_events` audit (migration 065); the full execution path is documented in `docs/LIVE_EXECUTION.md`.
