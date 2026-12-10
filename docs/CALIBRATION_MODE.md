@@ -60,7 +60,9 @@ The research-only on-chain flow gate is unchanged and still applies.
    (`collector/paper_ledger.py`) locks the singleton mode row and checks
    enablement, expiry and budgets **in the same transaction as the insert**.
    A race between the daemon's 60 s view and the ledger state fails closed
-   here. `record_exit` folds each exit fill's incremental realized loss
+   here. Expiry is judged against server time, never the client-supplied
+   `observed_at`: a backdated observation must not outlive the mode window.
+   `record_exit` folds each exit fill's incremental realized loss
    into the loss budget (losses only; gains never extend it).
 
 ## Caps

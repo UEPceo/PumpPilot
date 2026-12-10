@@ -270,10 +270,12 @@ async def record_entry(
                 # Authoritative calibration gate: the mode row is locked here,
                 # in the same transaction as the insert, so the daemon's
                 # 60 s payload view can never authorize an entry the ledger
-                # would reject.
+                # would reject. Expiry is judged against server time, never
+                # the client-supplied observed_at: a backdated observation
+                # must not outlive the mode window.
                 mode = await _calibration_mode_row(conn)
                 rejection = calibration_mode_rejection(
-                    mode, now=observed_at, committed_cost=committed_cost
+                    mode, now=datetime.now(timezone.utc), committed_cost=committed_cost
                 )
                 if rejection is not None:
                     raise ValueError(rejection)

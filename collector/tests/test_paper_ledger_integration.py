@@ -521,6 +521,9 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         # PAPER calibration mode (D1): the optional calibration_mode flag
         # is accepted, stored, and part of the idempotency comparison;
         # a non-boolean value is rejected by the strict decision shape.
+        # Reset the shared singleton row first: other calibration tests
+        # mutate its caps, and this test asserts the seeded defaults.
+        await self.set_calibration_mode(enabled=False)
         secret = "internal-paper-integration-secret-000000"
         app = create_app(self.pool, "jwt-integration-secret-000000000000000000", secret)
         client = TestClient(TestServer(app))
@@ -1092,13 +1095,13 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         }
         return payload
 
-    async def persist_calibration_entry(self, payload, account_id):
+    async def persist_calibration_entry(self, payload, account_id, observed_at=None):
         return await record_entry(
             self.pool, account_id=account_id,
             decision=payload["decision"], evidence=payload["evidence"],
             request=payload["request"], fill=payload["fill"],
             position=payload["position"], engine_version="integration-test",
-            observed_at=datetime.now(timezone.utc),
+            observed_at=observed_at or datetime.now(timezone.utc),
         )
 
     async def test_calibration_entry_rejected_when_mode_disabled(self):
@@ -1120,6 +1123,16 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         payload = self.calibration_entry_payload("paper-calibration-expired-001")
         with self.assertRaisesRegex(ValueError, "calibration_mode_disabled"):
             await self.persist_calibration_entry(payload, research_id)
+
+    async def test_calibration_entry_with_backdated_observed_at_still_rejected_when_expired(self):
+        # The expiry gate judges server time, never the client-supplied
+        # observed_at: a backdated observation must not outlive the window.
+        research_id = await create_paper_account(self.pool, "research", "integration calibration research")
+        await self.set_calibration_mode(enabled=True, expires_in_days=1)
+        payload = self.calibration_entry_payload("paper-calibration-backdated-001")
+        backdated = datetime.now(timezone.utc) - timedelta(days=3)
+        with self.assertRaisesRegex(ValueError, "calibration_mode_disabled"):
+            await self.persist_calibration_entry(payload, research_id, observed_at=backdated)
 
     async def test_calibration_flag_requires_research_entry(self):
         research_id = await create_paper_account(self.pool, "research", "integration calibration research")
