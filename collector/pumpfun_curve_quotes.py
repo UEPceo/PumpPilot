@@ -608,6 +608,7 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                                         session, rpc_a=rpc_a, rpc_b=rpc_b,
                                         bearer_a=bearer_a, bearer_b=bearer_b,
                                         writable_accounts=[state.address],
+                                        reference_slot=state.slot,
                                     )
                                 except Exception as priority_exc:
                                     priority_error = _safe_fee_error_code(priority_exc)
