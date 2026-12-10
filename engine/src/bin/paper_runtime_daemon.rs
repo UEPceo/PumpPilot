@@ -85,14 +85,20 @@ fn runtime_observation_health<'a>(
 
 /// The startup heartbeat must not claim `ready` while the restored
 /// account is frozen or the strategy is paused: a frozen account cannot
-/// take new entries, so the runtime starts degraded, not ready.
+/// take new entries, so the runtime starts degraded, not ready. The
+/// same holds for the learning-calibration gate, evaluated just before
+/// this heartbeat: a runtime that has not yet established calibration
+/// must not announce `ready` on its first heartbeat, even though the
+/// first cycle heartbeat would correct it a moment later.
 fn startup_heartbeat_status(
-    new_entries_frozen: bool, strategy_paused: bool,
+    new_entries_frozen: bool, strategy_paused: bool, calibration_ready: bool,
 ) -> (&'static str, Option<&'static str>) {
     if new_entries_frozen {
         ("degraded", Some("paper_account_entries_frozen_at_startup"))
     } else if strategy_paused {
         ("degraded", Some("paper_strategy_paused_at_startup"))
+    } else if !calibration_ready {
+        ("degraded", Some("learning_calibration_not_ready_at_startup"))
     } else {
         ("ready", None)
     }
@@ -234,6 +240,47 @@ fn freeze_account_checked(
         );
         format!("paper_freeze_failed:{reason}")
     })
+}
+
+/// Consecutive in-cycle learner-refresh failures tolerated before the
+/// account is frozen. A single transient blip (a slow edge-history
+/// page, pool pressure, a `total` change mid-refresh) must not latch
+/// the account frozen until an operator unpauses it; the freeze fires
+/// only after sustained failure. The freeze itself is unchanged —
+/// checked, never silent — it just stops firing on the first blip.
+const LEARNER_REFRESH_FREEZE_AFTER_CONSECUTIVE_FAILURES: u32 = 3;
+
+/// Decide whether the sustained-failure threshold for a checked freeze
+/// has been reached. Pure, so the hysteresis boundary is unit-testable
+/// without a ledger client.
+fn learner_refresh_freeze_due(consecutive_failures: u32) -> bool {
+    consecutive_failures >= LEARNER_REFRESH_FREEZE_AFTER_CONSECUTIVE_FAILURES
+}
+
+/// Handle a failed in-cycle learner refresh with hysteresis: count the
+/// failure, freeze (checked, never silent) only once the threshold is
+/// reached, and never kill the daemon for the refresh error itself.
+/// Returns the updated consecutive-failure count. A refused freeze is
+/// a loud error, so the caller stops instead of operating unfrozen
+/// after an integrity failure.
+fn learner_refresh_failure_checked(
+    client: &PaperLedgerClient, account_id: &str,
+    consecutive_failures: u32, error: &str,
+) -> Result<u32, String> {
+    let consecutive_failures = consecutive_failures.saturating_add(1);
+    eprintln!(
+        "paper_runtime_adaptive_learning_refresh_failed={};consecutive_failures={}",
+        error, consecutive_failures
+    );
+    if learner_refresh_freeze_due(consecutive_failures) {
+        freeze_account_checked(client, account_id, "adaptive_learning_history_refresh_failed")
+            .map_err(|freeze_error| format!("adaptive_learning_history_refresh_failed:{freeze_error}"))?;
+        eprintln!(
+            "paper_runtime_adaptive_learning_refresh_freeze_applied;consecutive_failures={}",
+            consecutive_failures
+        );
+    }
+    Ok(consecutive_failures)
 }
 
 
@@ -2257,8 +2304,14 @@ fn run() -> Result<(), String> {
         println!("P0_STRATEGY_PREFLIGHT_APPROVED mint={}", mint);
         return Ok(());
     }
+    // Evaluate the calibration gate before announcing readiness: the
+    // startup heartbeat must not claim `ready` while calibration is
+    // not established.
+    let mut calibration = evaluate_learning_calibration(&client);
+    let mut last_calibration_refresh = Instant::now();
     let (startup_status, startup_error) = startup_heartbeat_status(
         book.risk_state().new_entries_frozen, book.risk_state().strategy_paused,
+        calibration.ready,
     );
     client.record_runtime_heartbeat(
         &account_id, &instance_id, startup_status, started_at_ms, now_ms(), 0,
@@ -2266,8 +2319,6 @@ fn run() -> Result<(), String> {
         restored as u64, runtime.learner.recorded_count() as u64,
         0, 0, 0, 0, startup_error,
     ).map_err(|error| format!("paper_runtime_startup_heartbeat_failed:{error}"))?;
-    let mut calibration = evaluate_learning_calibration(&client);
-    let mut last_calibration_refresh = Instant::now();
     println!(
         "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"{}\",\"mode\":\"paper_only\",\"restored_positions\":{},\"restored_closed_outcomes\":{},\"new_entries_frozen\":{},\"strategy_paused\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
         startup_status, book.positions().len(), restored, book.risk_state().new_entries_frozen,
@@ -2275,6 +2326,10 @@ fn run() -> Result<(), String> {
     );
 
     let mut cycles = 0u64;
+    // Consecutive in-cycle learner-refresh failures across both refresh
+    // sites. A success at either site resets it; the freeze fires only
+    // after sustained failure (see learner_refresh_failure_checked).
+    let mut learner_refresh_failures = 0u32;
     loop {
         thread::sleep(Duration::from_secs(interval));
         cycles += 1;
@@ -2310,13 +2365,17 @@ fn run() -> Result<(), String> {
         // Refresh adaptive learning from newly closed, reconciled ledger outcomes on
         // every healthy cycle. The runtime validates pagination, ordering and duplicates
         // before swapping in the updated learner state. A broken history refresh freezes
-        // new entries but does not stop management/reconciliation of existing positions.
+        // new entries only after sustained failure (hysteresis) but does not stop
+        // management/reconciliation of existing positions.
         let learned_outcomes = match runtime.refresh_learner_history(&client, &account_id) {
-            Ok(count) => count,
+            Ok(count) => {
+                learner_refresh_failures = 0;
+                count
+            }
             Err(error) => {
-                freeze_account_checked(&client, &account_id, "adaptive_learning_history_refresh_failed")
-                    .map_err(|freeze_error| format!("adaptive_learning_history_refresh_failed:{freeze_error}"))?;
-                eprintln!("paper_runtime_adaptive_learning_refresh_failed={error}");
+                learner_refresh_failures = learner_refresh_failure_checked(
+                    &client, &account_id, learner_refresh_failures, &error,
+                )?;
                 0
             }
         };
@@ -2390,8 +2449,14 @@ fn run() -> Result<(), String> {
         }
 
         // Append only newly committed outcomes after the full position snapshot reconciles.
+        // This mirrors the pre-entry refresh above: a transient failure
+        // records a degraded heartbeat and counts toward the freeze
+        // hysteresis, but never kills the daemon — the next cycle retries
+        // the refresh. Only a refused freeze stops the daemon, as in the
+        // pre-entry refresh.
         match runtime.refresh_learner_history(&client, &account_id) {
             Ok(outcomes) => {
+                learner_refresh_failures = 0;
                 let (mut heartbeat_status, heartbeat_error) = runtime_observation_health(
                     candidate_observations,
                     candidate_error.as_deref(),
@@ -2430,10 +2495,11 @@ fn run() -> Result<(), String> {
                 );
                 eprintln!("paper_runtime_edge_history_failure={}",
                          safe_heartbeat_error(&error));
-                if let Err(freeze_error) = freeze_account_checked(&client, &account_id, "periodic_edge_history_recovery_failed") {
-                    return Err(format!("periodic_edge_history_recovery_failed:{freeze_error}"));
-                }
-                return Err(error);
+                learner_refresh_failures = learner_refresh_failure_checked(
+                    &client, &account_id, learner_refresh_failures, &error,
+                )?;
+                // No `return Err`: the cycle ends degraded and the next
+                // cycle retries the refresh.
             }
         }
         if max_cycles > 0 && cycles >= max_cycles {
@@ -2575,17 +2641,143 @@ mod candidate_queue_json_tests {
             ("degraded", Some("paper_strategy_paused")),
         );
         assert_eq!(
-            super::startup_heartbeat_status(false, false),
+            super::startup_heartbeat_status(false, false, true),
             ("ready", None),
         );
         assert_eq!(
-            super::startup_heartbeat_status(true, false),
+            super::startup_heartbeat_status(true, false, true),
             ("degraded", Some("paper_account_entries_frozen_at_startup")),
         );
         assert_eq!(
-            super::startup_heartbeat_status(false, true),
+            super::startup_heartbeat_status(false, true, true),
             ("degraded", Some("paper_strategy_paused_at_startup")),
         );
+    }
+
+    #[test]
+    fn startup_heartbeat_is_degraded_when_calibration_is_not_ready() {
+        // The calibration gate is evaluated before the startup heartbeat
+        // is recorded, so the first heartbeat must not claim `ready`
+        // while calibration is still unestablished.
+        assert_eq!(
+            super::startup_heartbeat_status(false, false, false),
+            ("degraded", Some("learning_calibration_not_ready_at_startup")),
+        );
+        assert_eq!(
+            super::startup_heartbeat_status(true, false, false),
+            ("degraded", Some("paper_account_entries_frozen_at_startup")),
+        );
+        assert_eq!(
+            super::startup_heartbeat_status(false, true, false),
+            ("degraded", Some("paper_strategy_paused_at_startup")),
+        );
+    }
+
+    #[test]
+    fn learner_refresh_freeze_fires_only_after_three_consecutive_failures() {
+        assert!(!super::learner_refresh_freeze_due(0));
+        assert!(!super::learner_refresh_freeze_due(1));
+        assert!(!super::learner_refresh_freeze_due(2));
+        assert!(super::learner_refresh_freeze_due(3));
+        assert!(super::learner_refresh_freeze_due(4));
+    }
+
+    #[test]
+    fn one_or_two_refresh_failures_do_not_attempt_a_freeze() {
+        // Point the client at a port nothing listens on: any freeze
+        // attempt would fail loudly, so returning Ok proves no freeze
+        // was attempted for the first two consecutive failures.
+        let client = PaperLedgerClient::new(
+            "http://127.0.0.1:1", &"x".repeat(32), Duration::from_secs(1),
+        ).expect("test client builds");
+        let failures = super::learner_refresh_failure_checked(
+            &client, "test-account-id", 0, "edge_history_changed_during_refresh",
+        ).expect("first failure must not freeze");
+        assert_eq!(failures, 1);
+        let failures = super::learner_refresh_failure_checked(
+            &client, "test-account-id", failures, "edge_history_changed_during_refresh",
+        ).expect("second failure must not freeze");
+        assert_eq!(failures, 2);
+        // The third consecutive failure does attempt the freeze, and the
+        // refused freeze fails closed with its reason.
+        let error = super::learner_refresh_failure_checked(
+            &client, "test-account-id", failures, "edge_history_changed_during_refresh",
+        ).expect_err("third failure must attempt the freeze");
+        assert_eq!(error, "adaptive_learning_history_refresh_failed:paper_freeze_failed:adaptive_learning_history_refresh_failed");
+    }
+
+    fn serve_freeze_requests() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let freeze_requests = Arc::new(AtomicUsize::new(0));
+        let counted = freeze_requests.clone();
+        thread::spawn(move || {
+            while let Ok((mut socket, _)) = listener.accept() {
+                // Read the full request (headers + Content-Length body)
+                // before responding: closing the socket while the client
+                // is still writing the freeze body resets the connection
+                // and the client reports a read failure.
+                let mut received = Vec::new();
+                let mut chunk = [0u8; 512];
+                let mut header_end = None;
+                let mut content_length = 0usize;
+                loop {
+                    match socket.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => {
+                            received.extend_from_slice(&chunk[..count]);
+                            if header_end.is_none() {
+                                if let Some(pos) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    header_end = Some(pos + 4);
+                                    let headers = String::from_utf8_lossy(&received[..pos]);
+                                    for line in headers.lines() {
+                                        if line.to_ascii_lowercase().starts_with("content-length:") {
+                                            if let Some((_, v)) = line.split_once(':') {
+                                                content_length = v.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end {
+                                if received.len() >= end + content_length { break; }
+                            }
+                        }
+                    }
+                }
+                if received.starts_with(b"POST /internal/v1/paper/freeze") {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            }
+        });
+        (port, freeze_requests)
+    }
+
+    #[test]
+    fn third_consecutive_refresh_failure_freezes_exactly_once() {
+        use std::sync::atomic::Ordering;
+        let (port, freeze_requests) = serve_freeze_requests();
+        let client = PaperLedgerClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            "test-runtime-secret-which-is-longer-than-32-bytes",
+            Duration::from_secs(2),
+        ).unwrap();
+        let failures = super::learner_refresh_failure_checked(
+            &client, "test-account-id", 0, "edge_history_changed_during_refresh",
+        ).expect("first failure must not freeze");
+        let failures = super::learner_refresh_failure_checked(
+            &client, "test-account-id", failures, "edge_history_changed_during_refresh",
+        ).expect("second failure must not freeze");
+        assert_eq!(freeze_requests.load(Ordering::SeqCst), 0);
+        let failures = super::learner_refresh_failure_checked(
+            &client, "test-account-id", failures, "edge_history_changed_during_refresh",
+        ).expect("third failure freezes and the freeze succeeds");
+        assert_eq!(failures, 3);
+        // The server saw exactly one freeze POST across the three calls.
+        assert_eq!(freeze_requests.load(Ordering::SeqCst), 1);
     }
 
     fn serve_one_calibration_response(body: &'static str) -> u16 {
