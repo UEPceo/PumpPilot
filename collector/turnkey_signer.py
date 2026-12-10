@@ -35,6 +35,35 @@ def _configuration() -> dict[str, str]:
     }
 
 
+def describe_turnkey_credential_exposure() -> dict[str, object]:
+    """Describe Turnkey credential exposure without returning any secret value.
+
+    Audit §6 F5: the Turnkey API private key lives in the API container
+    because the Devnet runners sign through it. That is only justified while
+    a Devnet signing path is actually enabled; otherwise the credential is
+    loaded without benefit. The API logs a warning at startup when
+    ``unused_signing_credential`` is true.
+    """
+    config = _configuration()
+    cluster = os.getenv("PUMPPILOT_EXECUTION_CLUSTER", "").strip().lower()
+    runner_enabled = (
+        os.getenv("PUMPPILOT_DEVNET_PUMP_RUNNER_ENABLED", "").strip().lower() == "true"
+        or os.getenv("PUMPPILOT_DEVNET_ORCA_RUNNER_ENABLED", "").strip().lower() == "true"
+    )
+    signing_approved = (
+        os.getenv("PUMPPILOT_DEVNET_SIGNING_APPROVED", "").strip().lower() == "true"
+    )
+    signing_possible = bool(runner_enabled and signing_approved and cluster == "devnet")
+    return {
+        "private_key_configured": bool(config["api_private_key"]),
+        "devnet_runner_enabled": runner_enabled,
+        "signing_approved": signing_approved,
+        "execution_cluster": cluster,
+        "signing_possible": signing_possible,
+        "unused_signing_credential": bool(config["api_private_key"] and not signing_possible),
+    }
+
+
 async def turnkey_connection_status(
     expected_account_id: str | None = None, force_refresh: bool = False,
     account_binding: str = "paper_account_id",

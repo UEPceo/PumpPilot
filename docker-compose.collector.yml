@@ -64,6 +64,10 @@ services:
       TURNKEY_PAPER_ACCOUNT_ID: ${TURNKEY_PAPER_ACCOUNT_ID:-}
       TURNKEY_DEVNET_PUMP_ACCOUNT_ID: ${TURNKEY_DEVNET_PUMP_ACCOUNT_ID:-}
       TURNKEY_API_BASE_URL: ${TURNKEY_API_BASE_URL:-https://api.turnkey.com}
+      # Audit §6 F8: 0.0.0.0 inside this container lets the other services
+      # reach the API over the Docker network. Host exposure stays
+      # loopback-only via the 127.0.0.1 port mapping below. A bare
+      # `python -m collector.api` run defaults to 127.0.0.1 instead.
       COLLECTOR_API_HOST: ${COLLECTOR_API_HOST:-0.0.0.0}
       COLLECTOR_API_PORT: ${COLLECTOR_API_PORT:-8080}
     ports:

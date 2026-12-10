@@ -2,14 +2,23 @@
 
 Every Mainnet step (build, sign, broadcast, reconcile) must pass
 ``evaluate_live_gate`` immediately before it runs. The gate reads durable
-state only: ``live_execution_controls`` (migration 027) for the arming state
-and ``live_kill_switch`` (migration 064) for the global kill switch, plus the
+state only: ``live_execution_controls`` (migration 027, arming columns and
+explicit-cluster rule from migration 065) for the arming state and
+``live_kill_switch`` (migration 066) for the global kill switch, plus the
 deploy-time environment approval flags. There is no in-memory or default-allow
 path: a missing row, a missing flag, or an engaged kill switch denies.
 
+Auditing lives where the state lives: arming changes are recorded in
+``live_arming_events`` by ``collector/live_arm.py`` (migration 065),
+kill-switch changes in ``live_kill_switch_events`` by
+``collector/live_kill_switch.py`` (migration 066), and gate denials at
+execution time in the live journal (``live_execution_events``).
+
 Dynamic limits (daily loss, open positions) are enforced by the executor
-against the live journal; this gate enforces the static preconditions
-(armed mode, cluster, configured limits, kill switch released, env flags).
+against the live journal and the calibration risk state
+(``collector/live_risk.py``, migration 064); this gate enforces the static
+preconditions (armed mode, cluster, configured limits, kill switch
+released, env flags).
 """
 from __future__ import annotations
 
@@ -55,7 +64,9 @@ class LiveGateState:
 
     account_id: str
     mode: str
-    cluster: str
+    # Cluster is NULL until an operator explicitly chooses one (migration
+    # 065 removed the silent mainnet-beta default); NULL denies the gate.
+    cluster: str | None
     armed_by_user: bool
     armed_at: str | None
     max_trade_sol: Decimal
@@ -178,10 +189,11 @@ async def load_live_gate_state(conn, account_id: str) -> LiveGateState | None:
     kill_engaged = True if kill is None else bool(kill["engaged"])
     kill_reason = None if kill is None else kill["reason"]
     armed_at = row["armed_at"]
+    cluster = row["cluster"]
     return LiveGateState(
         account_id=str(row["account_id"]),
         mode=str(row["mode"]),
-        cluster=str(row["cluster"]),
+        cluster=None if cluster is None else str(cluster),
         armed_by_user=bool(row["armed_by_user"]),
         armed_at=armed_at.isoformat() if armed_at is not None and hasattr(armed_at, "isoformat") else armed_at,
         max_trade_sol=_decimal(row["max_trade_sol"], "max_trade_sol"),
@@ -192,34 +204,6 @@ async def load_live_gate_state(conn, account_id: str) -> LiveGateState | None:
     )
 
 
-async def append_live_audit(
-    conn, *, actor: str, action: str, reason: str,
-    account_id: str | None = None, details: dict[str, Any] | None = None,
-) -> None:
-    """Append one row to the append-only audit trail (same transaction as the mutation)."""
-    import json
-
-    allowed_actions = {
-        "limits_set", "armed", "disarmed",
-        "kill_switch_engaged", "kill_switch_released",
-        "execution_allowed", "execution_denied",
-    }
-    if action not in allowed_actions:
-        raise ValueError("live_audit_action_invalid")
-    if not isinstance(actor, str) or not 1 <= len(actor) <= 128:
-        raise ValueError("live_audit_actor_invalid")
-    if not isinstance(reason, str) or not 1 <= len(reason) <= 280:
-        raise ValueError("live_audit_reason_invalid")
-    if details is not None and (not isinstance(details, dict)):
-        raise ValueError("live_audit_details_invalid")
-    await conn.execute(
-        """INSERT INTO live_execution_audit(account_id,actor,action,reason,details)
-           VALUES($1,$2,$3,$4,$5::jsonb)""",
-        account_id, actor, action, reason,
-        json.dumps(details or {}, separators=(",", ":"), ensure_ascii=False),
-    )
-
-
 async def require_live_gate(
     conn, account_id: str, *, amount_lamports: int | None = None,
     require_signing: bool = False, require_broadcast: bool = False,
@@ -227,9 +211,9 @@ async def require_live_gate(
     """Load state, evaluate, and raise LiveGateError unless allowed.
 
     This function does not write audit rows: the caller audits the decision
-    at its own decision point (the executor records execution_allowed /
-    execution_denied with the execution id), so a denial is never lost to a
-    rolled-back transaction.
+    at its own decision point (arming in ``live_arming_events``, kill-switch
+    changes in ``live_kill_switch_events``, execution denials in the live
+    journal), so a denial is never lost to a rolled-back transaction.
     """
     state = await load_live_gate_state(conn, account_id)
     result = evaluate_live_gate(

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import math
 import os
 import secrets
@@ -43,7 +44,17 @@ LAB_AUTH_RECHECK_SECONDS = 30
 POOL_KEY = web.AppKey("pool", object)
 JWT_SECRET_KEY = web.AppKey("jwt_secret", str)
 INTERNAL_PAPER_SECRET_KEY = web.AppKey("internal_paper_secret", str)
+# Audit §6 F3: one HMAC secret per execution surface. The PAPER secret must
+# never authenticate a Devnet swap request and vice versa, so a leak of one
+# cannot cross into the other. The LIVE secret is plumbed here so the future
+# LIVE endpoints (owned by the F2 arming workstream) have a distinct secret
+# from day one; no LIVE endpoint exists yet and this secret authenticates
+# nothing today.
+INTERNAL_DEVNET_SECRET_KEY = web.AppKey("internal_devnet_secret", str)
+INTERNAL_LIVE_SECRET_KEY = web.AppKey("internal_live_secret", str)
 GRAPH_STREAM_SLOTS_KEY = web.AppKey("graph_stream_slots", asyncio.Semaphore)
+
+LOG = logging.getLogger(__name__)
 
 
 def _json_time(value):
@@ -1873,10 +1884,9 @@ def _json_safe(value):
     return value
 
 
-async def authenticate_internal_paper(request: web.Request, body: bytes) -> None:
-    secret = request.app[INTERNAL_PAPER_SECRET_KEY]
+async def _authenticate_internal(request: web.Request, body: bytes, secret: str, disabled_text: str) -> None:
     if len(secret.encode("utf-8")) < 32:
-        raise web.HTTPServiceUnavailable(text="internal paper runtime is disabled")
+        raise web.HTTPServiceUnavailable(text=disabled_text)
     timestamp = request.headers.get("X-PumpPilot-Timestamp", "")
     nonce = request.headers.get("X-PumpPilot-Nonce", "")
     signature = request.headers.get("X-PumpPilot-Signature", "")
@@ -1885,7 +1895,9 @@ async def authenticate_internal_paper(request: web.Request, body: bytes) -> None
             secret, timestamp, nonce, request.method, request.path, body, signature,
         )
     except ValueError:
-        raise web.HTTPUnauthorized(text="invalid internal paper request")
+        raise web.HTTPUnauthorized(text="invalid internal request")
+    # The nonce table is shared across internal scopes on purpose: a nonce
+    # spent on a PAPER request cannot be replayed against a Devnet route.
     async with request.app[POOL_KEY].acquire() as conn:
         async with conn.transaction():
             inserted = await conn.fetchval(
@@ -1901,9 +1913,35 @@ async def authenticate_internal_paper(request: web.Request, body: bytes) -> None
             )
 
 
-async def _internal_json_body(request: web.Request) -> dict:
+async def authenticate_internal_paper(request: web.Request, body: bytes) -> None:
+    await _authenticate_internal(
+        request, body, request.app[INTERNAL_PAPER_SECRET_KEY],
+        "internal paper runtime is disabled",
+    )
+
+
+async def authenticate_internal_devnet(request: web.Request, body: bytes) -> None:
+    """Authenticate a Devnet runner request with the Devnet-only HMAC secret.
+
+    Audit §6 F3: the PAPER secret must not authenticate Devnet swap/plan
+    requests. Devnet routes stay disabled (503) until a dedicated
+    PUMPPILOT_INTERNAL_DEVNET_SECRET of at least 32 bytes is configured.
+    """
+    await _authenticate_internal(
+        request, body, request.app[INTERNAL_DEVNET_SECRET_KEY],
+        "internal devnet runtime is disabled",
+    )
+
+
+async def _internal_json_body(
+    request: web.Request,
+    secret_key: web.AppKey = INTERNAL_PAPER_SECRET_KEY,
+) -> dict:
     raw = await request.read()
-    await authenticate_internal_paper(request, raw)
+    if secret_key is INTERNAL_DEVNET_SECRET_KEY:
+        await authenticate_internal_devnet(request, raw)
+    else:
+        await authenticate_internal_paper(request, raw)
     try:
         value = json.loads(raw)
     except (ValueError, TypeError):
@@ -1911,6 +1949,11 @@ async def _internal_json_body(request: web.Request) -> dict:
     if not isinstance(value, dict):
         raise web.HTTPBadRequest(text="internal paper body must be an object")
     return value
+
+
+async def _internal_devnet_json_body(request: web.Request) -> dict:
+    """Read a Devnet runner body authenticated with the Devnet-only secret."""
+    return await _internal_json_body(request, INTERNAL_DEVNET_SECRET_KEY)
 
 
 def _required_object(body: dict, key: str) -> dict:
@@ -3996,8 +4039,12 @@ async def list_lab_events(request: web.Request) -> web.Response:
 
 
 async def internal_devnet_pump_plan(request: web.Request) -> web.Response:
-    """HMAC-authenticated unsigned-only Pump/PumpSwap Devnet plan compiler."""
-    body = await _internal_json_body(request)
+    """HMAC-authenticated unsigned-only Pump/PumpSwap Devnet plan compiler.
+
+    Authenticated with the Devnet-only HMAC secret (audit §6 F3); the PAPER
+    secret cannot call this route.
+    """
+    body = await _internal_devnet_json_body(request)
     required = {"request", "accounts", "account_evidence", "venue", "leg", "recent_blockhash"}
     if set(body) != required:
         raise web.HTTPBadRequest(text="invalid_devnet_pump_plan_request_shape")
@@ -4023,8 +4070,12 @@ async def internal_devnet_pump_plan(request: web.Request) -> web.Response:
 
 
 async def internal_devnet_pump_swap(request: web.Request) -> web.Response:
-    """HMAC-authenticated server-only Pump/PumpSwap Devnet runner."""
-    body = await _internal_json_body(request)
+    """HMAC-authenticated server-only Pump/PumpSwap Devnet runner.
+
+    Authenticated with the Devnet-only HMAC secret (audit §6 F3); the PAPER
+    secret cannot call this route.
+    """
+    body = await _internal_devnet_json_body(request)
     if set(body) != {"request", "unsigned_plan", "confirm_devnet_execution"}:
         raise web.HTTPBadRequest(text="invalid_devnet_pump_request_shape")
     if (not isinstance(body["request"], dict)
@@ -4058,8 +4109,11 @@ async def internal_devnet_pump_swap(request: web.Request) -> web.Response:
 
 
 async def internal_devnet_pump_recover(request: web.Request) -> web.Response:
-    """Read-only Pump Devnet journal/RPC recovery; it never signs or broadcasts."""
-    body = await _internal_json_body(request)
+    """Read-only Pump Devnet journal/RPC recovery; it never signs or broadcasts.
+
+    Authenticated with the Devnet-only HMAC secret (audit §6 F3).
+    """
+    body = await _internal_devnet_json_body(request)
     if body:
         raise web.HTTPBadRequest(text="devnet_pump_recovery_body_must_be_empty")
     if os.getenv("PUMPPILOT_DEVNET_PUMP_RUNNER_ENABLED", "").strip().lower() != "true":
@@ -4086,8 +4140,12 @@ async def internal_devnet_pump_recover(request: web.Request) -> web.Response:
 
 
 async def internal_devnet_orca_swap(request: web.Request) -> web.Response:
-    """HMAC-authenticated server-only Devnet Orca runner; never callable by Android clients."""
-    body = await _internal_json_body(request)
+    """HMAC-authenticated server-only Devnet Orca runner; never callable by Android clients.
+
+    Authenticated with the Devnet-only HMAC secret (audit §6 F3); the PAPER
+    secret cannot call this route.
+    """
+    body = await _internal_devnet_json_body(request)
     if set(body) != {"request", "unsigned_plan", "confirm_devnet_execution"}:
         raise web.HTTPBadRequest(text="invalid_devnet_orca_request_shape")
     if (not isinstance(body["request"], dict)
@@ -4125,8 +4183,11 @@ async def internal_devnet_orca_swap(request: web.Request) -> web.Response:
 
 
 async def internal_devnet_orca_recover(request: web.Request) -> web.Response:
-    """Read-only journal/RPC recovery; it never broadcasts or signs."""
-    body = await _internal_json_body(request)
+    """Read-only journal/RPC recovery; it never broadcasts or signs.
+
+    Authenticated with the Devnet-only HMAC secret (audit §6 F3).
+    """
+    body = await _internal_devnet_json_body(request)
     if body:
         raise web.HTTPBadRequest(text="devnet_orca_recovery_body_must_be_empty")
     if os.getenv("PUMPPILOT_DEVNET_ORCA_RUNNER_ENABLED", "").strip().lower() != "true":
@@ -4154,15 +4215,50 @@ async def internal_devnet_orca_recover(request: web.Request) -> web.Response:
     return web.json_response(result)
 
 
+def _validate_internal_secrets(
+    internal_paper_secret: str, internal_devnet_secret: str, internal_live_secret: str,
+) -> None:
+    """Fail startup when internal HMAC secrets are weak or shared (audit §6 F3).
+
+    Each configured secret must be at least 32 bytes, and no two configured
+    secrets may be equal: a leak of the PAPER secret must not authenticate
+    Devnet or LIVE requests. Unset secrets stay disabled (their routes answer
+    503) rather than falling back to another secret.
+    """
+    configured = [
+        ("PUMPPILOT_INTERNAL_PAPER_SECRET", internal_paper_secret),
+        ("PUMPPILOT_INTERNAL_DEVNET_SECRET", internal_devnet_secret),
+        ("PUMPPILOT_INTERNAL_LIVE_SECRET", internal_live_secret),
+    ]
+    present = [(name, value) for name, value in configured if value]
+    for name, value in present:
+        if len(value.encode("utf-8")) < 32:
+            raise ValueError(f"{name} must contain at least 32 bytes")
+    seen: dict[str, str] = {}
+    for name, value in present:
+        if value in seen:
+            raise ValueError(
+                f"{name} must differ from {seen[value]}: internal HMAC secrets "
+                "must be independent per execution surface"
+            )
+        seen[value] = name
+
+
 def create_app(
     pool: asyncpg.Pool, jwt_secret: str, internal_paper_secret: str = "",
+    internal_devnet_secret: str = "", internal_live_secret: str = "",
 ) -> web.Application:
     if len(jwt_secret.encode("utf-8")) < 32:
         raise ValueError("PUMPPILOT_JWT_SECRET must contain at least 32 bytes")
+    _validate_internal_secrets(
+        internal_paper_secret, internal_devnet_secret, internal_live_secret,
+    )
     app = web.Application(client_max_size=64 * 1024)
     app[POOL_KEY] = pool
     app[JWT_SECRET_KEY] = jwt_secret
     app[INTERNAL_PAPER_SECRET_KEY] = internal_paper_secret
+    app[INTERNAL_DEVNET_SECRET_KEY] = internal_devnet_secret
+    app[INTERNAL_LIVE_SECRET_KEY] = internal_live_secret
     app[GRAPH_STREAM_SLOTS_KEY] = asyncio.Semaphore(50)
     app.router.add_get("/health", health)
     app.router.add_get("/v1/strategy/telemetry", strategy_telemetry)
@@ -4213,14 +4309,42 @@ def create_app(
     return app
 
 
+def api_bind_host() -> str:
+    """Bind host for a bare ``python -m collector.api`` run.
+
+    Audit §6 F8: the default is loopback-only. Inside Docker Compose the
+    service sets COLLECTOR_API_HOST=0.0.0.0 explicitly because the
+    paper-runtime and localnet containers reach the API over the Docker
+    network; the host port mapping stays loopback-only (see
+    deployment/docker-compose.yml).
+    """
+    return os.getenv("COLLECTOR_API_HOST", "127.0.0.1").strip() or "127.0.0.1"
+
+
 async def main() -> None:
-    database_url = os.getenv("DATABASE_URL", "").strip()
+    from .database_url_guard import validated_database_url
+    from .turnkey_signer import describe_turnkey_credential_exposure
+
+    database_url = validated_database_url(os.getenv("DATABASE_URL", ""))
     jwt_secret = os.getenv("PUMPPILOT_JWT_SECRET", "")
     internal_paper_secret = os.getenv("PUMPPILOT_INTERNAL_PAPER_SECRET", "")
-    if not database_url:
-        raise RuntimeError("DATABASE_URL is required")
+    internal_devnet_secret = os.getenv("PUMPPILOT_INTERNAL_DEVNET_SECRET", "")
+    internal_live_secret = os.getenv("PUMPPILOT_INTERNAL_LIVE_SECRET", "")
     pool = await asyncpg.create_pool(database_url, min_size=2, max_size=12, command_timeout=15)
-    app = create_app(pool, jwt_secret, internal_paper_secret)
+    app = create_app(
+        pool, jwt_secret, internal_paper_secret,
+        internal_devnet_secret, internal_live_secret,
+    )
+    # Audit §6 F5: Turnkey signing credentials live in this container. Flag
+    # the exposure when they are configured but no Devnet signing path can
+    # use them, so an operator notices credentials loaded without benefit.
+    exposure = describe_turnkey_credential_exposure()
+    if exposure["unused_signing_credential"]:
+        LOG.warning(
+            "turnkey signing credentials are configured but no Devnet signing "
+            "path is enabled; remove TURNKEY_API_PRIVATE_KEY from this "
+            "container or enable the intended Devnet runner"
+        )
 
     async def close_pool(_app):
         await pool.close()
@@ -4228,8 +4352,14 @@ async def main() -> None:
     app.on_cleanup.append(close_pool)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
+    host = api_bind_host()
+    if host == "0.0.0.0":
+        LOG.warning(
+            "collector api binding 0.0.0.0: reachable on all container "
+            "interfaces; host exposure must stay loopback-only"
+        )
     site = web.TCPSite(
-        runner, host=os.getenv("COLLECTOR_API_HOST", "0.0.0.0"),
+        runner, host=host,
         port=int(os.getenv("COLLECTOR_API_PORT", "8080")),
     )
     await site.start()

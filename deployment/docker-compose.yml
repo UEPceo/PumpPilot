@@ -46,6 +46,13 @@ services:
       SOLANA_PROVIDER_B_ID: ${SOLANA_PROVIDER_B_ID:?Set stable SOLANA_PROVIDER_B_ID}
       PUMPPILOT_JWT_SECRET: ${PUMPPILOT_JWT_SECRET:?Set PUMPPILOT_JWT_SECRET}
       PUMPPILOT_INTERNAL_PAPER_SECRET: ${PUMPPILOT_INTERNAL_PAPER_SECRET:?Set PUMPPILOT_INTERNAL_PAPER_SECRET}
+      # Audit §6 F3: one HMAC secret per execution surface. The Devnet secret
+      # authenticates the Devnet runner routes; the PAPER secret cannot call
+      # them. The LIVE secret authenticates nothing yet (no LIVE endpoint
+      # exists); it is plumbed now so LIVE gets its own secret from day one.
+      # Generate each independently: openssl rand -hex 32
+      PUMPPILOT_INTERNAL_DEVNET_SECRET: ${PUMPPILOT_INTERNAL_DEVNET_SECRET:-}
+      PUMPPILOT_INTERNAL_LIVE_SECRET: ${PUMPPILOT_INTERNAL_LIVE_SECRET:-}
       # All Devnet runners are disabled unless explicitly enabled. Never set these to Mainnet.
       PUMPPILOT_DEVNET_ORCA_RUNNER_ENABLED: ${PUMPPILOT_DEVNET_ORCA_RUNNER_ENABLED:-false}
       PUMPPILOT_DEVNET_ORCA_BROADCAST_APPROVED: ${PUMPPILOT_DEVNET_ORCA_BROADCAST_APPROVED:-false}
@@ -67,9 +74,18 @@ services:
       TURNKEY_SUB_ORGANIZATION_ID: ${TURNKEY_SUB_ORGANIZATION_ID:-}
       TURNKEY_PRIVATE_KEY_ID: ${TURNKEY_PRIVATE_KEY_ID:-}
       TURNKEY_SOLANA_PUBLIC_KEY: ${TURNKEY_SOLANA_PUBLIC_KEY:-}
-      PUMPPILOT_PAPER_TAKER_PUBKEY: ${TURNKEY_SOLANA_PUBLIC_KEY:-}
+      # Audit §6 F6: PAPER quotes use their own dedicated taker identity, never
+      # the real Turnkey wallet pubkey. Set PUMPPILOT_PAPER_TAKER_PUBKEY to a
+      # fresh PAPER-only pubkey (throwaway keypair, pubkey only, private key
+      # discarded); unset means Jupiter quotes are requested without a taker.
+      # PAPER quote requests fail closed when this equals
+      # TURNKEY_SOLANA_PUBLIC_KEY.
+      PUMPPILOT_PAPER_TAKER_PUBKEY: ${PUMPPILOT_PAPER_TAKER_PUBKEY:-}
       TURNKEY_PAPER_ACCOUNT_ID: ${TURNKEY_PAPER_ACCOUNT_ID:-}
       TURNKEY_DEVNET_PUMP_ACCOUNT_ID: ${TURNKEY_DEVNET_PUMP_ACCOUNT_ID:-}
+      # Audit §6 F8: 0.0.0.0 inside this container is required so paper-runtime
+      # and the localnet worker can reach the API over the Docker network.
+      # Host exposure stays loopback-only via the 127.0.0.1 port mapping below.
       # Turnkey sub-organization account that owns the Mainnet signing key.
       # Required only for LIVE signing; the gate refuses without it.
       TURNKEY_MAINNET_ACCOUNT_ID: ${TURNKEY_MAINNET_ACCOUNT_ID:-}
@@ -109,7 +125,9 @@ services:
       SOLANA_PROVIDER_B_HTTP: ${SOLANA_PROVIDER_B_HTTP:?Set independent provider B HTTPS}
       SOLANA_PROVIDER_B_BEARER_TOKEN: ${SOLANA_PROVIDER_B_BEARER_TOKEN:-}
       # Public Turnkey address only; no signer credentials are exposed to the collector.
-      PUMPPILOT_PAPER_TAKER_PUBKEY: ${TURNKEY_SOLANA_PUBLIC_KEY:-}
+      # Audit §6 F6: PAPER quotes use a dedicated PAPER-only taker identity, never
+      # the real Turnkey wallet pubkey. See the api service for details.
+      PUMPPILOT_PAPER_TAKER_PUBKEY: ${PUMPPILOT_PAPER_TAKER_PUBKEY:-}
       COLLECTOR_COMMITMENT: confirmed
       # Conservative defaults: prioritize fresh events and preserve RPC quota headroom.
       COLLECTOR_MAX_HTTP_CONCURRENCY: ${COLLECTOR_MAX_HTTP_CONCURRENCY:-2}

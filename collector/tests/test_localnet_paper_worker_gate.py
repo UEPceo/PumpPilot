@@ -19,7 +19,7 @@ class LocalnetPaperWorkerVenueGateTests(unittest.TestCase):
         """
         env = {
             "PAPER_LOCALNET_WORKER_ENABLED": "true",
-            "DATABASE_URL": "postgresql://unused",
+            "DATABASE_URL": "postgresql://unused@127.0.0.1:5432/unused",
             "PAPER_ACCOUNT_ID": "00000000-0000-0000-0000-000000000001",
         }
         with patch.dict(os.environ, env, clear=False), patch(

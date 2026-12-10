@@ -189,6 +189,11 @@ def _validate_transaction_result(info: dict[str, Any], fee_quote: int, signature
 
 
 async def run_turnkey_devnet_smoke(expected_account_id: str, expected_public_key: str) -> dict[str, Any]:
+    # Audit §6 F4: this smoke test broadcasts a real Devnet transaction, so
+    # signing approval alone is not enough. Broadcast needs its own explicit
+    # flag, checked here before any signing or RPC call.
+    if os.getenv("PUMPPILOT_DEVNET_SMOKE_BROADCAST_APPROVED", "").strip().lower() != "true":
+        raise DevnetSmokeError("devnet_smoke_broadcast_not_approved")
     if os.getenv("PUMPPILOT_DEVNET_SIGNING_APPROVED", "").strip().lower() != "true":
         raise DevnetSmokeError("devnet_signing_not_approved")
     if os.getenv("PUMPPILOT_EXECUTION_CLUSTER", "").strip().lower() != "devnet":

@@ -10,10 +10,11 @@ Mainnet without the audited arming path and the kill switch.
 
 | Piece | State |
 |---|---|
-| Kill switch (audit F1) | Implemented: `live_kill_switch` table, migration 064, engaged by default |
-| Audited arming path (audit F2) | Implemented: `collector/live_arm.py` CLI + `live_execution_audit` trail |
+| Kill switch (audit F1) | Implemented in this PR: `live_kill_switch` table + `live_kill_switch_events` audit (migration 066), engaged by default; `collector/live_kill_switch.py` CLI |
+| Audited arming path (audit F2) | Merged (PR #384): `collector/live_arm.py` CLI + `live_arming_events` audit (migration 065); cluster must be explicitly chosen, no silent mainnet-beta default |
+| Calibration risk limits | Merged (PR #387): USD limits + total-loss halt latch, `collector/live_risk.py` + `engine/src/live_risk.rs` (migration 064) |
 | Gate evaluation | Implemented: `collector/live_gates.py` (Python) and `engine/src/live_execution.rs` (Rust contract) |
-| Mainnet execution runner (build/sign/broadcast/confirm/reconcile) | Follow-up PR: `collector/live_execution.py` + `collector/live_rpc.py` + `collector/live_execution_journal.py` (migration 065) |
+| Mainnet execution runner (build/sign/broadcast/confirm/reconcile) | Follow-up PR: `collector/live_execution.py` + `collector/live_rpc.py` + `collector/live_execution_journal.py` (migration 067) |
 | Turnkey Mainnet signing | Follow-up PR: `collector/turnkey_signer.py` (`sign_mainnet_*`), requires `TURNKEY_MAINNET_ACCOUNT_ID` |
 | Daemon/worker wiring (live worker claiming decisions) | Not wired: the runner is callable in-process; no HTTP trigger, no daemon loop calls it |
 | LIVE fills feeding the learner/outcomes | Not wired: reconciled fills live in the live journal only |
@@ -25,7 +26,7 @@ Mainnet without the audited arming path and the kill switch.
 1. No `live_execution_controls` row for the account.
 2. Mode is not `armed`.
 3. Not armed by a user (`armed_by_user` / `armed_at` missing).
-4. Cluster is not `mainnet-beta`.
+4. Cluster is not `mainnet-beta` (NULL — no cluster explicitly chosen — denies).
 5. Any limit is zero (`max_trade_sol`, `max_daily_loss_sol`, `max_open_positions`).
 6. Amount exceeds `max_trade_sol` (when an amount is supplied).
 7. Kill switch engaged.
@@ -45,22 +46,42 @@ accepts it.
 
 ## Arming (operator CLI)
 
+The audited arming path is `collector/live_arm.py` (PR #384):
+
 ```bash
-python -m collector.live_arm set-limits --account-id <uuid> --operator <name> \
-  --reason "<why>" --max-trade-sol 0.5 --max-daily-loss-sol 1 --max-open-positions 1
-python -m collector.live_arm release-kill --operator <name> --reason "<why>"
-python -m collector.live_arm arm --account-id <uuid> --operator <name> --reason "<why>"
-python -m collector.live_arm status --account-id <uuid>
-python -m collector.live_arm engage-kill --operator <name> --reason "<why>"  # full stop
-python -m collector.live_arm disarm --account-id <uuid> --operator <name> --reason "<why>"
+python -m collector.live_arm --account-id <uuid> --action armed \
+  --operator <name> --reason "<why>" --cluster mainnet-beta \
+  --capital-sol 100 --max-trade-sol 0.5 --max-daily-loss-sol 1 \
+  --max-open-positions 1
+python -m collector.live_arm --account-id <uuid> --action disabled \
+  --operator <name> --reason "<why>"   # safety action, never blocked
 ```
 
-Rules: `arm` fails while the kill switch is engaged or limits are unset.
-`engage-kill` engages the kill switch **and** disarms every armed account in
-the same transaction. `release-kill` does not re-arm anything. Every mutation
-writes an append-only row to `live_execution_audit` in the same transaction.
-Arming alone does not enable signing or broadcast — the deploy-time env flags
-above are checked by the gate at execution time.
+Rules: arming refuses without an explicit cluster, without all calibration
+limits, while the paper account is paused/frozen, or while the two-provider
+quorum is unhealthy. Re-arming with different parameters requires a disarm
+first. Every state change writes an append-only row to `live_arming_events`
+in the same transaction. Arming alone does not enable signing or broadcast —
+the deploy-time env flags are checked by the gate at execution time, and
+the kill switch must also be released.
+
+The kill switch is operated separately (`collector/live_kill_switch.py`):
+
+```bash
+python -m collector.live_kill_switch status
+python -m collector.live_kill_switch release --operator <name> --reason "<why>"
+python -m collector.live_kill_switch engage --operator <name> --reason "<why>"  # full stop
+```
+
+`engage` engages the kill switch **and** disarms every armed account in the
+same transaction (one `live_arming_events` row per account). `release` does
+not re-arm anything. Every mutation writes an append-only row to
+`live_kill_switch_events` in the same transaction.
+
+Calibration risk state (`collector/live_risk.py`, PR #387) is initialized
+separately by the operator and owns the total-loss halt latch; a halted
+account cannot trade however its arming mode reads. The runner must check
+that latch before signing (follow-up integration).
 
 ## Execution path (follow-up PR)
 
@@ -94,17 +115,20 @@ a retry replays the same execution instead of creating a second one.
    `PUMPPILOT_LIVE_SIGNING_APPROVED=true`,
    `PUMPPILOT_LIVE_BROADCAST_APPROVED=true` must be set explicitly at deploy
    time. They default to `false`/`paper` in compose and `.env.example`.
-3. **VPS deploy** — migration 064 must be applied and the code deployed
+3. **VPS deploy** — migrations 064 (calibration risk limits), 065 (arming
+   audit) and 066 (kill switch) must be applied and the code deployed
    (`deployment/apply_vps_update.sh`); no deploy has been done from this work.
-   (Migration 065, the live journal, ships with the runner PR.)
-4. **Operator arming decision** — limits + `release-kill` + `arm` via the CLI
-   above, with a reason. Activation is a separate explicit user decision.
+4. **Operator arming decision** — arm via `collector/live_arm.py` and
+   release the kill switch via `collector/live_kill_switch.py`, with reasons.
+   Activation is a separate explicit user decision.
 5. **Live worker wiring** — a worker that claims verified Enter decisions and
    calls `execute_live_order` (same enqueue/claim pattern as
-   `localnet_paper_worker.py`), plus daily-loss / open-position enforcement
-   against the live journal at the executor.
+   `localnet_paper_worker.py`), checking the calibration-risk halt latch
+   and enforcing dynamic limits against the live journal at the executor.
 6. **LIVE fills → learner** — reconciled fills are journaled; feeding them
-   into outcomes/scores/learner is a separate integration.
+   into outcomes/scores/learner is a separate integration. The USD realized
+   PnL in the calibration risk state also needs the reconciled fills
+   converted at execution-time SOL/USD — no price source is invented here.
 
 ## What this does not do
 

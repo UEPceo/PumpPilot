@@ -132,7 +132,7 @@ class LocalnetPaperWorkerTests(unittest.IsolatedAsyncioTestCase):
             "PAPER_ACCOUNT_ID": str(uuid4()),
         }
         with patch.dict(os.environ, env, clear=True):
-            with self.assertRaisesRegex(RuntimeError, "DATABASE_URL_required"):
+            with self.assertRaisesRegex(RuntimeError, "DATABASE_URL is required"):
                 await worker.main()
 
     async def test_enqueue_query_filters_only_the_latest_decision_per_mint(self):

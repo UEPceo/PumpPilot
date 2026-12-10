@@ -253,7 +253,9 @@ FROM (VALUES
   ('059_decoded_events_observed_at_index.sql'),
   ('060_paper_entry_freeze_cause.sql'),
   ('061_operator_paper_unpause.sql'),
-  ('062_raw_notification_expired_status.sql')
+  ('062_raw_notification_expired_status.sql'),
+  ('063_paper_single_open_position_and_risk_review.sql'),
+  ('065_live_arming_audit.sql')
 ) AS expected(version)
 LEFT JOIN schema_migrations applied ON applied.version=expected.version
 WHERE applied.version IS NULL;
@@ -459,7 +461,7 @@ fi
 echo
 echo "=== VPS update verification ==="
 "${COMPOSE[@]}" ps
-echo "Required schema migrations, including 057, 058, 059, 060, 061 and 062: applied"
+echo "Required schema migrations, including 057, 058, 059, 060, 061, 062, 063 and 065: applied"
 echo "Retry fairness index: valid"
 echo "Raw received_at index: valid"
 echo "Decoded observed_at index: valid"

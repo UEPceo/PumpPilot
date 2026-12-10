@@ -46,6 +46,7 @@ class LiveGateEvaluationTests(unittest.TestCase):
             ({"armed_by_user": False}, "live_gate_not_armed_by_user"),
             ({"armed_at": None}, "live_gate_not_armed_by_user"),
             ({"cluster": "devnet"}, "live_gate_cluster_not_mainnet"),
+            ({"cluster": None}, "live_gate_cluster_not_mainnet"),
             ({"max_trade_sol": Decimal("0")}, "live_gate_limits_missing"),
             ({"max_daily_loss_sol": Decimal("0")}, "live_gate_limits_missing"),
             ({"max_open_positions": 0}, "live_gate_limits_missing"),
@@ -163,6 +164,22 @@ class LiveGateLoadTests(unittest.IsolatedAsyncioTestCase):
         state = await load_live_gate_state(conn, "acct")
         self.assertTrue(state.kill_switch_engaged)
         self.assertIsNone(state.kill_switch_reason)
+
+    async def test_load_maps_null_cluster_to_none(self):
+        conn = FakeConn(
+            controls={
+                "acct": {
+                    "account_id": "acct", "mode": "disabled", "cluster": None,
+                    "armed_by_user": False, "armed_at": None,
+                    "max_trade_sol": Decimal("0"), "max_daily_loss_sol": Decimal("0"),
+                    "max_open_positions": 0,
+                }
+            },
+            kill={"engaged": True, "reason": "default_engaged_fail_closed"},
+        )
+        state = await load_live_gate_state(conn, "acct")
+        self.assertIsNone(state.cluster)
+        self.assertFalse(evaluate_live_gate(state)["allowed"])
 
     async def test_load_maps_control_and_kill_switch_rows(self):
         conn = FakeConn(

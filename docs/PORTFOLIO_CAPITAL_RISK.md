@@ -34,3 +34,13 @@ Migration `016_portfolio_exposure_limits.sql` adds:
 - `reserve_fraction`
 
 This is paper-only accounting. It is not a wallet balance, does not reserve real SOL and does not authorize live transactions. The portfolio limits reduce uncontrolled stacking but do not guarantee a maximum realized loss because price gaps and unavailable exits remain possible.
+
+## LIVE calibration risk limits
+
+The LIVE calibration limits are separate and USD-denominated:
+`docs/LIVE_CALIBRATION_RISK.md` (Rust gate `engine/src/live_risk.rs`,
+PostgreSQL layer `collector/live_risk.py`, migration 064). Same
+structure — per-trade cap, max open positions, daily and total loss
+limits with an automatic halt and explicit re-arm, per-bucket loss caps,
+60-day window — but for $50-$100 of real capital, and enforced without
+touching any PAPER limit above.
