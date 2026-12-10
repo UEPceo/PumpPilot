@@ -126,7 +126,7 @@ def _eligible(metrics: dict, min_train_trades: int) -> bool:
         return False
     if D(metrics["net_pnl_usd"]) <= 0 or metrics["profit_factor"] is None:
         return False
-    if D(metrics["profit_factor"]) < D("1.3"):
+    if D(metrics["profit_factor"]) < D("1.35"):
         return False
     if metrics["expectancy_lcb_95_hac"] is None or metrics["expectancy_lcb_95_hac"] <= 0:
         return False
@@ -296,7 +296,7 @@ def run_walk_forward(series: dict, events: list[dict], *,
     )
     gate_pass = (
         sufficient_folds == 3 and total_trades >= 500 and total_pnl > 0
-        and pf is not None and pf >= D("1.3")
+        and pf is not None and pf >= D("1.35")
         and oos_lcb is not None and oos_lcb > 0
         and oos_max_drawdown_pct <= D("15")
     )
@@ -322,7 +322,7 @@ def run_walk_forward(series: dict, events: list[dict], *,
             "enabled": min_volume_ratio > 0,
         },
         "selection_rules": {
-            "minimum_training_profit_factor": "1.3",
+            "minimum_training_profit_factor": "1.35",
             "minimum_training_expectancy_lower_bound": ">0",
             "maximum_training_drawdown_pct_starting_equity": "15",
             "minimum_training_trades": min_train_trades,
@@ -342,7 +342,7 @@ def run_walk_forward(series: dict, events: list[dict], *,
             "fold_count": len(folds),
             "profitability_gate": "pass" if gate_pass else "fail",
             "max_drawdown_pct_starting_equity": str(oos_max_drawdown_pct),
-            "minimum_profit_factor": "1.3",
+            "minimum_profit_factor": "1.35",
             "maximum_drawdown_pct_starting_equity": "15",
         },
         "no_trade_baseline": {"trades": 0, "net_pnl_usd": "0", "return_pct": "0"},
