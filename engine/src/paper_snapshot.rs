@@ -831,9 +831,9 @@ pub fn assess_jupiter_round_trip_quote_model(
 /// constant-product quote and the sell leg re-sells the whole received base
 /// balance back into the same pool at post-buy reserves, so the sell leg
 /// measures depth at the quoted size instead of assuming it. Amounts are raw
-/// lamports / raw base units. Only the base network fees are observed;
-/// priority fees, Jito tips and rent deposits are not measured by the
-/// collector quote and are covered only by the slippage reserve.
+/// lamports / raw base units. Network, priority and Jito-tip costs are separate
+/// components; every execution-cost component must be present before entry
+/// eligibility. The slippage reserve is not a substitute for missing fees.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PumpswapRoundTripQuote {
     pub quote_input_raw: u64,
@@ -1993,6 +1993,15 @@ mod tests {
         assert!(missing_fees.reasons.contains(&"network_fees_incomplete"));
         assert!(missing_fees.reasons.contains(&"execution_costs_incomplete"));
         assert!(missing_fees.reasons.contains(&"round_trip_cost_unmeasured"));
+
+        let mut costs_flag_false = pumpswap_round_trip(60_000);
+        costs_flag_false.costs_complete = false;
+        let costs_flag_false = assess_pumpswap_round_trip_quote_model(
+            &costs_flag_false, notional, Some(0.08), Some(0.01), false)
+        .unwrap();
+        assert!(!costs_flag_false.paper_model_eligible);
+        assert!(costs_flag_false.reasons.contains(&"execution_costs_incomplete"));
+        assert!(costs_flag_false.reasons.contains(&"round_trip_cost_unmeasured"));
 
         let mut missing_priority = pumpswap_round_trip(60_000);
         missing_priority.buy_priority_fee_raw = None;
