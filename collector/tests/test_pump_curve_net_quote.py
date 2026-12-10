@@ -35,7 +35,35 @@ class PumpCurveNetQuoteTests(unittest.TestCase):
         self.assertEqual(payload["tokens_received_raw"], payload["buy_tokens_gross_raw"])
         self.assertEqual(payload["tokens_delivered_to_curve_raw"], payload["tokens_received_raw"])
         self.assertFalse(payload["chain_costs"]["complete"])
+        self.assertFalse(payload["chain_costs"]["execution_costs_complete"])
         self.assertIsNone(payload["chain_costs"]["all_in_net_pnl_lamports"])
+        self.assertFalse(payload["execution_ready"])
+
+    def test_all_in_curve_pnl_includes_base_priority_and_explicit_non_jito_costs(self):
+        schedule = FeeScheduleEvidence(
+            protocol_fee_bps=100, creator_fee_bps=50, lp_fee_bps=20,
+            block0_fee_bps=0, token_program=TokenProgram.LEGACY,
+            token_transfer_fee_complete=True, fee_epoch=None,
+            source_slot=99, observed_slot=100, max_slot_age=2,
+        )
+        rates = PumpFeeRates(100, 50, 20)
+        payload = quote_curve_net_round_trip(
+            self.state, 100_000_000, (schedule, rates, {}),
+            buy_network_fee_lamports=5_000, sell_network_fee_lamports=5_000,
+            buy_priority_fee_lamports=2_000, sell_priority_fee_lamports=2_000,
+            buy_jito_tip_lamports=0, sell_jito_tip_lamports=0,
+            priority_fee_provenance={"source": "dual_rpc_p90", "common_samples": 10},
+        )
+        chain = payload["chain_costs"]
+        self.assertTrue(chain["execution_costs_complete"])
+        self.assertEqual(chain["buy_priority_fee_lamports"], 2_000)
+        self.assertEqual(chain["sell_jito_tip_lamports"], 0)
+        self.assertEqual(
+            chain["all_in_net_pnl_lamports"],
+            payload["trading_net_pnl_lamports"] - 14_000,
+        )
+        self.assertFalse(chain["cash_requirements_complete"])
+        self.assertFalse(chain["complete"])
         self.assertFalse(payload["execution_ready"])
 
     def test_block0_tax_only_applies_in_creation_slot(self):
