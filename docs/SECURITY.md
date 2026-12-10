@@ -14,7 +14,7 @@
 - Armar exige límites de calibración explícitos: `--capital-sol`, `--max-trade-sol`, `--max-daily-loss-sol` y `--max-open-positions` (máx. 5, el techo PAPER). Ningún límite individual puede superar el capital desplegado.
 - Armar se niega si la cuenta PAPER está pausada/congelada o si el quorum de dos proveedores no está sano. Desarmar es una acción de seguridad y nunca se bloquea por salud de proveedores ni por pausa.
 - Cada cambio de estado queda en `live_arming_events` (append-only: UPDATE/DELETE rechazados por trigger) con operador, motivo, marca temporal, cluster, capital y límites; la fila de control refleja además quién armó, por qué y con cuánto capital. Re-armar con parámetros distintos exige desarmar primero.
-- Armar la fila de control no habilita ninguna ejecución por sí solo: ningún executor lee hoy `mode='armed'`, y la activación es una decisión explícita posterior del operador. El kill switch global (F1) es trabajo paralelo pendiente; nada debe activarse solo por esta vía de armado hasta que exista.
+- Armar la fila de control no habilita ninguna ejecución por sí solo: ningún executor lee hoy `mode='armed'`, y la activación es una decisión explícita posterior del operador. El kill switch global (F1) está implementado (ver la sección «LIVE kill switch (implemented, audit §6 F1)» más abajo); nada debe activarse solo por esta vía de armado hasta que el operador libere el switch.
 - Los gates PAPER no se debilitan: el unpause de operador y la revisión de riesgo siguen rechazando cualquier cuenta cuyo modo live no sea `disabled`.
 
 ## Antes de conectar feeds
@@ -76,3 +76,8 @@ Amenazas: proveedor comprometido, metadata maliciosa, rotación de wallets, camb
   containers can reach it over the Docker network; host exposure stays
   loopback-only through the `127.0.0.1` port mapping. The API logs a warning
   whenever it binds all interfaces.
+
+## LIVE kill switch (implemented, audit §6 F1)
+- Kill switch: `live_kill_switch` (migration 066), a single global row engaged by default. `collector/live_kill_switch.py` CLI (`engage`, `release`, `status`) requires an operator name and a reason for every mutation and writes an append-only row to `live_kill_switch_events` in the same transaction. Engaging also disarms every armed account in the same transaction (with a `live_arming_events` row per account, so the arming audit stays consistent); releasing does not re-arm.
+- Gate evaluation: `collector/live_gates.py` (`evaluate_live_gate` / `require_live_gate`) and the Rust mirror in `engine/src/live_execution.rs` (`MainnetSubmissionPermit`, `evaluate_live_gate`). The gate denies unless the account is armed by a user, cluster is `mainnet-beta`, limits are configured, the amount is within `max_trade_sol`, the kill switch is released, and — for signing/broadcast — `PUMPPILOT_EXECUTION_CLUSTER=mainnet-beta` plus `PUMPPILOT_LIVE_SIGNING_APPROVED` / `PUMPPILOT_LIVE_BROADCAST_APPROVED` are `true` and `TURNKEY_MAINNET_ACCOUNT_ID` is set. All three env flags default to `false`/empty in compose and `.env.example`.
+- The executor re-reads the gate immediately before signing and before broadcast. The audited arming path itself (audit §6 F2) is `collector/live_arm.py` (PR #384) with its append-only `live_arming_events` audit (migration 065); the full execution path is documented in `docs/LIVE_EXECUTION.md`.

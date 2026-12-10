@@ -36,11 +36,18 @@ class LiveRiskIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def arm_account(self):
         """Arm the account the way the (separate) arming decision would:
-        mode='armed' with the stored controls the CHECK constraint requires."""
+        mode='armed' with the stored controls the CHECK constraint requires.
+        Migration 065 (audited arming, #384) requires an explicitly chosen
+        cluster plus the arming operator, reason and capital on the row;
+        arming without them is rejected fail-closed."""
         async with self.pool.acquire() as conn:
             await conn.execute(
                 """UPDATE live_execution_controls
                    SET mode='armed', armed_by_user=TRUE, armed_at=now(),
+                       cluster='devnet',
+                       armed_by='integration-test',
+                       armed_reason='live risk integration test arming',
+                       capital_sol=100,
                        max_trade_sol=1, max_daily_loss_sol=1, max_open_positions=1
                    WHERE account_id=$1""",
                 self.account_id,
