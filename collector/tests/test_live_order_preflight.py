@@ -346,6 +346,11 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
         with self.assertRaisesRegex(LiveOrderPreflightError, "jupiter_program_allowlist_missing"):
             self.parse(self.payload())
 
+    def test_order_preflight_requires_explicit_amm_owner_allowlist(self):
+        os.environ.pop("PUMPPILOT_LIVE_ALLOWED_AMM_PROGRAM_IDS", None)
+        with self.assertRaisesRegex(LiveOrderPreflightError, "jupiter_amm_owner_allowlist_missing"):
+            self.parse(self.payload())
+
     def test_transaction_guard_accepts_only_resolved_lookup_table_accounts(self):
         payer = Pubkey.from_string(TAKER)
         table_key = Pubkey.new_unique()
