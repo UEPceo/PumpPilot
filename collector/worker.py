@@ -72,6 +72,7 @@ BACKGROUND_TASK_RESTART_DELAY_SECONDS = float(
 )
 PENDING_RETRY_BATCH_SIZE = int(os.getenv("COLLECTOR_PENDING_RETRY_BATCH_SIZE", "20"))
 PENDING_RETRY_INTERVAL_SECONDS = float(os.getenv("COLLECTOR_PENDING_RETRY_INTERVAL_SECONDS", "15"))
+PENDING_RETRY_MAX_CONSECUTIVE_YIELDS = max(1, min(20, int(os.getenv("COLLECTOR_PENDING_RETRY_MAX_CONSECUTIVE_YIELDS", "3"))))
 PENDING_RETRY_QUEUE_HIGH_WATERMARK = float(os.getenv("COLLECTOR_PENDING_RETRY_QUEUE_HIGH_WATERMARK", "0.60"))
 PENDING_RETRY_QUEUE_LOW_WATERMARK = float(os.getenv("COLLECTOR_PENDING_RETRY_QUEUE_LOW_WATERMARK", "0.25"))
 PENDING_MAX_AGE_SECONDS = int(os.getenv("COLLECTOR_PENDING_MAX_AGE_SECONDS", "900"))
@@ -1162,10 +1163,26 @@ def should_pause_pending_retries(
     return occupancy >= high_watermark
 
 
+def pending_retry_batch_limit(
+    queue_paused: bool, consecutive_yields: int,
+    max_consecutive_yields: int, normal_batch_size: int,
+) -> int:
+    """Return zero while yielding, one for a fair-share retry, or the normal batch."""
+    if not 1 <= max_consecutive_yields <= 20:
+        raise ValueError("collector_pending_retry_yield_limit_invalid")
+    if not 1 <= normal_batch_size <= 100:
+        raise ValueError("collector_pending_retry_batch_size_invalid")
+    if not queue_paused:
+        return normal_batch_size
+    return 0 if consecutive_yields <= max_consecutive_yields else 1
+
+
 def validate_pending_retry_config() -> None:
     """Fail fast on deterministic pending-retry configuration errors."""
     if not 1 <= PENDING_RETRY_BATCH_SIZE <= 100 or PENDING_RETRY_INTERVAL_SECONDS <= 0:
         raise RuntimeError("collector pending retry batch/interval configuration is invalid")
+    if not 1 <= PENDING_RETRY_MAX_CONSECUTIVE_YIELDS <= 20:
+        raise RuntimeError("collector pending retry max consecutive yields must be between 1 and 20")
     if not 60 <= PENDING_MAX_AGE_SECONDS <= 604800:
         raise RuntimeError("collector pending retry max age must be between 60 and 604800 seconds")
     if not 0 <= PENDING_RETRY_QUEUE_LOW_WATERMARK < PENDING_RETRY_QUEUE_HIGH_WATERMARK <= 1:
@@ -1202,26 +1219,46 @@ async def reprocess_pending(
     """Retry raw-first notifications in bounded batches without starving live intake."""
     validate_pending_retry_config()
     retry_paused = False
+    consecutive_yields = 0
     last_backpressure_log = 0.0
     failure_delay = 5.0
     while True:
-        if decode_queue is not None:
-            retry_paused = should_pause_pending_retries(
-                decode_queue, retry_paused,
-                PENDING_RETRY_QUEUE_HIGH_WATERMARK, PENDING_RETRY_QUEUE_LOW_WATERMARK,
+        retry_paused = should_pause_pending_retries(
+            decode_queue, retry_paused,
+            PENDING_RETRY_QUEUE_HIGH_WATERMARK, PENDING_RETRY_QUEUE_LOW_WATERMARK,
+        ) if decode_queue is not None else False
+        if retry_paused:
+            consecutive_yields += 1
+            retry_batch_limit = pending_retry_batch_limit(
+                True, consecutive_yields,
+                PENDING_RETRY_MAX_CONSECUTIVE_YIELDS, PENDING_RETRY_BATCH_SIZE,
             )
-            if retry_paused:
+            if retry_batch_limit == 0:
                 now = asyncio.get_running_loop().time()
                 if now - last_backpressure_log >= 30:
                     LOG.info(
                         "pending_retry_yielded_to_live_queue queue_depth=%s queue_capacity=%s "
-                        "high_watermark=%.2f low_watermark=%.2f",
+                        "high_watermark=%.2f low_watermark=%.2f consecutive_yields=%s",
                         decode_queue.qsize(), decode_queue.maxsize,
                         PENDING_RETRY_QUEUE_HIGH_WATERMARK, PENDING_RETRY_QUEUE_LOW_WATERMARK,
+                        consecutive_yields,
                     )
                     last_backpressure_log = now
                 await asyncio.sleep(PENDING_RETRY_INTERVAL_SECONDS)
                 continue
+            # Reserve one retry slot after bounded live-priority yields. It uses
+            # the same semaphore and dual-provider gates as live work.
+            consecutive_yields = 0
+            LOG.info(
+                "pending_retry_fair_share queue_depth=%s queue_capacity=%s batch_limit=1",
+                decode_queue.qsize(), decode_queue.maxsize,
+            )
+        else:
+            consecutive_yields = 0
+            retry_batch_limit = pending_retry_batch_limit(
+                False, 0, PENDING_RETRY_MAX_CONSECUTIVE_YIELDS,
+                PENDING_RETRY_BATCH_SIZE,
+            )
         claimed = []
         try:
             async with pool.acquire() as conn:
@@ -1264,7 +1301,7 @@ async def reprocess_pending(
                                     r.provider_id, r.last_decode_attempt_at ASC NULLS FIRST,
                                     r.received_at DESC, r.id
                            LIMIT $1 FOR UPDATE SKIP LOCKED""",
-                        PENDING_RETRY_BATCH_SIZE, list(providers.keys()), DECODER_VERSION,
+                        retry_batch_limit, list(providers.keys()), DECODER_VERSION,
                         PENDING_MAX_AGE_SECONDS, list(_DECODE_QUEUE_ACTIVE_IDS),
                         list(_DECODE_QUEUE_ACTIVE_SIGNATURES),
                     )
