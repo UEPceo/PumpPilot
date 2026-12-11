@@ -35,9 +35,16 @@ from urllib.parse import urlsplit
 import aiohttp
 import asyncpg
 
-from .alchemy_tiebreak import GET_SLOT_CU, cumulative_monthly_cu, try_account_cus
+from .alchemy_tiebreak import (
+    GET_SLOT_CU,
+    cumulative_monthly_cu,
+    record_tiebreaker_cu,
+    set_cu_recorder,
+    try_account_cus,
+)
 from .provider_pair import configured_tiebreaker_id
 from .rpc_rate_limit import BACKGROUND_PRIORITY, record_rpc_rate_limit, wait_for_rpc_url
+from .tiebreaker_cu_usage import make_db_cu_recorder
 
 
 def validate_reconciliation(
@@ -285,6 +292,7 @@ async def witness_confirmed_slot(session: aiohttp.ClientSession, url: str) -> in
     """
     if not try_account_cus(GET_SLOT_CU):
         raise WitnessRpcUnavailableError("witness_monthly_cu_budget_exceeded")
+    await record_tiebreaker_cu("getSlot", GET_SLOT_CU)
     try:
         await wait_for_rpc_url(url, priority=BACKGROUND_PRIORITY)
         async with session.post(
@@ -498,6 +506,11 @@ async def main() -> None:
 
     pool = await asyncpg.create_pool(database_url, min_size=1, max_size=2, command_timeout=20)
     try:
+        # Persistent CU usage (PR 4): the witness charges are recorded per
+        # method/day and the in-memory budget floor re-hydrates from the
+        # table after a restart. Recording is best-effort and never blocks
+        # the reconciliation itself.
+        set_cu_recorder(make_db_cu_recorder(pool))
         async with pool.acquire() as conn:
             # Refuse before the observation window when the peer cannot be a witness.
             try:
