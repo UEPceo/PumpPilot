@@ -115,7 +115,10 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
             "price_impact": "0.01", "fee_bps": 5, "fee_mint": mint,
             "network_fees": {}, "missing_network_fees": [],
             "observed_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc),
-            "transaction_integrity": {"valid": True}, "lookup_table_evidence": [],
+            "transaction_integrity": {
+                "valid": True, "all_account_keys": [taker],
+                "instruction_account_evidence": [],
+            }, "lookup_table_evidence": [],
         }
         sell = {
             "in_amount": "500", "out_amount": 9_000_000, "router": "jupiter",
@@ -210,6 +213,8 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
         self.assertTrue(parsed["transaction_bytes"])
         self.assertTrue(parsed["transaction_integrity"]["unsigned"])
         self.assertFalse(parsed["transaction_integrity"]["signing_permitted"])
+        self.assertIn(TAKER, parsed["transaction_integrity"]["all_account_keys"])
+        self.assertIn(str(MEMO_PROGRAM), parsed["transaction_integrity"]["all_account_keys"])
 
     def test_transaction_guard_reports_allowlisted_program_identity(self):
         raw = base64.b64decode(_unsigned_jupiter_transaction())
@@ -217,6 +222,10 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
             raw, expected_taker=TAKER, allowed_program_ids={str(MEMO_PROGRAM)},
         )
         self.assertEqual(report["invoked_program_ids"], [str(MEMO_PROGRAM)])
+        self.assertIn(TAKER, report["all_account_keys"])
+        self.assertIn(str(MEMO_PROGRAM), report["all_account_keys"])
+        self.assertEqual(report["instruction_account_evidence"][0]["program_id"], str(MEMO_PROGRAM))
+        self.assertTrue(report["account_identity_bound_to_unsigned_message"])
         self.assertTrue(report["program_allowlist_enforced"])
 
     def test_transaction_guard_rejects_unlisted_program(self):
