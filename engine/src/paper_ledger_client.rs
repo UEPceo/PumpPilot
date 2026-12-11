@@ -611,6 +611,48 @@ impl PaperLedgerClient {
         self.send("POST", "/internal/v1/paper/observation", body.as_bytes()).map(|_| ())
     }
 
+
+    /// Persist a localnet-only simulation intent after the exact strategy decision
+    /// and PumpSwap economics gate have passed. This does not create a fill or
+    /// authorize Mainnet execution.
+    pub fn record_localnet_candidate_intent(
+        &self,
+        account_id: &str,
+        mint: &str,
+        observation_id: &str,
+        strategy_input_envelope: &str,
+        pool_address: &str,
+        route_slot: u64,
+        route_observed_at_ms: u64,
+        quote_input_raw: u64,
+        pumpswap_assessment_json: &str,
+    ) -> Result<String, PaperLedgerClientError> {
+        let valid_pubkey = |value: &str| {
+            (32..=44).contains(&value.len()) && value.bytes().all(
+                |b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'I' | b'O' | b'l')
+            )
+        };
+        if account_id.is_empty() || account_id.len() > 64
+            || !valid_pubkey(mint) || !valid_pubkey(pool_address)
+            || observation_id.is_empty() || observation_id.len() > 128
+            || route_slot == 0 || route_observed_at_ms == 0 || quote_input_raw == 0
+            || strategy_input_envelope.len() < 2 || strategy_input_envelope.len() > 48 * 1024
+            || !is_json_object(strategy_input_envelope)
+            || !is_json_object(pumpswap_assessment_json) {
+            return Err(PaperLedgerClientError("invalid localnet candidate intent payload".into()));
+        }
+        let digest = sha256_hex(strategy_input_envelope.as_bytes());
+        let idempotency_key = format!("localnet-intent-{}", observation_id);
+        let body = format!(
+            "{{\"account_id\":\"{}\",\"observation_id\":\"{}\",\"mint\":\"{}\",\"idempotency_key\":\"{}\",\"strategy_input_digest\":\"{}\",\"strategy_input_envelope\":\"{}\",\"route_venue\":\"pumpswap\",\"pool_address\":\"{}\",\"route_slot\":{},\"route_observed_at_ms\":{},\"quote_input_raw\":{},\"pumpswap_assessment\":{}}}",
+            escape_json(account_id), escape_json(observation_id), mint,
+            escape_json(&idempotency_key), digest, escape_json(strategy_input_envelope),
+            pool_address, route_slot, route_observed_at_ms, quote_input_raw,
+            pumpswap_assessment_json,
+        );
+        self.send("POST", "/internal/v1/paper/localnet-candidate-intent", body.as_bytes())
+    }
+
     fn send(&self, method: &str, path: &str, body: &[u8]) -> Result<String, PaperLedgerClientError> {
         self.send_with_timeout(method, path, body, self.timeout)
     }
