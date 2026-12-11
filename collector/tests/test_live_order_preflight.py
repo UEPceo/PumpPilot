@@ -198,6 +198,10 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
                 "pool": route_account, "owner_program": str(MEMO_PROGRAM),
                 "owner_is_allowlisted_amm_program": True, "pool_is_non_executable": True,
                 "pre_post_owner_stable": True,
+                "snapshot_provider_state_agreement": True,
+                "snapshot_state_digest_sha256": simulation["account_snapshots"]["state_digest_sha256"],
+                "pre_state_slot_a": 98, "pre_state_slot_b": 99,
+                "post_state_slot_a": 100, "post_state_slot_b": 101,
             }],
         )
 
@@ -297,6 +301,16 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
             )
 
     def test_pool_with_unallowlisted_owner_or_executable_flag_is_rejected(self):
+        def snapshot_with_accounts(accounts):
+            snapshot = {**self.snapshot, "accounts": accounts}
+            state_blob = json.dumps({
+                "addresses": [item["address"] for item in accounts],
+                "pre": [item.get("pre") for item in accounts],
+                "post": [item.get("post") for item in accounts],
+            }, sort_keys=True, separators=(",", ":")).encode()
+            snapshot["state_digest_sha256"] = hashlib.sha256(state_blob).hexdigest()
+            return snapshot
+
         bad = [{
             "address": self.pool,
             "pre": {"owner": str(Pubkey.new_unique()), "executable": False},
@@ -307,7 +321,7 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
         ):
             validate_jupiter_route_pool_owner_evidence(
                 route_pools=[self.pool], instruction_account_evidence=self.instructions,
-                allowed_amm_program_ids=[self.program], account_snapshots={**self.snapshot, "accounts": bad},
+                allowed_amm_program_ids=[self.program], account_snapshots=snapshot_with_accounts(bad),
             )
         executable = [{
             "address": self.pool,
@@ -319,7 +333,7 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
         ):
             validate_jupiter_route_pool_owner_evidence(
                 route_pools=[self.pool], instruction_account_evidence=self.instructions,
-                allowed_amm_program_ids=[self.program], account_snapshots={**self.snapshot, "accounts": executable},
+                allowed_amm_program_ids=[self.program], account_snapshots=snapshot_with_accounts(executable),
             )
 
 
