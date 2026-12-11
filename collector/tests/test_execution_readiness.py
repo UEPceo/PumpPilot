@@ -10,8 +10,13 @@ HASH = "a" * 64
 MINT = "So11111111111111111111111111111111111111112"
 OWNER = "11111111111111111111111111111111"
 TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
 ATA_PROGRAM = Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
-ATA = str(Pubkey.find_program_address([bytes(Pubkey.from_string(OWNER)), bytes(Pubkey.from_string(TOKEN_PROGRAM)), bytes(Pubkey.from_string(MINT))], ATA_PROGRAM)[0])
+def ata_for(token_program):
+    return str(Pubkey.find_program_address([bytes(Pubkey.from_string(OWNER)), bytes(Pubkey.from_string(token_program)), bytes(Pubkey.from_string(MINT))], ATA_PROGRAM)[0])
+
+
+ATA = ata_for(TOKEN_PROGRAM)
 
 
 def leg(direction):
@@ -165,6 +170,8 @@ class ExecutionReadinessTests(unittest.TestCase):
         for side in ("buy", "sell"):
             schedule = payload[side]["fee_schedule"]
             schedule["token_program"] = "token_2022"
+            payload[side]["ata"]["token_program"] = "token_2022"
+            payload[side]["ata"]["address"] = ata_for(TOKEN_2022_PROGRAM)
             schedule["token_fee_epoch"] = 5
             schedule["transfer_fee_config_digest"] = "c" * 64
             schedule["transfer_fee_basis_points"] = 1000
