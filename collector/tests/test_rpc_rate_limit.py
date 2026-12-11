@@ -7,6 +7,7 @@ from collector.rpc_rate_limit import (
     ProviderRateState,
     provider_id_for_url,
     record_provider_rate_limit,
+    provider_rate_metrics_snapshot,
     wait_for_provider_slot,
 )
 from collector.worker import _record_provider_rate_limit
@@ -145,6 +146,48 @@ class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertGreaterEqual(loop.time() - start, 0.15)
             _PROVIDER_RATE_STATES["helius"].decode_waiters = 0
+
+    async def test_provider_specific_intervals_override_shared_default(self):
+        env = {
+            "SOLANA_PROVIDER_A_ID": "publicnode",
+            "SOLANA_PROVIDER_B_ID": "solana-public",
+            "COLLECTOR_RPC_MIN_INTERVAL_SECONDS": "1.5",
+            "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_A": "0.8",
+            "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_B": "2.0",
+        }
+        with patch.dict("os.environ", env, clear=True):
+            with patch("collector.rpc_rate_limit.asyncio.sleep", new=AsyncMock()):
+                await wait_for_provider_slot("publicnode")
+                await wait_for_provider_slot("solana-public")
+            self.assertAlmostEqual(
+                _PROVIDER_RATE_STATES["publicnode"].next_request_at
+                - _PROVIDER_RATE_STATES["publicnode"].slot_wait_seconds_total, 0.8, delta=0.1
+            )
+            self.assertAlmostEqual(
+                _PROVIDER_RATE_STATES["solana-public"].next_request_at
+                - _PROVIDER_RATE_STATES["solana-public"].slot_wait_seconds_total, 2.0, delta=0.1
+            )
+
+    async def test_slot_metrics_separate_decode_and_background_traffic(self):
+        with patch.dict("os.environ", {"COLLECTOR_RPC_MIN_INTERVAL_SECONDS": "0.05"}, clear=True):
+            await wait_for_provider_slot("helius", priority="decode")
+            await wait_for_provider_slot("helius", priority="background")
+            snapshot = provider_rate_metrics_snapshot(reset=True)[0]
+            self.assertEqual(snapshot["slot_grants"], 2)
+            self.assertEqual(snapshot["decode_slot_grants"], 1)
+            self.assertEqual(snapshot["background_slot_grants"], 1)
+            self.assertGreaterEqual(snapshot["slot_wait_seconds_total"], 0)
+            self.assertEqual(provider_rate_metrics_snapshot()[0]["slot_grants"], 0)
+
+    async def test_invalid_provider_interval_fails_closed(self):
+        env = {
+            "SOLANA_PROVIDER_A_ID": "helius",
+            "COLLECTOR_RPC_MIN_INTERVAL_SECONDS": "1.0",
+            "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_A": "0.001",
+        }
+        with patch.dict("os.environ", env, clear=True):
+            with self.assertRaises(ValueError):
+                await wait_for_provider_slot("helius")
 
 
 if __name__ == "__main__":
