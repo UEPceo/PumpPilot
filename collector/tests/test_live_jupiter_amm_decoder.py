@@ -26,10 +26,20 @@ class JupiterAmmSemanticDecoderTests(unittest.TestCase):
         self.pool = str(Pubkey.new_unique())
         self.base_mint = str(Pubkey.new_unique())
         self.quote_mint = WSOL
-        self.pool_base_vault = str(Pubkey.new_unique())
-        self.pool_quote_vault = str(Pubkey.new_unique())
-        self.user_base_account = str(Pubkey.new_unique())
-        self.user_quote_account = str(Pubkey.new_unique())
+        ata_program = Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
+        def ata(owner, mint):
+            address, _ = Pubkey.find_program_address(
+                [bytes(Pubkey.from_string(owner)), bytes(Pubkey.from_string(TOKEN_PROGRAM_ID)),
+                 bytes(Pubkey.from_string(mint))], ata_program,
+            )
+            return str(address)
+        self.pool_base_vault = ata(self.pool, self.base_mint)
+        self.pool_quote_vault = ata(self.pool, self.quote_mint)
+        self.user_base_account = ata(TAKER, self.base_mint)
+        self.user_quote_account = ata(TAKER, self.quote_mint)
+        event_authority, _ = Pubkey.find_program_address(
+            [b"__event_authority"], Pubkey.from_string(self.program),
+        )
         self.account_map = {
             "pool": self.pool,
             "user": TAKER,
@@ -46,7 +56,7 @@ class JupiterAmmSemanticDecoderTests(unittest.TestCase):
             "user_volume_accumulator": str(Pubkey.new_unique()),
             "fee_config": str(Pubkey.new_unique()),
             "buyback_fee_recipient": str(Pubkey.new_unique()),
-            "event_authority": str(Pubkey.new_unique()),
+            "event_authority": str(event_authority),
             "program": self.program,
         }
         self.snapshots = {
