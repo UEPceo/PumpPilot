@@ -366,7 +366,8 @@ class LocalP0FixtureTests(unittest.TestCase):
             "mint": mint, "status": "claimed", "paused": False, "entries_frozen": False,
             "action": "EnterPaper", "observed_at_ms": now_ms, "age_ms": 0,
             "route_observed_at_ms": now_ms, "route_venue": "pumpswap",
-            "pool_address": pool, "route_slot": 123, "quote_input_raw": 100000000,
+            "pool_address": pool, "bonding_curve_address": None,
+            "route_slot": 123, "quote_input_raw": 100000000,
             "buy_token_amount_raw": 200000000, "minimum_buy_token_raw": 200000000,
             "minimum_sell_quote_raw": 80000000,
             "route_fingerprint_sha256": route_fingerprint,
@@ -381,7 +382,7 @@ class LocalP0FixtureTests(unittest.TestCase):
         pool = _SequencedPool([row, latest])
         result = asyncio.run(_require_fresh_localnet_intent(
             pool, row["intent_id"], row["account_id"], row["mint"],
-            row["pool_address"], row["route_fingerprint_sha256"],
+            "pumpswap", row["pool_address"], row["route_fingerprint_sha256"],
         ))
         self.assertEqual(result["intent_id"], row["intent_id"])
         self.assertIn("paper_localnet_candidate_intents", pool.connection.queries[0])
@@ -391,7 +392,7 @@ class LocalP0FixtureTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "route_identity_mismatch"):
             asyncio.run(_require_fresh_localnet_intent(
                 _SequencedPool([row, latest]), row["intent_id"], row["account_id"],
-                row["mint"], "Q" * 32, row["route_fingerprint_sha256"],
+                row["mint"], "pumpswap", "Q" * 32, row["route_fingerprint_sha256"],
             ))
 
     def test_localnet_intent_rejects_tampered_strategy_input(self):
