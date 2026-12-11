@@ -47,6 +47,7 @@ MAX_LAB_PAGE = 500
 WRAPPED_SOL_MINT = "So11111111111111111111111111111111111111112"
 LAB_AUTH_RECHECK_SECONDS = 30
 POOL_KEY = web.AppKey("pool", object)
+PAPER_LOCALNET_SPL_TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 JWT_SECRET_KEY = web.AppKey("jwt_secret", str)
 INTERNAL_PAPER_SECRET_KEY = web.AppKey("internal_paper_secret", str)
 # Audit §6 F3: one HMAC secret per execution surface. The PAPER secret must
@@ -2270,6 +2271,10 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                 evidence = json.loads(evidence)
             route = evidence.get("pumpfun_pumpswap_quote") if isinstance(evidence, dict) else None
             route_quote = route.get("quote") if isinstance(route, dict) else None
+            fee_provenance = route.get("fee_provenance") if isinstance(route, dict) else None
+            if (not isinstance(fee_provenance, dict)
+                    or fee_provenance.get("base_mint_owner") != PAPER_LOCALNET_SPL_TOKEN_PROGRAM):
+                raise web.HTTPConflict(text="localnet_intent_requires_classic_spl_mint")
             try:
                 route_buy_amount = int(route_quote.get("buy_base_gross_raw") or 0)
                 route_min_buy = int(route_quote.get("base_received_raw") or 0)
