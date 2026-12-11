@@ -358,15 +358,23 @@ las cuentas del mensaje en los snapshots dual-RPC. Se enlaza la identidad de
 cuentas con el digest del estado observado. Esto prueba qué cuentas referencia
 el mensaje, no que cada pool/vault sea semánticamente correcto.
 
-**Progreso C12.5 — en PR (dual-RPC snapshot integrity).** El preflight
-Jupiter ahora exige que las snapshots pre y post declaren acuerdo de estado
-entre proveedores, digest SHA-256 válido, slots válidos y separación ≤2 entre
-los dos RPC en cada fase. Rechaza snapshots duplicadas o mal formadas, recalcula el digest sobre las
-direcciones y estados pre/post exactos y lo compara con el digest aportado;
-expone el quorum/slots en la evidencia de identidad. Esto no convierte
-`exact_delta_ready` en verdadero: el snapshot pre-observado y el estado
-post-simulado siguen sin probar que ambos pertenecen al mismo bank. El gate
-same-bank/deltas exactos permanece cerrado.
+**Progreso C12.5 — PR #437 fusionada (CI 7/7).** Jupiter valida cada
+`routePlan.ammKey` contra la transacción unsigned, exige que el pool aparezca
+en una cuenta de instrucción y comprueba mediante snapshots dual-RPC que es
+una cuenta no ejecutable cuyo owner estable pertenece a la allowlist explícita
+`PUMPPILOT_LIVE_ALLOWED_AMM_PROGRAM_IDS`. Esta lista se separa de la allowlist
+de programas exteriores invocados, porque los AMM pueden ejecutarse vía CPI.
+Es una comprobación parcial de identidad, no una validación semántica completa
+de instrucciones/cuentas.
+
+**Progreso C12.6 — PR #438 en CI.** El preflight Jupiter exige que las
+snapshots pre y post declaren acuerdo de estado entre proveedores, digest
+SHA-256 válido recalculado sobre las direcciones y estados pre/post exactos,
+slots válidos y separación ≤2 entre los dos RPC en cada fase. Rechaza
+snapshots duplicadas o mal formadas y expone el quorum/slots en la evidencia.
+Esto no convierte `exact_delta_ready` en verdadero: el snapshot pre-observado
+y el estado post-simulado siguen sin probar que ambos pertenecen al mismo
+bank. El gate same-bank/deltas exactos permanece cerrado.
 
 **C12 sigue abierto.** Faltan la allowlist semántica de programas/cuentas,
 fees completos (network/priority/ATA/rent/Jito), prueba same-bank de pre/post
