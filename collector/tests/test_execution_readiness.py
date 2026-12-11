@@ -70,6 +70,9 @@ def leg(direction):
             "provider_agreement": True,
             "provider_slots": [101, 102],
             "observed_at": NOW,
+            "simulation_slot": 101 if buy else 103,
+            "pre_state_sha256": ("1" if buy else "2") * 64,
+            "post_state_sha256": ("2" if buy else "3") * 64,
             "pre_token_raw": 0 if buy else 900,
             "post_token_raw": 900 if buy else 0,
             "pre_quote_lamports": 200_000_000 if buy else 100_000_000,
@@ -189,6 +192,29 @@ class ExecutionReadinessTests(unittest.TestCase):
         payload["buy"]["expected_transfer_fee_raw"] = 1
         payload["buy"]["simulation"]["token_transfer_fee_raw"] = 1
         self.assertIn("buy_spl_token_transfer_fee_must_be_zero", self.assess(payload).reasons)
+
+    def test_round_trip_requires_sell_to_consume_exact_buy_token_lot(self):
+        payload = evidence()
+        payload["sell"]["simulation"]["pre_token_raw"] = 901
+        payload["sell"]["simulation"]["post_token_raw"] = 0
+        payload["sell"]["expected_token_delta_raw"] = -901
+        self.assertIn(
+            "round_trip_sell_quantity_not_exact_buy_output",
+            self.assess(payload).reasons,
+        )
+
+    def test_round_trip_requires_contiguous_account_state(self):
+        payload = evidence()
+        payload["sell"]["simulation"]["pre_state_sha256"] = "9" * 64
+        self.assertIn(
+            "round_trip_account_state_discontinuity",
+            self.assess(payload).reasons,
+        )
+
+    def test_ata_must_match_expected_mint_and_owner(self):
+        payload = evidence()
+        payload["buy"]["ata"]["mint"] = "another-mint"
+        self.assertIn("buy_ata_identity_mismatch", self.assess(payload).reasons)
 
     def test_expired_or_stale_blockhash_fails_closed(self):
         payload = evidence()
