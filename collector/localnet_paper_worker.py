@@ -22,7 +22,7 @@ from .database_url_guard import validated_database_url
 def _intent_ledger_path(intent_id: UUID, root_value: str | None = None) -> str:
     """Give each intent a fresh validator ledger; never reuse an old pool snapshot."""
     root_text = (root_value if root_value is not None
-                 else os.environ.get("PAPER_LOCALNET_LEDGER_ROOT", "/data/localnet-intents")).strip()
+                 else os.environ.get("PAPER_LOCALNET_LEDGER_ROOT", "/data/localnet/intents")).strip()
     root = Path(root_text)
     if not root.is_absolute() or root == Path("/") or ".." in root.parts:
         raise ValueError("paper_localnet_ledger_root_must_be_safe_absolute_path")
