@@ -66,6 +66,27 @@ class PumpCurveNetQuoteTests(unittest.TestCase):
         self.assertFalse(chain["complete"])
         self.assertFalse(payload["execution_ready"])
 
+    def test_unobserved_network_and_tip_costs_are_never_assumed(self):
+        schedule = FeeScheduleEvidence(
+            protocol_fee_bps=100, creator_fee_bps=50, lp_fee_bps=20,
+            block0_fee_bps=0, token_program=TokenProgram.LEGACY,
+            token_transfer_fee_complete=True, fee_epoch=None,
+            source_slot=99, observed_slot=100, max_slot_age=2,
+        )
+        rates = PumpFeeRates(100, 50, 20)
+        payload = quote_curve_net_round_trip(
+            self.state, 100_000_000, (schedule, rates, {}),
+            buy_priority_fee_lamports=2_000, sell_priority_fee_lamports=2_000,
+        )
+        chain = payload["chain_costs"]
+        self.assertIsNone(chain["buy_network_fee_lamports"])
+        self.assertIsNone(chain["sell_network_fee_lamports"])
+        self.assertIsNone(chain["buy_jito_tip_lamports"])
+        self.assertIsNone(chain["sell_jito_tip_lamports"])
+        self.assertFalse(chain["execution_costs_complete"])
+        self.assertIsNone(chain["all_in_net_pnl_lamports"])
+        self.assertEqual(chain["network_fee_assumption"], "not_observed_transaction_not_built")
+
     def test_block0_tax_only_applies_in_creation_slot(self):
         from dataclasses import replace
         schedule = FeeScheduleEvidence(
