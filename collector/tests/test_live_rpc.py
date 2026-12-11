@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import os
 import unittest
 from unittest.mock import patch
@@ -125,6 +126,10 @@ class LiveUnsignedSimulationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["execution_ready"])
         self.assertEqual(result["slot_delta"], 0)
         self.assertEqual(len(result["message_sha256"]), 64)
+        self.assertEqual(
+            result["transaction_sha256"],
+            hashlib.sha256(base64.b64decode(unsigned, validate=True)).hexdigest(),
+        )
 
     async def test_unsigned_simulation_rejects_already_signed_transaction(self):
         _unsigned, signed, _wallet = LiveSignedTransactionTests()._signed_pair()

@@ -166,6 +166,7 @@ async def simulate_unsigned_on_two_rpcs(
         if not tx.signatures or any(sig != Signature.default() for sig in tx.signatures):
             raise ValueError("transaction_already_signed")
         message_sha256 = hashlib.sha256(bytes(tx.message)).hexdigest()
+        transaction_sha256 = hashlib.sha256(raw).hexdigest()
     except Exception:
         raise LiveExecutionError("live_unsigned_transaction_invalid_or_signed") from None
     options = {
@@ -184,6 +185,7 @@ async def simulate_unsigned_on_two_rpcs(
     return {
         "passed": True, "signature_verified": False,
         "message_sha256": message_sha256,
+        "transaction_sha256": transaction_sha256,
         "rpc_a": evidence_a, "rpc_b": evidence_b,
         "slot_delta": abs(evidence_a["slot"] - evidence_b["slot"]),
         "execution_ready": False,
