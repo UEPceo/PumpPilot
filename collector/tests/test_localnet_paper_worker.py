@@ -155,6 +155,36 @@ class LocalnetPaperIntentWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("--decision-id", command)
         self.assertEqual(connection.executed[1][1], "completed")
 
+    async def test_run_passes_exact_bonding_curve_to_runner(self):
+        intent = self._intent()
+        intent["route_venue"] = "pump"
+        intent["pool_address"] = None
+        intent["bonding_curve_address"] = "C" * 32
+        result = {
+            "status": "P0_LOCALNET_LEDGER_ACCEPTED",
+            "intent_id": str(intent["intent_id"]),
+            "account_id": str(intent["account_id"]),
+            "mint": intent["mint"],
+            "venue": "pump",
+            "pool_address": None,
+            "bonding_curve_address": intent["bonding_curve_address"],
+            "route_fingerprint_sha256": intent["route_fingerprint_sha256"],
+            "cluster": "localnet",
+            "broadcast_target": "127.0.0.1",
+        }
+        process = _Process(0, json.dumps(result).encode(), b"")
+        connection = _Connection()
+        with patch(
+            "collector.localnet_paper_worker.asyncio.create_subprocess_exec",
+            new=AsyncMock(return_value=process),
+        ) as spawn:
+            await worker._run_intent(_Pool(connection), intent)
+        command = spawn.await_args.args
+        self.assertEqual(command[command.index("--venue") + 1], "pump")
+        self.assertEqual(command[command.index("--expected-curve") + 1], intent["bonding_curve_address"])
+        self.assertNotIn("--expected-pool", command)
+        self.assertEqual(connection.executed[1][1], "completed")
+
     def test_each_intent_gets_a_unique_fresh_ledger(self):
         first = uuid4()
         second = uuid4()
