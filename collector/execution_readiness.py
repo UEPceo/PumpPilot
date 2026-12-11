@@ -85,6 +85,8 @@ def _check_fee_schedule(schedule: Any, now: datetime, max_age_ms: int) -> None:
     slot_b = _integer(provider_slots[1], "fee_schedule_provider_slot_b")
     if min(slot_a, slot_b) <= 0 or abs(slot_a - slot_b) > 2:
         raise ExecutionEvidenceError("fee_schedule_provider_slot_disagreement")
+    if source_slot not in provider_slots or observed_slot not in provider_slots:
+        raise ExecutionEvidenceError("fee_schedule_slot_provenance_mismatch")
     if schedule.get("token_program") not in ("spl_token", "token_2022"):
         raise ExecutionEvidenceError("fee_schedule_token_program_unknown")
     if schedule.get("token_program") == "token_2022":
@@ -94,8 +96,14 @@ def _check_fee_schedule(schedule: Any, now: datetime, max_age_ms: int) -> None:
         transfer_digest = schedule.get("transfer_fee_config_digest")
         if not isinstance(transfer_digest, str) or not _SHA256.fullmatch(transfer_digest):
             raise ExecutionEvidenceError("token_2022_transfer_fee_config_missing")
+        transfer_bps = _integer(schedule.get("transfer_fee_basis_points"), "token_2022_transfer_fee_bps")
+        transfer_max = _integer(schedule.get("transfer_fee_max_raw"), "token_2022_transfer_fee_max")
+        if transfer_bps > 10_000 or transfer_max <= 0:
+            raise ExecutionEvidenceError("token_2022_transfer_fee_schedule_invalid")
     elif schedule.get("token_fee_epoch") is not None:
         raise ExecutionEvidenceError("spl_token_fee_epoch_unexpected")
+    elif schedule.get("transfer_fee_basis_points", 0) != 0 or schedule.get("transfer_fee_max_raw", 0) != 0:
+        raise ExecutionEvidenceError("spl_token_transfer_fee_schedule_unexpected")
     _check_fresh(schedule.get("observed_at"), now, max_age_ms, "fee_schedule")
     for field in ("protocol_fee_bps", "creator_fee_bps", "lp_fee_bps", "block0_fee_bps"):
         rate = _integer(schedule.get(field), f"fee_{field}")
@@ -213,8 +221,17 @@ def _check_leg(
         raise ExecutionEvidenceError(f"{direction}_ata_rent_simulation_mismatch")
     if costs["token_transfer_fee_raw"] != expected_transfer_fee:
         raise ExecutionEvidenceError(f"{direction}_transfer_fee_delta_mismatch")
-    if leg["fee_schedule"]["token_program"] == "spl_token" and expected_transfer_fee != 0:
-        raise ExecutionEvidenceError(f"{direction}_spl_token_transfer_fee_must_be_zero")
+    schedule = leg["fee_schedule"]
+    if schedule["token_program"] == "spl_token":
+        if expected_transfer_fee != 0:
+            raise ExecutionEvidenceError(f"{direction}_spl_token_transfer_fee_must_be_zero")
+    else:
+        transfer_bps = schedule["transfer_fee_basis_points"]
+        transfer_max = schedule["transfer_fee_max_raw"]
+        gross_transfer_amount = abs(token_delta) + expected_transfer_fee if direction == "buy" else abs(token_delta)
+        calculated_fee = min(transfer_max, (gross_transfer_amount * transfer_bps + 9_999) // 10_000)
+        if calculated_fee != expected_transfer_fee:
+            raise ExecutionEvidenceError(f"{direction}_token_2022_transfer_fee_calculation_mismatch")
     for field in ("protocol_fee_lamports", "creator_fee_lamports", "lp_fee_lamports", "block0_fee_lamports"):
         if costs[field] != _integer(leg["fee_schedule"].get(field), f"{direction}_schedule_{field}"):
             raise ExecutionEvidenceError(f"{direction}_{field}_schedule_mismatch")
