@@ -95,7 +95,7 @@ async def _require_fresh_localnet_intent(
     if row["route_venue"] != "pumpswap" or row["pool_address"] != expected_pool:
         raise RuntimeError("localnet_intent_route_identity_mismatch")
     computed_route_fingerprint = hashlib.sha256(
-        f"{mint}|pumpswap|{row['pool_address']}|{row['route_slot']}|{row['route_observed_at_ms']}|{row['quote_input_raw']}".encode()
+        f"{mint}|pumpswap|{row['pool_address']}|{row['route_slot']}|{row['route_observed_at_ms']}|{row['quote_input_raw']}|{row['buy_token_amount_raw']}|{row['minimum_buy_token_raw']}|{row['minimum_sell_quote_raw']}".encode()
     ).hexdigest()
     if (row["route_fingerprint_sha256"].strip() != expected_route_fingerprint
             or computed_route_fingerprint != expected_route_fingerprint):
@@ -110,11 +110,16 @@ async def _require_fresh_localnet_intent(
     if isinstance(evidence, str):
         evidence = json.loads(evidence)
     route = evidence.get("pumpfun_pumpswap_quote") if isinstance(evidence, dict) else None
+    quote = route.get("quote") if isinstance(route, dict) else None
     if (not isinstance(route, dict) or route.get("source") != "pumpfun_pumpswap_dual_rpc"
             or route.get("pool_address") != expected_pool
             or int(route.get("slot") or 0) != int(row["route_slot"])
             or int(route.get("quote_input_raw") or 0) != int(row["quote_input_raw"])
-            or int(route.get("observed_at_ms") or 0) != int(row["route_observed_at_ms"])):
+            or int(route.get("observed_at_ms") or 0) != int(row["route_observed_at_ms"])
+            or not isinstance(quote, dict)
+            or int(quote.get("buy_base_gross_raw") or 0) != int(row["buy_token_amount_raw"])
+            or int(quote.get("base_received_raw") or 0) != int(row["minimum_buy_token_raw"])
+            or int(quote.get("sell_quote_net_raw") or 0) != int(row["minimum_sell_quote_raw"])):
         raise RuntimeError("localnet_intent_observation_route_mismatch")
     return dict(row)
 
@@ -570,10 +575,10 @@ async def _run(args) -> dict:
             execution = await execute_local_pump_round_trip(
                 backend, venue=venue, accounts=accounts, mint=mint,
                 token_program=accounts["base_token_program"],
-                quote_budget_lamports=args.quote_budget_lamports,
-                buy_token_amount_raw=args.buy_token_amount_raw,
-                minimum_buy_token_raw=args.minimum_buy_token_raw,
-                minimum_sell_quote_raw=args.minimum_sell_quote_raw,
+                quote_budget_lamports=int(intent["quote_input_raw"]) if intent is not None else args.quote_budget_lamports,
+                buy_token_amount_raw=int(intent["buy_token_amount_raw"]) if intent is not None else args.buy_token_amount_raw,
+                minimum_buy_token_raw=int(intent["minimum_buy_token_raw"]) if intent is not None else args.minimum_buy_token_raw,
+                minimum_sell_quote_raw=int(intent["minimum_sell_quote_raw"]) if intent is not None else args.minimum_sell_quote_raw,
                 round_trip_id=round_trip_id,
                 strategy_input_envelope=intent["strategy_input_envelope"] if intent is not None else None,
                 paper_account_id=str(account_id),
