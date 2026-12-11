@@ -642,7 +642,8 @@ impl PaperLedgerClient {
             return Err(PaperLedgerClientError("invalid localnet candidate intent payload".into()));
         }
         let digest = sha256_hex(strategy_input_envelope.as_bytes());
-        let idempotency_key = format!("localnet-intent-{}", observation_id);
+        let idempotency_scope = format!("{}|{}", account_id, observation_id);
+        let idempotency_key = format!("localnet-intent-{}", sha256_hex(idempotency_scope.as_bytes()));
         let body = format!(
             "{{\"account_id\":\"{}\",\"observation_id\":\"{}\",\"mint\":\"{}\",\"idempotency_key\":\"{}\",\"strategy_input_digest\":\"{}\",\"strategy_input_envelope\":\"{}\",\"route_venue\":\"pumpswap\",\"pool_address\":\"{}\",\"route_slot\":{},\"route_observed_at_ms\":{},\"quote_input_raw\":{},\"pumpswap_assessment\":{}}}",
             escape_json(account_id), escape_json(observation_id), mint,
