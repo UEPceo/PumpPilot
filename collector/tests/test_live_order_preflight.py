@@ -14,6 +14,7 @@ from collector.live_order_preflight import (
     LiveOrderPreflightError, check_dual_rpc_blockhash_expiry,
     derive_jupiter_user_token_accounts, fetch_jupiter_mint_evidence,
     parse_execution_order, run_live_order_preflight,
+    validate_jupiter_route_pool_owner_evidence,
 )
 from collector.live_rpc import RpcEndpoint
 from collector.pump_instruction_builder import (
@@ -188,6 +189,68 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
         )
 
 
+class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.pool = str(Pubkey.new_unique())
+        self.program = str(MEMO_PROGRAM)
+        self.accounts = [{
+            "address": self.pool,
+            "pre": {"owner": self.program, "executable": False},
+            "post": {"owner": self.program, "executable": False},
+        }]
+        self.instructions = [{
+            "program_id": self.program, "account_addresses": [self.pool],
+        }]
+
+    def test_pool_must_be_instruction_account_owned_by_invoked_program(self):
+        evidence = validate_jupiter_route_pool_owner_evidence(
+            route_pools=[self.pool],
+            instruction_account_evidence=self.instructions,
+            invoked_program_ids=[self.program],
+            account_snapshots={"accounts": self.accounts},
+        )
+        self.assertEqual(evidence[0]["pool"], self.pool)
+        self.assertEqual(evidence[0]["owner_program"], self.program)
+        self.assertTrue(evidence[0]["owner_is_invoked_program"])
+
+    def test_pool_not_referenced_by_instruction_is_rejected(self):
+        with self.assertRaisesRegex(
+            LiveOrderPreflightError, "jupiter_route_pool_not_bound_to_instruction_accounts"
+        ):
+            validate_jupiter_route_pool_owner_evidence(
+                route_pools=[self.pool],
+                instruction_account_evidence=[{"program_id": self.program, "account_addresses": []}],
+                invoked_program_ids=[self.program],
+                account_snapshots={"accounts": self.accounts},
+            )
+
+    def test_pool_with_uninvoked_owner_or_executable_flag_is_rejected(self):
+        bad = [{
+            "address": self.pool,
+            "pre": {"owner": str(Pubkey.new_unique()), "executable": False},
+            "post": {"owner": str(Pubkey.new_unique()), "executable": False},
+        }]
+        with self.assertRaisesRegex(
+            LiveOrderPreflightError, "jupiter_route_pool_owner_not_bound_to_invoked_program"
+        ):
+            validate_jupiter_route_pool_owner_evidence(
+                route_pools=[self.pool], instruction_account_evidence=self.instructions,
+                invoked_program_ids=[self.program], account_snapshots={"accounts": bad},
+            )
+        executable = [{
+            "address": self.pool,
+            "pre": {"owner": self.program, "executable": True},
+            "post": {"owner": self.program, "executable": True},
+        }]
+        with self.assertRaisesRegex(
+            LiveOrderPreflightError, "jupiter_route_pool_owner_not_bound_to_invoked_program"
+        ):
+            validate_jupiter_route_pool_owner_evidence(
+                route_pools=[self.pool], instruction_account_evidence=self.instructions,
+                invoked_program_ids=[self.program], account_snapshots={"accounts": executable},
+            )
+
+
 class LiveOrderPreflightParserTests(unittest.TestCase):
     def setUp(self):
         self.allowlist = patch.dict(os.environ, {
@@ -238,6 +301,7 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
         self.assertEqual(parsed["network_fees"]["prioritizationFeeLamports"], 0)
         self.assertEqual(parsed["missing_network_fees"], [])
         self.assertEqual(parsed["route_labels"], ["PumpSwap"])
+        self.assertEqual(len(parsed["route_pools"]), 1)
         self.assertTrue(parsed["transaction_bytes"])
         self.assertTrue(parsed["transaction_integrity"]["unsigned"])
         self.assertFalse(parsed["transaction_integrity"]["signing_permitted"])
