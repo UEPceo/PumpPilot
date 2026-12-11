@@ -186,8 +186,8 @@ services:
     security_opt:
       - no-new-privileges:true
 
-  # Persistent opt-in worker. It consumes only fresh, latest EnterPaper decisions
-  # and invokes the loopback-only localnet runner. Disabled unless explicitly enabled.
+  # Persistent opt-in worker. It consumes isolated localnet candidate intents
+  # and invokes the loopback-only runner with one fresh ledger per intent.
   localnet-paper-worker:
     profiles: ["localnet"]
     build:
@@ -204,6 +204,7 @@ services:
       PAPER_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:?Set an existing PAPER_ACCOUNT_ID}
       PAPER_LOCALNET_WORKER_ENABLED: ${PAPER_LOCALNET_WORKER_ENABLED:-false}
       PAPER_LOCALNET_WORKER_POLL_SECONDS: ${PAPER_LOCALNET_WORKER_POLL_SECONDS:-10}
+      PAPER_LOCALNET_LEDGER_ROOT: ${PAPER_LOCALNET_LEDGER_ROOT:-/data/localnet/intents}
       PUMPPILOT_INTERNAL_API_URL: http://api:8080
       PUMPPILOT_INTERNAL_PAPER_SECRET: ${PUMPPILOT_INTERNAL_PAPER_SECRET:?Set PUMPPILOT_INTERNAL_PAPER_SECRET}
       SOLANA_PROVIDER_A_HTTP: ${SOLANA_PROVIDER_A_HTTP:?Set independent provider A HTTPS}

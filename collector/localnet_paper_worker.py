@@ -11,11 +11,24 @@ import json
 import os
 import signal
 import sys
+from pathlib import Path
 from uuid import UUID
 
 import asyncpg
 
 from .database_url_guard import validated_database_url
+
+
+def _intent_ledger_path(intent_id: UUID, root_value: str | None = None) -> str:
+    """Give each intent a fresh validator ledger; never reuse an old pool snapshot."""
+    root_text = (root_value if root_value is not None
+                 else os.environ.get("PAPER_LOCALNET_LEDGER_ROOT", "/data/localnet/intents")).strip()
+    root = Path(root_text)
+    if not root.is_absolute() or root == Path("/") or ".." in root.parts:
+        raise ValueError("paper_localnet_ledger_root_must_be_safe_absolute_path")
+    if not isinstance(intent_id, UUID):
+        raise ValueError("paper_localnet_intent_id_invalid")
+    return str(root / intent_id.hex)
 
 
 def _required_account_id() -> UUID:
@@ -129,8 +142,17 @@ async def _finish(
 
 
 async def _run_intent(pool: asyncpg.Pool, intent: asyncpg.Record) -> None:
+    try:
+        ledger_path = _intent_ledger_path(intent["intent_id"])
+    except (KeyError, TypeError, ValueError):
+        await _finish(
+            pool, intent.get("intent_id") if isinstance(intent, dict) else intent["intent_id"],
+            succeeded=False, error="localnet_intent_ledger_path_invalid",
+        )
+        return
     command = [
         sys.executable, "-m", "collector.local_p0_roundtrip",
+        "--ledger", ledger_path, "--fresh",
         "--auto-manifest", "--mint", intent["mint"],
         "--paper-account-id", str(intent["account_id"]),
         "--intent-id", str(intent["intent_id"]),

@@ -4,6 +4,23 @@
 > PRs y HEAD de `main`) ha avanzado desde esa fecha: verifica el estado real
 > antes de actuar sobre lo que aquí se afirma.
 
+## Follow-up — PR #418 (11 December 2026)
+
+The earlier worker finding below predates PR #418 and is no longer current.
+PR #418 merged as `927381026df7fb90a8e83d8d8dbcadd1d18852e7` after CI 7/7.
+It adds a separate `paper_localnet_candidate_intents` queue, Rust intent
+producer, HMAC-authenticated API, idempotent worker claim, and PumpSwap SPL
+localnet runner. The worker no longer requires a prior `paper_decisions`
+entry; it revalidates the newest strategy observation, account state,
+StrategyInput digest, route fingerprint, exact pool and raw amounts. The
+validated round-trip importer remains the only PAPER fill writer for this
+path.
+
+The worker remains disabled by default and has not been enabled or accepted
+on the VPS. Migration 072 has not been applied there. Token-2022 remains
+blocked in this localnet path. Local validator results are PAPER evidence
+only and do not establish Mainnet `execution_ready`.
+
 # PumpPilot — Collector-side adaptive-learning chain audit (read-only)
 
 - **Repo:** UEPceo/PumpPilot, main branch, HEAD ref `2c2ef34` (merge of PR #347, per GitHub search results). Local clone `~/workspace/PumpPilot` was stale (e326f0c) and was NOT relied on; all files below were read via the GitHub API.

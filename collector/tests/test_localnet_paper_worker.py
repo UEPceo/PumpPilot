@@ -140,10 +140,30 @@ class LocalnetPaperIntentWorkerTests(unittest.IsolatedAsyncioTestCase):
         command = spawn.await_args.args
         self.assertIn("--intent-id", command)
         self.assertEqual(command[command.index("--intent-id") + 1], str(intent["intent_id"]))
+        self.assertIn("--fresh", command)
+        self.assertEqual(
+            command[command.index("--ledger") + 1],
+            f"/data/localnet/intents/{intent['intent_id'].hex}",
+        )
         self.assertEqual(command[command.index("--expected-pool") + 1], intent["pool_address"])
         self.assertEqual(command[command.index("--route-fingerprint") + 1], intent["route_fingerprint_sha256"])
         self.assertNotIn("--decision-id", command)
         self.assertEqual(connection.executed[1][1], "completed")
+
+    def test_each_intent_gets_a_unique_fresh_ledger(self):
+        first = uuid4()
+        second = uuid4()
+        root = "/tmp/pumppilot-localnet-intents"
+        self.assertEqual(
+            worker._intent_ledger_path(first, root),
+            f"{root}/{first.hex}",
+        )
+        self.assertNotEqual(
+            worker._intent_ledger_path(first, root),
+            worker._intent_ledger_path(second, root),
+        )
+        with self.assertRaisesRegex(ValueError, "safe_absolute_path"):
+            worker._intent_ledger_path(first, "relative/ledger")
 
     async def test_worker_rejects_runner_pool_mismatch(self):
         intent = self._intent()

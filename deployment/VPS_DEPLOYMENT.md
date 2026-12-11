@@ -156,42 +156,46 @@ The API and collector image entrypoint applies ordered SQL migrations before the
 
 ## PAPER localnet worker (opt-in, disabled by default)
 
-Migration 053 adds a durable queue keyed by the exact PAPER decision. The optional
-`localnet-paper-worker` service polls only the newest decision for each mint and
-queues it only when that decision is a fresh `EnterPaper` or
-`EnterPaperResearch` for the configured PAPER account. A newer `Watch` or
-`Reject` revokes an older entry. The runner also rechecks the exact decision ID
-immediately before launching the local validator and selects a PumpSwap pool for
-that exact mint; it never substitutes a higher-liquidity token.
+Migration 072 adds the independent `paper_localnet_candidate_intents` queue.
+The Rust candidate observer persists the latest strategy observation first,
+then enqueues an intent only when the exact PumpSwap quote/economics and
+dual-RPC route identity checks pass. This does not create a PAPER decision,
+position or fill. A newer WATCH/Reject, stale observation, changed account
+state, route mismatch or invalid StrategyInput digest revokes the intent.
+
+The worker claims only this intent queue. The runner revalidates the newest
+observation, account state, StrategyInput digest, pool, route fingerprint and
+exact raw BUY/SELL amounts. It clones public Pump/PumpSwap accounts from the
+configured HTTPS source RPC into an isolated `solana-test-validator`, then
+builds and executes the PumpSwap BUY and exact-quantity SELL only against
+`127.0.0.1` with an ephemeral payer. The remote RPC is a read-only clone
+source; no transaction is sent to Mainnet.
+
+Each intent receives a separate fresh ledger at
+`PAPER_LOCALNET_LEDGER_ROOT/<intent-uuid>`. The default root is
+`/data/localnet/intents`, inside the persistent `pumppilot-localnet` volume.
+The runner is invoked with `--fresh`; it must never reuse another intent's
+pool snapshot. Ledgers are retained for audit/reconciliation, so define and
+apply a retention policy before sustained use.
 
 The worker is not part of normal startup. It is under the `localnet` Compose
-profile and additionally requires `PAPER_LOCALNET_WORKER_ENABLED=true`. Leave
-that variable false unless deliberately testing the isolated localnet harness.
-It signs with the fixture's ephemeral localnet payer and broadcasts only to
-`127.0.0.1`; the HTTPS source RPC is used only to clone public accounts into
-the local validator. It does not create Mainnet transactions or use a funded
-wallet.
+profile and additionally requires `PAPER_LOCALNET_WORKER_ENABLED=true`.
+Leave it false unless deliberately running a controlled localnet acceptance.
+`PAPER_LOCALNET_LEDGER_ROOT` may be set explicitly, but must point to an
+absolute directory on persistent storage.
 
-A job is terminal after one attempt. Failed or ambiguous BUY/SELL attempts are
-not automatically rebroadcast; inspect the local execution journal and recover
-manually. Successful jobs are imported by the existing PAPER runtime, which
-reconciles the closed round trip before learner refresh.
+The existing Rust importer remains the only PAPER fill writer for this path.
+It imports only after both BUY and SELL are finalized, journaled and
+reconciled, and then applies the strategy/ledger gates. This is localnet
+PAPER simulation evidence only; it does not set Mainnet `execution_ready`,
+authorize signing, or grant LIVE permission. Token-2022 is still unsupported
+in this localnet path.
 
-Important current boundary: the PAPER supervisor can create model-only research
-fills from fresh dual-provider market context and a fee/slippage-aware Jupiter
-round-trip quote. Those fills are accounting simulations, not transaction
-simulations and not executable signed orders. The opt-in localnet worker is a
-separate acceptance layer: it requires a fresh `EnterPaper` or
-`EnterPaperResearch` decision for the same mint plus an eligible PumpSwap pool,
-then executes only against the isolated local validator with an ephemeral
-localnet payer. It never converts quote-only PAPER evidence into a Mainnet order.
-
-For a bounded end-to-end check, run
-`bash deployment/run_p0_localnet_acceptance.sh` after the collector and PAPER
-runtime are healthy. It waits up to ten minutes for a qualifying decision and
-exits without a localnet trade if none appears. It pins the localnet BUY/SELL
-and restart-recovery checks to that exact decision ID; it does not manufacture
-a candidate or bypass strategy/risk gates.
+Before any VPS acceptance, confirm that the ongoing cleanup and account
+reconciliation have completed, verify that migration 072 is present, and
+inspect the frozen/paused PAPER account state. Do not enable the worker merely
+because the code has merged. Keep the worker disabled until an explicit,
+bounded acceptance procedure is authorized.
 
 ## Devnet Orca runner (opt-in, disabled by default)
 
