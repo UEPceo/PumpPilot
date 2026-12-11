@@ -1,4 +1,6 @@
+import hashlib
 import json
+import time
 import os
 import unittest
 from uuid import uuid4
@@ -6,7 +8,7 @@ from uuid import uuid4
 import asyncpg
 
 from collector import migrate
-from collector.localnet_paper_worker import _enqueue_latest_authorized
+from collector.localnet_paper_worker import _claim_one, _expire_stale
 from collector.local_execution_journal import (
     LocalExecutionJournalConflict, abandon_prebroadcast_execution, append_event,
     load_recoverable_executions, reserve_execution, transition_execution,
@@ -35,71 +37,120 @@ class LocalExecutionJournalIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.pool.close()
 
-    async def test_localnet_worker_queues_only_latest_fresh_entry_decisions(self):
+    async def test_localnet_worker_claims_only_latest_fresh_intents_without_paper_decisions(self):
         async with self.pool.acquire() as conn:
             account_id = await conn.fetchval(
                 """INSERT INTO paper_accounts(account_mode,label)
-                   VALUES('research','localnet-worker-integration-test')
+                   VALUES('research','localnet-intent-worker-integration-test')
                    RETURNING account_id"""
             )
 
-            async def add_decision(mint, action, research_mode, age_sql):
+            async def add_observation(mint, action, research_mode, age_seconds):
                 observation_id = f"integration-{uuid4()}"
-                await conn.execute(
-                    f"""INSERT INTO paper_strategy_observations
-                           (observation_id,account_id,mint,action,score,research_mode,
-                            stages_passed,stages_total,reasons,evidence,engine_version,observed_at_ms,created_at)
-                         VALUES($1,$2,$3,$4,80,$5,7,7,'[]'::jsonb,'{{}}'::jsonb,
-                                'integration-test',
-                                (extract(epoch from now()-{age_sql})*1000)::bigint,
-                                now()-{age_sql})""",
-                    observation_id, account_id, mint, action, research_mode,
-                )
-                evidence = {
-                    "candidate_observation_id": observation_id,
-                    "strategy_route": {"venue": "pumpswap", "verified": True},
-                    "execution_route": {"venue": "pumpswap", "verified": True},
+                observed_at_ms = int((time.time() - age_seconds) * 1000)
+                pool_address = "P" * 44
+                quote_input_raw = 100_000_000
+                quote = {
+                    "quote_input_raw": quote_input_raw,
+                    "costs_complete": True,
+                    "buy_base_gross_raw": 200_000_000,
+                    "buy_transfer_fee_raw": 0,
+                    "base_received_raw": 200_000_000,
+                    "sell_transfer_fee_raw": 0,
+                    "sell_quote_net_raw": 80_000_000,
                 }
-                return await conn.fetchval(
-                    f"""INSERT INTO paper_decisions
-                           (account_id,mint,action,score,research_mode,stages_passed,
-                            stages_total,reasons,evidence,engine_version,observed_at,created_at)
-                         VALUES($1,$2,$3,80,$4,7,7,'[]'::jsonb,$5::jsonb,
-                                'integration-test',now()-{age_sql},now()-{age_sql})
-                         RETURNING decision_id""",
-                    account_id, mint, action, research_mode, json.dumps(evidence),
+                evidence = {
+                    "pumpfun_pumpswap_quote": {
+                        "source": "pumpfun_pumpswap_dual_rpc",
+                        "pool_address": pool_address,
+                        "slot": 456,
+                        "quote_input_raw": str(quote_input_raw),
+                        "quote": quote,
+                        "fee_provenance": {
+                            "base_mint_owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                            "provider_a_slot": 456,
+                            "provider_b_slot": 456,
+                        },
+                        "observed_at_ms": observed_at_ms,
+                    }
+                }
+                await conn.execute(
+                    """INSERT INTO paper_strategy_observations
+                       (observation_id,account_id,mint,action,score,research_mode,
+                        stages_passed,stages_total,reasons,evidence,engine_version,observed_at_ms,created_at)
+                       VALUES($1,$2,$3,$4,80,$5,7,7,'[]'::jsonb,$6::jsonb,
+                              'integration-test',$7,now()-($8::int * interval '1 second'))""",
+                    observation_id, account_id, mint, action, research_mode,
+                    json.dumps(evidence), observed_at_ms, age_seconds,
                 )
+                envelope = json.dumps({
+                    "schema_version": 1, "mint": mint,
+                    "generated_at_ms": observed_at_ms, "parts": {}, "provenance": [],
+                }, separators=(",", ":"))
+                digest = hashlib.sha256(envelope.encode()).hexdigest()
+                route_fingerprint = hashlib.sha256(
+                    f"{mint}|pumpswap|{pool_address}|456|{observed_at_ms}|{quote_input_raw}|200000000|200000000|80000000".encode()
+                ).hexdigest()
+                return {
+                    "observation_id": observation_id, "mint": mint, "pool": pool_address,
+                    "observed_at_ms": observed_at_ms, "quote_input_raw": quote_input_raw,
+                    "envelope": envelope, "digest": digest,
+                    "route_fingerprint": route_fingerprint,
+                }
 
             revoked_mint = "LocalnetRevokedMint1111111111111111111111111"
             ready_mint = "LocalnetReadyMint111111111111111111111111111"
-            await add_decision(revoked_mint, "EnterPaperResearch", True, "interval '10 seconds'")
-            await add_decision(revoked_mint, "Watch", False, "interval '1 second'")
-            ready_decision = await add_decision(
-                ready_mint, "EnterPaperResearch", True, "interval '0 seconds'",
+            revoked_entry = await add_observation(
+                revoked_mint, "EnterPaperResearch", True, 10,
+            )
+            await add_observation(revoked_mint, "Watch", False, 1)
+            ready = await add_observation(
+                ready_mint, "EnterPaperResearch", True, 0,
             )
 
+            for candidate in (revoked_entry, ready):
+                await conn.execute(
+                    """INSERT INTO paper_localnet_candidate_intents
+                       (account_id,observation_id,mint,idempotency_key,strategy_action,
+                        strategy_input_digest,strategy_input_envelope,route_venue,pool_address,
+                        route_slot,route_observed_at_ms,quote_input_raw,buy_token_amount_raw,
+                        minimum_buy_token_raw,minimum_sell_quote_raw,quote_age_ms,
+                        route_fingerprint_sha256)
+                       VALUES($1,$2,$3,$4,'EnterPaperResearch',$5,$6,'pumpswap',$7,456,
+                              $8,$9,200000000,200000000,80000000,0,$10)""",
+                    account_id, candidate["observation_id"], candidate["mint"],
+                    f"intent-{uuid4()}", candidate["digest"], candidate["envelope"],
+                    candidate["pool"], candidate["observed_at_ms"],
+                    candidate["quote_input_raw"], candidate["route_fingerprint"],
+                )
+
         try:
-            queued = await _enqueue_latest_authorized(self.pool, account_id)
-            self.assertEqual(queued, 1)
+            expired = await _expire_stale(self.pool, account_id)
+            self.assertEqual(expired, 1)
+            claimed = await _claim_one(self.pool, account_id)
+            self.assertIsNotNone(claimed)
+            self.assertEqual(claimed["observation_id"], ready["observation_id"])
+            self.assertEqual(claimed["mint"], ready_mint)
+            self.assertEqual(claimed["pool_address"], ready["pool"])
             async with self.pool.acquire() as conn:
-                jobs = await conn.fetch(
-                    """SELECT decision_id,mint,status,round_trip_id
-                       FROM paper_localnet_worker_jobs WHERE account_id=$1""",
+                rows = await conn.fetch(
+                    """SELECT mint,status,attempt_count FROM paper_localnet_candidate_intents
+                       WHERE account_id=$1 ORDER BY mint""",
                     account_id,
                 )
-            self.assertEqual(len(jobs), 1)
-            self.assertEqual(jobs[0]["decision_id"], ready_decision)
-            self.assertEqual(jobs[0]["mint"], ready_mint)
-            self.assertEqual(jobs[0]["status"], "queued")
-            self.assertTrue(jobs[0]["round_trip_id"].startswith("p0-"))
-            self.assertEqual(await _enqueue_latest_authorized(self.pool, account_id), 0)
+                decisions = await conn.fetchval(
+                    "SELECT count(*) FROM paper_decisions WHERE account_id=$1", account_id,
+                )
+            by_mint = {row["mint"]: row for row in rows}
+            self.assertEqual(by_mint[revoked_mint]["status"], "expired")
+            self.assertEqual(by_mint[ready_mint]["status"], "claimed")
+            self.assertEqual(by_mint[ready_mint]["attempt_count"], 1)
+            self.assertEqual(decisions, 0)
         finally:
             async with self.pool.acquire() as conn:
                 await conn.execute(
-                    "DELETE FROM paper_localnet_worker_jobs WHERE account_id=$1", account_id,
+                    "DELETE FROM paper_localnet_candidate_intents WHERE account_id=$1", account_id,
                 )
-                # Account creation also provisions a control row through the
-                # existing account trigger; remove dependents before the account.
                 await conn.execute(
                     "DELETE FROM live_execution_controls WHERE account_id=$1", account_id,
                 )

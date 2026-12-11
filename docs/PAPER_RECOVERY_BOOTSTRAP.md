@@ -50,6 +50,17 @@ Startup restores positions and learner history before emitting ready. Every heal
 
 **Current execution boundary (PAPER only; audited against `main` on 8 December 2026):** the candidate path now contains `open_candidate_paper_position()` and can call `PaperBook::open_adaptive_persisted()` after the final StrategyInput, adaptive, on-chain-flow, account-risk, quote-freshness and idempotency gates. This is a conservative **model-only PAPER fill** based on an indicative Jupiter quote, verified classic-SPL mint metadata, complete reported network fees and an explicit adverse-slippage reserve. It is not a built transaction, RPC simulation, confirmed chain fill or guaranteed execution. Never describe this path as transaction-simulated.
 
+**Proposed change in PR #418 (not yet merged or deployed):** candidate preselection
+stops calling the legacy `open_candidate_paper_position()` model-fill helper.
+It persists the final strategy observation, then creates a separate PumpSwap
+localnet intent only when the same-venue quote model and route-identity gates
+pass. The worker claims that intent without consulting `paper_decisions`; the
+runner revalidates the observation, StrategyInput digest, pool and raw amounts
+before using only its loopback validator. The validated round-trip importer
+remains the only path from this flow that creates PAPER fills. This is still
+localnet evidence, not Mainnet `execution_ready`, and PR #418 has not been
+merged, deployed or accepted against the VPS.
+
 The position supervisor has two quote-backed PAPER exit paths: an adaptive partial reduction and an explicit full-close path for `ExitReview`. The full-close path requests a fresh sell quote for the exact remaining token quantity, checks mint decimals, transfer-fee evidence, network fees and quote freshness, then persists a model-only close with `close_fraction=1.0`. If the exact quote is unavailable or stale, the position remains open; persistence failure freezes the account. Neither path is a transaction simulation or confirmed chain fill, and neither has yet been proven by a VPS end-to-end acceptance run. The isolated local-validator path is separate: finalized BUY/SELL evidence is imported by `process_local_validator_roundtrips()` through `PaperBook::persist_validated_round_trip()`, then reconciled before its closed outcome is exposed to the learner. The optional `localnet-paper-worker` is disabled by default under the `localnet` Compose profile and must not be enabled as a substitute for validating the normal PAPER loop.
 
 DEX Screener remains a market-context source, not a second RPC quorum or executable depth source. Missing/stale sell evidence leaves a position open; no synthetic exit is permitted. Code presence and passing unit/API tests do not prove the VPS deployment is current or that a real candidate has traversed the complete lifecycle. Do not claim a demonstrated autonomous PAPER lifecycle until staging/VPS evidence proves dual-provider provenance, modeled entry/exit accounting, localnet round-trip import, process-kill/restart recovery, and exactly-once learner refresh. Signing and broadcast remain disabled.

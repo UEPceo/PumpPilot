@@ -2,8 +2,8 @@
 
 > Documento de trabajo para que otro agente pueda seguir la tarea paso a paso.
 > Fecha de redacción: 10 dic 2026; última actualización: 11 dic 2026. Estado
-> verificado contra `main @ 3eb3cfb5` (merge de la PR #412, 11 dic 2026
-> 04:07 CET).
+> verificado contra `main @ 67e7717b` (merge de la PR #416, 11 dic 2026
+> 08:10 UTC).
 > Actualizar este documento en cada cambio de fase: cambiar el Estado, la fecha
 > y el commit de `main`, nunca borrar el historial de lo ya hecho.
 
@@ -21,7 +21,7 @@ haya cohorte cerrada, `expected_gross_edge_fraction` sigue en `None`,
 fail-closed. Si el edge no aparece en los datos, se alarga la calibración; no
 se fabrica un número para abrir la puerta.
 
-## 1. Estado actual verificado (11 dic 2026, `main @ 3eb3cfb5`)
+## 1. Estado actual verificado (11 dic 2026, `main @ 67e7717b`)
 
 Todo lo de esta sección está fusionado en `main` con CI 14/14 en verde, salvo
 que se indique lo contrario. La implementación está completa en el repo; nada
@@ -113,7 +113,11 @@ de esto está desplegado en la VPS ni activado.
   chat.** Si una credencial se expone alguna vez, se rota en su panel y se
   vuelve a guardar por el flujo seguro.
 
-### 1.6 Estado de la VPS — PENDIENTE (secuencia en curso)
+### 1.6 Estado de la VPS — PENDIENTE (último estado comunicado por el usuario)
+
+El estado de esta subsección es una fotografía del último parte de consola
+comunicado por el usuario; los merges posteriores de GitHub no prueban ningún
+cambio en la VPS.
 
 - Último parte verificado por el usuario el 10 dic 09:09–09:40 CET:
   `pumppilot-api-1` Up 32 h (healthy), `pumppilot-collector-1` Exited (137)
@@ -255,6 +259,11 @@ ejecutan como root en `/opt/PumpPilot`; `docker compose` solo funciona con
 
 **Estado: PENDIENTE** (no se puede hacer hasta completar la Fase A).
 
+El código de preparación puede avanzar sin tocar la VPS. La ejecución del
+walk-forward con datos actuales y la aceptación localnet en el entorno objetivo
+siguen bloqueadas hasta completar A. La aceptación localnet también depende de
+C9: la intención de simulación debe poder existir antes del fill que producirá.
+
 ### Paso B1 — Walk-forward sobre shadow rows frescos
 
 - Exportar shadow rows frescos desde la VPS tras la secuencia y correr la
@@ -269,6 +278,12 @@ ejecutan como root en `/opt/PumpPilot`; `docker compose` solo funciona con
 
 ### Paso B2 — Aceptación localnet (aún sin correr)
 
+- Antes de ejecutar la aceptación, fusionar C9 y aplicar la migración 072
+  después de que termine la limpieza de la VPS. La PR #418 elimina la
+  dependencia de `paper_decisions`: el worker reclama una intención propia,
+  y el runner vuelve a validar observación, StrategyInput, pool y cantidades
+  antes de simular. La aceptación en VPS sigue pendiente y no se debe iniciar
+  mientras la limpieza o reconciliación estén en curso.
 - `deployment/run_p0_localnet_acceptance.sh`: 2 fills, 1 posición cerrada,
   1 outcome, 1 score. No correrla contra la VPS mientras sigue la
   caducidad.
@@ -276,10 +291,13 @@ ejecutan como root en `/opt/PumpPilot`; `docker compose` solo funciona con
 
 ## 4. Fase C — Follow-ups de código antes de LIVE
 
-**Estado: PENDIENTE** (Alchemy completo; quedan C4–C8). Todo en repo,
-solo implementación: sin desplegar en la VPS, sin armar LIVE, sin firmar ni
-mover fondos. Cada PR con CI 14/14 en verde y merge commit, nunca squash ni
-rebase-merge.
+**Estado: C1–C8 HECHO; C9 implementado en PR #418, pendiente de merge.**
+La PR #418 tiene CI 7/7 en verde en el head
+`4f279edcf29125b762fdbee0a19d5f75c66ff504`. La cola separa intención y fill,
+y mantiene el worker desactivado por defecto. Falta revisión/merge y después
+aceptación localnet controlada. Todo este trabajo sigue siendo de repo: sin
+desplegar en la VPS, sin armar LIVE, sin firmar ni mover fondos.
+Cada PR con CI 14/14 en verde y merge commit, nunca squash ni rebase-merge.
 
 | # | Trabajo | Criterio de terminado |
 |---|---|---|
@@ -291,6 +309,7 @@ rebase-merge.
 | C6 | Superficie Android del kill switch | PR fusionada, CI 14/14 |
 | C7 | Exención de edge en el import localnet (P0-2) | PR fusionada, CI 14/14 |
 | C8 | Higiene Turnkey pendiente: la clave API debe seguir siendo un usuario de servicio no-root en la sub-org dedicada, solo firma en la key Devnet; rotar de inmediato si se expone | Verificado y documentado en `docs/SECURITY.md` |
+| C9 | Desacoplar la intención de simulación localnet del fill/decisión PAPER: cola idempotente propia, productor Rust, worker y runner ligados a observación, StrategyInput digest, pool y notional exactos; conservar el importador validado existente | PR #418 abierta, CI 7/7 en verde; migración 072, API HMAC, productor Rust, worker con claim SKIP LOCKED y runner PumpSwap SPL ligado a raw amounts; Token-2022 bloqueado; pendiente revisión/merge y aceptación localnet; worker desactivado y VPS intacta |
 
 ## 5. Fase D — Modo calibración PAPER y cohorte
 
@@ -400,7 +419,8 @@ Fracciones del capital inicial; USD al punto de diseño de 100 $:
 
 ## 9. Referencias
 
-- Runbooks y diseño: `docs/CALIBRATION_MODE.md`,
+- Runbooks y diseño: `docs/LOCALNET_PAPER_INTENT_DESIGN.md`,
+  `docs/CALIBRATION_MODE.md`,
   `docs/LIVE_CALIBRATION_RISK.md`, `docs/SECURITY.md`,
   `docs/LEARNER_SNAPSHOT.md`, `docs/ALCHEMY_TIEBREAKER.md`,
   `deployment/VPS_DEPLOYMENT.md`, `deployment/TAILSCALE.md`.

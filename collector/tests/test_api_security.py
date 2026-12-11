@@ -35,6 +35,7 @@ class AuthTests(unittest.TestCase):
         self.assertIn("/internal/v1/devnet/pump/executions/{execution_id}/recover", paths)
         self.assertIn("/internal/v1/paper/runtime-heartbeat", paths)
         self.assertIn("/internal/v1/paper/observation", paths)
+        self.assertIn("/internal/v1/paper/localnet-candidate-intent", paths)
         self.assertIn("/internal/v1/paper/entry", paths)
         self.assertIn("/internal/v1/paper/exit", paths)
         self.assertIn("/internal/v1/paper/local-executions/reconciled", paths)

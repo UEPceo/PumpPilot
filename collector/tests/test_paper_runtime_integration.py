@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import time
@@ -145,6 +146,8 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.client.close()
         async with self.pool.acquire() as conn:
+            await conn.execute("DELETE FROM paper_localnet_candidate_intents WHERE account_id=$1", self.account_id)
+            await conn.execute("DELETE FROM paper_strategy_observations WHERE account_id=$1", self.account_id)
             await conn.execute("DELETE FROM wallet_graph_evidence WHERE signature=$1", self.calibration_signature)
             await conn.execute("DELETE FROM collector_decoded_event_sources WHERE signature=$1", self.calibration_signature)
             await conn.execute("DELETE FROM collector_decoded_events WHERE signature=$1", self.calibration_signature)
@@ -191,6 +194,82 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "X-PumpPilot-Signature": signature,
         }
 
+    def localnet_observation_payload(self, mint, observation_id, pool_address, route_slot, observed_at_ms, quote_input_raw):
+        return {
+            "account_id": str(self.account_id),
+            "observation_id": observation_id,
+            "mint": mint,
+            "decision": {
+                "action": "EnterPaper", "score": 82, "research_mode": False,
+                "stages_passed": 7, "stages_total": 7, "reasons": [],
+            },
+            "evidence": {
+                "pumpfun_pumpswap_quote": {
+                    "source": "pumpfun_pumpswap_dual_rpc",
+                    "pool_address": pool_address,
+                    "slot": route_slot,
+                    "quote_input_raw": str(quote_input_raw),
+                    "quote": {
+                        "quote_input_raw": 100_000_000,
+                        "costs_complete": True,
+                        "buy_base_gross_raw": 200_000_000,
+                        "buy_transfer_fee_raw": 0,
+                        "base_received_raw": 200_000_000,
+                        "sell_transfer_fee_raw": 0,
+                        "sell_quote_net_raw": 80_000_000,
+                    },
+                    "fee_provenance": {
+                        "base_mint_owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                        "provider_a_slot": route_slot,
+                        "provider_b_slot": route_slot,
+                    },
+                    "observed_at_ms": observed_at_ms,
+                },
+                "model_only": True,
+                "live_execution_authorized": False,
+            },
+            "engine_version": "localnet-intent-test",
+            "observed_at_ms": observed_at_ms,
+        }
+
+    def localnet_intent_payload(self, mint, observation_id, pool_address, route_slot, observed_at_ms, quote_input_raw):
+        envelope = json.dumps({
+            "schema_version": 1,
+            "mint": mint,
+            "generated_at_ms": observed_at_ms,
+            "parts": {},
+            "provenance": [],
+        }, separators=(",", ":"))
+        import hashlib
+        return {
+            "account_id": str(self.account_id),
+            "observation_id": observation_id,
+            "mint": mint,
+            "idempotency_key": "localnet-intent-test-" + observation_id,
+            "strategy_input_digest": hashlib.sha256(envelope.encode("utf-8")).hexdigest(),
+            "strategy_input_envelope": envelope,
+            "route_venue": "pumpswap",
+            "pool_address": pool_address,
+            "route_slot": route_slot,
+            "route_observed_at_ms": observed_at_ms,
+            "quote_input_raw": quote_input_raw,
+            "pumpswap_assessment": {
+                "venue": "pumpswap",
+                "pool_address": pool_address,
+                "slot": route_slot,
+                "observed_at_ms": observed_at_ms,
+                "quote_input_raw": quote_input_raw,
+                "buy_token_amount_raw": 200_000_000,
+                "minimum_buy_token_raw": 200_000_000,
+                "minimum_sell_quote_raw": 80_000_000,
+                "quote_age_ms": 0,
+                "costs_complete": True,
+                "round_trip_cost_fraction": 0.12,
+                "quote_model_eligible": True,
+                "route_identity_verified": True,
+            },
+        }
+
     def entry_body(self):
         return {
             "account_id": str(self.account_id),
@@ -224,6 +303,92 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         headers = self.signed_headers("POST", path, raw, nonce)
         headers["Content-Type"] = "application/json"
         return await self.client.post(path, data=raw, headers=headers), headers, raw
+
+    async def test_localnet_intent_is_idempotent_and_creates_no_fill_or_position(self):
+        mint = b58encode(uuid.uuid4().bytes * 2)
+        pool_address = b58encode(uuid.uuid4().bytes * 2)
+        observation_id = "localnet-observation-" + uuid.uuid4().hex
+        route_slot = 456
+        observed_at_ms = int(time.time() * 1000)
+        observation = self.localnet_observation_payload(
+            mint, observation_id, pool_address, route_slot, observed_at_ms, 100_000_000,
+        )
+        response, _, _ = await self.post_signed_json("/internal/v1/paper/observation", observation)
+        self.assertEqual(response.status, 201, await response.text())
+
+        intent = self.localnet_intent_payload(
+            mint, observation_id, pool_address, route_slot, observed_at_ms, 100_000_000,
+        )
+        response, _, _ = await self.post_signed_json(
+            "/internal/v1/paper/localnet-candidate-intent", intent,
+        )
+        self.assertEqual(response.status, 201, await response.text())
+        created = await response.json()
+        self.assertTrue(created["persisted"])
+        self.assertFalse(created["idempotent_replay"])
+
+        response, _, _ = await self.post_signed_json(
+            "/internal/v1/paper/localnet-candidate-intent", intent,
+        )
+        self.assertEqual(response.status, 200, await response.text())
+        replay = await response.json()
+        self.assertTrue(replay["idempotent_replay"])
+        self.assertEqual(replay["intent_id"], created["intent_id"])
+
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT status,route_venue,pool_address,strategy_input_digest,
+                          route_fingerprint_sha256
+                   FROM paper_localnet_candidate_intents WHERE intent_id=$1""",
+                uuid.UUID(created["intent_id"]),
+            )
+            fills = await conn.fetchval(
+                """SELECT count(*) FROM paper_fills f
+                   JOIN paper_positions p ON p.position_id=f.position_id
+                   WHERE p.account_id=$1""", self.account_id,
+            )
+            positions = await conn.fetchval(
+                "SELECT count(*) FROM paper_positions WHERE account_id=$1", self.account_id,
+            )
+            decisions = await conn.fetchval(
+                "SELECT count(*) FROM paper_decisions WHERE account_id=$1", self.account_id,
+            )
+        self.assertEqual(row["status"], "queued")
+        self.assertEqual(row["route_venue"], "pumpswap")
+        self.assertEqual(row["pool_address"], pool_address)
+        self.assertEqual(len(row["strategy_input_digest"].strip()), 64)
+        self.assertEqual(len(row["route_fingerprint_sha256"].strip()), 64)
+        self.assertEqual((fills, positions, decisions), (0, 0, 0))
+
+    async def test_localnet_intent_rejects_superseded_watch_observation(self):
+        mint = b58encode(uuid.uuid4().bytes * 2)
+        pool_address = b58encode(uuid.uuid4().bytes * 2)
+        observation_id = "localnet-observation-" + uuid.uuid4().hex
+        route_slot = 789
+        observed_at_ms = int(time.time() * 1000)
+        observation = self.localnet_observation_payload(
+            mint, observation_id, pool_address, route_slot, observed_at_ms, 100_000_000,
+        )
+        response, _, _ = await self.post_signed_json("/internal/v1/paper/observation", observation)
+        self.assertEqual(response.status, 201, await response.text())
+        newer = dict(observation)
+        newer["observation_id"] = observation_id + "-newer"
+        newer["decision"] = {
+            "action": "Watch", "score": 20, "research_mode": False,
+            "stages_passed": 1, "stages_total": 7, "reasons": ["newer_watch"],
+        }
+        await asyncio.sleep(0.01)
+        newer["observed_at_ms"] = int(time.time() * 1000)
+        response, _, _ = await self.post_signed_json("/internal/v1/paper/observation", newer)
+        self.assertEqual(response.status, 201, await response.text())
+        intent = self.localnet_intent_payload(
+            mint, observation_id, pool_address, route_slot, observed_at_ms, 100_000_000,
+        )
+        response, _, _ = await self.post_signed_json(
+            "/internal/v1/paper/localnet-candidate-intent", intent,
+        )
+        self.assertEqual(response.status, 409)
+        self.assertIn("strategy_observation_superseded", await response.text())
 
     async def test_pump_curve_quote_creates_pool_node_and_graph_edge(self):
         mint = b58encode(bytes([9] * 32))

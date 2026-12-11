@@ -6,7 +6,7 @@ use pumppilot_engine::paper_execution::{
     ENTRY_FREEZE_STALE,
 };
 use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
-use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, decode_collector_strategy_input_json, CollectorAdapterError};
+use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, adapt_collector_strategy_input_with_max_age, decode_collector_strategy_input_json, CollectorAdapterError, MAX_LOCALNET_INTENT_ENVELOPE_AGE_MS};
 use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
 use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, assess_jupiter_round_trip_quote, assess_jupiter_round_trip_quote_model, assess_pumpswap_round_trip_quote_model, jupiter_round_trip_cost_fraction, paper_exit_quote_model_eligible, paper_round_trip_cost_admits_entry, paper_round_trip_cost_is_admissible, PumpswapRoundTripQuote, MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS};
 use pumppilot_engine::indicator_intelligence::{analyze as analyze_indicators, IndicatorAlignment};
@@ -611,7 +611,14 @@ fn process_local_validator_roundtrips(
                 continue;
             }
         };
-        let build = match adapt_collector_strategy_input(envelope, &pair.mint, now_ms()) {
+        // The localnet runner already revalidated the immutable intent before
+        // and after validator startup. Import may happen minutes later, so replay
+        // the evidence against its own signed snapshot clock, not wall-clock now;
+        // otherwise valid historical provenance would expire while SELL is running.
+        let snapshot_clock_ms = envelope.generated_at_ms;
+        let build = match adapt_collector_strategy_input_with_max_age(
+            envelope, &pair.mint, snapshot_clock_ms, MAX_LOCALNET_INTENT_ENVELOPE_AGE_MS,
+        ) {
             Ok(value) if value.missing_evidence.is_empty() => value,
             Ok(value) => {
                 eprintln!("paper_runtime_local_roundtrip_missing_strategy_evidence mint={} missing={:?}",
@@ -865,6 +872,7 @@ fn pumpswap_quote_matches_entry_size(
     quote.quote_input_raw == quote_size_lamports
 }
 
+#[allow(dead_code)] // Retained for the separately gated model-only research path; localnet intents never call it.
 fn open_candidate_paper_position(
     client: &PaperLedgerClient,
     account_id: &str,
@@ -1157,9 +1165,8 @@ fn open_candidate_paper_position(
 }
 
 fn process_candidate_preselection(
-    client: &PaperLedgerClient, account_id: &str, book: &mut PaperBook,
-    runtime: &mut AdaptiveNetEdgeRuntime, calibration_ready: bool,
-    calibration_mode_allowed: bool,
+    client: &PaperLedgerClient, account_id: &str,
+    runtime: &mut AdaptiveNetEdgeRuntime, calibration_mode_allowed: bool,
 ) -> Result<(usize, Option<String>), String> {
     let candidate_batch_size: usize = env::var("PAPER_CANDIDATE_BATCH_SIZE")
         .unwrap_or_else(|_| "20".into()).parse()
@@ -1246,16 +1253,15 @@ fn process_candidate_preselection(
         // A single malformed/missing candidate envelope must not abort the whole
         // batch before any WATCH decisions reach Neon. Convert source/adapter errors
         // into durable, explicitly blocked observations; never promote them to entries.
-        let evaluation = (|| -> Result<(String, String, String, String), String> {
+        let evaluation = (|| -> Result<(String, String, String, String, String), String> {
             let source_envelope = client.strategy_input_evidence(mint, account_id)
                 .map_err(|error| format!("strategy_input_evidence_fetch:{error}"))?;
             // Do not spend Jupiter rate-limit capacity on candidates that the
             // typed StrategyInput and on-chain flow gates already reject.
-            let mut quote_paper_model_eligible = false;
             let mut quote_assessment_json = "{\"status\":\"not_requested_strategy_watch\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".to_string();
             let decoded = decode_collector_strategy_input_json(source_envelope.as_bytes(), mint)
                 .map_err(|error| format!("strategy_input_evidence_decode:{error:?}"))?;
-            let (adapter_status, decision_json) = match adapt_collector_strategy_input(decoded, mint, now_ms()) {
+            let (adapter_status, decision_json, pumpswap_assessment_json) = match adapt_collector_strategy_input(decoded, mint, now_ms()) {
                 Ok(mut build) => {
                     // Use the same restored, outcome-trained learner as the position supervisor.
                     // Regime is inferred from validated candles; setup IDs are stable pattern buckets.
@@ -1362,7 +1368,6 @@ fn process_candidate_preselection(
                                     build.input.calibration_mode_allowed,
                                 ) {
                                     Ok(model) => {
-                                        quote_paper_model_eligible = model.paper_model_eligible;
                                         let reasons = model.reasons.iter()
                                             .map(|reason| format!("\"{}\"", reason))
                                             .collect::<Vec<_>>().join(",");
@@ -1385,15 +1390,70 @@ fn process_candidate_preselection(
                             Err(_) => "{\"status\":\"quote_unavailable\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".into(),
                         };
                     }
+                    // The Jupiter quote above is retained as independent diagnostic
+                    // evidence only. A PumpSwap localnet intent must be gated by the
+                    // exact PumpSwap route below, never by a different venue's quote.
+                    // This path creates no PAPER fill or position.
+                    // A localnet intent is eligible only after PumpSwap economics
+                    // are assessed on the exact route the runner will use.
+                    let mut pumpswap_assessment_json =
+                        "{\"status\":\"not_assessed\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false}".to_string();
                     if matches!(
                         decision.action,
                         pumppilot_engine::strategy::EntryAction::EnterPaper
                             | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
-                    ) && !quote_paper_model_eligible {
-                        decision.action = pumppilot_engine::strategy::EntryAction::Watch;
-                        decision.estimated_position_sol = 0.0;
-                        decision.research_mode = false;
-                        decision.reasons.push("jupiter_round_trip_quote_model_gate_closed");
+                    ) {
+                        let pumpswap_result = (|| -> Option<(PumpswapRoundTripQuote, pumppilot_engine::paper_snapshot::PumpswapPaperQuoteModelAssessment)> {
+                            let quote = parse_pumpswap_round_trip_quote(pumpfun_pumpswap_quote, now_ms())?;
+                            if !pumpswap_quote_matches_entry_size(&quote, quote_size_lamports)
+                                || !decision.estimated_position_sol.is_finite()
+                                || decision.estimated_position_sol <= 0.0 {
+                                return None;
+                            }
+                            let quote_capacity_sol = quote_size_lamports as f64 / 1_000_000_000.0;
+                            let modeled_size_sol = decision.estimated_position_sol.min(quote_capacity_sol);
+                            if !modeled_size_sol.is_finite() || modeled_size_sol <= 0.0 { return None; }
+                            let assessment = assess_pumpswap_round_trip_quote_model(
+                                &quote, modeled_size_sol * 1_000_000_000.0,
+                                build.input.execution.expected_gross_edge_fraction,
+                                build.input.execution.minimum_net_edge_fraction,
+                                build.input.calibration_mode_allowed,
+                            ).ok()?;
+                            Some((quote, assessment))
+                        })();
+                        match pumpswap_result {
+                            Some((quote, assessment)) if assessment.paper_model_eligible => {
+                                let route_binding = verify_pumpswap_route_binding(
+                                    pumpfun_pumpswap_quote, now_ms(), true,
+                                );
+                                if !route_binding.route_identity_verified {
+                                    decision.action = pumppilot_engine::strategy::EntryAction::Watch;
+                                    decision.estimated_position_sol = 0.0;
+                                    decision.research_mode = false;
+                                    decision.reasons.push("pumpswap_route_identity_unverified");
+                                } else {
+                                    let cost = assessment.round_trip_cost_fraction
+                                        .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
+                                    let stressed = assessment.stressed_net_return_pct
+                                        .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
+                                    let reasons = assessment.reasons.iter()
+                                        .map(|reason| format!("\"{}\"", reason)).collect::<Vec<_>>().join(",");
+                                    pumpswap_assessment_json = format!(
+                                        "{{\"status\":\"assessed\",\"venue\":\"pumpswap\",\"pool_address\":\"{}\",\"slot\":{},\"observed_at_ms\":{},\"quote_input_raw\":{},\"buy_token_amount_raw\":{},\"minimum_buy_token_raw\":{},\"minimum_sell_quote_raw\":{},\"quote_age_ms\":{},\"costs_complete\":{},\"round_trip_cost_fraction\":{},\"model_stressed_net_return_pct\":{},\"quote_model_eligible\":true,\"route_identity_verified\":true,\"reasons\":[{}]}}",
+                                        route_binding.pool, route_binding.slot, route_binding.observed_at_ms,
+                                        route_binding.quote_input_raw, quote.buy_base_gross_raw,
+                                        quote.base_received_raw, quote.sell_quote_net_raw,
+                                        quote.quote_age_ms, quote.costs_complete, cost, stressed, reasons,
+                                    );
+                                }
+                            }
+                            _ => {
+                                decision.action = pumppilot_engine::strategy::EntryAction::Watch;
+                                decision.estimated_position_sol = 0.0;
+                                decision.research_mode = false;
+                                decision.reasons.push("pumpswap_round_trip_quote_model_gate_closed");
+                            }
+                        }
                     }
                     // A fresh quote-only route may pass the separate conservative PAPER
                     // model when its measured round-trip cost, plus the minimum net-edge
@@ -1412,17 +1472,22 @@ fn process_candidate_preselection(
                     (
                         format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{},\"onchain_flow\":{}}}", decision.action, setup, regime, flow_json),
                         decision_json,
+                        pumpswap_assessment_json,
                     )
                 }
                 Err(error) => match strategy_input_adapter_observation(&error) {
-                    Some(observation) => observation,
+                    Some((adapter, decision)) => (
+                        adapter,
+                        decision,
+                        "{\"status\":\"not_assessed\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false}".to_string(),
+                    ),
                     None => return Err(format!("strategy_input_adapter_rejected:{error:?}")),
                 },
             };
     
-            Ok((source_envelope, quote_assessment_json, adapter_status, decision_json))
+            Ok((source_envelope, quote_assessment_json, adapter_status, decision_json, pumpswap_assessment_json))
         })();
-        let (source_envelope, quote_assessment_json, adapter_status, decision_json) = match evaluation {
+        let (source_envelope, quote_assessment_json, adapter_status, decision_json, pumpswap_assessment_json) = match evaluation {
             Ok(values) => values,
             Err(error) => {
                 eprintln!("paper_runtime_candidate_strategy_input_degraded mint={} error={}", &mint[..mint.len().min(10)], error);
@@ -1432,6 +1497,7 @@ fn process_candidate_preselection(
                     "{\"status\":\"not_assessed\",\"paper_simulation_eligible\":false}".to_string(),
                     "{\"status\":\"unavailable\",\"reason\":\"collector_strategy_input_unavailable\"}".to_string(),
                     incomplete_strategy_decision_json(&missing),
+                    "{\"status\":\"not_assessed\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false}".to_string(),
                 )
             }
         };
@@ -1448,56 +1514,39 @@ fn process_candidate_preselection(
         // quote-only simulated entry was durably recorded. No live authorization is emitted.
         let audit_source_envelope = audit_safe_collector_envelope(&source_envelope);
         let evidence_json = format!(
-            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
+            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
             state, score, flow, buyers, sellers, candles,
             age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             readiness_evidence, adapter_status, audit_source_envelope, missing_evidence, pumpfun_curve_quote,
-            pumpfun_pumpswap_quote, quote_assessment_json, paper_entry_submitted
+            pumpfun_pumpswap_quote, quote_assessment_json, pumpswap_assessment_json, paper_entry_submitted
         );
-        // Do not publish an EnterPaper decision until the persistent PAPER
-        // position has actually been committed. The localnet worker consumes the
-        // newest decision, so a pending WATCH must remain authoritative across crashes.
-        let entry_candidate = quote_assessment_json.contains("\"quote_model_eligible\":true")
-            && (decision_json.contains("\"action\":\"EnterPaper\"")
-                || decision_json.contains("\"action\":\"EnterPaperResearch\""));
+        // The strategy observation is durable before the independent localnet
+        // intent is created. Neither row is a fill or a PAPER position.
+        let entry_candidate = pumpswap_localnet_intent_eligible(
+            &decision_json, &pumpswap_assessment_json,
+        );
+        // Strategy observations are not fills. Persist the final decision first,
+        // then enqueue a separate localnet intent after exact PumpSwap economics
+        // and route identity have passed. No prior paper_decisions row is needed.
+        client.record_candidate_strategy_decision(
+            account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
+        ).map_err(|error| format!("candidate_decision_persist:{error}"))?;
         if entry_candidate {
-            let pending_id = candidate_observation_id_from_fingerprint(
-                &format!("{}|paper_entry_pending|{}", fingerprint, now_ms()),
-            );
-            let pending_decision = "{\"action\":\"Watch\",\"score\":0,\"research_mode\":false,\"stages_passed\":0,\"stages_total\":7,\"reasons\":[\"paper_entry_pending_final_commit\"]}";
-            let pending_evidence = format!(
-                "{{\"source\":\"paper_entry_pending_final_commit\",\"candidate_observation_id\":\"{}\",\"quote_model_eligible\":true,\"model_only\":true,\"live_execution_authorized\":false}}",
-                observation_id,
-            );
-            client.record_candidate_strategy_decision(
-                account_id, mint, &pending_id, pending_decision, &pending_evidence, now_ms(),
-            ).map_err(|error| format!("candidate_entry_pending_watch_persist:{error}"))?;
-            match open_candidate_paper_position(
-                client, account_id, book, runtime, mint, &observation_id, quote_size_lamports,
-                pumpfun_pumpswap_quote, calibration_ready, calibration_mode_allowed,
-            ) {
-                Ok(Some(position_id)) => {
-                    client.record_candidate_strategy_decision(
-                        account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
-                    ).map_err(|error| format!("candidate_decision_persist_after_entry:{error}"))?;
-                    eprintln!("paper_runtime_candidate_position_opened position_id={}", position_id);
-                }
-                Ok(None) => {
-                    eprintln!("paper_runtime_candidate_entry_deferred mint={} reason=final_gate_closed",
-                        &mint[..mint.len().min(10)]);
-                }
-                Err(error) => {
-                    eprintln!(
-                        "paper_runtime_candidate_entry_deferred mint={} error={}",
-                        &mint[..mint.len().min(10)], safe_heartbeat_error(&error)
-                    );
-                    if first_error.is_none() { first_error = Some(error); }
-                }
+            let route_binding = verify_pumpswap_route_binding(pumpfun_pumpswap_quote, now_ms(), true);
+            if !route_binding.source_verified || !route_binding.route_identity_verified
+                || route_binding.pool.is_empty() || route_binding.slot == 0
+                || route_binding.quote_input_raw != quote_size_lamports {
+                eprintln!("paper_runtime_localnet_intent_deferred mint={} reason=pumpswap_route_identity_unverified",
+                    &mint[..mint.len().min(10)]);
+            } else {
+                client.record_localnet_candidate_intent(
+                    account_id, mint, &observation_id, &source_envelope,
+                    &route_binding.pool, route_binding.slot, route_binding.observed_at_ms,
+                    route_binding.quote_input_raw, &pumpswap_assessment_json,
+                ).map_err(|error| format!("localnet_candidate_intent_persist:{error}"))?;
+                eprintln!("paper_runtime_localnet_intent_queued mint={} pool={} observation_id={}",
+                    &mint[..mint.len().min(10)], route_binding.pool, observation_id);
             }
-        } else {
-            client.record_candidate_strategy_decision(
-                account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
-            ).map_err(|error| format!("candidate_decision_persist:{error}"))?;
         }
         Ok(())
         })();
@@ -2549,7 +2598,7 @@ fn run() -> Result<(), String> {
         }
 
         let (candidate_observations, candidate_error) =
-            match process_candidate_preselection(&client, &account_id, &mut book, &mut runtime, calibration.ready, calibration.calibration_mode_enabled) {
+            match process_candidate_preselection(&client, &account_id, &mut runtime, calibration.calibration_mode_enabled) {
                 Ok((count, error)) => (count, error),
                 Err(error) => {
                     // Candidate ingestion is advisory only. Existing positions continue to be
@@ -2672,6 +2721,14 @@ fn run() -> Result<(), String> {
     }
 }
 
+fn pumpswap_localnet_intent_eligible(
+    decision_json: &str,
+    pumpswap_assessment_json: &str,
+) -> bool {
+    pumpswap_assessment_json.contains("\"quote_model_eligible\":true")
+        && (decision_json.contains("\"action\":\"EnterPaper\"")
+            || decision_json.contains("\"action\":\"EnterPaperResearch\""))
+}
 fn candidate_observation_id_from_fingerprint(fingerprint: &str) -> String {
     let hash = fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
         (hash ^ byte as u64).wrapping_mul(0x100000001b3)
@@ -3231,6 +3288,23 @@ mod candidate_queue_json_tests {
         assert!(!wrapped.contains("entry_authorization_supported"));
         assert!(wrapped.contains("entry_gate_supported"));
         assert!(wrapped.contains("\"collector_envelope\""));
+    }
+
+    #[test]
+    fn pumpswap_localnet_intent_gate_is_independent_of_jupiter_assessment() {
+        let entry = r#"{ "action":"EnterPaperResearch" }"#;
+        let pumpswap = r#"{ "venue":"pumpswap", "quote_model_eligible":true }"#;
+        // Jupiter evidence is deliberately not an input to this gate.
+        assert!(super::pumpswap_localnet_intent_eligible(entry, pumpswap));
+    }
+
+    #[test]
+    fn pumpswap_localnet_intent_gate_rejects_watch_and_ineligible_quote() {
+        let watch = r#"{ "action":"Watch" }"#;
+        let entry = r#"{ "action":"EnterPaper" }"#;
+        let pumpswap = r#"{ "venue":"pumpswap", "quote_model_eligible":false }"#;
+        assert!(!super::pumpswap_localnet_intent_eligible(watch, pumpswap));
+        assert!(!super::pumpswap_localnet_intent_eligible(entry, pumpswap));
     }
 
     #[test]

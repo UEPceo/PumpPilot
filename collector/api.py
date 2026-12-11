@@ -47,6 +47,7 @@ MAX_LAB_PAGE = 500
 WRAPPED_SOL_MINT = "So11111111111111111111111111111111111111112"
 LAB_AUTH_RECHECK_SECONDS = 30
 POOL_KEY = web.AppKey("pool", object)
+PAPER_LOCALNET_SPL_TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 JWT_SECRET_KEY = web.AppKey("jwt_secret", str)
 INTERNAL_PAPER_SECRET_KEY = web.AppKey("internal_paper_secret", str)
 # Audit §6 F3: one HMAC secret per execution surface. The PAPER secret must
@@ -2149,6 +2150,239 @@ async def internal_strategy_observation(request: web.Request) -> web.Response:
                 engine_version, observed_at_ms,
             )
     return web.json_response({"persisted": True, "idempotent_replay": False}, status=201)
+
+
+async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.Response:
+    """Persist an isolated localnet simulation intent without creating a PAPER fill."""
+    body = await _internal_json_body(request)
+    required = {
+        "account_id", "observation_id", "mint", "idempotency_key",
+        "strategy_input_digest", "strategy_input_envelope", "route_venue",
+        "pool_address", "route_slot", "route_observed_at_ms", "quote_input_raw",
+        "pumpswap_assessment",
+    }
+    if set(body) != required:
+        raise web.HTTPBadRequest(text="invalid_localnet_candidate_intent_fields")
+    try:
+        account_id = uuid.UUID(body["account_id"])
+        observation_id = body["observation_id"]
+        mint = body["mint"]
+        idempotency_key = body["idempotency_key"]
+        digest = body["strategy_input_digest"]
+        envelope_text = body["strategy_input_envelope"]
+        venue = body["route_venue"]
+        pool_address = body["pool_address"]
+        route_slot = body["route_slot"]
+        route_observed_at_ms = body["route_observed_at_ms"]
+        quote_input_raw = body["quote_input_raw"]
+        assessment = body["pumpswap_assessment"]
+        buy_token_amount_raw = assessment.get("buy_token_amount_raw") if isinstance(assessment, dict) else None
+        minimum_buy_token_raw = assessment.get("minimum_buy_token_raw") if isinstance(assessment, dict) else None
+        minimum_sell_quote_raw = assessment.get("minimum_sell_quote_raw") if isinstance(assessment, dict) else None
+        if (not isinstance(observation_id, str) or not 1 <= len(observation_id) <= 128
+                or not isinstance(mint, str) or not 32 <= len(mint) <= 44
+                or any(ch not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" for ch in mint)
+                or not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key) <= 160
+                or not isinstance(digest, str) or len(digest) != 64
+                or any(ch not in "0123456789abcdef" for ch in digest)
+                or not isinstance(envelope_text, str) or not 2 <= len(envelope_text.encode("utf-8")) <= 28000
+                or venue != "pumpswap"
+                or not isinstance(pool_address, str) or not 32 <= len(pool_address) <= 44
+                or any(ch not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" for ch in pool_address)
+                or isinstance(route_slot, bool) or not isinstance(route_slot, int) or route_slot <= 0
+                or isinstance(route_observed_at_ms, bool) or not isinstance(route_observed_at_ms, int) or route_observed_at_ms <= 0
+                or isinstance(quote_input_raw, bool) or not isinstance(quote_input_raw, int) or quote_input_raw <= 0
+                or isinstance(buy_token_amount_raw, bool) or not isinstance(buy_token_amount_raw, int) or buy_token_amount_raw <= 0
+                or isinstance(minimum_buy_token_raw, bool) or not isinstance(minimum_buy_token_raw, int) or minimum_buy_token_raw <= 0
+                or isinstance(minimum_sell_quote_raw, bool) or not isinstance(minimum_sell_quote_raw, int) or minimum_sell_quote_raw <= 0
+                or not isinstance(assessment, dict)):
+            raise ValueError("invalid_localnet_candidate_intent_types")
+        if hashlib.sha256(envelope_text.encode("utf-8")).hexdigest() != digest:
+            raise ValueError("strategy_input_digest_mismatch")
+        envelope = json.loads(envelope_text)
+        generated_at_ms = envelope.get("generated_at_ms") if isinstance(envelope, dict) else None
+        schema_version = envelope.get("schema_version") if isinstance(envelope, dict) else None
+        if (not isinstance(envelope, dict) or isinstance(schema_version, bool)
+                or not isinstance(schema_version, int) or schema_version != 1
+                or envelope.get("mint") != mint
+                or isinstance(generated_at_ms, bool) or not isinstance(generated_at_ms, int)
+                or generated_at_ms <= 0
+                or not isinstance(envelope.get("parts"), dict)
+                or not isinstance(envelope.get("provenance"), list)):
+            raise ValueError("strategy_input_envelope_identity_invalid")
+        if (assessment.get("venue") != "pumpswap"
+                or assessment.get("quote_model_eligible") is not True
+                or assessment.get("costs_complete") is not True
+                or assessment.get("route_identity_verified") is not True
+                or assessment.get("pool_address") != pool_address
+                or assessment.get("slot") != route_slot
+                or assessment.get("observed_at_ms") != route_observed_at_ms
+                or assessment.get("quote_input_raw") != quote_input_raw
+                or assessment.get("buy_token_amount_raw") != buy_token_amount_raw
+                or assessment.get("minimum_buy_token_raw") != minimum_buy_token_raw
+                or assessment.get("minimum_sell_quote_raw") != minimum_sell_quote_raw):
+            raise ValueError("pumpswap_economics_assessment_not_eligible")
+        cost = assessment.get("round_trip_cost_fraction")
+        if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(float(cost)) or cost < 0:
+            raise ValueError("pumpswap_round_trip_cost_invalid")
+        if contains_sensitive_key(assessment):
+            raise ValueError("sensitive_pumpswap_assessment_field_rejected")
+    except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+        raise web.HTTPBadRequest(text="invalid_localnet_candidate_intent") from None
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    envelope_age_ms = now_ms - generated_at_ms
+    if envelope_age_ms < 0 or envelope_age_ms > 120_000:
+        raise web.HTTPConflict(text="strategy_input_envelope_stale_or_future")
+    quote_age_ms = now_ms - route_observed_at_ms
+    if quote_age_ms < 0 or quote_age_ms > 120_000:
+        raise web.HTTPConflict(text="localnet_candidate_route_stale_or_future")
+    assessed_quote_age_ms = assessment.get("quote_age_ms")
+    if (isinstance(assessed_quote_age_ms, bool) or not isinstance(assessed_quote_age_ms, int)
+            or not 0 <= assessed_quote_age_ms <= 120_000
+            or not 0 <= quote_age_ms - assessed_quote_age_ms <= 120_000):
+        raise web.HTTPConflict(text="localnet_candidate_assessment_quote_age_mismatch")
+    route_fingerprint = hashlib.sha256(
+        f"{mint}|{venue}|{pool_address}|{route_slot}|{route_observed_at_ms}|{quote_input_raw}|{buy_token_amount_raw}|{minimum_buy_token_raw}|{minimum_sell_quote_raw}".encode()
+    ).hexdigest()
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            account = await conn.fetchrow(
+                """SELECT account_id,paused,entries_frozen FROM paper_accounts
+                   WHERE account_id=$1 FOR SHARE""", account_id,
+            )
+            if account is None:
+                raise web.HTTPNotFound(text="paper_account_not_found")
+            if account["paused"] is not False or account["entries_frozen"] is not False:
+                raise web.HTTPConflict(text="paper_account_paused_or_frozen")
+            observation = await conn.fetchrow(
+                """SELECT action,observed_at_ms,evidence
+                   FROM paper_strategy_observations
+                   WHERE account_id=$1 AND observation_id=$2 AND mint=$3
+                   FOR UPDATE""",
+                account_id, observation_id, mint,
+            )
+            if observation is None or observation["action"] not in {"EnterPaper", "EnterPaperResearch"}:
+                raise web.HTTPConflict(text="strategy_observation_not_entry_eligible")
+            observation_age_ms = now_ms - int(observation["observed_at_ms"])
+            if observation_age_ms < 0 or observation_age_ms > 120_000:
+                raise web.HTTPConflict(text="strategy_observation_stale_or_future")
+            latest = await conn.fetchrow(
+                """SELECT observation_id,action FROM paper_strategy_observations
+                   WHERE account_id=$1 AND mint=$2
+                   ORDER BY observed_at_ms DESC,created_at DESC,observation_id DESC LIMIT 1""",
+                account_id, mint,
+            )
+            if latest is None or latest["observation_id"] != observation_id or latest["action"] not in {"EnterPaper", "EnterPaperResearch"}:
+                raise web.HTTPConflict(text="strategy_observation_superseded")
+            evidence = observation["evidence"]
+            if isinstance(evidence, str):
+                evidence = json.loads(evidence)
+            route = evidence.get("pumpfun_pumpswap_quote") if isinstance(evidence, dict) else None
+            route_quote = route.get("quote") if isinstance(route, dict) else None
+            fee_provenance = route.get("fee_provenance") if isinstance(route, dict) else None
+            if (not isinstance(fee_provenance, dict)
+                    or fee_provenance.get("base_mint_owner") != PAPER_LOCALNET_SPL_TOKEN_PROGRAM):
+                raise web.HTTPConflict(text="localnet_intent_requires_classic_spl_mint")
+            provider_a_slot = fee_provenance.get("provider_a_slot")
+            provider_b_slot = fee_provenance.get("provider_b_slot")
+            if (isinstance(provider_a_slot, bool) or not isinstance(provider_a_slot, int)
+                    or isinstance(provider_b_slot, bool) or not isinstance(provider_b_slot, int)
+                    or provider_a_slot <= 0 or provider_b_slot <= 0
+                    or abs(provider_a_slot - route_slot) > 2
+                    or abs(provider_b_slot - route_slot) > 2
+                    or abs(provider_a_slot - provider_b_slot) > 2):
+                raise web.HTTPConflict(text="localnet_intent_dual_rpc_slot_quorum_invalid")
+            try:
+                route_slot_value = route.get("slot")
+                route_observed_value = route.get("observed_at_ms")
+                route_quote_input = int(route.get("quote_input_raw") or 0)
+                route_buy_amount = int(route_quote.get("buy_base_gross_raw") or 0)
+                route_min_buy = int(route_quote.get("base_received_raw") or 0)
+                route_min_sell = int(route_quote.get("sell_quote_net_raw") or 0)
+                route_buy_transfer_fee = int(route_quote.get("buy_transfer_fee_raw") or 0)
+                route_sell_transfer_fee = int(route_quote.get("sell_transfer_fee_raw") or 0)
+            except (TypeError, ValueError, AttributeError):
+                route_slot_value = route_observed_value = None
+                route_quote_input = route_buy_amount = route_min_buy = route_min_sell = 0
+                route_buy_transfer_fee = route_sell_transfer_fee = -1
+            if (not isinstance(route, dict) or not isinstance(route_quote, dict)
+                    or route.get("source") != "pumpfun_pumpswap_dual_rpc"
+                    or route.get("pool_address") != pool_address
+                    or isinstance(route_slot_value, bool) or route_slot_value != route_slot
+                    or isinstance(route_observed_value, bool) or route_observed_value != route_observed_at_ms
+                    or route_quote_input != quote_input_raw
+                    or route_buy_amount != buy_token_amount_raw
+                    or route_min_buy != minimum_buy_token_raw
+                    or route_quote_input != quote_input_raw
+                    or route_quote.get("costs_complete") is not True
+                    or route_min_sell != minimum_sell_quote_raw
+                    or route_min_buy != route_buy_amount
+                    or route_buy_transfer_fee != 0
+                    or route_sell_transfer_fee != 0):
+                raise web.HTTPConflict(text="pumpswap_route_does_not_match_strategy_observation")
+            # Serialize same-account/same-mint intent creation so concurrent
+            # requests receive a deterministic conflict instead of a partial-index 500.
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1 || '|' || $2, 0))",
+                str(account_id), mint,
+            )
+            existing = await conn.fetchrow(
+                """SELECT intent_id,idempotency_key,mint,observation_id,strategy_input_digest,
+                          pool_address,route_slot,route_observed_at_ms,quote_input_raw,
+                          buy_token_amount_raw,minimum_buy_token_raw,minimum_sell_quote_raw,
+                          route_fingerprint_sha256,status
+                   FROM paper_localnet_candidate_intents
+                   WHERE account_id=$1 AND observation_id=$2""",
+                account_id, observation_id,
+            )
+            if existing is not None:
+                same = (
+                    existing["idempotency_key"] == idempotency_key
+                    and existing["mint"] == mint
+                    and existing["strategy_input_digest"].strip() == digest
+                    and existing["pool_address"] == pool_address
+                    and existing["route_slot"] == route_slot
+                    and existing["route_observed_at_ms"] == route_observed_at_ms
+                    and existing["quote_input_raw"] == quote_input_raw
+                    and existing["buy_token_amount_raw"] == buy_token_amount_raw
+                    and existing["minimum_buy_token_raw"] == minimum_buy_token_raw
+                    and existing["minimum_sell_quote_raw"] == minimum_sell_quote_raw
+                    and existing["route_fingerprint_sha256"].strip() == route_fingerprint
+                )
+                if not same:
+                    raise web.HTTPConflict(text="localnet_candidate_intent_idempotency_conflict")
+                return web.json_response({
+                    "persisted": True, "idempotent_replay": True,
+                    "intent_id": str(existing["intent_id"]), "status": existing["status"],
+                })
+            active = await conn.fetchrow(
+                """SELECT intent_id FROM paper_localnet_candidate_intents
+                   WHERE account_id=$1 AND mint=$2 AND status IN ('queued','claimed')
+                   LIMIT 1""",
+                account_id, mint,
+            )
+            if active is not None:
+                raise web.HTTPConflict(text="localnet_candidate_intent_already_active")
+            intent = await conn.fetchrow(
+                """INSERT INTO paper_localnet_candidate_intents
+                   (account_id,observation_id,mint,idempotency_key,strategy_action,
+                    strategy_input_digest,strategy_input_envelope,route_venue,pool_address,
+                    route_slot,route_observed_at_ms,quote_input_raw,buy_token_amount_raw,
+                    minimum_buy_token_raw,minimum_sell_quote_raw,quote_age_ms,route_fingerprint_sha256)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,'pumpswap',$8,$9,$10,$11,$12,$13,$14,$15,$16)
+                   RETURNING intent_id,status""",
+                account_id, observation_id, mint, idempotency_key, observation["action"],
+                digest, envelope_text, pool_address, route_slot, route_observed_at_ms,
+                quote_input_raw, buy_token_amount_raw, minimum_buy_token_raw,
+                minimum_sell_quote_raw, quote_age_ms, route_fingerprint,
+            )
+    return web.json_response({
+        "persisted": True, "idempotent_replay": False,
+        "intent_id": str(intent["intent_id"]), "status": intent["status"],
+        "route_fingerprint_sha256": route_fingerprint,
+    }, status=201)
 
 
 async def internal_paper_position_exit_quote(request: web.Request) -> web.Response:
@@ -4502,6 +4736,7 @@ def create_app(
     app.router.add_post("/internal/v1/devnet/orca/executions/{execution_id}/recover", internal_devnet_orca_recover)
     app.router.add_post("/internal/v1/paper/runtime-heartbeat", internal_paper_runtime_heartbeat)
     app.router.add_post("/internal/v1/paper/observation", internal_strategy_observation)
+    app.router.add_post("/internal/v1/paper/localnet-candidate-intent", internal_paper_localnet_candidate_intent)
     app.router.add_post("/internal/v1/paper/entry", internal_paper_entry)
     app.router.add_post("/internal/v1/paper/exit", internal_paper_exit)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/snapshot", internal_paper_account_snapshot)
