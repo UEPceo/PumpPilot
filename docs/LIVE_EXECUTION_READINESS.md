@@ -14,6 +14,44 @@ The current mainnet preflight simulates the unsigned BUY transaction on two RPC 
 
 `collector/live_runtime_adapter.py` is an observe-only bridge. `collector/turnkey_signer.py` performs Turnkey connectivity and key-match preflight. It now also contains an isolated Devnet-only `sign_devnet_transaction` primitive gated by `PUMPPILOT_DEVNET_SIGNING_APPROVED=true` and `PUMPPILOT_EXECUTION_CLUSTER=devnet`; it signs a supplied versioned transaction and returns it without broadcasting. The function is not yet wired to an execution endpoint or order lifecycle. There is still no implemented end-to-end LIVE transaction builder, execution submission, confirmation, or fill reconciliation path. The current Android app therefore must not present the observer toggle as real-money trading activation.
 
+## Follow-up — PAPER localnet versus Mainnet execution readiness (2026-12-11)
+
+PR #418 adds a separate PumpSwap SPL localnet-intent path. It creates a fresh
+per-intent validator ledger from public account clones, executes BUY then exact
+raw-amount SELL only against loopback, and imports the resulting PAPER fill
+only after finalized journal evidence is reconciled. This is a localnet
+simulation result, not a Mainnet transaction simulation or execution permit.
+
+PR #414 adds a strict venue-neutral evidence validator, but it is still draft
+and must not be merged as-is: its `paper_fill_evidence_ready()` check is on the
+legacy model-only Jupiter entry helper, which is no longer called by the active
+candidate path after PR #418. The validator also has no connected Pump,
+PumpSwap or Jupiter transaction-evidence producer. Its presence does not make
+any quote executable.
+
+Keep these states distinct:
+- `paper_simulation_ready`: a route-bound localnet BUY/SELL completed and was
+  reconciled; usable only for PAPER accounting/learning.
+- `execution_ready`: a fresh Mainnet transaction evidence package passed the
+  strict route, fee, account, quorum, simulation and exact-delta validator.
+  It cannot be inferred from localnet evidence or quote-only observations.
+
+Current blockers for Mainnet execution readiness:
+- Pump bonding curve and PumpSwap quote pollers remain observational; the
+  pollers do not yet emit built, simulated, transaction-hash-bound evidence.
+- The existing unsigned Pump/PumpSwap instruction builder is not yet wired to
+  the strict evidence validator and a Mainnet-sourced, dual-provider-aligned
+  simulation evidence producer.
+- Jupiter still lacks a stateful route clone for BUY followed by SELL against
+  the same post-BUY account state.
+- Token-2022 transfer-fee evidence must be supported end-to-end for each
+  venue; the localnet PumpSwap path currently blocks it.
+
+Until those integrations and their producer-to-validator tests pass,
+`fee_schedule_complete` and `execution_ready` must remain false whenever
+any required evidence is absent. No signer, broadcast, LIVE activation or
+strategy promotion follows from localnet success.
+
 ## Android master switch
 
 The master switch in `LocalRuntimePanel` starts or stops the local read-only on-chain observer. It is labelled as observation and explicitly reports that LIVE execution remains blocked. It is a functional feed kill switch, not an execution arming control.
