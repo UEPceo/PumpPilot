@@ -27,7 +27,8 @@ from .pump_account_decoders import (
     decode_token2022_transfer_fee_config,
 )
 from .pump_fee_evidence import (
-    PumpFeeEvidenceError, _validate_rpc_pair, fetch_dual_rpc_account_batch, fetch_dual_rpc_epoch,
+    PumpFeeEvidenceError, _post_rpc_json, _validate_rpc_pair,
+    fetch_dual_rpc_account_batch, fetch_dual_rpc_epoch,
 )
 from .pumpfun_net_quote import (
     FeeTier, PumpFeeRates, pump_swap_fee_rates,
@@ -40,6 +41,13 @@ PUMPSWAP_QUOTE_BATCH = max(1, min(4, int(os.getenv("PUMPSWAP_QUOTE_BATCH", "2"))
 PUMPSWAP_QUOTE_REFRESH_SECONDS = max(60, int(os.getenv("PUMPSWAP_QUOTE_REFRESH_SECONDS", "180")))
 PUMPSWAP_QUOTE_RETRY_BASE_SECONDS = max(15, int(os.getenv("PUMPSWAP_QUOTE_RETRY_BASE_SECONDS", "120")))
 PUMPSWAP_QUOTE_RETRY_MAX_SECONDS = max(120, int(os.getenv("PUMPSWAP_QUOTE_RETRY_MAX_SECONDS", "900")))
+# Use the protocol maximum CU limit as a conservative cost ceiling until the
+# exact transaction builder supplies a simulation-derived limit.
+PUMPSWAP_PRIORITY_FEE_CU_LIMIT = 1_400_000
+PUMPSWAP_PRIORITY_FEE_PERCENTILE = 90
+PUMPSWAP_PRIORITY_FEE_MIN_COMMON_SAMPLES = 8
+PUMPSWAP_PRIORITY_FEE_MAX_SAMPLE_AGE_SLOTS = 20
+PUMPSWAP_JITO_TIP_POLICY = "not_routed_in_paper"
 
 WSOL_MINT = "So11111111111111111111111111111111111111112"
 PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
@@ -107,6 +115,13 @@ class PumpSwapRoundTripQuote:
     rent_recoverable_if_closed_raw: int | None
     rent_recovered_actual_raw: int | None
     cash_required_extra_raw: int | None
+    priority_fee_cu_price_micro_lamports: int | None
+    priority_fee_compute_unit_limit: int
+    priority_fee_common_samples: int
+    priority_fee_latest_common_slot: int | None
+    priority_fee_error: str | None
+    jito_tip_policy: str
+    execution_ready: bool
 
 
 def _digest(owner: str, data: bytes) -> str:
@@ -318,6 +333,114 @@ async def fetch_pumpswap_snapshot(
     )
 
 
+def estimate_priority_fee_from_samples(
+    samples_a: list[dict[str, Any]], samples_b: list[dict[str, Any]], *,
+    compute_unit_limit: int = PUMPSWAP_PRIORITY_FEE_CU_LIMIT,
+    min_common_samples: int = PUMPSWAP_PRIORITY_FEE_MIN_COMMON_SAMPLES,
+    reference_slot: int | None = None,
+    max_sample_age_slots: int = PUMPSWAP_PRIORITY_FEE_MAX_SAMPLE_AGE_SLOTS,
+) -> tuple[int, int, int, int]:
+    """Return (micro-lamports/CU, lamports, common sample count, latest slot).
+
+    Only slot-matched samples from both independent RPCs are used. The higher
+    provider p90 is charged. Zero is accepted only when both providers supplied
+    a complete, sufficiently large common sample set.
+    """
+    if (isinstance(compute_unit_limit, bool) or not isinstance(compute_unit_limit, int)
+            or not 1 <= compute_unit_limit <= 1_400_000
+            or isinstance(min_common_samples, bool) or not isinstance(min_common_samples, int)
+            or min_common_samples < 1
+            or (reference_slot is not None and (
+                isinstance(reference_slot, bool) or not isinstance(reference_slot, int)
+                or reference_slot <= 0
+            ))
+            or isinstance(max_sample_age_slots, bool) or not isinstance(max_sample_age_slots, int)
+            or max_sample_age_slots < 1):
+        raise PumpSwapQuoteError("priority_fee_estimator_config_invalid")
+
+    def index(rows: list[dict[str, Any]]) -> dict[int, int]:
+        if not isinstance(rows, list) or not rows or len(rows) > 150:
+            raise PumpSwapQuoteError("priority_fee_samples_missing_or_unbounded")
+        result: dict[int, int] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                raise PumpSwapQuoteError("priority_fee_sample_invalid")
+            slot, fee = row.get("slot"), row.get("prioritizationFee")
+            if (isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0
+                    or isinstance(fee, bool) or not isinstance(fee, int) or fee < 0
+                    or slot in result):
+                raise PumpSwapQuoteError("priority_fee_sample_invalid")
+            result[slot] = fee
+        return result
+
+    a, b = index(samples_a), index(samples_b)
+    common = sorted(set(a).intersection(b))
+    if len(common) < min_common_samples:
+        raise PumpSwapQuoteError("priority_fee_dual_rpc_common_samples_insufficient")
+
+    def percentile(values: list[int]) -> int:
+        positive = sorted(value for value in values if value > 0)
+        if not positive:
+            return 0
+        rank = (PUMPSWAP_PRIORITY_FEE_PERCENTILE * len(positive) + 99) // 100
+        return positive[min(len(positive), max(1, rank)) - 1]
+
+    latest_common_slot = common[-1]
+    if (reference_slot is not None
+            and latest_common_slot < reference_slot - max_sample_age_slots):
+        raise PumpSwapQuoteError("priority_fee_samples_stale")
+    price = max(
+        percentile([a[slot] for slot in common]),
+        percentile([b[slot] for slot in common]),
+    )
+    priority_lamports = (price * compute_unit_limit + 999_999) // 1_000_000
+    return price, priority_lamports, len(common), latest_common_slot
+
+
+async def fetch_dual_rpc_priority_fee_quote(
+    session: aiohttp.ClientSession, *, rpc_a: str, rpc_b: str,
+    bearer_a: str = "", bearer_b: str = "", writable_accounts: list[str],
+    compute_unit_limit: int = PUMPSWAP_PRIORITY_FEE_CU_LIMIT,
+    reference_slot: int,
+) -> dict[str, int]:
+    """Fetch account-scoped priority samples from both RPCs and require quorum."""
+    _validate_rpc_pair(rpc_a, rpc_b)
+    if (not isinstance(writable_accounts, list) or not writable_accounts
+            or len(writable_accounts) > 128
+            or any(not isinstance(value, str) or not value for value in writable_accounts)
+            or len(set(writable_accounts)) != len(writable_accounts)):
+        raise PumpSwapQuoteError("priority_fee_writable_accounts_invalid")
+    headers_a = {"Authorization": f"Bearer {bearer_a}"} if bearer_a else {}
+    headers_b = {"Authorization": f"Bearer {bearer_b}"} if bearer_b else {}
+    request = {
+        "jsonrpc": "2.0", "id": 1, "method": "getRecentPrioritizationFees",
+        "params": [writable_accounts],
+    }
+    try:
+        payload_a, payload_b = await asyncio.gather(
+            _post_rpc_json(session, rpc_a, headers_a, request, "priority_fee_rpc_a"),
+            _post_rpc_json(session, rpc_b, headers_b, request, "priority_fee_rpc_b"),
+        )
+    except PumpFeeEvidenceError as exc:
+        raise PumpSwapQuoteError(str(exc)) from None
+    if not isinstance(payload_a, dict) or payload_a.get("error"):
+        raise PumpSwapQuoteError("priority_fee_rpc_a_response_invalid")
+    if not isinstance(payload_b, dict) or payload_b.get("error"):
+        raise PumpSwapQuoteError("priority_fee_rpc_b_response_invalid")
+    price, lamports, count, latest = estimate_priority_fee_from_samples(
+        payload_a.get("result"), payload_b.get("result"),
+        compute_unit_limit=compute_unit_limit,
+        reference_slot=reference_slot,
+    )
+    return {
+        "price_micro_lamports_per_cu": price,
+        "priority_fee_lamports": lamports,
+        "compute_unit_limit": compute_unit_limit,
+        "common_samples": count,
+        "latest_common_slot": latest,
+    }
+
+
 async def _read_epoch(session: aiohttp.ClientSession, url: str, bearer: str) -> int:
     headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
     async with session.post(
@@ -444,6 +567,8 @@ def quote_pumpswap_round_trip(
         buy_jito_tip_raw, sell_jito_tip_raw,
         buy_rent_raw, sell_rent_raw,
         costs_complete, all_in_pnl, rent_deposit, rent_deposit, None, cash_required,
+        None, PUMPSWAP_PRIORITY_FEE_CU_LIMIT, 0, None, None,
+        PUMPSWAP_JITO_TIP_POLICY, False,
     )
 
 
@@ -605,11 +730,36 @@ async def pumpswap_quote_loop(pool) -> None:
                                     rounding=ROUND_CEILING
                                 )
                             )
-                            # Network base fee is known; priority, tip and rent are not.
-                            # Keep all-in PnL unavailable until those costs are observed.
+                            # Require a same-slot dual-RPC priority-fee quorum for the
+                            # pool and both vaults. The protocol maximum CU limit is
+                            # deliberately conservative until a built transaction
+                            # can be simulated for an exact limit.
+                            priority = await fetch_dual_rpc_priority_fee_quote(
+                                session, rpc_a=rpc_a, rpc_b=rpc_b,
+                                bearer_a=os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip(),
+                                bearer_b=os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip(),
+                                writable_accounts=[
+                                    snapshot.pool_address,
+                                    snapshot.pool.base_vault,
+                                    snapshot.pool.quote_vault,
+                                ],
+                                reference_slot=max(snapshot.provider_a_slot, snapshot.provider_b_slot),
+                            )
+                            # PAPER does not route Jito bundles. Explicit zero tips
+                            # are therefore policy-grounded, not missing estimates.
                             quote = quote_pumpswap_round_trip(
                                 snapshot, quote_input_raw,
                                 buy_network_fee_raw=5_000, sell_network_fee_raw=5_000,
+                                buy_priority_fee_raw=priority["priority_fee_lamports"],
+                                sell_priority_fee_raw=priority["priority_fee_lamports"],
+                                buy_jito_tip_raw=0, sell_jito_tip_raw=0,
+                            )
+                            quote = replace(
+                                quote,
+                                priority_fee_cu_price_micro_lamports=priority["price_micro_lamports_per_cu"],
+                                priority_fee_compute_unit_limit=priority["compute_unit_limit"],
+                                priority_fee_common_samples=priority["common_samples"],
+                                priority_fee_latest_common_slot=priority["latest_common_slot"],
                             )
                             async with pool.acquire() as conn:
                                 async with conn.transaction():

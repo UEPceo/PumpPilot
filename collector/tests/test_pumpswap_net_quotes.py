@@ -13,6 +13,7 @@ from collector.pumpswap_quotes import (
     PumpSwapSnapshot, PumpSwapQuoteError, quote_pumpswap_round_trip,
     derive_pump_pool_authority, derive_pumpswap_pool_address, PUMP_PROGRAM_ID, WSOL_MINT,
     _pumpswap_quote_retry_delay, _protocol_fee_bps_for_quote,
+    estimate_priority_fee_from_samples,
 )
 
 
@@ -136,6 +137,66 @@ class PumpSwapNetQuoteTests(unittest.TestCase):
                          quote.trading_net_pnl_raw - 14_000)
         self.assertEqual(quote.rent_deposit_raw, 2_000_000)
         self.assertEqual(quote.cash_required_extra_raw, 2_014_000)
+
+    def test_priority_fee_uses_common_dual_rpc_slots_and_conservative_p90(self):
+        a = [{"slot": i, "prioritizationFee": fee}
+             for i, fee in enumerate([0, 100, 200, 300, 400, 500, 600, 700, 800, 900], 100)]
+        b = [{"slot": i, "prioritizationFee": fee}
+             for i, fee in enumerate([0, 150, 250, 350, 450, 550, 650, 750, 850, 950], 100)]
+        price, lamports, count, latest = estimate_priority_fee_from_samples(
+            a, b, compute_unit_limit=200_000, min_common_samples=8,
+            reference_slot=109,
+        )
+        self.assertEqual(price, 950)
+        self.assertEqual(lamports, 190)
+        self.assertEqual(count, 10)
+        self.assertEqual(latest, 109)
+
+    def test_priority_fee_requires_independent_common_sample_quorum(self):
+        a = [{"slot": i, "prioritizationFee": 0} for i in range(1, 9)]
+        b = [{"slot": i + 20, "prioritizationFee": 0} for i in range(1, 9)]
+        with self.assertRaisesRegex(PumpSwapQuoteError, "common_samples_insufficient"):
+            estimate_priority_fee_from_samples(a, b)
+
+    def test_priority_fee_rejects_stale_common_slot_samples(self):
+        rows = [{"slot": i, "prioritizationFee": 0} for i in range(1, 9)]
+        with self.assertRaisesRegex(PumpSwapQuoteError, "priority_fee_samples_stale"):
+            estimate_priority_fee_from_samples(
+                rows, rows, reference_slot=100, max_sample_age_slots=20,
+            )
+
+    def test_priority_fee_accepts_recent_samples_against_reference_slot(self):
+        rows = [{"slot": i, "prioritizationFee": 0} for i in range(80, 88)]
+        self.assertEqual(
+            estimate_priority_fee_from_samples(rows, rows, reference_slot=100),
+            (0, 0, 8, 87),
+        )
+
+    def test_priority_fee_accepts_observed_zero_only_with_complete_quorum(self):
+        rows = [{"slot": i, "prioritizationFee": 0} for i in range(1, 9)]
+        self.assertEqual(estimate_priority_fee_from_samples(rows, rows), (0, 0, 8, 8))
+
+    def test_priority_fee_rejects_malformed_or_duplicate_provider_samples(self):
+        valid = [{"slot": i, "prioritizationFee": 0} for i in range(1, 9)]
+        duplicate = valid + [{"slot": 8, "prioritizationFee": 100}]
+        with self.assertRaisesRegex(PumpSwapQuoteError, "sample_invalid"):
+            estimate_priority_fee_from_samples(duplicate, valid)
+        malformed = [{"slot": i, "prioritizationFee": True} for i in range(1, 9)]
+        with self.assertRaisesRegex(PumpSwapQuoteError, "sample_invalid"):
+            estimate_priority_fee_from_samples(malformed, valid)
+
+    def test_pumpswap_quote_is_cost_complete_but_never_execution_ready(self):
+        quote = quote_pumpswap_round_trip(
+            self._snapshot(), 1_000_000,
+            buy_network_fee_raw=5_000, sell_network_fee_raw=5_000,
+            buy_priority_fee_raw=1_000, sell_priority_fee_raw=1_000,
+            buy_jito_tip_raw=0, sell_jito_tip_raw=0,
+        )
+        self.assertTrue(quote.costs_complete)
+        self.assertFalse(quote.execution_ready)
+        self.assertEqual(quote.jito_tip_policy, "not_routed_in_paper")
+        self.assertEqual(quote.priority_fee_compute_unit_limit, 1_400_000)
+        self.assertIsNone(quote.priority_fee_error)
 
     def test_round_trip_payload_carries_every_field_the_paper_daemon_parses(self):
         """Contract with engine/src/bin/paper_runtime_daemon.rs

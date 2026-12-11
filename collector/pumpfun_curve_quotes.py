@@ -1,8 +1,9 @@
-"""Read-only, dual-RPC Pump bonding-curve quote observer.
+"""Read-only, dual-RPC Pump bonding-curve and graduation quote observer.
 
-Quotes are gross curve math from confirmed on-chain state. Protocol/creator fees,
-Token-2022 transfer fees, ATA/rent, priority fees and execution are NOT included;
-therefore these observations are never executable orders or paper fills.
+Net quote payloads include the observed Pump fee schedule, Token-2022 transfer
+fees, base network fee assumptions and account-scoped dual-RPC priority-fee
+estimates. ATA/rent cash requirements remain unknown; no transaction is built
+or simulated, so these observations are never executable orders or fills.
 """
 from __future__ import annotations
 
@@ -11,7 +12,7 @@ import base64
 import json
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_CEILING
 from typing import Any
@@ -156,8 +157,16 @@ def _fee_raw(amount: int, bps: int) -> int:
 def quote_curve_net_round_trip(
     state: CurveState, quote_lamports: int, fee_evidence: tuple, *,
     trader_pubkey: str | None = None,
+    buy_network_fee_lamports: int | None = 5_000,
+    sell_network_fee_lamports: int | None = 5_000,
+    buy_priority_fee_lamports: int | None = None,
+    sell_priority_fee_lamports: int | None = None,
+    buy_jito_tip_lamports: int | None = 0,
+    sell_jito_tip_lamports: int | None = 0,
+    priority_fee_provenance: dict[str, Any] | None = None,
+    priority_fee_error: str | None = None,
 ) -> dict[str, Any]:
-    """Fee-aware exact-input round trip; network/rent costs remain explicitly unknown."""
+    """Fee-aware round trip. Rent is a separate refundable cash requirement."""
     from .pump_account_decoders import TransferFee, calculate_transfer_fee
     schedule, rates, provenance = fee_evidence
     if not schedule.token_transfer_fee_complete:
@@ -227,6 +236,17 @@ def quote_curve_net_round_trip(
         raise ValueError("pump_net_quote_sell_fees_exceed_output")
     net_sell = gross_sell - sell_fee_total
     pnl = net_sell - quote_lamports
+    chain_fee_values = (
+        buy_network_fee_lamports, sell_network_fee_lamports,
+        buy_priority_fee_lamports, sell_priority_fee_lamports,
+        buy_jito_tip_lamports, sell_jito_tip_lamports,
+    )
+    for value in chain_fee_values:
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+            raise ValueError("pump_net_quote_chain_cost_invalid")
+    execution_costs_complete = all(value is not None for value in chain_fee_values)
+    chain_fee_total = sum(chain_fee_values) if execution_costs_complete else None
+    all_in_pnl = pnl - chain_fee_total if chain_fee_total is not None else None
     return {
         "venue": "pump_bonding_curve",
         "quote_input_lamports": quote_lamports,
@@ -242,18 +262,28 @@ def quote_curve_net_round_trip(
         "trading_net_pnl_lamports": pnl,
         "trading_net_return_bps": (pnl * 10_000) // quote_lamports,
         "chain_costs": {
-            "buy_network_fee_lamports": None,
-            "sell_network_fee_lamports": None,
-            "buy_priority_fee_lamports": None,
-            "sell_priority_fee_lamports": None,
+            "buy_network_fee_lamports": buy_network_fee_lamports,
+            "sell_network_fee_lamports": sell_network_fee_lamports,
+            "buy_priority_fee_lamports": buy_priority_fee_lamports,
+            "sell_priority_fee_lamports": sell_priority_fee_lamports,
             "buy_ata_rent_deposit_lamports": None,
             "sell_ata_rent_deposit_lamports": None,
             "rent_recoverable_if_closed_lamports": None,
             "rent_recovered_actual_lamports": None,
-            "buy_jito_tip_lamports": None,
-            "sell_jito_tip_lamports": None,
+            "buy_jito_tip_lamports": buy_jito_tip_lamports,
+            "sell_jito_tip_lamports": sell_jito_tip_lamports,
             "rent_recoverable_lamports": None,
-            "all_in_net_pnl_lamports": None,
+            "all_in_net_pnl_lamports": all_in_pnl,
+            "all_in_net_return_bps": (
+                (all_in_pnl * 10_000) // quote_lamports
+                if all_in_pnl is not None else None
+            ),
+            "execution_costs_complete": execution_costs_complete,
+            "cash_requirements_complete": False,
+            "priority_fee_provenance": priority_fee_provenance,
+            "priority_fee_error": priority_fee_error,
+            "jito_tip_policy": "not_routed_in_paper",
+            "network_fee_assumption": "5000_lamports_per_transaction_one_signer",
             "complete": False,
         },
         "execution_ready": False,
@@ -339,8 +369,13 @@ async def fetch_quorum_curve(session: aiohttp.ClientSession, mint: str) -> Curve
     return a if a.slot <= b.slot else b
 
 
-async def persist_quote(pool: asyncpg.Pool, state: CurveState, quote_size_sol: Decimal,
-                       fee_evidence: tuple | None = None, fee_evidence_error: str | None = None) -> None:
+async def persist_quote(
+    pool: asyncpg.Pool, state: CurveState, quote_size_sol: Decimal,
+    fee_evidence: tuple | None = None, fee_evidence_error: str | None = None, *,
+    priority_fee_lamports: int | None = None,
+    priority_fee_provenance: dict[str, Any] | None = None,
+    priority_fee_error: str | None = None,
+) -> None:
     quote_lamports = int((quote_size_sol * LAMPORTS_PER_SOL).to_integral_value(rounding=ROUND_CEILING))
     quote = quote_curve_round_trip(state, quote_lamports)
     async with pool.acquire() as conn:
@@ -354,7 +389,17 @@ async def persist_quote(pool: asyncpg.Pool, state: CurveState, quote_size_sol: D
             net_quote = None
             if fee_evidence is not None and not state.complete:
                 try:
-                    net_quote = quote_curve_net_round_trip(state, quote_lamports, fee_evidence)
+                    net_quote = quote_curve_net_round_trip(
+                        state, quote_lamports, fee_evidence,
+                        buy_network_fee_lamports=5_000,
+                        sell_network_fee_lamports=5_000,
+                        buy_priority_fee_lamports=priority_fee_lamports,
+                        sell_priority_fee_lamports=priority_fee_lamports,
+                        buy_jito_tip_lamports=0,
+                        sell_jito_tip_lamports=0,
+                        priority_fee_provenance=priority_fee_provenance,
+                        priority_fee_error=priority_fee_error,
+                    )
                 except Exception as net_exc:
                     LOG.warning("pump_curve_net_quote_rejected mint=%s error=%s",
                                 state.mint[:10], type(net_exc).__name__)
@@ -481,7 +526,7 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                             if state.complete:
                                 from .pumpswap_quotes import (
                                     fetch_pumpswap_snapshot, quote_pumpswap_round_trip,
-                                    persist_pumpswap_quote,
+                                    persist_pumpswap_quote, fetch_dual_rpc_priority_fee_quote,
                                 )
                                 rpc_a = os.getenv("SOLANA_PROVIDER_A_HTTP", "").strip()
                                 rpc_b = os.getenv("SOLANA_PROVIDER_B_HTTP", "").strip()
@@ -496,16 +541,44 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                                         rounding=ROUND_CEILING
                                     )
                                 )
-                                assume_zero_optional = os.getenv(
-                                    "PUMPPILOT_QUOTE_ASSUME_ZERO_PRIORITY_AND_TIP", "false"
-                                ).lower() == "true"
+                                priority = None
+                                priority_error = None
+                                try:
+                                    priority = await fetch_dual_rpc_priority_fee_quote(
+                                        session, rpc_a=rpc_a, rpc_b=rpc_b,
+                                        bearer_a=bearer_a, bearer_b=bearer_b,
+                                        writable_accounts=[
+                                            snapshot.pool_address,
+                                            snapshot.pool.base_vault,
+                                            snapshot.pool.quote_vault,
+                                        ],
+                                        reference_slot=max(snapshot.provider_a_slot, snapshot.provider_b_slot),
+                                    )
+                                except Exception as priority_exc:
+                                    priority_error = _safe_fee_error_code(priority_exc)
+                                    outcome = priority_error
                                 quote = quote_pumpswap_round_trip(
                                     snapshot, quote_lamports,
                                     buy_network_fee_raw=5_000, sell_network_fee_raw=5_000,
-                                    buy_priority_fee_raw=0 if assume_zero_optional else None,
-                                    sell_priority_fee_raw=0 if assume_zero_optional else None,
-                                    buy_jito_tip_raw=0 if assume_zero_optional else None,
-                                    sell_jito_tip_raw=0 if assume_zero_optional else None,
+                                    buy_priority_fee_raw=priority["priority_fee_lamports"] if priority else None,
+                                    sell_priority_fee_raw=priority["priority_fee_lamports"] if priority else None,
+                                    buy_jito_tip_raw=0, sell_jito_tip_raw=0,
+                                )
+                                quote = replace(
+                                    quote,
+                                    priority_fee_cu_price_micro_lamports=(
+                                        priority["price_micro_lamports_per_cu"] if priority else None
+                                    ),
+                                    priority_fee_compute_unit_limit=(
+                                        priority["compute_unit_limit"] if priority else 1_400_000
+                                    ),
+                                    priority_fee_common_samples=(
+                                        priority["common_samples"] if priority else 0
+                                    ),
+                                    priority_fee_latest_common_slot=(
+                                        priority["latest_common_slot"] if priority else None
+                                    ),
+                                    priority_fee_error=priority_error,
                                 )
                                 async with pool.acquire() as conn:
                                     async with conn.transaction():
@@ -524,9 +597,31 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                                         "pump_fee_schedule_unavailable mint=%s reason=%s",
                                         mint[:10], fee_error,
                                     )
+                                priority = None
+                                priority_error = None
+                                try:
+                                    from .pumpswap_quotes import fetch_dual_rpc_priority_fee_quote
+                                    rpc_a = os.getenv("SOLANA_PROVIDER_A_HTTP", "").strip()
+                                    rpc_b = os.getenv("SOLANA_PROVIDER_B_HTTP", "").strip()
+                                    bearer_a = os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip()
+                                    bearer_b = os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip()
+                                    priority = await fetch_dual_rpc_priority_fee_quote(
+                                        session, rpc_a=rpc_a, rpc_b=rpc_b,
+                                        bearer_a=bearer_a, bearer_b=bearer_b,
+                                        writable_accounts=[state.address],
+                                        reference_slot=state.slot,
+                                    )
+                                except Exception as priority_exc:
+                                    priority_error = _safe_fee_error_code(priority_exc)
+                                    outcome = priority_error
                                 await persist_quote(
                                     pool, state, QUOTE_SIZE_SOL, fee_evidence,
                                     fee_evidence_error=fee_error,
+                                    priority_fee_lamports=(
+                                        priority["priority_fee_lamports"] if priority else None
+                                    ),
+                                    priority_fee_provenance=priority,
+                                    priority_fee_error=priority_error,
                                 )
                         except asyncio.CancelledError:
                             raise
