@@ -213,6 +213,8 @@ def _check_leg(
         raise ExecutionEvidenceError(f"{direction}_ata_rent_simulation_mismatch")
     if costs["token_transfer_fee_raw"] != expected_transfer_fee:
         raise ExecutionEvidenceError(f"{direction}_transfer_fee_delta_mismatch")
+    if leg["fee_schedule"]["token_program"] == "spl_token" and expected_transfer_fee != 0:
+        raise ExecutionEvidenceError(f"{direction}_spl_token_transfer_fee_must_be_zero")
     for field in ("protocol_fee_lamports", "creator_fee_lamports", "lp_fee_lamports", "block0_fee_lamports"):
         if costs[field] != _integer(leg["fee_schedule"].get(field), f"{direction}_schedule_{field}"):
             raise ExecutionEvidenceError(f"{direction}_{field}_schedule_mismatch")
