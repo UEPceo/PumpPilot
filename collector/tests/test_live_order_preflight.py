@@ -118,6 +118,7 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
             "observed_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc),
             "transaction_integrity": {
                 "valid": True, "all_account_keys": [taker, route_account],
+                "account_identity_sha256": "d" * 64,
                 "instruction_account_evidence": [{
                     "program_id": str(MEMO_PROGRAM),
                     "account_addresses": [route_account],
@@ -168,6 +169,7 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("fresh_sell_transaction_and_simulation_at_exit", result["missing"])
         self.assertNotIn("mint_decimals_and_token_program_verification", result["missing"])
         self.assertIn(route_account, result["account_identity_evidence"]["transaction_account_keys"])
+        self.assertEqual(result["account_identity_evidence"]["account_identity_sha256"], "d" * 64)
         self.assertIn(route_account, simulation_mock.await_args.kwargs["account_addresses"])
 
 
@@ -235,6 +237,7 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
         self.assertIn(str(MEMO_PROGRAM), report["all_account_keys"])
         self.assertEqual(report["instruction_account_evidence"][0]["program_id"], str(MEMO_PROGRAM))
         self.assertTrue(report["account_identity_bound_to_unsigned_message"])
+        self.assertEqual(len(report["account_identity_sha256"]), 64)
         self.assertTrue(report["program_allowlist_enforced"])
 
     def test_transaction_guard_rejects_unlisted_program(self):
