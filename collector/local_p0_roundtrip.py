@@ -18,11 +18,12 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import asyncpg
+from solders.pubkey import Pubkey
 
 from .local_pump_roundtrip import execute_local_pump_round_trip
 from .local_validator_paper import LocalValidatorExecutionBackend
 from .localnet_pump_fixture import _load_manifest, _rpc, launch_fixture
-from .pump_instruction_builder import BUYBACK_FEE_RECIPIENT_WALLETS, PUMPSWAP_PROGRAM_ID, TOKEN_PROGRAM_ID, WSOL_MINT
+from .pump_instruction_builder import BUYBACK_FEE_RECIPIENT_WALLETS, PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID, TOKEN_PROGRAM_ID, WSOL_MINT
 
 
 async def _require_recent_paper_entry(
@@ -474,6 +475,88 @@ async def _auto_pumpswap_manifest(
     raise RuntimeError("no_fresh_pumpswap_pool_passed_onchain_owner_and_legacy_token_checks")
 
 
+async def _auto_pump_manifest(
+    mint: str, expected_curve: str | None = None,
+    expected_route_slot: int | None = None,
+) -> tuple[Path, dict]:
+    """Build a Pump bonding-curve manifest only after exact PDA/owner checks."""
+    source_rpc = os.environ.get("PUMP_LOCALNET_SOURCE_RPC", "").strip()
+    if not source_rpc.startswith("https://"):
+        raise RuntimeError("PUMP_LOCALNET_SOURCE_RPC_must_be_https_for_auto_manifest")
+    try:
+        mint_key = Pubkey.from_string(mint)
+    except Exception:
+        raise RuntimeError("pump_curve_manifest_mint_invalid") from None
+    curve = str(Pubkey.find_program_address(
+        [b"bonding-curve", bytes(mint_key)], PUMP_PROGRAM_ID,
+    )[0])
+    if expected_curve is not None and curve != expected_curve:
+        raise RuntimeError("pump_curve_manifest_expected_curve_mismatch")
+    try:
+        mint_info, curve_info, quote_info = await asyncio.gather(
+            asyncio.to_thread(_rpc, source_rpc, "getAccountInfo", [
+                mint, {"encoding": "base64", "commitment": "confirmed"},
+            ]),
+            asyncio.to_thread(_rpc, source_rpc, "getAccountInfo", [
+                curve, {"encoding": "base64", "commitment": "confirmed"},
+            ]),
+            asyncio.to_thread(_rpc, source_rpc, "getAccountInfo", [
+                str(WSOL_MINT), {"encoding": "base64", "commitment": "confirmed"},
+            ]),
+        )
+    except Exception:
+        raise RuntimeError("pump_curve_manifest_source_rpc_verification_failed") from None
+    infos = (mint_info, curve_info, quote_info)
+    slots = [item.get("context", {}).get("slot") if isinstance(item, dict) else None for item in infos]
+    if any(isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0 for slot in slots):
+        raise RuntimeError("pump_curve_manifest_source_context_missing")
+    if max(slots) - min(slots) > 2:
+        raise RuntimeError("pump_curve_manifest_source_slot_skew")
+    if expected_route_slot is not None and min(slots) < expected_route_slot:
+        raise RuntimeError("pump_curve_manifest_source_older_than_route")
+    mint_value = mint_info.get("value") if isinstance(mint_info, dict) else None
+    curve_value = curve_info.get("value") if isinstance(curve_info, dict) else None
+    quote_value = quote_info.get("value") if isinstance(quote_info, dict) else None
+    if not isinstance(mint_value, dict) or mint_value.get("owner") != str(TOKEN_PROGRAM_ID):
+        raise RuntimeError("pump_curve_manifest_requires_legacy_spl_mint")
+    if not isinstance(quote_value, dict) or quote_value.get("owner") != str(TOKEN_PROGRAM_ID):
+        raise RuntimeError("pump_curve_manifest_wsol_owner_mismatch")
+    if not isinstance(curve_value, dict) or curve_value.get("owner") != str(PUMP_PROGRAM_ID):
+        raise RuntimeError("pump_curve_manifest_bonding_curve_owner_mismatch")
+    curve_data = curve_value.get("data")
+    encoded = curve_data[0] if isinstance(curve_data, list) and curve_data else ""
+    try:
+        raw_curve = __import__("base64").b64decode(encoded, validate=True)
+    except Exception:
+        raise RuntimeError("pump_curve_manifest_bonding_curve_data_invalid") from None
+    if len(raw_curve) < 206 or raw_curve[:8] != bytes.fromhex("17b7f83760d8ac60"):
+        raise RuntimeError("pump_curve_manifest_bonding_curve_layout_unrecognized")
+    if raw_curve[48] != 0:
+        raise RuntimeError("pump_curve_manifest_curve_already_graduated")
+    manifest = {
+        "venue": "pump",
+        "buyback_fee_recipient_wallet": str(BUYBACK_FEE_RECIPIENT_WALLETS[0]),
+        "accounts": {
+            "base_mint": mint,
+            "quote_mint": str(WSOL_MINT),
+            "base_token_program": str(TOKEN_PROGRAM_ID),
+            "quote_token_program": str(TOKEN_PROGRAM_ID),
+        },
+    }
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".json", prefix="pumppilot-pump-curve-", delete=False,
+        encoding="utf-8",
+    ) as handle:
+        json.dump(manifest, handle, sort_keys=True)
+        manifest_path = Path(handle.name)
+    return manifest_path, {
+        "curve": curve, "mint": mint, "curve_owner_verified": True,
+        "legacy_spl_token_verified": True, "curve_layout_verified": True,
+        "source_context_slot_min": min(slots), "source_context_slot_max": max(slots),
+        "quote_mint": str(WSOL_MINT),
+    }
+
+
 async def _run(args) -> dict:
     database_url = os.environ.get("DATABASE_URL", "")
     account_value = args.paper_account_id or os.environ.get("PAPER_ACCOUNT_ID", "")
@@ -522,6 +605,8 @@ async def _run(args) -> dict:
                 raise RuntimeError("--intent-id_must_be_a_UUID") from None
             if args.decision_id or args.manifest or not args.auto_manifest:
                 raise RuntimeError("intent_execution_requires_auto_manifest_and_no_decision_id_or_manual_manifest")
+            if args.venue != "pumpswap":
+                raise RuntimeError("pump_curve_intents_not_yet_supported_by_candidate_queue")
             if not args.mint or not args.expected_pool or not args.route_fingerprint:
                 raise RuntimeError("intent_execution_requires_mint_expected_pool_and_route_fingerprint")
             intent = await _require_fresh_localnet_intent(
@@ -546,7 +631,10 @@ async def _run(args) -> dict:
         elif args.auto_manifest:
             if args.mint is None:
                 raise RuntimeError("--mint_required_with_--auto-manifest_for_decision-bound_execution")
-            manifest_path, selected_pool = await _auto_pumpswap_manifest(pool, args.mint)
+            if args.venue == "pump":
+                manifest_path, selected_pool = await _auto_pump_manifest(args.mint)
+            else:
+                manifest_path, selected_pool = await _auto_pumpswap_manifest(pool, args.mint)
             temporary_manifest = True
             print(json.dumps({"event": "p0_auto_manifest_selected", **selected_pool}, sort_keys=True))
         else:
@@ -559,7 +647,9 @@ async def _run(args) -> dict:
                 "status": "P0_LOCALNET_MANIFEST_READY",
                 "venue": venue, "mint": mint,
                 "pool": accounts.get("pool"),
-                "manifest_source": "manual" if args.manifest else "fresh_neon_snapshot_and_onchain_owner_check",
+                "bonding_curve": accounts.get("bonding_curve"),
+                "route_address": accounts.get("pool") or accounts.get("bonding_curve"),
+                "manifest_source": "manual" if args.manifest else "fresh_onchain_owner_and_route_identity_check",
                 "token_program": accounts["base_token_program"],
             }
         # A localnet intent is independent of paper_decisions/fills. Manual
@@ -675,7 +765,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run one isolated Pump/PumpSwap localnet P0 round trip.")
     parser.add_argument("--manifest", default=None, help="Pinned static pool/curve manifest JSON")
     parser.add_argument("--auto-manifest", action="store_true",
-                        help="Select the freshest eligible PumpSwap SOL pool for the exact mint and verify on-chain owners")
+                        help="Build an on-chain-verified Pump or PumpSwap SOL manifest for the exact mint")
+    parser.add_argument("--venue", choices=("pump", "pumpswap"), default="pumpswap",
+                        help="Venue for standalone --auto-manifest runs; intent queue currently remains PumpSwap-only")
     parser.add_argument("--mint", default=None,
                         help="Exact token mint required with --auto-manifest; no liquidity-based substitution")
     parser.add_argument("--decision-id", default=None,
