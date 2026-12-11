@@ -673,6 +673,14 @@ async def run_live_order_preflight(
                 simulation["account_snapshots"]["state_digest_sha256"]
                 if simulation.get("account_snapshots") else None
             ),
+            "snapshot_quorum": {
+                "provider_state_agreement": simulation["account_snapshots"].get("provider_state_agreement"),
+                "pre_state_slot_a": simulation["account_snapshots"].get("pre_state_slot_a"),
+                "pre_state_slot_b": simulation["account_snapshots"].get("pre_state_slot_b"),
+                "post_state_slot_a": simulation["account_snapshots"].get("post_state_slot_a"),
+                "post_state_slot_b": simulation["account_snapshots"].get("post_state_slot_b"),
+                "exact_delta_ready": simulation["account_snapshots"].get("exact_delta_ready"),
+            },
         },
         "quote_provider": "jupiter_swap_v2_order",
         "observed_at": buy["observed_at"].isoformat(),
