@@ -51,7 +51,8 @@ from .raw_retention import (
 )
 from .migrate import assert_required_schema
 from .provider_pair import TIEBREAKER_ENDPOINT_LABEL, configured_tiebreaker_id
-from .alchemy_tiebreak import resolve_decode_dispute
+from .tiebreaker_cu_usage import make_db_cu_recorder
+from .alchemy_tiebreak import resolve_decode_dispute, set_cu_recorder
 from .rpc_rate_limit import (
     wait_for_provider_slot as _wait_for_provider_slot,
     record_provider_rate_limit as _record_provider_rate_limit,
@@ -1770,6 +1771,10 @@ async def main() -> None:
     pool = await asyncpg.create_pool(database_url, min_size=2, max_size=12, command_timeout=10)
     async with pool.acquire() as conn:
         await assert_required_schema(conn)
+    # Persistent CU usage (PR 4): tiebreak charges are recorded per
+    # method/day and the in-memory budget floor re-hydrates from the table
+    # after a restart. Recording is best-effort and never blocks decoding.
+    set_cu_recorder(make_db_cu_recorder(pool))
     for provider in providers:
         await register_provider(pool, provider)
     tiebreaker = configured_tiebreaker_id()

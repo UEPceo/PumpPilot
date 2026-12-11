@@ -86,6 +86,28 @@ SOLANA_PROVIDER_B_BEARER_TOKEN=
 
 The hosts must stay different. HTTP pacing defaults to 1.5 s between calls to one provider and a 60 s cooldown after HTTP 429. Do not treat either free endpoint as an uninterrupted feed.
 
+### Optional third provider: Alchemy as tiebreaker / witness
+
+Alchemy (provider C) is optional. Without `SOLANA_PROVIDER_C_*` the VPS
+deploys exactly the same: the quorum stays the two providers above and
+nothing else changes. With them set, the collector registers the
+tiebreaker row (`endpoint_label='alchemy-tiebreaker'`) at startup and
+the tiebreak/witness paths become available: one `getTransaction` when
+A/B disagree on a signature, and an optional `--witness-provider
+alchemy` third `getSlot` reading during reconciliation. See
+`docs/ALCHEMY_TIEBREAKER.md` for the role, the CU budget (hard cap
+`SOLANA_PROVIDER_C_MONTHLY_CU_BUDGET`, default 5,000,000 CU/month) and
+how to read consumption. The key lives only in `deployment/.env`, never
+in the repo. Promoting C to a member of the pair is not supported by
+`apply_vps_update.sh` (it accepts only `publicnode` plus
+`solana-public`).
+
+```
+SOLANA_PROVIDER_C_ID=alchemy
+SOLANA_PROVIDER_C_HTTP=https://solana-mainnet.g.alchemy.com/v2/<key>
+SOLANA_PROVIDER_C_MONTHLY_CU_BUDGET=5000000
+```
+
 The collector Compose defaults are deliberately conservative: two HTTP workers, a 200-item in-memory decode queue, durable retry batches of twenty every 15 seconds, a 15-minute retry age, and a 60%/25% queue high/low watermark. Durable retries pause while fresh websocket work is backlogged. Pending raw rows older than 48 hours are marked `expired` (migration 062) in batches of 5000 and then removed by the existing terminal-row retention; terminal rows older than 48 hours are deleted in small batches. Token-risk sampling is limited to one mint per refresh cycle. Shutdown allows up to 180 seconds to drain queued work. These values preserve RPC headroom; do not increase concurrency or shorten provider pacing until observed request-unit and 429 telemetry justifies it. Raw notifications remain persisted even when they are not hydrated immediately.
 
 ### Collector knobs: `.env.example` vs Compose vs code defaults

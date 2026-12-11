@@ -19,7 +19,7 @@ section "ALL CONTAINERS, INCLUDING STOPPED"
 section "SERVICE DEFINITIONS"
 "${COMPOSE[@]}" config --services
 section "CONFIGURATION PRESENCE ONLY (NO VALUES)"
-for key in DATABASE_URL POSTGRES_PASSWORD PUMPPILOT_JWT_SECRET PUMPPILOT_INTERNAL_PAPER_SECRET PAPER_ACCOUNT_ID SOLANA_PROVIDER_A_ID SOLANA_PROVIDER_A_WS SOLANA_PROVIDER_A_HTTP SOLANA_PROVIDER_B_ID SOLANA_PROVIDER_B_WS SOLANA_PROVIDER_B_HTTP; do
+for key in DATABASE_URL POSTGRES_PASSWORD PUMPPILOT_JWT_SECRET PUMPPILOT_INTERNAL_PAPER_SECRET PAPER_ACCOUNT_ID SOLANA_PROVIDER_A_ID SOLANA_PROVIDER_A_WS SOLANA_PROVIDER_A_HTTP SOLANA_PROVIDER_B_ID SOLANA_PROVIDER_B_WS SOLANA_PROVIDER_B_HTTP SOLANA_PROVIDER_C_ID SOLANA_PROVIDER_C_HTTP SOLANA_PROVIDER_C_MONTHLY_CU_BUDGET; do
   if awk -v k="$key" 'index($0,k"=")==1 && length($0)>length(k)+1 {found=1} END {exit !found}' deployment/.env 2>/dev/null; then printf '%s: present in deployment/.env\n' "$key"
   elif printenv "$key" >/dev/null 2>&1; then printf '%s: present in process environment\n' "$key"
   else printf '%s: NOT CONFIRMED (may be injected elsewhere)\n' "$key"; fi
@@ -55,6 +55,7 @@ QUERIES = {
  "decoded_events_recent": "SELECT count(*) total_10m,max(received_at) latest_received,max(observed_at) latest_observed FROM collector_decoded_events WHERE received_at > now()-interval '10 minutes'",
  "launch_metadata": "SELECT completeness,count(*) rows,max(created_record_at) latest_record FROM token_launches GROUP BY completeness ORDER BY completeness",
  "launch_checkpoints": "SELECT count(*) rows,max(captured_at) latest,count(*) FILTER (WHERE completeness='complete') complete_rows,count(*) FILTER (WHERE completeness<>'complete') incomplete_rows FROM launch_checkpoints",
+ "tiebreaker_cu_monthly": "SELECT usage_day,method,cu_spent,call_count FROM collector_tiebreaker_cu_usage WHERE usage_day >= date_trunc('month', now())::date ORDER BY usage_day,method",
 }
 
 async def main():

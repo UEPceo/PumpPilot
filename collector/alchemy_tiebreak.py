@@ -17,11 +17,16 @@ Alchemy never votes alone and never invents terminality.
 Budget (free tier: 30M CU/month): one ``getTransaction`` costs 40 CU, at
 most 20 tiebreaks per minute and a configurable monthly CU budget
 (``SOLANA_PROVIDER_C_MONTHLY_CU_BUDGET``, default 5,000,000). Usage is
-counted in memory per UTC month and logged per call; there is no migration
-in this PR. Caveat: a restart resets the in-memory counter, so the Alchemy
-dashboard remains the authoritative meter (a persistent counter lands in
-PR 4). PR 3 shares the same budget through ``try_account_cus`` for the
-reconcile witness (20 CU per ``getSlot``).
+counted in memory per UTC month and logged per call; since PR 4 it is
+also recorded persistently per method and day in
+``collector_tiebreaker_cu_usage`` (``collector/tiebreaker_cu_usage.py``)
+when a recorder is installed, and the in-memory counter re-hydrates from
+that table after a restart. The Alchemy dashboard remains the
+authoritative meter. A warning is logged once per month at 50% of the
+budget and once when the budget is exhausted; at the cap Alchemy stops
+being called and the system falls back to the A/B pair. PR 3 shares the
+same budget through ``try_account_cus`` for the reconcile witness (20 CU
+per ``getSlot``).
 """
 from __future__ import annotations
 
@@ -31,6 +36,7 @@ import logging
 import os
 import time
 from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -53,6 +59,7 @@ TIEBREAK_MAX_PER_MINUTE = 20
 TIEBREAK_WINDOW_SECONDS = 60.0
 TIEBREAK_REQUEST_TIMEOUT_SECONDS = 5.0
 DEFAULT_MONTHLY_CU_BUDGET = 5_000_000
+BUDGET_WARNING_FRACTION = 0.5
 
 
 @dataclass(frozen=True)
@@ -72,14 +79,101 @@ class TiebreakerProvider:
 _tiebreak_call_times: deque[float] = deque()
 _tiebreak_month: str | None = None
 _tiebreak_cumulative_cu: int = 0
+# Optional persistent recorder installed by the worker / reconcile
+# command (PR 4); None keeps the PR 2/3 in-memory-only behaviour.
+_cu_recorder: Callable[[str, int], Awaitable[None]] | None = None
+# Once-per-month guards: hydration floor, 50% warning, budget exhausted.
+_hydrated_month: str | None = None
+_budget_warning_month: str | None = None
+_budget_exhausted_month: str | None = None
 
 
 def reset_tiebreak_state_for_tests() -> None:
     """Clear the in-memory call/budget state. Tests only."""
     _tiebreak_call_times.clear()
-    global _tiebreak_month, _tiebreak_cumulative_cu
+    global _tiebreak_month, _tiebreak_cumulative_cu, _cu_recorder
+    global _hydrated_month, _budget_warning_month, _budget_exhausted_month
     _tiebreak_month = None
     _tiebreak_cumulative_cu = 0
+    _cu_recorder = None
+    _hydrated_month = None
+    _budget_warning_month = None
+    _budget_exhausted_month = None
+
+
+def set_cu_recorder(recorder: Callable[[str, int], Awaitable[None]] | None) -> None:
+    """Install the optional persistent CU recorder (PR 4).
+
+    The recorder is called best-effort after every accepted charge with
+    ``(method, cost)``; see ``record_tiebreaker_cu``. ``None`` uninstalls
+    it and restores the in-memory-only behaviour.
+    """
+    global _cu_recorder
+    _cu_recorder = recorder
+
+
+async def record_tiebreaker_cu(method: str, cost: int) -> None:
+    """Best-effort persistent record of one charged call.
+
+    No-op without a recorder. A recording failure never breaks the
+    decode/witness flow that charged the call; it only logs
+    ``alchemy_tiebreak_cu_record_failed``.
+    """
+    if _cu_recorder is None:
+        return
+    try:
+        await _cu_recorder(method, cost)
+    except Exception:
+        LOG.warning(
+            "alchemy_tiebreak_cu_record_failed method=%s", method,
+        )
+
+
+def cu_hydration_needed() -> bool:
+    """True when the in-memory CU floor has not been hydrated this UTC month."""
+    return _hydrated_month != _current_month()
+
+
+def hydrate_monthly_cu_floor(db_total: int) -> None:
+    """Raise the in-memory monthly CU floor from the persisted total.
+
+    Called once per UTC month by the DB recorder (PR 4). After a restart
+    the in-memory counter starts at 0; the persisted total restores the
+    floor so the budget gate does not forget usage from before the
+    restart. Never lowers the counter: charges already counted in this
+    process stay counted. A floor that crosses the 50% warning threshold
+    logs the warning here.
+    """
+    global _tiebreak_month, _tiebreak_cumulative_cu, _hydrated_month
+    month = _current_month()
+    if _hydrated_month == month:
+        return
+    _hydrated_month = month
+    if _tiebreak_month != month:
+        _tiebreak_month = month
+        _tiebreak_cumulative_cu = 0
+    if db_total > _tiebreak_cumulative_cu:
+        _tiebreak_cumulative_cu = db_total
+    _maybe_log_budget_warning()
+
+
+def _maybe_log_budget_warning() -> None:
+    """Log the 50%-of-budget warning once per UTC month, if crossed."""
+    global _budget_warning_month
+    budget = monthly_cu_budget()
+    if budget <= 0:
+        return
+    month = _current_month()
+    if (
+        _budget_warning_month != month
+        and _tiebreak_cumulative_cu >= budget * BUDGET_WARNING_FRACTION
+    ):
+        _budget_warning_month = month
+        LOG.warning(
+            "alchemy_tiebreak_budget_warning cumulative_cu=%s budget=%s percent=%s",
+            _tiebreak_cumulative_cu, budget,
+            round(100 * _tiebreak_cumulative_cu / budget, 1),
+        )
 
 
 def _monthly_cu_budget() -> int:
@@ -116,12 +210,22 @@ def try_account_cus(cost: int) -> bool:
     Shared by the decode tiebreak (40 CU per getTransaction) and the
     reconcile witness (20 CU per getSlot). The charge happens before the
     call, so a failed call still counts: the budget caps attempted usage,
-    not only successful calls.
+    not only successful calls. Crossing 50% of the budget logs
+    ``alchemy_tiebreak_budget_warning`` once per month; a rejected charge
+    logs ``alchemy_tiebreak_budget_exhausted`` once per month.
     """
-    global _tiebreak_cumulative_cu
+    global _tiebreak_cumulative_cu, _budget_exhausted_month
     if cumulative_monthly_cu() + cost > monthly_cu_budget():
+        month = _current_month()
+        if _budget_exhausted_month != month:
+            _budget_exhausted_month = month
+            LOG.warning(
+                "alchemy_tiebreak_budget_exhausted cumulative_cu=%s budget=%s",
+                _tiebreak_cumulative_cu, monthly_cu_budget(),
+            )
         return False
     _tiebreak_cumulative_cu += cost
+    _maybe_log_budget_warning()
     return True
 
 
@@ -243,6 +347,7 @@ async def resolve_decode_dispute(
             signature[:10], _tiebreak_cumulative_cu,
         )
         return None
+    await record_tiebreaker_cu("getTransaction", GET_TRANSACTION_CU)
 
     _tiebreak_call_times.append(now)
 

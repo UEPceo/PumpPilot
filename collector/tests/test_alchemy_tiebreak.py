@@ -12,8 +12,10 @@ from unittest.mock import patch
 from collector import alchemy_tiebreak
 from collector.alchemy_tiebreak import (
     GET_TRANSACTION_CU,
+    record_tiebreaker_cu,
     reset_tiebreak_state_for_tests,
     resolve_decode_dispute,
+    set_cu_recorder,
 )
 from collector.rpc_rate_limit import reset_provider_rate_limits_for_tests
 from collector.worker import Provider
@@ -256,3 +258,76 @@ class ResolveDecodeDisputeTests(unittest.IsolatedAsyncioTestCase):
             alchemy_tiebreak._tiebreak_cumulative_cu, 2 * GET_TRANSACTION_CU,
         )
         self.assertEqual(len(session.posts), 2)
+
+
+class FakeRecorder:
+    def __init__(self, fail=False):
+        self.calls = []
+        self.fail = fail
+
+    async def __call__(self, method, cost):
+        self.calls.append((method, cost))
+        if self.fail:
+            raise RuntimeError("db down")
+
+
+class RecorderTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        reset_tiebreak_state_for_tests()
+        reset_provider_rate_limits_for_tests()
+        self._decode_patch = patch(
+            "collector.alchemy_tiebreak.decode_transaction",
+            side_effect=fake_decode,
+        )
+        self._decode_patch.start()
+
+    def tearDown(self):
+        self._decode_patch.stop()
+        reset_tiebreak_state_for_tests()
+        reset_provider_rate_limits_for_tests()
+
+    def _views(self, tx_a, tx_b):
+        provider_a, provider_b = make_providers()
+        return [(provider_a, tx_a), (provider_b, tx_b)]
+
+    async def test_recorder_called_after_accepted_charge(self):
+        recorder = FakeRecorder()
+        set_cu_recorder(recorder)
+        session = FakeSession([FakeResponse(body={"result": make_tx(events=[EVENT_A])})])
+        views = self._views(make_tx(events=[EVENT_A]), make_tx(events=[EVENT_B]))
+        with patch.dict(os.environ, C_ENV, clear=True):
+            result = await resolve_decode_dispute(session, "sig", 100, views, registry={})
+        self.assertIsNotNone(result)
+        self.assertEqual(recorder.calls, [("getTransaction", GET_TRANSACTION_CU)])
+
+    async def test_recorder_not_called_when_budget_rejects(self):
+        env = dict(C_ENV)
+        env["SOLANA_PROVIDER_C_MONTHLY_CU_BUDGET"] = str(GET_TRANSACTION_CU)
+        recorder = FakeRecorder()
+        set_cu_recorder(recorder)
+        session = FakeSession([
+            FakeResponse(body={"result": make_tx(events=[EVENT_A])}),
+            FakeResponse(body={"result": make_tx(events=[EVENT_A])}),
+        ])
+        views = self._views(make_tx(events=[EVENT_A]), make_tx(events=[EVENT_B]))
+        with patch.dict(os.environ, env, clear=True):
+            first = await resolve_decode_dispute(session, "sig", 100, views, registry={})
+            second = await resolve_decode_dispute(session, "sig", 100, views, registry={})
+        self.assertIsNotNone(first)
+        self.assertIsNone(second)
+        self.assertEqual(recorder.calls, [("getTransaction", GET_TRANSACTION_CU)])
+
+    async def test_recorder_failure_does_not_break_resolution(self):
+        set_cu_recorder(FakeRecorder(fail=True))
+        session = FakeSession([FakeResponse(body={"result": make_tx(events=[EVENT_A])})])
+        views = self._views(make_tx(events=[EVENT_A]), make_tx(events=[EVENT_B]))
+        with patch.dict(os.environ, C_ENV, clear=True):
+            with self.assertLogs("pumppilot.collector", level="WARNING") as logs:
+                result = await resolve_decode_dispute(session, "sig", 100, views, registry={})
+        self.assertIsNotNone(result)
+        self.assertTrue(
+            any("alchemy_tiebreak_cu_record_failed" in m for m in logs.output),
+        )
+
+    async def test_record_without_recorder_is_a_noop(self):
+        await record_tiebreaker_cu("getTransaction", GET_TRANSACTION_CU)
