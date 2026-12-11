@@ -60,6 +60,66 @@ def _load_idl_registry(directory: Path | None = None) -> dict[tuple[str, bytes],
 _IDL_REGISTRY = _load_idl_registry()
 
 
+
+def _validate_instruction_arguments(raw: bytes, args: list[dict[str, Any]]) -> None:
+    offset = 8
+    for argument in args:
+        kind = argument.get("type")
+        if kind == "u64":
+            if offset + 8 > len(raw):
+                raise AmmInstructionDecodeError("amm_cpi_instruction_args_truncated")
+            offset += 8
+        elif kind == "u16":
+            if offset + 2 > len(raw):
+                raise AmmInstructionDecodeError("amm_cpi_instruction_args_truncated")
+            offset += 2
+        elif kind == "pubkey":
+            if offset + 32 > len(raw):
+                raise AmmInstructionDecodeError("amm_cpi_instruction_args_truncated")
+            offset += 32
+        elif kind == "bool":
+            if offset >= len(raw) or raw[offset] not in (0, 1):
+                raise AmmInstructionDecodeError("amm_cpi_instruction_bool_invalid")
+            offset += 1
+        elif kind == "string":
+            if offset + 4 > len(raw):
+                raise AmmInstructionDecodeError("amm_cpi_instruction_string_truncated")
+            size = int.from_bytes(raw[offset:offset + 4], "little")
+            offset += 4
+            if offset + size > len(raw):
+                raise AmmInstructionDecodeError("amm_cpi_instruction_string_truncated")
+            try:
+                raw[offset:offset + size].decode("utf-8")
+            except UnicodeDecodeError:
+                raise AmmInstructionDecodeError("amm_cpi_instruction_string_invalid") from None
+            offset += size
+        elif isinstance(kind, dict) and isinstance(kind.get("defined"), dict):
+            defined = kind["defined"].get("name")
+            if defined == "OptionBool":
+                if offset >= len(raw) or raw[offset] not in (0, 1):
+                    raise AmmInstructionDecodeError("amm_cpi_instruction_option_bool_invalid")
+                tag = raw[offset]
+                offset += 1
+                if tag == 1:
+                    if offset >= len(raw) or raw[offset] not in (0, 1):
+                        raise AmmInstructionDecodeError("amm_cpi_instruction_option_bool_invalid")
+                    offset += 1
+            elif defined == "OptionU64":
+                if offset >= len(raw) or raw[offset] not in (0, 1):
+                    raise AmmInstructionDecodeError("amm_cpi_instruction_option_u64_invalid")
+                tag = raw[offset]
+                offset += 1
+                if tag == 1:
+                    if offset + 8 > len(raw):
+                        raise AmmInstructionDecodeError("amm_cpi_instruction_option_u64_truncated")
+                    offset += 8
+            else:
+                raise AmmInstructionDecodeError("amm_cpi_instruction_arg_type_unsupported")
+        else:
+            raise AmmInstructionDecodeError("amm_cpi_instruction_arg_type_unsupported")
+    if offset != len(raw):
+        raise AmmInstructionDecodeError("amm_cpi_instruction_args_trailing_bytes")
+
 def _token_account_identity(
     snapshots: dict[str, dict[str, Any]], address: str, *, expected_mint: str,
     expected_owner: str, role: str,
@@ -178,6 +238,7 @@ def _decode_one(
         if pool in accounts:
             raise AmmInstructionDecodeError("amm_cpi_instruction_is_not_supported_swap")
         return None
+    _validate_instruction_arguments(raw, definition.get("args", []))
     if len(accounts) != len(account_names):
         raise AmmInstructionDecodeError("amm_cpi_account_count_does_not_match_idl")
     account_map = dict(zip(account_names, accounts))
