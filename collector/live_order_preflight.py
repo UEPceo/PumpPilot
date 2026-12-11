@@ -525,6 +525,8 @@ async def run_live_order_preflight(
     ) * Decimal(100)
     missing = [
         "instruction_account_identity_allowlist",
+        "same_bank_pre_post_account_deltas",
+        "stateful_buy_sell_round_trip_state_digest",
         "complete_stressed_round_trip_cost_model",
         "fresh_sell_transaction_and_simulation_at_exit",
         "turnkey_signer_transaction_signing",
