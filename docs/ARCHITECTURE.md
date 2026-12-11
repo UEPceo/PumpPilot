@@ -87,4 +87,12 @@ PAPER recovery/reconciliation tiene primitives y pruebas de API/DB: restauració
 
 Los soak 10k/50k/100k y el virtual lab son sintéticos. Miden determinismo y lifecycle in-memory, no edge ni rendimiento de mercado. La promoción requiere replay histórico temporal, costes completos, tokens fallidos/no vendibles y métricas netas fuera de muestra.
 
+El runtime Mainnet incluye ahora el gate C12.0 de PR #427 (`a0b1e6f`):
+antes de solicitar Turnkey, simula el mensaje unsigned exacto en ambos RPC,
+valida genesis Mainnet y slot delta ≤2, y registra hash/slots/compute units.
+Una simulación fallida impide solicitar firma. La simulación del mensaje
+firmado se conserva antes del gate de broadcast. Este control es por leg y
+no sustituye la reconciliación exacta de fees/balances ni una simulación
+BUY→SELL stateful; no marca `execution_ready`.
+
 **Modo permitido:** PAPER/dry-run. No firmantes, fondos, transacciones ni broadcast mainnet. LIVE permanece bloqueado hasta prueba independiente de compra/venta, simulación, confirmación, reconciliación on-chain, auditoría de seguridad y autorización manual explícita.
