@@ -1,4 +1,6 @@
 import base64
+import hashlib
+import json
 import os
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -149,7 +151,11 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
             "rpc_b": {"slot": 101, "units_consumed": 1000}, "slot_delta": 1,
             "transaction_sha256": "a" * 64, "message_sha256": "b" * 64,
             "account_snapshots": {
-                "exact_delta_ready": False, "state_digest_sha256": "c" * 64,
+                "exact_delta_ready": False, "state_digest_sha256": hashlib.sha256(json.dumps({
+                    "addresses": [route_account],
+                    "pre": [{"owner": str(MEMO_PROGRAM), "executable": False}],
+                    "post": [{"owner": str(MEMO_PROGRAM), "executable": False}],
+                }, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
                 "provider_state_agreement": True,
                 "pre_state_slot_a": 98, "pre_state_slot_b": 99,
                 "post_state_slot_a": 100, "post_state_slot_b": 101,
@@ -208,7 +214,11 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
         self.snapshot = {
             "accounts": self.accounts,
             "provider_state_agreement": True,
-            "state_digest_sha256": "a" * 64,
+            "state_digest_sha256": hashlib.sha256(json.dumps({
+                "addresses": [self.pool],
+                "pre": [self.accounts[0]["pre"]],
+                "post": [self.accounts[0]["post"]],
+            }, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
             "pre_state_slot_a": 100, "pre_state_slot_b": 101,
             "post_state_slot_a": 102, "post_state_slot_b": 103,
         }
@@ -242,6 +252,16 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
         bad = {**self.snapshot, "provider_state_agreement": False}
         with self.assertRaisesRegex(
             LiveOrderPreflightError, "jupiter_route_pool_snapshot_provider_disagreement"
+        ):
+            validate_jupiter_route_pool_owner_evidence(
+                route_pools=[self.pool], instruction_account_evidence=self.instructions,
+                allowed_amm_program_ids=[self.program], account_snapshots=bad,
+            )
+
+    def test_snapshot_digest_must_match_exact_account_states(self):
+        bad = {**self.snapshot, "state_digest_sha256": "b" * 64}
+        with self.assertRaisesRegex(
+            LiveOrderPreflightError, "jupiter_route_pool_snapshot_state_digest_mismatch"
         ):
             validate_jupiter_route_pool_owner_evidence(
                 route_pools=[self.pool], instruction_account_evidence=self.instructions,
