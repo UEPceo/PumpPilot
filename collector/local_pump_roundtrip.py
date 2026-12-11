@@ -13,6 +13,7 @@ import secrets
 import time
 from uuid import UUID
 from typing import Any, Mapping
+from urllib.parse import quote
 
 import aiohttp
 from solders.hash import Hash
