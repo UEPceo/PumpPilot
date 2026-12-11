@@ -416,6 +416,8 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
             "rentFeeLamports": 2039280,
             "routePlan": [{"swapInfo": {
                 "label": "PumpSwap", "ammKey": str(Pubkey.new_unique()),
+                "inputMint": "So11111111111111111111111111111111111111112",
+                "outputMint": "TokenMint1111111111111111111111111111111111",
             }}],
         }
 
@@ -438,6 +440,11 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
         self.assertEqual(parsed["missing_network_fees"], [])
         self.assertEqual(parsed["route_labels"], ["PumpSwap"])
         self.assertEqual(len(parsed["route_pools"]), 1)
+        self.assertEqual(parsed["route_hops"], [{
+            "amm_key": parsed["route_pools"][0],
+            "input_mint": "So11111111111111111111111111111111111111112",
+            "output_mint": "TokenMint1111111111111111111111111111111111",
+        }])
         self.assertTrue(parsed["transaction_bytes"])
         self.assertTrue(parsed["transaction_integrity"]["unsigned"])
         self.assertFalse(parsed["transaction_integrity"]["signing_permitted"])
