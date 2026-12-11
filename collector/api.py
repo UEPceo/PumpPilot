@@ -2201,7 +2201,9 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
             raise ValueError("strategy_input_digest_mismatch")
         envelope = json.loads(envelope_text)
         generated_at_ms = envelope.get("generated_at_ms") if isinstance(envelope, dict) else None
-        if (not isinstance(envelope, dict) or envelope.get("schema_version") != 1
+        schema_version = envelope.get("schema_version") if isinstance(envelope, dict) else None
+        if (not isinstance(envelope, dict) or isinstance(schema_version, bool)
+                or not isinstance(schema_version, int) or schema_version != 1
                 or envelope.get("mint") != mint
                 or isinstance(generated_at_ms, bool) or not isinstance(generated_at_ms, int)
                 or generated_at_ms <= 0
@@ -2293,20 +2295,24 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                     or abs(provider_a_slot - provider_b_slot) > 2):
                 raise web.HTTPConflict(text="localnet_intent_dual_rpc_slot_quorum_invalid")
             try:
-                route_quote_input = int(route_quote.get("quote_input_raw") or 0)
+                route_slot_value = route.get("slot")
+                route_observed_value = route.get("observed_at_ms")
+                route_quote_input = int(route.get("quote_input_raw") or 0)
                 route_buy_amount = int(route_quote.get("buy_base_gross_raw") or 0)
                 route_min_buy = int(route_quote.get("base_received_raw") or 0)
                 route_min_sell = int(route_quote.get("sell_quote_net_raw") or 0)
                 route_buy_transfer_fee = int(route_quote.get("buy_transfer_fee_raw") or 0)
                 route_sell_transfer_fee = int(route_quote.get("sell_transfer_fee_raw") or 0)
             except (TypeError, ValueError, AttributeError):
+                route_slot_value = route_observed_value = None
                 route_quote_input = route_buy_amount = route_min_buy = route_min_sell = 0
                 route_buy_transfer_fee = route_sell_transfer_fee = -1
-            if (not isinstance(route, dict) or route.get("source") != "pumpfun_pumpswap_dual_rpc"
+            if (not isinstance(route, dict) or not isinstance(route_quote, dict)
+                    or route.get("source") != "pumpfun_pumpswap_dual_rpc"
                     or route.get("pool_address") != pool_address
-                    or route.get("slot") != route_slot
-                    or int(route.get("quote_input_raw") or 0) != quote_input_raw
-                    or int(route.get("observed_at_ms") or 0) != route_observed_at_ms
+                    or isinstance(route_slot_value, bool) or route_slot_value != route_slot
+                    or isinstance(route_observed_value, bool) or route_observed_value != route_observed_at_ms
+                    or route_quote_input != quote_input_raw
                     or route_buy_amount != buy_token_amount_raw
                     or route_min_buy != minimum_buy_token_raw
                     or route_quote_input != quote_input_raw
