@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 from datetime import datetime, timezone
@@ -523,7 +524,6 @@ async def run_live_order_preflight(
         Decimal(sell["out_amount"]) / Decimal(amount_lamports) - Decimal(1)
     ) * Decimal(100)
     missing = [
-        "token_2022_transfer_fee_verification",
         "instruction_account_identity_allowlist",
         "complete_stressed_round_trip_cost_model",
         "fresh_sell_transaction_and_simulation_at_exit",
@@ -531,6 +531,8 @@ async def run_live_order_preflight(
         "finalized_transaction_reconciliation",
         "durable_live_arming_and_kill_switch",
     ]
+    if mint_evidence["token_2022"]:
+        missing.insert(0, "token_2022_transfer_fee_verification")
     if buy["missing_network_fees"]:
         missing.extend("buy_network_fee:" + item for item in buy["missing_network_fees"])
     sell_fee_missing = [
