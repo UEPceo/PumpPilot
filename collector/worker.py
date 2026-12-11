@@ -57,6 +57,7 @@ from .alchemy_tiebreak import resolve_decode_dispute, set_cu_recorder
 from .rpc_rate_limit import (
     wait_for_provider_slot as _wait_for_provider_slot,
     record_provider_rate_limit as _record_provider_rate_limit,
+    provider_rate_metrics_snapshot as _provider_rate_metrics_snapshot,
 )
 
 LOG = logging.getLogger("pumppilot.collector")
@@ -1840,6 +1841,27 @@ def install_sigterm_handler() -> _SigtermShutdown | None:
     return handler
 
 
+async def rpc_capacity_diagnostics_loop() -> None:
+    """Emit per-provider RPC slot pressure without changing request pacing."""
+    interval = max(15.0, float(os.getenv("COLLECTOR_RPC_DIAGNOSTICS_INTERVAL_SECONDS", "60")))
+    while True:
+        await asyncio.sleep(interval)
+        for item in _provider_rate_metrics_snapshot(reset=True):
+            if item["slot_grants"] == 0:
+                continue
+            grants = item["slot_grants"]
+            avg_wait = item["slot_wait_seconds_total"] / grants
+            LOG.info(
+                "rpc_capacity provider=%s slots=%s decode_slots=%s background_slots=%s "
+                "avg_slot_wait_seconds=%.3f min_interval_seconds=%.3f "
+                "decode_waiters=%s cooldown_remaining_seconds=%.2f",
+                item["provider_id"], grants, item["decode_slot_grants"],
+                item["background_slot_grants"], avg_wait,
+                item["minimum_interval_seconds"], item["decode_waiters"],
+                item["cooldown_remaining_seconds"],
+            )
+
+
 async def main() -> None:
     logging.basicConfig(
         level=os.getenv("LOG_LEVEL", "INFO"),
@@ -1892,6 +1914,7 @@ async def main() -> None:
             ],
             ("reprocess-pending",
              lambda: reprocess_pending(pool, provider_map, session, registry, semaphore, decode_queue)),
+            ("rpc-capacity-diagnostics", lambda: rpc_capacity_diagnostics_loop()),
             ("monitor-loop", lambda: monitor_loop(pool)),
             ("discovery-loop", lambda: discovery_loop(pool)),
             ("launch-checkpoint-loop", lambda: launch_checkpoint_loop(pool)),
