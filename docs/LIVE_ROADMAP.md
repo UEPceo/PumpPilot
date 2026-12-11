@@ -278,10 +278,12 @@ C9: la intención de simulación debe poder existir antes del fill que producir�
 
 ### Paso B2 — Aceptación localnet (aún sin correr)
 
-- Antes de ejecutar la aceptación, completar C9 y verificar su CI. El worker
-  actual exige una fila previa en `paper_decisions`; el gate estricto de
-  evidencia de la PR #414 no puede depender de un fill creado antes de la
-  simulación que debe validarlo.
+- Antes de ejecutar la aceptación, fusionar C9 y aplicar la migración 072
+  después de que termine la limpieza de la VPS. La PR #418 elimina la
+  dependencia de `paper_decisions`: el worker reclama una intención propia,
+  y el runner vuelve a validar observación, StrategyInput, pool y cantidades
+  antes de simular. La aceptación en VPS sigue pendiente y no se debe iniciar
+  mientras la limpieza o reconciliación estén en curso.
 - `deployment/run_p0_localnet_acceptance.sh`: 2 fills, 1 posición cerrada,
   1 outcome, 1 score. No correrla contra la VPS mientras sigue la
   caducidad.
@@ -289,10 +291,12 @@ C9: la intención de simulación debe poder existir antes del fill que producir�
 
 ## 4. Fase C — Follow-ups de código antes de LIVE
 
-**Estado: C1–C8 HECHO; C9 PENDIENTE.** Alchemy y los follow-ups C4–C8
-están fusionados. C9 se añade tras la auditoría de compatibilidad entre el
-gate de evidencia de la PR #414 y el worker localnet. Todo este trabajo es de
-repo: sin desplegar en la VPS, sin armar LIVE, sin firmar ni mover fondos.
+**Estado: C1–C8 HECHO; C9 implementado en PR #418, pendiente de merge.**
+La PR #418 tiene CI 7/7 en verde en el head
+`4f279edcf29125b762fdbee0a19d5f75c66ff504`. La cola separa intención y fill,
+y mantiene el worker desactivado por defecto. Falta revisión/merge y después
+aceptación localnet controlada. Todo este trabajo sigue siendo de repo: sin
+desplegar en la VPS, sin armar LIVE, sin firmar ni mover fondos.
 Cada PR con CI 14/14 en verde y merge commit, nunca squash ni rebase-merge.
 
 | # | Trabajo | Criterio de terminado |
@@ -305,7 +309,7 @@ Cada PR con CI 14/14 en verde y merge commit, nunca squash ni rebase-merge.
 | C6 | Superficie Android del kill switch | PR fusionada, CI 14/14 |
 | C7 | Exención de edge en el import localnet (P0-2) | PR fusionada, CI 14/14 |
 | C8 | Higiene Turnkey pendiente: la clave API debe seguir siendo un usuario de servicio no-root en la sub-org dedicada, solo firma en la key Devnet; rotar de inmediato si se expone | Verificado y documentado en `docs/SECURITY.md` |
-| C9 | Desacoplar la intención de simulación localnet del fill/decisión PAPER: cola idempotente propia, productor Rust, worker y runner ligados a observación, StrategyInput digest, pool y notional exactos; conservar el importador validado existente | Implementación inicial en rama `feat/localnet-paper-intents-2026-12-11`: migración 072, API HMAC, productor Rust, worker idempotente y runner PumpSwap SPL ligado a raw amounts; Token-2022 bloqueado; pendiente CI/revisión; worker desactivado y VPS intacta |
+| C9 | Desacoplar la intención de simulación localnet del fill/decisión PAPER: cola idempotente propia, productor Rust, worker y runner ligados a observación, StrategyInput digest, pool y notional exactos; conservar el importador validado existente | PR #418 abierta, CI 7/7 en verde; migración 072, API HMAC, productor Rust, worker con claim SKIP LOCKED y runner PumpSwap SPL ligado a raw amounts; Token-2022 bloqueado; pendiente revisión/merge y aceptación localnet; worker desactivado y VPS intacta |
 
 ## 5. Fase D — Modo calibración PAPER y cohorte
 
