@@ -312,6 +312,7 @@ pasar todos los jobs requeridos antes de fusionar.
 | C10 | Validador venue-neutral de evidencia ejecutable (`collector/execution_readiness.py`) | HECHO EN REPO — #420 merge `a142a42f`; unit tests. Valida evidencia aportada, no construye ni simula transacciones; todavía no está conectado a productores. |
 | C11 | Eliminar costes de red inventados en Pump curve/PumpSwap | HECHO EN REPO — #422 merge `b4f09450`, CI 7/7 verde. Comisión base de red queda desconocida hasta evidencia de transacción; PnL all-in se retiene si faltan costes. No acredita ejecución. |
 | C12 | Conectar productores Pump curve, PumpSwap y Jupiter al validador | PENDIENTE — Pump/PumpSwap tienen builders/estimadores pero aún no productor de evidencia BUY→SELL con simulación dual-RPC, hashes, ATA/rent y deltas exactos. Jupiter preflight simula BUY en dos RPC y obtiene quote SELL, pero no simula SELL sobre estado post-BUY ni crea digest de continuidad. |
+| C13 | Extender aceptación localnet PAPER a Pump bonding curve | PENDIENTE — el runner `execute_local_pump_round_trip()` ya admite `venue='pump'`, pero la cola C9, productor Rust/API y runner de aceptación están ligados a `route_venue='pumpswap'`; la primera versión solo admite PumpSwap SPL clásico. Añadir ruta Pump curve sin mezclar venue/fingerprint ni tratar localnet como Mainnet readiness. |
 
 ### C12 — Plan técnico inmediato para cerrar evidencia de ejecución
 
@@ -332,6 +333,25 @@ pasar todos los jobs requeridos antes de fusionar.
    exactos, Token-2022 sin epoch/config y rent/ATA no observados.
 6. Solo entonces conectar el resultado al gate PAPER. `execution_ready=true`
    no se deriva de quotes indicativas, simulación BUY aislada ni localnet.
+
+### C13 — Ampliar el circuito localnet a Pump curve
+
+El runner local `execute_local_pump_round_trip()` ya implementa compra y venta
+exacta para `venue='pump'`, pero el circuito de intención C9 fuerza
+PumpSwap en el productor Rust, API, worker/runner y validación de ruta. La
+ampliación debe:
+
+1. Hacer que la intención lleve venue explícito y fingerprint específico de
+   Pump curve o PumpSwap, sin valores por defecto ambiguos.
+2. Validar PDA de bonding curve, vault, global/fee config y token program
+   contra dos RPC antes de clonar cuentas.
+3. Mantener el runner aislado por intención y ejecutar BUY→SELL en el mismo
+   ledger localnet; el SELL consume el delta raw exacto del BUY.
+4. Importar fills solo tras journal finalizado, fees/rent y balances
+   reconciliados. Token-2022 seguirá bloqueado hasta que sus transfer fees
+   estén implementadas de extremo a extremo.
+5. Etiquetar el resultado como `paper_simulation_ready`/localnet, nunca como
+   `execution_ready` Mainnet.
 
 ## 5. Fase D — Modo calibración PAPER y cohorte
 
