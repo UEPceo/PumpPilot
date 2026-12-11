@@ -515,13 +515,33 @@ def validate_jupiter_route_pool_owner_evidence(
     }
     if any(pool not in instruction_accounts for pool in route_pools):
         raise LiveOrderPreflightError("jupiter_route_pool_not_bound_to_instruction_accounts")
-    snapshots = account_snapshots.get("accounts") if isinstance(account_snapshots, dict) else None
+    if not isinstance(account_snapshots, dict):
+        raise LiveOrderPreflightError("jupiter_route_pool_account_snapshots_missing")
+    snapshots = account_snapshots.get("accounts")
     if not isinstance(snapshots, list):
         raise LiveOrderPreflightError("jupiter_route_pool_account_snapshots_missing")
-    snapshots_by_address = {
-        item.get("address"): item for item in snapshots
-        if isinstance(item, dict) and isinstance(item.get("address"), str)
-    }
+    if account_snapshots.get("provider_state_agreement") is not True:
+        raise LiveOrderPreflightError("jupiter_route_pool_snapshot_provider_disagreement")
+    digest = account_snapshots.get("state_digest_sha256")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise LiveOrderPreflightError("jupiter_route_pool_snapshot_state_digest_invalid")
+    slot_fields = (
+        "pre_state_slot_a", "pre_state_slot_b",
+        "post_state_slot_a", "post_state_slot_b",
+    )
+    slots = [account_snapshots.get(field) for field in slot_fields]
+    if any(isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0 for slot in slots):
+        raise LiveOrderPreflightError("jupiter_route_pool_snapshot_slots_missing")
+    if abs(slots[0] - slots[1]) > 2 or abs(slots[2] - slots[3]) > 2:
+        raise LiveOrderPreflightError("jupiter_route_pool_snapshot_slot_disagreement")
+    snapshots_by_address = {}
+    for item in snapshots:
+        if not isinstance(item, dict) or not isinstance(item.get("address"), str):
+            raise LiveOrderPreflightError("jupiter_route_pool_account_snapshot_invalid")
+        address = item["address"]
+        if address in snapshots_by_address:
+            raise LiveOrderPreflightError("jupiter_route_pool_account_snapshot_duplicate")
+        snapshots_by_address[address] = item
     allowed_owners = set(allowed_amm_program_ids) if isinstance(allowed_amm_program_ids, list) else set()
     if not allowed_owners:
         raise LiveOrderPreflightError("jupiter_amm_owner_allowlist_missing")
@@ -541,6 +561,10 @@ def validate_jupiter_route_pool_owner_evidence(
             "owner_is_allowlisted_amm_program": True,
             "pool_is_non_executable": True,
             "pre_post_owner_stable": True,
+            "snapshot_provider_state_agreement": True,
+            "snapshot_state_digest_sha256": digest,
+            "pre_state_slot_a": slots[0], "pre_state_slot_b": slots[1],
+            "post_state_slot_a": slots[2], "post_state_slot_b": slots[3],
         })
     return evidence
 
