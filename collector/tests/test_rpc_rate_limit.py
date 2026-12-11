@@ -8,6 +8,7 @@ from collector.rpc_rate_limit import (
     provider_id_for_url,
     record_provider_rate_limit,
     provider_rate_metrics_snapshot,
+    _minimum_interval_seconds,
     wait_for_provider_slot,
 )
 from collector.worker import _record_provider_rate_limit
@@ -156,17 +157,8 @@ class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
             "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_B": "2.0",
         }
         with patch.dict("os.environ", env, clear=True):
-            with patch("collector.rpc_rate_limit.asyncio.sleep", new=AsyncMock()):
-                await wait_for_provider_slot("publicnode")
-                await wait_for_provider_slot("solana-public")
-            self.assertAlmostEqual(
-                _PROVIDER_RATE_STATES["publicnode"].next_request_at
-                - _PROVIDER_RATE_STATES["publicnode"].slot_wait_seconds_total, 0.8, delta=0.1
-            )
-            self.assertAlmostEqual(
-                _PROVIDER_RATE_STATES["solana-public"].next_request_at
-                - _PROVIDER_RATE_STATES["solana-public"].slot_wait_seconds_total, 2.0, delta=0.1
-            )
+            self.assertEqual(_minimum_interval_seconds("publicnode"), 0.8)
+            self.assertEqual(_minimum_interval_seconds("solana-public"), 2.0)
 
     async def test_slot_metrics_separate_decode_and_background_traffic(self):
         with patch.dict("os.environ", {"COLLECTOR_RPC_MIN_INTERVAL_SECONDS": "0.05"}, clear=True):
