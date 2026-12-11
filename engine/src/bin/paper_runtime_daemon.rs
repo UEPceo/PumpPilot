@@ -902,6 +902,19 @@ fn open_candidate_paper_position(
         || quote.buy_output_raw == 0 || quote.sell_output_lamports == 0 {
         return Ok(None);
     }
+    // Never turn an indicative quote-model estimate into a PAPER fill. The
+    // decision-boundary BUY and exact-quantity SELL must both have complete,
+    // fresh transaction/simulation evidence before the supervisor evaluates
+    // strategy edge or opens a ledger position. This deliberately blocks the
+    // current quote-only adapter until a venue-matched producer is wired.
+    let strict_execution = assess_jupiter_round_trip_quote(&quote)?;
+    if !strict_execution.paper_simulation_eligible || !quote.execution_ready {
+        eprintln!(
+            "paper_runtime_candidate_entry_deferred mint={} reason=execution_ready_round_trip_evidence_missing",
+            &mint[..mint.len().min(10)]
+        );
+        return Ok(None);
+    }
     let envelope = client.strategy_input_evidence(mint, account_id)
         .map_err(|error| format!("paper_entry_strategy_input_fetch:{error}"))?;
     let decoded = decode_collector_strategy_input_json(envelope.as_bytes(), mint)
