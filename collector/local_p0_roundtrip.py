@@ -647,7 +647,9 @@ async def _run(args) -> dict:
                 "status": "P0_LOCALNET_MANIFEST_READY",
                 "venue": venue, "mint": mint,
                 "pool": accounts.get("pool"),
-                "manifest_source": "manual" if args.manifest else "fresh_neon_snapshot_and_onchain_owner_check",
+                "bonding_curve": accounts.get("bonding_curve"),
+                "route_address": accounts.get("pool") or accounts.get("bonding_curve"),
+                "manifest_source": "manual" if args.manifest else "fresh_onchain_owner_and_route_identity_check",
                 "token_program": accounts["base_token_program"],
             }
         # A localnet intent is independent of paper_decisions/fills. Manual
