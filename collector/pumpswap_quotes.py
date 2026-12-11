@@ -587,6 +587,7 @@ async def persist_pumpswap_quote(conn, snapshot: PumpSwapSnapshot, quote: PumpSw
             "base_vault_digest": snapshot.base_vault_digest,
             "quote_vault_digest": snapshot.quote_vault_digest,
             "mint_digest": snapshot.mint_digest,
+            "base_mint_owner": snapshot.base_mint_owner,
             "provider_a_slot": snapshot.provider_a_slot,
             "provider_b_slot": snapshot.provider_b_slot,
             "source_slots": snapshot.source_slots,
