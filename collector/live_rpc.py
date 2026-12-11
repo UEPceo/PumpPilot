@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import os
 from dataclasses import dataclass
 from typing import Any
@@ -141,6 +142,52 @@ def _simulation_evidence(result: dict[str, Any]) -> dict[str, int]:
     if isinstance(units, bool) or not isinstance(units, int) or units <= 0:
         raise LiveExecutionError("live_signed_simulation_units_missing")
     return {"slot": slot, "units_consumed": units}
+
+
+async def simulate_unsigned_on_two_rpcs(
+    session: aiohttp.ClientSession,
+    rpc_a: RpcEndpoint,
+    rpc_b: RpcEndpoint,
+    unsigned_transaction_b64: str,
+) -> dict[str, Any]:
+    """Dual-simulate an unsigned message before requesting any wallet signature.
+
+    This is a pre-sign execution sanity check only. It does not prove a
+    stateful BUY→SELL round trip, exact post-state deltas, or Mainnet
+    execution_ready; those remain separate evidence requirements.
+    """
+    _validate_rpc_pair(rpc_a.url, rpc_b.url)
+    await _genesis_pair(session, rpc_a, rpc_b)
+    try:
+        from solders.transaction import VersionedTransaction
+        from solders.signature import Signature
+        raw = base64.b64decode(unsigned_transaction_b64, validate=True)
+        tx = VersionedTransaction.from_bytes(raw)
+        if not tx.signatures or any(sig != Signature.default() for sig in tx.signatures):
+            raise ValueError("transaction_already_signed")
+        message_sha256 = hashlib.sha256(bytes(tx.message)).hexdigest()
+    except Exception:
+        raise LiveExecutionError("live_unsigned_transaction_invalid_or_signed") from None
+    options = {
+        "encoding": "base64", "commitment": "confirmed",
+        "sigVerify": False, "replaceRecentBlockhash": False,
+        "innerInstructions": False,
+    }
+    sim_a, sim_b = await asyncio.gather(
+        _rpc(session, rpc_a, "simulateTransaction", [unsigned_transaction_b64, options]),
+        _rpc(session, rpc_b, "simulateTransaction", [unsigned_transaction_b64, options]),
+    )
+    evidence_a = _simulation_evidence(sim_a)
+    evidence_b = _simulation_evidence(sim_b)
+    if abs(evidence_a["slot"] - evidence_b["slot"]) > 2:
+        raise LiveExecutionError("live_unsigned_simulation_slot_disagreement")
+    return {
+        "passed": True, "signature_verified": False,
+        "message_sha256": message_sha256,
+        "rpc_a": evidence_a, "rpc_b": evidence_b,
+        "slot_delta": abs(evidence_a["slot"] - evidence_b["slot"]),
+        "execution_ready": False,
+    }
 
 
 async def simulate_signed_on_two_rpcs(
