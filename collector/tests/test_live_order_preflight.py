@@ -199,6 +199,13 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
             "pre": {"owner": self.program, "executable": False},
             "post": {"owner": self.program, "executable": False},
         }]
+        self.snapshot = {
+            "accounts": self.accounts,
+            "provider_state_agreement": True,
+            "state_digest_sha256": "a" * 64,
+            "pre_state_slot_a": 100, "pre_state_slot_b": 101,
+            "post_state_slot_a": 102, "post_state_slot_b": 103,
+        }
         self.instructions = [{
             "program_id": self.program, "account_addresses": [self.pool],
         }]
@@ -208,7 +215,7 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
             route_pools=[self.pool],
             instruction_account_evidence=self.instructions,
             allowed_amm_program_ids=[self.program],
-            account_snapshots={"accounts": self.accounts},
+            account_snapshots=self.snapshot,
         )
         self.assertEqual(evidence[0]["pool"], self.pool)
         self.assertEqual(evidence[0]["owner_program"], self.program)
@@ -222,7 +229,45 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
                 route_pools=[self.pool],
                 instruction_account_evidence=[{"program_id": self.program, "account_addresses": []}],
                 allowed_amm_program_ids=[self.program],
-                account_snapshots={"accounts": self.accounts},
+                account_snapshots=self.snapshot,
+            )
+
+    def test_snapshot_requires_dual_provider_state_agreement(self):
+        bad = {**self.snapshot, "provider_state_agreement": False}
+        with self.assertRaisesRegex(
+            LiveOrderPreflightError, "jupiter_route_pool_snapshot_provider_disagreement"
+        ):
+            validate_jupiter_route_pool_owner_evidence(
+                route_pools=[self.pool], instruction_account_evidence=self.instructions,
+                allowed_amm_program_ids=[self.program], account_snapshots=bad,
+            )
+
+    def test_snapshot_requires_aligned_provider_slots_and_digest(self):
+        bad_slots = {**self.snapshot, "post_state_slot_b": 110}
+        with self.assertRaisesRegex(
+            LiveOrderPreflightError, "jupiter_route_pool_snapshot_slot_disagreement"
+        ):
+            validate_jupiter_route_pool_owner_evidence(
+                route_pools=[self.pool], instruction_account_evidence=self.instructions,
+                allowed_amm_program_ids=[self.program], account_snapshots=bad_slots,
+            )
+        bad_digest = {**self.snapshot, "state_digest_sha256": "invalid"}
+        with self.assertRaisesRegex(
+            LiveOrderPreflightError, "jupiter_route_pool_snapshot_state_digest_invalid"
+        ):
+            validate_jupiter_route_pool_owner_evidence(
+                route_pools=[self.pool], instruction_account_evidence=self.instructions,
+                allowed_amm_program_ids=[self.program], account_snapshots=bad_digest,
+            )
+
+    def test_duplicate_account_snapshots_are_rejected(self):
+        bad = {**self.snapshot, "accounts": [*self.accounts, *self.accounts]}
+        with self.assertRaisesRegex(
+            LiveOrderPreflightError, "jupiter_route_pool_account_snapshot_duplicate"
+        ):
+            validate_jupiter_route_pool_owner_evidence(
+                route_pools=[self.pool], instruction_account_evidence=self.instructions,
+                allowed_amm_program_ids=[self.program], account_snapshots=bad,
             )
 
     def test_pool_with_unallowlisted_owner_or_executable_flag_is_rejected(self):
@@ -236,7 +281,7 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
         ):
             validate_jupiter_route_pool_owner_evidence(
                 route_pools=[self.pool], instruction_account_evidence=self.instructions,
-                allowed_amm_program_ids=[self.program], account_snapshots={"accounts": bad},
+                allowed_amm_program_ids=[self.program], account_snapshots={**self.snapshot, "accounts": bad},
             )
         executable = [{
             "address": self.pool,
@@ -248,7 +293,7 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
         ):
             validate_jupiter_route_pool_owner_evidence(
                 route_pools=[self.pool], instruction_account_evidence=self.instructions,
-                allowed_amm_program_ids=[self.program], account_snapshots={"accounts": executable},
+                allowed_amm_program_ids=[self.program], account_snapshots={**self.snapshot, "accounts": executable},
             )
 
 
