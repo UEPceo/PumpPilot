@@ -57,9 +57,12 @@ async def _require_recent_paper_entry(
 
 async def _require_fresh_localnet_intent(
     pool, intent_id: UUID, account_id: UUID, mint: str,
-    expected_pool: str, expected_route_fingerprint: str,
+    expected_venue: str, expected_route_address: str,
+    expected_route_fingerprint: str,
 ) -> dict:
-    """Revalidate the immutable strategy observation and exact PumpSwap route."""
+    """Revalidate immutable strategy evidence and a venue-typed localnet route."""
+    if expected_venue not in {"pump", "pumpswap"}:
+        raise RuntimeError("localnet_intent_venue_unsupported")
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """SELECT i.*,o.action,o.observed_at_ms,o.evidence,
@@ -94,10 +97,28 @@ async def _require_fresh_localnet_intent(
     observation_age = now_ms - int(row["observed_at_ms"])
     if not 0 <= route_age <= 120_000 or not 0 <= observation_age <= 120_000:
         raise RuntimeError("localnet_intent_route_or_observation_stale")
-    if row["route_venue"] != "pumpswap" or row["pool_address"] != expected_pool:
-        raise RuntimeError("localnet_intent_route_identity_mismatch")
+    if row["route_venue"] != expected_venue:
+        raise RuntimeError("localnet_intent_route_venue_mismatch")
+    if expected_venue == "pumpswap":
+        if row["pool_address"] != expected_route_address or row["bonding_curve_address"] is not None:
+            raise RuntimeError("localnet_intent_route_identity_mismatch")
+        route_address = row["pool_address"]
+        route = None
+    else:
+        if row["pool_address"] is not None or row["bonding_curve_address"] != expected_route_address:
+            raise RuntimeError("localnet_intent_route_identity_mismatch")
+        try:
+            expected_pda = str(Pubkey.find_program_address(
+                [b"bonding-curve", bytes(Pubkey.from_string(mint))], PUMP_PROGRAM_ID,
+            )[0])
+        except Exception:
+            raise RuntimeError("localnet_intent_pump_mint_invalid") from None
+        if expected_pda != expected_route_address:
+            raise RuntimeError("localnet_intent_bonding_curve_pda_mismatch")
+        route_address = row["bonding_curve_address"]
+        route = None
     computed_route_fingerprint = hashlib.sha256(
-        f"{mint}|pumpswap|{row['pool_address']}|{row['route_slot']}|{row['route_observed_at_ms']}|{row['quote_input_raw']}|{row['buy_token_amount_raw']}|{row['minimum_buy_token_raw']}|{row['minimum_sell_quote_raw']}".encode()
+        f"{mint}|{expected_venue}|{route_address}|{row['route_slot']}|{row['route_observed_at_ms']}|{row['quote_input_raw']}|{row['buy_token_amount_raw']}|{row['minimum_buy_token_raw']}|{row['minimum_sell_quote_raw']}".encode()
     ).hexdigest()
     if (row["route_fingerprint_sha256"].strip() != expected_route_fingerprint
             or computed_route_fingerprint != expected_route_fingerprint):
@@ -118,27 +139,56 @@ async def _require_fresh_localnet_intent(
     evidence = row["evidence"]
     if isinstance(evidence, str):
         evidence = json.loads(evidence)
-    route = evidence.get("pumpfun_pumpswap_quote") if isinstance(evidence, dict) else None
-    quote = route.get("quote") if isinstance(route, dict) else None
-    fee_provenance = route.get("fee_provenance") if isinstance(route, dict) else None
-    if (not isinstance(route, dict) or route.get("source") != "pumpfun_pumpswap_dual_rpc"
-            or route.get("pool_address") != expected_pool
-            or int(route.get("slot") or 0) != int(row["route_slot"])
-            or int(route.get("quote_input_raw") or 0) != int(row["quote_input_raw"])
-            or int(route.get("observed_at_ms") or 0) != int(row["route_observed_at_ms"])
-            or not isinstance(fee_provenance, dict)
-            or fee_provenance.get("base_mint_owner") != str(TOKEN_PROGRAM_ID)
-            or abs(int(fee_provenance.get("provider_a_slot") or 0) - int(row["route_slot"])) > 2
-            or abs(int(fee_provenance.get("provider_b_slot") or 0) - int(row["route_slot"])) > 2
-            or not isinstance(quote, dict)
-            or quote.get("costs_complete") is not True
-            or int(quote.get("quote_input_raw") or 0) != int(row["quote_input_raw"])
-            or int(quote.get("buy_base_gross_raw") or 0) != int(row["buy_token_amount_raw"])
-            or int(quote.get("base_received_raw") or 0) != int(row["minimum_buy_token_raw"])
-            or int(quote.get("sell_quote_net_raw") or 0) != int(row["minimum_sell_quote_raw"])
-            or int(quote.get("buy_transfer_fee_raw") or 0) != 0
-            or int(quote.get("sell_transfer_fee_raw") or 0) != 0):
-        raise RuntimeError("localnet_intent_observation_route_mismatch")
+    if not isinstance(evidence, dict):
+        raise RuntimeError("localnet_intent_observation_evidence_missing")
+    if expected_venue == "pumpswap":
+        route = evidence.get("pumpfun_pumpswap_quote")
+        quote = route.get("quote") if isinstance(route, dict) else None
+        fee_provenance = route.get("fee_provenance") if isinstance(route, dict) else None
+        if (not isinstance(route, dict) or route.get("source") != "pumpfun_pumpswap_dual_rpc"
+                or route.get("pool_address") != route_address
+                or int(route.get("slot") or 0) != int(row["route_slot"])
+                or int(route.get("quote_input_raw") or 0) != int(row["quote_input_raw"])
+                or int(route.get("observed_at_ms") or 0) != int(row["route_observed_at_ms"])
+                or not isinstance(fee_provenance, dict)
+                or fee_provenance.get("base_mint_owner") != str(TOKEN_PROGRAM_ID)
+                or abs(int(fee_provenance.get("provider_a_slot") or 0) - int(row["route_slot"])) > 2
+                or abs(int(fee_provenance.get("provider_b_slot") or 0) - int(row["route_slot"])) > 2
+                or not isinstance(quote, dict)
+                or quote.get("costs_complete") is not True
+                or int(quote.get("quote_input_raw") or 0) != int(row["quote_input_raw"])
+                or int(quote.get("buy_base_gross_raw") or 0) != int(row["buy_token_amount_raw"])
+                or int(quote.get("base_received_raw") or 0) != int(row["minimum_buy_token_raw"])
+                or int(quote.get("sell_quote_net_raw") or 0) != int(row["minimum_sell_quote_raw"])
+                or int(quote.get("buy_transfer_fee_raw") or 0) != 0
+                or int(quote.get("sell_transfer_fee_raw") or 0) != 0):
+            raise RuntimeError("localnet_intent_observation_route_mismatch")
+    else:
+        route = evidence.get("pumpfun_curve_quote")
+        net_quote = route.get("net_quote") if isinstance(route, dict) else None
+        chain_costs = net_quote.get("chain_costs") if isinstance(net_quote, dict) else None
+        if (not isinstance(route, dict)
+                or route.get("source") != "pumpfun_bonding_curve_onchain_rpc"
+                or route.get("curve_address") != route_address
+                or int(route.get("slot") or 0) != int(row["route_slot"])
+                or int(route.get("observed_at_ms") or 0) != int(row["route_observed_at_ms"])
+                or route.get("provider_quorum") is not True
+                or route.get("fee_schedule_complete") is not True
+                or not isinstance(net_quote, dict)
+                or net_quote.get("venue") != "pump_bonding_curve"
+                or int(net_quote.get("quote_input_lamports") or 0) != int(row["quote_input_raw"])
+                or int(net_quote.get("tokens_received_raw") or 0) != int(row["minimum_buy_token_raw"])
+                or int(net_quote.get("sell_quote_net_lamports") or 0) != int(row["minimum_sell_quote_raw"])
+                or not isinstance(chain_costs, dict)
+                or chain_costs.get("complete") is not False
+                or net_quote.get("execution_ready") is not False):
+            raise RuntimeError("localnet_intent_pump_curve_net_quote_mismatch")
+        if int(route.get("quote_size_lamports") or 0) != int(row["quote_input_raw"]):
+            raise RuntimeError("localnet_intent_pump_curve_quote_size_mismatch")
+        if int(net_quote.get("buy_tokens_gross_raw") or 0) <= 0:
+            raise RuntimeError("localnet_intent_pump_curve_buy_amount_invalid")
+        if int(net_quote.get("tokens_delivered_to_curve_raw") or 0) <= 0:
+            raise RuntimeError("localnet_intent_pump_curve_sell_amount_invalid")
     return dict(row)
 
 
