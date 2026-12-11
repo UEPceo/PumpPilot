@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 from datetime import datetime, timezone
@@ -15,6 +16,13 @@ from decimal import Decimal, InvalidOperation
 from urllib.parse import urlencode
 
 import aiohttp
+from solders.pubkey import Pubkey
+from .live_rpc import (
+    _rpc, resolve_mainnet_rpc_endpoints, simulate_unsigned_on_two_rpcs,
+)
+from .pump_instruction_builder import (
+    ASSOCIATED_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
+)
 from .rpc_rate_limit import wait_for_rpc_url, record_rpc_rate_limit
 from .jupiter_route_quotes import fetch_order_quote
 from .live_jupiter_alt_resolver import (
@@ -380,6 +388,93 @@ async def check_dual_rpc_blockhash_expiry(
     }
 
 
+async def fetch_jupiter_mint_evidence(
+    session: aiohttp.ClientSession, *, mint: str, rpc_a, rpc_b,
+) -> dict:
+    """Verify target/WSOL mint identity and decimals on both independent RPCs."""
+    try:
+        mint_key = Pubkey.from_string(mint)
+    except Exception:
+        raise LiveOrderPreflightError("invalid_target_mint_pubkey") from None
+    addresses = [mint, SOL_MINT]
+    a, b = await asyncio.gather(
+        _rpc(session, rpc_a, "getMultipleAccounts", [
+            addresses, {"encoding": "base64", "commitment": "confirmed"},
+        ]),
+        _rpc(session, rpc_b, "getMultipleAccounts", [
+            addresses, {"encoding": "base64", "commitment": "confirmed"},
+        ]),
+    )
+    slot_a = (a.get("context") or {}).get("slot") if isinstance(a, dict) else None
+    slot_b = (b.get("context") or {}).get("slot") if isinstance(b, dict) else None
+    values_a = a.get("value") if isinstance(a, dict) else None
+    values_b = b.get("value") if isinstance(b, dict) else None
+    if (isinstance(slot_a, bool) or not isinstance(slot_a, int) or slot_a <= 0
+            or isinstance(slot_b, bool) or not isinstance(slot_b, int) or slot_b <= 0
+            or abs(slot_a - slot_b) > 2
+            or not isinstance(values_a, list) or not isinstance(values_b, list)
+            or len(values_a) != 2 or len(values_b) != 2):
+        raise LiveOrderPreflightError("mint_account_dual_rpc_quorum_invalid")
+    if values_a != values_b:
+        raise LiveOrderPreflightError("mint_account_dual_rpc_state_disagreement")
+    target, wsol = values_a
+    if not isinstance(target, dict) or not isinstance(wsol, dict):
+        raise LiveOrderPreflightError("mint_account_missing")
+    token_program = target.get("owner")
+    if token_program not in {str(TOKEN_PROGRAM_ID), str(TOKEN_2022_PROGRAM_ID)}:
+        raise LiveOrderPreflightError("target_mint_token_program_unsupported")
+    if wsol.get("owner") != str(TOKEN_PROGRAM_ID):
+        raise LiveOrderPreflightError("wsol_mint_owner_invalid")
+    try:
+        target_raw = base64.b64decode(target["data"][0], validate=True)
+        wsol_raw = base64.b64decode(wsol["data"][0], validate=True)
+    except Exception:
+        raise LiveOrderPreflightError("mint_account_data_invalid") from None
+    if len(target_raw) < 82 or len(wsol_raw) < 82:
+        raise LiveOrderPreflightError("mint_account_layout_invalid")
+    if target_raw[45] != 1 or wsol_raw[45] != 1:
+        raise LiveOrderPreflightError("mint_account_not_initialized")
+    decimals = target_raw[44]
+    wsol_decimals = wsol_raw[44]
+    if wsol_decimals != 9:
+        raise LiveOrderPreflightError("wsol_mint_decimals_invalid")
+    mint_digest = hashlib.sha256(target_raw).hexdigest()
+    wsol_digest = hashlib.sha256(wsol_raw).hexdigest()
+    return {
+        "mint": mint, "token_program": token_program,
+        "decimals": decimals, "wsol_decimals": wsol_decimals,
+        "mint_account_sha256": mint_digest,
+        "wsol_account_sha256": wsol_digest,
+        "provider_a_slot": slot_a, "provider_b_slot": slot_b,
+        "slot_delta": abs(slot_a - slot_b),
+        "dual_rpc_account_state_agreement": True,
+        "token_2022": token_program == str(TOKEN_2022_PROGRAM_ID),
+    }
+
+
+def derive_jupiter_user_token_accounts(*, taker: str, mint: str, token_program: str) -> dict:
+    try:
+        owner = Pubkey.from_string(taker)
+        mint_key = Pubkey.from_string(mint)
+        token_program_key = Pubkey.from_string(token_program)
+        wsol = Pubkey.from_string(SOL_MINT)
+    except Exception:
+        raise LiveOrderPreflightError("jupiter_user_token_account_identity_invalid") from None
+    input_ata = Pubkey.find_program_address(
+        [bytes(owner), bytes(TOKEN_PROGRAM_ID), bytes(wsol)],
+        ASSOCIATED_TOKEN_PROGRAM_ID,
+    )[0]
+    output_ata = Pubkey.find_program_address(
+        [bytes(owner), bytes(token_program_key), bytes(mint_key)],
+        ASSOCIATED_TOKEN_PROGRAM_ID,
+    )[0]
+    return {
+        "wallet": str(owner),
+        "input_wsol_ata": str(input_ata),
+        "output_token_ata": str(output_ata),
+    }
+
+
 async def run_live_order_preflight(
     session: aiohttp.ClientSession, *, mint: str, amount_lamports: int, taker: str,
 ) -> dict:
@@ -399,7 +494,29 @@ async def run_live_order_preflight(
         session, input_mint=mint, output_mint=SOL_MINT,
         amount=str(buy["out_amount"]),
     )
-    simulation = await simulate_dual_rpc(session, buy["transaction"])
+    rpc_a, rpc_b = resolve_mainnet_rpc_endpoints()
+    mint_evidence = await fetch_jupiter_mint_evidence(
+        session, mint=mint, rpc_a=rpc_a, rpc_b=rpc_b,
+    )
+    user_accounts = derive_jupiter_user_token_accounts(
+        taker=taker, mint=mint, token_program=mint_evidence["token_program"],
+    )
+    simulation = await simulate_unsigned_on_two_rpcs(
+        session, rpc_a, rpc_b, buy["transaction"],
+        account_addresses=sorted({
+            user_accounts["wallet"], user_accounts["input_wsol_ata"],
+            user_accounts["output_token_ata"], mint, SOL_MINT,
+        }),
+    )
+    simulation = {
+        "passed": simulation["passed"],
+        "provider_a": simulation["rpc_a"],
+        "provider_b": simulation["rpc_b"],
+        "slot_delta": simulation["slot_delta"],
+        "transaction_sha256": simulation["transaction_sha256"],
+        "message_sha256": simulation["message_sha256"],
+        "account_snapshots": simulation["account_snapshots"],
+    }
     blockhash_expiry = await check_dual_rpc_blockhash_expiry(
         session, buy["last_valid_block_height"],
     )
@@ -407,15 +524,17 @@ async def run_live_order_preflight(
         Decimal(sell["out_amount"]) / Decimal(amount_lamports) - Decimal(1)
     ) * Decimal(100)
     missing = [
-        "token_2022_transfer_fee_verification",
-        "mint_decimals_and_token_program_verification",
         "instruction_account_identity_allowlist",
+        "same_bank_pre_post_account_deltas",
+        "stateful_buy_sell_round_trip_state_digest",
         "complete_stressed_round_trip_cost_model",
         "fresh_sell_transaction_and_simulation_at_exit",
         "turnkey_signer_transaction_signing",
         "finalized_transaction_reconciliation",
         "durable_live_arming_and_kill_switch",
     ]
+    if mint_evidence["token_2022"]:
+        missing.insert(0, "token_2022_transfer_fee_verification")
     if buy["missing_network_fees"]:
         missing.extend("buy_network_fee:" + item for item in buy["missing_network_fees"])
     sell_fee_missing = [
@@ -429,6 +548,7 @@ async def run_live_order_preflight(
         missing.extend("sell_network_fee:" + item for item in sell_fee_missing)
     return {
         "mint": mint, "taker": taker, "request_id": buy["request_id"],
+        "mint_evidence": mint_evidence, "user_token_accounts": user_accounts,
         "quote_provider": "jupiter_swap_v2_order",
         "observed_at": buy["observed_at"].isoformat(),
         "in_amount_lamports": buy["in_amount"], "buy_out_amount_raw": buy["out_amount"],
