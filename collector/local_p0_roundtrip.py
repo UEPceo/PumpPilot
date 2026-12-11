@@ -104,8 +104,12 @@ async def _require_fresh_localnet_intent(
     if hashlib.sha256(envelope_text.encode("utf-8")).hexdigest() != row["strategy_input_digest"].strip():
         raise RuntimeError("localnet_intent_strategy_input_digest_mismatch")
     envelope = json.loads(envelope_text)
+    envelope_generated_at_ms = envelope.get("generated_at_ms")
+    envelope_age_ms = now_ms - envelope_generated_at_ms if isinstance(envelope_generated_at_ms, int) else -1
     if (envelope.get("schema_version") != 1 or envelope.get("mint") != mint
-            or not isinstance(envelope.get("generated_at_ms"), int)
+            or isinstance(envelope_generated_at_ms, bool)
+            or not isinstance(envelope_generated_at_ms, int)
+            or not 0 <= envelope_age_ms <= 120_000
             or not isinstance(envelope.get("parts"), dict)
             or not isinstance(envelope.get("provenance"), list)):
         raise RuntimeError("localnet_intent_strategy_input_identity_mismatch")
