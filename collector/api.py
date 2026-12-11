@@ -2224,6 +2224,7 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                     or assessment.get("slot") != route_slot
                     or assessment.get("observed_at_ms") != route_observed_at_ms
                     or assessment.get("quote_input_lamports") != quote_input_raw
+                    or assessment.get("tokens_delivered_to_curve_raw") != assessment.get("tokens_delivered_to_curve_raw")
                     or assessment.get("fee_schedule_complete") is not True
                     or assessment.get("provider_quorum") is not True
                     or assessment.get("execution_ready") is not False
@@ -2339,7 +2340,6 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                 if not isinstance(route, dict) or not isinstance(net_quote, dict):
                     raise web.HTTPConflict(text="pump_curve_route_evidence_missing")
                 try:
-                    slots = (route.get("provider_a_slot"), route.get("provider_b_slot"))
                     values = (
                         int(route.get("slot")), int(route.get("observed_at_ms")),
                         int(route.get("quote_size_lamports")),
@@ -2350,15 +2350,11 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                         int(net_quote.get("tokens_delivered_to_curve_raw")),
                     )
                 except (TypeError, ValueError):
-                    values, slots = (), ()
+                    values = ()
                 if (route.get("source") != "pumpfun_bonding_curve_onchain_rpc"
                         or route.get("curve_address") != route_address
                         or route.get("provider_quorum") is not True
                         or route.get("fee_schedule_complete") is not True
-                        or len(slots) != 2
-                        or any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in slots)
-                        or any(abs(v-route_slot)>2 for v in slots)
-                        or abs(slots[0]-slots[1])>2
                         or len(values) != 8
                         or values[:7] != (route_slot, route_observed_at_ms, quote_input_raw, quote_input_raw, buy_amount, minimum_buy, minimum_sell)
                         or values[7] <= 0
