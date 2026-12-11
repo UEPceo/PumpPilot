@@ -185,8 +185,8 @@ async def _require_fresh_localnet_intent(
             raise RuntimeError("localnet_intent_pump_curve_net_quote_mismatch")
         if int(route.get("quote_size_lamports") or 0) != int(row["quote_input_raw"]):
             raise RuntimeError("localnet_intent_pump_curve_quote_size_mismatch")
-        if int(net_quote.get("buy_tokens_gross_raw") or 0) <= 0:
-            raise RuntimeError("localnet_intent_pump_curve_buy_amount_invalid")
+        if int(net_quote.get("buy_tokens_gross_raw") or 0) != int(row["buy_token_amount_raw"]):
+            raise RuntimeError("localnet_intent_pump_curve_buy_amount_mismatch")
         if int(net_quote.get("tokens_delivered_to_curve_raw") or 0) <= 0:
             raise RuntimeError("localnet_intent_pump_curve_sell_amount_invalid")
     return dict(row)
