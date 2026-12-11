@@ -2,8 +2,8 @@
 
 > Documento de trabajo para que otro agente pueda seguir la tarea paso a paso.
 > Fecha de redacción: 10 dic 2026; última actualización: 11 dic 2026. Estado
-> verificado contra `main @ 67e7717b` (merge de la PR #416, 11 dic 2026
-> 08:10 UTC).
+> verificado contra `main @ b4f09450` (merge de la PR #422). Los merges de
+> GitHub posteriores a la última revisión del VPS no implican despliegue.
 > Actualizar este documento en cada cambio de fase: cambiar el Estado, la fecha
 > y el commit de `main`, nunca borrar el historial de lo ya hecho.
 
@@ -21,7 +21,7 @@ haya cohorte cerrada, `expected_gross_edge_fraction` sigue en `None`,
 fail-closed. Si el edge no aparece en los datos, se alarga la calibración; no
 se fabrica un número para abrir la puerta.
 
-## 1. Estado actual verificado (11 dic 2026, `main @ 67e7717b`)
+## 1. Estado actual verificado (11 dic 2026, `main @ b4f09450`)
 
 Todo lo de esta sección está fusionado en `main` con CI 14/14 en verde, salvo
 que se indique lo contrario. La implementación está completa en el repo; nada
@@ -131,10 +131,9 @@ cambio en la VPS.
 - Cuenta PAPER `research`: `paused=true`, `entries_frozen=true` (freeze de
   integridad del 6 dic por `paper_runtime_reconciliation_failed` y
   `snapshot_transport_or_validation_failure`; el script no la descongela).
-- La VPS va muy por detrás de `main`: checkout en `c9e011f` (PR #356);
-  necesitará pull al `main` vigente (`3eb3cfb5` al redactar esta
-  actualización; si hay merges posteriores, usar el HEAD vigente) antes de
-  desplegar.
+- La VPS va muy por detrás de `main`: último checkout comunicado `c9e011f`
+  (PR #356). El HEAD de repo ahora es `b4f09450`; no se ha verificado un pull
+  ni despliegue de las PRs posteriores.
 - En `/opt/PumpPilot`, `docker compose` solo funciona con
   `--env-file deployment/.env -f deployment/docker-compose.yml`.
 
@@ -191,14 +190,14 @@ ejecutan como root en `/opt/PumpPilot`; `docker compose` solo funciona con
   cd /opt/PumpPilot && git pull
   bash deployment/apply_vps_update.sh
   ```
-  El `main` vigente al redactar esta actualización es `3eb3cfb5` (merge de
-  la PR #412); si hay merges posteriores, desplegar el HEAD vigente.
-- Verificar: servicios en marcha, migraciones 064–071 aplicadas, LIVE
+  El HEAD de repo verificado al actualizar este documento es `b4f09450`.
+  Desplegar solo después de completar A1–A3 y verificar otra vez el HEAD.
+- Verificar: servicios en marcha, migraciones 064–072 aplicadas, LIVE
   disabled, flags Devnet signing/broadcast en false.
 - **Criterio de terminado:**
   `docker compose --env-file deployment/.env -f deployment/docker-compose.yml ps`
   con api healthy, collector y paper-runtime en marcha, y migraciones
-  064–071 registradas.
+  064–072 registradas.
 
 ### Paso A5 — Reconciliar proveedores
 
@@ -257,12 +256,11 @@ ejecutan como root en `/opt/PumpPilot`; `docker compose` solo funciona con
 
 ## 3. Fase B — Walk-forward con datos reales y aceptación localnet
 
-**Estado: PENDIENTE** (no se puede hacer hasta completar la Fase A).
-
-El código de preparación puede avanzar sin tocar la VPS. La ejecución del
-walk-forward con datos actuales y la aceptación localnet en el entorno objetivo
-siguen bloqueadas hasta completar A. La aceptación localnet también depende de
-C9: la intención de simulación debe poder existir antes del fill que producirá.
+**Estado: PENDIENTE.** La ejecución con datos frescos de VPS y la aceptación
+localnet en el entorno objetivo siguen bloqueadas hasta completar A. El
+trabajo de código y pruebas unitarias puede avanzar en paralelo sin tocar la
+VPS. C9 ya está fusionado; falta aplicar la migración 072 y ejecutar la
+aceptación controlada después de la limpieza/reconciliación.
 
 ### Paso B1 — Walk-forward sobre shadow rows frescos
 
@@ -278,12 +276,12 @@ C9: la intención de simulación debe poder existir antes del fill que producir�
 
 ### Paso B2 — Aceptación localnet (aún sin correr)
 
-- Antes de ejecutar la aceptación, fusionar C9 y aplicar la migración 072
-  después de que termine la limpieza de la VPS. La PR #418 elimina la
-  dependencia de `paper_decisions`: el worker reclama una intención propia,
-  y el runner vuelve a validar observación, StrategyInput, pool y cantidades
-  antes de simular. La aceptación en VPS sigue pendiente y no se debe iniciar
-  mientras la limpieza o reconciliación estén en curso.
+- C9 está fusionado: PR #418 (merge `92738102`) añade migración 072, API
+  HMAC, productor Rust de intenciones, claim `SKIP LOCKED` y runner ligado a
+  observación/StrategyInput/pool/notional. PR #419 (merge `6f746c48`) añade
+  ledger nuevo por intención con `--fresh` y volumen persistente. CI de #419
+  terminó 7/7 en verde. Falta aplicar la migración en VPS y ejecutar la
+  aceptación controlada; no iniciarla durante limpieza o reconciliación.
 - `deployment/run_p0_localnet_acceptance.sh`: 2 fills, 1 posición cerrada,
   1 outcome, 1 score. No correrla contra la VPS mientras sigue la
   caducidad.
@@ -291,13 +289,14 @@ C9: la intención de simulación debe poder existir antes del fill que producir�
 
 ## 4. Fase C — Follow-ups de código antes de LIVE
 
-**Estado: C1–C8 HECHO; C9 implementado en PR #418, pendiente de merge.**
-La PR #418 tiene CI 7/7 en verde en el head
-`4f279edcf29125b762fdbee0a19d5f75c66ff504`. La cola separa intención y fill,
-y mantiene el worker desactivado por defecto. Falta revisión/merge y después
-aceptación localnet controlada. Todo este trabajo sigue siendo de repo: sin
-desplegar en la VPS, sin armar LIVE, sin firmar ni mover fondos.
-Cada PR con CI 14/14 en verde y merge commit, nunca squash ni rebase-merge.
+**Estado: C1–C9 HECHOS EN REPO; C10–C12 EN PROGRESO.** C9 está fusionado
+(#418 y #419), con CI de #419 7/7 verde. La aceptación localnet en VPS sigue
+pendiente. #420 añade el validador de evidencia estricto y tests; #421 corrige
+este roadmap/status documental; #422 elimina supuestos de comisión de red en
+Pump curve/PumpSwap y pasó CI 7/7 antes de fusionarse. Estos merges no prueban
+que haya despliegue. Todo el trabajo actual sigue siendo de repo: sin tocar
+VPS, activar worker, armar LIVE, firmar ni mover fondos. Las PR nuevas deben
+pasar todos los jobs requeridos antes de fusionar.
 
 | # | Trabajo | Criterio de terminado |
 |---|---|---|
@@ -309,7 +308,30 @@ Cada PR con CI 14/14 en verde y merge commit, nunca squash ni rebase-merge.
 | C6 | Superficie Android del kill switch | PR fusionada, CI 14/14 |
 | C7 | Exención de edge en el import localnet (P0-2) | PR fusionada, CI 14/14 |
 | C8 | Higiene Turnkey pendiente: la clave API debe seguir siendo un usuario de servicio no-root en la sub-org dedicada, solo firma en la key Devnet; rotar de inmediato si se expone | Verificado y documentado en `docs/SECURITY.md` |
-| C9 | Desacoplar la intención de simulación localnet del fill/decisión PAPER: cola idempotente propia, productor Rust, worker y runner ligados a observación, StrategyInput digest, pool y notional exactos; conservar el importador validado existente | PR #418 fusionada en `927381026df7fb90a8e83d8d8dbcadd1d18852e7`; CI 7/7 en verde; migración 072, API HMAC, productor Rust, worker con claim SKIP LOCKED y runner PumpSwap SPL ligado a raw amounts; PR #419 corrige snapshot stale con ledger fresco por intención en volumen persistente (CI pendiente); Token-2022 bloqueado; pendiente aplicar migración y aceptación localnet controlada tras confirmar limpieza VPS; worker desactivado por defecto |
+| C9 | Desacoplar intención localnet de fill/decisión PAPER | HECHO EN REPO — #418 merge `92738102`; #419 merge `6f746c48`; migración 072 y ledger `--fresh` por intención; CI #419 7/7 verde. Pendiente aplicar migración y aceptación localnet en VPS tras Fase A; worker desactivado por defecto; Token-2022 bloqueado. |
+| C10 | Validador venue-neutral de evidencia ejecutable (`collector/execution_readiness.py`) | HECHO EN REPO — #420 merge `a142a42f`; unit tests. Valida evidencia aportada, no construye ni simula transacciones; todavía no está conectado a productores. |
+| C11 | Eliminar costes de red inventados en Pump curve/PumpSwap | HECHO EN REPO — #422 merge `b4f09450`, CI 7/7 verde. Comisión base de red queda desconocida hasta evidencia de transacción; PnL all-in se retiene si faltan costes. No acredita ejecución. |
+| C12 | Conectar productores Pump curve, PumpSwap y Jupiter al validador | PENDIENTE — Pump/PumpSwap tienen builders/estimadores pero aún no productor de evidencia BUY→SELL con simulación dual-RPC, hashes, ATA/rent y deltas exactos. Jupiter preflight simula BUY en dos RPC y obtiene quote SELL, pero no simula SELL sobre estado post-BUY ni crea digest de continuidad. |
+
+### C12 — Plan técnico inmediato para cerrar evidencia de ejecución
+
+1. Construir un contrato común de productor: identidad de mint/owner, ruta
+   y fingerprint, transacción unsigned/hash, schedule de fees completo,
+   contexto dual-RPC alineado, simulación y balances pre/post.
+2. Pump curve: construir BUY y SELL exactos sobre estado coherente; incluir
+   ATA/rent y fees reales de mensaje. Si no se puede clonar el estado de la
+   curva de forma reproducible, mantenerlo como `research_only`.
+3. PumpSwap: construir las instrucciones ligadas a la pool/vault exactas;
+   simular BUY y luego SELL contra estado post-BUY, no contra snapshots
+   independientes.
+4. Jupiter: extender preflight con ruta SELL construida para la cantidad raw
+   recibida y simulación sobre estado post-BUY; si el route clone no conserva
+   el estado, no promoverlo a `execution_ready`.
+5. Añadir tests de integración productor→validador por venue, negativos para
+   fees incompletas, slots divergentes, mint/owner incorrectos, deltas no
+   exactos, Token-2022 sin epoch/config y rent/ATA no observados.
+6. Solo entonces conectar el resultado al gate PAPER. `execution_ready=true`
+   no se deriva de quotes indicativas, simulación BUY aislada ni localnet.
 
 ## 5. Fase D — Modo calibración PAPER y cohorte
 
@@ -411,8 +433,9 @@ Fracciones del capital inicial; USD al punto de diseño de 100 $:
   decisión explícita aparte del usuario.
 - Sin secretos en el repo, en este documento, en los logs ni en el chat.
 - Sin inventar fills, outcomes ni edge. Sin bajar el listón de la cohorte.
-- Merge commit siempre; nunca squash ni rebase-merge. Fusionar solo con CI
-  14/14 en verde y PR limpia.
+- Mantener el historial de merges existente. En PR nuevas, usar merge commit
+  y exigir todos los jobs requeridos en verde; no asumir que un squash previo
+  conserva el historial individual.
 - No gastar los recursos gratuitos de ninguna plataforma: Alchemy como
   desempate/reserva con consumo medido, nunca como espejo completo del
   tráfico.
