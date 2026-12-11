@@ -2351,6 +2351,12 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                     "persisted": True, "idempotent_replay": True,
                     "intent_id": str(existing["intent_id"]), "status": existing["status"],
                 })
+            # Serialize same-account/same-mint intent creation so concurrent
+            # requests receive a deterministic conflict instead of a partial-index 500.
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1 || '|' || $2, 0))",
+                str(account_id), mint,
+            )
             active = await conn.fetchrow(
                 """SELECT intent_id FROM paper_localnet_candidate_intents
                    WHERE account_id=$1 AND mint=$2 AND status IN ('queued','claimed')
