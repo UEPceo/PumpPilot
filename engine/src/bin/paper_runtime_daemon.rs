@@ -1546,11 +1546,24 @@ fn process_candidate_preselection(
             } else {
                 client.record_localnet_candidate_intent(
                     account_id, mint, &observation_id, &source_envelope,
-                    &route_binding.pool, route_binding.slot, route_binding.observed_at_ms,
+                    "pumpswap", &route_binding.pool, route_binding.slot, route_binding.observed_at_ms,
                     route_binding.quote_input_raw, &pumpswap_assessment_json,
                 ).map_err(|error| format!("localnet_candidate_intent_persist:{error}"))?;
-                eprintln!("paper_runtime_localnet_intent_queued mint={} pool={} observation_id={}",
+                eprintln!("paper_runtime_localnet_intent_queued venue=pumpswap mint={} pool={} observation_id={}",
                     &mint[..mint.len().min(10)], route_binding.pool, observation_id);
+            }
+        } else if pump_curve_localnet_intent_eligible(&decision_json) {
+            match pump_curve_localnet_assessment(pumpfun_curve_quote, now_ms()) {
+                Some((curve, slot, observed_at_ms, quote_input, assessment_json)) => {
+                    client.record_localnet_candidate_intent(
+                        account_id, mint, &observation_id, &source_envelope,
+                        "pump", &curve, slot, observed_at_ms, quote_input, &assessment_json,
+                    ).map_err(|error| format!("pump_curve_localnet_intent_persist:{error}"))?;
+                    eprintln!("paper_runtime_localnet_intent_queued venue=pump mint={} curve={} observation_id={}",
+                        &mint[..mint.len().min(10)], curve, observation_id);
+                }
+                None => eprintln!("paper_runtime_localnet_intent_deferred venue=pump mint={} reason=curve_quote_not_localnet_eligible",
+                    &mint[..mint.len().min(10)]),
             }
         }
         Ok(())
