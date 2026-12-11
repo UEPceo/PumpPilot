@@ -2,7 +2,7 @@
 
 > Documento de trabajo para que otro agente pueda seguir la tarea paso a paso.
 > Fecha de redacción: 10 dic 2026; última actualización: 11 dic 2026. Estado
-> verificado contra `main @ 6b29c68` (merge de la PR #425). Los merges de
+> verificado contra `main @ a0b1e6f` (merge de la PR #427). Los merges de
 > GitHub posteriores a la última revisión del VPS no implican despliegue.
 > Actualizar este documento en cada cambio de fase: cambiar el Estado, la fecha
 > y el commit de `main`, nunca borrar el historial de lo ya hecho.
@@ -321,6 +321,20 @@ pasar todos los jobs requeridos antes de fusionar.
 | C13 | Extender aceptación localnet PAPER a Pump bonding curve | HECHO EN REPO — PR #425 merge `6b29c68`, CI 7/7. Migración 073, contrato API Pump/PumpSwap discriminado, productor Rust, worker/runner tipados y manifiesto dual-RPC para PDA/owners/slots y cuentas global/fee/vault. SPL clásico únicamente. Pendiente aplicar 072/073 y aceptación localnet en VPS tras Fase A; worker desactivado por defecto. Localnet no es Mainnet readiness. |
 
 ### C12 — Plan técnico inmediato para cerrar evidencia de ejecución
+
+**Progreso C12.0 — PR #427 fusionada en main (`a0b1e6f`, CI 7/7).** El
+runtime Mainnet simula ahora el mensaje unsigned exacto en ambos RPC antes de
+solicitar una firma Turnkey: valida genesis Mainnet, `sigVerify=false`,
+blockhash sin reemplazo, resultado exitoso y diferencia de slots ≤2. Registra
+message SHA-256, slots y unidades consumidas. Si falla la simulación no se
+invoca Turnkey. Después se mantiene la simulación dual del mensaje firmado
+antes del gate de broadcast.
+
+Este control es una preflight de una sola transacción/leg. No demuestra
+balances pre/post exactos, fee schedule completo ni continuidad BUY→SELL
+post-BUY; no llama a `assess_execution_readiness()`, no cambia
+`execution_ready` y no habilita LIVE.
+
 
 1. Construir un contrato común de productor: identidad de mint/owner, ruta
    y fingerprint, transacción unsigned/hash, schedule de fees completo,
