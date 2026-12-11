@@ -132,6 +132,28 @@ class JupiterAmmSemanticDecoderTests(unittest.TestCase):
         with self.assertRaisesRegex(AmmInstructionDecodeError, "amm_user_quote_account_token_identity_mismatch"):
             self._validate()
 
+    def test_rejects_noncanonical_user_ata_even_when_token_authority_matches(self):
+        bad_address = str(Pubkey.new_unique())
+        bad_state = dict(self.snapshots[self.user_base_account])
+        self.snapshots[bad_address] = bad_state
+        self.instruction = {
+            **self.instruction,
+            "account_addresses": [
+                bad_address if address == self.user_base_account else address
+                for address in self.instruction["account_addresses"]
+            ],
+        }
+        with self.assertRaisesRegex(AmmInstructionDecodeError, "amm_user_base_account_ata_derivation_mismatch"):
+            self._validate()
+
+    def test_rejects_wrong_event_authority_pda(self):
+        bad = list(self.instruction["account_addresses"])
+        event_index = self.definition["accounts"].index("event_authority")
+        bad[event_index] = str(Pubkey.new_unique())
+        self.instruction = {**self.instruction, "account_addresses": bad}
+        with self.assertRaisesRegex(AmmInstructionDecodeError, "amm_event_authority_pda_mismatch"):
+            self._validate()
+
     def test_rejects_mint_pair_not_matching_route_hop(self):
         bad_hop = {**self.route_hop, "input_mint": str(Pubkey.new_unique())}
         with self.assertRaisesRegex(AmmInstructionDecodeError, "amm_cpi_route_hop_mint_pair_mismatch"):
