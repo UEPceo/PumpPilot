@@ -194,9 +194,9 @@ def _validate_optional_quote_ata_roles(
     for token_account_field, authority_field, role in pairs:
         token_account = account_map.get(token_account_field)
         authority = account_map.get(authority_field)
-        if token_account is None and authority is None:
+        if token_account is None:
             continue
-        if not token_account or not authority:
+        if not authority:
             raise AmmInstructionDecodeError("amm_" + role + "_account_pair_incomplete")
         _token_account_identity(
             snapshots, token_account, expected_mint=quote_mint,
