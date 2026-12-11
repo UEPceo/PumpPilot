@@ -2289,7 +2289,9 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                     or route_buy_amount != buy_token_amount_raw
                     or route_min_buy != minimum_buy_token_raw
                     or route_min_sell != minimum_sell_quote_raw
-                    or route_min_buy > route_buy_amount):
+                    or route_min_buy != route_buy_amount
+                    or int(route_quote.get("buy_transfer_fee_raw") or 0) != 0
+                    or int(route_quote.get("sell_transfer_fee_raw") or 0) != 0):
                 raise web.HTTPConflict(text="pumpswap_route_does_not_match_strategy_observation")
             existing = await conn.fetchrow(
                 """SELECT intent_id,idempotency_key,mint,observation_id,strategy_input_digest,
