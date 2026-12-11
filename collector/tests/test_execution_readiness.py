@@ -188,6 +188,8 @@ class ExecutionReadinessTests(unittest.TestCase):
         for side in ("buy", "sell"):
             schedule = payload[side]["fee_schedule"]
             schedule["token_program"] = "token_2022"
+            payload[side]["ata"]["token_program"] = "token_2022"
+            payload[side]["ata"]["address"] = ata_for(TOKEN_2022_PROGRAM)
             schedule["token_fee_epoch"] = 5
             schedule["transfer_fee_config_digest"] = "c" * 64
             schedule["transfer_fee_basis_points"] = 1000
@@ -228,7 +230,7 @@ class ExecutionReadinessTests(unittest.TestCase):
     def test_ata_must_match_expected_mint_and_owner(self):
         payload = evidence()
         payload["buy"]["ata"]["mint"] = "So11111111111111111111111111111111111111113"
-        self.assertIn("ata_canonical_address_mismatch", self.assess(payload).reasons)
+        self.assertIn("buy_ata_identity_mismatch", self.assess(payload).reasons)
 
     def test_expired_or_stale_blockhash_fails_closed(self):
         payload = evidence()
