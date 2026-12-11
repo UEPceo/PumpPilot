@@ -18,6 +18,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import asyncpg
+from solders.pubkey import Pubkey
 
 from .local_pump_roundtrip import execute_local_pump_round_trip
 from .local_validator_paper import LocalValidatorExecutionBackend
