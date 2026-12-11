@@ -24,6 +24,14 @@ WSOL_MINT = "So11111111111111111111111111111111111111112"
 class LocalValidatorError(ValueError):
     pass
 
+def _simulation_fee_lamports(simulation_value: dict[str, Any]) -> int:
+    """Read the Solana simulateTransaction fee from its documented value field."""
+    fee = simulation_value.get("fee") if isinstance(simulation_value, dict) else None
+    if isinstance(fee, bool) or not isinstance(fee, int) or fee < 0:
+        raise LocalValidatorError("local_validator_simulation_fee_missing")
+    return fee
+
+
 def _account_state_digest(accounts: list[dict[str, Any]], addresses: list[str]) -> str:
     if len(accounts) != len(addresses) or not accounts:
         raise LocalValidatorError("local_validator_state_digest_accounts_invalid")
@@ -494,9 +502,7 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             if not isinstance(simulated_accounts, list) or len(simulated_accounts) != 2:
                 raise LocalValidatorError("local_validator_simulation_accounts_missing")
             simulated_state = {"context": sim.get("context"), "value": simulated_accounts}
-            simulation_fee = sim_value.get("meta", {}).get("fee")
-            if isinstance(simulation_fee, bool) or not isinstance(simulation_fee, int) or simulation_fee < 0:
-                raise LocalValidatorError("local_validator_simulation_fee_missing")
+            simulation_fee = _simulation_fee_lamports(sim_value)
             if quote_mode == "token":
                 simulation_deltas = validate_simulated_token_deltas(
                     before=before, simulated=simulated_state,
@@ -595,6 +601,26 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
         network_fee = meta.get("fee")
         if isinstance(network_fee, bool) or not isinstance(network_fee, int) or network_fee < 0:
             raise LocalValidatorError("local_validator_network_fee_missing")
+        if simulation_fee != network_fee:
+            raise LocalValidatorError("local_validator_simulation_finalized_fee_mismatch")
+        simulation_values = simulated_state.get("value", [])
+        simulation_evidence = {
+            "origin": "local_validator_simulation",
+            "cluster": "localnet",
+            "transaction_digest": hashlib.sha256(signed_raw).hexdigest(),
+            "simulation_slot": simulation_deltas["simulation_slot"],
+            "input_amount_raw": simulation_deltas["input_amount_raw"],
+            "output_amount_raw": simulation_deltas["output_amount_raw"],
+            "expected_input_raw": expected_input_raw,
+            "minimum_output_raw": minimum_output_raw,
+            "network_fee_lamports": simulation_fee,
+            "pre_state_digest": _account_state_digest(before_values, addresses),
+            "post_state_digest": _account_state_digest(simulation_values, addresses),
+            "signature_verified": True,
+            "simulation_succeeded": True,
+            "exact_account_delta_verified": True,
+            "signed_transaction_not_broadcast_by_simulator": True,
+        }
         # The age is measured from the successful preflight simulation, not
         # from transaction setup or wallet funding. The finalized account-state
         # observation is separately bound to its own slot below.
@@ -606,6 +632,7 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             "mint": mint, "quote_mint": quote_mint, "leg": leg,
             "slot": after_slot, "transaction_slot": tx_slot,
             "simulation_slot": simulation_deltas["simulation_slot"],
+            "simulation_evidence": simulation_evidence,
             "network_fee_lamports": network_fee + additional_network_fees_lamports,
             "priority_fees_lamports": 0, "rent_lamports": rent_lamports,
             "jito_tip_lamports": 0, "protocol_fees_lamports": 0,
@@ -627,6 +654,7 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             "transaction_signature":sent,
             "transaction_digest":hashlib.sha256(signed_raw).hexdigest(),
             "slot":tx_slot, "network_fee_lamports":meta.get("fee"),
+            "simulation_evidence": simulation_evidence,
             "simulation_only":False, "signed":True, "broadcast":True,
             "cluster":"localnet", "payer":self.payer_pubkey,
             "journal_execution_id":str(journal_execution_id), "journal_status":"reconciled"}
