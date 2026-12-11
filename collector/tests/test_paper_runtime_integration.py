@@ -250,6 +250,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "strategy_input_envelope": envelope,
             "route_venue": "pumpswap",
             "pool_address": pool_address,
+            "bonding_curve_address": None,
             "route_slot": route_slot,
             "route_observed_at_ms": observed_at_ms,
             "quote_input_raw": quote_input_raw,
