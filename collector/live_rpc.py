@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import os
 from dataclasses import dataclass
 from typing import Any
@@ -144,11 +145,114 @@ def _simulation_evidence(result: dict[str, Any]) -> dict[str, int]:
     return {"slot": slot, "units_consumed": units}
 
 
+def _snapshot_account_info(info: dict[str, Any] | None) -> dict[str, Any] | None:
+    if info is None:
+        return None
+    if not isinstance(info, dict):
+        raise LiveExecutionError("live_unsigned_account_snapshot_invalid")
+    owner, lamports, data = info.get("owner"), info.get("lamports"), info.get("data")
+    if (not isinstance(owner, str) or isinstance(lamports, bool)
+            or not isinstance(lamports, int) or lamports < 0
+            or not isinstance(data, list) or len(data) < 1
+            or not isinstance(data[0], str)):
+        raise LiveExecutionError("live_unsigned_account_snapshot_invalid")
+    try:
+        raw = base64.b64decode(data[0], validate=True)
+    except Exception:
+        raise LiveExecutionError("live_unsigned_account_snapshot_data_invalid") from None
+    snapshot: dict[str, Any] = {
+        "owner": owner, "lamports": lamports,
+        "data_sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    token_programs = {
+        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    }
+    if owner in token_programs and len(raw) >= 165:
+        from solders.pubkey import Pubkey
+        snapshot.update({
+            "token_mint": str(Pubkey.from_bytes(raw[0:32])),
+            "token_owner": str(Pubkey.from_bytes(raw[32:64])),
+            "token_amount_raw": int.from_bytes(raw[64:72], "little"),
+        })
+    return snapshot
+
+
+async def _fetch_account_snapshot_pair(
+    session: aiohttp.ClientSession, rpc_a: RpcEndpoint, rpc_b: RpcEndpoint,
+    addresses: list[str],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    result_a, result_b = await asyncio.gather(
+        _rpc(session, rpc_a, "getMultipleAccounts", [
+            addresses, {"encoding": "base64", "commitment": "confirmed"},
+        ]),
+        _rpc(session, rpc_b, "getMultipleAccounts", [
+            addresses, {"encoding": "base64", "commitment": "confirmed"},
+        ]),
+    )
+    slot_a = (result_a.get("context") or {}).get("slot") if isinstance(result_a, dict) else None
+    slot_b = (result_b.get("context") or {}).get("slot") if isinstance(result_b, dict) else None
+    values_a = result_a.get("value") if isinstance(result_a, dict) else None
+    values_b = result_b.get("value") if isinstance(result_b, dict) else None
+    if (isinstance(slot_a, bool) or not isinstance(slot_a, int) or slot_a <= 0
+            or isinstance(slot_b, bool) or not isinstance(slot_b, int) or slot_b <= 0
+            or abs(slot_a - slot_b) > 2
+            or not isinstance(values_a, list) or not isinstance(values_b, list)
+            or len(values_a) != len(addresses) or len(values_b) != len(addresses)):
+        raise LiveExecutionError("live_unsigned_pre_state_quorum_invalid")
+    snapshots_a = [_snapshot_account_info(value) for value in values_a]
+    snapshots_b = [_snapshot_account_info(value) for value in values_b]
+    if snapshots_a != snapshots_b:
+        raise LiveExecutionError("live_unsigned_pre_state_provider_disagreement")
+    return (
+        {"slot": slot_a, "accounts": snapshots_a},
+        {"slot": slot_b, "accounts": snapshots_b},
+    )
+
+
+def _account_state_deltas(
+    addresses: list[str], pre_accounts: list[dict[str, Any] | None],
+    post_accounts: list[dict[str, Any] | None],
+) -> list[dict[str, Any]]:
+    deltas = []
+    for address, pre, post in zip(addresses, pre_accounts, post_accounts):
+        pre_lamports = pre["lamports"] if pre else 0
+        post_lamports = post["lamports"] if post else 0
+        item: dict[str, Any] = {
+            "address": address,
+            "pre_lamports": pre_lamports,
+            "post_lamports": post_lamports,
+            "lamports_delta": post_lamports - pre_lamports,
+        }
+        token_pre = pre if pre and "token_amount_raw" in pre else None
+        token_post = post if post and "token_amount_raw" in post else None
+        if token_pre or token_post:
+            if token_pre and token_post and (
+                token_pre["token_mint"] != token_post["token_mint"]
+                or token_pre["token_owner"] != token_post["token_owner"]
+            ):
+                raise LiveExecutionError("live_unsigned_token_account_identity_changed")
+            token_state = token_post or token_pre
+            item.update({
+                "token_mint": token_state["token_mint"],
+                "token_owner": token_state["token_owner"],
+                "pre_token_amount_raw": token_pre["token_amount_raw"] if token_pre else 0,
+                "post_token_amount_raw": token_post["token_amount_raw"] if token_post else 0,
+                "token_amount_delta_raw": (
+                    (token_post["token_amount_raw"] if token_post else 0)
+                    - (token_pre["token_amount_raw"] if token_pre else 0)
+                ),
+            })
+        deltas.append(item)
+    return deltas
+
+
 async def simulate_unsigned_on_two_rpcs(
     session: aiohttp.ClientSession,
     rpc_a: RpcEndpoint,
     rpc_b: RpcEndpoint,
     unsigned_transaction_b64: str,
+    account_addresses: list[str] | None = None,
 ) -> dict[str, Any]:
     """Dual-simulate an unsigned message before requesting any wallet signature.
 
@@ -169,11 +273,28 @@ async def simulate_unsigned_on_two_rpcs(
         transaction_sha256 = hashlib.sha256(raw).hexdigest()
     except Exception:
         raise LiveExecutionError("live_unsigned_transaction_invalid_or_signed") from None
+    snapshots_before: dict[str, Any] | None = None
+    if account_addresses is not None:
+        if (not isinstance(account_addresses, list) or not 1 <= len(account_addresses) <= 64
+                or len(set(account_addresses)) != len(account_addresses)):
+            raise LiveExecutionError("live_unsigned_account_address_list_invalid")
+        try:
+            from solders.pubkey import Pubkey
+            for address in account_addresses:
+                Pubkey.from_string(address)
+        except Exception:
+            raise LiveExecutionError("live_unsigned_account_address_invalid") from None
+        before_a, before_b = await _fetch_account_snapshot_pair(
+            session, rpc_a, rpc_b, account_addresses,
+        )
+        snapshots_before = {"rpc_a": before_a, "rpc_b": before_b}
     options = {
         "encoding": "base64", "commitment": "confirmed",
         "sigVerify": False, "replaceRecentBlockhash": False,
         "innerInstructions": False,
     }
+    if account_addresses is not None:
+        options["accounts"] = {"encoding": "base64", "addresses": account_addresses}
     sim_a, sim_b = await asyncio.gather(
         _rpc(session, rpc_a, "simulateTransaction", [unsigned_transaction_b64, options]),
         _rpc(session, rpc_b, "simulateTransaction", [unsigned_transaction_b64, options]),
@@ -182,12 +303,46 @@ async def simulate_unsigned_on_two_rpcs(
     evidence_b = _simulation_evidence(sim_b)
     if abs(evidence_a["slot"] - evidence_b["slot"]) > 2:
         raise LiveExecutionError("live_unsigned_simulation_slot_disagreement")
+    account_snapshots = None
+    if account_addresses is not None:
+        value_a = (sim_a.get("value") or {}).get("accounts") if isinstance(sim_a, dict) else None
+        value_b = (sim_b.get("value") or {}).get("accounts") if isinstance(sim_b, dict) else None
+        if (not isinstance(value_a, list) or not isinstance(value_b, list)
+                or len(value_a) != len(account_addresses) or len(value_b) != len(account_addresses)):
+            raise LiveExecutionError("live_unsigned_post_state_missing")
+        post_a = [_snapshot_account_info(value) for value in value_a]
+        post_b = [_snapshot_account_info(value) for value in value_b]
+        if post_a != post_b:
+            raise LiveExecutionError("live_unsigned_post_state_provider_disagreement")
+        if snapshots_before is None:
+            raise LiveExecutionError("live_unsigned_pre_state_missing")
+        before_accounts = snapshots_before["rpc_a"]["accounts"]
+        deltas = _account_state_deltas(account_addresses, before_accounts, post_a)
+        state_blob = json.dumps({
+            "addresses": account_addresses,
+            "pre": before_accounts,
+            "post": post_a,
+        }, sort_keys=True, separators=(",", ":")).encode()
+        account_snapshots = {
+            "pre_state_slot_a": snapshots_before["rpc_a"]["slot"],
+            "pre_state_slot_b": snapshots_before["rpc_b"]["slot"],
+            "post_state_slot_a": evidence_a["slot"],
+            "post_state_slot_b": evidence_b["slot"],
+            "accounts": [
+                {"address": address, "pre": pre, "post": post}
+                for address, pre, post in zip(account_addresses, before_accounts, post_a)
+            ],
+            "deltas": deltas,
+            "state_digest_sha256": hashlib.sha256(state_blob).hexdigest(),
+            "provider_state_agreement": True,
+        }
     return {
         "passed": True, "signature_verified": False,
         "message_sha256": message_sha256,
         "transaction_sha256": transaction_sha256,
         "rpc_a": evidence_a, "rpc_b": evidence_b,
         "slot_delta": abs(evidence_a["slot"] - evidence_b["slot"]),
+        "account_snapshots": account_snapshots,
         "execution_ready": False,
     }
 
