@@ -6,7 +6,7 @@ use pumppilot_engine::paper_execution::{
     ENTRY_FREEZE_STALE,
 };
 use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
-use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, decode_collector_strategy_input_json, CollectorAdapterError};
+use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, adapt_collector_strategy_input_with_max_age, decode_collector_strategy_input_json, CollectorAdapterError, MAX_LOCALNET_INTENT_ENVELOPE_AGE_MS};
 use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
 use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, assess_jupiter_round_trip_quote, assess_jupiter_round_trip_quote_model, assess_pumpswap_round_trip_quote_model, jupiter_round_trip_cost_fraction, paper_exit_quote_model_eligible, paper_round_trip_cost_admits_entry, paper_round_trip_cost_is_admissible, PumpswapRoundTripQuote, MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS};
 use pumppilot_engine::indicator_intelligence::{analyze as analyze_indicators, IndicatorAlignment};
@@ -611,7 +611,9 @@ fn process_local_validator_roundtrips(
                 continue;
             }
         };
-        let build = match adapt_collector_strategy_input(envelope, &pair.mint, now_ms()) {
+        let build = match adapt_collector_strategy_input_with_max_age(
+            envelope, &pair.mint, now_ms(), MAX_LOCALNET_INTENT_ENVELOPE_AGE_MS,
+        ) {
             Ok(value) if value.missing_evidence.is_empty() => value,
             Ok(value) => {
                 eprintln!("paper_runtime_local_roundtrip_missing_strategy_evidence mint={} missing={:?}",
