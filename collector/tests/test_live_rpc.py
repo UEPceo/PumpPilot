@@ -205,7 +205,7 @@ class LiveUnsignedSimulationTests(unittest.IsolatedAsyncioTestCase):
                     "index": 0,
                     "instructions": [{
                         "programIdIndex": 1,
-                        "accounts": "2",
+                        "accounts": "3",
                         "data": "AQID",
                     }],
                 }],
@@ -215,7 +215,7 @@ class LiveUnsignedSimulationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(evidence), 1)
         self.assertEqual(evidence[0]["program_id"], program)
         self.assertEqual(evidence[0]["account_addresses"], [pool])
-        self.assertEqual(evidence[0]["account_indexes"], [1])
+        self.assertEqual(evidence[0]["account_indexes"], [2])
 
     def test_rejects_cpi_account_indexes_outside_transaction_keyspace(self):
         keys = [str(Pubkey.new_unique())]
