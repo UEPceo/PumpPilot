@@ -543,6 +543,13 @@ def validate_jupiter_route_pool_owner_evidence(
         if address in snapshots_by_address:
             raise LiveOrderPreflightError("jupiter_route_pool_account_snapshot_duplicate")
         snapshots_by_address[address] = item
+    state_blob = json.dumps({
+        "addresses": [item["address"] for item in snapshots],
+        "pre": [item.get("pre") for item in snapshots],
+        "post": [item.get("post") for item in snapshots],
+    }, sort_keys=True, separators=(",", ":")).encode()
+    if hashlib.sha256(state_blob).hexdigest() != digest:
+        raise LiveOrderPreflightError("jupiter_route_pool_snapshot_state_digest_mismatch")
     allowed_owners = set(allowed_amm_program_ids) if isinstance(allowed_amm_program_ids, list) else set()
     if not allowed_owners:
         raise LiveOrderPreflightError("jupiter_amm_owner_allowlist_missing")
