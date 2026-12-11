@@ -94,7 +94,11 @@ async def _require_fresh_localnet_intent(
         raise RuntimeError("localnet_intent_route_or_observation_stale")
     if row["route_venue"] != "pumpswap" or row["pool_address"] != expected_pool:
         raise RuntimeError("localnet_intent_route_identity_mismatch")
-    if row["route_fingerprint_sha256"].strip() != expected_route_fingerprint:
+    computed_route_fingerprint = hashlib.sha256(
+        f"{mint}|pumpswap|{row['pool_address']}|{row['route_slot']}|{row['route_observed_at_ms']}|{row['quote_input_raw']}".encode()
+    ).hexdigest()
+    if (row["route_fingerprint_sha256"].strip() != expected_route_fingerprint
+            or computed_route_fingerprint != expected_route_fingerprint):
         raise RuntimeError("localnet_intent_route_fingerprint_mismatch")
     envelope_text = row["strategy_input_envelope"]
     if hashlib.sha256(envelope_text.encode("utf-8")).hexdigest() != row["strategy_input_digest"].strip():
