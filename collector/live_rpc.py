@@ -276,6 +276,7 @@ async def simulate_unsigned_on_two_rpcs(
     snapshots_before: dict[str, Any] | None = None
     if account_addresses is not None:
         if (not isinstance(account_addresses, list) or not 1 <= len(account_addresses) <= 64
+                or any(not isinstance(address, str) for address in account_addresses)
                 or len(set(account_addresses)) != len(account_addresses)):
             raise LiveExecutionError("live_unsigned_account_address_list_invalid")
         try:
