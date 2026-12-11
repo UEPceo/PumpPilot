@@ -23,7 +23,7 @@ La intención representa: «la estrategia ha aprobado evaluar este candidato y e
 
 ### 2.1 Persistencia
 
-Usar la siguiente migración libre indicada por el roadmap: `collector/migrations/072_paper_localnet_candidate_intents.sql`.
+Usar la migración `collector/migrations/072_paper_localnet_candidate_intents.sql`. La primera versión solo admite PumpSwap con mint SPL clásico; Token-2022 permanece bloqueado hasta cablear el manejo exacto de transfer fees en el runner.
 
 Tabla propuesta: `paper_localnet_candidate_intents`.
 
@@ -32,7 +32,7 @@ Campos mínimos:
 - `account_id`, `mint`, `observation_id` y `idempotency_key` únicos por observación/candidato.
 - `strategy_action` restringida a `EnterPaper` o `EnterPaperResearch`; nunca `Watch` o `Reject`.
 - `strategy_input_digest` SHA-256 del envelope exacto que se usó para la evaluación.
-- `route_venue` restringida a `pump` o `pumpswap`; `pool_or_curve`, `route_slot`, `route_observed_at`, `quote_input_raw` y digest de identidad de ruta.
+- `route_venue` restringida a `pumpswap` en esta primera implementación; `pool_address`, `route_slot`, `route_observed_at_ms`, `quote_input_raw`, `buy_token_amount_raw`, mínimos BUY/SELL y digest de identidad de ruta.
 - `status`: `queued`, `claimed`, `completed`, `failed` o `expired`.
 - timestamps de creación, claim y finalización; contador de intentos limitado a uno; resultado y clase de error saneada.
 
@@ -60,7 +60,7 @@ El worker debe reclamar intenciones, no decisiones/fills:
 - Revalidar cuenta activa, antigüedad ≤120 s, que la observación siga siendo la última para el mint, acción permitida, digest y ruta idénticos.
 - Pasar `intent_id`, `observation_id`, venue y pool/curve esperado al runner.
 - El runner vuelve a comprobar la intención y el estado on-chain del pool/curve antes de clonar cuentas o consumir cómputo.
-- El runner debe rechazar cualquier pool distinto al ligado en la intención. No basta con seleccionar «el pool más líquido» si no coincide con la ruta evaluada.
+- El runner debe rechazar cualquier pool distinto al ligado en la intención y usar el mismo `quote_input_raw`, `buy_base_gross_raw`, `base_received_raw` y `sell_quote_net_raw` de la quote evaluada. La API y el runner exigen quorum de slots dual-RPC y mint SPL clásico. No basta con seleccionar «el pool más líquido» si no coincide con la ruta evaluada.
 - Toda firma y broadcast del runner permanecen confinados al `solana-test-validator` de loopback.
 
 Los fallos ambiguos después de un posible broadcast localnet son terminales y requieren reconciliación del journal; nunca se reintenta automáticamente una operación potencialmente enviada.
@@ -78,7 +78,7 @@ El runner adjunta el envelope original y su digest a ambos legs. El importador v
 - envelope/digest y gate adaptativo vigente;
 - idempotencia y reconciliación del ledger.
 
-Solo después de esa validación se persisten los fills PAPER, posición cerrada, outcome y score. El importador existente no se duplica.
+Solo después de esa validación se persisten los fills PAPER, posición cerrada, outcome y score. El importador existente no se duplica. Para esta ruta localnet se permite que el envelope inmutable tenga hasta 120 s al importarse (el fetch para decisión sigue limitado a 10 s); cada componente conserva su propia validación de frescura ≤120 s.
 
 ## 3. Semántica de rutas y seguridad
 
