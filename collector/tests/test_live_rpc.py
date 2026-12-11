@@ -144,6 +144,57 @@ class LiveUnsignedSimulationTests(unittest.IsolatedAsyncioTestCase):
             await simulate_unsigned_on_two_rpcs(session, RPC_A, RPC_B, unsigned)
 
 
+    async def test_unsigned_simulation_captures_exact_pre_post_token_and_lamport_deltas(self):
+        unsigned, _signed, _wallet = LiveSignedTransactionTests()._signed_pair()
+        wallet = str(Pubkey.new_unique())
+        mint = str(Pubkey.new_unique())
+        token_account = str(Pubkey.new_unique())
+        pre = [
+            _account_info("11111111111111111111111111111111", 10_000_000_000, b""),
+            _token_account_info(mint, wallet, 100, 2_039_280),
+        ]
+        post = [
+            _account_info("11111111111111111111111111111111", 9_999_995_000, b""),
+            _token_account_info(mint, wallet, 150, 2_039_280),
+        ]
+        session = _FakeSnapshotRpcSession(pre, post)
+        result = await simulate_unsigned_on_two_rpcs(
+            session, RPC_A, RPC_B, unsigned,
+            account_addresses=[wallet, token_account],
+        )
+        snapshots = result["account_snapshots"]
+        self.assertTrue(snapshots["provider_state_agreement"])
+        self.assertFalse(snapshots["exact_delta_ready"])
+        self.assertEqual(snapshots["delta_scope"], "observed_pre_snapshot_to_simulated_post_snapshot")
+        self.assertEqual(snapshots["deltas"][0]["lamports_delta"], -5000)
+        self.assertEqual(snapshots["deltas"][1]["token_amount_delta_raw"], 50)
+        self.assertEqual(len(snapshots["state_digest_sha256"]), 64)
+
+    async def test_unsigned_simulation_rejects_pre_or_post_account_state_disagreement(self):
+        unsigned, _signed, _wallet = LiveSignedTransactionTests()._signed_pair()
+        wallet = str(Pubkey.new_unique())
+        mint = str(Pubkey.new_unique())
+        token_account = str(Pubkey.new_unique())
+        pre = [
+            _account_info("11111111111111111111111111111111", 10_000, b""),
+            _token_account_info(mint, wallet, 100, 2_039_280),
+        ]
+        post = [
+            _account_info("11111111111111111111111111111111", 9_000, b""),
+            _token_account_info(mint, wallet, 150, 2_039_280),
+        ]
+        with self.assertRaisesRegex(LiveExecutionError, "pre_state_provider_disagreement"):
+            await simulate_unsigned_on_two_rpcs(
+                _FakeSnapshotRpcSession(pre, post, disagree_pre=True),
+                RPC_A, RPC_B, unsigned, account_addresses=[wallet, token_account],
+            )
+        with self.assertRaisesRegex(LiveExecutionError, "post_state_provider_disagreement"):
+            await simulate_unsigned_on_two_rpcs(
+                _FakeSnapshotRpcSession(pre, post, disagree_post=True),
+                RPC_A, RPC_B, unsigned, account_addresses=[wallet, token_account],
+            )
+
+
 class LiveReconciliationTests(unittest.TestCase):
     def test_reconciles_buy_using_native_debit_when_wsol_ata_is_closed(self):
         tx = _tx({
@@ -304,6 +355,61 @@ def _signed_memo_pair():
         str(keypair.pubkey()),
         str(signed.signatures[0]),
     )
+
+
+def _account_info(owner: str, lamports: int, data: bytes) -> dict:
+    return {
+        "owner": owner, "lamports": lamports,
+        "data": [base64.b64encode(data).decode("ascii"), "base64"],
+    }
+
+
+def _token_account_info(mint: str, owner: str, amount: int, lamports: int) -> dict:
+    raw = bytearray(165)
+    raw[0:32] = bytes(Pubkey.from_string(mint))
+    raw[32:64] = bytes(Pubkey.from_string(owner))
+    raw[64:72] = amount.to_bytes(8, "little")
+    return _account_info("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", lamports, bytes(raw))
+
+
+class _FakeSnapshotRpcSession:
+    def __init__(self, pre_accounts, post_accounts, *, disagree_pre=False, disagree_post=False):
+        self.pre_accounts = pre_accounts
+        self.post_accounts = post_accounts
+        self.disagree_pre = disagree_pre
+        self.disagree_post = disagree_post
+
+    def post(self, url, json=None, headers=None):
+        method = (json or {}).get("method")
+        params = (json or {}).get("params") or []
+        is_b = url.endswith("b.example")
+        if method == "getGenesisHash":
+            result = MAINNET_GENESIS_HASH
+        elif method == "getMultipleAccounts":
+            values = list(self.pre_accounts)
+            if is_b and self.disagree_pre:
+                values[1] = _token_account_info(
+                    str(Pubkey.from_bytes(base64.b64decode(values[1]["data"][0])[0:32])),
+                    str(Pubkey.from_bytes(base64.b64decode(values[1]["data"][0])[32:64])),
+                    101, values[1]["lamports"],
+                )
+            result = {"context": {"slot": 100 if not is_b else 101}, "value": values}
+        elif method == "simulateTransaction":
+            values = list(self.post_accounts)
+            if is_b and self.disagree_post:
+                values[1] = _token_account_info(
+                    str(Pubkey.from_bytes(base64.b64decode(values[1]["data"][0])[0:32])),
+                    str(Pubkey.from_bytes(base64.b64decode(values[1]["data"][0])[32:64])),
+                    151, values[1]["lamports"],
+                )
+            slot = 101 if not is_b else 102
+            result = {
+                "context": {"slot": slot},
+                "value": {"err": None, "unitsConsumed": 1200, "accounts": values},
+            }
+        else:
+            raise AssertionError(f"unexpected method {method}")
+        return _FakeRpcResponse({"jsonrpc": "2.0", "id": 1, "result": result})
 
 
 class LiveBroadcastTests(unittest.IsolatedAsyncioTestCase):
