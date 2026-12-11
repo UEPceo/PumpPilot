@@ -189,6 +189,9 @@ async def build_unsigned_live_jupiter_plan(
         "signed": False, "simulated": False, "broadcast": False,
         "execution_ready": False, "paper_fill_created": False,
         "unsigned_transaction_base64": order["transaction"],
+        "transaction_sha256": hashlib.sha256(
+            base64.b64decode(order["transaction"], validate=True)
+        ).hexdigest(),
         "wallet": wallet, "mint": mint, "quote_mint": SOL_MINT,
         "curve_or_pool": JUPITER_AGGREGATOR_PROGRAM_ID, "venue": "jupiter", "leg": leg,
         "input_mint": input_mint, "output_mint": output_mint,
@@ -249,6 +252,9 @@ def build_unsigned_live_pump_plan(*, request: dict[str, Any], accounts: dict[str
         "signed": False, "simulated": False, "broadcast": False,
         "execution_ready": False, "paper_fill_created": False,
         "unsigned_transaction_base64": unsigned_b64,
+        "transaction_sha256": hashlib.sha256(
+            base64.b64decode(unsigned_b64, validate=True)
+        ).hexdigest(),
         "wallet": wallet, "mint": mint, "quote_mint": quote_mint,
         "curve_or_pool": curve_or_pool, "venue": venue, "leg": leg,
         "amount_raw": str(amount_raw), "limit_amount_raw": str(limit_amount_raw),
@@ -576,6 +582,12 @@ def _validate_unsigned_live_plan(plan: dict[str, Any], request: dict[str, Any]) 
         raise LiveExecutionError("live_plan_request_mismatch")
     if request.get("cluster") != "mainnet-beta":
         raise LiveExecutionError("live_plan_cluster_must_be_mainnet")
+    expected_transaction_sha256 = plan.get("transaction_sha256")
+    if expected_transaction_sha256 is not None:
+        if (not isinstance(expected_transaction_sha256, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", expected_transaction_sha256)
+                or _sha(plan["unsigned_transaction_base64"]) != expected_transaction_sha256):
+            raise LiveExecutionError("live_unsigned_transaction_hash_mismatch")
     if plan["quote_mint"] != SOL_MINT:
         raise LiveExecutionError("live_quote_mint_not_supported_yet")
     venue, leg = plan["venue"], plan["leg"]
@@ -771,6 +783,7 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
             {"rpc_a": unsigned_simulation["rpc_a"],
              "rpc_b": unsigned_simulation["rpc_b"],
              "message_sha256": unsigned_simulation["message_sha256"],
+             "transaction_sha256": unsigned_simulation["transaction_sha256"],
              "signature_verified": False, "execution_ready": False,
              "account_quorum": account_quorum},
         )
