@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 import sys
 from uuid import UUID
 
@@ -140,11 +141,17 @@ async def _run_intent(pool: asyncpg.Pool, intent: asyncpg.Record) -> None:
     try:
         process = await asyncio.create_subprocess_exec(
             *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
         )
         try:
             stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=420)
         except asyncio.TimeoutError:
-            process.kill()
+            # The runner owns a solana-test-validator child. Kill the whole
+            # isolated process group so a timed-out runner cannot orphan it.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             await process.communicate()
             await _finish(
                 pool, intent["intent_id"], succeeded=False,
