@@ -604,6 +604,8 @@ async def _run(args) -> dict:
                 raise RuntimeError("--intent-id_must_be_a_UUID") from None
             if args.decision_id or args.manifest or not args.auto_manifest:
                 raise RuntimeError("intent_execution_requires_auto_manifest_and_no_decision_id_or_manual_manifest")
+            if args.venue != "pumpswap":
+                raise RuntimeError("pump_curve_intents_not_yet_supported_by_candidate_queue")
             if not args.mint or not args.expected_pool or not args.route_fingerprint:
                 raise RuntimeError("intent_execution_requires_mint_expected_pool_and_route_fingerprint")
             intent = await _require_fresh_localnet_intent(
@@ -628,7 +630,10 @@ async def _run(args) -> dict:
         elif args.auto_manifest:
             if args.mint is None:
                 raise RuntimeError("--mint_required_with_--auto-manifest_for_decision-bound_execution")
-            manifest_path, selected_pool = await _auto_pumpswap_manifest(pool, args.mint)
+            if args.venue == "pump":
+                manifest_path, selected_pool = await _auto_pump_manifest(args.mint)
+            else:
+                manifest_path, selected_pool = await _auto_pumpswap_manifest(pool, args.mint)
             temporary_manifest = True
             print(json.dumps({"event": "p0_auto_manifest_selected", **selected_pool}, sort_keys=True))
         else:
@@ -757,7 +762,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run one isolated Pump/PumpSwap localnet P0 round trip.")
     parser.add_argument("--manifest", default=None, help="Pinned static pool/curve manifest JSON")
     parser.add_argument("--auto-manifest", action="store_true",
-                        help="Select the freshest eligible PumpSwap SOL pool for the exact mint and verify on-chain owners")
+                        help="Build an on-chain-verified Pump or PumpSwap SOL manifest for the exact mint")
+    parser.add_argument("--venue", choices=("pump", "pumpswap"), default="pumpswap",
+                        help="Venue for standalone --auto-manifest runs; intent queue currently remains PumpSwap-only")
     parser.add_argument("--mint", default=None,
                         help="Exact token mint required with --auto-manifest; no liquidity-based substitution")
     parser.add_argument("--decision-id", default=None,
