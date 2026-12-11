@@ -2279,8 +2279,11 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                 route_buy_amount = int(route_quote.get("buy_base_gross_raw") or 0)
                 route_min_buy = int(route_quote.get("base_received_raw") or 0)
                 route_min_sell = int(route_quote.get("sell_quote_net_raw") or 0)
+                route_buy_transfer_fee = int(route_quote.get("buy_transfer_fee_raw") or 0)
+                route_sell_transfer_fee = int(route_quote.get("sell_transfer_fee_raw") or 0)
             except (TypeError, ValueError, AttributeError):
                 route_buy_amount = route_min_buy = route_min_sell = 0
+                route_buy_transfer_fee = route_sell_transfer_fee = -1
             if (not isinstance(route, dict) or route.get("source") != "pumpfun_pumpswap_dual_rpc"
                     or route.get("pool_address") != pool_address
                     or route.get("slot") != route_slot
@@ -2290,8 +2293,8 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                     or route_min_buy != minimum_buy_token_raw
                     or route_min_sell != minimum_sell_quote_raw
                     or route_min_buy != route_buy_amount
-                    or int(route_quote.get("buy_transfer_fee_raw") or 0) != 0
-                    or int(route_quote.get("sell_transfer_fee_raw") or 0) != 0):
+                    or route_buy_transfer_fee != 0
+                    or route_sell_transfer_fee != 0):
                 raise web.HTTPConflict(text="pumpswap_route_does_not_match_strategy_observation")
             existing = await conn.fetchrow(
                 """SELECT intent_id,idempotency_key,mint,observation_id,strategy_input_digest,
