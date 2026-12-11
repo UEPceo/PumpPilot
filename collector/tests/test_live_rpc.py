@@ -23,6 +23,7 @@ from collector.live_rpc import (
     resolve_mainnet_rpc_endpoints,
     simulate_signed_on_two_rpcs,
     simulate_unsigned_on_two_rpcs,
+    _inner_instruction_evidence,
     verify_signed_transaction_pair,
 )
 
@@ -194,6 +195,87 @@ class LiveUnsignedSimulationTests(unittest.IsolatedAsyncioTestCase):
                 RPC_A, RPC_B, unsigned, account_addresses=[wallet, token_account],
             )
 
+    def test_decodes_cpi_program_and_account_indexes_from_simulation(self):
+        program = str(Pubkey.new_unique())
+        pool = str(Pubkey.new_unique())
+        keys = [str(Pubkey.new_unique()), program, pool]
+        result = {
+            "value": {
+                "innerInstructions": [{
+                    "index": 0,
+                    "instructions": [{
+                        "programIdIndex": 1,
+                        "accounts": "3",
+                        "data": "AQID",
+                    }],
+                }],
+            },
+        }
+        evidence = _inner_instruction_evidence(result, keys, outer_instruction_count=1)
+        self.assertEqual(len(evidence), 1)
+        self.assertEqual(evidence[0]["program_id"], program)
+        self.assertEqual(evidence[0]["account_addresses"], [pool])
+        self.assertEqual(evidence[0]["account_indexes"], [2])
+
+    def test_rejects_cpi_account_indexes_outside_transaction_keyspace(self):
+        keys = [str(Pubkey.new_unique())]
+        result = {
+            "value": {
+                "innerInstructions": [{
+                    "index": 0,
+                    "instructions": [{
+                        "programIdIndex": 0,
+                        "accounts": "2",
+                        "data": "",
+                    }],
+                }],
+            },
+        }
+        with self.assertRaisesRegex(
+            LiveExecutionError, "live_unsigned_inner_instruction_account_index_invalid"
+        ):
+            _inner_instruction_evidence(result, keys, outer_instruction_count=1)
+
+    def test_missing_cpi_metadata_is_not_fabricated(self):
+        self.assertEqual(_inner_instruction_evidence({"value": {}}, [str(Pubkey.new_unique())], outer_instruction_count=1), [])
+
+    async def test_unsigned_simulation_requires_matching_dual_rpc_cpi_evidence(self):
+        unsigned, _signed, _wallet = LiveSignedTransactionTests()._signed_pair()
+        tx = VersionedTransaction.from_bytes(base64.b64decode(unsigned, validate=True))
+        keys = [str(key) for key in tx.message.account_keys]
+        inner = [{
+            "index": 0,
+            "instructions": [{
+                "programIdIndex": 1,
+                "accounts": "1",
+                "data": "AQID",
+            }],
+        }]
+        session = _FakeRpcSession(signature="unused", inner_instructions=inner)
+        result = await simulate_unsigned_on_two_rpcs(
+            session, RPC_A, RPC_B, unsigned, transaction_account_keys=keys,
+        )
+        self.assertEqual(result["inner_instruction_evidence"][0]["program_id"], keys[1])
+        self.assertEqual(result["inner_instruction_evidence"][0]["account_addresses"], [keys[0]])
+
+        disagree = _FakeRpcSession(
+            signature="unused", inner_instructions=inner,
+            inner_instructions_b=[{
+                "index": 0,
+                "instructions": [{
+                    "programIdIndex": 1,
+                    "accounts": "",
+                    "data": "AQID",
+                }],
+            }],
+        )
+        with self.assertRaisesRegex(
+            LiveExecutionError, "live_unsigned_inner_instruction_provider_disagreement"
+        ):
+            await simulate_unsigned_on_two_rpcs(
+                disagree, RPC_A, RPC_B, unsigned, transaction_account_keys=keys,
+            )
+
 
 class LiveReconciliationTests(unittest.TestCase):
     def test_reconciles_buy_using_native_debit_when_wsol_ata_is_closed(self):
@@ -307,12 +389,15 @@ class _FakeRpcSession:
     """Deterministic Mainnet RPC pair. Genesis is mainnet; signatures finalize once sent."""
 
     def __init__(self, *, signature, fail_send=False, genesis=MAINNET_GENESIS_HASH,
-                 slot_a=100, slot_b=100):
+                 slot_a=100, slot_b=100, inner_instructions=None,
+                 inner_instructions_b=None):
         self.signature = signature
         self.fail_send = fail_send
         self.genesis = genesis
         self.slot_a = slot_a
         self.slot_b = slot_b
+        self.inner_instructions = inner_instructions
+        self.inner_instructions_b = inner_instructions_b
         self.sent = False
 
     def post(self, url, json=None, headers=None):
@@ -321,9 +406,16 @@ class _FakeRpcSession:
         if method == "getGenesisHash":
             result = self.genesis
         elif method == "simulateTransaction":
-            slot = self.slot_a if url.endswith("a.example") else self.slot_b
-            result = {"context": {"slot": slot},
-                      "value": {"err": None, "unitsConsumed": 1000}}
+            is_b = url.endswith("b.example")
+            slot = self.slot_b if is_b else self.slot_a
+            inner = (
+                self.inner_instructions_b if is_b and self.inner_instructions_b is not None
+                else self.inner_instructions
+            )
+            value = {"err": None, "unitsConsumed": 1000}
+            if inner is not None:
+                value["innerInstructions"] = inner
+            result = {"context": {"slot": slot}, "value": value}
         elif method == "isBlockhashValid":
             result = {"value": True}
         elif method == "getSignatureStatuses":

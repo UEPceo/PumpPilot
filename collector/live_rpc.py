@@ -249,12 +249,84 @@ def _account_state_deltas(
     return deltas
 
 
+_B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def _decode_base58_account_indexes(value: str) -> list[int]:
+    if not isinstance(value, str):
+        raise LiveExecutionError("live_unsigned_inner_instruction_accounts_invalid")
+    number = 0
+    for char in value:
+        try:
+            digit = _B58_ALPHABET.index(char)
+        except ValueError:
+            raise LiveExecutionError("live_unsigned_inner_instruction_accounts_invalid") from None
+        number = number * 58 + digit
+    decoded = number.to_bytes((number.bit_length() + 7) // 8, "big") if number else b""
+    leading_zeroes = len(value) - len(value.lstrip("1"))
+    raw = (b"\x00" * leading_zeroes) + decoded
+    return list(raw)
+
+
+def _inner_instruction_evidence(
+    simulation_result: dict[str, Any], account_keys: list[str],
+    outer_instruction_count: int,
+) -> list[dict[str, Any]]:
+    value = simulation_result.get("value") if isinstance(simulation_result, dict) else None
+    groups = value.get("innerInstructions") if isinstance(value, dict) else None
+    if groups is None:
+        return []
+    if not isinstance(groups, list):
+        raise LiveExecutionError("live_unsigned_inner_instructions_invalid")
+    evidence = []
+    for group in groups:
+        if not isinstance(group, dict):
+            raise LiveExecutionError("live_unsigned_inner_instruction_group_invalid")
+        outer_index = group.get("index")
+        instructions = group.get("instructions")
+        if (isinstance(outer_index, bool) or not isinstance(outer_index, int)
+                or outer_index < 0 or outer_index >= outer_instruction_count
+                or not isinstance(instructions, list)):
+            raise LiveExecutionError("live_unsigned_inner_instruction_group_invalid")
+        for instruction in instructions:
+            if not isinstance(instruction, dict):
+                raise LiveExecutionError("live_unsigned_inner_instruction_invalid")
+            program_index = instruction.get("programIdIndex")
+            if isinstance(program_index, bool) or not isinstance(program_index, int):
+                raise LiveExecutionError("live_unsigned_inner_instruction_program_index_invalid")
+            if program_index < 0 or program_index >= len(account_keys):
+                raise LiveExecutionError("live_unsigned_inner_instruction_program_index_invalid")
+            raw_accounts = instruction.get("accounts")
+            if isinstance(raw_accounts, str):
+                account_indexes = _decode_base58_account_indexes(raw_accounts)
+            elif isinstance(raw_accounts, list) and all(
+                isinstance(index, int) and not isinstance(index, bool) for index in raw_accounts
+            ):
+                account_indexes = raw_accounts
+            else:
+                raise LiveExecutionError("live_unsigned_inner_instruction_accounts_invalid")
+            if any(index < 0 or index >= len(account_keys) for index in account_indexes):
+                raise LiveExecutionError("live_unsigned_inner_instruction_account_index_invalid")
+            data = instruction.get("data", "")
+            if not isinstance(data, str):
+                raise LiveExecutionError("live_unsigned_inner_instruction_data_invalid")
+            evidence.append({
+                "outer_instruction_index": outer_index,
+                "program_id": account_keys[program_index],
+                "account_addresses": [account_keys[index] for index in account_indexes],
+                "account_indexes": account_indexes,
+                "data_sha256": hashlib.sha256(data.encode()).hexdigest(),
+            })
+    return evidence
+
+
 async def simulate_unsigned_on_two_rpcs(
     session: aiohttp.ClientSession,
     rpc_a: RpcEndpoint,
     rpc_b: RpcEndpoint,
     unsigned_transaction_b64: str,
     account_addresses: list[str] | None = None,
+    transaction_account_keys: list[str] | None = None,
 ) -> dict[str, Any]:
     """Dual-simulate an unsigned message before requesting any wallet signature.
 
@@ -291,10 +363,24 @@ async def simulate_unsigned_on_two_rpcs(
             session, rpc_a, rpc_b, account_addresses,
         )
         snapshots_before = {"rpc_a": before_a, "rpc_b": before_b}
+    if transaction_account_keys is not None:
+        if (not isinstance(transaction_account_keys, list) or not transaction_account_keys
+                or any(not isinstance(key, str) for key in transaction_account_keys)):
+            raise LiveExecutionError("live_unsigned_transaction_account_keys_invalid")
+        static_keys = [str(key) for key in tx.message.account_keys]
+        if (len(transaction_account_keys) < len(static_keys)
+                or transaction_account_keys[:len(static_keys)] != static_keys):
+            raise LiveExecutionError("live_unsigned_transaction_account_keys_mismatch")
+        try:
+            from solders.pubkey import Pubkey
+            for key in transaction_account_keys:
+                Pubkey.from_string(key)
+        except Exception:
+            raise LiveExecutionError("live_unsigned_transaction_account_keys_invalid") from None
     options = {
         "encoding": "base64", "commitment": "confirmed",
         "sigVerify": False, "replaceRecentBlockhash": False,
-        "innerInstructions": False,
+        "innerInstructions": transaction_account_keys is not None,
     }
     if account_addresses is not None:
         options["accounts"] = {"encoding": "base64", "addresses": account_addresses}
@@ -346,8 +432,21 @@ async def simulate_unsigned_on_two_rpcs(
             "state_digest_sha256": hashlib.sha256(state_blob).hexdigest(),
             "provider_state_agreement": True,
         }
+    inner_instruction_evidence = None
+    if transaction_account_keys is not None:
+        outer_instruction_count = len(list(tx.message.instructions))
+        inner_a = _inner_instruction_evidence(
+            sim_a, transaction_account_keys, outer_instruction_count,
+        )
+        inner_b = _inner_instruction_evidence(
+            sim_b, transaction_account_keys, outer_instruction_count,
+        )
+        if inner_a != inner_b:
+            raise LiveExecutionError("live_unsigned_inner_instruction_provider_disagreement")
+        inner_instruction_evidence = inner_a
     return {
         "passed": True, "signature_verified": False,
+        "inner_instruction_evidence": inner_instruction_evidence,
         "message_sha256": message_sha256,
         "transaction_sha256": transaction_sha256,
         "rpc_a": evidence_a, "rpc_b": evidence_b,

@@ -375,7 +375,7 @@ de programas exteriores invocados, porque los AMM pueden ejecutarse vía CPI.
 Es una comprobación parcial de identidad, no una validación semántica completa
 de instrucciones/cuentas.
 
-**Progreso C12.6 — PR #438 en CI.** El preflight Jupiter exige que las
+**Progreso C12.6 — PR #438 fusionada (`19a446de`, CI 7/7).** El preflight Jupiter exige que las
 snapshots pre y post declaren acuerdo de estado entre proveedores, digest
 SHA-256 válido recalculado sobre las direcciones y estados pre/post exactos,
 slots válidos y separación ≤2 entre los dos RPC en cada fase. Rechaza
@@ -384,7 +384,20 @@ Esto no convierte `exact_delta_ready` en verdadero: el snapshot pre-observado
 y el estado post-simulado siguen sin probar que ambos pertenecen al mismo
 bank. El gate same-bank/deltas exactos permanece cerrado.
 
-**C12 sigue abierto.** Faltan la allowlist semántica de programas/cuentas,
+**Progreso C12.7 — PR de captura CPI en preparación.** El preflight solicita
+`innerInstructions` al simular la transacción BUY unsigned en ambos RPC.
+Decodifica los índices de programa/cuentas de cada CPI contra el espacio de
+claves completo de la transacción (incluidas las ALT resueltas), exige que
+ambos proveedores devuelvan evidencia idéntica y enlaza cada `routePlan.ammKey`
+con una CPI cuyo programa invocado coincide con el owner observado de esa pool
+y cuyas cuentas incluyen la propia pool. Si falta la evidencia o no coincide,
+el preflight falla cerrado. Esto demuestra el vínculo pool→programa ejecutado
+en CPI, pero aún no decodifica el discriminador/datos de swap ni valida roles
+de vaults/tokens/authority; no es una allowlist semántica completa y no cambia
+`execution_ready=false`.
+
+
+**C12 sigue abierto.** Faltan decodificadores versionados de instrucciones AMM y validación de roles de cuentas/vaults,
 fees completos (network/priority/ATA/rent/Jito), prueba same-bank de pre/post
 balances, simulación SELL sobre estado post-BUY, digest continuo BUY→SELL y
 reconciliación final. Los snapshots actuales no prueban un round-trip stateful

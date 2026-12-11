@@ -26,3 +26,24 @@ quote outputs and route fees; it is not an all-in realized return.
 No taker is supplied, no transaction is built, no key is loaded, and no
 signature or broadcast path is called. Unsupported or unavailable routes are
 not replaced with Pump bonding-curve math or displayed liquidity.
+
+
+## Unsigned Jupiter preflight: CPI pool binding
+
+The Mainnet preflight can assemble and dual-simulate an unsigned BUY order.
+When transaction account keys are supplied, simulation requests
+`innerInstructions` from both independent RPC providers. The collector
+resolves compiled CPI program/account indexes against the complete transaction
+keyspace, including resolved address lookup table entries, and requires the
+two providers' normalized CPI evidence to agree exactly.
+
+For every Jupiter `routePlan.ammKey`, the pool must be present in the outer
+transaction account evidence and in an observed inner instruction whose
+invoked program ID equals the pool account's stable, allowlisted owner. Missing
+CPI metadata, malformed indexes, provider disagreement, or an owner/pool
+mismatch blocks the preflight.
+
+This is a pool-to-invoked-program binding check, not a complete AMM instruction
+decoder. It does not yet validate swap discriminators, instruction data,
+ordered vault/token/authority roles, or exact stateful BUY→SELL deltas.
+`execution_ready` remains false; no signing or broadcast is performed.
