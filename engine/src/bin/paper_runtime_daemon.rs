@@ -1258,7 +1258,6 @@ fn process_candidate_preselection(
                 .map_err(|error| format!("strategy_input_evidence_fetch:{error}"))?;
             // Do not spend Jupiter rate-limit capacity on candidates that the
             // typed StrategyInput and on-chain flow gates already reject.
-            let mut quote_paper_model_eligible = false;
             let mut quote_assessment_json = "{\"status\":\"not_requested_strategy_watch\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".to_string();
             let decoded = decode_collector_strategy_input_json(source_envelope.as_bytes(), mint)
                 .map_err(|error| format!("strategy_input_evidence_decode:{error:?}"))?;
@@ -1369,7 +1368,6 @@ fn process_candidate_preselection(
                                     build.input.calibration_mode_allowed,
                                 ) {
                                     Ok(model) => {
-                                        quote_paper_model_eligible = model.paper_model_eligible;
                                         let reasons = model.reasons.iter()
                                             .map(|reason| format!("\"{}\"", reason))
                                             .collect::<Vec<_>>().join(",");
@@ -1392,16 +1390,10 @@ fn process_candidate_preselection(
                             Err(_) => "{\"status\":\"quote_unavailable\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".into(),
                         };
                     }
-                    if matches!(
-                        decision.action,
-                        pumppilot_engine::strategy::EntryAction::EnterPaper
-                            | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
-                    ) && !quote_paper_model_eligible {
-                        decision.action = pumppilot_engine::strategy::EntryAction::Watch;
-                        decision.estimated_position_sol = 0.0;
-                        decision.research_mode = false;
-                        decision.reasons.push("jupiter_round_trip_quote_model_gate_closed");
-                    }
+                    // The Jupiter quote above is retained as independent diagnostic
+                    // evidence only. A PumpSwap localnet intent must be gated by the
+                    // exact PumpSwap route below, never by a different venue's quote.
+                    // This path creates no PAPER fill or position.
                     // A localnet intent is eligible only after PumpSwap economics
                     // are assessed on the exact route the runner will use.
                     let mut pumpswap_assessment_json =
