@@ -5,8 +5,8 @@ from pathlib import Path
 from solders.pubkey import Pubkey
 
 from collector.live_jupiter_amm_decoder import (
-    AmmInstructionDecodeError, PUMPSWAP_PROGRAM_ID, SYSTEM_PROGRAM_ID,
-    TOKEN_PROGRAM_ID, validate_jupiter_amm_cpi_semantics,
+    AmmInstructionDecodeError, FEE_PROGRAM_ID, PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID,
+    SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID, validate_jupiter_amm_cpi_semantics,
 )
 
 TAKER = str(Pubkey.new_unique())
@@ -43,7 +43,9 @@ class JupiterAmmSemanticDecoderTests(unittest.TestCase):
         self.account_map = {
             "pool": self.pool,
             "user": TAKER,
-            "global_config": str(Pubkey.new_unique()),
+            "global_config": str(Pubkey.find_program_address(
+                [b"global_config"], Pubkey.from_string(self.program),
+            )[0]),
             "base_mint": self.base_mint,
             "quote_mint": self.quote_mint,
             "user_base_token_account": self.user_base_account,
@@ -54,7 +56,10 @@ class JupiterAmmSemanticDecoderTests(unittest.TestCase):
             "quote_token_program": TOKEN_PROGRAM_ID,
             "system_program": SYSTEM_PROGRAM_ID,
             "user_volume_accumulator": str(Pubkey.new_unique()),
-            "fee_config": str(Pubkey.new_unique()),
+            "fee_config": str(Pubkey.find_program_address(
+                [b"fee_config", bytes(Pubkey.from_string(self.program))],
+                Pubkey.from_string(FEE_PROGRAM_ID),
+            )[0]),
             "buyback_fee_recipient": str(Pubkey.new_unique()),
             "event_authority": str(event_authority),
             "program": self.program,
@@ -126,8 +131,11 @@ class JupiterAmmSemanticDecoderTests(unittest.TestCase):
             item for item in idl["instructions"] if item["name"] == "sell_v2"
         )
         program = idl["address"]
-        curve = str(Pubkey.new_unique())
         base = str(Pubkey.new_unique())
+        curve = str(Pubkey.find_program_address(
+            [b"bonding-curve", bytes(Pubkey.from_string(base))],
+            Pubkey.from_string(program),
+        )[0])
         quote = WSOL
         ata_program = Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
         def ata(owner, mint):
@@ -141,7 +149,8 @@ class JupiterAmmSemanticDecoderTests(unittest.TestCase):
         buyback_recipient = str(Pubkey.new_unique())
         creator_vault = str(Pubkey.new_unique())
         accounts = {
-            "global": str(Pubkey.new_unique()), "base_mint": base, "quote_mint": quote,
+            "global": str(Pubkey.find_program_address([b"global"], Pubkey.from_string(program))[0]),
+            "base_mint": base, "quote_mint": quote,
             "base_token_program": TOKEN_PROGRAM_ID, "quote_token_program": TOKEN_PROGRAM_ID,
             "associated_token_program": str(ata_program), "fee_recipient": fee_recipient,
             "associated_quote_fee_recipient": ata(fee_recipient, quote),
@@ -154,8 +163,11 @@ class JupiterAmmSemanticDecoderTests(unittest.TestCase):
             "sharing_config": str(Pubkey.new_unique()),
             "user_volume_accumulator": str(Pubkey.new_unique()),
             "associated_user_volume_accumulator": str(Pubkey.new_unique()),
-            "fee_config": str(Pubkey.new_unique()),
-            "fee_program": "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojZV",
+            "fee_config": str(Pubkey.find_program_address(
+                [b"fee_config", bytes(Pubkey.from_string(program))],
+                Pubkey.from_string(FEE_PROGRAM_ID),
+            )[0]),
+            "fee_program": FEE_PROGRAM_ID,
             "system_program": SYSTEM_PROGRAM_ID, "event_authority": str(event),
             "program": program,
         }
