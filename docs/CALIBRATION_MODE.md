@@ -51,10 +51,11 @@ The research-only on-chain flow gate is unchanged and still applies.
    `GET /internal/v1/runtime/calibration` every 60 s. The payload now
    carries a `calibration_mode` object (see below). The flag is threaded
    `evaluate_learning_calibration` → main loop →
-   `process_candidate_preselection` → `open_candidate_paper_position`,
-   applied to the assembled build via
-   `StrategyInputBuild::apply_calibration_mode`, and passed to both
-   quote-model assessments and to the resized-cost check in the entry path.
+   `process_candidate_preselection`, applied to the assembled build via
+   `StrategyInputBuild::apply_calibration_mode` before strategy evaluation.
+   On PR #418's proposed branch, candidate preselection no longer calls
+   `open_candidate_paper_position`; calibration mode does not bypass the
+   independent PumpSwap localnet-intent evidence gate.
    Mode transitions are logged (`paper_runtime_calibration_mode_transition`).
 2. **Ledger boundary (authoritative).** `record_entry`
    (`collector/paper_ledger.py`) locks the singleton mode row and checks
