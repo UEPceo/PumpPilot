@@ -14,6 +14,7 @@ from collector.live_order_preflight import (
     LiveOrderPreflightError, check_dual_rpc_blockhash_expiry,
     derive_jupiter_user_token_accounts, fetch_jupiter_mint_evidence,
     parse_execution_order, run_live_order_preflight,
+    validate_jupiter_route_pool_owner_evidence,
 )
 from collector.live_rpc import RpcEndpoint
 from collector.pump_instruction_builder import (
@@ -116,8 +117,11 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
             "price_impact": "0.01", "fee_bps": 5, "fee_mint": mint,
             "network_fees": {}, "missing_network_fees": [],
             "observed_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc),
+            "route_pools": [route_account],
+            "allowed_amm_program_ids": [str(MEMO_PROGRAM)],
             "transaction_integrity": {
                 "valid": True, "all_account_keys": [taker, route_account],
+                "invoked_program_ids": [str(MEMO_PROGRAM)],
                 "account_identity_sha256": "d" * 64,
                 "instruction_account_evidence": [{
                     "program_id": str(MEMO_PROGRAM),
@@ -146,6 +150,11 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
             "transaction_sha256": "a" * 64, "message_sha256": "b" * 64,
             "account_snapshots": {
                 "exact_delta_ready": False, "state_digest_sha256": "c" * 64,
+                "accounts": [{
+                    "address": route_account,
+                    "pre": {"owner": str(MEMO_PROGRAM), "executable": False},
+                    "post": {"owner": str(MEMO_PROGRAM), "executable": False},
+                }],
             },
         }
         simulation_mock = AsyncMock(return_value=simulation)
@@ -171,12 +180,83 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(route_account, result["account_identity_evidence"]["transaction_account_keys"])
         self.assertEqual(result["account_identity_evidence"]["account_identity_sha256"], "d" * 64)
         self.assertIn(route_account, simulation_mock.await_args.kwargs["account_addresses"])
+        self.assertEqual(
+            result["account_identity_evidence"]["route_pool_owner_evidence"],
+            [{
+                "pool": route_account, "owner_program": str(MEMO_PROGRAM),
+                "owner_is_allowlisted_amm_program": True, "pool_is_non_executable": True,
+                "pre_post_owner_stable": True,
+            }],
+        )
+
+
+class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.pool = str(Pubkey.new_unique())
+        self.program = str(MEMO_PROGRAM)
+        self.accounts = [{
+            "address": self.pool,
+            "pre": {"owner": self.program, "executable": False},
+            "post": {"owner": self.program, "executable": False},
+        }]
+        self.instructions = [{
+            "program_id": self.program, "account_addresses": [self.pool],
+        }]
+
+    def test_pool_must_be_instruction_account_owned_by_allowlisted_amm_program(self):
+        evidence = validate_jupiter_route_pool_owner_evidence(
+            route_pools=[self.pool],
+            instruction_account_evidence=self.instructions,
+            allowed_amm_program_ids=[self.program],
+            account_snapshots={"accounts": self.accounts},
+        )
+        self.assertEqual(evidence[0]["pool"], self.pool)
+        self.assertEqual(evidence[0]["owner_program"], self.program)
+        self.assertTrue(evidence[0]["owner_is_allowlisted_amm_program"])
+
+    def test_pool_not_referenced_by_instruction_is_rejected(self):
+        with self.assertRaisesRegex(
+            LiveOrderPreflightError, "jupiter_route_pool_not_bound_to_instruction_accounts"
+        ):
+            validate_jupiter_route_pool_owner_evidence(
+                route_pools=[self.pool],
+                instruction_account_evidence=[{"program_id": self.program, "account_addresses": []}],
+                allowed_amm_program_ids=[self.program],
+                account_snapshots={"accounts": self.accounts},
+            )
+
+    def test_pool_with_unallowlisted_owner_or_executable_flag_is_rejected(self):
+        bad = [{
+            "address": self.pool,
+            "pre": {"owner": str(Pubkey.new_unique()), "executable": False},
+            "post": {"owner": str(Pubkey.new_unique()), "executable": False},
+        }]
+        with self.assertRaisesRegex(
+            LiveOrderPreflightError, "jupiter_route_pool_owner_not_allowlisted_or_stable"
+        ):
+            validate_jupiter_route_pool_owner_evidence(
+                route_pools=[self.pool], instruction_account_evidence=self.instructions,
+                allowed_amm_program_ids=[self.program], account_snapshots={"accounts": bad},
+            )
+        executable = [{
+            "address": self.pool,
+            "pre": {"owner": self.program, "executable": True},
+            "post": {"owner": self.program, "executable": True},
+        }]
+        with self.assertRaisesRegex(
+            LiveOrderPreflightError, "jupiter_route_pool_owner_not_allowlisted_or_stable"
+        ):
+            validate_jupiter_route_pool_owner_evidence(
+                route_pools=[self.pool], instruction_account_evidence=self.instructions,
+                allowed_amm_program_ids=[self.program], account_snapshots={"accounts": executable},
+            )
 
 
 class LiveOrderPreflightParserTests(unittest.TestCase):
     def setUp(self):
         self.allowlist = patch.dict(os.environ, {
             "PUMPPILOT_LIVE_ALLOWED_PROGRAM_IDS": str(MEMO_PROGRAM),
+            "PUMPPILOT_LIVE_ALLOWED_AMM_PROGRAM_IDS": str(MEMO_PROGRAM),
         })
         self.allowlist.start()
         self.addCleanup(self.allowlist.stop)
@@ -200,7 +280,9 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
             "signatureFeeLamports": 5000,
             "prioritizationFeeLamports": 0,
             "rentFeeLamports": 2039280,
-            "routePlan": [{"swapInfo": {"label": "PumpSwap"}}],
+            "routePlan": [{"swapInfo": {
+                "label": "PumpSwap", "ammKey": str(Pubkey.new_unique()),
+            }}],
         }
 
     def parse(self, payload):
@@ -221,6 +303,7 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
         self.assertEqual(parsed["network_fees"]["prioritizationFeeLamports"], 0)
         self.assertEqual(parsed["missing_network_fees"], [])
         self.assertEqual(parsed["route_labels"], ["PumpSwap"])
+        self.assertEqual(len(parsed["route_pools"]), 1)
         self.assertTrue(parsed["transaction_bytes"])
         self.assertTrue(parsed["transaction_integrity"]["unsigned"])
         self.assertFalse(parsed["transaction_integrity"]["signing_permitted"])
@@ -249,6 +332,14 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
             validate_jupiter_unsigned_transaction(
                 raw, expected_taker=TAKER, allowed_program_ids={str(MEMO_PROGRAM)},
             )
+
+    def test_route_plan_requires_a_valid_amm_pool_address(self):
+        payload = self.payload()
+        payload["routePlan"][0]["swapInfo"].pop("ammKey")
+        with self.assertRaisesRegex(
+            LiveOrderPreflightError, "route_amm_pool_address_invalid_or_missing"
+        ):
+            self.parse(payload)
 
     def test_order_preflight_requires_explicit_program_allowlist(self):
         os.environ.pop("PUMPPILOT_LIVE_ALLOWED_PROGRAM_IDS", None)
