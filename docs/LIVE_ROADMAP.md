@@ -2,7 +2,7 @@
 
 > Documento de trabajo para que otro agente pueda seguir la tarea paso a paso.
 > Fecha de redacción: 10 dic 2026; última actualización: 11 dic 2026. Estado
-> verificado contra `main @ a0b1e6f` (merge de la PR #427). Los merges de
+> verificado contra `main @ 1badcc6` (merge de la PR #431). Los merges de
 > GitHub posteriores a la última revisión del VPS no implican despliegue.
 > Actualizar este documento en cada cambio de fase: cambiar el Estado, la fecha
 > y el commit de `main`, nunca borrar el historial de lo ya hecho.
@@ -334,6 +334,30 @@ Este control es una preflight de una sola transacción/leg. No demuestra
 balances pre/post exactos, fee schedule completo ni continuidad BUY→SELL
 post-BUY; no llama a `assess_execution_readiness()`, no cambia
 `execution_ready` y no habilita LIVE.
+
+**Progreso C12.1 — PR #429 fusionada (`af2323b`, CI 7/7).** Los builders
+Pump/PumpSwap/Jupiter emiten `transaction_sha256` sobre los bytes serializados
+exactos; el runtime recalcula el digest y el journal registra tanto
+`message_sha256` como `transaction_sha256`.
+
+**Progreso C12.2 — PR #430 fusionada (`503fb13`, CI 7/7).** Para Pump y
+PumpSwap, el preflight captura wallet, mint, quote mint, ruta, vaults y
+cuentas de usuario en ambos RPC; compara owner/lamports/data antes y después
+de simular y calcula deltas observados y state digest. Si los slots pre/post
+no son iguales, `exact_delta_ready=false`: no se etiqueta como delta exacto.
+
+**Progreso C12.3 — PR #431 fusionada (`1badcc6`, CI 7/7).** Jupiter valida
+owner/decimals/estado de mint y WSOL en dos RPC, deriva las ATAs canónicas del
+taker para WSOL y el mint destino, y solicita snapshots de wallet/ATAs/mints
+durante la simulación unsigned. Token-2022 conserva el gate de transfer fee.
+
+**C12 sigue abierto.** Faltan la allowlist semántica de cuentas/instrucciones
+Jupiter y de las rutas AMM, fees completos (network/priority/ATA/rent/Jito),
+prueba same-bank de pre/post balances, simulación SELL sobre estado post-BUY,
+digest continuo BUY→SELL y reconciliación final. Los snapshots actuales no
+prueban un round-trip stateful y ningún productor llama todavía a
+`assess_execution_readiness()`.
+
 
 
 1. Construir un contrato común de productor: identidad de mint/owner, ruta

@@ -87,12 +87,20 @@ PAPER recovery/reconciliation tiene primitives y pruebas de API/DB: restauració
 
 Los soak 10k/50k/100k y el virtual lab son sintéticos. Miden determinismo y lifecycle in-memory, no edge ni rendimiento de mercado. La promoción requiere replay histórico temporal, costes completos, tokens fallidos/no vendibles y métricas netas fuera de muestra.
 
-El runtime Mainnet incluye ahora el gate C12.0 de PR #427 (`a0b1e6f`):
+El runtime Mainnet incluye el gate C12.0 de PR #427 (`a0b1e6f`):
 antes de solicitar Turnkey, simula el mensaje unsigned exacto en ambos RPC,
 valida genesis Mainnet y slot delta ≤2, y registra hash/slots/compute units.
-Una simulación fallida impide solicitar firma. La simulación del mensaje
-firmado se conserva antes del gate de broadcast. Este control es por leg y
-no sustituye la reconciliación exacta de fees/balances ni una simulación
-BUY→SELL stateful; no marca `execution_ready`.
+PR #429 (`af2323b`) liga el preflight al SHA-256 de los bytes serializados.
+PR #430 (`503fb13`) captura snapshots/deltas observados de cuentas Pump y
+PumpSwap; PR #431 (`1badcc6`) añade mint/decimals/ATA y snapshots de cuentas
+Jupiter. Si el pre-snapshot y el simulated-post no comparten slot,
+`exact_delta_ready=false`. La simulación del mensaje firmado se conserva
+antes del gate de broadcast.
+
+Estos artefactos son evidencia por leg, no round-trip stateful ni prueba de
+fees completas. Falta la allowlist semántica de cuentas/instrucciones,
+Token-2022 transfer fees, ATA/rent/network/Jito exactos, SELL sobre estado
+post-BUY, digest continuo y reconciliación final. Ningún productor llama aún
+a `assess_execution_readiness()`; no se marca `execution_ready`.
 
 **Modo permitido:** PAPER/dry-run. No firmantes, fondos, transacciones ni broadcast mainnet. LIVE permanece bloqueado hasta prueba independiente de compra/venta, simulación, confirmación, reconciliación on-chain, auditoría de seguridad y autorización manual explícita.

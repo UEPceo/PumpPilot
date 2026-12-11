@@ -89,17 +89,28 @@ worker remains disabled by default. Localnet success is
 `paper_simulation_ready` only; it cannot set Mainnet `execution_ready`,
 sign, broadcast, arm LIVE or move funds.
 
-C12 remains open. PR #427 is merged (`a0b1e6f`, CI 7/7): the runtime now
-simulates the exact unsigned transaction on both Mainnet RPCs before Turnkey
-signing, requires success and slot delta ≤2, and journals the message hash,
-provider slots and compute units. A failed preflight prevents any signing
-request. The existing signed dual-RPC simulation still runs before broadcast.
+C12 progress is now in main:
 
-This is only a single-leg sanity gate. Pump/PumpSwap/Jupiter producers still
-need complete fee/account provenance, exact pre/post native and token deltas,
-observed ATA/rent/network costs, and stateful BUY→SELL continuity on the same
-post-BUY state before they can call `assess_execution_readiness()`. No
-`execution_ready` is inferred from this preflight.
+- PR #427 (`a0b1e6f`, CI 7/7): unsigned exact-message simulation on both
+  Mainnet RPCs before Turnkey signing; successful result and slot delta ≤2
+  required; failure prevents the signing request.
+- PR #429 (`af2323b`, CI 7/7): exact serialized unsigned transaction SHA-256
+  emitted by Pump/PumpSwap/Jupiter plan builders, recalculated by validation
+  and persisted with the pre-sign journal event.
+- PR #430 (`503fb13`, CI 7/7): dual-RPC pre/post account snapshots and
+  observed lamport/SPL token deltas for Pump/PumpSwap. If pre and simulated
+  post slots differ, `exact_delta_ready=false`.
+- PR #431 (`1badcc6`, CI 7/7): dual-RPC mint owner/decimals evidence and
+  canonical taker WSOL/output ATAs for Jupiter, included in unsigned
+  simulation account snapshots.
+
+These are still per-leg preflight evidence, not a stateful round-trip proof.
+C12 remains open for semantic route-account/instruction allowlisting,
+Token-2022 transfer-fee config, complete network/priority/ATA/rent/Jito fees,
+same-bank pre/post balances, SELL simulation on post-BUY state, cross-leg
+state digest and finalized reconciliation. No producer calls
+`assess_execution_readiness()` yet; no `execution_ready` is inferred and
+LIVE remains blocked.
 
 ## Android master switch
 
