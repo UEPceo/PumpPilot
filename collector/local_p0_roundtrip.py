@@ -16,6 +16,7 @@ import time
 from decimal import Decimal
 from pathlib import Path
 from uuid import UUID, uuid4
+from urllib.parse import urlparse
 
 import asyncpg
 from solders.pubkey import Pubkey
@@ -23,7 +24,11 @@ from solders.pubkey import Pubkey
 from .local_pump_roundtrip import execute_local_pump_round_trip
 from .local_validator_paper import LocalValidatorExecutionBackend
 from .localnet_pump_fixture import _load_manifest, _rpc, launch_fixture
-from .pump_instruction_builder import BUYBACK_FEE_RECIPIENT_WALLETS, PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID, TOKEN_PROGRAM_ID, WSOL_MINT
+from .pump_instruction_builder import (
+    ASSOCIATED_TOKEN_PROGRAM_ID, BUYBACK_FEE_RECIPIENT_WALLETS,
+    PUMP_FEE_PROGRAM_ID, PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID,
+    TOKEN_PROGRAM_ID, WSOL_MINT,
+)
 
 
 async def _require_recent_paper_entry(
@@ -529,60 +534,112 @@ async def _auto_pump_manifest(
     mint: str, expected_curve: str | None = None,
     expected_route_slot: int | None = None,
 ) -> tuple[Path, dict]:
-    """Build a Pump bonding-curve manifest only after exact PDA/owner checks."""
-    source_rpc = os.environ.get("PUMP_LOCALNET_SOURCE_RPC", "").strip()
-    if not source_rpc.startswith("https://"):
-        raise RuntimeError("PUMP_LOCALNET_SOURCE_RPC_must_be_https_for_auto_manifest")
+    """Build a Pump manifest only after exact account-state quorum from RPC A/B."""
+    provider_a = os.environ.get("SOLANA_PROVIDER_A_HTTP", "").strip()
+    provider_b = os.environ.get("SOLANA_PROVIDER_B_HTTP", "").strip()
+    source_rpc = os.environ.get("PUMP_LOCALNET_SOURCE_RPC", provider_a).strip()
+    if not provider_a.startswith("https://") or not provider_b.startswith("https://"):
+        raise RuntimeError("pump_curve_manifest_requires_two_https_rpc_providers")
+    if urlparse(provider_a).hostname == urlparse(provider_b).hostname:
+        raise RuntimeError("pump_curve_manifest_rpc_providers_not_independent")
+    if source_rpc != provider_a:
+        raise RuntimeError("pump_curve_manifest_clone_source_must_match_provider_a")
+    bearer_a = os.environ.get("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip() or None
+    bearer_b = os.environ.get("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip() or None
     try:
         mint_key = Pubkey.from_string(mint)
     except Exception:
         raise RuntimeError("pump_curve_manifest_mint_invalid") from None
-    curve = str(Pubkey.find_program_address(
+    curve_key = Pubkey.find_program_address(
         [b"bonding-curve", bytes(mint_key)], PUMP_PROGRAM_ID,
-    )[0])
+    )[0]
+    curve = str(curve_key)
     if expected_curve is not None and curve != expected_curve:
         raise RuntimeError("pump_curve_manifest_expected_curve_mismatch")
+    global_key = Pubkey.find_program_address([b"global"], PUMP_PROGRAM_ID)[0]
+    fee_config_key = Pubkey.find_program_address(
+        [b"fee_config", bytes(PUMP_PROGRAM_ID)], PUMP_FEE_PROGRAM_ID,
+    )[0]
+    event_key = Pubkey.find_program_address([b"__event_authority"], PUMP_PROGRAM_ID)[0]
+    curve_base_ata = Pubkey.find_program_address(
+        [bytes(curve_key), bytes(TOKEN_PROGRAM_ID), bytes(mint_key)],
+        ASSOCIATED_TOKEN_PROGRAM_ID,
+    )[0]
+    curve_quote_ata = Pubkey.find_program_address(
+        [bytes(curve_key), bytes(TOKEN_PROGRAM_ID), bytes(WSOL_MINT)],
+        ASSOCIATED_TOKEN_PROGRAM_ID,
+    )[0]
+    addresses = (
+        mint, curve, str(WSOL_MINT), str(global_key), str(fee_config_key),
+        str(event_key), str(curve_base_ata), str(curve_quote_ata),
+    )
+
+    async def fetch_provider(url: str, bearer: str | None):
+        return await asyncio.gather(*(
+            asyncio.to_thread(
+                _rpc, url, "getAccountInfo",
+                [address, {"encoding": "base64", "commitment": "confirmed"}],
+                bearer,
+            )
+            for address in addresses
+        ))
+
     try:
-        mint_info, curve_info, quote_info = await asyncio.gather(
-            asyncio.to_thread(_rpc, source_rpc, "getAccountInfo", [
-                mint, {"encoding": "base64", "commitment": "confirmed"},
-            ]),
-            asyncio.to_thread(_rpc, source_rpc, "getAccountInfo", [
-                curve, {"encoding": "base64", "commitment": "confirmed"},
-            ]),
-            asyncio.to_thread(_rpc, source_rpc, "getAccountInfo", [
-                str(WSOL_MINT), {"encoding": "base64", "commitment": "confirmed"},
-            ]),
+        provider_a_results, provider_b_results = await asyncio.gather(
+            fetch_provider(provider_a, bearer_a),
+            fetch_provider(provider_b, bearer_b),
         )
     except Exception:
-        raise RuntimeError("pump_curve_manifest_source_rpc_verification_failed") from None
-    infos = (mint_info, curve_info, quote_info)
-    slots = [item.get("context", {}).get("slot") if isinstance(item, dict) else None for item in infos]
-    if any(isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0 for slot in slots):
-        raise RuntimeError("pump_curve_manifest_source_context_missing")
+        raise RuntimeError("pump_curve_manifest_dual_rpc_verification_failed") from None
+
+    expected_owners = (
+        str(TOKEN_PROGRAM_ID), str(PUMP_PROGRAM_ID), str(TOKEN_PROGRAM_ID),
+        str(PUMP_PROGRAM_ID), str(PUMP_FEE_PROGRAM_ID), str(PUMP_PROGRAM_ID),
+        str(TOKEN_PROGRAM_ID), str(TOKEN_PROGRAM_ID),
+    )
+    slots: list[int] = []
+    account_values: list[dict] = []
+    for address, owner, result_a, result_b in zip(
+        addresses, expected_owners, provider_a_results, provider_b_results,
+    ):
+        slot_a = result_a.get("context", {}).get("slot") if isinstance(result_a, dict) else None
+        slot_b = result_b.get("context", {}).get("slot") if isinstance(result_b, dict) else None
+        if any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in (slot_a, slot_b)):
+            raise RuntimeError("pump_curve_manifest_dual_rpc_context_missing")
+        if abs(slot_a - slot_b) > 2:
+            raise RuntimeError("pump_curve_manifest_dual_rpc_slot_disagreement")
+        value_a = result_a.get("value") if isinstance(result_a, dict) else None
+        value_b = result_b.get("value") if isinstance(result_b, dict) else None
+        if (not isinstance(value_a, dict) or not isinstance(value_b, dict)
+                or value_a.get("owner") != owner or value_b.get("owner") != owner
+                or value_a.get("data") != value_b.get("data")):
+            raise RuntimeError(f"pump_curve_manifest_account_quorum_mismatch:{address}")
+        data = value_a.get("data")
+        encoded = data[0] if isinstance(data, list) and data else ""
+        try:
+            raw = __import__("base64").b64decode(encoded, validate=True)
+        except Exception:
+            raise RuntimeError(f"pump_curve_manifest_account_data_invalid:{address}") from None
+        if address != str(event_key) and not raw:
+            raise RuntimeError(f"pump_curve_manifest_account_data_empty:{address}")
+        slots.extend((slot_a, slot_b))
+        account_values.append(value_a)
     if max(slots) - min(slots) > 2:
-        raise RuntimeError("pump_curve_manifest_source_slot_skew")
+        raise RuntimeError("pump_curve_manifest_dual_rpc_global_slot_skew")
     if expected_route_slot is not None and min(slots) < expected_route_slot:
         raise RuntimeError("pump_curve_manifest_source_older_than_route")
-    mint_value = mint_info.get("value") if isinstance(mint_info, dict) else None
-    curve_value = curve_info.get("value") if isinstance(curve_info, dict) else None
-    quote_value = quote_info.get("value") if isinstance(quote_info, dict) else None
-    if not isinstance(mint_value, dict) or mint_value.get("owner") != str(TOKEN_PROGRAM_ID):
-        raise RuntimeError("pump_curve_manifest_requires_legacy_spl_mint")
-    if not isinstance(quote_value, dict) or quote_value.get("owner") != str(TOKEN_PROGRAM_ID):
-        raise RuntimeError("pump_curve_manifest_wsol_owner_mismatch")
-    if not isinstance(curve_value, dict) or curve_value.get("owner") != str(PUMP_PROGRAM_ID):
-        raise RuntimeError("pump_curve_manifest_bonding_curve_owner_mismatch")
-    curve_data = curve_value.get("data")
-    encoded = curve_data[0] if isinstance(curve_data, list) and curve_data else ""
+
+    curve_data = account_values[1].get("data")
+    encoded_curve = curve_data[0] if isinstance(curve_data, list) and curve_data else ""
     try:
-        raw_curve = __import__("base64").b64decode(encoded, validate=True)
+        raw_curve = __import__("base64").b64decode(encoded_curve, validate=True)
     except Exception:
         raise RuntimeError("pump_curve_manifest_bonding_curve_data_invalid") from None
     if len(raw_curve) < 206 or raw_curve[:8] != bytes.fromhex("17b7f83760d8ac60"):
         raise RuntimeError("pump_curve_manifest_bonding_curve_layout_unrecognized")
     if raw_curve[48] != 0:
         raise RuntimeError("pump_curve_manifest_curve_already_graduated")
+
     manifest = {
         "venue": "pump",
         "buyback_fee_recipient_wallet": str(BUYBACK_FEE_RECIPIENT_WALLETS[0]),
@@ -602,10 +659,14 @@ async def _auto_pump_manifest(
     return manifest_path, {
         "curve": curve, "mint": mint, "curve_owner_verified": True,
         "legacy_spl_token_verified": True, "curve_layout_verified": True,
+        "global_pda_verified": True, "fee_config_pda_verified": True,
+        "event_authority_verified": True, "curve_vault_atas_verified": True,
+        "dual_rpc_account_state_agreement": True,
+        "provider_a_slot_min": min(provider_a_results[i].get("context", {}).get("slot") for i in range(len(addresses))),
+        "provider_b_slot_min": min(provider_b_results[i].get("context", {}).get("slot") for i in range(len(addresses))),
         "source_context_slot_min": min(slots), "source_context_slot_max": max(slots),
         "quote_mint": str(WSOL_MINT),
     }
-
 
 async def _run(args) -> dict:
     database_url = os.environ.get("DATABASE_URL", "")
