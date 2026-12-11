@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import signal
 import time
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
@@ -1757,11 +1758,60 @@ async def supervise_background_tasks(
         raise
 
 
+class _SigtermShutdown:
+    """Cancel the worker task once when SIGTERM arrives (``docker stop``).
+
+    Python's default SIGTERM action terminates the process immediately, so
+    without this the ``finally`` drain in :func:`main` never runs and queued
+    notifications are left for the next start. The handler cancels the task
+    running ``main()`` exactly once; a second SIGTERM is ignored so a drain
+    already in progress is not interrupted — Docker sends SIGKILL after
+    ``stop_grace_period`` if the drain hangs.
+    """
+
+    def __init__(self, task: asyncio.Task) -> None:
+        self._task = task
+        self.requested = False
+
+    def __call__(self, signum: int) -> None:
+        if self.requested:
+            return
+        self.requested = True
+        LOG.info("collector shutdown signal received signal=%s", signum)
+        self._task.cancel()
+
+
+def install_sigterm_handler() -> _SigtermShutdown | None:
+    """Install the SIGTERM shutdown handler on the running loop.
+
+    Returns the handler, or ``None`` when the loop cannot install signal
+    handlers (non-main thread or non-Unix platform); in that case
+    ``docker stop`` still terminates without draining.
+    """
+    try:
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+    except RuntimeError:
+        return None
+    if task is None:
+        return None
+    handler = _SigtermShutdown(task)
+    try:
+        loop.add_signal_handler(signal.SIGTERM, handler, signal.SIGTERM)
+    except (NotImplementedError, RuntimeError, ValueError):
+        return None
+    return handler
+
+
 async def main() -> None:
     logging.basicConfig(
         level=os.getenv("LOG_LEVEL", "INFO"),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    if install_sigterm_handler() is None:
+        LOG.warning(
+            "collector SIGTERM handler unavailable; docker stop will terminate without draining"
+        )
     database_url = validated_database_url(os.getenv("DATABASE_URL", ""))
     providers = load_providers()
     registry = load_registry()
