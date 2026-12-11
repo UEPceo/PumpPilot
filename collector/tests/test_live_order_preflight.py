@@ -182,6 +182,9 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("mint_decimals_and_token_program_verification", result["missing"])
         self.assertIn(route_account, result["account_identity_evidence"]["transaction_account_keys"])
         self.assertEqual(result["account_identity_evidence"]["account_identity_sha256"], "d" * 64)
+        self.assertTrue(result["account_identity_evidence"]["snapshot_quorum"]["provider_state_agreement"])
+        self.assertEqual(result["account_identity_evidence"]["snapshot_quorum"]["pre_state_slot_a"], 98)
+        self.assertFalse(result["account_identity_evidence"]["snapshot_quorum"]["exact_delta_ready"])
         self.assertIn(route_account, simulation_mock.await_args.kwargs["account_addresses"])
         self.assertEqual(
             result["account_identity_evidence"]["route_pool_owner_evidence"],
