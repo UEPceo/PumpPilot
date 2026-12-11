@@ -108,6 +108,7 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_preflight_returns_mint_and_account_snapshot_evidence_but_stays_not_ready(self):
         mint, taker = str(Pubkey.new_unique()), str(Pubkey.new_unique())
+        route_account = str(Pubkey.new_unique())
         buy = {
             "out_amount": "500", "transaction": _unsigned_jupiter_transaction(),
             "last_valid_block_height": 1000, "request_id": "jup-test",
@@ -116,8 +117,11 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
             "network_fees": {}, "missing_network_fees": [],
             "observed_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc),
             "transaction_integrity": {
-                "valid": True, "all_account_keys": [taker],
-                "instruction_account_evidence": [],
+                "valid": True, "all_account_keys": [taker, route_account],
+                "instruction_account_evidence": [{
+                    "program_id": str(MEMO_PROGRAM),
+                    "account_addresses": [route_account],
+                }],
             }, "lookup_table_evidence": [],
         }
         sell = {
@@ -160,6 +164,8 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["network_broadcast"])
         self.assertIn("fresh_sell_transaction_and_simulation_at_exit", result["missing"])
         self.assertNotIn("mint_decimals_and_token_program_verification", result["missing"])
+        simulation_call = __import__("unittest").mock.AsyncMock
+        self.assertIn(route_account, result["account_identity_evidence"]["transaction_account_keys"])
 
 
 class LiveOrderPreflightParserTests(unittest.TestCase):
