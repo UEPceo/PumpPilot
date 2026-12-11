@@ -1845,14 +1845,19 @@ def install_sigterm_handler() -> _SigtermShutdown | None:
 
 async def rpc_capacity_diagnostics_loop() -> None:
     """Emit per-provider RPC slot pressure without changing request pacing."""
-    interval = max(15.0, float(os.getenv("COLLECTOR_RPC_DIAGNOSTICS_INTERVAL_SECONDS", "60")))
+    try:
+        interval = max(15.0, float(os.getenv("COLLECTOR_RPC_DIAGNOSTICS_INTERVAL_SECONDS", "60")))
+    except (TypeError, ValueError):
+        interval = 60.0
+        LOG.warning("invalid COLLECTOR_RPC_DIAGNOSTICS_INTERVAL_SECONDS; using 60")
     while True:
         await asyncio.sleep(interval)
         for item in _provider_rate_metrics_snapshot(reset=True):
-            if item["slot_grants"] == 0:
+            if (item["slot_grants"] == 0 and item["cooldown_remaining_seconds"] == 0
+                    and item["decode_waiters"] == 0):
                 continue
             grants = item["slot_grants"]
-            avg_wait = item["slot_wait_seconds_total"] / grants
+            avg_wait = item["slot_wait_seconds_total"] / grants if grants else 0.0
             LOG.info(
                 "rpc_capacity provider=%s slots=%s decode_slots=%s background_slots=%s "
                 "avg_slot_wait_seconds=%.3f min_interval_seconds=%.3f "
