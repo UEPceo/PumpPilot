@@ -2922,8 +2922,8 @@ mod candidate_queue_json_tests {
         assert_eq!(slot, 123);
         assert_eq!(observed, 1000);
         assert_eq!(input, 100_000_000);
-        assert!(assessment.contains("\\"execution_ready\\":false"));
-        assert!(assessment.contains("\\"chain_costs\\":{\\"complete\\":false"));
+        assert!(assessment.contains(r#""execution_ready":false"#));
+        assert!(assessment.contains(r#""chain_costs":{"complete":false"#));
         assert!(pump_curve_localnet_intent_eligible(r#"{ "action":"EnterPaperResearch" }"#));
         assert!(!pump_curve_localnet_intent_eligible(r#"{ "action":"Watch" }"#));
     }
