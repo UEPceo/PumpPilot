@@ -234,10 +234,10 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
     def localnet_intent_payload(self, mint, observation_id, pool_address, route_slot, observed_at_ms, quote_input_raw):
         envelope = json.dumps({
             "schema_version": 1,
-            "contract_id": "pumppilot.strategy-input.v1",
             "mint": mint,
             "generated_at_ms": observed_at_ms,
-            "components": {},
+            "parts": {},
+            "provenance": [],
         }, separators=(",", ":"))
         import hashlib
         return {
