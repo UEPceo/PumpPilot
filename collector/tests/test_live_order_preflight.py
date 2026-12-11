@@ -225,14 +225,14 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
                 account_snapshots={"accounts": self.accounts},
             )
 
-    def test_pool_with_uninvoked_owner_or_executable_flag_is_rejected(self):
+    def test_pool_with_unallowlisted_owner_or_executable_flag_is_rejected(self):
         bad = [{
             "address": self.pool,
             "pre": {"owner": str(Pubkey.new_unique()), "executable": False},
             "post": {"owner": str(Pubkey.new_unique()), "executable": False},
         }]
         with self.assertRaisesRegex(
-            LiveOrderPreflightError, "jupiter_route_pool_owner_not_bound_to_invoked_program"
+            LiveOrderPreflightError, "jupiter_route_pool_owner_not_allowlisted_or_stable"
         ):
             validate_jupiter_route_pool_owner_evidence(
                 route_pools=[self.pool], instruction_account_evidence=self.instructions,
@@ -244,7 +244,7 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
             "post": {"owner": self.program, "executable": True},
         }]
         with self.assertRaisesRegex(
-            LiveOrderPreflightError, "jupiter_route_pool_owner_not_bound_to_invoked_program"
+            LiveOrderPreflightError, "jupiter_route_pool_owner_not_allowlisted_or_stable"
         ):
             validate_jupiter_route_pool_owner_evidence(
                 route_pools=[self.pool], instruction_account_evidence=self.instructions,
