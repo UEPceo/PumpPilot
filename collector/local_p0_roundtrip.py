@@ -376,7 +376,10 @@ async def _verify_buy_committed(pool, account_id: UUID, round_trip_id: str) -> d
     }
 
 
-async def _auto_pumpswap_manifest(pool, mint: str | None = None, expected_pool: str | None = None) -> tuple[Path, dict]:
+async def _auto_pumpswap_manifest(
+    pool, mint: str | None = None, expected_pool: str | None = None,
+    expected_route_slot: int | None = None,
+) -> tuple[Path, dict]:
     """Select a fresh SOL-quoted PumpSwap pool for the exact mint and verify owners."""
     source_rpc = os.environ.get("PUMP_LOCALNET_SOURCE_RPC", "").strip()
     if not source_rpc.startswith("https://"):
@@ -419,6 +422,15 @@ async def _auto_pumpswap_manifest(pool, mint: str | None = None, expected_pool: 
             pool_account = pool_info.get("value") if isinstance(pool_info, dict) else None
             mint_account = mint_info.get("value") if isinstance(mint_info, dict) else None
             quote_account = quote_info.get("value") if isinstance(quote_info, dict) else None
+            source_context_slots = [
+                info.get("context", {}).get("slot") if isinstance(info, dict) else None
+                for info in (pool_info, mint_info, quote_info)
+            ]
+            if expected_route_slot is not None and (
+                any(isinstance(slot, bool) or not isinstance(slot, int) or slot < expected_route_slot
+                    for slot in source_context_slots)
+            ):
+                continue
             if not pool_account or pool_account.get("owner") != str(PUMPSWAP_PROGRAM_ID):
                 continue
             if not mint_account or mint_account.get("owner") != str(TOKEN_PROGRAM_ID):
@@ -449,6 +461,8 @@ async def _auto_pumpswap_manifest(pool, mint: str | None = None, expected_pool: 
                 "liquidity_quote": row["liquidity_quote"],
                 "liquidity_usd": row["liquidity_usd"],
                 "snapshot_observed_at": row["observed_at"].isoformat(),
+                "source_context_slot_min": min(source_context_slots),
+                "source_context_slot_max": max(source_context_slots),
                 "pool_owner_verified": True, "legacy_spl_token_verified": True,
             }
             return manifest_path, selected
@@ -512,6 +526,7 @@ async def _run(args) -> dict:
             )
             manifest_path, selected_pool = await _auto_pumpswap_manifest(
                 pool, args.mint, expected_pool=intent["pool_address"],
+                expected_route_slot=int(intent["route_slot"]),
             )
             temporary_manifest = True
             if selected_pool["pool"] != intent["pool_address"]:
