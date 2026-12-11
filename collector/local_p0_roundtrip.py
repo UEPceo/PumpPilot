@@ -104,7 +104,10 @@ async def _require_fresh_localnet_intent(
     if hashlib.sha256(envelope_text.encode("utf-8")).hexdigest() != row["strategy_input_digest"].strip():
         raise RuntimeError("localnet_intent_strategy_input_digest_mismatch")
     envelope = json.loads(envelope_text)
-    if envelope.get("contract_id") != "pumppilot.strategy-input.v1" or envelope.get("mint") != mint:
+    if (envelope.get("schema_version") != 1 or envelope.get("mint") != mint
+            or not isinstance(envelope.get("generated_at_ms"), int)
+            or not isinstance(envelope.get("parts"), dict)
+            or not isinstance(envelope.get("provenance"), list)):
         raise RuntimeError("localnet_intent_strategy_input_identity_mismatch")
     evidence = row["evidence"]
     if isinstance(evidence, str):
