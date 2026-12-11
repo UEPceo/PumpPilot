@@ -250,6 +250,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "strategy_input_envelope": envelope,
             "route_venue": "pumpswap",
             "pool_address": pool_address,
+            "bonding_curve_address": None,
             "route_slot": route_slot,
             "route_observed_at_ms": observed_at_ms,
             "quote_input_raw": quote_input_raw,
@@ -359,6 +360,105 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(row["strategy_input_digest"].strip()), 64)
         self.assertEqual(len(row["route_fingerprint_sha256"].strip()), 64)
         self.assertEqual((fills, positions, decisions), (0, 0, 0))
+
+    async def test_pump_curve_localnet_intent_is_persisted_with_typed_route(self):
+        mint = b58encode(uuid.uuid4().bytes * 2)
+        curve_address = b58encode(uuid.uuid4().bytes * 2)
+        observation_id = "pump-curve-observation-" + uuid.uuid4().hex
+        route_slot = 987
+        observed_at_ms = int(time.time() * 1000)
+        quote_input = 100_000_000
+        net_quote = {
+            "venue": "pump_bonding_curve",
+            "quote_input_lamports": quote_input,
+            "buy_tokens_gross_raw": 200_000_000,
+            "tokens_received_raw": 199_000_000,
+            "tokens_delivered_to_curve_raw": 198_000_000,
+            "sell_quote_net_lamports": 80_000_000,
+            "execution_ready": False,
+            "chain_costs": {"complete": False, "execution_costs_complete": False},
+        }
+        route = {
+            "source": "pumpfun_bonding_curve_onchain_rpc",
+            "curve_address": curve_address,
+            "slot": route_slot,
+            "quote_size_lamports": quote_input,
+            "provider_quorum": True,
+            "fee_schedule_complete": True,
+            "execution_ready": False,
+            "observed_at_ms": observed_at_ms,
+            "net_quote": net_quote,
+        }
+        observation = {
+            "account_id": str(self.account_id),
+            "observation_id": observation_id,
+            "mint": mint,
+            "decision": {
+                "action": "EnterPaperResearch", "score": 82, "research_mode": True,
+                "stages_passed": 7, "stages_total": 7, "reasons": [],
+            },
+            "evidence": {"pumpfun_curve_quote": route, "live_execution_authorized": False},
+            "engine_version": "pump-curve-localnet-test",
+            "observed_at_ms": observed_at_ms,
+        }
+        response, _, _ = await self.post_signed_json("/internal/v1/paper/observation", observation)
+        self.assertEqual(response.status, 201, await response.text())
+
+        envelope = json.dumps({
+            "schema_version": 1, "mint": mint, "generated_at_ms": observed_at_ms,
+            "parts": {}, "provenance": [],
+        }, separators=(",", ":"))
+        import hashlib
+        assessment = {
+            "venue": "pump_bonding_curve",
+            "curve_address": curve_address,
+            "slot": route_slot,
+            "observed_at_ms": observed_at_ms,
+            "quote_input_lamports": quote_input,
+            "buy_tokens_gross_raw": 200_000_000,
+            "tokens_received_raw": 199_000_000,
+            "tokens_delivered_to_curve_raw": 198_000_000,
+            "sell_quote_net_lamports": 80_000_000,
+            "quote_age_ms": 0,
+            "fee_schedule_complete": True,
+            "provider_quorum": True,
+            "execution_ready": False,
+            "chain_costs": {"complete": False},
+        }
+        intent = {
+            "account_id": str(self.account_id),
+            "observation_id": observation_id,
+            "mint": mint,
+            "idempotency_key": "pump-curve-intent-" + observation_id,
+            "strategy_input_digest": hashlib.sha256(envelope.encode("utf-8")).hexdigest(),
+            "strategy_input_envelope": envelope,
+            "route_venue": "pump",
+            "pool_address": None,
+            "bonding_curve_address": curve_address,
+            "route_slot": route_slot,
+            "route_observed_at_ms": observed_at_ms,
+            "quote_input_raw": quote_input,
+            "pump_curve_assessment": assessment,
+        }
+        response, _, _ = await self.post_signed_json(
+            "/internal/v1/paper/localnet-candidate-intent", intent,
+        )
+        self.assertEqual(response.status, 201, await response.text())
+        created = await response.json()
+        self.assertTrue(created["persisted"])
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT route_venue,pool_address,bonding_curve_address,
+                          buy_token_amount_raw,minimum_buy_token_raw,minimum_sell_quote_raw
+                   FROM paper_localnet_candidate_intents WHERE intent_id=$1""",
+                uuid.UUID(created["intent_id"]),
+            )
+        self.assertEqual(row["route_venue"], "pump")
+        self.assertIsNone(row["pool_address"])
+        self.assertEqual(row["bonding_curve_address"], curve_address)
+        self.assertEqual(row["buy_token_amount_raw"], 200_000_000)
+        self.assertEqual(row["minimum_buy_token_raw"], 199_000_000)
+        self.assertEqual(row["minimum_sell_quote_raw"], 80_000_000)
 
     async def test_localnet_intent_rejects_superseded_watch_observation(self):
         mint = b58encode(uuid.uuid4().bytes * 2)

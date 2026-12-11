@@ -612,44 +612,55 @@ impl PaperLedgerClient {
     }
 
 
-    /// Persist a localnet-only simulation intent after the exact strategy decision
-    /// and PumpSwap economics gate have passed. This does not create a fill or
-    /// authorize Mainnet execution.
+    /// Persist a venue-typed localnet simulation intent after the exact strategy
+    /// decision and route economics gate have passed. This never creates a fill
+    /// or authorizes Mainnet execution.
     pub fn record_localnet_candidate_intent(
         &self,
         account_id: &str,
         mint: &str,
         observation_id: &str,
         strategy_input_envelope: &str,
-        pool_address: &str,
+        route_venue: &str,
+        route_address: &str,
         route_slot: u64,
         route_observed_at_ms: u64,
         quote_input_raw: u64,
-        pumpswap_assessment_json: &str,
+        assessment_json: &str,
     ) -> Result<String, PaperLedgerClientError> {
         let valid_pubkey = |value: &str| {
             (32..=44).contains(&value.len()) && value.bytes().all(
                 |b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'I' | b'O' | b'l')
             )
         };
+        let assessment_key = match route_venue {
+            "pump" => "pump_curve_assessment",
+            "pumpswap" => "pumpswap_assessment",
+            _ => return Err(PaperLedgerClientError("unsupported localnet route venue".into())),
+        };
         if account_id.is_empty() || account_id.len() > 64
-            || !valid_pubkey(mint) || !valid_pubkey(pool_address)
+            || !valid_pubkey(mint) || !valid_pubkey(route_address)
             || observation_id.is_empty() || observation_id.len() > 128
             || route_slot == 0 || route_observed_at_ms == 0 || quote_input_raw == 0
             || strategy_input_envelope.len() < 2 || strategy_input_envelope.len() > 28_000
             || !is_json_object(strategy_input_envelope)
-            || !is_json_object(pumpswap_assessment_json) {
+            || !is_json_object(assessment_json) {
             return Err(PaperLedgerClientError("invalid localnet candidate intent payload".into()));
         }
         let digest = sha256_hex(strategy_input_envelope.as_bytes());
         let idempotency_scope = format!("{}|{}", account_id, observation_id);
         let idempotency_key = format!("localnet-intent-{}", sha256_hex(idempotency_scope.as_bytes()));
+        let (pool_address, bonding_curve_address) = if route_venue == "pump" {
+            ("null".to_string(), format!("\"{}\"", route_address))
+        } else {
+            (format!("\"{}\"", route_address), "null".to_string())
+        };
         let body = format!(
-            "{{\"account_id\":\"{}\",\"observation_id\":\"{}\",\"mint\":\"{}\",\"idempotency_key\":\"{}\",\"strategy_input_digest\":\"{}\",\"strategy_input_envelope\":\"{}\",\"route_venue\":\"pumpswap\",\"pool_address\":\"{}\",\"route_slot\":{},\"route_observed_at_ms\":{},\"quote_input_raw\":{},\"pumpswap_assessment\":{}}}",
+            "{{\"account_id\":\"{}\",\"observation_id\":\"{}\",\"mint\":\"{}\",\"idempotency_key\":\"{}\",\"strategy_input_digest\":\"{}\",\"strategy_input_envelope\":\"{}\",\"route_venue\":\"{}\",\"pool_address\":{},\"bonding_curve_address\":{},\"route_slot\":{},\"route_observed_at_ms\":{},\"quote_input_raw\":{},\"{}\":{}}}",
             escape_json(account_id), escape_json(observation_id), mint,
             escape_json(&idempotency_key), digest, escape_json(strategy_input_envelope),
-            pool_address, route_slot, route_observed_at_ms, quote_input_raw,
-            pumpswap_assessment_json,
+            route_venue, pool_address, bonding_curve_address, route_slot,
+            route_observed_at_ms, quote_input_raw, assessment_key, assessment_json,
         );
         self.send("POST", "/internal/v1/paper/localnet-candidate-intent", body.as_bytes())
     }
