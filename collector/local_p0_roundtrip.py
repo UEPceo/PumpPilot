@@ -111,15 +111,24 @@ async def _require_fresh_localnet_intent(
         evidence = json.loads(evidence)
     route = evidence.get("pumpfun_pumpswap_quote") if isinstance(evidence, dict) else None
     quote = route.get("quote") if isinstance(route, dict) else None
+    fee_provenance = route.get("fee_provenance") if isinstance(route, dict) else None
     if (not isinstance(route, dict) or route.get("source") != "pumpfun_pumpswap_dual_rpc"
             or route.get("pool_address") != expected_pool
             or int(route.get("slot") or 0) != int(row["route_slot"])
             or int(route.get("quote_input_raw") or 0) != int(row["quote_input_raw"])
             or int(route.get("observed_at_ms") or 0) != int(row["route_observed_at_ms"])
+            or not isinstance(fee_provenance, dict)
+            or fee_provenance.get("base_mint_owner") != str(TOKEN_PROGRAM_ID)
+            or abs(int(fee_provenance.get("provider_a_slot") or 0) - int(row["route_slot"])) > 2
+            or abs(int(fee_provenance.get("provider_b_slot") or 0) - int(row["route_slot"])) > 2
             or not isinstance(quote, dict)
+            or quote.get("costs_complete") is not True
+            or int(quote.get("quote_input_raw") or 0) != int(row["quote_input_raw"])
             or int(quote.get("buy_base_gross_raw") or 0) != int(row["buy_token_amount_raw"])
             or int(quote.get("base_received_raw") or 0) != int(row["minimum_buy_token_raw"])
-            or int(quote.get("sell_quote_net_raw") or 0) != int(row["minimum_sell_quote_raw"])):
+            or int(quote.get("sell_quote_net_raw") or 0) != int(row["minimum_sell_quote_raw"])
+            or int(quote.get("buy_transfer_fee_raw") or 0) != 0
+            or int(quote.get("sell_transfer_fee_raw") or 0) != 0):
         raise RuntimeError("localnet_intent_observation_route_mismatch")
     return dict(row)
 
