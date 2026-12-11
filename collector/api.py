@@ -2275,14 +2275,24 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
             if (not isinstance(fee_provenance, dict)
                     or fee_provenance.get("base_mint_owner") != PAPER_LOCALNET_SPL_TOKEN_PROGRAM):
                 raise web.HTTPConflict(text="localnet_intent_requires_classic_spl_mint")
+            provider_a_slot = fee_provenance.get("provider_a_slot")
+            provider_b_slot = fee_provenance.get("provider_b_slot")
+            if (isinstance(provider_a_slot, bool) or not isinstance(provider_a_slot, int)
+                    or isinstance(provider_b_slot, bool) or not isinstance(provider_b_slot, int)
+                    or provider_a_slot <= 0 or provider_b_slot <= 0
+                    or abs(provider_a_slot - route_slot) > 2
+                    or abs(provider_b_slot - route_slot) > 2
+                    or abs(provider_a_slot - provider_b_slot) > 2):
+                raise web.HTTPConflict(text="localnet_intent_dual_rpc_slot_quorum_invalid")
             try:
+                route_quote_input = int(route_quote.get("quote_input_raw") or 0)
                 route_buy_amount = int(route_quote.get("buy_base_gross_raw") or 0)
                 route_min_buy = int(route_quote.get("base_received_raw") or 0)
                 route_min_sell = int(route_quote.get("sell_quote_net_raw") or 0)
                 route_buy_transfer_fee = int(route_quote.get("buy_transfer_fee_raw") or 0)
                 route_sell_transfer_fee = int(route_quote.get("sell_transfer_fee_raw") or 0)
             except (TypeError, ValueError, AttributeError):
-                route_buy_amount = route_min_buy = route_min_sell = 0
+                route_quote_input = route_buy_amount = route_min_buy = route_min_sell = 0
                 route_buy_transfer_fee = route_sell_transfer_fee = -1
             if (not isinstance(route, dict) or route.get("source") != "pumpfun_pumpswap_dual_rpc"
                     or route.get("pool_address") != pool_address
@@ -2291,6 +2301,8 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                     or int(route.get("observed_at_ms") or 0) != route_observed_at_ms
                     or route_buy_amount != buy_token_amount_raw
                     or route_min_buy != minimum_buy_token_raw
+                    or route_quote_input != quote_input_raw
+                    or route_quote.get("costs_complete") is not True
                     or route_min_sell != minimum_sell_quote_raw
                     or route_min_buy != route_buy_amount
                     or route_buy_transfer_fee != 0
