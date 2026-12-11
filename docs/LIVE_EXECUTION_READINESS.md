@@ -14,6 +14,20 @@ The current mainnet preflight simulates the unsigned BUY transaction on two RPC 
 
 `collector/live_runtime_adapter.py` is an observe-only bridge. `collector/turnkey_signer.py` performs Turnkey connectivity and key-match preflight. It now also contains an isolated Devnet-only `sign_devnet_transaction` primitive gated by `PUMPPILOT_DEVNET_SIGNING_APPROVED=true` and `PUMPPILOT_EXECUTION_CLUSTER=devnet`; it signs a supplied versioned transaction and returns it without broadcasting. The function is not yet wired to an execution endpoint or order lifecycle. There is still no implemented end-to-end LIVE transaction builder, execution submission, confirmation, or fill reconciliation path. The current Android app therefore must not present the observer toggle as real-money trading activation.
 
+## Jupiter route-pool snapshot quorum (PR #438, 2026-12-11)
+
+PR #438 is merged into main (merge commit `19a446de`; CI 7/7). The
+Jupiter route-pool evidence validator now requires explicit dual-provider
+state agreement, a recalculated SHA-256 digest over the ordered address/pre/post
+snapshot arrays, valid pre/post slots with no more than two slots of spread
+between providers, and rejects malformed or duplicate account snapshots.
+The output retains the provider agreement and slot evidence.
+
+This is still not semantic AMM instruction decoding, exact same-bank
+pre/post delta evidence, or a stateful BUY→SELL round trip. In particular,
+`exact_delta_ready` remains false unless the same-slot condition is actually
+proven. No signing, broadcast, or LIVE authorization is added by this PR.
+
 ## Follow-up — PAPER localnet versus Mainnet execution readiness (2026-12-11)
 
 PR #418 and PR #419 are merged into main. The localnet-intent path
