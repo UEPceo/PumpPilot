@@ -16,18 +16,19 @@ The current mainnet preflight simulates the unsigned BUY transaction on two RPC 
 
 ## Follow-up — PAPER localnet versus Mainnet execution readiness (2026-12-11)
 
-PR #418 adds a separate PumpSwap SPL localnet-intent path. It creates a fresh
-per-intent validator ledger from public account clones, executes BUY then exact
-raw-amount SELL only against loopback, and imports the resulting PAPER fill
-only after finalized journal evidence is reconciled. This is a localnet
-simulation result, not a Mainnet transaction simulation or execution permit.
+PR #418 and PR #419 are merged into main. The localnet-intent path
+creates a fresh per-intent validator ledger from public account clones,
+executes BUY then exact raw-amount SELL only against loopback, and imports the
+resulting PAPER fill only after finalized journal evidence is reconciled.
+This is a localnet simulation result, not a Mainnet transaction simulation or
+execution permit. VPS deployment and runtime acceptance remain separate.
 
-PR #414 adds a strict venue-neutral evidence validator, but it is still draft
-and must not be merged as-is: its `paper_fill_evidence_ready()` check is on the
-legacy model-only Jupiter entry helper, which is no longer called by the active
-candidate path after PR #418. The validator also has no connected Pump,
-PumpSwap or Jupiter transaction-evidence producer. Its presence does not make
-any quote executable.
+PR #420 is merged into main as a standalone, venue-neutral execution-evidence
+validator (`collector/execution_readiness.py`) with unit tests. It validates
+evidence supplied by a producer; it does not build transactions, simulate
+Mainnet, or create evidence itself. The old PR #414 daemon changes remain
+unmerged and must not be treated as part of main. The validator is not yet
+connected to the Pump curve, PumpSwap or Jupiter producer paths.
 
 Keep these states distinct:
 - `paper_simulation_ready`: a route-bound localnet BUY/SELL completed and was
@@ -37,13 +38,16 @@ Keep these states distinct:
   It cannot be inferred from localnet evidence or quote-only observations.
 
 Current blockers for Mainnet execution readiness:
-- Pump bonding curve and PumpSwap quote pollers remain observational; the
-  pollers do not yet emit built, simulated, transaction-hash-bound evidence.
-- The existing unsigned Pump/PumpSwap instruction builder is not yet wired to
-  the strict evidence validator and a Mainnet-sourced, dual-provider-aligned
-  simulation evidence producer.
-- Jupiter still lacks a stateful route clone for BUY followed by SELL against
-  the same post-BUY account state.
+- Pump curve and PumpSwap quote pollers remain observational. They calculate
+  fee-aware reserve estimates but do not produce transaction-hash-bound,
+  account-delta simulation evidence.
+- An unsigned Pump/PumpSwap instruction builder and Mainnet plan wrapper exist,
+  but they are not yet connected to a producer that builds the exact BUY/SELL
+  legs, simulates them, extracts exact pre/post account deltas and feeds the
+  result into `assess_execution_readiness()`.
+- Jupiter order preflight builds and dual-RPC simulates an unsigned BUY and
+  obtains a size-matched SELL quote. It does not simulate the SELL against the
+  post-BUY state or produce a continuous BUY→SELL account-state digest.
 - Token-2022 transfer-fee evidence must be supported end-to-end for each
   venue; the localnet PumpSwap path currently blocks it.
 
