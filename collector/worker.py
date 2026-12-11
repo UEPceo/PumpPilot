@@ -1163,6 +1163,20 @@ def should_pause_pending_retries(
     return occupancy >= high_watermark
 
 
+def pending_retry_batch_limit(
+    queue_paused: bool, consecutive_yields: int,
+    max_consecutive_yields: int, normal_batch_size: int,
+) -> int:
+    """Return zero while yielding, one for a fair-share retry, or the normal batch."""
+    if not 1 <= max_consecutive_yields <= 20:
+        raise ValueError("collector_pending_retry_yield_limit_invalid")
+    if not 1 <= normal_batch_size <= 100:
+        raise ValueError("collector_pending_retry_batch_size_invalid")
+    if not queue_paused:
+        return normal_batch_size
+    return 0 if consecutive_yields <= max_consecutive_yields else 1
+
+
 def validate_pending_retry_config() -> None:
     """Fail fast on deterministic pending-retry configuration errors."""
     if not 1 <= PENDING_RETRY_BATCH_SIZE <= 100 or PENDING_RETRY_INTERVAL_SECONDS <= 0:
@@ -1215,7 +1229,11 @@ async def reprocess_pending(
         ) if decode_queue is not None else False
         if retry_paused:
             consecutive_yields += 1
-            if consecutive_yields <= PENDING_RETRY_MAX_CONSECUTIVE_YIELDS:
+            retry_batch_limit = pending_retry_batch_limit(
+                True, consecutive_yields,
+                PENDING_RETRY_MAX_CONSECUTIVE_YIELDS, PENDING_RETRY_BATCH_SIZE,
+            )
+            if retry_batch_limit == 0:
                 now = asyncio.get_running_loop().time()
                 if now - last_backpressure_log >= 30:
                     LOG.info(
@@ -1230,7 +1248,6 @@ async def reprocess_pending(
                 continue
             # Reserve one retry slot after bounded live-priority yields. It uses
             # the same semaphore and dual-provider gates as live work.
-            retry_batch_limit = 1
             consecutive_yields = 0
             LOG.info(
                 "pending_retry_fair_share queue_depth=%s queue_capacity=%s batch_limit=1",
@@ -1238,7 +1255,10 @@ async def reprocess_pending(
             )
         else:
             consecutive_yields = 0
-            retry_batch_limit = PENDING_RETRY_BATCH_SIZE
+            retry_batch_limit = pending_retry_batch_limit(
+                False, 0, PENDING_RETRY_MAX_CONSECUTIVE_YIELDS,
+                PENDING_RETRY_BATCH_SIZE,
+            )
         claimed = []
         try:
             async with pool.acquire() as conn:
