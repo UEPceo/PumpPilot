@@ -21,7 +21,7 @@ El primer stack VPS está en [deployment/docker-compose.yml](deployment/docker-c
 
 ## Estado actual y límites
 
-La rama de trabajo añade feed Solana Android de solo lectura, decoder Pump/PumpSwap, quorum/backfill, memoria portátil cifrada y un puente JNI inicial. La infraestructura VPS ahora incluye compose para Postgres, migraciones, API, collector dual-RPC y paper supervisor. Faltan conectar eventos normalizados del collector con decisiones/entradas paper end-to-end, desacoplar el ledger del backend interno, validar walk-forward con dataset real y añadir API segura de control para Android. Turnkey signing, quote ejecutable y broadcast siguen bloqueados para LIVE.
+La infraestructura del repo incluye collector dual-RPC, observaciones estratégicas y una cola de intenciones localnet separada de fills. C9 (#418/#419) desacopla intención de simulación y ledger por intención; C13 (#425) añade Pump bonding-curve como venue tipado en API/Rust/worker/runner, con verificación dual-RPC de curva, global, fee config y vault ATAs. La migración 073 y la aceptación controlada siguen pendientes en VPS; el worker localnet continúa desactivado por defecto. Siguen pendientes los productores de evidencia transaccional Mainnet de C12, el walk-forward OOS con datos reales y la validación del ciclo operativo completo. Turnkey signing, broadcast y LIVE siguen bloqueados.
 
 ## Validación de edge
 
@@ -41,10 +41,11 @@ cargo run --locked --bin virtual_lab -- --repeat 3
 
 El laboratorio sintético valida reglas deterministas, no demuestra edge. Ver [VPS_RUNTIME_MIGRATION.md](docs/VPS_RUNTIME_MIGRATION.md) y [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-## Pump.fun live curve observations
+## Pump.fun curve quotes y PAPER localnet
 
-The collector reads Pump bonding-curve account state directly from two independent Solana HTTPS RPC providers at `confirmed` commitment, derives the documented `bonding-curve` PDA, checks provider agreement, and stores size-specific **gross** buy/sell curve estimates. The internal market-context and candidate-queue APIs pass this evidence to the Rust paper supervisor, which stores it with its WATCH observations.
+El collector obtiene estado de bonding curve desde dos RPC Solana independientes, deriva la PDA y calcula cotizaciones netas de tamaño específico cuando la evidencia de fees está completa. El modelo incluye fees dinámicas de protocolo/creator y transfer fees Token-2022 cuando están disponibles. Los costes de cadena que aún no se observan —network fee de la transacción, ATA/rent y Jito tip— permanecen explícitamente incompletos; por tanto, el PnL all-in no se inventa y `execution_ready=false`.
 
-This is not a call to an undocumented Pump.fun website endpoint. Pump.fun's official developer API is a read API for profiles, graph, content, leaderboards and public wallet positions; it does not document a market-quote route. The quote observer therefore uses Pump's published on-chain account layout and Solana RPC. It currently supports SOL-quoted, non-graduated bonding curves only. Graduated PumpSwap pools and non-SOL quote mints remain unavailable.
+La cola de intenciones localnet ahora admite PumpSwap y Pump curve como venues distintos. Para Pump curve, el manifiesto comprueba en dos RPC la identidad/estado de mint, bonding curve, WSOL, global, fee config, event authority y vault ATAs; exige SPL clásico y slots alineados. El worker usa un ledger nuevo por intención y ejecuta BUY→SELL solo contra validator loopback. La evidencia localnet solo puede alimentar PAPER después de reconciliar el journal; nunca equivale a ejecución Mainnet.
 
-**Important:** these are gross constant-product estimates, not executable quotes. Protocol/creator dynamic fees, Token-2022 transfer fees, ATA/rent, priority fees, tips and actual transaction simulation are not included. The records explicitly set `fee_schedule_complete=false` and `execution_ready=false`. The paper supervisor stores them as evidence but cannot turn them into entries or fills. Full fee-tier decoding, PumpSwap pool quote support, exact size-specific net quotes, StrategyInput construction and the complete paper entry/exit loop remain mandatory before the executor can open paper positions.
+PR #425 está fusionada en main (merge `6b29c68`, CI 7/7). La migración 073, junto con la 072 de C9, y la aceptación controlada en VPS siguen pendientes. El worker continúa desactivado por defecto y no se ha desplegado esta ruta.
+
