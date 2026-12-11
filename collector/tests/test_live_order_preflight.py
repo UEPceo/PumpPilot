@@ -116,8 +116,10 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
             "price_impact": "0.01", "fee_bps": 5, "fee_mint": mint,
             "network_fees": {}, "missing_network_fees": [],
             "observed_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc),
+            "route_pools": [route_account],
             "transaction_integrity": {
                 "valid": True, "all_account_keys": [taker, route_account],
+                "invoked_program_ids": [str(MEMO_PROGRAM)],
                 "account_identity_sha256": "d" * 64,
                 "instruction_account_evidence": [{
                     "program_id": str(MEMO_PROGRAM),
@@ -146,6 +148,11 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
             "transaction_sha256": "a" * 64, "message_sha256": "b" * 64,
             "account_snapshots": {
                 "exact_delta_ready": False, "state_digest_sha256": "c" * 64,
+                "accounts": [{
+                    "address": route_account,
+                    "pre": {"owner": str(MEMO_PROGRAM), "executable": False},
+                    "post": {"owner": str(MEMO_PROGRAM), "executable": False},
+                }],
             },
         }
         simulation_mock = AsyncMock(return_value=simulation)
@@ -171,6 +178,14 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(route_account, result["account_identity_evidence"]["transaction_account_keys"])
         self.assertEqual(result["account_identity_evidence"]["account_identity_sha256"], "d" * 64)
         self.assertIn(route_account, simulation_mock.await_args.kwargs["account_addresses"])
+        self.assertEqual(
+            result["account_identity_evidence"]["route_pool_owner_evidence"],
+            [{
+                "pool": route_account, "owner_program": str(MEMO_PROGRAM),
+                "owner_is_invoked_program": True, "pool_is_non_executable": True,
+                "pre_post_owner_stable": True,
+            }],
+        )
 
 
 class LiveOrderPreflightParserTests(unittest.TestCase):
@@ -200,7 +215,9 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
             "signatureFeeLamports": 5000,
             "prioritizationFeeLamports": 0,
             "rentFeeLamports": 2039280,
-            "routePlan": [{"swapInfo": {"label": "PumpSwap"}}],
+            "routePlan": [{"swapInfo": {
+                "label": "PumpSwap", "ammKey": str(Pubkey.new_unique()),
+            }}],
         }
 
     def parse(self, payload):
