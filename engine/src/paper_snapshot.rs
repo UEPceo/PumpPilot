@@ -612,8 +612,7 @@ pub fn assess_jupiter_round_trip_quote(
         && quote.simulated
         && quote.execution_ready
         && quote.buy_price_impact_pct.abs() <= 2.0
-        && quote.sell_price_impact_pct.abs() <= 2.0
-        && stressed_net_return_pct.is_some_and(|value| value > 0.0);
+        && quote.sell_price_impact_pct.abs() <= 2.0;
     if !paper_simulation_eligible {
         reasons.push("validated_paper_execution_model_unavailable");
     }
@@ -1676,6 +1675,15 @@ mod tests {
         let assessment = assess_jupiter_round_trip_quote(&quote).unwrap();
         assert!(assessment.paper_simulation_eligible);
         assert!(!assessment.entry_eligible);
+
+        // Executability is not profitability. A fully simulated, fee-complete
+        // round trip can be PAPER-fill eligible while its realized route return
+        // is negative; the strategy/edge gate decides whether to open it.
+        let mut negative_round_trip = quote.clone();
+        negative_round_trip.sell_output_lamports = 90_000_000;
+        let negative_assessment = assess_jupiter_round_trip_quote(&negative_round_trip).unwrap();
+        assert!(negative_assessment.paper_simulation_eligible);
+        assert!(negative_assessment.stressed_net_return_pct.is_some_and(|value| value < 0.0));
 
         let mut indicative = quote.clone();
         indicative.quote_only = true;
