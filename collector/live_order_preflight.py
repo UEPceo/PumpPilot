@@ -535,7 +535,7 @@ def validate_jupiter_route_pool_owner_evidence(
                 or post.get("executable") is not False
                 or pre.get("owner") not in allowed_owners
                 or pre.get("owner") != post.get("owner")):
-            raise LiveOrderPreflightError("jupiter_route_pool_owner_not_bound_to_invoked_program")
+            raise LiveOrderPreflightError("jupiter_route_pool_owner_not_allowlisted_or_stable")
         evidence.append({
             "pool": pool, "owner_program": pre["owner"],
             "owner_is_allowlisted_amm_program": True,
