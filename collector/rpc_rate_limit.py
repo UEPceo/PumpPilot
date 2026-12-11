@@ -85,6 +85,15 @@ def _minimum_interval_seconds(provider_id: str) -> float:
     return interval
 
 
+def validate_provider_rate_limit_config() -> None:
+    """Validate shared and configured A/B/C pacing values before tasks start."""
+    _minimum_interval_seconds("__unconfigured_provider__")
+    for suffix in ("A", "B", "C"):
+        provider_id = os.getenv(f"SOLANA_PROVIDER_{suffix}_ID", "").strip()
+        if provider_id:
+            _minimum_interval_seconds(provider_id)
+
+
 def provider_rate_metrics_snapshot(reset: bool = False) -> list[dict]:
     """Return bounded in-memory slot/wait counters for periodic diagnostics."""
     now = asyncio.get_running_loop().time()
