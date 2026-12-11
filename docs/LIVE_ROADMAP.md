@@ -305,7 +305,7 @@ Cada PR con CI 14/14 en verde y merge commit, nunca squash ni rebase-merge.
 | C6 | Superficie Android del kill switch | PR fusionada, CI 14/14 |
 | C7 | Exención de edge en el import localnet (P0-2) | PR fusionada, CI 14/14 |
 | C8 | Higiene Turnkey pendiente: la clave API debe seguir siendo un usuario de servicio no-root en la sub-org dedicada, solo firma en la key Devnet; rotar de inmediato si se expone | Verificado y documentado en `docs/SECURITY.md` |
-| C9 | Desacoplar la intención de simulación localnet del fill/decisión PAPER: cola idempotente propia, productor Rust, worker y runner ligados a observación, StrategyInput digest y pool exacta; conservar el importador validado existente | Implementación en rama `feat/localnet-paper-intents-2026-12-11`: migración 072, API HMAC, productor Rust, worker y runner; pendiente CI y revisión; worker sigue desactivado y VPS intacta |
+| C9 | Desacoplar la intención de simulación localnet del fill/decisión PAPER: cola idempotente propia, productor Rust, worker y runner ligados a observación, StrategyInput digest, pool y notional exactos; conservar el importador validado existente | Implementación inicial en rama `feat/localnet-paper-intents-2026-12-11`: migración 072, API HMAC, productor Rust, worker idempotente y runner PumpSwap SPL ligado a raw amounts; Token-2022 bloqueado; pendiente CI/revisión; worker desactivado y VPS intacta |
 
 ## 5. Fase D — Modo calibración PAPER y cohorte
 
