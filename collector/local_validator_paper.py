@@ -657,4 +657,9 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             "simulation_evidence": simulation_evidence,
             "simulation_only":False, "signed":True, "broadcast":True,
             "cluster":"localnet", "payer":self.payer_pubkey,
+            "quote_age_ms":quote_age_ms,
+            "pre_state_digest":_account_state_digest(before_values, addresses),
+            "post_state_digest":_account_state_digest(after_values, addresses),
+            "simulation_slot":simulation_deltas["simulation_slot"],
+            "observed_slot":after_slot,
             "journal_execution_id":str(journal_execution_id), "journal_status":"reconciled"}
