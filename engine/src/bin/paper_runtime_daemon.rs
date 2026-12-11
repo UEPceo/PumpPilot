@@ -1662,6 +1662,40 @@ fn fetch_fresh_position_exit_quote(
     Ok(Some(fresh))
 }
 
+fn load_position_exit_quotes(
+    client: &PaperLedgerClient,
+    positions: &[pumppilot_engine::paper_execution::PaperPosition],
+    concurrency: usize,
+) -> HashMap<String, Result<Option<FreshPositionExitQuote>, String>> {
+    let concurrency = concurrency.clamp(1, 32);
+    let mut quotes = HashMap::with_capacity(positions.len());
+    for batch in positions.chunks(concurrency) {
+        let results = thread::scope(|scope| {
+            let handles = batch.iter().map(|position| {
+                let client = client.clone();
+                let position = position.clone();
+                scope.spawn(move || {
+                    let position_id = position.position_id.clone();
+                    (position_id, fetch_fresh_position_exit_quote(&client, &position))
+                })
+            }).collect::<Vec<_>>();
+            handles.into_iter().map(|handle| handle.join()).collect::<Vec<_>>()
+        });
+        for (index, result) in results.into_iter().enumerate() {
+            match result {
+                Ok((position_id, quote)) => { quotes.insert(position_id, quote); }
+                Err(_) => {
+                    quotes.insert(
+                        batch[index].position_id.clone(),
+                        Err("position_exit_quote_worker_panicked".to_string()),
+                    );
+                }
+            }
+        }
+    }
+    quotes
+}
+
 fn execute_review_exit_if_ready(
     client: &PaperLedgerClient,
     account_id: &str,
@@ -1724,6 +1758,15 @@ fn persist_and_apply_market_directives(
         client.ohlcv_history(mint, 120).unwrap_or_else(|_| unavailable_ohlcv())
     });
     let market_fetch_ms = market_fetch_started.elapsed().as_millis();
+    // Fetch exact-quantity sell quotes concurrently with a bounded worker
+    // count. Quotes are obtained immediately before position evaluation so
+    // sequential per-position RPC latency cannot stale the first positions.
+    let position_snapshots = positions.iter()
+        .filter_map(|(position_id, _, _)| book.position(position_id).cloned())
+        .collect::<Vec<_>>();
+    let mut fresh_sell_quotes = load_position_exit_quotes(
+        client, &position_snapshots, market_concurrency,
+    );
     let position_processing_started = Instant::now();
     let mut directives_written = 0usize;
     let cause_before = book.risk_state().entry_freeze_cause.clone();
@@ -1747,12 +1790,10 @@ fn persist_and_apply_market_directives(
         // Fetch a real sell quote for this position's exact remaining token
         // quantity. Failures stay fail-closed and are reflected in the
         // adaptive observation; never substitute a fixed-size quote.
-        let (fresh_sell_quote, sell_quote_error) = match book.position(&position_id) {
-            Some(position) => match fetch_fresh_position_exit_quote(client, position) {
-                Ok(quote) => (quote, None),
-                Err(error) => (None, Some(error)),
-            },
-            None => (None, Some("position_missing_during_sell_quote_check".to_string())),
+        let (fresh_sell_quote, sell_quote_error) = match fresh_sell_quotes.remove(&position_id) {
+            Some(Ok(quote)) => (quote, None),
+            Some(Err(error)) => (None, Some(error)),
+            None => (None, Some("position_exit_quote_result_missing".to_string())),
         };
         let sell_quote_fresh = book.position(&position_id)
             .zip(fresh_sell_quote.as_ref())
@@ -1760,6 +1801,8 @@ fn persist_and_apply_market_directives(
             .unwrap_or(false);
         if let Some(error) = sell_quote_error.as_deref() {
             eprintln!("paper_runtime_sell_quote_unavailable position_id={} reason={}", position_id, error);
+        } else if fresh_sell_quote.is_none() {
+            eprintln!("paper_runtime_sell_quote_unavailable position_id={} reason=quote_or_metadata_stale_incomplete_or_invalid", position_id);
         }
         let observation = RegimeObservation {
             feed_healthy: context.feed_healthy && context.market_data_fresh,
