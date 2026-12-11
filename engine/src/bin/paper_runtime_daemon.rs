@@ -659,17 +659,22 @@ fn process_local_validator_roundtrips(
 /// (`fetch_pumpswap_snapshot` / `fetch_dual_rpc_account_batch`).
 const PUMPSWAP_QUOTE_DUAL_RPC_SOURCE: &str = "pumpfun_pumpswap_dual_rpc";
 
-/// PumpSwap is currently an independent economic gate only. The PAPER
-/// fill price, token quantity, fees and sell proceeds are derived from the
-/// Jupiter round-trip quote above. A PumpSwap quote cannot authorize the
-/// localnet worker until the fill itself is derived from the same pool.
+/// Legacy model-fill binding kill switch. It remains false because the
+/// retired model-only PAPER fill was priced from Jupiter, not PumpSwap.
+/// It does NOT control the localnet candidate-intent path: that path binds
+/// the exact PumpSwap pool/quote identity, then builds and executes PumpSwap
+/// BUY→SELL instructions against a loopback validator. The resulting evidence
+/// is localnet PAPER evidence only, never Mainnet execution_ready.
 const PUMPSWAP_ROUTE_FILL_BINDING_ENABLED: bool = false;
 
-/// PumpSwap route binding for one candidate entry decision.
-/// `route_identity_verified` covers only observed pool identity and quote
-/// provenance. `verified` additionally requires proof that the PAPER fill
-/// itself was priced from this same PumpSwap pool. The current fill is based
-/// on Jupiter, so this worker-facing binding remains disabled.
+/// PumpSwap route binding for one candidate decision.
+/// `route_identity_verified` covers the fresh dual-RPC pool identity and
+/// quote provenance used to enqueue a localnet-only intent.
+/// `verified` is a separate legacy verdict requiring the retired PAPER fill
+/// itself to have been priced from that same PumpSwap pool; it deliberately
+/// remains false while the legacy model-fill path is disabled. The localnet
+/// worker uses route identity plus exact route fingerprint and raw amounts,
+/// not this legacy `verified` field.
 struct PumpswapRouteBinding {
     pool: String,
     slot: u64,
