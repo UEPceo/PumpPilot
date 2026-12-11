@@ -71,6 +71,7 @@ class LocalPumpRoundTripEvidenceTests(unittest.TestCase):
 
     def test_rejects_discontinuous_finalized_account_state(self):
         self.sell["pre_state_digest"] = "9" * 64
+        self.sell["simulation_evidence"]["pre_state_digest"] = "9" * 64
         with self.assertRaisesRegex(LocalValidatorError, "state_discontinuity"):
             validate_local_round_trip_pair(buy=self.buy, sell=self.sell, mint=self.mint)
 
