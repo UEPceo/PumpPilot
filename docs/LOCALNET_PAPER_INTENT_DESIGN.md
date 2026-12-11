@@ -129,7 +129,7 @@ La primera versión del worker invocaba el runner con su ledger persistente por 
 (`/data/localnet`) y sin `--fresh`. Eso podía reutilizar el estado de pool clonado
 por una intención anterior, aunque la nueva intención tuviera una cotización dual-RPC
 más reciente. La rama de seguimiento corrige el aislamiento: usa
-`PAPER_LOCALNET_LEDGER_ROOT` (por defecto `/data/localnet-intents`), crea un
+`PAPER_LOCALNET_LEDGER_ROOT` (por defecto `/data/localnet/intents`), crea un
 subdirectorio derivado del UUID de cada intención y lanza el runner con `--fresh`.
 No se comparte estado de pool entre intenciones. El directorio se conserva para
 auditoría/reconciliación; requiere política de retención antes de uso sostenido.
