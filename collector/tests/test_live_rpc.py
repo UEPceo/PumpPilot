@@ -359,7 +359,7 @@ def _signed_memo_pair():
 
 def _account_info(owner: str, lamports: int, data: bytes) -> dict:
     return {
-        "owner": owner, "lamports": lamports,
+        "owner": owner, "lamports": lamports, "executable": False,
         "data": [base64.b64encode(data).decode("ascii"), "base64"],
     }
 
