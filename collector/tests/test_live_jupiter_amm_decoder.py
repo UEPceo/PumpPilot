@@ -66,6 +66,8 @@ class JupiterAmmSemanticDecoderTests(unittest.TestCase):
         }
         self.snapshots = {
             self.pool: self._snapshot({"owner": self.program, "executable": False}),
+            self.account_map["global_config"]: self._snapshot({"owner": self.program, "executable": False}),
+            self.account_map["fee_config"]: self._snapshot({"owner": FEE_PROGRAM_ID, "executable": False}),
             self.base_mint: self._snapshot({"owner": TOKEN_PROGRAM_ID, "executable": False}),
             self.quote_mint: self._snapshot({"owner": TOKEN_PROGRAM_ID, "executable": False}),
             self.pool_base_vault: self._snapshot({
@@ -176,6 +178,8 @@ class JupiterAmmSemanticDecoderTests(unittest.TestCase):
             return {"pre": {"owner": owner, "executable": False, **extra},
                     "post": {"owner": owner, "executable": False, **extra}}
         snapshots[curve] = state(program)
+        snapshots[accounts["global"]] = state(program)
+        snapshots[accounts["fee_config"]] = state(FEE_PROGRAM_ID)
         snapshots[base] = state(TOKEN_PROGRAM_ID)
         snapshots[quote] = state(TOKEN_PROGRAM_ID)
         for field, mint, owner in (
