@@ -53,6 +53,7 @@ from .live_rpc import (
     reconcile_dual_finalized_swaps,
     resolve_mainnet_rpc_endpoints,
     simulate_signed_on_two_rpcs,
+    simulate_unsigned_on_two_rpcs,
     verify_signed_transaction_pair,
     wait_finalized_on_two_rpcs,
 )
@@ -756,6 +757,24 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
             )
         else:
             account_quorum = {"dual_rpc_account_quorum": False, "venue": "jupiter"}
+
+        # Simulate the exact unsigned message on both Mainnet providers before
+        # asking Turnkey for a signature. A failed/stale/disputed simulation
+        # therefore cannot consume a signing request. This is only a single-leg
+        # preflight; it does not prove stateful BUY→SELL continuity or
+        # execution_ready.
+        unsigned_simulation = await simulate_unsigned_on_two_rpcs(
+            session, rpc_a, rpc_b, unsigned_plan["unsigned_transaction_base64"],
+        )
+        await append_execution_event(
+            conn, eid, "unsigned_dual_simulation_passed", "dual_rpc",
+            {"rpc_a": unsigned_simulation["rpc_a"],
+             "rpc_b": unsigned_simulation["rpc_b"],
+             "message_sha256": unsigned_simulation["message_sha256"],
+             "signature_verified": False, "execution_ready": False,
+             "account_quorum": account_quorum},
+        )
+
         signed = await _sign_live_plan(session, unsigned_plan=unsigned_plan, request=request)
         signed_b64 = signed["signed_transaction"]
         signature = verify_signed_transaction_pair(
