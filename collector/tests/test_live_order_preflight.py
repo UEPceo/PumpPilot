@@ -330,6 +330,14 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
                 raw, expected_taker=TAKER, allowed_program_ids={str(MEMO_PROGRAM)},
             )
 
+    def test_route_plan_requires_a_valid_amm_pool_address(self):
+        payload = self.payload()
+        payload["routePlan"][0]["swapInfo"].pop("ammKey")
+        with self.assertRaisesRegex(
+            LiveOrderPreflightError, "route_amm_pool_address_invalid_or_missing"
+        ):
+            self.parse(payload)
+
     def test_order_preflight_requires_explicit_program_allowlist(self):
         os.environ.pop("PUMPPILOT_LIVE_ALLOWED_PROGRAM_IDS", None)
         with self.assertRaisesRegex(LiveOrderPreflightError, "jupiter_program_allowlist_missing"):
