@@ -1,6 +1,6 @@
 # PumpPilot — Separación de intención de simulación localnet y fill PAPER
 
-Estado: diseño de implementación pendiente de revisión; auditado contra `main @ 67e7717b05a899e4413d5c69d194cb3cab10165a` (11 dic 2026). No desplegado ni activado.
+Estado: implementación inicial en rama `feat/localnet-paper-intents-2026-12-11`; pendiente CI/revisión; no desplegado ni activado. El contrato de diseño fue auditado contra `main @ 67e7717b05a899e4413d5c69d194cb3cab10165a` (11 dic 2026). No desplegado ni activado.
 
 ## 1. Problema verificado
 
