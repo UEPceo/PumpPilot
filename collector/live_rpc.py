@@ -281,7 +281,7 @@ def _decode_base58_instruction_data(value: str) -> bytes:
         number = number * 58 + digit
     decoded = number.to_bytes((number.bit_length() + 7) // 8, "big") if number else b""
     leading_zeroes = len(value) - len(value.lstrip("1"))
-    return (b"\\x00" * leading_zeroes) + decoded
+    return (b"\x00" * leading_zeroes) + decoded
 
 def _inner_instruction_evidence(
     simulation_result: dict[str, Any], account_keys: list[str],
