@@ -867,6 +867,7 @@ fn pumpswap_quote_matches_entry_size(
     quote.quote_input_raw == quote_size_lamports
 }
 
+#[allow(dead_code)] // Retained for the separately gated model-only research path; localnet intents never call it.
 fn open_candidate_paper_position(
     client: &PaperLedgerClient,
     account_id: &str,
@@ -1159,9 +1160,8 @@ fn open_candidate_paper_position(
 }
 
 fn process_candidate_preselection(
-    client: &PaperLedgerClient, account_id: &str, book: &mut PaperBook,
-    runtime: &mut AdaptiveNetEdgeRuntime, calibration_ready: bool,
-    calibration_mode_allowed: bool,
+    client: &PaperLedgerClient, account_id: &str,
+    runtime: &mut AdaptiveNetEdgeRuntime, calibration_mode_allowed: bool,
 ) -> Result<(usize, Option<String>), String> {
     let candidate_batch_size: usize = env::var("PAPER_CANDIDATE_BATCH_SIZE")
         .unwrap_or_else(|_| "20".into()).parse()
@@ -1475,9 +1475,8 @@ fn process_candidate_preselection(
             readiness_evidence, adapter_status, audit_source_envelope, missing_evidence, pumpfun_curve_quote,
             pumpfun_pumpswap_quote, quote_assessment_json, pumpswap_assessment_json, paper_entry_submitted
         );
-        // Do not publish an EnterPaper decision until the persistent PAPER
-        // position has actually been committed. The localnet worker consumes the
-        // newest decision, so a pending WATCH must remain authoritative across crashes.
+        // The strategy observation is durable before the independent localnet
+        // intent is created. Neither row is a fill or a PAPER position.
         let entry_candidate = quote_assessment_json.contains("\"quote_model_eligible\":true")
             && pumpswap_assessment_json.contains("\"quote_model_eligible\":true")
             && (decision_json.contains("\"action\":\"EnterPaper\"")
@@ -2555,7 +2554,7 @@ fn run() -> Result<(), String> {
         }
 
         let (candidate_observations, candidate_error) =
-            match process_candidate_preselection(&client, &account_id, &mut book, &mut runtime, calibration.ready, calibration.calibration_mode_enabled) {
+            match process_candidate_preselection(&client, &account_id, &mut runtime, calibration.calibration_mode_enabled) {
                 Ok((count, error)) => (count, error),
                 Err(error) => {
                     // Candidate ingestion is advisory only. Existing positions continue to be
