@@ -109,6 +109,17 @@ class PumpSwapNetQuoteTests(unittest.TestCase):
         with self.assertRaisesRegex(PumpSwapQuoteError, "boost_pool_not_supported"):
             quote_pumpswap_round_trip(snapshot, 1_000_000)
 
+    def test_quote_without_observed_network_fees_withholds_all_in_pnl(self):
+        quote = quote_pumpswap_round_trip(
+            self._snapshot(), 1_000_000,
+            buy_priority_fee_raw=2_000, sell_priority_fee_raw=2_000,
+            buy_jito_tip_raw=None, sell_jito_tip_raw=None,
+        )
+        self.assertIsNone(quote.buy_network_fee_raw)
+        self.assertIsNone(quote.sell_network_fee_raw)
+        self.assertFalse(quote.costs_complete)
+        self.assertIsNone(quote.all_in_net_pnl_raw)
+
     def test_round_trip_applies_venue_fees_and_both_transfer_fees(self):
         transfer = Token2022TransferFeeConfig(
             TransferFee(0, 10_000_000, 100),
