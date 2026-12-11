@@ -610,9 +610,23 @@ async def _auto_pump_manifest(
             raise RuntimeError("pump_curve_manifest_dual_rpc_slot_disagreement")
         value_a = result_a.get("value") if isinstance(result_a, dict) else None
         value_b = result_b.get("value") if isinstance(result_b, dict) else None
-        if (not isinstance(value_a, dict) or not isinstance(value_b, dict)
-                or value_a.get("owner") != owner or value_b.get("owner") != owner
-                or value_a.get("data") != value_b.get("data")):
+        if not isinstance(value_a, dict) or not isinstance(value_b, dict):
+            raise RuntimeError(f"pump_curve_manifest_account_missing:{address}")
+        if value_a.get("owner") != owner or value_b.get("owner") != owner:
+            if address == mint:
+                raise RuntimeError("pump_curve_manifest_requires_legacy_spl_mint")
+            if address == curve:
+                raise RuntimeError("pump_curve_manifest_bonding_curve_owner_mismatch")
+            if address == str(WSOL_MINT):
+                raise RuntimeError("pump_curve_manifest_wsol_owner_mismatch")
+            if address == str(global_key):
+                raise RuntimeError("pump_curve_manifest_global_owner_mismatch")
+            if address == str(fee_config_key):
+                raise RuntimeError("pump_curve_manifest_fee_config_owner_mismatch")
+            if address == str(event_key):
+                raise RuntimeError("pump_curve_manifest_event_authority_owner_mismatch")
+            raise RuntimeError(f"pump_curve_manifest_vault_owner_mismatch:{address}")
+        if value_a.get("data") != value_b.get("data"):
             raise RuntimeError(f"pump_curve_manifest_account_quorum_mismatch:{address}")
         data = value_a.get("data")
         encoded = data[0] if isinstance(data, list) and data else ""
