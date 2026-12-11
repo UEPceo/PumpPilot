@@ -1442,10 +1442,11 @@ fn process_candidate_preselection(
                                     let reasons = assessment.reasons.iter()
                                         .map(|reason| format!("\"{}\"", reason)).collect::<Vec<_>>().join(",");
                                     pumpswap_assessment_json = format!(
-                                        "{{\"status\":\"assessed\",\"venue\":\"pumpswap\",\"pool_address\":\"{}\",\"slot\":{},\"observed_at_ms\":{},\"quote_input_raw\":{},\"quote_age_ms\":{},\"costs_complete\":{},\"round_trip_cost_fraction\":{},\"model_stressed_net_return_pct\":{},\"quote_model_eligible\":true,\"route_identity_verified\":true,\"reasons\":[{}]}}",
+                                        "{{\"status\":\"assessed\",\"venue\":\"pumpswap\",\"pool_address\":\"{}\",\"slot\":{},\"observed_at_ms\":{},\"quote_input_raw\":{},\"buy_token_amount_raw\":{},\"minimum_buy_token_raw\":{},\"minimum_sell_quote_raw\":{},\"quote_age_ms\":{},\"costs_complete\":{},\"round_trip_cost_fraction\":{},\"model_stressed_net_return_pct\":{},\"quote_model_eligible\":true,\"route_identity_verified\":true,\"reasons\":[{}]}}",
                                         route_binding.pool, route_binding.slot, route_binding.observed_at_ms,
-                                        route_binding.quote_input_raw, quote.quote_age_ms, quote.costs_complete,
-                                        cost, stressed, reasons,
+                                        route_binding.quote_input_raw, quote.buy_base_gross_raw,
+                                        quote.base_received_raw, quote.sell_quote_net_raw,
+                                        quote.quote_age_ms, quote.costs_complete, cost, stressed, reasons,
                                     );
                                 }
                             }
