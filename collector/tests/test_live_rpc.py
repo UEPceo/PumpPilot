@@ -23,6 +23,7 @@ from collector.live_rpc import (
     resolve_mainnet_rpc_endpoints,
     simulate_signed_on_two_rpcs,
     simulate_unsigned_on_two_rpcs,
+    _inner_instruction_evidence,
     verify_signed_transaction_pair,
 )
 
@@ -193,6 +194,50 @@ class LiveUnsignedSimulationTests(unittest.IsolatedAsyncioTestCase):
                 _FakeSnapshotRpcSession(pre, post, disagree_post=True),
                 RPC_A, RPC_B, unsigned, account_addresses=[wallet, token_account],
             )
+
+    def test_decodes_cpi_program_and_account_indexes_from_simulation(self):
+        program = str(Pubkey.new_unique())
+        pool = str(Pubkey.new_unique())
+        keys = [str(Pubkey.new_unique()), program, pool]
+        result = {
+            "value": {
+                "innerInstructions": [{
+                    "index": 0,
+                    "instructions": [{
+                        "programIdIndex": 1,
+                        "accounts": "2",
+                        "data": "AQID",
+                    }],
+                }],
+            },
+        }
+        evidence = _inner_instruction_evidence(result, keys)
+        self.assertEqual(len(evidence), 1)
+        self.assertEqual(evidence[0]["program_id"], program)
+        self.assertEqual(evidence[0]["account_addresses"], [pool])
+        self.assertEqual(evidence[0]["account_indexes"], [1])
+
+    def test_rejects_cpi_account_indexes_outside_transaction_keyspace(self):
+        keys = [str(Pubkey.new_unique())]
+        result = {
+            "value": {
+                "innerInstructions": [{
+                    "index": 0,
+                    "instructions": [{
+                        "programIdIndex": 0,
+                        "accounts": "2",
+                        "data": "",
+                    }],
+                }],
+            },
+        }
+        with self.assertRaisesRegex(
+            LiveExecutionError, "live_unsigned_inner_instruction_account_index_invalid"
+        ):
+            _inner_instruction_evidence(result, keys)
+
+    def test_missing_cpi_metadata_is_not_fabricated(self):
+        self.assertEqual(_inner_instruction_evidence({"value": {}}, [str(Pubkey.new_unique())]), [])
 
 
 class LiveReconciliationTests(unittest.TestCase):
