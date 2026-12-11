@@ -501,12 +501,21 @@ async def run_live_order_preflight(
     user_accounts = derive_jupiter_user_token_accounts(
         taker=taker, mint=mint, token_program=mint_evidence["token_program"],
     )
+    route_account_keys = buy["transaction_integrity"].get("all_account_keys")
+    instruction_account_evidence = buy["transaction_integrity"].get("instruction_account_evidence")
+    if (not isinstance(route_account_keys, list) or not route_account_keys
+            or any(not isinstance(address, str) for address in route_account_keys)
+            or not isinstance(instruction_account_evidence, list)):
+        raise LiveOrderPreflightError("jupiter_route_account_identity_evidence_missing")
+    account_addresses = sorted(set(route_account_keys + [
+        user_accounts["wallet"], user_accounts["input_wsol_ata"],
+        user_accounts["output_token_ata"], mint, SOL_MINT,
+    ]))
+    if len(account_addresses) > 64:
+        raise LiveOrderPreflightError("jupiter_route_account_snapshot_limit_exceeded")
     simulation = await simulate_unsigned_on_two_rpcs(
         session, rpc_a, rpc_b, buy["transaction"],
-        account_addresses=sorted({
-            user_accounts["wallet"], user_accounts["input_wsol_ata"],
-            user_accounts["output_token_ata"], mint, SOL_MINT,
-        }),
+        account_addresses=account_addresses,
     )
     simulation = {
         "passed": simulation["passed"],
@@ -524,7 +533,7 @@ async def run_live_order_preflight(
         Decimal(sell["out_amount"]) / Decimal(amount_lamports) - Decimal(1)
     ) * Decimal(100)
     missing = [
-        "instruction_account_identity_allowlist",
+        "route_account_owner_and_instruction_semantic_allowlist",
         "same_bank_pre_post_account_deltas",
         "stateful_buy_sell_round_trip_state_digest",
         "complete_stressed_round_trip_cost_model",
@@ -549,6 +558,16 @@ async def run_live_order_preflight(
     return {
         "mint": mint, "taker": taker, "request_id": buy["request_id"],
         "mint_evidence": mint_evidence, "user_token_accounts": user_accounts,
+        "account_identity_evidence": {
+            "transaction_account_keys": route_account_keys,
+            "instruction_account_evidence": instruction_account_evidence,
+            "account_identity_sha256": buy["transaction_integrity"].get("account_identity_sha256"),
+            "all_transaction_accounts_snapshotted": True,
+            "snapshot_state_digest_sha256": (
+                simulation["account_snapshots"]["state_digest_sha256"]
+                if simulation.get("account_snapshots") else None
+            ),
+        },
         "quote_provider": "jupiter_swap_v2_order",
         "observed_at": buy["observed_at"].isoformat(),
         "in_amount_lamports": buy["in_amount"], "buy_out_amount_raw": buy["out_amount"],

@@ -151,8 +151,10 @@ def _snapshot_account_info(info: dict[str, Any] | None) -> dict[str, Any] | None
     if not isinstance(info, dict):
         raise LiveExecutionError("live_unsigned_account_snapshot_invalid")
     owner, lamports, data = info.get("owner"), info.get("lamports"), info.get("data")
+    executable = info.get("executable")
     if (not isinstance(owner, str) or isinstance(lamports, bool)
             or not isinstance(lamports, int) or lamports < 0
+            or not isinstance(executable, bool)
             or not isinstance(data, list) or len(data) < 1
             or not isinstance(data[0], str)):
         raise LiveExecutionError("live_unsigned_account_snapshot_invalid")
@@ -161,7 +163,7 @@ def _snapshot_account_info(info: dict[str, Any] | None) -> dict[str, Any] | None
     except Exception:
         raise LiveExecutionError("live_unsigned_account_snapshot_data_invalid") from None
     snapshot: dict[str, Any] = {
-        "owner": owner, "lamports": lamports,
+        "owner": owner, "lamports": lamports, "executable": executable,
         "data_sha256": hashlib.sha256(raw).hexdigest(),
     }
     token_programs = {

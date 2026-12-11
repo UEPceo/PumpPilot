@@ -108,6 +108,7 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_preflight_returns_mint_and_account_snapshot_evidence_but_stays_not_ready(self):
         mint, taker = str(Pubkey.new_unique()), str(Pubkey.new_unique())
+        route_account = str(Pubkey.new_unique())
         buy = {
             "out_amount": "500", "transaction": _unsigned_jupiter_transaction(),
             "last_valid_block_height": 1000, "request_id": "jup-test",
@@ -115,7 +116,14 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
             "price_impact": "0.01", "fee_bps": 5, "fee_mint": mint,
             "network_fees": {}, "missing_network_fees": [],
             "observed_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc),
-            "transaction_integrity": {"valid": True}, "lookup_table_evidence": [],
+            "transaction_integrity": {
+                "valid": True, "all_account_keys": [taker, route_account],
+                "account_identity_sha256": "d" * 64,
+                "instruction_account_evidence": [{
+                    "program_id": str(MEMO_PROGRAM),
+                    "account_addresses": [route_account],
+                }],
+            }, "lookup_table_evidence": [],
         }
         sell = {
             "in_amount": "500", "out_amount": 9_000_000, "router": "jupiter",
@@ -136,8 +144,11 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
             "passed": True, "rpc_a": {"slot": 100, "units_consumed": 1000},
             "rpc_b": {"slot": 101, "units_consumed": 1000}, "slot_delta": 1,
             "transaction_sha256": "a" * 64, "message_sha256": "b" * 64,
-            "account_snapshots": {"exact_delta_ready": False},
+            "account_snapshots": {
+                "exact_delta_ready": False, "state_digest_sha256": "c" * 64,
+            },
         }
+        simulation_mock = AsyncMock(return_value=simulation)
         with patch("collector.live_order_preflight.fetch_execution_order", new=AsyncMock(return_value=buy)), \
              patch("collector.live_order_preflight.fetch_order_quote", new=AsyncMock(return_value=sell)), \
              patch("collector.live_order_preflight.resolve_mainnet_rpc_endpoints", return_value=(
@@ -145,7 +156,7 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
              )), \
              patch("collector.live_order_preflight.fetch_jupiter_mint_evidence", new=AsyncMock(return_value=mint_evidence)), \
              patch("collector.live_order_preflight.derive_jupiter_user_token_accounts", return_value=user_accounts), \
-             patch("collector.live_order_preflight.simulate_unsigned_on_two_rpcs", new=AsyncMock(return_value=simulation)), \
+             patch("collector.live_order_preflight.simulate_unsigned_on_two_rpcs", new=simulation_mock), \
              patch("collector.live_order_preflight.check_dual_rpc_blockhash_expiry", new=AsyncMock(return_value={"valid": True})):
             result = await run_live_order_preflight(
                 None, mint=mint, amount_lamports=10_000_000, taker=taker,
@@ -157,6 +168,9 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["network_broadcast"])
         self.assertIn("fresh_sell_transaction_and_simulation_at_exit", result["missing"])
         self.assertNotIn("mint_decimals_and_token_program_verification", result["missing"])
+        self.assertIn(route_account, result["account_identity_evidence"]["transaction_account_keys"])
+        self.assertEqual(result["account_identity_evidence"]["account_identity_sha256"], "d" * 64)
+        self.assertIn(route_account, simulation_mock.await_args.kwargs["account_addresses"])
 
 
 class LiveOrderPreflightParserTests(unittest.TestCase):
@@ -210,6 +224,8 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
         self.assertTrue(parsed["transaction_bytes"])
         self.assertTrue(parsed["transaction_integrity"]["unsigned"])
         self.assertFalse(parsed["transaction_integrity"]["signing_permitted"])
+        self.assertIn(TAKER, parsed["transaction_integrity"]["all_account_keys"])
+        self.assertIn(str(MEMO_PROGRAM), parsed["transaction_integrity"]["all_account_keys"])
 
     def test_transaction_guard_reports_allowlisted_program_identity(self):
         raw = base64.b64decode(_unsigned_jupiter_transaction())
@@ -217,6 +233,11 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
             raw, expected_taker=TAKER, allowed_program_ids={str(MEMO_PROGRAM)},
         )
         self.assertEqual(report["invoked_program_ids"], [str(MEMO_PROGRAM)])
+        self.assertIn(TAKER, report["all_account_keys"])
+        self.assertIn(str(MEMO_PROGRAM), report["all_account_keys"])
+        self.assertEqual(report["instruction_account_evidence"][0]["program_id"], str(MEMO_PROGRAM))
+        self.assertTrue(report["account_identity_bound_to_unsigned_message"])
+        self.assertEqual(len(report["account_identity_sha256"]), 64)
         self.assertTrue(report["program_allowlist_enforced"])
 
     def test_transaction_guard_rejects_unlisted_program(self):
