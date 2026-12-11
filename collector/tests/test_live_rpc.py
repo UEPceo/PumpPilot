@@ -206,7 +206,7 @@ class LiveUnsignedSimulationTests(unittest.IsolatedAsyncioTestCase):
                     "instructions": [{
                         "programIdIndex": 1,
                         "accounts": "3",
-                        "data": "AQID",
+                        "data": "Ldp",
                     }],
                 }],
             },
@@ -249,7 +249,7 @@ class LiveUnsignedSimulationTests(unittest.IsolatedAsyncioTestCase):
             "instructions": [{
                 "programIdIndex": 1,
                 "accounts": "1",
-                "data": "AQID",
+                "data": "Ldp",
             }],
         }]
         session = _FakeRpcSession(signature="unused", inner_instructions=inner)
@@ -266,7 +266,7 @@ class LiveUnsignedSimulationTests(unittest.IsolatedAsyncioTestCase):
                 "instructions": [{
                     "programIdIndex": 1,
                     "accounts": "",
-                    "data": "AQID",
+                    "data": "Ldp",
                 }],
             }],
         )
