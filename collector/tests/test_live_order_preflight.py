@@ -201,7 +201,10 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
             result["account_identity_evidence"]["route_pool_owner_evidence"],
             [{
                 "pool": route_account, "owner_program": str(MEMO_PROGRAM),
-                "owner_is_allowlisted_amm_program": True, "pool_is_non_executable": True,
+                "owner_is_allowlisted_amm_program": True,
+                "owner_program_cpi_references_pool": True,
+                "matching_cpi_instruction_count": 1,
+                "pool_is_non_executable": True,
                 "pre_post_owner_stable": True,
                 "snapshot_provider_state_agreement": True,
                 "snapshot_state_digest_sha256": simulation["account_snapshots"]["state_digest_sha256"],
