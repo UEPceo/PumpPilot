@@ -21,6 +21,9 @@ from solders.pubkey import Pubkey
 from .live_rpc import (
     _rpc, resolve_mainnet_rpc_endpoints, simulate_unsigned_on_two_rpcs,
 )
+from .live_jupiter_amm_decoder import (
+    AmmInstructionDecodeError, validate_jupiter_amm_cpi_semantics,
+)
 from .pump_instruction_builder import (
     ASSOCIATED_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
 )
@@ -142,17 +145,31 @@ def parse_execution_order(
         raise LiveOrderPreflightError("jupiter_amm_owner_allowlist_invalid") from None
     labels = []
     route_pools = []
+    route_hops = []
     for item in route_plan:
         info = item.get("swapInfo") if isinstance(item, dict) else None
         label = info.get("label") if isinstance(info, dict) else None
         amm_key = info.get("ammKey") if isinstance(info, dict) else None
+        hop_input_mint = info.get("inputMint") if isinstance(info, dict) else None
+        hop_output_mint = info.get("outputMint") if isinstance(info, dict) else None
         if not isinstance(label, str) or not label.strip():
             raise LiveOrderPreflightError("route_label_missing")
         try:
             Pubkey.from_string(amm_key)
         except Exception:
             raise LiveOrderPreflightError("route_amm_pool_address_invalid_or_missing") from None
+        for hop_mint in (hop_input_mint, hop_output_mint):
+            try:
+                Pubkey.from_string(hop_mint)
+            except Exception:
+                raise LiveOrderPreflightError("route_hop_mint_identity_missing_or_invalid") from None
+        if hop_input_mint == hop_output_mint:
+            raise LiveOrderPreflightError("route_hop_mint_pair_invalid")
         route_pools.append(amm_key)
+        route_hops.append({
+            "amm_key": amm_key, "input_mint": hop_input_mint,
+            "output_mint": hop_output_mint,
+        })
         labels.append(label.strip())
     impact_raw = payload.get("priceImpact")
     if impact_raw is None:
@@ -185,6 +202,7 @@ def parse_execution_order(
         "router": router,
         "route_labels": labels,
         "route_pools": route_pools,
+        "route_hops": route_hops,
         "allowed_amm_program_ids": sorted(allowed_amm_program_ids),
         "price_impact": str(impact),
         "fee_bps": float(fee_bps),
@@ -662,11 +680,18 @@ async def run_live_order_preflight(
         allowed_amm_program_ids=buy.get("allowed_amm_program_ids", []),
         account_snapshots=simulation.get("account_snapshots"),
     )
+    try:
+        amm_semantic_evidence = validate_jupiter_amm_cpi_semantics(
+            inner_instruction_evidence=simulation.get("inner_instruction_evidence"),
+            route_hops=buy.get("route_hops"), taker=taker,
+            account_snapshots=simulation.get("account_snapshots"),
+        )
+    except AmmInstructionDecodeError as exc:
+        raise LiveOrderPreflightError(str(exc)) from None
     round_trip_return = (
         Decimal(sell["out_amount"]) / Decimal(amount_lamports) - Decimal(1)
     ) * Decimal(100)
     missing = [
-        "amm_instruction_data_and_account_role_semantic_decoder",
         "same_bank_pre_post_account_deltas",
         "stateful_buy_sell_round_trip_state_digest",
         "complete_stressed_round_trip_cost_model",
@@ -696,6 +721,7 @@ async def run_live_order_preflight(
             "route_pool_owner_evidence": pool_owner_evidence,
             "instruction_account_evidence": instruction_account_evidence,
             "amm_cpi_instruction_evidence": simulation.get("inner_instruction_evidence"),
+            "amm_semantic_evidence": amm_semantic_evidence,
             "account_identity_sha256": buy["transaction_integrity"].get("account_identity_sha256"),
             "all_transaction_accounts_snapshotted": True,
             "snapshot_state_digest_sha256": (
