@@ -59,7 +59,7 @@ async def _expire_stale(pool: asyncpg.Pool, account_id: UUID) -> int:
                               AND (newer.observed_at_ms,newer.created_at,newer.observation_id)
                                   > (o.observed_at_ms,o.created_at,o.observation_id)
                           )
-                      ))
+                      )))
                )""",
             account_id,
         )
