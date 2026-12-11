@@ -1,8 +1,9 @@
 # PumpPilot — Ruta hacia LIVE funcional y óptimo
 
 > Documento de trabajo para que otro agente pueda seguir la tarea paso a paso.
-> Fecha de redacción: 10 dic 2026. Estado verificado contra `main @ 0c4b777d`
-> (merge de la PR #404, 10 dic 2026 21:32 CET).
+> Fecha de redacción: 10 dic 2026; última actualización: 11 dic 2026. Estado
+> verificado contra `main @ 3eb3cfb5` (merge de la PR #412, 11 dic 2026
+> 04:07 CET).
 > Actualizar este documento en cada cambio de fase: cambiar el Estado, la fecha
 > y el commit de `main`, nunca borrar el historial de lo ya hecho.
 
@@ -20,7 +21,7 @@ haya cohorte cerrada, `expected_gross_edge_fraction` sigue en `None`,
 fail-closed. Si el edge no aparece en los datos, se alarga la calibración; no
 se fabrica un número para abrir la puerta.
 
-## 1. Estado actual verificado (10 dic 2026, `main @ 0c4b777d`)
+## 1. Estado actual verificado (11 dic 2026, `main @ 3eb3cfb5`)
 
 Todo lo de esta sección está fusionado en `main` con CI 14/14 en verde, salvo
 que se indique lo contrario. La implementación está completa en el repo; nada
@@ -72,9 +73,10 @@ de esto está desplegado en la VPS ni activado.
   `070_paper_position_entry_bucket.sql`, contenido byte-idéntico. Migraciones
   en `main`: 064 riesgo, 065 arming, 066 kill switch/gates, 067 journal de
   ejecución, 068 modo calibración, 069 snapshot del learner, 070 bucket de
-  posición. **La siguiente migración debe ser la 071.**
+  posición, 071 consumo de CU del tiebreaker (PR #412). **La siguiente
+  migración debe ser la 072.**
 
-### 1.4 Alchemy como proveedor C — PR 1 HECHA, PR 2 EN CURSO
+### 1.4 Alchemy como proveedor C — HECHO (las 4 PRs en `main`)
 
 - Decisión del usuario (10 dic 17:07 CET): Alchemy es desempate/reserva, no
   un tercer espejo completo del tráfico. Sin websocket, sin cambiar el quorum
@@ -86,10 +88,18 @@ de esto está desplegado en la VPS ni activado.
   getSlot finalized 479914222 el 10 dic 20:17 CET). Diseño completo en
   `workspace/pumppilot-alchemy-integration-design-2026-12-10.md` (fuera del
   repo).
-- **PR 2 (desempate en decode) EN CURSO** al redactar este documento: una
-  sola `getTransaction` a Alchemy cuando A y B discrepan, topes 20/min y
-  presupuesto mensual. Después quedan la PR 3 (testigo en reconciliación) y
-  la PR 4 (medición, docs y runbook).
+- **PR #405** (merge `9ff71878`): desempate en decode — una sola
+  `getTransaction` a Alchemy cuando A y B discrepan, topes 20/min y
+  presupuesto mensual.
+- **PR #407** (merge `ea009f82`): testigo en reconciliación
+  (`--witness-provider alchemy` en `collector/reconcile_provider_quorum.py`,
+  `getSlot` cada 30 s, gap 32, fail-closed).
+- **PR #412** (merge `0de94b41`): medición persistente de CU por método y
+  día (migración 071 `tiebreaker_cu_usage`, hidratación tras reinicio,
+  aviso al 50 % del presupuesto), `docs/ALCHEMY_TIEBREAKER.md`,
+  actualización de `deployment/VPS_DEPLOYMENT.md` y del diagnóstico.
+- Las 4 PRs con CI 14/14 en verde. El panel de Alchemy sigue siendo el
+  medidor autoritativo del consumo.
 
 ### 1.5 Secretos y flags en la VPS — HECHO (solo configuración)
 
@@ -118,7 +128,9 @@ de esto está desplegado en la VPS ni activado.
   integridad del 6 dic por `paper_runtime_reconciliation_failed` y
   `snapshot_transport_or_validation_failure`; el script no la descongela).
 - La VPS va muy por detrás de `main`: checkout en `c9e011f` (PR #356);
-  necesitará pull al `main` vigente antes de desplegar.
+  necesitará pull al `main` vigente (`3eb3cfb5` al redactar esta
+  actualización; si hay merges posteriores, usar el HEAD vigente) antes de
+  desplegar.
 - En `/opt/PumpPilot`, `docker compose` solo funciona con
   `--env-file deployment/.env -f deployment/docker-compose.yml`.
 
@@ -127,44 +139,90 @@ de esto está desplegado en la VPS ni activado.
 **Estado: PENDIENTE.** Esperar a que el usuario avise de que salió
 `DONE expire`. Después, guiado como root por consola, con bloques completos
 copiables, un paso cada vez. Nada de esto se hace sin el sí explícito del
-usuario en el chat para cada paso de la secuencia.
+usuario en el chat para cada paso de la secuencia. Todos los comandos se
+ejecutan como root en `/opt/PumpPilot`; `docker compose` solo funciona con
+`--env-file deployment/.env -f deployment/docker-compose.yml`.
+
+### Disparador
+
+- El usuario avisa de que salió `DONE expire` en la sesión tmux `expire`.
+- Comando para ver el progreso (el usuario lo ejecuta y pega la salida):
+  ```
+  tmux ls && tmux capture-pane -t expire -p | tail -5
+  ```
 
 ### Paso A1 — Confirmar que no quedan pending > 48 h
 
-- Comando para ver el progreso: `tmux ls && tmux capture-pane -t expire -p | tail -5`.
 - **Criterio de terminado:** aparece `DONE expire` y el conteo de pending
-  > 48 h es 0.
+  > 48 h es 0 (filas de `collector_raw_notifications` con
+  `decode_status = 'pending'` e ingestadas hace más de 48 h). El bucle de
+  caducidad es el que vacía la cola; el `DONE expire` es la señal de que ya
+  no queda ninguna fila pending que cumpla 48 h. El diagnóstico
+  (`scripts/paper-runtime-vps-diagnostic.sh`) también reporta el estado de
+  la tabla para confirmar.
 
 ### Paso A2 — Borrar expiradas por lotes hasta `DONE delete`
 
+- Borrar las filas en estado `expired` por lotes, en tmux, con el mismo
+  patrón por lotes que el bucle de caducidad (el bucle se para solo al
+  vaciarse). No borrar de una sola vez: la tabla es de decenas de GB y un
+  borrado único bloquearía la base de datos.
 - **Criterio de terminado:** aparece `DONE delete`.
 
 ### Paso A3 — `VACUUM FULL collector_raw_notifications` con el collector parado
 
-- Solo el `VACUUM FULL` encoge `pg_database_size`; un `VACUUM` normal no
-  libera nada medible.
+- Con el collector parado (ya lo está desde el 10 dic), ejecutar la
+  sentencia `VACUUM FULL collector_raw_notifications;` con el acceso a
+  Postgres que ya se usó para aplicar la migración 062 a mano. Solo el
+  `VACUUM FULL` encoge `pg_database_size`; un `VACUUM` normal no libera
+  nada medible.
 - **Criterio de terminado:** el tamaño de la base de datos baja de forma
   medible (la PR #356 estimó ~8 GB liberados; es una estimación, no una
   promesa).
 
 ### Paso A4 — Desplegar el `main` vigente
 
-- `git pull` al `main` vigente + `bash deployment/apply_vps_update.sh`.
-- Verificar: servicios en marcha, migraciones 064–070 aplicadas, LIVE
+- Como root en `/opt/PumpPilot`:
+  ```
+  cd /opt/PumpPilot && git pull
+  bash deployment/apply_vps_update.sh
+  ```
+  El `main` vigente al redactar esta actualización es `3eb3cfb5` (merge de
+  la PR #412); si hay merges posteriores, desplegar el HEAD vigente.
+- Verificar: servicios en marcha, migraciones 064–071 aplicadas, LIVE
   disabled, flags Devnet signing/broadcast en false.
-- **Criterio de terminado:** `docker compose ps` con api healthy,
-  collector y paper-runtime en marcha, y migraciones 064–070 registradas.
+- **Criterio de terminado:**
+  `docker compose --env-file deployment/.env -f deployment/docker-compose.yml ps`
+  con api healthy, collector y paper-runtime en marcha, y migraciones
+  064–071 registradas.
 
 ### Paso A5 — Reconciliar proveedores
 
-- Reconciliar `solana-public` con `--allow-blocked-peer` (~5 min), luego
-  `publicnode` sin el flag. Verificar `integrity_blocked=false` en ambos y
-  quorum 2. Plan detallado en
-  `workspace/your_files/pumppilot-quorum-unblock-plan.md` (fuera del repo).
+- Pre-checks antes de reconciliar: alertas sin resolver de ambos
+  proveedores solo `provider_slot_regression`, ningún
+  `manual_integrity_hold`; feeds enabled+connected; heartbeats frescos;
+  gap confirmado en vivo ≤ 32.
+- Primero `solana-public` con `--allow-blocked-peer` (~5 min), como root:
+  ```
+  cd /opt/PumpPilot && docker compose --env-file deployment/.env -f deployment/docker-compose.yml run --rm --no-deps collector python -m collector.reconcile_provider_quorum --provider-id solana-public --observation-minutes 5 --allow-blocked-peer
+  ```
+  Esperado: `status: provider_integrity_reconciled`.
+- Luego `publicnode` sin el flag:
+  ```
+  cd /opt/PumpPilot && docker compose --env-file deployment/.env -f deployment/docker-compose.yml run --rm --no-deps collector python -m collector.reconcile_provider_quorum --provider-id publicnode --observation-minutes 5
+  ```
+- Verificar `integrity_blocked=false` en ambos,
+  `quorum_pair_fresh = 2`, `last_reconciled_slot` fijado en ambos.
+- Desde la PR #407, el reconcile admite además `--witness-provider
+  alchemy` (testigo opcional que muestrea `getSlot` de Alchemy cada 30 s
+  durante la ventana; nunca sustituye al peer). Es opcional, no un paso
+  obligatorio de esta secuencia.
 - **No subir `--max-slot-gap` por encima de 32 sin decisión explícita.**
   No usar el atajo antiguo `reconcile_provider.py`. No limpiar latches con
   `UPDATE` manual: la ruta auditada es `collector.paper_account_unpause`
-  con motivo aprobado, solo después de reconciliar el quorum.
+  con motivo aprobado, solo después de reconciliar el quorum. Plan
+  detallado en
+  `workspace/your_files/pumppilot-quorum-unblock-plan.md` (fuera del repo).
 - **Criterio de terminado:** ambos proveedores con
   `integrity_blocked=false`, quorum 2, y un envelope
   `internal_strategy_input_evidence` con ambos proveedores sanos mostrando
@@ -181,9 +239,13 @@ usuario en el chat para cada paso de la secuencia.
   cd /opt/PumpPilot && docker compose --env-file deployment/.env -f deployment/docker-compose.yml run --rm --no-deps collector python -m collector.paper_account_unpause --account-id <PAPER_ACCOUNT_ID> --reason "<motivo aprobado>"
   ```
 - Esperado: `"status": "unpause"`, `signing_enabled: false`. Después
-  recrear paper-runtime y verificar `paused=false`,
-  `entries_frozen=false`, `entry_freeze_cause=NULL` y que el evento más
-  reciente sea `operator_unpause`. Observar ~1 h.
+  recrear paper-runtime:
+  ```
+  cd /opt/PumpPilot && docker compose --env-file deployment/.env -f deployment/docker-compose.yml up -d --force-recreate --no-deps paper-runtime
+  ```
+  y verificar `paused=false`, `entries_frozen=false`,
+  `entry_freeze_cause=NULL` y que el evento más reciente sea
+  `operator_unpause`. Observar ~1 h.
 - Si reaparece un `supervisor_freeze` con el mismo motivo, NO repetir el
   unpause en bucle: investigar la causa raíz del snapshot-transport.
 - **Criterio de terminado:** cuenta despausada, sin freeze, y 1 h de
@@ -214,16 +276,16 @@ usuario en el chat para cada paso de la secuencia.
 
 ## 4. Fase C — Follow-ups de código antes de LIVE
 
-**Estado: PENDIENTE** (salvo la PR 2 de Alchemy, en curso). Todo en repo,
+**Estado: PENDIENTE** (Alchemy completo; quedan C4–C8). Todo en repo,
 solo implementación: sin desplegar en la VPS, sin armar LIVE, sin firmar ni
 mover fondos. Cada PR con CI 14/14 en verde y merge commit, nunca squash ni
 rebase-merge.
 
 | # | Trabajo | Criterio de terminado |
 |---|---|---|
-| C1 | Alchemy PR 2: desempate en decode (`collector/alchemy_tiebreak.py`, una sola `getTransaction` cuando A y B discrepan, topes 20/min y presupuesto mensual) | PR fusionada, CI 14/14 |
-| C2 | Alchemy PR 3: testigo en reconciliación (`--witness-provider alchemy` en `collector/reconcile_provider_quorum.py`) | PR fusionada, CI 14/14 |
-| C3 | Alchemy PR 4: medición, docs y runbook (`docs/ALCHEMY_TIEBREAKER.md`, contador de CU por método y día, aviso al 50 % del presupuesto) | PR fusionada, CI 14/14 |
+| C1 | Alchemy PR 2: desempate en decode (`collector/alchemy_tiebreak.py`, una sola `getTransaction` cuando A y B discrepan, topes 20/min y presupuesto mensual) | HECHA — PR #405 fusionada (merge `9ff71878`), CI 14/14 |
+| C2 | Alchemy PR 3: testigo en reconciliación (`--witness-provider alchemy` en `collector/reconcile_provider_quorum.py`) | HECHA — PR #407 fusionada (merge `ea009f82`), CI 14/14 |
+| C3 | Alchemy PR 4: medición, docs y runbook (`docs/ALCHEMY_TIEBREAKER.md`, contador de CU por método y día, aviso al 50 % del presupuesto) | HECHA — PR #412 fusionada (merge `0de94b41`), CI 14/14 |
 | C4 | Cableado del worker LIVE: claim de decisiones Enter verificadas → `execute_live_order` | PR fusionada, CI 14/14 |
 | C5 | Integración fills LIVE → learner/outcomes con conversión USD de PnL realizado | PR fusionada, CI 14/14 |
 | C6 | Superficie Android del kill switch | PR fusionada, CI 14/14 |
@@ -340,8 +402,8 @@ Fracciones del capital inicial; USD al punto de diseño de 100 $:
 
 - Runbooks y diseño: `docs/CALIBRATION_MODE.md`,
   `docs/LIVE_CALIBRATION_RISK.md`, `docs/SECURITY.md`,
-  `docs/LEARNER_SNAPSHOT.md`, `deployment/VPS_DEPLOYMENT.md`,
-  `deployment/TAILSCALE.md`.
+  `docs/LEARNER_SNAPSHOT.md`, `docs/ALCHEMY_TIEBREAKER.md`,
+  `deployment/VPS_DEPLOYMENT.md`, `deployment/TAILSCALE.md`.
 - Diseño de Alchemy: `workspace/pumppilot-alchemy-integration-design-2026-12-10.md`
   (fuera del repo).
 - Plan de desbloqueo de quorum: `workspace/your_files/pumppilot-quorum-unblock-plan.md`
