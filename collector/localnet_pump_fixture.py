@@ -192,13 +192,18 @@ def _load_manifest(path: Path) -> tuple[str, dict[str, str], list[str]]:
     return venue, accounts, addresses
 
 
-def _start_source_proxy(source_rpc: str) -> tuple[ThreadingHTTPServer, threading.Thread, str]:
+def _start_source_proxy(
+    source_rpc: str, bearer_token: str | None = None,
+) -> tuple[ThreadingHTTPServer, threading.Thread, str]:
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
             payload = self.rfile.read(length)
+            headers = {"content-type": "application/json"}
+            if bearer_token:
+                headers["Authorization"] = f"Bearer {bearer_token}"
             request = urllib.request.Request(
-                source_rpc, data=payload, headers={"content-type": "application/json"},
+                source_rpc, data=payload, headers=headers,
             )
             try:
                 with urllib.request.urlopen(request, timeout=60) as response:
@@ -236,7 +241,9 @@ def launch_fixture(manifest_path: Path, ledger_path: Path, *, rpc_port: int = 88
     local_url = f"http://127.0.0.1:{rpc_port}"
     # A persistent ledger makes subsequent starts use the same cloned account snapshot.
     # --reset is opt-in and should only be used to create a fresh initial snapshot.
-    source_proxy, source_thread, source_url = _start_source_proxy(source_rpc)
+    source_proxy, source_thread, source_url = _start_source_proxy(
+        source_rpc, os.environ.get("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip() or None,
+    )
     clone_accounts = list(accounts)
     # Pump v3 graduation can CPI into PumpSwap to create the migrated pool.
     if venue == "pump" and PUMPSWAP_GLOBAL_CONFIG not in clone_accounts:
