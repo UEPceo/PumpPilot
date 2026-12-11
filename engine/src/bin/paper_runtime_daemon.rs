@@ -1590,32 +1590,82 @@ where F: Fn(&str) -> OhlcvHistory + Sync {
     histories
 }
 
+struct FreshPositionExitQuote {
+    quote: pumppilot_engine::paper_snapshot::JupiterPositionExitQuote,
+    received_at: Instant,
+    token_amount_raw: u128,
+    token_decimals: u8,
+}
+
+impl FreshPositionExitQuote {
+    fn is_fresh_for(&self, position: &pumppilot_engine::paper_execution::PaperPosition) -> bool {
+        let age_ms = quote_age_with_elapsed_ms(self.quote.age_ms, self.received_at);
+        self.quote.mint == position.mint
+            && self.quote.token_amount_raw == self.token_amount_raw
+            && self.quote.token_decimals == self.token_decimals
+            && age_ms <= 3_000
+            && paper_exit_quote_model_eligible(&self.quote, &position.mint, self.token_amount_raw)
+    }
+
+    fn into_fresh_quote(
+        mut self,
+        position: &pumppilot_engine::paper_execution::PaperPosition,
+    ) -> Option<pumppilot_engine::paper_snapshot::JupiterPositionExitQuote> {
+        self.quote.age_ms = quote_age_with_elapsed_ms(self.quote.age_ms, self.received_at);
+        if !self.is_fresh_for(position) {
+            return None;
+        }
+        Some(self.quote)
+    }
+}
+
+/// Obtain one exact-quantity, quote-only sell observation. The same quote is
+/// used by the adaptive controller and, if requested, the PAPER close below.
+/// Metadata and sell quote ages both include local request/processing latency.
+fn fetch_fresh_position_exit_quote(
+    client: &PaperLedgerClient,
+    position: &pumppilot_engine::paper_execution::PaperPosition,
+) -> Result<Option<FreshPositionExitQuote>, String> {
+    let decimals_quote = client.paper_round_trip_quote(&position.mint, 100_000_000, 3)
+        .map_err(|error| format!("position_exit_metadata_quote:{error}"))?;
+    let metadata_received_at = Instant::now();
+    if !decimals_quote.token_decimals_verified || !decimals_quote.transfer_fee_complete
+        || !decimals_quote.network_fees_complete
+        || quote_age_with_elapsed_ms(decimals_quote.age_ms, metadata_received_at) > 3_000 {
+        return Ok(None);
+    }
+    let decimals = match decimals_quote.token_decimals {
+        Some(value) if value <= 18 => value,
+        _ => return Ok(None),
+    };
+    let token_amount_raw = exact_token_amount_raw(position.remaining_token_quantity, decimals)?;
+    let quote = client.paper_position_exit_quote(&position.mint, token_amount_raw)
+        .map_err(|error| format!("position_exit_sell_quote:{error}"))?;
+    let fresh = FreshPositionExitQuote {
+        quote,
+        received_at: Instant::now(),
+        token_amount_raw,
+        token_decimals: decimals,
+    };
+    if !fresh.is_fresh_for(position) {
+        return Ok(None);
+    }
+    Ok(Some(fresh))
+}
+
 fn execute_review_exit_if_ready(
     client: &PaperLedgerClient,
     account_id: &str,
     book: &mut PaperBook,
     position: &pumppilot_engine::paper_execution::PaperPosition,
+    fresh_quote: Option<FreshPositionExitQuote>,
     reasons: &[&str],
 ) -> Result<bool, String> {
-    let decimals_quote = client.paper_round_trip_quote(&position.mint, 100_000_000, 3)
-        .map_err(|error| format!("review_exit_metadata_quote:{error}"))?;
-    if !decimals_quote.token_decimals_verified || !decimals_quote.transfer_fee_complete
-        || !decimals_quote.network_fees_complete || decimals_quote.age_ms > 3_000 {
-        return Ok(false);
-    }
-    let decimals = match decimals_quote.token_decimals {
-        Some(value) if value <= 18 => value,
-        _ => return Ok(false),
+    let mut quote = match fresh_quote.and_then(|fresh| fresh.into_fresh_quote(position)) {
+        Some(value) => value,
+        None => return Ok(false),
     };
-    let token_amount_raw = exact_token_amount_raw(position.remaining_token_quantity, decimals)?;
-    let mut quote = client.paper_position_exit_quote(&position.mint, token_amount_raw)
-        .map_err(|error| format!("review_exit_sell_quote:{error}"))?;
-    let quote_received_at = Instant::now();
-    if quote.mint != position.mint || quote.token_amount_raw != token_amount_raw
-        || quote.token_decimals != decimals || quote.age_ms > 3_000
-        || !paper_exit_quote_model_eligible(&quote, &position.mint, token_amount_raw) {
-        return Ok(false);
-    }
+    let token_amount_raw = quote.token_amount_raw;
     let quantity = position.remaining_token_quantity;
     if !quantity.is_finite() || quantity <= 0.0 { return Ok(false); }
     let proceeds_sol = quote.out_amount_lamports as f64 / 1_000_000_000.0;
@@ -1688,9 +1738,26 @@ fn persist_and_apply_market_directives(
         let indicator_conflict_ratio = indicator_analysis.as_ref().map(|analysis| analysis.conflict_ratio);
         let indicator_trend_strength = indicator_analysis.as_ref().map(|analysis| analysis.trend_strength);
         let volatility_ratio = indicator_analysis.as_ref().map(|analysis| analysis.volatility_ratio);
+        // Fetch a real sell quote for this position's exact remaining token
+        // quantity. Failures stay fail-closed and are reflected in the
+        // adaptive observation; never substitute a fixed-size quote.
+        let (fresh_sell_quote, sell_quote_error) = match book.position(&position_id) {
+            Some(position) => match fetch_fresh_position_exit_quote(client, position) {
+                Ok(quote) => (quote, None),
+                Err(error) => (None, Some(error)),
+            },
+            None => (None, Some("position_missing_during_sell_quote_check".to_string())),
+        };
+        let sell_quote_fresh = book.position(&position_id)
+            .zip(fresh_sell_quote.as_ref())
+            .map(|(position, quote)| quote.is_fresh_for(position))
+            .unwrap_or(false);
+        if let Some(error) = sell_quote_error.as_deref() {
+            eprintln!("paper_runtime_sell_quote_unavailable position_id={} reason={}", position_id, error);
+        }
         let observation = RegimeObservation {
             feed_healthy: context.feed_healthy && context.market_data_fresh,
-            sell_quote_fresh: false, liquidity_drop_pct: context.liquidity_drop_pct,
+            sell_quote_fresh, liquidity_drop_pct: context.liquidity_drop_pct,
             drawdown_from_peak_pct: None, price_change_pct: context.price_change_pct,
             organic_buyers_change_pct: context.onchain_buyer_change_pct, volatility_ratio,
             indicator_data_fresh, indicator_alignment, indicator_conflict_ratio,
@@ -1754,7 +1821,7 @@ fn persist_and_apply_market_directives(
         // This is not a transaction simulation or an on-chain fill.
         let review_position = book.position(&position_id).cloned();
         if let Some(position) = review_position.filter(|position| position.exit_review_required && !position.closed) {
-            match execute_review_exit_if_ready(client, account_id, book, &position, &decision.reasons) {
+            match execute_review_exit_if_ready(client, account_id, book, &position, fresh_sell_quote, &decision.reasons) {
                 Ok(true) => {
                     directives_written += 1;
                     eprintln!("paper_runtime_review_exit_reconciled position_id={}", position_id);
