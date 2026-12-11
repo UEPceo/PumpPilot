@@ -218,7 +218,14 @@ class LocalnetPaperIntentWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(pool.closed)
 
     async def test_main_requires_migration_before_polling(self):
-        connection = _Connection(fetchval=False)
+        class _MigrationConnection(_Connection):
+            def __init__(self):
+                super().__init__()
+                self.values = [True, False]
+            async def fetchval(self, query, *args):
+                self.last_query, self.last_args = query, args
+                return self.values.pop(0)
+        connection = _MigrationConnection()
         pool = _Pool(connection)
         env = {
             "PAPER_LOCALNET_WORKER_ENABLED": "true",
