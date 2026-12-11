@@ -28,10 +28,16 @@ async def _expire_stale(pool: asyncpg.Pool, account_id: UUID) -> int:
     async with pool.acquire() as conn:
         result = await conn.execute(
             """UPDATE paper_localnet_candidate_intents i
-               SET status='expired',completed_at=now(),updated_at=now(),
-                   last_error='intent_stale_superseded_or_account_unavailable'
-               WHERE i.account_id=$1 AND i.status='queued'
-                 AND (i.created_at < now()-interval '120 seconds'
+               SET status=CASE WHEN i.status='claimed' THEN 'failed' ELSE 'expired' END,
+                   completed_at=now(),updated_at=now(),
+                   last_error=CASE WHEN i.status='claimed'
+                     THEN 'claimed_intent_worker_lost_manual_journal_reconciliation_required'
+                     ELSE 'intent_stale_superseded_or_account_unavailable' END
+               WHERE i.account_id=$1 AND (
+                 (i.status='claimed' AND i.claimed_at < now()-interval '10 minutes')
+                 OR
+                 (i.status='queued' AND (
+                      i.created_at < now()-interval '120 seconds'
                       OR i.created_at > now()
                       OR i.route_observed_at_ms < (EXTRACT(EPOCH FROM (now()-interval '120 seconds'))*1000)::BIGINT
                       OR i.route_observed_at_ms > (EXTRACT(EPOCH FROM now())*1000)::BIGINT
@@ -53,7 +59,8 @@ async def _expire_stale(pool: asyncpg.Pool, account_id: UUID) -> int:
                               AND (newer.observed_at_ms,newer.created_at,newer.observation_id)
                                   > (o.observed_at_ms,o.created_at,o.observation_id)
                           )
-                      ))""",
+                      ))
+               )""",
             account_id,
         )
     return int(result.rsplit(" ", 1)[-1])
