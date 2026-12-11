@@ -1,7 +1,7 @@
 """Read-only, dual-RPC Pump bonding-curve and graduation quote observer.
 
 Net quote payloads include the observed Pump fee schedule, Token-2022 transfer
-fees, base network fee assumptions and account-scoped dual-RPC priority-fee
+fees, explicitly observed network costs and account-scoped dual-RPC priority-fee
 estimates. ATA/rent cash requirements remain unknown; no transaction is built
 or simulated, so these observations are never executable orders or fills.
 """
@@ -157,12 +157,12 @@ def _fee_raw(amount: int, bps: int) -> int:
 def quote_curve_net_round_trip(
     state: CurveState, quote_lamports: int, fee_evidence: tuple, *,
     trader_pubkey: str | None = None,
-    buy_network_fee_lamports: int | None = 5_000,
-    sell_network_fee_lamports: int | None = 5_000,
+    buy_network_fee_lamports: int | None = None,
+    sell_network_fee_lamports: int | None = None,
     buy_priority_fee_lamports: int | None = None,
     sell_priority_fee_lamports: int | None = None,
-    buy_jito_tip_lamports: int | None = 0,
-    sell_jito_tip_lamports: int | None = 0,
+    buy_jito_tip_lamports: int | None = None,
+    sell_jito_tip_lamports: int | None = None,
     priority_fee_provenance: dict[str, Any] | None = None,
     priority_fee_error: str | None = None,
 ) -> dict[str, Any]:
@@ -283,7 +283,7 @@ def quote_curve_net_round_trip(
             "priority_fee_provenance": priority_fee_provenance,
             "priority_fee_error": priority_fee_error,
             "jito_tip_policy": "not_routed_in_paper",
-            "network_fee_assumption": "5000_lamports_per_transaction_one_signer",
+            "network_fee_assumption": "not_observed_transaction_not_built",
             "complete": False,
         },
         "execution_ready": False,
@@ -391,12 +391,12 @@ async def persist_quote(
                 try:
                     net_quote = quote_curve_net_round_trip(
                         state, quote_lamports, fee_evidence,
-                        buy_network_fee_lamports=5_000,
-                        sell_network_fee_lamports=5_000,
+                        buy_network_fee_lamports=None,
+                        sell_network_fee_lamports=None,
                         buy_priority_fee_lamports=priority_fee_lamports,
                         sell_priority_fee_lamports=priority_fee_lamports,
-                        buy_jito_tip_lamports=0,
-                        sell_jito_tip_lamports=0,
+                        buy_jito_tip_lamports=None,
+                        sell_jito_tip_lamports=None,
                         priority_fee_provenance=priority_fee_provenance,
                         priority_fee_error=priority_fee_error,
                     )
