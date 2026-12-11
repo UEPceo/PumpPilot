@@ -270,6 +270,7 @@ def _decode_base58_account_indexes(value: str) -> list[int]:
 
 def _inner_instruction_evidence(
     simulation_result: dict[str, Any], account_keys: list[str],
+    outer_instruction_count: int,
 ) -> list[dict[str, Any]]:
     value = simulation_result.get("value") if isinstance(simulation_result, dict) else None
     groups = value.get("innerInstructions") if isinstance(value, dict) else None
@@ -284,7 +285,8 @@ def _inner_instruction_evidence(
         outer_index = group.get("index")
         instructions = group.get("instructions")
         if (isinstance(outer_index, bool) or not isinstance(outer_index, int)
-                or outer_index < 0 or not isinstance(instructions, list)):
+                or outer_index < 0 or outer_index >= outer_instruction_count
+                or not isinstance(instructions, list)):
             raise LiveExecutionError("live_unsigned_inner_instruction_group_invalid")
         for instruction in instructions:
             if not isinstance(instruction, dict):
@@ -428,8 +430,13 @@ async def simulate_unsigned_on_two_rpcs(
         }
     inner_instruction_evidence = None
     if transaction_account_keys is not None:
-        inner_a = _inner_instruction_evidence(sim_a, transaction_account_keys)
-        inner_b = _inner_instruction_evidence(sim_b, transaction_account_keys)
+        outer_instruction_count = len(list(tx.message.instructions))
+        inner_a = _inner_instruction_evidence(
+            sim_a, transaction_account_keys, outer_instruction_count,
+        )
+        inner_b = _inner_instruction_evidence(
+            sim_b, transaction_account_keys, outer_instruction_count,
+        )
         if inner_a != inner_b:
             raise LiveExecutionError("live_unsigned_inner_instruction_provider_disagreement")
         inner_instruction_evidence = inner_a
