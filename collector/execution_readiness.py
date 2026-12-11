@@ -111,6 +111,26 @@ def _check_fee_schedule(schedule: Any, now: datetime, max_age_ms: int) -> None:
             raise ExecutionEvidenceError(f"fee_{field}_out_of_range")
 
 
+def _check_blockhash(blockhash: Any, now: datetime, max_age_ms: int, direction: str) -> None:
+    if not isinstance(blockhash, dict) or blockhash.get("checked") is not True:
+        raise ExecutionEvidenceError(f"{direction}_blockhash_not_checked")
+    if blockhash.get("provider_count") != 2 or blockhash.get("provider_agreement") is not True:
+        raise ExecutionEvidenceError(f"{direction}_blockhash_rpc_quorum_missing")
+    heights = blockhash.get("provider_block_heights")
+    if not isinstance(heights, list) or len(heights) != 2:
+        raise ExecutionEvidenceError(f"{direction}_blockhash_provider_heights_missing")
+    height_a = _integer(heights[0], f"{direction}_blockhash_height_a")
+    height_b = _integer(heights[1], f"{direction}_blockhash_height_b")
+    last_valid = _integer(blockhash.get("last_valid_block_height"), f"{direction}_last_valid_block_height")
+    remaining = _integer(blockhash.get("remaining_blocks"), f"{direction}_blockhash_remaining")
+    minimum = _integer(blockhash.get("minimum_remaining_blocks"), f"{direction}_blockhash_minimum")
+    if min(height_a, height_b, last_valid, minimum) <= 0 or abs(height_a - height_b) > 2:
+        raise ExecutionEvidenceError(f"{direction}_blockhash_height_invalid")
+    if remaining != last_valid - max(height_a, height_b) or remaining < minimum:
+        raise ExecutionEvidenceError(f"{direction}_blockhash_expired_or_unsafe")
+    _check_fresh(blockhash.get("observed_at"), now, max_age_ms, f"{direction}_blockhash")
+
+
 def _check_ata(ata: Any, now: datetime, max_age_ms: int) -> int:
     if not isinstance(ata, dict) or ata.get("state") not in ("existing", "create"):
         raise ExecutionEvidenceError("ata_state_unverified")
@@ -167,6 +187,7 @@ def _check_leg(
     if not isinstance(tx_hash, str) or not _SHA256.fullmatch(tx_hash):
         raise ExecutionEvidenceError(f"{direction}_transaction_hash_invalid")
     _check_fresh(leg.get("observed_at"), now, max_age_ms, f"{direction}_quote")
+    _check_blockhash(leg.get("blockhash"), now, max_age_ms, direction)
     _check_fee_schedule(leg.get("fee_schedule"), now, max_age_ms)
     ata_rent = _check_ata(leg.get("ata"), now, max_age_ms)
 
@@ -219,6 +240,9 @@ def _check_leg(
         costs[field] = _integer(simulation.get(field), f"{direction}_{field}")
     if costs["rent_lamports"] != ata_rent:
         raise ExecutionEvidenceError(f"{direction}_ata_rent_simulation_mismatch")
+    rpc_total_fee = _integer(simulation.get("rpc_total_fee_lamports"), f"{direction}_rpc_total_fee")
+    if costs["network_fee_lamports"] + costs["priority_fee_lamports"] != rpc_total_fee:
+        raise ExecutionEvidenceError(f"{direction}_rpc_fee_components_mismatch")
     if costs["token_transfer_fee_raw"] != expected_transfer_fee:
         raise ExecutionEvidenceError(f"{direction}_transfer_fee_delta_mismatch")
     schedule = leg["fee_schedule"]
