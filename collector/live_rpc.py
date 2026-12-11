@@ -324,11 +324,18 @@ async def simulate_unsigned_on_two_rpcs(
             "pre": before_accounts,
             "post": post_a,
         }, sort_keys=True, separators=(",", ":")).encode()
+        pre_post_same_slot = (
+            snapshots_before["rpc_a"]["slot"] == evidence_a["slot"]
+            and snapshots_before["rpc_b"]["slot"] == evidence_b["slot"]
+        )
         account_snapshots = {
             "pre_state_slot_a": snapshots_before["rpc_a"]["slot"],
             "pre_state_slot_b": snapshots_before["rpc_b"]["slot"],
             "post_state_slot_a": evidence_a["slot"],
             "post_state_slot_b": evidence_b["slot"],
+            "pre_post_same_slot": pre_post_same_slot,
+            "exact_delta_ready": pre_post_same_slot,
+            "delta_scope": "observed_pre_snapshot_to_simulated_post_snapshot",
             "accounts": [
                 {"address": address, "pre": pre, "post": post}
                 for address, pre, post in zip(account_addresses, before_accounts, post_a)
