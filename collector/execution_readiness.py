@@ -131,7 +131,8 @@ def _check_blockhash(blockhash: Any, now: datetime, max_age_ms: int, direction: 
     _check_fresh(blockhash.get("observed_at"), now, max_age_ms, f"{direction}_blockhash")
 
 
-def _check_ata(ata: Any, now: datetime, max_age_ms: int) -> int:
+def _check_ata(ata: Any, now: datetime, max_age_ms: int, *, expected_owner: str,
+               expected_mint: str, expected_token_program: str) -> int:
     if not isinstance(ata, dict) or ata.get("state") not in ("existing", "create"):
         raise ExecutionEvidenceError("ata_state_unverified")
     if ata.get("account_state_verified") is not True:
@@ -148,6 +149,26 @@ def _check_ata(ata: Any, now: datetime, max_age_ms: int) -> int:
         raise ExecutionEvidenceError("ata_mint_missing")
     if not isinstance(ata.get("address"), str) or not ata["address"]:
         raise ExecutionEvidenceError("ata_address_missing")
+    if ata.get("token_program") != expected_token_program:
+        raise ExecutionEvidenceError("ata_token_program_mismatch")
+    try:
+        from solders.pubkey import Pubkey
+        token_program_id = {
+            "spl_token": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+            "token_2022": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+        }[expected_token_program]
+        associated_program = Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
+        expected_ata, _bump = Pubkey.find_program_address(
+            [bytes(Pubkey.from_string(expected_owner)), bytes(Pubkey.from_string(token_program_id)),
+             bytes(Pubkey.from_string(expected_mint))],
+            associated_program,
+        )
+        if str(expected_ata) != ata["address"]:
+            raise ExecutionEvidenceError("ata_canonical_address_mismatch")
+    except ExecutionEvidenceError:
+        raise
+    except Exception:
+        raise ExecutionEvidenceError("ata_derivation_failed") from None
     return rent
 
 
@@ -189,7 +210,10 @@ def _check_leg(
     _check_fresh(leg.get("observed_at"), now, max_age_ms, f"{direction}_quote")
     _check_blockhash(leg.get("blockhash"), now, max_age_ms, direction)
     _check_fee_schedule(leg.get("fee_schedule"), now, max_age_ms)
-    ata_rent = _check_ata(leg.get("ata"), now, max_age_ms)
+    ata_rent = _check_ata(
+        leg.get("ata"), now, max_age_ms, expected_owner=expected_owner,
+        expected_mint=expected_mint, expected_token_program=leg["fee_schedule"]["token_program"],
+    )
     if leg["ata"].get("owner") != expected_owner or leg["ata"].get("mint") != expected_mint:
         raise ExecutionEvidenceError(f"{direction}_ata_identity_mismatch")
 
