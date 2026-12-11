@@ -109,7 +109,7 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["output_token_ata"], str(expected_output))
         self.assertEqual(result["wallet"], taker)
 
-    async def test_preflight_returns_mint_and_account_snapshot_evidence_but_stays_not_ready(self):
+    async def test_preflight_fails_closed_for_amm_without_pinned_semantic_decoder(self):
         mint, taker = str(Pubkey.new_unique()), str(Pubkey.new_unique())
         route_account = str(Pubkey.new_unique())
         buy = {
@@ -120,6 +120,11 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
             "network_fees": {}, "missing_network_fees": [],
             "observed_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc),
             "route_pools": [route_account],
+            "route_hops": [{
+                "amm_key": route_account,
+                "input_mint": "So11111111111111111111111111111111111111112",
+                "output_mint": mint,
+            }],
             "allowed_amm_program_ids": [str(MEMO_PROGRAM)],
             "transaction_integrity": {
                 "valid": True, "all_account_keys": [taker, route_account],
@@ -181,37 +186,12 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
              patch("collector.live_order_preflight.derive_jupiter_user_token_accounts", return_value=user_accounts), \
              patch("collector.live_order_preflight.simulate_unsigned_on_two_rpcs", new=simulation_mock), \
              patch("collector.live_order_preflight.check_dual_rpc_blockhash_expiry", new=AsyncMock(return_value={"valid": True})):
-            result = await run_live_order_preflight(
-                None, mint=mint, amount_lamports=10_000_000, taker=taker,
-            )
-        self.assertEqual(result["mint_evidence"], mint_evidence)
-        self.assertEqual(result["user_token_accounts"], user_accounts)
-        self.assertFalse(result["execution_ready"])
-        self.assertFalse(result["signature_created"])
-        self.assertFalse(result["network_broadcast"])
-        self.assertIn("fresh_sell_transaction_and_simulation_at_exit", result["missing"])
-        self.assertNotIn("mint_decimals_and_token_program_verification", result["missing"])
-        self.assertIn(route_account, result["account_identity_evidence"]["transaction_account_keys"])
-        self.assertEqual(result["account_identity_evidence"]["account_identity_sha256"], "d" * 64)
-        self.assertTrue(result["account_identity_evidence"]["snapshot_quorum"]["provider_state_agreement"])
-        self.assertEqual(result["account_identity_evidence"]["snapshot_quorum"]["pre_state_slot_a"], 98)
-        self.assertFalse(result["account_identity_evidence"]["snapshot_quorum"]["exact_delta_ready"])
-        self.assertIn(route_account, simulation_mock.await_args.kwargs["account_addresses"])
-        self.assertEqual(
-            result["account_identity_evidence"]["route_pool_owner_evidence"],
-            [{
-                "pool": route_account, "owner_program": str(MEMO_PROGRAM),
-                "owner_is_allowlisted_amm_program": True,
-                "owner_program_cpi_references_pool": True,
-                "matching_cpi_instruction_count": 1,
-                "pool_is_non_executable": True,
-                "pre_post_owner_stable": True,
-                "snapshot_provider_state_agreement": True,
-                "snapshot_state_digest_sha256": simulation["account_snapshots"]["state_digest_sha256"],
-                "pre_state_slot_a": 98, "pre_state_slot_b": 99,
-                "post_state_slot_a": 100, "post_state_slot_b": 101,
-            }],
-        )
+            with self.assertRaisesRegex(
+                LiveOrderPreflightError, "amm_program_has_no_pinned_semantic_decoder"
+            ):
+                await run_live_order_preflight(
+                    None, mint=mint, amount_lamports=10_000_000, taker=taker,
+                )
 
 
 class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
