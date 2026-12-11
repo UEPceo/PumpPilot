@@ -1,10 +1,21 @@
 import unittest
-from collector.local_validator_paper import LocalValidatorError, validate_simulated_token_deltas, validate_simulated_lamport_quote_deltas, _account_state_digest
+from collector.local_validator_paper import LocalValidatorError, validate_simulated_token_deltas, validate_simulated_lamport_quote_deltas, _account_state_digest, _simulation_fee_lamports
 
 def account(mint, owner, amount, decimals=9):
     return {"owner":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
         "data":{"parsed":{"info":{"mint":mint,"owner":owner,
         "tokenAmount":{"amount":str(amount),"decimals":decimals}}}}}
+
+class LocalValidatorSimulationFeeTests(unittest.TestCase):
+    def test_reads_documented_simulation_value_fee(self):
+        self.assertEqual(_simulation_fee_lamports({"fee": 5000}), 5000)
+
+    def test_rejects_missing_or_invalid_simulation_fee(self):
+        for value in (None, True, -1, "5000", {}):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(LocalValidatorError, "simulation_fee_missing"):
+                    _simulation_fee_lamports({"fee": value})
+
 
 class LocalValidatorPaperTests(unittest.TestCase):
     def setUp(self):
