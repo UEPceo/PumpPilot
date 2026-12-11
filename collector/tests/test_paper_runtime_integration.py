@@ -209,6 +209,8 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     "slot": route_slot,
                     "quote_input_raw": str(quote_input_raw),
                     "quote": {
+                        "quote_input_raw": 100_000_000,
+                        "costs_complete": True,
                         "buy_base_gross_raw": 200_000_000,
                         "buy_transfer_fee_raw": 0,
                         "base_received_raw": 200_000_000,
