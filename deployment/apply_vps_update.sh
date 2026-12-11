@@ -319,6 +319,11 @@ if [[ "$localnet_table" != "t" ]]; then
   echo "ERROR: PAPER localnet worker migration did not create its durable queue." >&2
   exit 1
 fi
+localnet_intents_table="$(db_query "SELECT to_regclass('paper_localnet_candidate_intents') IS NOT NULL;")"
+if [[ "$localnet_intents_table" != "t" ]]; then
+  echo "ERROR: PAPER localnet candidate intent migration is missing." >&2
+  exit 1
+fi
 risk_constraints="$(db_query "
 SELECT count(*)
 FROM pg_constraint
