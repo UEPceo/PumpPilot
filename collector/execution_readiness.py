@@ -35,8 +35,8 @@ class ExecutionReadiness:
     fee_schedule_complete: bool
     execution_ready: bool
     reasons: tuple[str, ...]
-    net_cost_lamports: int | None
-    net_proceeds_lamports: int | None
+    buy_all_in_fees_lamports: int | None
+    sell_all_in_fees_lamports: int | None
 
 
 def _integer(value: Any, name: str, *, allow_negative: bool = False) -> int:
@@ -76,6 +76,26 @@ def _check_fee_schedule(schedule: Any, now: datetime, max_age_ms: int) -> None:
     max_slot_age = _integer(schedule.get("max_slot_age"), "fee_schedule_max_slot_age")
     if source_slot <= 0 or observed_slot < source_slot or observed_slot - source_slot > max_slot_age:
         raise ExecutionEvidenceError("fee_schedule_slot_stale")
+    if schedule.get("provider_count") != 2 or schedule.get("provider_agreement") is not True:
+        raise ExecutionEvidenceError("fee_schedule_dual_rpc_quorum_missing")
+    provider_slots = schedule.get("provider_slots")
+    if not isinstance(provider_slots, list) or len(provider_slots) != 2:
+        raise ExecutionEvidenceError("fee_schedule_provider_slots_missing")
+    slot_a = _integer(provider_slots[0], "fee_schedule_provider_slot_a")
+    slot_b = _integer(provider_slots[1], "fee_schedule_provider_slot_b")
+    if min(slot_a, slot_b) <= 0 or abs(slot_a - slot_b) > 2:
+        raise ExecutionEvidenceError("fee_schedule_provider_slot_disagreement")
+    if schedule.get("token_program") not in ("spl_token", "token_2022"):
+        raise ExecutionEvidenceError("fee_schedule_token_program_unknown")
+    if schedule.get("token_program") == "token_2022":
+        epoch = _integer(schedule.get("token_fee_epoch"), "token_fee_epoch")
+        if epoch < 0:
+            raise ExecutionEvidenceError("token_fee_epoch_invalid")
+        transfer_digest = schedule.get("transfer_fee_config_digest")
+        if not isinstance(transfer_digest, str) or not _SHA256.fullmatch(transfer_digest):
+            raise ExecutionEvidenceError("token_2022_transfer_fee_config_missing")
+    elif schedule.get("token_fee_epoch") is not None:
+        raise ExecutionEvidenceError("spl_token_fee_epoch_unexpected")
     _check_fresh(schedule.get("observed_at"), now, max_age_ms, "fee_schedule")
     for field in ("protocol_fee_bps", "creator_fee_bps", "lp_fee_bps", "block0_fee_bps"):
         rate = _integer(schedule.get(field), f"fee_{field}")
@@ -98,8 +118,7 @@ def _check_ata(ata: Any, now: datetime, max_age_ms: int) -> int:
         raise ExecutionEvidenceError("ata_owner_missing")
     if not isinstance(ata.get("mint"), str) or not ata["mint"]:
         raise ExecutionEvidenceError("ata_mint_missing")
-    return rent
-
+    if not isinstance(ata.get("address"), str) or not ata["address"]:\n        raise ExecutionEvidenceError("ata_address_missing")\n    return rent\n
 
 def _check_tip_policy(policy: Any, simulated_tip: int) -> None:
     if not isinstance(policy, dict):
@@ -130,6 +149,9 @@ def _check_leg(
         raise ExecutionEvidenceError(f"{direction}_identity_mismatch")
     if leg.get("route_bound") is not True:
         raise ExecutionEvidenceError(f"{direction}_route_not_bound")
+    route_hash = leg.get("route_fingerprint_sha256")
+    if not isinstance(route_hash, str) or not _SHA256.fullmatch(route_hash):
+        raise ExecutionEvidenceError(f"{direction}_route_fingerprint_invalid")
     tx_hash = leg.get("transaction_sha256")
     if not isinstance(tx_hash, str) or not _SHA256.fullmatch(tx_hash):
         raise ExecutionEvidenceError(f"{direction}_transaction_hash_invalid")
@@ -144,6 +166,8 @@ def _check_leg(
         raise ExecutionEvidenceError(f"{direction}_simulation_failed")
     if simulation.get("transaction_sha256") != tx_hash:
         raise ExecutionEvidenceError(f"{direction}_simulation_transaction_mismatch")
+    if simulation.get("route_fingerprint_sha256") != route_hash:
+        raise ExecutionEvidenceError(f"{direction}_simulation_route_mismatch")
     if simulation.get("provider_count") != 2 or simulation.get("provider_agreement") is not True:
         raise ExecutionEvidenceError(f"{direction}_simulation_quorum_missing")
     slots = simulation.get("provider_slots")
@@ -169,6 +193,9 @@ def _check_leg(
         leg.get("expected_quote_delta_lamports"), f"{direction}_expected_quote_delta",
         allow_negative=True,
     )
+    expected_transfer_fee = _integer(
+        leg.get("expected_transfer_fee_raw"), f"{direction}_expected_transfer_fee",
+    )
     if token_delta != expected_token_delta or quote_delta != expected_quote_delta:
         raise ExecutionEvidenceError(f"{direction}_exact_delta_mismatch")
     if direction == "buy" and (token_delta <= 0 or quote_delta >= 0):
@@ -181,6 +208,11 @@ def _check_leg(
         costs[field] = _integer(simulation.get(field), f"{direction}_{field}")
     if costs["rent_lamports"] != ata_rent:
         raise ExecutionEvidenceError(f"{direction}_ata_rent_simulation_mismatch")
+    if costs["token_transfer_fee_raw"] != expected_transfer_fee:
+        raise ExecutionEvidenceError(f"{direction}_transfer_fee_delta_mismatch")
+    for field in ("protocol_fee_lamports", "creator_fee_lamports", "lp_fee_lamports", "block0_fee_lamports"):
+        if costs[field] != _integer(leg["fee_schedule"].get(field), f"{direction}_schedule_{field}"):
+            raise ExecutionEvidenceError(f"{direction}_{field}_schedule_mismatch")
     _check_tip_policy(leg.get("jito_tip_policy"), costs["jito_tip_lamports"])
     if simulation.get("fee_schedule_digest") != leg["fee_schedule"]["account_digest"]:
         raise ExecutionEvidenceError(f"{direction}_fee_schedule_digest_mismatch")
