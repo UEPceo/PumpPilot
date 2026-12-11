@@ -2199,6 +2199,10 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
         if (assessment.get("venue") != "pumpswap"
                 or assessment.get("quote_model_eligible") is not True
                 or assessment.get("costs_complete") is not True
+                or assessment.get("route_identity_verified") is not True
+                or assessment.get("pool_address") != pool_address
+                or assessment.get("slot") != route_slot
+                or assessment.get("observed_at_ms") != route_observed_at_ms
                 or assessment.get("quote_input_raw") != quote_input_raw):
             raise ValueError("pumpswap_economics_assessment_not_eligible")
         cost = assessment.get("round_trip_cost_fraction")
@@ -2213,6 +2217,8 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
     quote_age_ms = now_ms - route_observed_at_ms
     if quote_age_ms < 0 or quote_age_ms > 120_000:
         raise web.HTTPConflict(text="localnet_candidate_route_stale_or_future")
+    if assessment.get("quote_age_ms") != quote_age_ms:
+        raise web.HTTPConflict(text="localnet_candidate_assessment_quote_age_mismatch")
     route_fingerprint = hashlib.sha256(
         f"{mint}|{venue}|{pool_address}|{route_slot}|{route_observed_at_ms}|{quote_input_raw}".encode()
     ).hexdigest()
@@ -2230,7 +2236,8 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
             observation = await conn.fetchrow(
                 """SELECT action,observed_at_ms,evidence
                    FROM paper_strategy_observations
-                   WHERE account_id=$1 AND observation_id=$2 AND mint=$3""",
+                   WHERE account_id=$1 AND observation_id=$2 AND mint=$3
+                   FOR UPDATE""",
                 account_id, observation_id, mint,
             )
             if observation is None or observation["action"] not in {"EnterPaper", "EnterPaperResearch"}:
@@ -2281,6 +2288,14 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                     "persisted": True, "idempotent_replay": True,
                     "intent_id": str(existing["intent_id"]), "status": existing["status"],
                 })
+            active = await conn.fetchrow(
+                """SELECT intent_id FROM paper_localnet_candidate_intents
+                   WHERE account_id=$1 AND mint=$2 AND status IN ('queued','claimed')
+                   LIMIT 1""",
+                account_id, mint,
+            )
+            if active is not None:
+                raise web.HTTPConflict(text="localnet_candidate_intent_already_active")
             intent = await conn.fetchrow(
                 """INSERT INTO paper_localnet_candidate_intents
                    (account_id,observation_id,mint,idempotency_key,strategy_action,
