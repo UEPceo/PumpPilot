@@ -270,7 +270,7 @@ class LocalP0FixtureTests(unittest.TestCase):
         }, separators=(",", ":"))
         digest = hashlib.sha256(envelope.encode()).hexdigest()
         route_fingerprint = hashlib.sha256(
-            f"{mint}|pumpswap|{pool}|123|{now_ms}|100000000".encode()
+            f"{mint}|pumpswap|{pool}|123|{now_ms}|100000000|200000000|200000000|80000000".encode()
         ).hexdigest()
         evidence = {
             "pumpfun_pumpswap_quote": {
@@ -278,6 +278,11 @@ class LocalP0FixtureTests(unittest.TestCase):
                 "pool_address": pool,
                 "slot": 123,
                 "quote_input_raw": "100000000",
+                "quote": {
+                    "buy_base_gross_raw": 200000000,
+                    "base_received_raw": 200000000,
+                    "sell_quote_net_raw": 80000000,
+                },
                 "observed_at_ms": now_ms,
             }
         }
@@ -287,6 +292,8 @@ class LocalP0FixtureTests(unittest.TestCase):
             "action": "EnterPaper", "observed_at_ms": now_ms, "age_ms": 0,
             "route_observed_at_ms": now_ms, "route_venue": "pumpswap",
             "pool_address": pool, "route_slot": 123, "quote_input_raw": 100000000,
+            "buy_token_amount_raw": 200000000, "minimum_buy_token_raw": 200000000,
+            "minimum_sell_quote_raw": 80000000,
             "route_fingerprint_sha256": route_fingerprint,
             "strategy_input_digest": digest, "strategy_input_envelope": envelope,
             "evidence": evidence,
