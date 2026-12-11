@@ -129,12 +129,21 @@ def parse_execution_order(
     if not isinstance(route_plan, list) or not route_plan:
         raise LiveOrderPreflightError("route_plan_missing")
     labels = []
+    route_pools = []
     for item in route_plan:
         info = item.get("swapInfo") if isinstance(item, dict) else None
         label = info.get("label") if isinstance(info, dict) else None
+        amm_key = info.get("ammKey") if isinstance(info, dict) else None
         if not isinstance(label, str) or not label.strip():
             raise LiveOrderPreflightError("route_label_missing")
+        try:
+            Pubkey.from_string(amm_key)
+        except Exception:
+            raise LiveOrderPreflightError("route_amm_pool_address_invalid_or_missing") from None
+        route_pools.append(amm_key)
         labels.append(label.strip())
+    if len(set(route_pools)) != len(route_pools):
+        raise LiveOrderPreflightError("route_amm_pool_address_duplicate")
     impact_raw = payload.get("priceImpact")
     if impact_raw is None:
         impact_raw = payload.get("priceImpactPct")
@@ -165,6 +174,7 @@ def parse_execution_order(
         "min_out_amount": int(min_out_amount),
         "router": router,
         "route_labels": labels,
+        "route_pools": route_pools,
         "price_impact": str(impact),
         "fee_bps": float(fee_bps),
         "fee_mint": payload.get("feeMint"),
@@ -507,6 +517,16 @@ async def run_live_order_preflight(
             or any(not isinstance(address, str) for address in route_account_keys)
             or not isinstance(instruction_account_evidence, list)):
         raise LiveOrderPreflightError("jupiter_route_account_identity_evidence_missing")
+    instruction_accounts = {
+        address
+        for instruction in instruction_account_evidence
+        for address in instruction.get("account_addresses", [])
+    }
+    route_pools = buy.get("route_pools")
+    if (not isinstance(route_pools, list) or not route_pools
+            or any(pool not in route_account_keys or pool not in instruction_accounts
+                   for pool in route_pools)):
+        raise LiveOrderPreflightError("jupiter_route_pool_not_bound_to_instruction_accounts")
     account_addresses = sorted(set(route_account_keys + [
         user_accounts["wallet"], user_accounts["input_wsol_ata"],
         user_accounts["output_token_ata"], mint, SOL_MINT,
@@ -529,11 +549,37 @@ async def run_live_order_preflight(
     blockhash_expiry = await check_dual_rpc_blockhash_expiry(
         session, buy["last_valid_block_height"],
     )
+    snapshot_accounts = (
+        simulation.get("account_snapshots", {}).get("accounts")
+        if isinstance(simulation.get("account_snapshots"), dict) else None
+    )
+    snapshots_by_address = {
+        item.get("address"): item for item in snapshot_accounts or []
+        if isinstance(item, dict) and isinstance(item.get("address"), str)
+    }
+    invoked_program_ids = set(buy["transaction_integrity"].get("invoked_program_ids", []))
+    pool_owner_evidence = []
+    for pool in route_pools:
+        snapshot = snapshots_by_address.get(pool)
+        pre = snapshot.get("pre") if isinstance(snapshot, dict) else None
+        post = snapshot.get("post") if isinstance(snapshot, dict) else None
+        if (not isinstance(pre, dict) or not isinstance(post, dict)
+                or pre.get("executable") is not False
+                or post.get("executable") is not False
+                or pre.get("owner") not in invoked_program_ids
+                or pre.get("owner") != post.get("owner")):
+            raise LiveOrderPreflightError("jupiter_route_pool_owner_not_bound_to_invoked_program")
+        pool_owner_evidence.append({
+            "pool": pool, "owner_program": pre["owner"],
+            "owner_is_invoked_program": True,
+            "pool_is_non_executable": True,
+            "pre_post_owner_stable": True,
+        })
     round_trip_return = (
         Decimal(sell["out_amount"]) / Decimal(amount_lamports) - Decimal(1)
     ) * Decimal(100)
     missing = [
-        "route_account_owner_and_instruction_semantic_allowlist",
+        "full_route_account_owner_and_instruction_semantic_allowlist",
         "same_bank_pre_post_account_deltas",
         "stateful_buy_sell_round_trip_state_digest",
         "complete_stressed_round_trip_cost_model",
@@ -560,6 +606,7 @@ async def run_live_order_preflight(
         "mint_evidence": mint_evidence, "user_token_accounts": user_accounts,
         "account_identity_evidence": {
             "transaction_account_keys": route_account_keys,
+            "route_pool_owner_evidence": pool_owner_evidence,
             "instruction_account_evidence": instruction_account_evidence,
             "account_identity_sha256": buy["transaction_integrity"].get("account_identity_sha256"),
             "all_transaction_accounts_snapshotted": True,
