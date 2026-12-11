@@ -280,7 +280,9 @@ class LocalP0FixtureTests(unittest.TestCase):
                 "quote_input_raw": "100000000",
                 "quote": {
                     "buy_base_gross_raw": 200000000,
+                    "buy_transfer_fee_raw": 0,
                     "base_received_raw": 200000000,
+                    "sell_transfer_fee_raw": 0,
                     "sell_quote_net_raw": 80000000,
                 },
                 "fee_provenance": {
