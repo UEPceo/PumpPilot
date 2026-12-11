@@ -2,17 +2,23 @@ import unittest
 from datetime import datetime, timezone
 
 from collector.execution_readiness import assess_execution_readiness
+from solders.pubkey import Pubkey
 
 
 NOW = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
 HASH = "a" * 64
+MINT = "So11111111111111111111111111111111111111112"
+OWNER = "11111111111111111111111111111111"
+TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+ATA_PROGRAM = Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
+ATA = str(Pubkey.find_program_address([bytes(Pubkey.from_string(OWNER)), bytes(Pubkey.from_string(TOKEN_PROGRAM)), bytes(Pubkey.from_string(MINT))], ATA_PROGRAM)[0])
 
 
 def leg(direction):
     buy = direction == "buy"
     return {
-        "mint": "mint-example",
-        "owner": "paper-owner",
+        "mint": MINT,
+        "owner": OWNER,
         "route_bound": True,
         "route_fingerprint_sha256": "d" * 64,
         "transaction_sha256": HASH,
@@ -54,10 +60,11 @@ def leg(direction):
             "state": "existing",
             "account_state_verified": True,
             "rent_lamports": 0,
-            "address": "ata-address",
+            "address": ATA,
             "observed_at": NOW,
-            "owner": "paper-owner",
-            "mint": "mint-example",
+            "owner": OWNER,
+            "mint": MINT,
+            "token_program": "spl_token",
         },
         "jito_tip_policy": {"mode": "none", "explicit": True},
         "simulation": {
@@ -93,8 +100,8 @@ def leg(direction):
 
 def evidence():
     return {
-        "mint": "mint-example",
-        "owner": "paper-owner",
+        "mint": MINT,
+        "owner": OWNER,
         "buy": leg("buy"),
         "sell": leg("sell"),
     }
@@ -213,7 +220,7 @@ class ExecutionReadinessTests(unittest.TestCase):
 
     def test_ata_must_match_expected_mint_and_owner(self):
         payload = evidence()
-        payload["buy"]["ata"]["mint"] = "another-mint"
+        payload["buy"]["ata"]["mint"] = "So11111111111111111111111111111111111111113"
         self.assertIn("buy_ata_identity_mismatch", self.assess(payload).reasons)
 
     def test_expired_or_stale_blockhash_fails_closed(self):
