@@ -120,6 +120,34 @@ def _require_event_authority(account_map: dict[str, str], program_id: str) -> No
     if actual != str(expected):
         raise AmmInstructionDecodeError("amm_event_authority_pda_mismatch")
 
+def _validate_optional_quote_ata_roles(
+    account_map: dict[str, str], *, quote_mint: str, quote_program: str,
+    snapshots: dict[str, dict[str, Any]],
+) -> None:
+    pairs = (
+        ("protocol_fee_recipient_token_account", "protocol_fee_recipient", "protocol_fee_recipient"),
+        ("coin_creator_vault_ata", "coin_creator_vault_authority", "coin_creator_vault"),
+        ("associated_quote_fee_recipient", "fee_recipient", "quote_fee_recipient"),
+        ("associated_quote_buyback_fee_recipient", "buyback_fee_recipient", "quote_buyback_fee_recipient"),
+        ("associated_creator_vault", "creator_vault", "associated_creator_vault"),
+    )
+    for token_account_field, authority_field, role in pairs:
+        token_account = account_map.get(token_account_field)
+        authority = account_map.get(authority_field)
+        if token_account is None and authority is None:
+            continue
+        if not token_account or not authority:
+            raise AmmInstructionDecodeError("amm_" + role + "_account_pair_incomplete")
+        _token_account_identity(
+            snapshots, token_account, expected_mint=quote_mint,
+            expected_owner=authority, role=role,
+        )
+        _require_ata(
+            token_account, owner=authority, mint=quote_mint,
+            token_program=quote_program, role=role,
+        )
+
+
 def _decode_one(
     instruction: dict[str, Any], *, hop: dict[str, str], taker: str,
     snapshots: dict[str, dict[str, Any]],
@@ -203,6 +231,10 @@ def _decode_one(
                 address, owner=expected_owner, mint=expected_mint,
                 token_program=expected_program, role=role,
             )
+        _validate_optional_quote_ata_roles(
+            account_map, quote_mint=quote_mint, quote_program=quote_program,
+            snapshots=snapshots,
+        )
         return {
             "program_id": program_id, "instruction_name": name,
             "instruction_discriminator_hex": raw[:8].hex(), "pool": pool,
@@ -267,6 +299,10 @@ def _decode_one(
         _require_ata(
             quote_curve, owner=pool, mint=quote_mint, token_program=quote_program,
             role="curve_quote_vault",
+        )
+        _validate_optional_quote_ata_roles(
+            account_map, quote_mint=quote_mint, quote_program=quote_program,
+            snapshots=snapshots,
         )
     return {
         "program_id": program_id, "instruction_name": name,
