@@ -48,9 +48,15 @@ BUILTINS = {
 }
 
 
-def _rpc(url: str, method: str, params: list[Any] | None = None) -> Any:
+def _rpc(
+    url: str, method: str, params: list[Any] | None = None,
+    bearer_token: str | None = None,
+) -> Any:
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or []}).encode()
-    request = urllib.request.Request(url, data=body, headers={"content-type": "application/json"})
+    headers = {"content-type": "application/json"}
+    if bearer_token:
+        headers["Authorization"] = f"Bearer {bearer_token}"
+    request = urllib.request.Request(url, data=body, headers=headers)
     with urllib.request.urlopen(request, timeout=5) as response:
         payload = json.loads(response.read())
     if not isinstance(payload, dict) or payload.get("error") or "result" not in payload:
