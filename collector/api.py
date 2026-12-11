@@ -2175,6 +2175,9 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
         route_observed_at_ms = body["route_observed_at_ms"]
         quote_input_raw = body["quote_input_raw"]
         assessment = body["pumpswap_assessment"]
+        buy_token_amount_raw = assessment.get("buy_token_amount_raw") if isinstance(assessment, dict) else None
+        minimum_buy_token_raw = assessment.get("minimum_buy_token_raw") if isinstance(assessment, dict) else None
+        minimum_sell_quote_raw = assessment.get("minimum_sell_quote_raw") if isinstance(assessment, dict) else None
         if (not isinstance(observation_id, str) or not 1 <= len(observation_id) <= 128
                 or not isinstance(mint, str) or not 32 <= len(mint) <= 44
                 or any(ch not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" for ch in mint)
@@ -2188,6 +2191,9 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                 or isinstance(route_slot, bool) or not isinstance(route_slot, int) or route_slot <= 0
                 or isinstance(route_observed_at_ms, bool) or not isinstance(route_observed_at_ms, int) or route_observed_at_ms <= 0
                 or isinstance(quote_input_raw, bool) or not isinstance(quote_input_raw, int) or quote_input_raw <= 0
+                or isinstance(buy_token_amount_raw, bool) or not isinstance(buy_token_amount_raw, int) or buy_token_amount_raw <= 0
+                or isinstance(minimum_buy_token_raw, bool) or not isinstance(minimum_buy_token_raw, int) or minimum_buy_token_raw <= 0
+                or isinstance(minimum_sell_quote_raw, bool) or not isinstance(minimum_sell_quote_raw, int) or minimum_sell_quote_raw <= 0
                 or not isinstance(assessment, dict)):
             raise ValueError("invalid_localnet_candidate_intent_types")
         if hashlib.sha256(envelope_text.encode("utf-8")).hexdigest() != digest:
@@ -2203,7 +2209,10 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                 or assessment.get("pool_address") != pool_address
                 or assessment.get("slot") != route_slot
                 or assessment.get("observed_at_ms") != route_observed_at_ms
-                or assessment.get("quote_input_raw") != quote_input_raw):
+                or assessment.get("quote_input_raw") != quote_input_raw
+                or assessment.get("buy_token_amount_raw") != buy_token_amount_raw
+                or assessment.get("minimum_buy_token_raw") != minimum_buy_token_raw
+                or assessment.get("minimum_sell_quote_raw") != minimum_sell_quote_raw):
             raise ValueError("pumpswap_economics_assessment_not_eligible")
         cost = assessment.get("round_trip_cost_fraction")
         if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(float(cost)) or cost < 0:
@@ -2223,7 +2232,7 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
             or not 0 <= quote_age_ms - assessed_quote_age_ms <= 120_000):
         raise web.HTTPConflict(text="localnet_candidate_assessment_quote_age_mismatch")
     route_fingerprint = hashlib.sha256(
-        f"{mint}|{venue}|{pool_address}|{route_slot}|{route_observed_at_ms}|{quote_input_raw}".encode()
+        f"{mint}|{venue}|{pool_address}|{route_slot}|{route_observed_at_ms}|{quote_input_raw}|{buy_token_amount_raw}|{minimum_buy_token_raw}|{minimum_sell_quote_raw}".encode()
     ).hexdigest()
     pool = request.app[POOL_KEY]
     async with pool.acquire() as conn:
@@ -2260,15 +2269,27 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
             if isinstance(evidence, str):
                 evidence = json.loads(evidence)
             route = evidence.get("pumpfun_pumpswap_quote") if isinstance(evidence, dict) else None
+            route_quote = route.get("quote") if isinstance(route, dict) else None
+            try:
+                route_buy_amount = int(route_quote.get("buy_base_gross_raw") or 0)
+                route_min_buy = int(route_quote.get("base_received_raw") or 0)
+                route_min_sell = int(route_quote.get("sell_quote_net_raw") or 0)
+            except (TypeError, ValueError, AttributeError):
+                route_buy_amount = route_min_buy = route_min_sell = 0
             if (not isinstance(route, dict) or route.get("source") != "pumpfun_pumpswap_dual_rpc"
                     or route.get("pool_address") != pool_address
                     or route.get("slot") != route_slot
                     or int(route.get("quote_input_raw") or 0) != quote_input_raw
-                    or int(route.get("observed_at_ms") or 0) != route_observed_at_ms):
+                    or int(route.get("observed_at_ms") or 0) != route_observed_at_ms
+                    or route_buy_amount != buy_token_amount_raw
+                    or route_min_buy != minimum_buy_token_raw
+                    or route_min_sell != minimum_sell_quote_raw
+                    or route_min_buy > route_buy_amount):
                 raise web.HTTPConflict(text="pumpswap_route_does_not_match_strategy_observation")
             existing = await conn.fetchrow(
                 """SELECT intent_id,idempotency_key,mint,observation_id,strategy_input_digest,
                           pool_address,route_slot,route_observed_at_ms,quote_input_raw,
+                          buy_token_amount_raw,minimum_buy_token_raw,minimum_sell_quote_raw,
                           route_fingerprint_sha256,status
                    FROM paper_localnet_candidate_intents
                    WHERE account_id=$1 AND observation_id=$2""",
@@ -2283,6 +2304,9 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                     and existing["route_slot"] == route_slot
                     and existing["route_observed_at_ms"] == route_observed_at_ms
                     and existing["quote_input_raw"] == quote_input_raw
+                    and existing["buy_token_amount_raw"] == buy_token_amount_raw
+                    and existing["minimum_buy_token_raw"] == minimum_buy_token_raw
+                    and existing["minimum_sell_quote_raw"] == minimum_sell_quote_raw
                     and existing["route_fingerprint_sha256"].strip() == route_fingerprint
                 )
                 if not same:
@@ -2303,9 +2327,9 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                 """INSERT INTO paper_localnet_candidate_intents
                    (account_id,observation_id,mint,idempotency_key,strategy_action,
                     strategy_input_digest,strategy_input_envelope,route_venue,pool_address,
-                    route_slot,route_observed_at_ms,quote_input_raw,quote_age_ms,
-                    route_fingerprint_sha256)
-                   VALUES($1,$2,$3,$4,$5,$6,$7,'pumpswap',$8,$9,$10,$11,$12,$13)
+                    route_slot,route_observed_at_ms,quote_input_raw,buy_token_amount_raw,
+                    minimum_buy_token_raw,minimum_sell_quote_raw,quote_age_ms,route_fingerprint_sha256)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,'pumpswap',$8,$9,$10,$11,$12,$13,$14,$15,$16)
                    RETURNING intent_id,status""",
                 account_id, observation_id, mint, idempotency_key, observation["action"],
                 digest, envelope_text, pool_address, route_slot, route_observed_at_ms,
