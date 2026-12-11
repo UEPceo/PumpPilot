@@ -164,6 +164,8 @@ class LiveUnsignedSimulationTests(unittest.IsolatedAsyncioTestCase):
         )
         snapshots = result["account_snapshots"]
         self.assertTrue(snapshots["provider_state_agreement"])
+        self.assertFalse(snapshots["exact_delta_ready"])
+        self.assertEqual(snapshots["delta_scope"], "observed_pre_snapshot_to_simulated_post_snapshot")
         self.assertEqual(snapshots["deltas"][0]["lamports_delta"], -5000)
         self.assertEqual(snapshots["deltas"][1]["token_amount_delta_raw"], 50)
         self.assertEqual(len(snapshots["state_digest_sha256"]), 64)
