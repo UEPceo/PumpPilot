@@ -11,7 +11,13 @@ from solders.signature import Signature
 from solders.transaction import VersionedTransaction
 
 from collector.live_order_preflight import (
-    LiveOrderPreflightError, check_dual_rpc_blockhash_expiry, parse_execution_order,
+    LiveOrderPreflightError, check_dual_rpc_blockhash_expiry,
+    derive_jupiter_user_token_accounts, fetch_jupiter_mint_evidence,
+    parse_execution_order, run_live_order_preflight,
+)
+from collector.live_rpc import RpcEndpoint
+from collector.pump_instruction_builder import (
+    ASSOCIATED_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
 )
 from collector.live_jupiter_transaction_guard import JupiterTransactionGuardError, validate_jupiter_unsigned_transaction
 
@@ -29,6 +35,128 @@ def _unsigned_jupiter_transaction(*, payer=None, extra_signer=None, signature=No
         signatures[0] = signature
     transaction = VersionedTransaction.populate(message, signatures)
     return base64.b64encode(bytes(transaction)).decode("ascii")
+
+
+class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
+    def _mint_account(self, decimals, owner):
+        raw = bytearray(82)
+        raw[36:44] = (1_000_000).to_bytes(8, "little")
+        raw[44] = decimals
+        raw[45] = 1
+        return {
+            "owner": str(owner), "lamports": 1_461_600,
+            "data": [base64.b64encode(raw).decode("ascii"), "base64"],
+        }
+
+    async def test_mint_owner_decimals_and_state_are_verified_on_both_rpcs(self):
+        mint, wsol = str(Pubkey.new_unique()), "So11111111111111111111111111111111111111112"
+        values = [
+            self._mint_account(6, TOKEN_PROGRAM_ID),
+            self._mint_account(9, TOKEN_PROGRAM_ID),
+        ]
+        async def rpc(_session, endpoint, method, _params):
+            self.assertEqual(method, "getMultipleAccounts")
+            return {
+                "context": {"slot": 100 if endpoint.url.endswith("a.example") else 101},
+                "value": values,
+            }
+        with patch("collector.live_order_preflight._rpc", side_effect=rpc):
+            result = await fetch_jupiter_mint_evidence(
+                None, mint=mint, rpc_a=RpcEndpoint("https://a.example"),
+                rpc_b=RpcEndpoint("https://b.example"),
+            )
+        self.assertEqual(result["decimals"], 6)
+        self.assertEqual(result["token_program"], str(TOKEN_PROGRAM_ID))
+        self.assertEqual(result["slot_delta"], 1)
+        self.assertTrue(result["dual_rpc_account_state_agreement"])
+        self.assertFalse(result["token_2022"])
+
+    async def test_token2022_mint_is_identified_and_provider_state_mismatch_fails(self):
+        mint = str(Pubkey.new_unique())
+        values_a = [
+            self._mint_account(6, TOKEN_2022_PROGRAM_ID),
+            self._mint_account(9, TOKEN_PROGRAM_ID),
+        ]
+        values_b = [
+            self._mint_account(7, TOKEN_2022_PROGRAM_ID),
+            self._mint_account(9, TOKEN_PROGRAM_ID),
+        ]
+        async def rpc(_session, endpoint, _method, _params):
+            return {
+                "context": {"slot": 200 if endpoint.url.endswith("a.example") else 201},
+                "value": values_a if endpoint.url.endswith("a.example") else values_b,
+            }
+        with patch("collector.live_order_preflight._rpc", side_effect=rpc):
+            with self.assertRaisesRegex(LiveOrderPreflightError, "mint_account_dual_rpc_state_disagreement"):
+                await fetch_jupiter_mint_evidence(
+                    None, mint=mint, rpc_a=RpcEndpoint("https://a.example"),
+                    rpc_b=RpcEndpoint("https://b.example"),
+                )
+
+    def test_user_token_accounts_are_derived_from_wallet_mint_and_token_program(self):
+        taker, mint = str(Pubkey.new_unique()), str(Pubkey.new_unique())
+        result = derive_jupiter_user_token_accounts(
+            taker=taker, mint=mint, token_program=str(TOKEN_2022_PROGRAM_ID),
+        )
+        expected_output = Pubkey.find_program_address(
+            [bytes(Pubkey.from_string(taker)), bytes(TOKEN_2022_PROGRAM_ID),
+             bytes(Pubkey.from_string(mint))],
+            ASSOCIATED_TOKEN_PROGRAM_ID,
+        )[0]
+        self.assertEqual(result["output_token_ata"], str(expected_output))
+        self.assertEqual(result["wallet"], taker)
+
+    async def test_preflight_returns_mint_and_account_snapshot_evidence_but_stays_not_ready(self):
+        mint, taker = str(Pubkey.new_unique()), str(Pubkey.new_unique())
+        buy = {
+            "out_amount": "500", "transaction": _unsigned_jupiter_transaction(),
+            "last_valid_block_height": 1000, "request_id": "jup-test",
+            "in_amount": 10_000_000, "router": "jupiter", "route_labels": ["Raydium"],
+            "price_impact": "0.01", "fee_bps": 5, "fee_mint": mint,
+            "network_fees": {}, "missing_network_fees": [],
+            "observed_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc),
+            "transaction_integrity": {"valid": True}, "lookup_table_evidence": [],
+        }
+        sell = {
+            "in_amount": "500", "out_amount": 9_000_000, "router": "jupiter",
+            "route_labels": ["Raydium"], "price_impact_pct": "0.01",
+            "fee_bps": 5, "fee_mint": "So11111111111111111111111111111111111111112",
+            "signature_fee_lamports": 5000, "priority_fee_lamports": 1000,
+            "rent_fee_lamports": 0,
+        }
+        mint_evidence = {
+            "token_program": str(TOKEN_PROGRAM_ID), "decimals": 6,
+            "token_2022": False, "dual_rpc_account_state_agreement": True,
+        }
+        user_accounts = {
+            "wallet": taker, "input_wsol_ata": str(Pubkey.new_unique()),
+            "output_token_ata": str(Pubkey.new_unique()),
+        }
+        simulation = {
+            "passed": True, "rpc_a": {"slot": 100, "units_consumed": 1000},
+            "rpc_b": {"slot": 101, "units_consumed": 1000}, "slot_delta": 1,
+            "transaction_sha256": "a" * 64, "message_sha256": "b" * 64,
+            "account_snapshots": {"exact_delta_ready": False},
+        }
+        with patch("collector.live_order_preflight.fetch_execution_order", new=AsyncMock(return_value=buy)), \
+             patch("collector.live_order_preflight.fetch_order_quote", new=AsyncMock(return_value=sell)), \
+             patch("collector.live_order_preflight.resolve_mainnet_rpc_endpoints", return_value=(
+                 RpcEndpoint("https://a.example"), RpcEndpoint("https://b.example"),
+             )), \
+             patch("collector.live_order_preflight.fetch_jupiter_mint_evidence", new=AsyncMock(return_value=mint_evidence)), \
+             patch("collector.live_order_preflight.derive_jupiter_user_token_accounts", return_value=user_accounts), \
+             patch("collector.live_order_preflight.simulate_unsigned_on_two_rpcs", new=AsyncMock(return_value=simulation)), \
+             patch("collector.live_order_preflight.check_dual_rpc_blockhash_expiry", new=AsyncMock(return_value={"valid": True})):
+            result = await run_live_order_preflight(
+                None, mint=mint, amount_lamports=10_000_000, taker=taker,
+            )
+        self.assertEqual(result["mint_evidence"], mint_evidence)
+        self.assertEqual(result["user_token_accounts"], user_accounts)
+        self.assertFalse(result["execution_ready"])
+        self.assertFalse(result["signature_created"])
+        self.assertFalse(result["network_broadcast"])
+        self.assertIn("fresh_sell_transaction_and_simulation_at_exit", result["missing"])
+        self.assertNotIn("mint_decimals_and_token_program_verification", result["missing"])
 
 
 class LiveOrderPreflightParserTests(unittest.TestCase):
