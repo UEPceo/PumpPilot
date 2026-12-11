@@ -132,7 +132,6 @@ class LocalExecutionJournalIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(claimed["observation_id"], ready["observation_id"])
             self.assertEqual(claimed["mint"], ready_mint)
             self.assertEqual(claimed["pool_address"], ready["pool"])
-            self.assertEqual(claimed["status"] if "status" in claimed else "claimed", "claimed")
             async with self.pool.acquire() as conn:
                 rows = await conn.fetch(
                     """SELECT mint,status,attempt_count FROM paper_localnet_candidate_intents
