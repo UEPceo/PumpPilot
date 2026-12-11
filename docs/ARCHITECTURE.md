@@ -35,6 +35,16 @@ Hay un `paper_runtime_daemon` y `Dockerfile.paper-runtime` en la base. El daemon
 
 La rama Android M2c aporta quorum/backfill y JNI inicial, pero el feed Android no se convierte automáticamente en ingestión VPS. Se debe extraer el decoder y los contratos de eventos a Rust/shared fixtures, y verificar paridad.
 
+## PAPER localnet: intención separada y rutas tipadas
+
+C9 (#418/#419) implementa la cola `paper_localnet_candidate_intents`: una observación de estrategia puede crear una intención de simulación sin crear antes una fila `paper_decisions`, un fill o una posición. El worker opt-in reclama la intención con `SKIP LOCKED`, crea un ledger exclusivo por UUID con `--fresh`, y el importer Rust solo registra fills/outcome tras journal BUY→SELL finalizado y reconciliado.
+
+C13 (#425, merge `6b29c68`) amplía el contrato a `route_venue=pump` además de `pumpswap`. La dirección es tipada: Pump usa `bonding_curve_address` y PumpSwap usa `pool_address`; el fingerprint incluye venue, dirección, slot, notional y cantidades. El daemon Rust construye el assessment Pump solo con decisión de entrada, quorum y fee schedule completos, y conserva `execution_ready=false` y `chain_costs.complete=false`.
+
+Antes de clonar Pump curve, el manifiesto compara en dos RPC HTTPS independientes el owner y estado de mint, bonding curve, WSOL, global, fee config, event authority y vault ATAs, además de slots alineados. La primera versión de esta ruta localnet admite solo SPL clásico; Token-2022 sigue bloqueado. Las transacciones se envían únicamente a validator loopback.
+
+La migración 073 y la aceptación localnet en VPS siguen pendientes. El worker permanece desactivado por defecto. El éxito localnet solo puede producir `paper_simulation_ready` después de reconciliar el journal; nunca crea Mainnet `execution_ready`, no firma ni emite transacciones Mainnet y no habilita LIVE.
+
 ## Modos de estrategia
 
 1. **Conservador:** baseline actual, sin relajar gates silenciosamente.
