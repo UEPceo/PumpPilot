@@ -650,6 +650,7 @@ async def run_live_order_preflight(
         "transaction_sha256": simulation["transaction_sha256"],
         "message_sha256": simulation["message_sha256"],
         "account_snapshots": simulation["account_snapshots"],
+        "inner_instruction_evidence": simulation.get("inner_instruction_evidence"),
     }
     blockhash_expiry = await check_dual_rpc_blockhash_expiry(
         session, buy["last_valid_block_height"],
