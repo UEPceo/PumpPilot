@@ -89,10 +89,17 @@ worker remains disabled by default. Localnet success is
 `paper_simulation_ready` only; it cannot set Mainnet `execution_ready`,
 sign, broadcast, arm LIVE or move funds.
 
-C12 remains open: Pump/PumpSwap/Jupiter transaction-level Mainnet evidence
-producers still need exact unsigned transaction hashes, fee/account
-provenance, dual-RPC simulation, exact pre/post deltas and stateful BUY→SELL
-continuity before they can call `assess_execution_readiness()`.
+C12 remains open. PR #427 is merged (`a0b1e6f`, CI 7/7): the runtime now
+simulates the exact unsigned transaction on both Mainnet RPCs before Turnkey
+signing, requires success and slot delta ≤2, and journals the message hash,
+provider slots and compute units. A failed preflight prevents any signing
+request. The existing signed dual-RPC simulation still runs before broadcast.
+
+This is only a single-leg sanity gate. Pump/PumpSwap/Jupiter producers still
+need complete fee/account provenance, exact pre/post native and token deltas,
+observed ATA/rent/network costs, and stateful BUY→SELL continuity on the same
+post-BUY state before they can call `assess_execution_readiness()`. No
+`execution_ready` is inferred from this preflight.
 
 ## Android master switch
 
