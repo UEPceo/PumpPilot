@@ -19,7 +19,7 @@ def leg(direction):
         "observed_at": NOW,
         "expected_token_delta_raw": 900 if buy else -900,
         "expected_quote_delta_lamports": -100_000_000 if buy else 105_000_000,
-        "expected_transfer_fee_raw": 100 if buy else 50,
+        "expected_transfer_fee_raw": 0,
         "fee_schedule": {
             "complete": True,
             "account_digest": "b" * 64,
@@ -71,7 +71,7 @@ def leg(direction):
             "priority_fee_lamports": 10_000,
             "rent_lamports": 0,
             "jito_tip_lamports": 0,
-            "token_transfer_fee_raw": 100 if buy else 50,
+            "token_transfer_fee_raw": 0,
             "fee_schedule_digest": "b" * 64,
         },
     }
@@ -138,6 +138,12 @@ class ExecutionReadinessTests(unittest.TestCase):
         payload = evidence()
         payload["sell"]["jito_tip_policy"] = {"mode": "none", "explicit": False}
         self.assertIn("jito_zero_tip_not_explicit", self.assess(payload).reasons)
+
+    def test_classic_spl_cannot_claim_a_token_transfer_tax(self):
+        payload = evidence()
+        payload["buy"]["expected_transfer_fee_raw"] = 1
+        payload["buy"]["simulation"]["token_transfer_fee_raw"] = 1
+        self.assertIn("buy_spl_token_transfer_fee_must_be_zero", self.assess(payload).reasons)
 
     def test_stale_evidence_never_becomes_execution_ready(self):
         payload = evidence()
