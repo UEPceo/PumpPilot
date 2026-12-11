@@ -2,7 +2,7 @@
 
 > Documento de trabajo para que otro agente pueda seguir la tarea paso a paso.
 > Fecha de redacción: 10 dic 2026; última actualización: 11 dic 2026. Estado
-> verificado contra `main @ 1badcc6` (merge de la PR #431). Los merges de
+> verificado contra `main @ 19a446de` (merge de la PR #438). Los merges de
 > GitHub posteriores a la última revisión del VPS no implican despliegue.
 > Actualizar este documento en cada cambio de fase: cambiar el Estado, la fecha
 > y el commit de `main`, nunca borrar el historial de lo ya hecho.
@@ -21,7 +21,7 @@ haya cohorte cerrada, `expected_gross_edge_fraction` sigue en `None`,
 fail-closed. Si el edge no aparece en los datos, se alarga la calibración; no
 se fabrica un número para abrir la puerta.
 
-## 1. Estado actual verificado (11 dic 2026, `main @ 923edb0`)
+## 1. Estado actual verificado (11 dic 2026, `main @ 19a446de`)
 
 Los resultados de CI se registran por PR en cada frente: el baseline LIVE
 anterior pasó sus suites indicadas y C13 (#425) pasó 7/7. Los merges no
@@ -114,7 +114,7 @@ de esto está desplegado en la VPS ni activado.
   chat.** Si una credencial se expone alguna vez, se rota en su panel y se
   vuelve a guardar por el flujo seguro.
 
-### 1.6 Estado de la VPS — PENDIENTE (último estado comunicado por el usuario)
+### 1.6 Estado de la VPS — limpieza de expiradas completada; VACUUM y despliegue pendientes
 
 El estado de esta subsección es una fotografía del último parte de consola
 comunicado por el usuario; los merges posteriores de GitHub no prueban ningún
@@ -125,10 +125,17 @@ cambio en la VPS.
   hace 23 h, `pumppilot-migrate-1` Exited (0), `pumppilot-paper-runtime-1`
   Up 32 h, `pumppilot-postgres-1` Up 6 días (healthy). **Collector parado,
   sin ingesta nueva.**
-- Bucle de caducidad en tmux (sesión `expire`): último parte del usuario el
-  10 dic 14:48 CET con lotes de 16.645, 16.598, 15.429 y 29.176; **aún sin
-  `DONE expire`**. Las últimas filas ingeridas antes de parar el collector no
-  cumplen 48 h hasta la mañana del 11 dic.
+- Caducidad (`DONE expire`): el estado de finalización y el conteo final de
+  pendientes >48 h no se han vuelto a confirmar en esta conversación; no
+  marcar A1 como completado sin esa salida.
+- Borrado de filas expiradas: el usuario confirmó `DONE delete`; el último
+  lote informó `DELETE 26098`, seguido de `DELETE 0`. Esto confirma que la
+  consulta de borrado ya no encontró más filas elegibles. No representa el
+  total histórico eliminado ni sustituye la comprobación de A1.
+- `VACUUM FULL collector_raw_notifications` y verificación de tamaño: aún
+  pendientes. No se ha ejecutado desde aquí.
+- Despliegue de `main @ 19a446de`: pendiente; los cambios de GitHub no se han
+  aplicado a la VPS.
 - Cuenta PAPER `research`: `paused=true`, `entries_frozen=true` (freeze de
   integridad del 6 dic por `paper_runtime_reconciliation_failed` y
   `snapshot_transport_or_validation_failure`; el script no la descongela).
@@ -171,7 +178,8 @@ ejecutan como root en `/opt/PumpPilot`; `docker compose` solo funciona con
   patrón por lotes que el bucle de caducidad (el bucle se para solo al
   vaciarse). No borrar de una sola vez: la tabla es de decenas de GB y un
   borrado único bloquearía la base de datos.
-- **Criterio de terminado:** aparece `DONE delete`.
+- **Estado al 11 dic:** completado según confirmación del usuario: `DONE delete`,
+  último lote `DELETE 26098` y comprobación final `DELETE 0`.
 
 ### Paso A3 — `VACUUM FULL collector_raw_notifications` con el collector parado
 
@@ -191,7 +199,7 @@ ejecutan como root en `/opt/PumpPilot`; `docker compose` solo funciona con
   cd /opt/PumpPilot && git pull
   bash deployment/apply_vps_update.sh
   ```
-  El HEAD de repo verificado al actualizar este documento es `b4f09450`.
+  El HEAD de repo verificado al actualizar este documento es `19a446de`.
   Desplegar solo después de completar A1–A3 y verificar otra vez el HEAD.
 - Verificar: servicios en marcha, migraciones 064–072 aplicadas, LIVE
   disabled, flags Devnet signing/broadcast en false.
