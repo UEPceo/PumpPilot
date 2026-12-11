@@ -1522,8 +1522,7 @@ fn process_candidate_preselection(
         );
         // The strategy observation is durable before the independent localnet
         // intent is created. Neither row is a fill or a PAPER position.
-        let entry_candidate = quote_assessment_json.contains("\"quote_model_eligible\":true")
-            && pumpswap_assessment_json.contains("\"quote_model_eligible\":true")
+        let entry_candidate = pumpswap_assessment_json.contains("\"quote_model_eligible\":true")
             && (decision_json.contains("\"action\":\"EnterPaper\"")
                 || decision_json.contains("\"action\":\"EnterPaperResearch\""));
         // Strategy observations are not fills. Persist the final decision first,
