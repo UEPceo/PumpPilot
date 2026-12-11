@@ -143,7 +143,7 @@ class LocalnetPaperIntentWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("--fresh", command)
         self.assertEqual(
             command[command.index("--ledger") + 1],
-            f"/data/localnet-intents/{intent['intent_id'].hex}",
+            f"/data/localnet/intents/{intent['intent_id'].hex}",
         )
         self.assertEqual(command[command.index("--expected-pool") + 1], intent["pool_address"])
         self.assertEqual(command[command.index("--route-fingerprint") + 1], intent["route_fingerprint_sha256"])
