@@ -56,6 +56,44 @@ Until those integrations and their producer-to-validator tests pass,
 any required evidence is absent. No signer, broadcast, LIVE activation or
 strategy promotion follows from localnet success.
 
+## Pump bonding-curve localnet extension (PR #425, 2026-12-11)
+
+PR #425 is merged into main (`6b29c68`, CI 7/7). C13 extends the C9
+localnet-intent pipeline to a separate `pump` route without reusing
+PumpSwap pool identity:
+
+- The API contract is discriminated by `route_venue`; Pump uses
+  `bonding_curve_address` and `pump_curve_assessment`, PumpSwap uses
+  `pool_address` and `pumpswap_assessment`.
+- Rust candidate preselection can enqueue a Pump curve intent only when the
+  strategy decision is an entry, the StrategyInput envelope is valid, the
+  quote has provider quorum and complete fee schedule, and net BUY/SELL
+  quantities reconcile with the persisted observation.
+- The worker passes the typed route to a per-intent fresh validator ledger.
+  The runner derives the Pump bonding-curve PDA and verifies the route
+  fingerprint and exact gross/net amounts before BUY→SELL.
+- Before cloning Pump curve accounts, the manifest requires two independent
+  HTTPS RPC hosts and checks owner/data agreement plus aligned slots for the
+  mint, bonding curve, WSOL, Pump global, Pump fee config, event authority,
+  and bonding-curve token ATAs. Provider A is the clone source; optional
+  bearer tokens are forwarded without being logged or placed in process
+  arguments.
+- This localnet Pump route is SPL-classic only. Token-2022 remains blocked.
+  Network fees, ATA/rent and Jito costs remain incomplete in the quote model;
+  localnet does not complete Mainnet transaction evidence.
+
+The migration 073 is in the repository but has **not** been applied to VPS.
+Migration 072 and the controlled localnet acceptance also remain pending
+until the VPS cleanup/reconciliation phase is explicitly completed. The
+worker remains disabled by default. Localnet success is
+`paper_simulation_ready` only; it cannot set Mainnet `execution_ready`,
+sign, broadcast, arm LIVE or move funds.
+
+C12 remains open: Pump/PumpSwap/Jupiter transaction-level Mainnet evidence
+producers still need exact unsigned transaction hashes, fee/account
+provenance, dual-RPC simulation, exact pre/post deltas and stateful BUY→SELL
+continuity before they can call `assess_execution_readiness()`.
+
 ## Android master switch
 
 The master switch in `LocalRuntimePanel` starts or stops the local read-only on-chain observer. It is labelled as observation and explicitly reports that LIVE execution remains blocked. It is a functional feed kill switch, not an execution arming control.
