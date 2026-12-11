@@ -102,7 +102,9 @@ Solo después de esa validación se persisten los fills PAPER, posición cerrada
 - Jupiter-only, Watch/Reject, observación supersedida, stale/future, digest distinto, pool distinto y cuenta congelada no se ejecutan.
 - Dos workers concurrentes no reclaman el mismo intent.
 - Timeout/fallo ambiguo terminal; no hay re-broadcast automático.
-- El runner confirma que el destino de broadcast es loopback y que la pool/curve es exactamente la ligada a la intención.
+- El runner confirma que el destino de broadcast es loopback y que la ruta tipada (pool PumpSwap o bonding curve Pump) es exactamente la ligada a la intención.
+- Pump curve: PDA exacta, owner/layout no graduado, SPL clásico, estado de mint/curve/WSOL/global/fee config/event authority/vault ATAs igual entre dos RPC independientes y slots con skew máximo 2.
+- Pump curve negativo: RPC A/B en desacuerdo, host duplicado, cuenta/owner incorrecto, curva graduada, mint Token-2022, curva PDA sustituida y BUY bruto distinto del row de intención.
 
 ### End-to-end localnet
 - Antes de importar: cero fills/posiciones/outcomes.
@@ -115,7 +117,7 @@ Solo después de esa validación se persisten los fills PAPER, posición cerrada
 
 La tarea queda cerrada cuando:
 1. Una observación estratégica válida produce una intención localnet sin crear un fill.
-2. El worker reclama esa intención y el runner simula BUY→SELL en la misma ruta/pool y estado localnet.
+2. El worker reclama esa intención y el runner simula BUY→SELL en la misma ruta tipada (pool PumpSwap o bonding curve Pump) y estado localnet.
 3. El importador existente persiste una sola vez los dos fills y el outcome tras reconciliar toda la evidencia.
 4. La suite Python, Rust y PostgreSQL de integración está verde.
 5. Se demuestra que Jupiter-only no se ejecuta en PumpSwap, que ningún fill se adelanta a la simulación y que ninguna ruta localnet habilita Mainnet.
