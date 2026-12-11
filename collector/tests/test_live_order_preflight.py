@@ -145,6 +145,7 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
             "transaction_sha256": "a" * 64, "message_sha256": "b" * 64,
             "account_snapshots": {"exact_delta_ready": False},
         }
+        simulation_mock = AsyncMock(return_value=simulation)
         with patch("collector.live_order_preflight.fetch_execution_order", new=AsyncMock(return_value=buy)), \
              patch("collector.live_order_preflight.fetch_order_quote", new=AsyncMock(return_value=sell)), \
              patch("collector.live_order_preflight.resolve_mainnet_rpc_endpoints", return_value=(
@@ -152,7 +153,7 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
              )), \
              patch("collector.live_order_preflight.fetch_jupiter_mint_evidence", new=AsyncMock(return_value=mint_evidence)), \
              patch("collector.live_order_preflight.derive_jupiter_user_token_accounts", return_value=user_accounts), \
-             patch("collector.live_order_preflight.simulate_unsigned_on_two_rpcs", new=AsyncMock(return_value=simulation)), \
+             patch("collector.live_order_preflight.simulate_unsigned_on_two_rpcs", new=simulation_mock), \
              patch("collector.live_order_preflight.check_dual_rpc_blockhash_expiry", new=AsyncMock(return_value={"valid": True})):
             result = await run_live_order_preflight(
                 None, mint=mint, amount_lamports=10_000_000, taker=taker,
@@ -164,8 +165,8 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["network_broadcast"])
         self.assertIn("fresh_sell_transaction_and_simulation_at_exit", result["missing"])
         self.assertNotIn("mint_decimals_and_token_program_verification", result["missing"])
-        simulation_call = __import__("unittest").mock.AsyncMock
         self.assertIn(route_account, result["account_identity_evidence"]["transaction_account_keys"])
+        self.assertIn(route_account, simulation_mock.await_args.kwargs["account_addresses"])
 
 
 class LiveOrderPreflightParserTests(unittest.TestCase):
