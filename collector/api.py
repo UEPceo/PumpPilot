@@ -2351,6 +2351,7 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                         or route.get("curve_address") != route_address
                         or route.get("provider_quorum") is not True
                         or route.get("fee_schedule_complete") is not True
+                        or len(slots) != 2
                         or any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in slots)
                         or any(abs(v-route_slot)>2 for v in slots)
                         or abs(slots[0]-slots[1])>2
