@@ -1,8 +1,8 @@
-"""Opt-in worker for fresh, explicitly authorized PAPER decisions.
+"""Opt-in worker for explicitly authorized, isolated localnet PAPER intents.
 
-The worker launches only the isolated localnet round-trip runner. The source RPC
-is used by that runner to clone public accounts; all signed transactions are
-broadcast to its loopback solana-test-validator.
+A queued intent is not a PAPER fill or position. The runner only broadcasts to
+its loopback solana-test-validator; finalized evidence is imported separately
+by the Rust PAPER daemon after journal reconciliation.
 """
 from __future__ import annotations
 
@@ -24,168 +24,137 @@ def _required_account_id() -> UUID:
         raise RuntimeError("PAPER_ACCOUNT_ID_must_be_an_existing_UUID") from None
 
 
-async def _enqueue_latest_authorized(pool: asyncpg.Pool, account_id: UUID) -> int:
-    """Queue only decisions explicitly bound to a verified PumpSwap execution route.
-
-    Jupiter-derived PAPER decisions must not be replayed through the separate
-    Pump/PumpSwap fixture: venue mismatch would invalidate the experiment.
-    Until the strategy decision persists this exact route-binding contract,
-    the worker fails closed and queues nothing.
-    """
+async def _expire_stale(pool: asyncpg.Pool, account_id: UUID) -> int:
     async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            """WITH latest_observation AS (
-                   SELECT DISTINCT ON (o.mint)
-                          o.account_id,o.mint,o.observation_id,o.action,o.observed_at_ms
-                   FROM paper_strategy_observations o
-                   WHERE o.account_id=$1
-                   ORDER BY o.mint,o.observed_at_ms DESC,o.created_at DESC,o.observation_id DESC
-               ),
-               latest AS (
-                   SELECT d.decision_id,d.account_id,d.mint,d.action,d.created_at,d.evidence,
-                          o.observed_at_ms
-                   FROM latest_observation o
-                   JOIN paper_decisions d
-                     ON d.account_id=o.account_id AND d.mint=o.mint
-                    AND d.evidence->>'candidate_observation_id'=o.observation_id
-                    AND d.action=o.action
-                   JOIN paper_accounts a ON a.account_id=d.account_id
-                   WHERE d.account_id=$1
-                     AND a.paused=FALSE AND a.entries_frozen=FALSE
-                     AND o.action IN ('EnterPaper','EnterPaperResearch')
-               ),
-               eligible AS (
-                   SELECT decision_id,account_id,mint
-                   FROM latest
-                   WHERE jsonb_typeof(evidence)='object'
-                     AND evidence->'execution_route'->>'venue'='pumpswap'
-                     AND evidence->'execution_route'->>'verified'='true'
-                     AND evidence->'strategy_route'->>'venue'='pumpswap'
-                     AND evidence->'strategy_route'->>'verified'='true'
-                     AND created_at >= now()-interval '120 seconds'
-                     AND created_at <= now()
-                     AND to_timestamp(observed_at_ms / 1000.0) >= now()-interval '120 seconds'
-                     AND to_timestamp(observed_at_ms / 1000.0) <= now()
-                   ORDER BY created_at ASC
-                   LIMIT 5
-               )
-               INSERT INTO paper_localnet_worker_jobs
-                   (decision_id,account_id,mint,round_trip_id)
-               SELECT decision_id,account_id,mint,
-                      'p0-' || replace(decision_id::text,'-','')
-               FROM eligible
-               ON CONFLICT DO NOTHING
-               RETURNING job_id""",
+        result = await conn.execute(
+            """UPDATE paper_localnet_candidate_intents i
+               SET status='expired',completed_at=now(),updated_at=now(),
+                   last_error='intent_stale_superseded_or_account_unavailable'
+               WHERE i.account_id=$1 AND i.status='queued'
+                 AND (i.created_at < now()-interval '120 seconds'
+                      OR i.created_at > now()
+                      OR i.route_observed_at_ms < (EXTRACT(EPOCH FROM (now()-interval '120 seconds'))*1000)::BIGINT
+                      OR i.route_observed_at_ms > (EXTRACT(EPOCH FROM now())*1000)::BIGINT
+                      OR NOT EXISTS (
+                        SELECT 1 FROM paper_accounts a
+                        WHERE a.account_id=i.account_id
+                          AND a.paused=FALSE AND a.entries_frozen=FALSE
+                      )
+                      OR NOT EXISTS (
+                        SELECT 1 FROM paper_strategy_observations o
+                        WHERE o.account_id=i.account_id AND o.observation_id=i.observation_id
+                          AND o.mint=i.mint AND o.action=i.strategy_action
+                          AND o.action IN ('EnterPaper','EnterPaperResearch')
+                          AND o.observed_at_ms <= (EXTRACT(EPOCH FROM now())*1000)::BIGINT
+                          AND o.observed_at_ms >= (EXTRACT(EPOCH FROM (now()-interval '120 seconds'))*1000)::BIGINT
+                          AND NOT EXISTS (
+                            SELECT 1 FROM paper_strategy_observations newer
+                            WHERE newer.account_id=o.account_id AND newer.mint=o.mint
+                              AND (newer.observed_at_ms,newer.created_at,newer.observation_id)
+                                  > (o.observed_at_ms,o.created_at,o.observation_id)
+                          )
+                      ))""",
             account_id,
         )
-    return len(rows)
+    return int(result.rsplit(" ", 1)[-1])
 
 
 async def _claim_one(pool: asyncpg.Pool, account_id: UUID) -> asyncpg.Record | None:
     async with pool.acquire() as conn:
         async with conn.transaction():
             return await conn.fetchrow(
-                """WITH latest_observation AS (
-                       SELECT DISTINCT ON (o.mint)
-                              o.account_id,o.mint,o.observation_id,o.action,o.observed_at_ms
-                       FROM paper_strategy_observations o
-                       WHERE o.account_id=$1
-                       ORDER BY o.mint,o.observed_at_ms DESC,o.created_at DESC,o.observation_id DESC
-                   ),
-                   latest_entry AS (
-                       SELECT d.decision_id,d.account_id,d.mint,d.action,d.created_at,d.evidence,
-                              o.observed_at_ms
-                       FROM latest_observation o
-                       JOIN paper_decisions d
-                         ON d.account_id=o.account_id AND d.mint=o.mint
-                        AND d.evidence->>'candidate_observation_id'=o.observation_id
-                        AND d.action=o.action
-                       JOIN paper_accounts a ON a.account_id=d.account_id
-                       WHERE a.paused=FALSE AND a.entries_frozen=FALSE
-                         AND o.action IN ('EnterPaper','EnterPaperResearch')
-                   ),
-                   next_job AS (
-                       SELECT j.job_id
-                       FROM paper_localnet_worker_jobs j
-                       JOIN latest_entry d ON d.decision_id=j.decision_id
-                       WHERE j.status='queued' AND j.account_id=$1
-                         AND d.created_at >= now()-interval '120 seconds'
-                         AND d.created_at <= now()
-                         AND to_timestamp(d.observed_at_ms / 1000.0) >= now()-interval '120 seconds'
-                         AND to_timestamp(d.observed_at_ms / 1000.0) <= now()
-                         AND jsonb_typeof(d.evidence)='object'
-                         AND d.evidence->'execution_route'->>'venue'='pumpswap'
-                         AND d.evidence->'execution_route'->>'verified'='true'
-                         AND d.evidence->'strategy_route'->>'venue'='pumpswap'
-                         AND d.evidence->'strategy_route'->>'verified'='true'
-                       ORDER BY j.created_at,j.job_id
-                       FOR UPDATE OF j SKIP LOCKED
-                       LIMIT 1
+                """WITH next_intent AS (
+                       SELECT i.intent_id
+                       FROM paper_localnet_candidate_intents i
+                       JOIN paper_accounts a ON a.account_id=i.account_id
+                       JOIN paper_strategy_observations o
+                         ON o.account_id=i.account_id AND o.observation_id=i.observation_id
+                        AND o.mint=i.mint AND o.action=i.strategy_action
+                       WHERE i.status='queued' AND i.attempt_count=0
+                         AND i.account_id=$1
+                         AND a.paused=FALSE AND a.entries_frozen=FALSE
+                         AND i.strategy_action IN ('EnterPaper','EnterPaperResearch')
+                         AND i.created_at >= now()-interval '120 seconds'
+                         AND i.created_at <= now()
+                         AND i.route_observed_at_ms BETWEEN
+                             (EXTRACT(EPOCH FROM (now()-interval '120 seconds'))*1000)::BIGINT
+                             AND (EXTRACT(EPOCH FROM now())*1000)::BIGINT
+                         AND o.observed_at_ms BETWEEN
+                             (EXTRACT(EPOCH FROM (now()-interval '120 seconds'))*1000)::BIGINT
+                             AND (EXTRACT(EPOCH FROM now())*1000)::BIGINT
+                         AND NOT EXISTS (
+                           SELECT 1 FROM paper_strategy_observations newer
+                           WHERE newer.account_id=o.account_id AND newer.mint=o.mint
+                             AND (newer.observed_at_ms,newer.created_at,newer.observation_id)
+                                 > (o.observed_at_ms,o.created_at,o.observation_id)
+                         )
+                       ORDER BY i.created_at,i.intent_id
+                       FOR UPDATE OF i SKIP LOCKED LIMIT 1
                    )
-                   UPDATE paper_localnet_worker_jobs j
-                   SET status='running',attempt_count=1,
-                       started_at=now(),updated_at=now()
-                   FROM next_job
-                   WHERE j.job_id=next_job.job_id
-                   RETURNING j.job_id,j.decision_id,j.account_id,j.mint,j.round_trip_id""",
+                   UPDATE paper_localnet_candidate_intents i
+                   SET status='claimed',attempt_count=1,claimed_at=now(),updated_at=now()
+                   FROM next_intent n
+                   WHERE i.intent_id=n.intent_id
+                   RETURNING i.intent_id,i.account_id,i.observation_id,i.mint,
+                             i.strategy_input_digest,i.strategy_input_envelope,
+                             i.route_venue,i.pool_address,i.route_slot,
+                             i.route_observed_at_ms,i.quote_input_raw,
+                             i.route_fingerprint_sha256""",
                 account_id,
             )
 
 
 async def _finish(
-    pool: asyncpg.Pool, job_id: UUID, *, succeeded: bool,
+    pool: asyncpg.Pool, intent_id: UUID, *, succeeded: bool,
     result: dict | None = None, error: str | None = None,
 ) -> None:
     async with pool.acquire() as conn:
         await conn.execute(
-            """UPDATE paper_localnet_worker_jobs
+            """UPDATE paper_localnet_candidate_intents
                SET status=$2,result=$3::jsonb,last_error=$4,
                    completed_at=now(),updated_at=now()
-               WHERE job_id=$1 AND status='running'""",
-            job_id, "succeeded" if succeeded else "failed",
+               WHERE intent_id=$1 AND status='claimed' AND attempt_count=1""",
+            intent_id, "completed" if succeeded else "failed",
             json.dumps(result, sort_keys=True) if result is not None else None,
             error[:500] if error else None,
         )
 
 
-async def _run_job(pool: asyncpg.Pool, job: asyncpg.Record) -> None:
+async def _run_intent(pool: asyncpg.Pool, intent: asyncpg.Record) -> None:
     command = [
         sys.executable, "-m", "collector.local_p0_roundtrip",
-        "--auto-manifest", "--mint", job["mint"],
-        "--paper-account-id", str(job["account_id"]),
-        "--decision-id", str(job["decision_id"]),
-        "--round-trip-id", job["round_trip_id"],
+        "--auto-manifest", "--mint", intent["mint"],
+        "--paper-account-id", str(intent["account_id"]),
+        "--intent-id", str(intent["intent_id"]),
+        "--expected-pool", intent["pool_address"],
+        "--route-fingerprint", intent["route_fingerprint_sha256"],
+        "--round-trip-id", f"p0-{intent['intent_id'].hex}",
     ]
     try:
         process = await asyncio.create_subprocess_exec(
-            *command,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         try:
             stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=420)
         except asyncio.TimeoutError:
-            # The runner may have broadcast one or both localnet legs. Kill it,
-            # mark the attempt terminal, and require journal-based manual recovery.
             process.kill()
             await process.communicate()
             await _finish(
-                pool, job["job_id"], succeeded=False,
-                error="localnet_runner_timeout_after_420_seconds_no_automatic_retry",
+                pool, intent["intent_id"], succeeded=False,
+                error="localnet_runner_timeout_after_420_seconds_manual_journal_reconciliation_required",
             )
             return
     except Exception as error:
         await _finish(
-            pool, job["job_id"], succeeded=False,
+            pool, intent["intent_id"], succeeded=False,
             error=f"localnet_runner_start_or_wait_failed:{type(error).__name__}",
         )
         return
+
     stdout_text = stdout.decode("utf-8", errors="replace")[-8000:]
     if process.returncode != 0:
-        # Do not persist raw process output: provider URLs may contain API keys.
-        # A failed or ambiguous attempt is terminal; never auto-rebroadcast it.
         await _finish(
-            pool, job["job_id"], succeeded=False,
+            pool, intent["intent_id"], succeeded=False,
             error=f"localnet_runner_exit_{process.returncode}:stdout_bytes={len(stdout)}:stderr_bytes={len(stderr)}",
         )
         return
@@ -193,40 +162,33 @@ async def _run_job(pool: asyncpg.Pool, job: asyncpg.Record) -> None:
         result = json.loads(stdout_text.strip().splitlines()[-1])
     except (json.JSONDecodeError, IndexError):
         await _finish(
-            pool, job["job_id"], succeeded=False,
+            pool, intent["intent_id"], succeeded=False,
             error="localnet_runner_success_without_valid_result_json",
         )
         return
     if (
         result.get("status") != "P0_LOCALNET_LEDGER_ACCEPTED"
-        or result.get("round_trip_id") != job["round_trip_id"]
-        or result.get("account_id") != str(job["account_id"])
-        or result.get("mint") != job["mint"]
+        or result.get("intent_id") != str(intent["intent_id"])
+        or result.get("account_id") != str(intent["account_id"])
+        or result.get("mint") != intent["mint"]
+        or result.get("pool_address") != intent["pool_address"]
+        or result.get("route_fingerprint_sha256") != intent["route_fingerprint_sha256"]
         or result.get("cluster") != "localnet"
         or result.get("broadcast_target") != "127.0.0.1"
     ):
         await _finish(
-            pool, job["job_id"], succeeded=False,
-            error="localnet_runner_result_identity_or_cluster_mismatch",
+            pool, intent["intent_id"], succeeded=False,
+            error="localnet_runner_result_identity_route_or_cluster_mismatch",
             result=result,
         )
         return
-    await _finish(pool, job["job_id"], succeeded=True, result=result)
+    await _finish(pool, intent["intent_id"], succeeded=True, result=result)
 
 
 async def main() -> None:
     if os.environ.get("PAPER_LOCALNET_WORKER_ENABLED", "false").strip().lower() != "true":
         print("paper_localnet_worker_disabled", flush=True)
         return
-    # The venue mismatch that blocked this worker is resolved upstream: the
-    # daemon now binds entry decisions to the PumpSwap route (PR #349) and
-    # assesses entry economics on the candidate's PumpSwap quote, setting
-    # verified=true only when route identity and the PumpSwap assessment pass
-    # (PR #360). The worker still fails closed below: _enqueue_latest_authorized
-    # and _claim_one only queue/claim decisions whose evidence carries
-    # execution_route and strategy_route both venue='pumpswap' and
-    # verified='true', and _run_job still verifies the runner's localnet
-    # identity and cluster before accepting any result.
     database_url = validated_database_url(os.environ.get("DATABASE_URL", ""))
     account_id = _required_account_id()
     try:
@@ -243,24 +205,27 @@ async def main() -> None:
                 "SELECT EXISTS(SELECT 1 FROM paper_accounts WHERE account_id=$1)",
                 account_id,
             )
+            table_exists = await conn.fetchval(
+                "SELECT to_regclass('paper_localnet_candidate_intents') IS NOT NULL"
+            )
         if not exists:
             raise RuntimeError("PAPER_ACCOUNT_ID_not_found_in_PAPER_database")
-        print("paper_localnet_worker_ready cluster=localnet_only", flush=True)
+        if not table_exists:
+            raise RuntimeError("paper_localnet_candidate_intents_migration_missing")
+        print("paper_localnet_worker_ready cluster=localnet_only queue=candidate_intents", flush=True)
         while True:
             try:
-                await _enqueue_latest_authorized(pool, account_id)
-                job = await _claim_one(pool, account_id)
-                if job is not None:
+                await _expire_stale(pool, account_id)
+                intent = await _claim_one(pool, account_id)
+                if intent is not None:
                     print(
-                        "paper_localnet_worker_job_started "
-                        f"job_id={job['job_id']} mint={job['mint']} "
-                        f"decision_id={job['decision_id']}",
+                        "paper_localnet_worker_intent_claimed "
+                        f"intent_id={intent['intent_id']} mint={intent['mint']} "
+                        f"pool={intent['pool_address']}",
                         flush=True,
                     )
-                    await _run_job(pool, job)
+                    await _run_intent(pool, intent)
             except Exception as error:
-                # The worker remains alive, but does not bypass a failed DB or
-                # execution gate. A claimed job is never silently reset to queued.
                 print(
                     "paper_localnet_worker_cycle_degraded "
                     f"error_class={type(error).__name__}",
