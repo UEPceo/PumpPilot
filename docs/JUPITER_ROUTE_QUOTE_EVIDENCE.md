@@ -47,3 +47,29 @@ This is a pool-to-invoked-program binding check, not a complete AMM instruction
 decoder. It does not yet validate swap discriminators, instruction data,
 ordered vault/token/authority roles, or exact stateful BUY→SELL deltas.
 `execution_ready` remains false; no signing or broadcast is performed.
+
+
+## Jupiter CPI semantic decoding (C12.8)
+
+The unsigned preflight now retains the exact base58-decoded CPI instruction
+bytes as hex, in addition to the program ID and resolved account addresses.
+For every route hop it requires the Jupiter `ammKey`, `inputMint`, and
+`outputMint`, then binds the hop to exactly one observed CPI.
+
+The semantic decoder is pinned to the official Pump and PumpSwap IDL
+snapshots from `pump-fun/pump-public-docs` commit
+`e244b35ba70864c029411e81ed1bbd4dee4d2926`. It validates the swap
+discriminator, exact account count/order, pool or bonding-curve role, user
+identity, program account, event-authority PDA, token-program IDs, mint-account
+owners, vault/user token-account mint and authority, and canonical ATA
+derivations for the supported roles.
+
+This is intentionally not a generic AMM decoder. Only Pump and PumpSwap are
+supported by this pinned semantic registry. Raydium, Orca, Meteora, unknown
+programs, unknown discriminators, and changed account layouts fail closed until
+their own official IDL snapshots, versioned decoders, and adversarial fixtures
+are added. Jupiter route labels are never used as proof of program identity.
+
+Semantic CPI evidence does not prove same-bank pre/post deltas or a stateful
+BUY→SELL round trip. `execution_ready` remains false and no signing/broadcast
+is performed.

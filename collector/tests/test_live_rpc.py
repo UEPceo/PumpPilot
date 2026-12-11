@@ -206,7 +206,7 @@ class LiveUnsignedSimulationTests(unittest.IsolatedAsyncioTestCase):
                     "instructions": [{
                         "programIdIndex": 1,
                         "accounts": "3",
-                        "data": "AQID",
+                        "data": "Ldp",
                     }],
                 }],
             },
@@ -216,6 +216,7 @@ class LiveUnsignedSimulationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(evidence[0]["program_id"], program)
         self.assertEqual(evidence[0]["account_addresses"], [pool])
         self.assertEqual(evidence[0]["account_indexes"], [2])
+        self.assertEqual(evidence[0]["data_hex"], "010203")
 
     def test_rejects_cpi_account_indexes_outside_transaction_keyspace(self):
         keys = [str(Pubkey.new_unique())]
@@ -248,7 +249,7 @@ class LiveUnsignedSimulationTests(unittest.IsolatedAsyncioTestCase):
             "instructions": [{
                 "programIdIndex": 1,
                 "accounts": "1",
-                "data": "AQID",
+                "data": "Ldp",
             }],
         }]
         session = _FakeRpcSession(signature="unused", inner_instructions=inner)
@@ -265,7 +266,7 @@ class LiveUnsignedSimulationTests(unittest.IsolatedAsyncioTestCase):
                 "instructions": [{
                     "programIdIndex": 1,
                     "accounts": "",
-                    "data": "AQID",
+                    "data": "Ldp",
                 }],
             }],
         )

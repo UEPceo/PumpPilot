@@ -268,6 +268,21 @@ def _decode_base58_account_indexes(value: str) -> list[int]:
     return list(raw)
 
 
+
+def _decode_base58_instruction_data(value: str) -> bytes:
+    if not isinstance(value, str):
+        raise LiveExecutionError("live_unsigned_inner_instruction_data_invalid")
+    number = 0
+    for char in value:
+        try:
+            digit = _B58_ALPHABET.index(char)
+        except ValueError:
+            raise LiveExecutionError("live_unsigned_inner_instruction_data_invalid") from None
+        number = number * 58 + digit
+    decoded = number.to_bytes((number.bit_length() + 7) // 8, "big") if number else b""
+    leading_zeroes = len(value) - len(value.lstrip("1"))
+    return (b"\x00" * leading_zeroes) + decoded
+
 def _inner_instruction_evidence(
     simulation_result: dict[str, Any], account_keys: list[str],
     outer_instruction_count: int,
@@ -316,6 +331,7 @@ def _inner_instruction_evidence(
                 "account_addresses": [account_keys[index] for index in account_indexes],
                 "account_indexes": account_indexes,
                 "data_sha256": hashlib.sha256(data.encode()).hexdigest(),
+                "data_hex": _decode_base58_instruction_data(data).hex(),
             })
     return evidence
 
