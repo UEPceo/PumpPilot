@@ -65,6 +65,7 @@ class _Pool:
 class _Process:
     def __init__(self, returncode, stdout=b"", stderr=b""):
         self.returncode = returncode
+        self.pid = 43210
         self._stdout = stdout
         self._stderr = stderr
         self.killed = False
@@ -179,9 +180,11 @@ class LocalnetPaperIntentWorkerTests(unittest.IsolatedAsyncioTestCase):
         ), patch(
             "collector.localnet_paper_worker.asyncio.wait_for",
             new=force_timeout,
-        ):
+        ), patch(
+            "collector.localnet_paper_worker.os.killpg",
+        ) as killpg:
             await worker._run_intent(_Pool(connection), intent)
-        self.assertTrue(process.killed)
+        killpg.assert_called_once_with(process.pid, worker.signal.SIGKILL)
         self.assertEqual(connection.executed[1][1], "failed")
         self.assertIn("manual_journal_reconciliation_required", connection.executed[1][3])
 
