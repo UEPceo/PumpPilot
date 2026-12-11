@@ -95,8 +95,8 @@ class ExecutionReadinessTests(unittest.TestCase):
         self.assertTrue(result.fee_schedule_complete)
         self.assertTrue(result.execution_ready)
         self.assertEqual(result.reasons, ())
-        self.assertEqual(result.net_cost_lamports, 110_000)
-        self.assertEqual(result.net_proceeds_lamports, 110_000)
+        self.assertEqual(result.buy_all_in_fees_lamports, 110_000)
+        self.assertEqual(result.sell_all_in_fees_lamports, 110_000)
 
     def test_missing_simulation_or_fee_schedule_fails_closed(self):
         payload = evidence()
