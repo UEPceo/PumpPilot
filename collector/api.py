@@ -2225,7 +2225,8 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                     or assessment.get("fee_schedule_complete") is not True
                     or assessment.get("provider_quorum") is not True
                     or assessment.get("execution_ready") is not False
-                    or assessment.get("chain_costs_complete") is not False):
+                    or not isinstance(assessment.get("chain_costs"), dict)
+                    or assessment["chain_costs"].get("complete") is not False):
                 raise ValueError("pump_curve_economics_assessment_not_eligible")
             if isinstance(assessment.get("buy_tokens_gross_raw"), bool) or not isinstance(buy_amount, int) or buy_amount <= 0:
                 raise ValueError("pump_curve_buy_amount_invalid")
