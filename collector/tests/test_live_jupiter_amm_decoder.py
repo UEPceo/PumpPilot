@@ -1,0 +1,147 @@
+import json
+import unittest
+from pathlib import Path
+
+from solders.pubkey import Pubkey
+
+from collector.live_jupiter_amm_decoder import (
+    AmmInstructionDecodeError, PUMPSWAP_PROGRAM_ID, SYSTEM_PROGRAM_ID,
+    TOKEN_PROGRAM_ID, validate_jupiter_amm_cpi_semantics,
+)
+
+TAKER = str(Pubkey.new_unique())
+WSOL = "So11111111111111111111111111111111111111112"
+
+
+class JupiterAmmSemanticDecoderTests(unittest.TestCase):
+    def setUp(self):
+        idl = json.loads(
+            (Path(__file__).parents[1] / "idl" / "pump_amm.instructions.json").read_text()
+        )
+        self.definition = next(
+            item for item in idl["instructions"]
+            if item["name"] == "buy_exact_quote_in_v2"
+        )
+        self.program = PUMPSWAP_PROGRAM_ID
+        self.pool = str(Pubkey.new_unique())
+        self.base_mint = str(Pubkey.new_unique())
+        self.quote_mint = WSOL
+        self.pool_base_vault = str(Pubkey.new_unique())
+        self.pool_quote_vault = str(Pubkey.new_unique())
+        self.user_base_account = str(Pubkey.new_unique())
+        self.user_quote_account = str(Pubkey.new_unique())
+        self.account_map = {
+            "pool": self.pool,
+            "user": TAKER,
+            "global_config": str(Pubkey.new_unique()),
+            "base_mint": self.base_mint,
+            "quote_mint": self.quote_mint,
+            "user_base_token_account": self.user_base_account,
+            "user_quote_token_account": self.user_quote_account,
+            "pool_base_token_account": self.pool_base_vault,
+            "pool_quote_token_account": self.pool_quote_vault,
+            "base_token_program": TOKEN_PROGRAM_ID,
+            "quote_token_program": TOKEN_PROGRAM_ID,
+            "system_program": SYSTEM_PROGRAM_ID,
+            "user_volume_accumulator": str(Pubkey.new_unique()),
+            "fee_config": str(Pubkey.new_unique()),
+            "buyback_fee_recipient": str(Pubkey.new_unique()),
+            "event_authority": str(Pubkey.new_unique()),
+            "program": self.program,
+        }
+        self.snapshots = {
+            self.pool: self._snapshot({"owner": self.program, "executable": False}),
+            self.base_mint: self._snapshot({"owner": TOKEN_PROGRAM_ID, "executable": False}),
+            self.quote_mint: self._snapshot({"owner": TOKEN_PROGRAM_ID, "executable": False}),
+            self.pool_base_vault: self._snapshot({
+                "owner": TOKEN_PROGRAM_ID, "executable": False,
+                "token_mint": self.base_mint, "token_owner": self.pool,
+            }),
+            self.pool_quote_vault: self._snapshot({
+                "owner": TOKEN_PROGRAM_ID, "executable": False,
+                "token_mint": self.quote_mint, "token_owner": self.pool,
+            }),
+            self.user_base_account: self._snapshot({
+                "owner": TOKEN_PROGRAM_ID, "executable": False,
+                "token_mint": self.base_mint, "token_owner": TAKER,
+            }),
+            self.user_quote_account: self._snapshot({
+                "owner": TOKEN_PROGRAM_ID, "executable": False,
+                "token_mint": self.quote_mint, "token_owner": TAKER,
+            }),
+        }
+        discriminator = bytes(self.definition["discriminator"])
+        self.instruction = {
+            "outer_instruction_index": 0,
+            "program_id": self.program,
+            "account_addresses": [self.account_map[name] for name in self.definition["accounts"]],
+            "data_hex": (discriminator + (10).to_bytes(8, "little") + (1).to_bytes(8, "little")).hex(),
+        }
+        self.route_hop = {
+            "amm_key": self.pool, "input_mint": self.quote_mint,
+            "output_mint": self.base_mint,
+        }
+
+    @staticmethod
+    def _snapshot(state):
+        return {"pre": dict(state), "post": dict(state)}
+
+    def _validate(self, **overrides):
+        args = {
+            "inner_instruction_evidence": [self.instruction],
+            "route_hops": [self.route_hop],
+            "taker": TAKER,
+            "account_snapshots": {"accounts": [
+                {"address": address, **states}
+                for address, states in self.snapshots.items()
+            ]},
+        }
+        args.update(overrides)
+        return validate_jupiter_amm_cpi_semantics(**args)
+
+    def test_decodes_pumpswap_buy_against_pinned_idl_and_account_roles(self):
+        evidence = self._validate()
+        self.assertEqual(len(evidence), 1)
+        self.assertEqual(evidence[0]["pool"], self.pool)
+        self.assertEqual(evidence[0]["instruction_name"], "buy_exact_quote_in_v2")
+        self.assertEqual(evidence[0]["base_mint"], self.base_mint)
+        self.assertEqual(evidence[0]["quote_mint"], self.quote_mint)
+        self.assertIn("e244b35", evidence[0]["account_layout"])
+
+    def test_rejects_wrong_pool_vault_authority(self):
+        bad = dict(self.snapshots[self.pool_base_vault])
+        bad["pre"] = {**bad["pre"], "token_owner": str(Pubkey.new_unique())}
+        self.snapshots[self.pool_base_vault] = bad
+        with self.assertRaisesRegex(AmmInstructionDecodeError, "amm_pool_base_vault_token_identity_mismatch"):
+            self._validate()
+
+    def test_rejects_wrong_user_authority(self):
+        bad = dict(self.snapshots[self.user_quote_account])
+        bad["post"] = {**bad["post"], "token_owner": str(Pubkey.new_unique())}
+        self.snapshots[self.user_quote_account] = bad
+        with self.assertRaisesRegex(AmmInstructionDecodeError, "amm_user_quote_account_token_identity_mismatch"):
+            self._validate()
+
+    def test_rejects_mint_pair_not_matching_route_hop(self):
+        bad_hop = {**self.route_hop, "input_mint": str(Pubkey.new_unique())}
+        with self.assertRaisesRegex(AmmInstructionDecodeError, "amm_cpi_route_hop_mint_pair_mismatch"):
+            self._validate(route_hops=[bad_hop])
+
+    def test_rejects_unknown_discriminator_for_route_pool(self):
+        bad = {**self.instruction, "data_hex": (b"\xff" * 8).hex()}
+        with self.assertRaisesRegex(AmmInstructionDecodeError, "amm_cpi_discriminator_not_in_pinned_idl"):
+            self._validate(inner_instruction_evidence=[bad])
+
+    def test_rejects_account_count_not_matching_idl(self):
+        bad = {**self.instruction, "account_addresses": self.instruction["account_addresses"][:-1]}
+        with self.assertRaisesRegex(AmmInstructionDecodeError, "amm_cpi_account_count_does_not_match_idl"):
+            self._validate(inner_instruction_evidence=[bad])
+
+    def test_rejects_unpinned_amm_owner_even_when_it_references_pool(self):
+        bad = {**self.instruction, "program_id": str(Pubkey.new_unique())}
+        with self.assertRaisesRegex(AmmInstructionDecodeError, "amm_program_has_no_pinned_semantic_decoder"):
+            self._validate(inner_instruction_evidence=[bad])
+
+
+if __name__ == "__main__":
+    unittest.main()
