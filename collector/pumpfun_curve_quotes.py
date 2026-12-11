@@ -1,9 +1,10 @@
 """Read-only, dual-RPC Pump bonding-curve and graduation quote observer.
 
 Net quote payloads include the observed Pump fee schedule, Token-2022 transfer
-fees, base network fee assumptions and account-scoped dual-RPC priority-fee
-estimates. ATA/rent cash requirements remain unknown; no transaction is built
-or simulated, so these observations are never executable orders or fills.
+fees and account-scoped dual-RPC priority-fee estimates. Network fees remain
+unknown until exact transactions are built and simulated; ATA/rent cash
+requirements are separately unknown. These observations are never executable
+orders or fills.
 """
 from __future__ import annotations
 
