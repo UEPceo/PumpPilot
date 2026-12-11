@@ -142,8 +142,6 @@ def parse_execution_order(
             raise LiveOrderPreflightError("route_amm_pool_address_invalid_or_missing") from None
         route_pools.append(amm_key)
         labels.append(label.strip())
-    if len(set(route_pools)) != len(route_pools):
-        raise LiveOrderPreflightError("route_amm_pool_address_duplicate")
     impact_raw = payload.get("priceImpact")
     if impact_raw is None:
         impact_raw = payload.get("priceImpactPct")
