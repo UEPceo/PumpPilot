@@ -86,6 +86,7 @@ class LocalnetPaperIntentWorkerTests(unittest.IsolatedAsyncioTestCase):
             "strategy_input_envelope": "{}",
             "route_venue": "pumpswap",
             "pool_address": "P" * 32,
+            "bonding_curve_address": None,
             "route_slot": 123,
             "route_observed_at_ms": 1_800_000_000_000,
             "quote_input_raw": 100_000_000,
@@ -125,7 +126,9 @@ class LocalnetPaperIntentWorkerTests(unittest.IsolatedAsyncioTestCase):
             "intent_id": str(intent["intent_id"]),
             "account_id": str(intent["account_id"]),
             "mint": intent["mint"],
+            "venue": intent["route_venue"],
             "pool_address": intent["pool_address"],
+            "bonding_curve_address": None,
             "route_fingerprint_sha256": intent["route_fingerprint_sha256"],
             "cluster": "localnet",
             "broadcast_target": "127.0.0.1",
@@ -145,7 +148,9 @@ class LocalnetPaperIntentWorkerTests(unittest.IsolatedAsyncioTestCase):
             command[command.index("--ledger") + 1],
             f"/data/localnet/intents/{intent['intent_id'].hex}",
         )
+        self.assertEqual(command[command.index("--venue") + 1], "pumpswap")
         self.assertEqual(command[command.index("--expected-pool") + 1], intent["pool_address"])
+        self.assertNotIn("--expected-curve", command)
         self.assertEqual(command[command.index("--route-fingerprint") + 1], intent["route_fingerprint_sha256"])
         self.assertNotIn("--decision-id", command)
         self.assertEqual(connection.executed[1][1], "completed")
