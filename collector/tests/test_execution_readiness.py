@@ -31,8 +31,8 @@ def leg(direction):
             "creator_fee_lamports": 25_000,
             "lp_fee_lamports": 20_000,
             "block0_fee_lamports": 0,
-            "source_slot": 100,
-            "observed_slot": 101,
+            "source_slot": 101,
+            "observed_slot": 102,
             "max_slot_age": 2,
             "observed_at": NOW,
             "protocol_fee_bps": 50,
@@ -138,6 +138,40 @@ class ExecutionReadinessTests(unittest.TestCase):
         payload = evidence()
         payload["sell"]["jito_tip_policy"] = {"mode": "none", "explicit": False}
         self.assertIn("jito_zero_tip_not_explicit", self.assess(payload).reasons)
+
+    def test_token_2022_transfer_fee_is_recomputed_from_epoch_schedule(self):
+        payload = evidence()
+        for side in ("buy", "sell"):
+            schedule = payload[side]["fee_schedule"]
+            schedule["token_program"] = "token_2022"
+            schedule["token_fee_epoch"] = 5
+            schedule["transfer_fee_config_digest"] = "c" * 64
+            schedule["transfer_fee_basis_points"] = 1000
+            schedule["transfer_fee_max_raw"] = 1000
+        payload["buy"]["expected_transfer_fee_raw"] = 100
+        payload["buy"]["simulation"]["token_transfer_fee_raw"] = 100
+        payload["sell"]["expected_transfer_fee_raw"] = 90
+        payload["sell"]["simulation"]["token_transfer_fee_raw"] = 90
+        result = self.assess(payload)
+        self.assertTrue(result.execution_ready)
+
+    def test_token_2022_transfer_fee_math_mismatch_fails_closed(self):
+        payload = evidence()
+        for side in ("buy", "sell"):
+            schedule = payload[side]["fee_schedule"]
+            schedule["token_program"] = "token_2022"
+            schedule["token_fee_epoch"] = 5
+            schedule["transfer_fee_config_digest"] = "c" * 64
+            schedule["transfer_fee_basis_points"] = 1000
+            schedule["transfer_fee_max_raw"] = 1000
+        payload["buy"]["expected_transfer_fee_raw"] = 99
+        payload["buy"]["simulation"]["token_transfer_fee_raw"] = 99
+        payload["sell"]["expected_transfer_fee_raw"] = 90
+        payload["sell"]["simulation"]["token_transfer_fee_raw"] = 90
+        self.assertIn(
+            "buy_token_2022_transfer_fee_calculation_mismatch",
+            self.assess(payload).reasons,
+        )
 
     def test_classic_spl_cannot_claim_a_token_transfer_tax(self):
         payload = evidence()
