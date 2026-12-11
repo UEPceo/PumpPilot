@@ -2200,8 +2200,13 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
         if hashlib.sha256(envelope_text.encode("utf-8")).hexdigest() != digest:
             raise ValueError("strategy_input_digest_mismatch")
         envelope = json.loads(envelope_text)
-        if (not isinstance(envelope, dict) or envelope.get("contract_id") != "pumppilot.strategy-input.v1"
-                or envelope.get("mint") != mint or not isinstance(envelope.get("components"), dict)):
+        generated_at_ms = envelope.get("generated_at_ms") if isinstance(envelope, dict) else None
+        if (not isinstance(envelope, dict) or envelope.get("schema_version") != 1
+                or envelope.get("mint") != mint
+                or isinstance(generated_at_ms, bool) or not isinstance(generated_at_ms, int)
+                or generated_at_ms <= 0
+                or not isinstance(envelope.get("parts"), dict)
+                or not isinstance(envelope.get("provenance"), list)):
             raise ValueError("strategy_input_envelope_identity_invalid")
         if (assessment.get("venue") != "pumpswap"
                 or assessment.get("quote_model_eligible") is not True
