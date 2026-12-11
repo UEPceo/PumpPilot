@@ -11,6 +11,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from solders.pubkey import Pubkey
+
 PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
 PUMPSWAP_PROGRAM_ID = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
 TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
@@ -88,6 +90,36 @@ def _mint_identity(
             raise AmmInstructionDecodeError("amm_" + role + "_token_program_mismatch")
 
 
+
+def _associated_token_address(owner: str, mint: str, token_program: str) -> str:
+    try:
+        address, _bump = Pubkey.find_program_address(
+            [bytes(Pubkey.from_string(owner)), bytes(Pubkey.from_string(token_program)),
+             bytes(Pubkey.from_string(mint))],
+            Pubkey.from_string(ASSOCIATED_TOKEN_PROGRAM_ID),
+        )
+        return str(address)
+    except Exception:
+        raise AmmInstructionDecodeError("amm_ata_derivation_input_invalid") from None
+
+
+def _require_ata(actual: str, *, owner: str, mint: str, token_program: str, role: str) -> None:
+    expected = _associated_token_address(owner, mint, token_program)
+    if actual != expected:
+        raise AmmInstructionDecodeError("amm_" + role + "_ata_derivation_mismatch")
+
+
+def _require_event_authority(account_map: dict[str, str], program_id: str) -> None:
+    actual = account_map.get("event_authority")
+    try:
+        expected, _bump = Pubkey.find_program_address(
+            [b"__event_authority"], Pubkey.from_string(program_id),
+        )
+    except Exception:
+        raise AmmInstructionDecodeError("amm_event_authority_derivation_failed") from None
+    if actual != str(expected):
+        raise AmmInstructionDecodeError("amm_event_authority_pda_mismatch")
+
 def _decode_one(
     instruction: dict[str, Any], *, hop: dict[str, str], taker: str,
     snapshots: dict[str, dict[str, Any]],
@@ -134,6 +166,7 @@ def _decode_one(
         raise AmmInstructionDecodeError("amm_cpi_associated_token_program_mismatch")
     if account_map.get("fee_program") not in (None, FEE_PROGRAM_ID):
         raise AmmInstructionDecodeError("amm_cpi_fee_program_mismatch")
+    _require_event_authority(account_map, program_id)
 
     base_mint = account_map.get("base_mint") or account_map.get("mint")
     quote_mint = account_map.get("quote_mint") or "So11111111111111111111111111111111111111112"
@@ -164,6 +197,11 @@ def _decode_one(
             _token_account_identity(
                 snapshots, address, expected_mint=expected_mint,
                 expected_owner=expected_owner, role=role,
+            )
+            expected_program = base_program if expected_mint == base_mint else quote_program
+            _require_ata(
+                address, owner=expected_owner, mint=expected_mint,
+                token_program=expected_program, role=role,
             )
         return {
             "program_id": program_id, "instruction_name": name,
@@ -197,6 +235,39 @@ def _decode_one(
         snapshots, curve_token, expected_mint=base_mint, expected_owner=pool,
         role="curve_base_vault",
     )
+    _require_ata(
+        user_token, owner=taker, mint=base_mint, token_program=token_program,
+        role="user_base_account",
+    )
+    _require_ata(
+        curve_token, owner=pool, mint=base_mint, token_program=token_program,
+        role="curve_base_vault",
+    )
+    if account_map.get("quote_mint"):
+        quote_program = account_map.get("quote_token_program")
+        quote_user = account_map.get("associated_quote_user")
+        quote_curve = account_map.get("associated_quote_bonding_curve")
+        if quote_program not in {TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID}:
+            raise AmmInstructionDecodeError("amm_cpi_quote_token_program_unsupported")
+        if not quote_user or not quote_curve:
+            raise AmmInstructionDecodeError("amm_cpi_quote_account_missing")
+        _mint_identity(snapshots, quote_mint, quote_program, "quote_mint")
+        _token_account_identity(
+            snapshots, quote_user, expected_mint=quote_mint, expected_owner=taker,
+            role="user_quote_account",
+        )
+        _token_account_identity(
+            snapshots, quote_curve, expected_mint=quote_mint, expected_owner=pool,
+            role="curve_quote_vault",
+        )
+        _require_ata(
+            quote_user, owner=taker, mint=quote_mint, token_program=quote_program,
+            role="user_quote_account",
+        )
+        _require_ata(
+            quote_curve, owner=pool, mint=quote_mint, token_program=quote_program,
+            role="curve_quote_vault",
+        )
     return {
         "program_id": program_id, "instruction_name": name,
         "instruction_discriminator_hex": raw[:8].hex(), "pool": pool,
