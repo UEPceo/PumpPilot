@@ -118,7 +118,7 @@ async def _claim_one(pool: asyncpg.Pool, account_id: UUID) -> asyncpg.Record | N
                    WHERE i.intent_id=n.intent_id
                    RETURNING i.intent_id,i.account_id,i.observation_id,i.mint,
                              i.strategy_input_digest,i.strategy_input_envelope,
-                             i.route_venue,i.pool_address,i.route_slot,
+                             i.route_venue,i.pool_address,i.bonding_curve_address,i.route_slot,
                              i.route_observed_at_ms,i.quote_input_raw,
                              i.route_fingerprint_sha256""",
                 account_id,
@@ -153,13 +153,28 @@ async def _run_intent(pool: asyncpg.Pool, intent: asyncpg.Record) -> None:
     command = [
         sys.executable, "-m", "collector.local_p0_roundtrip",
         "--ledger", ledger_path, "--fresh",
-        "--auto-manifest", "--mint", intent["mint"],
+        "--auto-manifest", "--venue", intent["route_venue"], "--mint", intent["mint"],
         "--paper-account-id", str(intent["account_id"]),
         "--intent-id", str(intent["intent_id"]),
-        "--expected-pool", intent["pool_address"],
         "--route-fingerprint", intent["route_fingerprint_sha256"],
         "--round-trip-id", f"p0-{intent['intent_id'].hex}",
     ]
+    if intent["route_venue"] == "pumpswap":
+        if not intent["pool_address"] or intent["bonding_curve_address"] is not None:
+            await _finish(pool, intent["intent_id"], succeeded=False,
+                          error="localnet_intent_route_address_invalid")
+            return
+        command.extend(["--expected-pool", intent["pool_address"]])
+    elif intent["route_venue"] == "pump":
+        if intent["pool_address"] is not None or not intent["bonding_curve_address"]:
+            await _finish(pool, intent["intent_id"], succeeded=False,
+                          error="localnet_intent_route_address_invalid")
+            return
+        command.extend(["--expected-curve", intent["bonding_curve_address"]])
+    else:
+        await _finish(pool, intent["intent_id"], succeeded=False,
+                      error="localnet_intent_venue_unsupported")
+        return
     try:
         process = await asyncio.create_subprocess_exec(
             *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -207,7 +222,9 @@ async def _run_intent(pool: asyncpg.Pool, intent: asyncpg.Record) -> None:
         or result.get("intent_id") != str(intent["intent_id"])
         or result.get("account_id") != str(intent["account_id"])
         or result.get("mint") != intent["mint"]
+        or result.get("venue") != intent["route_venue"]
         or result.get("pool_address") != intent["pool_address"]
+        or result.get("bonding_curve_address") != intent["bonding_curve_address"]
         or result.get("route_fingerprint_sha256") != intent["route_fingerprint_sha256"]
         or result.get("cluster") != "localnet"
         or result.get("broadcast_target") != "127.0.0.1"
@@ -257,7 +274,8 @@ async def main() -> None:
                     print(
                         "paper_localnet_worker_intent_claimed "
                         f"intent_id={intent['intent_id']} mint={intent['mint']} "
-                        f"pool={intent['pool_address']}",
+                        f"venue={intent['route_venue']} "
+                        f"route={intent['pool_address'] or intent['bonding_curve_address']}",
                         flush=True,
                     )
                     await _run_intent(pool, intent)
