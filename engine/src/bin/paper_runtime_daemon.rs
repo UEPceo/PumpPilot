@@ -1108,9 +1108,19 @@ fn open_candidate_paper_position(
         .map(|reason| format!("\"{}\"", reason))
         .collect::<Vec<_>>()
         .join(",");
+    let route_binding = verify_pumpswap_route_binding(
+        pumpfun_pumpswap_quote, now_ms(), pumpswap_assessment.paper_model_eligible,
+    );
     let pumpswap_assessment_json = format!(
-        "{{\"status\":\"assessed\",\"venue\":\"pumpswap\",\"quote_input_raw\":{},\"sell_quote_net_raw\":{},\"quote_age_ms\":{},\"costs_complete\":{},\"route_return_pct\":{},\"round_trip_cost_fraction\":{},\"model_stressed_net_return_pct\":{},\"quote_model_eligible\":{},\"model_only\":true,\"live_execution_authorized\":false,\"reasons\":[{}]}}",
+        "{{\"status\":\"assessed\",\"venue\":\"pumpswap\",\"pool_address\":\"{}\",\"slot\":{},\"observed_at_ms\":{},\"route_identity_verified\":{},\"quote_input_raw\":{},\"buy_token_amount_raw\":{},\"minimum_buy_token_raw\":{},\"minimum_sell_quote_raw\":{},\"sell_quote_net_raw\":{},\"quote_age_ms\":{},\"costs_complete\":{},\"route_return_pct\":{},\"round_trip_cost_fraction\":{},\"model_stressed_net_return_pct\":{},\"quote_model_eligible\":{},\"model_only\":true,\"live_execution_authorized\":false,\"reasons\":[{}]}}",
+        route_binding.pool,
+        route_binding.slot,
+        route_binding.observed_at_ms,
+        route_binding.route_identity_verified,
         pumpswap_quote.quote_input_raw,
+        pumpswap_quote.buy_base_gross_raw,
+        pumpswap_quote.base_received_raw,
+        pumpswap_quote.sell_quote_net_raw,
         pumpswap_quote.sell_quote_net_raw,
         pumpswap_quote.quote_age_ms,
         pumpswap_quote.costs_complete,
@@ -1135,11 +1145,6 @@ fn open_candidate_paper_position(
     // authorize it as the PAPER fill route: the fill fields are sourced from
     // Jupiter. The worker predicate requires verified=true, which remains
     // disabled until the actual fill is priced from this same PumpSwap pool.
-    let route_binding = verify_pumpswap_route_binding(
-        pumpfun_pumpswap_quote,
-        now_ms(),
-        pumpswap_assessment.paper_model_eligible,
-    );
     let route_binding_json = pumpswap_route_binding_json(&route_binding);
     let evidence = format!(
         "{{\"source\":\"conservative_dual_quote_paper_model\",\"fill_quote_venue\":\"jupiter\",\"pumpswap_quote_role\":\"independent_economic_gate_only\",\"calibration_mode\":{},\"candidate_observation_id\":\"{}\",\"quote_id\":{},\"quote_age_ms\":{},\"quote_size_lamports\":{},\"buy_output_raw\":{},\"sell_output_lamports\":{},\"network_fees_complete\":true,\"transfer_fee_complete\":true,\"quote_only\":true,\"indicative_only\":true,\"transaction_built\":false,\"simulated\":false,\"execution_ready\":false,\"model_only\":true,\"live_execution_authorized\":false,\"slippage_reserve_bps_per_leg\":50,\"round_trip_cost_fraction\":{},\"stressed_net_return_pct\":{},\"pumpswap_round_trip_quote_assessment\":{},\"execution_route\":{},\"strategy_route\":{}}}",
