@@ -210,7 +210,9 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     "quote_input_raw": str(quote_input_raw),
                     "quote": {
                         "buy_base_gross_raw": 200_000_000,
+                        "buy_transfer_fee_raw": 0,
                         "base_received_raw": 200_000_000,
+                        "sell_transfer_fee_raw": 0,
                         "sell_quote_net_raw": 80_000_000,
                     },
                     "fee_provenance": {
