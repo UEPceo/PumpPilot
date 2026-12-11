@@ -82,6 +82,29 @@ def validate_jupiter_unsigned_transaction(
         raise JupiterTransactionGuardError("jupiter_transaction_instructions_missing")
     if len(all_keys) > 64:
         raise JupiterTransactionGuardError("jupiter_transaction_account_key_limit_exceeded")
+    required_signers = header.num_required_signatures
+    readonly_signed = header.num_readonly_signed_accounts
+    readonly_unsigned = header.num_readonly_unsigned_accounts
+    static_count = len(keys)
+    loaded_writable_end = static_count + len(loaded_writable)
+
+    def account_meta(index: int) -> dict[str, Any]:
+        if index < static_count:
+            is_signer = index < required_signers
+            if is_signer:
+                is_writable = index < required_signers - readonly_signed
+            else:
+                is_writable = index < static_count - readonly_unsigned
+        elif index < loaded_writable_end:
+            is_signer, is_writable = False, True
+        else:
+            is_signer, is_writable = False, False
+        return {
+            "address": all_keys[index],
+            "is_signer": is_signer,
+            "is_writable": is_writable,
+        }
+
     instruction_evidence = []
     for instruction in instructions:
         if instruction.program_id_index >= len(keys):
@@ -91,10 +114,16 @@ def validate_jupiter_unsigned_transaction(
         program_id = str(keys[instruction.program_id_index])
         if program_id not in allowed_program_ids:
             raise JupiterTransactionGuardError("jupiter_instruction_program_not_allowlisted")
+        program_meta = account_meta(instruction.program_id_index)
+        if program_meta["is_writable"] or program_meta["is_signer"]:
+            raise JupiterTransactionGuardError("jupiter_invoked_program_account_must_be_readonly")
         invoked_program_ids.append(program_id)
+        metas = [account_meta(index) for index in bytes(instruction.accounts)]
         instruction_evidence.append({
             "program_id": program_id,
-            "account_addresses": [all_keys[index] for index in bytes(instruction.accounts)],
+            "program_account": program_meta,
+            "accounts": metas,
+            "account_addresses": [meta["address"] for meta in metas],
         })
 
     account_identity_sha256 = hashlib.sha256(json.dumps({
@@ -104,7 +133,7 @@ def validate_jupiter_unsigned_transaction(
     return {
         "decoded": True,
         "fee_payer": expected_taker,
-        "required_signers": 1,
+        "required_signers": required_signers,
         "instruction_count": len(instructions),
         "address_lookup_table_count": len(lookups),
         "loaded_writable_account_count": len(loaded_writable),
