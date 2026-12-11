@@ -397,7 +397,7 @@ de vaults/tokens/authority; no es una allowlist semántica completa y no cambia
 `execution_ready=false`.
 
 
-**Progreso C12.8 — PR #441 en preparación, apilada sobre #440.** Se añade
+**Progreso C12.8 — PR #441 abierta, base `main` tras fusionar #440.** Se añade
 un decoder semántico fail-closed con IDL oficial de Pump y PumpSwap fijado al
 commit `e244b35ba70864c029411e81ed1bbd4dee4d2926`. Cada hop Jupiter exige
 identidad `ammKey`, input/output mints, discriminator de swap reconocido,
