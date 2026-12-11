@@ -561,6 +561,7 @@ async def run_live_order_preflight(
         "account_identity_evidence": {
             "transaction_account_keys": route_account_keys,
             "instruction_account_evidence": instruction_account_evidence,
+            "account_identity_sha256": buy["transaction_integrity"].get("account_identity_sha256"),
             "all_transaction_accounts_snapshotted": True,
             "snapshot_state_digest_sha256": (
                 simulation["account_snapshots"]["state_digest_sha256"]
