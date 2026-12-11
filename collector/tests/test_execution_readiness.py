@@ -221,7 +221,7 @@ class ExecutionReadinessTests(unittest.TestCase):
     def test_ata_must_match_expected_mint_and_owner(self):
         payload = evidence()
         payload["buy"]["ata"]["mint"] = "So11111111111111111111111111111111111111113"
-        self.assertIn("buy_ata_identity_mismatch", self.assess(payload).reasons)
+        self.assertIn("ata_canonical_address_mismatch", self.assess(payload).reasons)
 
     def test_expired_or_stale_blockhash_fails_closed(self):
         payload = evidence()
