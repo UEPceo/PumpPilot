@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from solders.pubkey import Pubkey
 
-from collector.local_p0_roundtrip import _auto_pumpswap_manifest, _require_recent_paper_entry
+from collector.local_p0_roundtrip import _auto_pumpswap_manifest, _require_recent_paper_entry, _require_fresh_localnet_intent
 from collector.local_pump_roundtrip import (
     PUMP_BONDING_CURVE_V3_ACCOUNT_SIZE,
     PUMP_USER_VOLUME_ACCOUNT_SIZE,
@@ -68,6 +68,23 @@ class _FakePool:
     def __init__(self, rows):
         self.connection = _FakeConnection(rows)
 
+    def acquire(self):
+        return _FakeAcquire(self.connection)
+
+
+
+class _SequencedConnection:
+    def __init__(self, rows):
+        self.rows = list(rows)
+        self.last_query = None
+    async def fetchrow(self, query, *args):
+        self.last_query = query
+        return self.rows.pop(0) if self.rows else None
+
+
+class _SequencedPool:
+    def __init__(self, rows):
+        self.connection = _SequencedConnection(rows)
     def acquire(self):
         return _FakeAcquire(self.connection)
 
@@ -231,6 +248,84 @@ class LocalP0FixtureTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "decision_superseded"):
             asyncio.run(_require_recent_paper_entry(
                 _FakePool([newest_decision]), account_id, "A" * 32, requested_decision,
+            ))
+
+
+    def _fresh_intent_rows(self):
+        import hashlib
+        import time
+        from uuid import uuid4
+        account_id = uuid4()
+        intent_id = uuid4()
+        mint = "M" * 32
+        pool = "P" * 32
+        observation_id = "obs-" + "a" * 32
+        now_ms = int(time.time() * 1000)
+        envelope = json.dumps({
+            "contract_id": "pumppilot.strategy-input.v1",
+            "mint": mint,
+            "components": {},
+        }, separators=(",", ":"))
+        digest = hashlib.sha256(envelope.encode()).hexdigest()
+        route_fingerprint = hashlib.sha256(
+            f"{mint}|pumpswap|{pool}|123|{now_ms}|100000000".encode()
+        ).hexdigest()
+        evidence = {
+            "pumpfun_pumpswap_quote": {
+                "source": "pumpfun_pumpswap_dual_rpc",
+                "pool_address": pool,
+                "slot": 123,
+                "quote_input_raw": "100000000",
+                "observed_at_ms": now_ms,
+            }
+        }
+        row = {
+            "intent_id": intent_id, "account_id": account_id, "observation_id": observation_id,
+            "mint": mint, "status": "claimed", "paused": False, "entries_frozen": False,
+            "action": "EnterPaper", "observed_at_ms": now_ms, "age_ms": 0,
+            "route_observed_at_ms": now_ms, "route_venue": "pumpswap",
+            "pool_address": pool, "route_slot": 123, "quote_input_raw": 100000000,
+            "route_fingerprint_sha256": route_fingerprint,
+            "strategy_input_digest": digest, "strategy_input_envelope": envelope,
+            "evidence": evidence,
+        }
+        latest = {"observation_id": observation_id, "action": "EnterPaper"}
+        return row, latest
+
+    def test_localnet_intent_requires_exact_fresh_route_and_digest(self):
+        row, latest = self._fresh_intent_rows()
+        pool = _SequencedPool([row, latest])
+        result = asyncio.run(_require_fresh_localnet_intent(
+            pool, row["intent_id"], row["account_id"], row["mint"],
+            row["pool_address"], row["route_fingerprint_sha256"],
+        ))
+        self.assertEqual(result["intent_id"], row["intent_id"])
+        self.assertIn("paper_localnet_candidate_intents", pool.connection.last_query)
+
+    def test_localnet_intent_rejects_route_pool_substitution(self):
+        row, latest = self._fresh_intent_rows()
+        with self.assertRaisesRegex(RuntimeError, "route_identity_mismatch"):
+            asyncio.run(_require_fresh_localnet_intent(
+                _SequencedPool([row, latest]), row["intent_id"], row["account_id"],
+                row["mint"], "Q" * 32, row["route_fingerprint_sha256"],
+            ))
+
+    def test_localnet_intent_rejects_tampered_strategy_input(self):
+        row, latest = self._fresh_intent_rows()
+        row["strategy_input_envelope"] += " "
+        with self.assertRaisesRegex(RuntimeError, "strategy_input_digest_mismatch"):
+            asyncio.run(_require_fresh_localnet_intent(
+                _SequencedPool([row, latest]), row["intent_id"], row["account_id"],
+                row["mint"], row["pool_address"], row["route_fingerprint_sha256"],
+            ))
+
+    def test_localnet_intent_rejects_superseded_strategy_observation(self):
+        row, _latest = self._fresh_intent_rows()
+        latest = {"observation_id": "newer-observation", "action": "Watch"}
+        with self.assertRaisesRegex(RuntimeError, "strategy_observation_superseded"):
+            asyncio.run(_require_fresh_localnet_intent(
+                _SequencedPool([row, latest]), row["intent_id"], row["account_id"],
+                row["mint"], row["pool_address"], row["route_fingerprint_sha256"],
             ))
 
     def test_strategy_input_fetch_fails_closed_without_internal_hmac_secret(self):
