@@ -283,6 +283,9 @@ class LocalP0FixtureTests(unittest.TestCase):
                     "base_received_raw": 200000000,
                     "sell_quote_net_raw": 80000000,
                 },
+                "fee_provenance": {
+                    "base_mint_owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                },
                 "observed_at_ms": now_ms,
             }
         }
