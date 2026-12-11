@@ -266,6 +266,84 @@ async def _execution_rent_requirements(
                 rent_total += max(0, minimum - int(curve.get("lamports", 0)))
         return rent_total
 
+def validate_local_round_trip_pair(*, buy: Mapping[str, Any], sell: Mapping[str, Any],
+                                  mint: str) -> dict[str, Any]:
+    """Bind the sequential localnet BUY and SELL to one reconciled token lot.
+
+    This proves the localnet test lifecycle only. It never grants production
+    execution readiness or substitutes for a complete venue fee schedule.
+    """
+    import re
+
+    if not isinstance(mint, str) or not mint:
+        raise LocalValidatorError("local_fixture_round_trip_mint_missing")
+    for leg_name, leg in (("buy", buy), ("sell", sell)):
+        if not isinstance(leg, Mapping):
+            raise LocalValidatorError(f"local_fixture_{leg_name}_evidence_missing")
+        if (leg.get("origin") != "local_validator_confirmed_execution"
+                or leg.get("cluster") != "localnet"
+                or leg.get("journal_status") != "reconciled"
+                or leg.get("signed") is not True
+                or leg.get("broadcast") is not True):
+            raise LocalValidatorError(f"local_fixture_{leg_name}_not_finalized_reconciled")
+        if not isinstance(leg.get("transaction_signature"), str) or not leg["transaction_signature"]:
+            raise LocalValidatorError(f"local_fixture_{leg_name}_signature_missing")
+        digest = leg.get("transaction_digest")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise LocalValidatorError(f"local_fixture_{leg_name}_transaction_digest_invalid")
+        if leg.get("quote_age_ms") is None or not 0 <= int(leg["quote_age_ms"]) <= 3_000:
+            raise LocalValidatorError(f"local_fixture_{leg_name}_quote_stale")
+        simulation = leg.get("simulation_evidence")
+        if not isinstance(simulation, Mapping):
+            raise LocalValidatorError(f"local_fixture_{leg_name}_simulation_evidence_missing")
+        if (simulation.get("origin") != "local_validator_simulation"
+                or simulation.get("cluster") != "localnet"
+                or simulation.get("simulation_succeeded") is not True
+                or simulation.get("exact_account_delta_verified") is not True
+                or simulation.get("signature_verified") is not True
+                or simulation.get("transaction_digest") != digest
+                or simulation.get("input_amount_raw") != leg.get("input_amount_raw")
+                or simulation.get("output_amount_raw") != leg.get("output_amount_raw")):
+            raise LocalValidatorError(f"local_fixture_{leg_name}_simulation_binding_mismatch")
+        if (simulation.get("pre_state_digest") != leg.get("pre_state_digest")
+                or not re.fullmatch(r"[0-9a-f]{64}", str(simulation.get("post_state_digest", "")))):
+            raise LocalValidatorError(f"local_fixture_{leg_name}_simulation_state_digest_invalid")
+        for field in ("slot", "simulation_slot", "input_amount_raw", "output_amount_raw"):
+            if isinstance(leg.get(field), bool) or not isinstance(leg.get(field), int) or leg[field] <= 0:
+                raise LocalValidatorError(f"local_fixture_{leg_name}_{field}_invalid")
+
+    if buy.get("mint") not in (None, mint) or sell.get("mint") not in (None, mint):
+        raise LocalValidatorError("local_fixture_round_trip_mint_mismatch")
+    if buy.get("payer") != sell.get("payer") or not buy.get("payer"):
+        raise LocalValidatorError("local_fixture_round_trip_payer_mismatch")
+    if sell["input_amount_raw"] != buy["output_amount_raw"]:
+        raise LocalValidatorError("local_fixture_sell_not_exact_buy_quantity")
+    if sell["slot"] < buy["slot"] or sell["simulation_slot"] < buy["simulation_slot"]:
+        raise LocalValidatorError("local_fixture_round_trip_slot_order_invalid")
+    if buy.get("post_state_digest") != sell.get("pre_state_digest"):
+        raise LocalValidatorError("local_fixture_round_trip_state_discontinuity")
+
+    return {
+        "validated": True,
+        "origin": "local_validator_sequential_round_trip",
+        "cluster": "localnet",
+        "mint": mint,
+        "payer": buy["payer"],
+        "buy_transaction_digest": buy["transaction_digest"],
+        "sell_transaction_digest": sell["transaction_digest"],
+        "buy_simulation_slot": buy["simulation_slot"],
+        "sell_simulation_slot": sell["simulation_slot"],
+        "buy_output_amount_raw": buy["output_amount_raw"],
+        "sell_input_amount_raw": sell["input_amount_raw"],
+        "exact_quantity_continuity": True,
+        "state_continuity": True,
+        "both_legs_finalized_and_reconciled": True,
+        "fee_schedule_complete": False,
+        "execution_ready": False,
+        "production_execution_authorized": False,
+    }
+
+
 async def execute_local_pump_round_trip(
     backend: LocalValidatorExecutionBackend,
     *,
@@ -411,9 +489,9 @@ async def execute_local_pump_round_trip(
         idempotency_key=f"{round_trip_id}:sell", decision_digest=decision_digest,
         strategy_input_envelope=strategy_input_envelope, paper_account_id=paper_account_id, quote_mode=quote_mode,
     )
-    if int(sell["input_amount_raw"]) != exact_bought_raw:
-        raise LocalValidatorError("local_fixture_sell_not_exact_buy_quantity")
+    round_trip_evidence = validate_local_round_trip_pair(buy=buy, sell=sell, mint=mint)
     return {"origin": "local_validator_confirmed_execution", "cluster": "localnet",
             "round_trip_id": round_trip_id, "mint": mint,
-            "buy": buy, "sell": sell, "signed": True, "broadcast": True,
+            "buy": buy, "sell": sell, "round_trip_evidence": round_trip_evidence,
+            "signed": True, "broadcast": True,
             "both_finalized_and_reconciled": True}
