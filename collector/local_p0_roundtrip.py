@@ -53,6 +53,68 @@ async def _require_recent_paper_entry(
     return dict(row)
 
 
+async def _require_fresh_localnet_intent(
+    pool, intent_id: UUID, account_id: UUID, mint: str,
+    expected_pool: str, expected_route_fingerprint: str,
+) -> dict:
+    """Revalidate the immutable strategy observation and exact PumpSwap route."""
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """SELECT i.*,o.action,o.observed_at_ms,o.evidence,
+                      a.paused,a.entries_frozen,
+                      (EXTRACT(EPOCH FROM (now()-i.created_at))*1000)::BIGINT AS age_ms
+               FROM paper_localnet_candidate_intents i
+               JOIN paper_strategy_observations o
+                 ON o.account_id=i.account_id AND o.observation_id=i.observation_id
+                AND o.mint=i.mint AND o.action=i.strategy_action
+               JOIN paper_accounts a ON a.account_id=i.account_id
+               WHERE i.intent_id=$1 AND i.account_id=$2 AND i.mint=$3""",
+            intent_id, account_id, mint,
+        )
+        latest = await conn.fetchrow(
+            """SELECT observation_id,action FROM paper_strategy_observations
+               WHERE account_id=$1 AND mint=$2
+               ORDER BY observed_at_ms DESC,created_at DESC,observation_id DESC LIMIT 1""",
+            account_id, mint,
+        )
+    if row is None or row["status"] not in {"queued", "claimed"}:
+        raise RuntimeError("localnet_intent_missing_or_not_executable")
+    if row["paused"] is not False or row["entries_frozen"] is not False:
+        raise RuntimeError("localnet_intent_account_paused_or_frozen")
+    if latest is None or latest["observation_id"] != row["observation_id"] or latest["action"] not in {"EnterPaper", "EnterPaperResearch"}:
+        raise RuntimeError("localnet_intent_strategy_observation_superseded")
+    if row["action"] not in {"EnterPaper", "EnterPaperResearch"}:
+        raise RuntimeError("localnet_intent_strategy_action_not_authorized")
+    if row["age_ms"] is None or int(row["age_ms"]) < 0 or int(row["age_ms"]) > 120_000:
+        raise RuntimeError("localnet_intent_stale_or_future")
+    now_ms = int(time.time() * 1000)
+    route_age = now_ms - int(row["route_observed_at_ms"])
+    observation_age = now_ms - int(row["observed_at_ms"])
+    if not 0 <= route_age <= 120_000 or not 0 <= observation_age <= 120_000:
+        raise RuntimeError("localnet_intent_route_or_observation_stale")
+    if row["route_venue"] != "pumpswap" or row["pool_address"] != expected_pool:
+        raise RuntimeError("localnet_intent_route_identity_mismatch")
+    if row["route_fingerprint_sha256"].strip() != expected_route_fingerprint:
+        raise RuntimeError("localnet_intent_route_fingerprint_mismatch")
+    envelope_text = row["strategy_input_envelope"]
+    if hashlib.sha256(envelope_text.encode("utf-8")).hexdigest() != row["strategy_input_digest"].strip():
+        raise RuntimeError("localnet_intent_strategy_input_digest_mismatch")
+    envelope = json.loads(envelope_text)
+    if envelope.get("contract_id") != "pumppilot.strategy-input.v1" or envelope.get("mint") != mint:
+        raise RuntimeError("localnet_intent_strategy_input_identity_mismatch")
+    evidence = row["evidence"]
+    if isinstance(evidence, str):
+        evidence = json.loads(evidence)
+    route = evidence.get("pumpfun_pumpswap_quote") if isinstance(evidence, dict) else None
+    if (not isinstance(route, dict) or route.get("source") != "pumpfun_pumpswap_dual_rpc"
+            or route.get("pool_address") != expected_pool
+            or int(route.get("slot") or 0) != int(row["route_slot"])
+            or int(route.get("quote_input_raw") or 0) != int(row["quote_input_raw"])
+            or int(route.get("observed_at_ms") or 0) != int(row["route_observed_at_ms"])):
+        raise RuntimeError("localnet_intent_observation_route_mismatch")
+    return dict(row)
+
+
 async def _verify_ledger(pool, account_id: UUID, round_trip_id: str, mint: str,
                          expected_token_quantity: Decimal, timeout_seconds: int) -> dict:
     buy_key, sell_key = f"{round_trip_id}:buy", f"{round_trip_id}:sell"
@@ -289,7 +351,7 @@ async def _verify_buy_committed(pool, account_id: UUID, round_trip_id: str) -> d
     }
 
 
-async def _auto_pumpswap_manifest(pool, mint: str | None = None) -> tuple[Path, dict]:
+async def _auto_pumpswap_manifest(pool, mint: str | None = None, expected_pool: str | None = None) -> tuple[Path, dict]:
     """Select a fresh SOL-quoted PumpSwap pool for the exact mint and verify owners."""
     source_rpc = os.environ.get("PUMP_LOCALNET_SOURCE_RPC", "").strip()
     if not source_rpc.startswith("https://"):
@@ -308,9 +370,10 @@ async def _auto_pumpswap_manifest(pool, mint: str | None = None) -> tuple[Path, 
                  AND liquidity_quote >= 0.05
                  AND liquidity_usd >= 50
                  AND ($2::text IS NULL OR token_mint=$2)
+                 AND ($3::text IS NULL OR pair_address=$3)
                ORDER BY liquidity_usd DESC,observed_at DESC
                LIMIT 20""",
-            str(WSOL_MINT), mint,
+            str(WSOL_MINT), mint, expected_pool,
         )
     if not candidates:
         raise RuntimeError("no_fresh_sol_quoted_pumpswap_pool_in_neon_last_120s")
@@ -408,7 +471,32 @@ async def _run(args) -> dict:
                     last_error = str(error)
                     await asyncio.sleep(2)
             raise TimeoutError("p0_restart_ledger_verification_timeout:" + last_error)
-        if args.manifest:
+        intent = None
+        intent_id = None
+        if args.intent_id:
+            try:
+                intent_id = UUID(args.intent_id)
+            except (ValueError, TypeError):
+                raise RuntimeError("--intent-id_must_be_a_UUID") from None
+            if args.decision_id or args.manifest or not args.auto_manifest:
+                raise RuntimeError("intent_execution_requires_auto_manifest_and_no_decision_id_or_manual_manifest")
+            if not args.mint or not args.expected_pool or not args.route_fingerprint:
+                raise RuntimeError("intent_execution_requires_mint_expected_pool_and_route_fingerprint")
+            intent = await _require_fresh_localnet_intent(
+                pool, intent_id, account_id, args.mint, args.expected_pool, args.route_fingerprint,
+            )
+            manifest_path, selected_pool = await _auto_pumpswap_manifest(
+                pool, args.mint, expected_pool=intent["pool_address"],
+            )
+            temporary_manifest = True
+            if selected_pool["pool"] != intent["pool_address"]:
+                raise RuntimeError("localnet_manifest_pool_does_not_match_intent")
+            print(json.dumps({
+                "event": "p0_localnet_intent_validated",
+                "intent_id": str(intent_id), "pool": selected_pool["pool"],
+                "route_fingerprint_sha256": intent["route_fingerprint_sha256"].strip(),
+            }, sort_keys=True))
+        elif args.manifest:
             if args.mint:
                 raise RuntimeError("--mint_is_supported_only_with_--auto-manifest")
             manifest_path = Path(args.manifest)
@@ -431,24 +519,29 @@ async def _run(args) -> dict:
                 "manifest_source": "manual" if args.manifest else "fresh_neon_snapshot_and_onchain_owner_check",
                 "token_program": accounts["base_token_program"],
             }
-        # Never let a liquidity-selected pool become a trade candidate by itself.
-        # The adaptive daemon must have persisted a fresh EnterPaper decision first.
-        expected_decision_id = None
-        if args.decision_id:
-            try:
-                expected_decision_id = UUID(args.decision_id)
-            except ValueError:
-                raise RuntimeError("--decision-id_must_be_a_UUID") from None
-        entry_decision = await _require_recent_paper_entry(
-            pool, account_id, mint, expected_decision_id,
-        )
-        print(json.dumps({
-            "event": "p0_recent_paper_entry_authorized",
-            "mint": mint,
-            "action": entry_decision["action"],
-            "score": entry_decision["score"],
-            "created_at": entry_decision["created_at"].isoformat(),
-        }, sort_keys=True, default=str))
+        # A localnet intent is independent of paper_decisions/fills. Manual
+        # fixture runs retain the legacy explicit PAPER-decision requirement.
+        if intent is not None:
+            intent = await _require_fresh_localnet_intent(
+                pool, intent_id, account_id, mint, args.expected_pool, args.route_fingerprint,
+            )
+        else:
+            expected_decision_id = None
+            if args.decision_id:
+                try:
+                    expected_decision_id = UUID(args.decision_id)
+                except ValueError:
+                    raise RuntimeError("--decision-id_must_be_a_UUID") from None
+            entry_decision = await _require_recent_paper_entry(
+                pool, account_id, mint, expected_decision_id,
+            )
+            print(json.dumps({
+                "event": "p0_recent_paper_entry_authorized",
+                "mint": mint,
+                "action": entry_decision["action"],
+                "score": entry_decision["score"],
+                "created_at": entry_decision["created_at"].isoformat(),
+            }, sort_keys=True, default=str))
 
         round_trip_id = args.round_trip_id or f"p0-localnet-{uuid4().hex}"
         if not 16 <= len(round_trip_id) <= 90:
@@ -461,9 +554,12 @@ async def _run(args) -> dict:
         try:
             # Validator startup can take time. Revalidate the exact decision
             # after startup so a superseding WATCH/Reject or expired gate blocks BUY.
-            await _require_recent_paper_entry(
-                pool, account_id, mint, expected_decision_id,
-            )
+            if intent is not None:
+                intent = await _require_fresh_localnet_intent(
+                    pool, intent_id, account_id, mint, args.expected_pool, args.route_fingerprint,
+                )
+            else:
+                await _require_recent_paper_entry(pool, account_id, mint, expected_decision_id)
             backend = LocalValidatorExecutionBackend(
                 f"http://127.0.0.1:{args.rpc_port}", journal_pool=pool,
             )
@@ -475,6 +571,7 @@ async def _run(args) -> dict:
                 minimum_buy_token_raw=args.minimum_buy_token_raw,
                 minimum_sell_quote_raw=args.minimum_sell_quote_raw,
                 round_trip_id=round_trip_id,
+                strategy_input_envelope=intent["strategy_input_envelope"] if intent is not None else None,
                 paper_account_id=str(account_id),
             )
             if execution["sell"].get("input_amount_raw") != execution["buy"].get("output_amount_raw"):
@@ -512,6 +609,11 @@ async def _run(args) -> dict:
                 "sell_output_raw": execution["sell"].get("output_amount_raw"),
                 "cluster": "localnet",
                 "broadcast_target": "127.0.0.1",
+                **({
+                    "intent_id": str(intent_id),
+                    "pool_address": intent["pool_address"],
+                    "route_fingerprint_sha256": intent["route_fingerprint_sha256"].strip(),
+                } if intent is not None else {}),
             }
         finally:
             validator.terminate()
@@ -535,6 +637,12 @@ def main() -> None:
                         help="Exact token mint required with --auto-manifest; no liquidity-based substitution")
     parser.add_argument("--decision-id", default=None,
                         help="Require this exact persisted PAPER decision to remain the newest entry decision")
+    parser.add_argument("--intent-id", default=None,
+                        help="Execute only this fresh, claimed localnet candidate intent")
+    parser.add_argument("--expected-pool", default=None,
+                        help="Require the exact PumpSwap pool bound by the localnet intent")
+    parser.add_argument("--route-fingerprint", default=None,
+                        help="Require the exact route fingerprint bound by the localnet intent")
     parser.add_argument("--check-only", action="store_true",
                         help="Validate the selected manifest and exit without launching a validator")
     parser.add_argument("--ledger", default="/data/localnet", help="Local validator ledger directory")
