@@ -78,6 +78,9 @@ def validate_jupiter_unsigned_transaction(
     invoked_program_ids = []
     if not instructions:
         raise JupiterTransactionGuardError("jupiter_transaction_instructions_missing")
+    if len(all_keys) > 64:
+        raise JupiterTransactionGuardError("jupiter_transaction_account_key_limit_exceeded")
+    instruction_evidence = []
     for instruction in instructions:
         if instruction.program_id_index >= len(keys):
             raise JupiterTransactionGuardError("jupiter_program_id_not_static_or_resolved")
@@ -87,6 +90,10 @@ def validate_jupiter_unsigned_transaction(
         if program_id not in allowed_program_ids:
             raise JupiterTransactionGuardError("jupiter_instruction_program_not_allowlisted")
         invoked_program_ids.append(program_id)
+        instruction_evidence.append({
+            "program_id": program_id,
+            "account_addresses": [all_keys[index] for index in bytes(instruction.accounts)],
+        })
 
     return {
         "decoded": True,
@@ -98,6 +105,9 @@ def validate_jupiter_unsigned_transaction(
         "loaded_readonly_account_count": len(loaded_readonly),
         "resolved_lookup_table_count": len(lookups),
         "invoked_program_ids": sorted(set(invoked_program_ids)),
+        "all_account_keys": all_keys,
+        "instruction_account_evidence": instruction_evidence,
+        "account_identity_bound_to_unsigned_message": True,
         "program_allowlist_enforced": True,
         "unsigned": True,
         "signing_permitted": False,
