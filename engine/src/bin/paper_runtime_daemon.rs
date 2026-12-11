@@ -1257,7 +1257,7 @@ fn process_candidate_preselection(
             let mut quote_assessment_json = "{\"status\":\"not_requested_strategy_watch\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".to_string();
             let decoded = decode_collector_strategy_input_json(source_envelope.as_bytes(), mint)
                 .map_err(|error| format!("strategy_input_evidence_decode:{error:?}"))?;
-            let (adapter_status, decision_json) = match adapt_collector_strategy_input(decoded, mint, now_ms()) {
+            let (adapter_status, decision_json, pumpswap_assessment_json) = match adapt_collector_strategy_input(decoded, mint, now_ms()) {
                 Ok(mut build) => {
                     // Use the same restored, outcome-trained learner as the position supervisor.
                     // Regime is inferred from validated candles; setup IDs are stable pattern buckets.
@@ -1479,7 +1479,11 @@ fn process_candidate_preselection(
                     )
                 }
                 Err(error) => match strategy_input_adapter_observation(&error) {
-                    Some(observation) => observation,
+                    Some((adapter, decision)) => (
+                        adapter,
+                        decision,
+                        "{\"status\":\"not_assessed\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false}".to_string(),
+                    ),
                     None => return Err(format!("strategy_input_adapter_rejected:{error:?}")),
                 },
             };
