@@ -636,7 +636,7 @@ impl PaperLedgerClient {
             || !valid_pubkey(mint) || !valid_pubkey(pool_address)
             || observation_id.is_empty() || observation_id.len() > 128
             || route_slot == 0 || route_observed_at_ms == 0 || quote_input_raw == 0
-            || strategy_input_envelope.len() < 2 || strategy_input_envelope.len() > 48 * 1024
+            || strategy_input_envelope.len() < 2 || strategy_input_envelope.len() > 28_000
             || !is_json_object(strategy_input_envelope)
             || !is_json_object(pumpswap_assessment_json) {
             return Err(PaperLedgerClientError("invalid localnet candidate intent payload".into()));
