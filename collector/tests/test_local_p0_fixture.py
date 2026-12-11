@@ -156,7 +156,7 @@ class LocalP0FixtureTests(unittest.TestCase):
                 owner = str(PUMPSWAP_PROGRAM_ID)
             else:
                 owner = str(TOKEN_PROGRAM_ID)
-            return {"value": {"owner": owner, "data": ["AQID", "base64"]}}
+            return {"context": {"slot": 100}, "value": {"owner": owner, "data": ["AQID", "base64"]}}
         with patch.dict("os.environ", {"PUMP_LOCALNET_SOURCE_RPC": "https://rpc.example"}), \
              patch("collector.local_p0_roundtrip._rpc", side_effect=rpc):
             fake_pool = _FakePool([row])
