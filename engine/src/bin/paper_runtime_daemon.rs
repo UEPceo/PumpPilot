@@ -2725,11 +2725,10 @@ fn pumpswap_localnet_intent_eligible(
     decision_json: &str,
     pumpswap_assessment_json: &str,
 ) -> bool {
-    pumpswap_assessment_json.contains("\\\"quote_model_eligible\\\":true")
-        && (decision_json.contains("\\\"action\\\":\\\"EnterPaper\\\"")
-            || decision_json.contains("\\\"action\\\":\\\"EnterPaperResearch\\\""))
+    pumpswap_assessment_json.contains("\"quote_model_eligible\":true")
+        && (decision_json.contains("\"action\":\"EnterPaper\"")
+            || decision_json.contains("\"action\":\"EnterPaperResearch\""))
 }
-
 fn candidate_observation_id_from_fingerprint(fingerprint: &str) -> String {
     let hash = fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
         (hash ^ byte as u64).wrapping_mul(0x100000001b3)
