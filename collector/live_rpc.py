@@ -264,7 +264,7 @@ def _decode_base58_account_indexes(value: str) -> list[int]:
         number = number * 58 + digit
     decoded = number.to_bytes((number.bit_length() + 7) // 8, "big") if number else b""
     leading_zeroes = len(value) - len(value.lstrip("1"))
-    raw = (b"\\x00" * leading_zeroes) + decoded
+    raw = (b"\x00" * leading_zeroes) + decoded
     return list(raw)
 
 
@@ -367,6 +367,10 @@ async def simulate_unsigned_on_two_rpcs(
         if (not isinstance(transaction_account_keys, list) or not transaction_account_keys
                 or any(not isinstance(key, str) for key in transaction_account_keys)):
             raise LiveExecutionError("live_unsigned_transaction_account_keys_invalid")
+        static_keys = [str(key) for key in tx.message.account_keys]
+        if (len(transaction_account_keys) < len(static_keys)
+                or transaction_account_keys[:len(static_keys)] != static_keys):
+            raise LiveExecutionError("live_unsigned_transaction_account_keys_mismatch")
         try:
             from solders.pubkey import Pubkey
             for key in transaction_account_keys:
