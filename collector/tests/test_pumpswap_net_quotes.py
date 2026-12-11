@@ -134,6 +134,14 @@ class PumpSwapNetQuoteTests(unittest.TestCase):
         self.assertIsNone(quote.all_in_net_pnl_raw)
         self.assertIsNone(quote.cash_required_extra_raw)
 
+    def test_rejects_invalid_partial_execution_costs_even_when_network_fees_missing(self):
+        with self.assertRaisesRegex(PumpSwapQuoteError, "execution_cost_invalid"):
+            quote_pumpswap_round_trip(
+                self._snapshot(), 1_000_000,
+                buy_priority_fee_raw=-1, sell_priority_fee_raw=2_000,
+                buy_jito_tip_raw=0, sell_jito_tip_raw=0,
+            )
+
     def test_priority_and_network_costs_are_separate_and_rent_is_cash_not_pnl(self):
         quote = quote_pumpswap_round_trip(
             self._snapshot(), 1_000_000,
