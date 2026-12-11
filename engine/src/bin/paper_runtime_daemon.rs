@@ -2706,13 +2706,99 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod candidate_queue_json_tests {
-    use super::{adaptive_setup_bucket, candidate_objects, json_field, stale_strategy_input_observation};
+    use super::{
+        adaptive_setup_bucket, candidate_objects, json_field, stale_strategy_input_observation,
+        FreshPositionExitQuote,
+    };
+    use pumppilot_engine::paper_execution::PaperPosition;
+    use pumppilot_engine::paper_snapshot::JupiterPositionExitQuote;
     use pumppilot_engine::collector_strategy_input::CollectorAdapterError;
     use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
     use std::time::Duration;
+
+    fn sell_quote_test_position() -> PaperPosition {
+        PaperPosition {
+            position_id: "paper-position-1".to_string(),
+            mint: "Mint111111111111111111111111111111111111".to_string(),
+            remaining_token_quantity: 0.001,
+            remaining_cost_basis_sol: 0.01,
+            realized_net_pnl_sol: 0.0,
+            closed: false,
+            research_mode: false,
+            exit_review_required: false,
+            requested_reduction_bps: 0,
+            entry_bucket: None,
+        }
+    }
+
+    fn sell_quote_test_fixture() -> JupiterPositionExitQuote {
+        JupiterPositionExitQuote {
+            mint: "Mint111111111111111111111111111111111111".to_string(),
+            token_amount_raw: 1_000,
+            token_decimals: 6,
+            out_amount_lamports: 10_000_000,
+            age_ms: 0,
+            price_impact_pct: 0.25,
+            signature_fee_lamports: 5_000,
+            priority_fee_lamports: 1_000,
+            rent_fee_lamports: 0,
+            network_fees_complete: true,
+            transfer_fee_complete: true,
+            quote_only: true,
+            transaction_built: false,
+            simulated: false,
+            execution_ready: false,
+            indicative_only: true,
+        }
+    }
+
+    #[test]
+    fn exact_position_sell_quote_must_match_mint_amount_and_decimals() {
+        let position = sell_quote_test_position();
+        let fresh = FreshPositionExitQuote {
+            quote: sell_quote_test_fixture(),
+            received_at: std::time::Instant::now(),
+            token_amount_raw: 1_000,
+            token_decimals: 6,
+        };
+        assert!(fresh.is_fresh_for(&position));
+
+        let mut wrong_amount = fresh.quote.clone();
+        wrong_amount.token_amount_raw = 999;
+        let wrong_amount = FreshPositionExitQuote {
+            quote: wrong_amount,
+            received_at: std::time::Instant::now(),
+            token_amount_raw: 1_000,
+            token_decimals: 6,
+        };
+        assert!(!wrong_amount.is_fresh_for(&position));
+
+        let mut wrong_decimals = sell_quote_test_fixture();
+        wrong_decimals.token_decimals = 9;
+        let wrong_decimals = FreshPositionExitQuote {
+            quote: wrong_decimals,
+            received_at: std::time::Instant::now(),
+            token_amount_raw: 1_000,
+            token_decimals: 6,
+        };
+        assert!(!wrong_decimals.is_fresh_for(&position));
+    }
+
+    #[test]
+    fn exact_position_sell_quote_expires_after_three_seconds() {
+        let position = sell_quote_test_position();
+        let fresh = FreshPositionExitQuote {
+            quote: sell_quote_test_fixture(),
+            received_at: std::time::Instant::now() - Duration::from_secs(4),
+            token_amount_raw: 1_000,
+            token_decimals: 6,
+        };
+        assert!(!fresh.is_fresh_for(&position));
+        assert!(fresh.into_fresh_quote(&position).is_none());
+    }
 
     #[test]
     fn adaptive_setup_bucket_fails_to_pooled_bucket_on_insufficient_candles() {
