@@ -1,6 +1,6 @@
 # PumpPilot — Separación de intención de simulación localnet y fill PAPER
 
-Estado: implementación C9 fusionada en PR #418 (`927381026df7fb90a8e83d8d8dbcadd1d18852e7`), CI 7/7; pendiente migración y aceptación VPS controlada. El worker sigue desactivado por defecto. El 11 dic se añadió además aislamiento de ledger por intención en una rama de seguimiento: cada intento usa una carpeta de ledger exclusiva y `--fresh`, para no reutilizar snapshots antiguos del pool.
+Estado: C9 (#418/#419) y C13 (#425) fusionados en main. PR #425 merge `6b29c68`, CI 7/7. Las migraciones 072/073 y la aceptación VPS controlada siguen pendientes; el worker permanece desactivado por defecto. Pump curve y PumpSwap usan contrato venue-typed y ledger exclusivo por intención con `--fresh`.
 
 ## 1. Problema verificado
 
@@ -102,7 +102,9 @@ Solo después de esa validación se persisten los fills PAPER, posición cerrada
 - Jupiter-only, Watch/Reject, observación supersedida, stale/future, digest distinto, pool distinto y cuenta congelada no se ejecutan.
 - Dos workers concurrentes no reclaman el mismo intent.
 - Timeout/fallo ambiguo terminal; no hay re-broadcast automático.
-- El runner confirma que el destino de broadcast es loopback y que la pool/curve es exactamente la ligada a la intención.
+- El runner confirma que el destino de broadcast es loopback y que la ruta tipada (pool PumpSwap o bonding curve Pump) es exactamente la ligada a la intención.
+- Pump curve: PDA exacta, owner/layout no graduado, SPL clásico, estado de mint/curve/WSOL/global/fee config/event authority/vault ATAs igual entre dos RPC independientes y slots con skew máximo 2.
+- Pump curve negativo: RPC A/B en desacuerdo, host duplicado, cuenta/owner incorrecto, curva graduada, mint Token-2022, curva PDA sustituida y BUY bruto distinto del row de intención.
 
 ### End-to-end localnet
 - Antes de importar: cero fills/posiciones/outcomes.
@@ -115,7 +117,7 @@ Solo después de esa validación se persisten los fills PAPER, posición cerrada
 
 La tarea queda cerrada cuando:
 1. Una observación estratégica válida produce una intención localnet sin crear un fill.
-2. El worker reclama esa intención y el runner simula BUY→SELL en la misma ruta/pool y estado localnet.
+2. El worker reclama esa intención y el runner simula BUY→SELL en la misma ruta tipada (pool PumpSwap o bonding curve Pump) y estado localnet.
 3. El importador existente persiste una sola vez los dos fills y el outcome tras reconciliar toda la evidencia.
 4. La suite Python, Rust y PostgreSQL de integración está verde.
 5. Se demuestra que Jupiter-only no se ejecuta en PumpSwap, que ningún fill se adelanta a la simulación y que ninguna ruta localnet habilita Mainnet.
@@ -133,8 +135,23 @@ más reciente. La rama de seguimiento corrige el aislamiento: usa
 subdirectorio derivado del UUID de cada intención y lanza el runner con `--fresh`.
 No se comparte estado de pool entre intenciones. El directorio se conserva para
 auditoría/reconciliación; requiere política de retención antes de uso sostenido.
-La corrección aún requiere CI y revisión, y no está desplegada.
+La corrección está fusionada en main mediante PR #419 (CI 7/7); no está desplegada en VPS.
 
 La clonación del fixture sigue siendo localnet: el RPC remoto solo aporta cuentas
 públicas al inicializar el ledger. Las transacciones se envían únicamente a
 `127.0.0.1`. Este mecanismo no produce Mainnet `execution_ready`.
+
+
+## 9. Extensión Pump bonding-curve (PR #425, 11 dic 2026)
+
+C13 queda implementado en repo mediante PR #425 (merge `6b29c68`, CI 7/7):
+
+- Migración 073 separa `pool_address` y `bonding_curve_address`; no existe dirección de ruta ambigua.
+- API acepta dos payloads exactos: PumpSwap (`pumpswap_assessment`) y Pump (`pump_curve_assessment`). Comprueba que assessment, route slot, observed timestamp, quote input y cantidades netas coinciden con la evidencia de la observación. Mantiene idempotencia por intención.
+- El cliente Rust serializa ambos esquemas. El daemon encola Pump curve solo con decisión de entrada, StrategyInput válido, quorum y fee schedule completos; costes de cadena incompletos permanecen explícitos.
+- Worker y runner pasan `--venue pump` + `--expected-curve`; el runner deriva y comprueba la bonding-curve PDA y el fingerprint tipado.
+- Manifiesto Pump requiere dos endpoints HTTPS independientes (A/B), bearer opcional por proveedor, acuerdo de owner/data y slots alineados para mint, curve, WSOL, global, fee config, event authority y vault ATAs. Provider A es el origen de clone; sus credenciales se reenvían al proxy sin aparecer en argumentos/logs.
+- Solo SPL clásico. Token-2022 no está habilitado para la aceptación Pump localnet.
+- El BUY bruto y neto, el raw token input de SELL y el sell quote neto se vuelven a comparar contra la intención y la observación antes de simular/importar.
+
+La prueba localnet continúa limitada a loopback. `paper_simulation_ready` nunca implica Mainnet `execution_ready`. Las migraciones 072/073 no están aplicadas en VPS, el worker está desactivado y la aceptación controlada sigue pendiente tras Fase A. No habilita firma, broadcast, LIVE ni fondos.
