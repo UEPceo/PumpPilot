@@ -560,7 +560,7 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                                 quote = quote_pumpswap_round_trip(
                                     snapshot, quote_lamports,
                                     # Network fees remain unknown until the exact transaction is built
-                                # and simulated; do not substitute a nominal base fee.
+                                    # and simulated; do not substitute a nominal base fee.
                                     buy_priority_fee_raw=priority["priority_fee_lamports"] if priority else None,
                                     sell_priority_fee_raw=priority["priority_fee_lamports"] if priority else None,
                                     buy_jito_tip_raw=0, sell_jito_tip_raw=0,
