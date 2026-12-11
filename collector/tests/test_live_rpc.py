@@ -211,7 +211,7 @@ class LiveUnsignedSimulationTests(unittest.IsolatedAsyncioTestCase):
                 }],
             },
         }
-        evidence = _inner_instruction_evidence(result, keys)
+        evidence = _inner_instruction_evidence(result, keys, outer_instruction_count=1)
         self.assertEqual(len(evidence), 1)
         self.assertEqual(evidence[0]["program_id"], program)
         self.assertEqual(evidence[0]["account_addresses"], [pool])
@@ -234,10 +234,10 @@ class LiveUnsignedSimulationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(
             LiveExecutionError, "live_unsigned_inner_instruction_account_index_invalid"
         ):
-            _inner_instruction_evidence(result, keys)
+            _inner_instruction_evidence(result, keys, outer_instruction_count=1)
 
     def test_missing_cpi_metadata_is_not_fabricated(self):
-        self.assertEqual(_inner_instruction_evidence({"value": {}}, [str(Pubkey.new_unique())]), [])
+        self.assertEqual(_inner_instruction_evidence({"value": {}}, [str(Pubkey.new_unique())], outer_instruction_count=1), [])
 
 
 class LiveReconciliationTests(unittest.TestCase):
