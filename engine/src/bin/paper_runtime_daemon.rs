@@ -1522,9 +1522,9 @@ fn process_candidate_preselection(
         );
         // The strategy observation is durable before the independent localnet
         // intent is created. Neither row is a fill or a PAPER position.
-        let entry_candidate = pumpswap_assessment_json.contains("\"quote_model_eligible\":true")
-            && (decision_json.contains("\"action\":\"EnterPaper\"")
-                || decision_json.contains("\"action\":\"EnterPaperResearch\""));
+        let entry_candidate = pumpswap_localnet_intent_eligible(
+            &decision_json, &pumpswap_assessment_json,
+        );
         // Strategy observations are not fills. Persist the final decision first,
         // then enqueue a separate localnet intent after exact PumpSwap economics
         // and route identity have passed. No prior paper_decisions row is needed.
@@ -2721,6 +2721,15 @@ fn run() -> Result<(), String> {
     }
 }
 
+fn pumpswap_localnet_intent_eligible(
+    decision_json: &str,
+    pumpswap_assessment_json: &str,
+) -> bool {
+    pumpswap_assessment_json.contains("\\\"quote_model_eligible\\\":true")
+        && (decision_json.contains("\\\"action\\\":\\\"EnterPaper\\\"")
+            || decision_json.contains("\\\"action\\\":\\\"EnterPaperResearch\\\""))
+}
+
 fn candidate_observation_id_from_fingerprint(fingerprint: &str) -> String {
     let hash = fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
         (hash ^ byte as u64).wrapping_mul(0x100000001b3)
@@ -3280,6 +3289,23 @@ mod candidate_queue_json_tests {
         assert!(!wrapped.contains("entry_authorization_supported"));
         assert!(wrapped.contains("entry_gate_supported"));
         assert!(wrapped.contains("\"collector_envelope\""));
+    }
+
+    #[test]
+    fn pumpswap_localnet_intent_gate_is_independent_of_jupiter_assessment() {
+        let entry = r#"{ "action":"EnterPaperResearch" }"#;
+        let pumpswap = r#"{ "venue":"pumpswap", "quote_model_eligible":true }"#;
+        // Jupiter evidence is deliberately not an input to this gate.
+        assert!(super::pumpswap_localnet_intent_eligible(entry, pumpswap));
+    }
+
+    #[test]
+    fn pumpswap_localnet_intent_gate_rejects_watch_and_ineligible_quote() {
+        let watch = r#"{ "action":"Watch" }"#;
+        let entry = r#"{ "action":"EnterPaper" }"#;
+        let pumpswap = r#"{ "venue":"pumpswap", "quote_model_eligible":false }"#;
+        assert!(!super::pumpswap_localnet_intent_eligible(watch, pumpswap));
+        assert!(!super::pumpswap_localnet_intent_eligible(entry, pumpswap));
     }
 
     #[test]
