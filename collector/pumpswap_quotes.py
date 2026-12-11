@@ -546,8 +546,8 @@ def quote_pumpswap_round_trip(
                        sell_priority_fee_raw, buy_jito_tip_raw, sell_jito_tip_raw)
     rent_values = (buy_rent_raw, sell_rent_raw)
     costs_complete = all(v is not None for v in execution_costs)
-    if costs_complete and any(isinstance(v, bool) or not isinstance(v, int) or v < 0
-                              for v in execution_costs):
+    if any(v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < 0)
+           for v in execution_costs):
         raise PumpSwapQuoteError("pumpswap_execution_cost_invalid")
     if any(v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < 0)
            for v in rent_values):
@@ -749,7 +749,8 @@ async def pumpswap_quote_loop(pool) -> None:
                             # are therefore policy-grounded, not missing estimates.
                             quote = quote_pumpswap_round_trip(
                                 snapshot, quote_input_raw,
-                                buy_network_fee_raw=5_000, sell_network_fee_raw=5_000,
+                                # Network fees remain unknown until the exact transaction is built
+                                # and simulated; do not substitute a nominal base fee.
                                 buy_priority_fee_raw=priority["priority_fee_lamports"],
                                 sell_priority_fee_raw=priority["priority_fee_lamports"],
                                 buy_jito_tip_raw=0, sell_jito_tip_raw=0,

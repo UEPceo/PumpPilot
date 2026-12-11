@@ -1,9 +1,10 @@
 """Read-only, dual-RPC Pump bonding-curve and graduation quote observer.
 
 Net quote payloads include the observed Pump fee schedule, Token-2022 transfer
-fees, base network fee assumptions and account-scoped dual-RPC priority-fee
-estimates. ATA/rent cash requirements remain unknown; no transaction is built
-or simulated, so these observations are never executable orders or fills.
+fees and account-scoped dual-RPC priority-fee estimates. Network fees remain
+unknown until exact transactions are built and simulated; ATA/rent cash
+requirements are separately unknown. These observations are never executable
+orders or fills.
 """
 from __future__ import annotations
 
@@ -157,8 +158,8 @@ def _fee_raw(amount: int, bps: int) -> int:
 def quote_curve_net_round_trip(
     state: CurveState, quote_lamports: int, fee_evidence: tuple, *,
     trader_pubkey: str | None = None,
-    buy_network_fee_lamports: int | None = 5_000,
-    sell_network_fee_lamports: int | None = 5_000,
+    buy_network_fee_lamports: int | None = None,
+    sell_network_fee_lamports: int | None = None,
     buy_priority_fee_lamports: int | None = None,
     sell_priority_fee_lamports: int | None = None,
     buy_jito_tip_lamports: int | None = 0,
@@ -283,7 +284,7 @@ def quote_curve_net_round_trip(
             "priority_fee_provenance": priority_fee_provenance,
             "priority_fee_error": priority_fee_error,
             "jito_tip_policy": "not_routed_in_paper",
-            "network_fee_assumption": "5000_lamports_per_transaction_one_signer",
+            "network_fee_assumption": "unobserved_requires_exact_transaction_fee",
             "complete": False,
         },
         "execution_ready": False,
@@ -391,8 +392,6 @@ async def persist_quote(
                 try:
                     net_quote = quote_curve_net_round_trip(
                         state, quote_lamports, fee_evidence,
-                        buy_network_fee_lamports=5_000,
-                        sell_network_fee_lamports=5_000,
                         buy_priority_fee_lamports=priority_fee_lamports,
                         sell_priority_fee_lamports=priority_fee_lamports,
                         buy_jito_tip_lamports=0,
@@ -559,7 +558,8 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                                     outcome = priority_error
                                 quote = quote_pumpswap_round_trip(
                                     snapshot, quote_lamports,
-                                    buy_network_fee_raw=5_000, sell_network_fee_raw=5_000,
+                                    # Network fees remain unknown until the exact transaction is built
+                                    # and simulated; do not substitute a nominal base fee.
                                     buy_priority_fee_raw=priority["priority_fee_lamports"] if priority else None,
                                     sell_priority_fee_raw=priority["priority_fee_lamports"] if priority else None,
                                     buy_jito_tip_raw=0, sell_jito_tip_raw=0,

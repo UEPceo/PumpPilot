@@ -31,7 +31,11 @@ Rust execution adapter -> quote verificable -> wallet signer/policy -> RPC/Jito
 
 ## Estado real del repositorio
 
-Hay un `paper_runtime_daemon` y `Dockerfile.paper-runtime` en la base. El daemon actual restaura/reconcilia un PaperBook mediante `PUMPPILOT_INTERNAL_API_URL` + `PUMPPILOT_INTERNAL_PAPER_SECRET`, consulta contexto y OHLCV de mercado a través de ese backend, y persiste directivas allí. No es aún autónomo ni ingiere el feed Pump.fun completo; usa contexto DexScreener sin quote ejecutable. Se conserva como implementación de referencia, pero la migración VPS debe desacoplar el motor de esa API y conectar el event pipeline real.
+Hay un `paper_runtime_daemon` y `Dockerfile.paper-runtime` en la base. El daemon restaura/reconcilia un PaperBook mediante la API interna, consulta contexto y OHLCV, y mantiene el ciclo PAPER. La ingestión y la decisión todavía dependen de varios adaptadores Python/API; no debe describirse como un motor autónomo de ejecución.
+
+La ruta de quotes Pump/PumpSwap/Jupiter sigue separada de la autorización de entradas. `collector/execution_readiness.py` valida evidencia neta completa, pero no la produce. El gate requiere ambos legs simulados, fee schedule y Token-2022 verificables, ATA canónica, blockhash fresco, dual-RPC, fees reconciliadas y continuidad exacta del lote BUY→SELL. El fixture local Pump/PumpSwap ejecuta transacciones solo en un validador loopback con una wallet efímera; falta demostrar aceptación operativa en el VPS. Jupiter tiene preflight de orden unsigned y verificación dual-RPC de ALTs, pero aún no tiene clonación genérica de todos los programas/cuentas de ruta ni un BUY→SELL secuencial sobre el mismo estado local.
+
+Por tanto, el PAPER supervisor no debe recibir `execution_ready=true` a partir de quotes indicativas, simulación solo de BUY o resultados de un venue distinto. La conexión del contrato neto al StrategyInput y al supervisor PAPER permanece bloqueada hasta que existan productores por venue y pruebas de aceptación. LIVE signing/broadcast permanece deshabilitado.
 
 La rama Android M2c aporta quorum/backfill y JNI inicial, pero el feed Android no se convierte automáticamente en ingestión VPS. Se debe extraer el decoder y los contratos de eventos a Rust/shared fixtures, y verificar paridad.
 

@@ -612,8 +612,7 @@ pub fn assess_jupiter_round_trip_quote(
         && quote.simulated
         && quote.execution_ready
         && quote.buy_price_impact_pct.abs() <= 2.0
-        && quote.sell_price_impact_pct.abs() <= 2.0
-        && stressed_net_return_pct.is_some_and(|value| value > 0.0);
+        && quote.sell_price_impact_pct.abs() <= 2.0;
     if !paper_simulation_eligible {
         reasons.push("validated_paper_execution_model_unavailable");
     }
@@ -624,6 +623,15 @@ pub fn assess_jupiter_round_trip_quote(
         route_return_pct, stressed_net_return_pct, entry_eligible,
         paper_simulation_eligible, reasons,
     })
+}
+
+/// Single PAPER ledger-entry gate for executable round-trip evidence.
+/// Strategy profitability is deliberately evaluated separately by the supervisor.
+pub fn paper_fill_evidence_ready(quote: &JupiterRoundTripQuote) -> bool {
+    quote.execution_ready
+        && assess_jupiter_round_trip_quote(quote)
+            .map(|assessment| assessment.paper_simulation_eligible)
+            .unwrap_or(false)
 }
 
 /// 50 bps adverse fill reserve on each leg. The quoted route already includes
@@ -1675,13 +1683,24 @@ mod tests {
         };
         let assessment = assess_jupiter_round_trip_quote(&quote).unwrap();
         assert!(assessment.paper_simulation_eligible);
+        assert!(paper_fill_evidence_ready(&quote));
         assert!(!assessment.entry_eligible);
+
+        // Executability is not profitability. A fully simulated, fee-complete
+        // round trip can be PAPER-fill eligible while its realized route return
+        // is negative; the strategy/edge gate decides whether to open it.
+        let mut negative_round_trip = quote.clone();
+        negative_round_trip.sell_output_lamports = 90_000_000;
+        let negative_assessment = assess_jupiter_round_trip_quote(&negative_round_trip).unwrap();
+        assert!(negative_assessment.paper_simulation_eligible);
+        assert!(negative_assessment.stressed_net_return_pct.is_some_and(|value| value < 0.0));
 
         let mut indicative = quote.clone();
         indicative.quote_only = true;
         indicative.indicative_only = true;
         let assessment = assess_jupiter_round_trip_quote(&indicative).unwrap();
         assert!(!assessment.paper_simulation_eligible);
+        assert!(!paper_fill_evidence_ready(&indicative));
         assert!(!assessment.entry_eligible);
 
         let mut missing_fees = quote.clone();

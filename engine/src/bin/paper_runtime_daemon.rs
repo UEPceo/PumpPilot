@@ -8,7 +8,7 @@ use pumppilot_engine::paper_execution::{
 use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
 use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, decode_collector_strategy_input_json, CollectorAdapterError};
 use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
-use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, assess_jupiter_round_trip_quote, assess_jupiter_round_trip_quote_model, assess_pumpswap_round_trip_quote_model, jupiter_round_trip_cost_fraction, paper_exit_quote_model_eligible, paper_round_trip_cost_admits_entry, paper_round_trip_cost_is_admissible, PumpswapRoundTripQuote, MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS};
+use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, assess_jupiter_round_trip_quote, assess_jupiter_round_trip_quote_model, assess_pumpswap_round_trip_quote_model, jupiter_round_trip_cost_fraction, paper_exit_quote_model_eligible, paper_round_trip_cost_admits_entry, paper_round_trip_cost_is_admissible, paper_fill_evidence_ready, PumpswapRoundTripQuote, MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS};
 use pumppilot_engine::indicator_intelligence::{analyze as analyze_indicators, IndicatorAlignment};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -900,6 +900,18 @@ fn open_candidate_paper_position(
     if decimals > 18 || !quote.token_decimals_verified || !quote.transfer_fee_complete
         || !quote.network_fees_complete || quote.age_ms > 3_000
         || quote.buy_output_raw == 0 || quote.sell_output_lamports == 0 {
+        return Ok(None);
+    }
+    // Never turn an indicative quote-model estimate into a PAPER fill. The
+    // decision-boundary BUY and exact-quantity SELL must both have complete,
+    // fresh transaction/simulation evidence before the supervisor evaluates
+    // strategy edge or opens a ledger position. This deliberately blocks the
+    // current quote-only adapter until a venue-matched producer is wired.
+    if !paper_fill_evidence_ready(&quote) {
+        eprintln!(
+            "paper_runtime_candidate_entry_deferred mint={} reason=execution_ready_round_trip_evidence_missing",
+            &mint[..mint.len().min(10)]
+        );
         return Ok(None);
     }
     let envelope = client.strategy_input_evidence(mint, account_id)

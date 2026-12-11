@@ -1,0 +1,258 @@
+import unittest
+from datetime import datetime, timezone
+
+from collector.execution_readiness import assess_execution_readiness
+from solders.pubkey import Pubkey
+
+
+NOW = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+HASH = "a" * 64
+MINT = "So11111111111111111111111111111111111111112"
+OWNER = "11111111111111111111111111111111"
+TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+ATA_PROGRAM = Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
+def ata_for(token_program):
+    return str(Pubkey.find_program_address([bytes(Pubkey.from_string(OWNER)), bytes(Pubkey.from_string(token_program)), bytes(Pubkey.from_string(MINT))], ATA_PROGRAM)[0])
+
+
+ATA = ata_for(TOKEN_PROGRAM)
+
+
+def leg(direction):
+    buy = direction == "buy"
+    return {
+        "mint": MINT,
+        "owner": OWNER,
+        "route_bound": True,
+        "route_fingerprint_sha256": "d" * 64,
+        "transaction_sha256": HASH,
+        "observed_at": NOW,
+        "blockhash": {
+            "checked": True,
+            "provider_count": 2,
+            "provider_agreement": True,
+            "provider_block_heights": [101, 102],
+            "last_valid_block_height": 200,
+            "remaining_blocks": 98,
+            "minimum_remaining_blocks": 5,
+            "observed_at": NOW,
+        },
+        "expected_token_delta_raw": 900 if buy else -900,
+        "expected_quote_delta_lamports": -100_000_000 if buy else 105_000_000,
+        "expected_transfer_fee_raw": 0,
+        "fee_schedule": {
+            "complete": True,
+            "account_digest": "b" * 64,
+            "provider_count": 2,
+            "provider_agreement": True,
+            "provider_slots": [101, 102],
+            "token_program": "spl_token",
+            "protocol_fee_lamports": 50_000,
+            "creator_fee_lamports": 25_000,
+            "lp_fee_lamports": 20_000,
+            "block0_fee_lamports": 0,
+            "source_slot": 101,
+            "observed_slot": 102,
+            "max_slot_age": 2,
+            "observed_at": NOW,
+            "protocol_fee_bps": 50,
+            "creator_fee_bps": 25,
+            "lp_fee_bps": 20,
+            "block0_fee_bps": 0,
+        },
+        "ata": {
+            "state": "existing",
+            "account_state_verified": True,
+            "rent_lamports": 0,
+            "address": ATA,
+            "observed_at": NOW,
+            "owner": OWNER,
+            "mint": MINT,
+            "token_program": "spl_token",
+        },
+        "jito_tip_policy": {"mode": "none", "explicit": True},
+        "simulation": {
+            "status": "success",
+            "err": None,
+            "transaction_sha256": HASH,
+            "route_fingerprint_sha256": "d" * 64,
+            "rpc_total_fee_lamports": 15_000,
+            "provider_count": 2,
+            "provider_agreement": True,
+            "provider_slots": [101, 102],
+            "observed_at": NOW,
+            "simulation_slot": 101 if buy else 103,
+            "pre_state_sha256": ("1" if buy else "2") * 64,
+            "post_state_sha256": ("2" if buy else "3") * 64,
+            "pre_token_raw": 0 if buy else 900,
+            "post_token_raw": 900 if buy else 0,
+            "pre_quote_lamports": 200_000_000 if buy else 100_000_000,
+            "post_quote_lamports": 100_000_000 if buy else 205_000_000,
+            "protocol_fee_lamports": 50_000,
+            "creator_fee_lamports": 25_000,
+            "lp_fee_lamports": 20_000,
+            "block0_fee_lamports": 0,
+            "network_fee_lamports": 5_000,
+            "priority_fee_lamports": 10_000,
+            "rent_lamports": 0,
+            "jito_tip_lamports": 0,
+            "token_transfer_fee_raw": 0,
+            "fee_schedule_digest": "b" * 64,
+        },
+    }
+
+
+def evidence():
+    return {
+        "mint": MINT,
+        "owner": OWNER,
+        "buy": leg("buy"),
+        "sell": leg("sell"),
+    }
+
+
+class ExecutionReadinessTests(unittest.TestCase):
+    def assess(self, payload=None):
+        return assess_execution_readiness(payload or evidence(), now=NOW)
+
+    def test_complete_dual_simulated_round_trip_is_ready(self):
+        result = self.assess()
+        self.assertTrue(result.fee_schedule_complete)
+        self.assertTrue(result.execution_ready)
+        self.assertEqual(result.reasons, ())
+        self.assertEqual(result.buy_all_in_fees_lamports, 110_000)
+        self.assertEqual(result.sell_all_in_fees_lamports, 110_000)
+
+    def test_missing_simulation_or_fee_schedule_fails_closed(self):
+        payload = evidence()
+        payload["buy"]["simulation"] = None
+        result = self.assess(payload)
+        self.assertFalse(result.execution_ready)
+        self.assertIn("buy_simulation_missing", result.reasons)
+
+        payload = evidence()
+        payload["sell"]["fee_schedule"]["complete"] = False
+        result = self.assess(payload)
+        self.assertFalse(result.fee_schedule_complete)
+        self.assertIn("fee_schedule_incomplete", result.reasons)
+
+    def test_transaction_identity_and_exact_deltas_are_bound(self):
+        payload = evidence()
+        payload["buy"]["simulation"]["transaction_sha256"] = "c" * 64
+        self.assertIn("buy_simulation_transaction_mismatch", self.assess(payload).reasons)
+
+        payload = evidence()
+        payload["sell"]["simulation"]["post_quote_lamports"] += 1
+        self.assertIn("sell_exact_delta_mismatch", self.assess(payload).reasons)
+
+    def test_rpc_quorum_and_slot_agreement_are_required(self):
+        payload = evidence()
+        payload["buy"]["simulation"]["provider_count"] = 1
+        self.assertIn("buy_simulation_quorum_missing", self.assess(payload).reasons)
+
+        payload = evidence()
+        payload["sell"]["simulation"]["provider_slots"] = [100, 104]
+        self.assertIn("sell_simulation_slot_disagreement", self.assess(payload).reasons)
+
+    def test_ata_rent_and_jito_policy_must_reconcile(self):
+        payload = evidence()
+        payload["buy"]["ata"]["state"] = "create"
+        payload["buy"]["ata"]["rent_lamports"] = 2_039_280
+        self.assertIn("buy_ata_rent_simulation_mismatch", self.assess(payload).reasons)
+
+        payload = evidence()
+        payload["sell"]["jito_tip_policy"] = {"mode": "none", "explicit": False}
+        self.assertIn("jito_zero_tip_not_explicit", self.assess(payload).reasons)
+
+    def test_token_2022_transfer_fee_is_recomputed_from_epoch_schedule(self):
+        payload = evidence()
+        for side in ("buy", "sell"):
+            schedule = payload[side]["fee_schedule"]
+            schedule["token_program"] = "token_2022"
+            payload[side]["ata"]["token_program"] = "token_2022"
+            payload[side]["ata"]["address"] = ata_for(TOKEN_2022_PROGRAM)
+            schedule["token_fee_epoch"] = 5
+            schedule["transfer_fee_config_digest"] = "c" * 64
+            schedule["transfer_fee_basis_points"] = 1000
+            schedule["transfer_fee_max_raw"] = 1000
+        payload["buy"]["expected_transfer_fee_raw"] = 100
+        payload["buy"]["simulation"]["token_transfer_fee_raw"] = 100
+        payload["sell"]["expected_transfer_fee_raw"] = 90
+        payload["sell"]["simulation"]["token_transfer_fee_raw"] = 90
+        result = self.assess(payload)
+        self.assertTrue(result.execution_ready)
+
+    def test_token_2022_transfer_fee_math_mismatch_fails_closed(self):
+        payload = evidence()
+        for side in ("buy", "sell"):
+            schedule = payload[side]["fee_schedule"]
+            schedule["token_program"] = "token_2022"
+            payload[side]["ata"]["token_program"] = "token_2022"
+            payload[side]["ata"]["address"] = ata_for(TOKEN_2022_PROGRAM)
+            schedule["token_fee_epoch"] = 5
+            schedule["transfer_fee_config_digest"] = "c" * 64
+            schedule["transfer_fee_basis_points"] = 1000
+            schedule["transfer_fee_max_raw"] = 1000
+        payload["buy"]["expected_transfer_fee_raw"] = 99
+        payload["buy"]["simulation"]["token_transfer_fee_raw"] = 99
+        payload["sell"]["expected_transfer_fee_raw"] = 90
+        payload["sell"]["simulation"]["token_transfer_fee_raw"] = 90
+        self.assertIn(
+            "buy_token_2022_transfer_fee_calculation_mismatch",
+            self.assess(payload).reasons,
+        )
+
+    def test_classic_spl_cannot_claim_a_token_transfer_tax(self):
+        payload = evidence()
+        payload["buy"]["expected_transfer_fee_raw"] = 1
+        payload["buy"]["simulation"]["token_transfer_fee_raw"] = 1
+        self.assertIn("buy_spl_token_transfer_fee_must_be_zero", self.assess(payload).reasons)
+
+    def test_round_trip_requires_sell_to_consume_exact_buy_token_lot(self):
+        payload = evidence()
+        payload["sell"]["simulation"]["pre_token_raw"] = 901
+        payload["sell"]["simulation"]["post_token_raw"] = 0
+        payload["sell"]["expected_token_delta_raw"] = -901
+        self.assertIn(
+            "round_trip_sell_quantity_not_exact_buy_output",
+            self.assess(payload).reasons,
+        )
+
+    def test_round_trip_requires_contiguous_account_state(self):
+        payload = evidence()
+        payload["sell"]["simulation"]["pre_state_sha256"] = "9" * 64
+        self.assertIn(
+            "round_trip_account_state_discontinuity",
+            self.assess(payload).reasons,
+        )
+
+    def test_ata_must_match_expected_mint_and_owner(self):
+        payload = evidence()
+        payload["buy"]["ata"]["mint"] = "So11111111111111111111111111111111111111113"
+        self.assertIn("buy_ata_identity_mismatch", self.assess(payload).reasons)
+
+    def test_expired_or_stale_blockhash_fails_closed(self):
+        payload = evidence()
+        payload["buy"]["blockhash"]["remaining_blocks"] = 0
+        self.assertIn("buy_blockhash_expired_or_unsafe", self.assess(payload).reasons)
+
+        payload = evidence()
+        payload["sell"]["blockhash"]["provider_agreement"] = False
+        self.assertIn("sell_blockhash_rpc_quorum_missing", self.assess(payload).reasons)
+
+    def test_rpc_fee_components_must_match_simulation_total(self):
+        payload = evidence()
+        payload["buy"]["simulation"]["rpc_total_fee_lamports"] = 14_999
+        self.assertIn("buy_rpc_fee_components_mismatch", self.assess(payload).reasons)
+
+    def test_stale_evidence_never_becomes_execution_ready(self):
+        payload = evidence()
+        payload["buy"]["simulation"]["observed_at"] = datetime(
+            2026, 12, 11, 11, 59, 50, tzinfo=timezone.utc
+        )
+        self.assertIn("buy_simulation_stale", self.assess(payload).reasons)
+
+
+if __name__ == "__main__":
+    unittest.main()

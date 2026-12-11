@@ -20,16 +20,19 @@ The quote is a constant-product reserve estimate with integer rounding. It is no
 
 ## Connection to the brain and executor
 
-The authenticated internal market-context endpoint exposes the latest curve quote. The candidate queue includes the same quote evidence. The Rust paper supervisor consumes the queue and persists the nested quote with its WATCH observation, preserving it for later StrategyInput construction and audit.
+The authenticated internal market-context endpoint exposes the latest curve quote. The candidate queue includes the same quote evidence. The Rust PAPER supervisor persists the nested quote with its WATCH observation for StrategyInput construction and audit.
 
-The current connection is deliberately evidence-only. It does not authorize entries, create paper fills, or sign/broadcast transactions. The existing candidate adapter still marks `strategy_input_ready=false` and `entry_authorized=false`. The next required work is:
+A strict execution evidence validator now exists at `collector/execution_readiness.py`. It checks fresh BUY and SELL legs, fee schedule and account digests, dual-RPC slot provenance, blockhash expiry, canonical ATA derivation, exact token/quote deltas, priority/network/rent/tip reconciliation, Token-2022 transfer-fee calculations and exact BUY→SELL token-lot/state continuity. It is a validator, not a quote producer or transaction simulator.
 
-1. Decode the current Pump fee configuration and fee tiers from verified on-chain layouts.
-2. Add exact PumpSwap pool state and size-specific buy/sell quotes after graduation.
-3. Include Token-2022 transfer fee extensions, rent/ATA and network/priority costs.
-4. Simulate transactions and validate exact token/quote deltas.
-5. Build the canonical Rust StrategyInput from complete, fresh, provenance-bearing evidence.
-6. Connect only fully costed quotes to the paper executor; require a fresh exit quote and reconciled paper ledger before any entry.
-7. Validate chronologically on real data before considering a separately approved LIVE signer.
+The Rust PAPER entry boundary now calls a shared `paper_fill_evidence_ready` gate before opening a ledger position. Indicative quotes, quote-model profitability estimates, BUY-only simulation and incomplete execution evidence cannot create fills. The current collector quote adapter remains `execution_ready=false`, so new entries remain blocked until a venue-matched producer supplies both fully evidenced legs.
 
-No quote in this stage is considered an executable price or proof of profitability.
+The local-validator Pump/PumpSwap fixture can execute a sequential BUY→SELL using a disposable local payer and a journal, but acceptance on cloned live program/pool state and restart recovery still need to pass. Jupiter has unsigned-order preflight and dual-RPC ALT attestation; a generic stateful localnet route clone and exact BUY→SELL lifecycle are still missing.
+
+Remaining work, in order:
+1. Complete fee-aware transaction/evidence producers for Pump bonding curve, PumpSwap and Jupiter, including ATA/rent, Token-2022 and exact-size route state.
+2. Execute both legs on one stateful local fork; SELL must consume the exact net amount acquired by BUY. For Jupiter, clone and attest all route accounts, programs and ALTs.
+3. Reconcile simulations, finalized localnet metadata and durable journal entries, then map the validated evidence into canonical StrategyInput.
+4. Run the full PAPER lifecycle and failure-recovery acceptance. Do not allow the PAPER supervisor to create entries without `execution_ready=true`.
+5. Build the complete chronological OOS cohort, including failed/non-sellable launches, and evaluate net expectancy, PF, drawdown and confidence bounds before any strategy promotion.
+
+No quote or localnet result is a proof of Mainnet profitability. LIVE signing and broadcast remain disabled.

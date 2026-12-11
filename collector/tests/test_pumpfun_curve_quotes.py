@@ -7,7 +7,7 @@ from solders.pubkey import Pubkey
 from collector.pumpfun_curve_quotes import (
     BONDING_CURVE_DISCRIMINATOR, PUMP_PROGRAM_ID,
     CurveState, curve_authorization_failure, decode_curve_account, derive_bonding_curve,
-    quote_curve_round_trip, _record_quote_poll_result, _rpc_curve,
+    quote_curve_round_trip, quote_curve_net_round_trip, _record_quote_poll_result, _rpc_curve,
 )
 
 MINT = "So11111111111111111111111111111111111111112"
@@ -50,6 +50,29 @@ class PumpFunCurveQuoteTests(unittest.TestCase):
         self.assertGreater(float(quote["buy_impact_pct_gross"]), 0)
         self.assertIn("round_trip_gross_return_pct", quote)
         self.assertLessEqual(abs(float(quote["round_trip_gross_return_pct"])), 0.00001)
+
+
+    def test_net_quote_does_not_assume_network_fees_without_transaction_evidence(self):
+        from types import SimpleNamespace
+        state = CurveState(MINT, "Curve111", 123, 1_000_000_000_000,
+                           30_000_000_000, 800_000_000_000, 1_000_000_000,
+                           1_000_000_000_000_000, False, str(Pubkey.default()), None)
+        schedule = SimpleNamespace(
+            token_transfer_fee_complete=True, source_slot=123, observed_slot=123,
+            max_slot_age=2, block0_fee_bps=0, fee_epoch=None,
+        )
+        rates = SimpleNamespace(protocol_fee_bps=0, creator_fee_bps=0, lp_fee_bps=0)
+        quote = quote_curve_net_round_trip(
+            state, 100_000_000, (schedule, rates, {"token_transfer_fee_config": None}),
+        )
+        self.assertIsNone(quote["chain_costs"]["buy_network_fee_lamports"])
+        self.assertIsNone(quote["chain_costs"]["sell_network_fee_lamports"])
+        self.assertFalse(quote["chain_costs"]["execution_costs_complete"])
+        self.assertIsNone(quote["chain_costs"]["all_in_net_pnl_lamports"])
+        self.assertEqual(
+            quote["chain_costs"]["network_fee_assumption"],
+            "unobserved_requires_exact_transaction_fee",
+        )
 
     def test_rejects_graduated_and_non_sol_curve(self):
         state = CurveState(MINT, "Curve111", 123, 1_000_000, 30_000, 800_000,
