@@ -264,9 +264,11 @@ class LocalP0FixtureTests(unittest.TestCase):
         observation_id = "obs-" + "a" * 32
         now_ms = int(time.time() * 1000)
         envelope = json.dumps({
-            "contract_id": "pumppilot.strategy-input.v1",
+            "schema_version": 1,
             "mint": mint,
-            "components": {},
+            "generated_at_ms": now_ms,
+            "parts": {},
+            "provenance": [],
         }, separators=(",", ":"))
         digest = hashlib.sha256(envelope.encode()).hexdigest()
         route_fingerprint = hashlib.sha256(
