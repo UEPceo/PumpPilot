@@ -2185,7 +2185,7 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                 or not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key) <= 160
                 or not isinstance(digest, str) or len(digest) != 64
                 or any(ch not in "0123456789abcdef" for ch in digest)
-                or not isinstance(envelope_text, str) or not 2 <= len(envelope_text.encode("utf-8")) <= 48000
+                or not isinstance(envelope_text, str) or not 2 <= len(envelope_text.encode("utf-8")) <= 28000
                 or venue != "pumpswap"
                 or not isinstance(pool_address, str) or not 32 <= len(pool_address) <= 44
                 or any(ch not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" for ch in pool_address)
