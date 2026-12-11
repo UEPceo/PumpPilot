@@ -21,6 +21,7 @@ from collector.live_rpc import (
     reconcile_finalized_swap,
     resolve_mainnet_rpc_endpoints,
     simulate_signed_on_two_rpcs,
+    simulate_unsigned_on_two_rpcs,
     verify_signed_transaction_pair,
 )
 
@@ -112,6 +113,30 @@ class LiveSignedTransactionTests(unittest.TestCase):
             verify_signed_transaction_pair(
                 base64.b64encode(bytes(other)).decode("ascii"), _signed, wallet
             )
+
+
+class LiveUnsignedSimulationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unsigned_transaction_is_dual_simulated_without_signature_verification(self):
+        unsigned, _signed, _wallet = LiveSignedTransactionTests()._signed_pair()
+        session = _FakeRpcSession(signature="unused")
+        result = await simulate_unsigned_on_two_rpcs(session, RPC_A, RPC_B, unsigned)
+        self.assertTrue(result["passed"])
+        self.assertFalse(result["signature_verified"])
+        self.assertFalse(result["execution_ready"])
+        self.assertEqual(result["slot_delta"], 0)
+        self.assertEqual(len(result["message_sha256"]), 64)
+
+    async def test_unsigned_simulation_rejects_already_signed_transaction(self):
+        _unsigned, signed, _wallet = LiveSignedTransactionTests()._signed_pair()
+        session = _FakeRpcSession(signature="unused")
+        with self.assertRaisesRegex(LiveExecutionError, "unsigned_transaction_invalid_or_signed"):
+            await simulate_unsigned_on_two_rpcs(session, RPC_A, RPC_B, signed)
+
+    async def test_unsigned_simulation_rejects_provider_slot_disagreement(self):
+        unsigned, _signed, _wallet = LiveSignedTransactionTests()._signed_pair()
+        session = _FakeRpcSession(signature="unused", slot_a=100, slot_b=103)
+        with self.assertRaisesRegex(LiveExecutionError, "unsigned_simulation_slot_disagreement"):
+            await simulate_unsigned_on_two_rpcs(session, RPC_A, RPC_B, unsigned)
 
 
 class LiveReconciliationTests(unittest.TestCase):
@@ -225,10 +250,13 @@ class _FakeRpcResponse:
 class _FakeRpcSession:
     """Deterministic Mainnet RPC pair. Genesis is mainnet; signatures finalize once sent."""
 
-    def __init__(self, *, signature, fail_send=False, genesis=MAINNET_GENESIS_HASH):
+    def __init__(self, *, signature, fail_send=False, genesis=MAINNET_GENESIS_HASH,
+                 slot_a=100, slot_b=100):
         self.signature = signature
         self.fail_send = fail_send
         self.genesis = genesis
+        self.slot_a = slot_a
+        self.slot_b = slot_b
         self.sent = False
 
     def post(self, url, json=None, headers=None):
@@ -237,7 +265,8 @@ class _FakeRpcSession:
         if method == "getGenesisHash":
             result = self.genesis
         elif method == "simulateTransaction":
-            result = {"context": {"slot": 100},
+            slot = self.slot_a if url.endswith("a.example") else self.slot_b
+            result = {"context": {"slot": slot},
                       "value": {"err": None, "unitsConsumed": 1000}}
         elif method == "isBlockhashValid":
             result = {"value": True}
