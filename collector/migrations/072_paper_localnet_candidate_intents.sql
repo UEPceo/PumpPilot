@@ -17,6 +17,9 @@ CREATE TABLE IF NOT EXISTS paper_localnet_candidate_intents (
   route_slot BIGINT NOT NULL CHECK (route_slot > 0),
   route_observed_at_ms BIGINT NOT NULL CHECK (route_observed_at_ms > 0),
   quote_input_raw BIGINT NOT NULL CHECK (quote_input_raw > 0),
+  buy_token_amount_raw BIGINT NOT NULL CHECK (buy_token_amount_raw > 0),
+  minimum_buy_token_raw BIGINT NOT NULL CHECK (minimum_buy_token_raw > 0),
+  minimum_sell_quote_raw BIGINT NOT NULL CHECK (minimum_sell_quote_raw > 0),
   quote_age_ms INTEGER NOT NULL CHECK (quote_age_ms BETWEEN 0 AND 120000),
   route_fingerprint_sha256 CHAR(64) NOT NULL
     CHECK (route_fingerprint_sha256 ~ '^[0-9a-f]{64}$'),
