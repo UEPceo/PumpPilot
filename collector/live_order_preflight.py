@@ -498,6 +498,7 @@ def derive_jupiter_user_token_accounts(*, taker: str, mint: str, token_program: 
 
 def validate_jupiter_route_pool_owner_evidence(
     *, route_pools: list[str], instruction_account_evidence: list[dict],
+    inner_instruction_evidence: list[dict],
     allowed_amm_program_ids: list[str], account_snapshots: dict,
 ) -> list[dict]:
     """Bind every Jupiter routePlan AMM pool to a referenced, non-executable account
@@ -507,6 +508,14 @@ def validate_jupiter_route_pool_owner_evidence(
         raise LiveOrderPreflightError("jupiter_route_pool_evidence_missing")
     if not isinstance(instruction_account_evidence, list):
         raise LiveOrderPreflightError("jupiter_instruction_account_evidence_missing")
+    if not isinstance(inner_instruction_evidence, list) or not inner_instruction_evidence:
+        raise LiveOrderPreflightError("jupiter_amm_cpi_instruction_evidence_missing")
+    for instruction in inner_instruction_evidence:
+        if (not isinstance(instruction, dict)
+                or not isinstance(instruction.get("program_id"), str)
+                or not isinstance(instruction.get("account_addresses"), list)
+                or any(not isinstance(address, str) for address in instruction["account_addresses"])):
+            raise LiveOrderPreflightError("jupiter_amm_cpi_instruction_evidence_invalid")
     instruction_accounts = {
         address
         for instruction in instruction_account_evidence
@@ -564,9 +573,18 @@ def validate_jupiter_route_pool_owner_evidence(
                 or pre.get("owner") not in allowed_owners
                 or pre.get("owner") != post.get("owner")):
             raise LiveOrderPreflightError("jupiter_route_pool_owner_not_allowlisted_or_stable")
+        cpi_matches = [
+            instruction for instruction in inner_instruction_evidence
+            if instruction["program_id"] == pre["owner"]
+            and pool in instruction["account_addresses"]
+        ]
+        if not cpi_matches:
+            raise LiveOrderPreflightError("jupiter_route_pool_not_bound_to_owner_cpi")
         evidence.append({
             "pool": pool, "owner_program": pre["owner"],
             "owner_is_allowlisted_amm_program": True,
+            "owner_program_cpi_references_pool": True,
+            "matching_cpi_instruction_count": len(cpi_matches),
             "pool_is_non_executable": True,
             "pre_post_owner_stable": True,
             "snapshot_provider_state_agreement": True,
@@ -622,6 +640,7 @@ async def run_live_order_preflight(
     simulation = await simulate_unsigned_on_two_rpcs(
         session, rpc_a, rpc_b, buy["transaction"],
         account_addresses=account_addresses,
+        transaction_account_keys=route_account_keys,
     )
     simulation = {
         "passed": simulation["passed"],
@@ -638,6 +657,7 @@ async def run_live_order_preflight(
     pool_owner_evidence = validate_jupiter_route_pool_owner_evidence(
         route_pools=route_pools,
         instruction_account_evidence=instruction_account_evidence,
+        inner_instruction_evidence=simulation.get("inner_instruction_evidence"),
         allowed_amm_program_ids=buy.get("allowed_amm_program_ids", []),
         account_snapshots=simulation.get("account_snapshots"),
     )
@@ -645,7 +665,7 @@ async def run_live_order_preflight(
         Decimal(sell["out_amount"]) / Decimal(amount_lamports) - Decimal(1)
     ) * Decimal(100)
     missing = [
-        "full_route_account_owner_and_instruction_semantic_allowlist",
+        "amm_instruction_data_and_account_role_semantic_decoder",
         "same_bank_pre_post_account_deltas",
         "stateful_buy_sell_round_trip_state_digest",
         "complete_stressed_round_trip_cost_model",
@@ -674,6 +694,7 @@ async def run_live_order_preflight(
             "transaction_account_keys": route_account_keys,
             "route_pool_owner_evidence": pool_owner_evidence,
             "instruction_account_evidence": instruction_account_evidence,
+            "amm_cpi_instruction_evidence": simulation.get("inner_instruction_evidence"),
             "account_identity_sha256": buy["transaction_integrity"].get("account_identity_sha256"),
             "all_transaction_accounts_snapshotted": True,
             "snapshot_state_digest_sha256": (
