@@ -750,7 +750,9 @@ async def _run(args) -> dict:
             # after startup so a superseding WATCH/Reject or expired gate blocks BUY.
             if intent is not None:
                 intent = await _require_fresh_localnet_intent(
-                    pool, intent_id, account_id, mint, args.expected_pool, args.route_fingerprint,
+                    pool, intent_id, account_id, mint, args.venue,
+                    args.expected_pool if args.venue == "pumpswap" else args.expected_curve,
+                    args.route_fingerprint,
                 )
             else:
                 await _require_recent_paper_entry(pool, account_id, mint, expected_decision_id)
