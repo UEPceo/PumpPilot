@@ -118,7 +118,10 @@ def _check_ata(ata: Any, now: datetime, max_age_ms: int) -> int:
         raise ExecutionEvidenceError("ata_owner_missing")
     if not isinstance(ata.get("mint"), str) or not ata["mint"]:
         raise ExecutionEvidenceError("ata_mint_missing")
-    if not isinstance(ata.get("address"), str) or not ata["address"]:\n        raise ExecutionEvidenceError("ata_address_missing")\n    return rent\n
+    if not isinstance(ata.get("address"), str) or not ata["address"]:
+        raise ExecutionEvidenceError("ata_address_missing")
+    return rent
+
 
 def _check_tip_policy(policy: Any, simulated_tip: int) -> None:
     if not isinstance(policy, dict):
