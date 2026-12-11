@@ -21,7 +21,7 @@ haya cohorte cerrada, `expected_gross_edge_fraction` sigue en `None`,
 fail-closed. Si el edge no aparece en los datos, se alarga la calibración; no
 se fabrica un número para abrir la puerta.
 
-## 1. Estado actual verificado (11 dic 2026, `main @ b4f09450`)
+## 1. Estado actual verificado (11 dic 2026, `main @ 6b29c68`)
 
 Todo lo de esta sección está fusionado en `main` con CI 14/14 en verde, salvo
 que se indique lo contrario. La implementación está completa en el repo; nada
@@ -258,9 +258,10 @@ ejecutan como root en `/opt/PumpPilot`; `docker compose` solo funciona con
 
 **Estado: PENDIENTE.** La ejecución con datos frescos de VPS y la aceptación
 localnet en el entorno objetivo siguen bloqueadas hasta completar A. El
-trabajo de código y pruebas unitarias puede avanzar en paralelo sin tocar la
-VPS. C9 ya está fusionado; falta aplicar la migración 072 y ejecutar la
-aceptación controlada después de la limpieza/reconciliación.
+trabajo de código y pruebas puede avanzar en paralelo sin tocar la VPS. C9
+(#418/#419) y C13 (#425) están fusionados en repo; faltan aplicar las
+migraciones 072 y 073 y ejecutar la aceptación controlada después de la
+limpieza/reconciliación.
 
 ### Paso B1 — Walk-forward sobre shadow rows frescos
 
@@ -278,10 +279,14 @@ aceptación controlada después de la limpieza/reconciliación.
 
 - C9 está fusionado: PR #418 (merge `92738102`) añade migración 072, API
   HMAC, productor Rust de intenciones, claim `SKIP LOCKED` y runner ligado a
-  observación/StrategyInput/pool/notional. PR #419 (merge `6f746c48`) añade
-  ledger nuevo por intención con `--fresh` y volumen persistente. CI de #419
-  terminó 7/7 en verde. Falta aplicar la migración en VPS y ejecutar la
-  aceptación controlada; no iniciarla durante limpieza o reconciliación.
+  observación/StrategyInput/ruta/notional. PR #419 (merge `6f746c48`) añade
+  ledger nuevo por intención con `--fresh` y volumen persistente.
+- C13 está fusionado: PR #425 (merge `6b29c68`, CI 7/7) añade migración 073,
+  contrato venue-typed Pump/PumpSwap, productor Rust Pump, worker/runner
+  tipados y manifiesto Pump con verificación dual-RPC de mint, curve, WSOL,
+  global, fee config, event authority y vault ATAs. SPL clásico únicamente.
+- Falta aplicar migraciones 072/073 en VPS y ejecutar la aceptación controlada;
+  no iniciarla durante limpieza o reconciliación. El worker sigue desactivado.
 - `deployment/run_p0_localnet_acceptance.sh`: 2 fills, 1 posición cerrada,
   1 outcome, 1 score. No correrla contra la VPS mientras sigue la
   caducidad.
@@ -312,7 +317,7 @@ pasar todos los jobs requeridos antes de fusionar.
 | C10 | Validador venue-neutral de evidencia ejecutable (`collector/execution_readiness.py`) | HECHO EN REPO — #420 merge `a142a42f`; unit tests. Valida evidencia aportada, no construye ni simula transacciones; todavía no está conectado a productores. |
 | C11 | Eliminar costes de red inventados en Pump curve/PumpSwap | HECHO EN REPO — #422 merge `b4f09450`, CI 7/7 verde. Comisión base de red queda desconocida hasta evidencia de transacción; PnL all-in se retiene si faltan costes. No acredita ejecución. |
 | C12 | Conectar productores Pump curve, PumpSwap y Jupiter al validador | PENDIENTE — Pump/PumpSwap tienen builders/estimadores pero aún no productor de evidencia BUY→SELL con simulación dual-RPC, hashes, ATA/rent y deltas exactos. Jupiter preflight simula BUY en dos RPC y obtiene quote SELL, pero no simula SELL sobre estado post-BUY ni crea digest de continuidad. |
-| C13 | Extender aceptación localnet PAPER a Pump bonding curve | PENDIENTE — el runner `execute_local_pump_round_trip()` ya admite `venue='pump'`, pero la cola C9, productor Rust/API y runner de aceptación están ligados a `route_venue='pumpswap'`; la primera versión solo admite PumpSwap SPL clásico. Añadir ruta Pump curve sin mezclar venue/fingerprint ni tratar localnet como Mainnet readiness. |
+| C13 | Extender aceptación localnet PAPER a Pump bonding curve | HECHO EN REPO — PR #425 merge `6b29c68`, CI 7/7. Migración 073, contrato API Pump/PumpSwap discriminado, productor Rust, worker/runner tipados y manifiesto dual-RPC para PDA/owners/slots y cuentas global/fee/vault. SPL clásico únicamente. Pendiente aplicar 072/073 y aceptación localnet en VPS tras Fase A; worker desactivado por defecto. Localnet no es Mainnet readiness. |
 
 ### C12 — Plan técnico inmediato para cerrar evidencia de ejecución
 
@@ -336,22 +341,24 @@ pasar todos los jobs requeridos antes de fusionar.
 
 ### C13 — Ampliar el circuito localnet a Pump curve
 
-El runner local `execute_local_pump_round_trip()` ya implementa compra y venta
-exacta para `venue='pump'`, pero el circuito de intención C9 fuerza
-PumpSwap en el productor Rust, API, worker/runner y validación de ruta. La
-ampliación debe:
+**HECHO EN REPO — PR #425 (merge `6b29c68`, CI 7/7).** La intención C9 ya
+transporta `route_venue` y dirección tipada: `pool_address` para PumpSwap,
+`bonding_curve_address` para Pump. El productor Rust puede crear intención
+Pump con StrategyInput y net quote coherentes; API valida la evidencia
+observada, frescura, quorum, fee schedule, cantidades brutas/netas e
+idempotencia. Worker y runner transportan/validan la misma ruta y fingerprint.
 
-1. Hacer que la intención lleve venue explícito y fingerprint específico de
-   Pump curve o PumpSwap, sin valores por defecto ambiguos.
-2. Validar PDA de bonding curve, vault, global/fee config y token program
-   contra dos RPC antes de clonar cuentas.
-3. Mantener el runner aislado por intención y ejecutar BUY→SELL en el mismo
-   ledger localnet; el SELL consume el delta raw exacto del BUY.
-4. Importar fills solo tras journal finalizado, fees/rent y balances
-   reconciliados. Token-2022 seguirá bloqueado hasta que sus transfer fees
-   estén implementadas de extremo a extremo.
-5. Etiquetar el resultado como `paper_simulation_ready`/localnet, nunca como
-   `execution_ready` Mainnet.
+El manifiesto Pump verifica en dos RPC HTTPS independientes los owners y
+datos de mint, bonding curve, WSOL, global, fee config, event authority y
+vault ATAs; exige slots alineados y curva no graduada. La simulación se hace
+en ledger exclusivo por intención, BUY→SELL, loopback únicamente. SPL clásico
+es el único token program admitido; Token-2022 continúa bloqueado. La evidencia
+de cadena deja `chain_costs.complete=false` y `execution_ready=false`.
+
+**Pendiente operativo:** migraciones 072/073 y aceptación controlada en VPS,
+tras completar Fase A y con autorización explícita. El worker sigue
+desactivado por defecto. La aceptación localnet no acredita Mainnet
+execution readiness ni autoriza signing/broadcast.
 
 ## 5. Fase D — Modo calibración PAPER y cohorte
 
