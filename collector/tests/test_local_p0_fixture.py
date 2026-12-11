@@ -279,6 +279,8 @@ class LocalP0FixtureTests(unittest.TestCase):
                 "slot": 123,
                 "quote_input_raw": "100000000",
                 "quote": {
+                    "quote_input_raw": 100000000,
+                    "costs_complete": True,
                     "buy_base_gross_raw": 200000000,
                     "buy_transfer_fee_raw": 0,
                     "base_received_raw": 200000000,
