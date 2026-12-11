@@ -655,23 +655,32 @@ async def _run(args) -> dict:
                 raise RuntimeError("--intent-id_must_be_a_UUID") from None
             if args.decision_id or args.manifest or not args.auto_manifest:
                 raise RuntimeError("intent_execution_requires_auto_manifest_and_no_decision_id_or_manual_manifest")
-            if args.venue != "pumpswap":
-                raise RuntimeError("pump_curve_intents_not_yet_supported_by_candidate_queue")
-            if not args.mint or not args.expected_pool or not args.route_fingerprint:
-                raise RuntimeError("intent_execution_requires_mint_expected_pool_and_route_fingerprint")
+            expected_route_address = args.expected_pool if args.venue == "pumpswap" else args.expected_curve
+            if not args.mint or not expected_route_address or not args.route_fingerprint:
+                raise RuntimeError("intent_execution_requires_mint_typed_route_address_and_fingerprint")
             intent = await _require_fresh_localnet_intent(
-                pool, intent_id, account_id, args.mint, args.expected_pool, args.route_fingerprint,
+                pool, intent_id, account_id, args.mint, args.venue,
+                expected_route_address, args.route_fingerprint,
             )
-            manifest_path, selected_pool = await _auto_pumpswap_manifest(
-                pool, args.mint, expected_pool=intent["pool_address"],
-                expected_route_slot=int(intent["route_slot"]),
-            )
+            if args.venue == "pump":
+                manifest_path, selected_route = await _auto_pump_manifest(
+                    args.mint, expected_curve=intent["bonding_curve_address"],
+                    expected_route_slot=int(intent["route_slot"]),
+                )
+                selected_address = selected_route["bonding_curve"]
+            else:
+                manifest_path, selected_route = await _auto_pumpswap_manifest(
+                    pool, args.mint, expected_pool=intent["pool_address"],
+                    expected_route_slot=int(intent["route_slot"]),
+                )
+                selected_address = selected_route["pool"]
             temporary_manifest = True
-            if selected_pool["pool"] != intent["pool_address"]:
-                raise RuntimeError("localnet_manifest_pool_does_not_match_intent")
+            if selected_address != expected_route_address:
+                raise RuntimeError("localnet_manifest_route_does_not_match_intent")
             print(json.dumps({
                 "event": "p0_localnet_intent_validated",
-                "intent_id": str(intent_id), "pool": selected_pool["pool"],
+                "intent_id": str(intent_id), "venue": args.venue,
+                "route_address": selected_address,
                 "route_fingerprint_sha256": intent["route_fingerprint_sha256"].strip(),
             }, sort_keys=True))
         elif args.manifest:
@@ -706,7 +715,9 @@ async def _run(args) -> dict:
         # fixture runs retain the legacy explicit PAPER-decision requirement.
         if intent is not None:
             intent = await _require_fresh_localnet_intent(
-                pool, intent_id, account_id, mint, args.expected_pool, args.route_fingerprint,
+                pool, intent_id, account_id, mint, args.venue,
+                args.expected_pool if args.venue == "pumpswap" else args.expected_curve,
+                args.route_fingerprint,
             )
         else:
             expected_decision_id = None
@@ -794,7 +805,9 @@ async def _run(args) -> dict:
                 "broadcast_target": "127.0.0.1",
                 **({
                     "intent_id": str(intent_id),
+                    "venue": intent["route_venue"],
                     "pool_address": intent["pool_address"],
+                    "bonding_curve_address": intent["bonding_curve_address"],
                     "route_fingerprint_sha256": intent["route_fingerprint_sha256"].strip(),
                 } if intent is not None else {}),
             }
@@ -826,6 +839,8 @@ def main() -> None:
                         help="Execute only this fresh, claimed localnet candidate intent")
     parser.add_argument("--expected-pool", default=None,
                         help="Require the exact PumpSwap pool bound by the localnet intent")
+    parser.add_argument("--expected-curve", default=None,
+                        help="Require the exact Pump bonding-curve PDA bound by the localnet intent")
     parser.add_argument("--route-fingerprint", default=None,
                         help="Require the exact route fingerprint bound by the localnet intent")
     parser.add_argument("--check-only", action="store_true",
