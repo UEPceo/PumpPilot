@@ -21,7 +21,7 @@ haya cohorte cerrada, `expected_gross_edge_fraction` sigue en `None`,
 fail-closed. Si el edge no aparece en los datos, se alarga la calibración; no
 se fabrica un número para abrir la puerta.
 
-## 1. Estado actual verificado (11 dic 2026, `main @ 6b29c68`)
+## 1. Estado actual verificado (11 dic 2026, `main @ 923edb0`)
 
 Los resultados de CI se registran por PR en cada frente: el baseline LIVE
 anterior pasó sus suites indicadas y C13 (#425) pasó 7/7. Los merges no
@@ -317,7 +317,7 @@ pasar todos los jobs requeridos antes de fusionar.
 | C9 | Desacoplar intención localnet de fill/decisión PAPER | HECHO EN REPO — #418 merge `92738102`; #419 merge `6f746c48`; migración 072 y ledger `--fresh` por intención; CI #419 7/7 verde. Pendiente aplicar migración y aceptación localnet en VPS tras Fase A; worker desactivado por defecto; Token-2022 bloqueado. |
 | C10 | Validador venue-neutral de evidencia ejecutable (`collector/execution_readiness.py`) | HECHO EN REPO — #420 merge `a142a42f`; unit tests. Valida evidencia aportada, no construye ni simula transacciones; todavía no está conectado a productores. |
 | C11 | Eliminar costes de red inventados en Pump curve/PumpSwap | HECHO EN REPO — #422 merge `b4f09450`, CI 7/7 verde. Comisión base de red queda desconocida hasta evidencia de transacción; PnL all-in se retiene si faltan costes. No acredita ejecución. |
-| C12 | Conectar productores Pump curve, PumpSwap y Jupiter al validador | PENDIENTE — Pump/PumpSwap tienen builders/estimadores pero aún no productor de evidencia BUY→SELL con simulación dual-RPC, hashes, ATA/rent y deltas exactos. Jupiter preflight simula BUY en dos RPC y obtiene quote SELL, pero no simula SELL sobre estado post-BUY ni crea digest de continuidad. |
+| C12 | Conectar productores Pump curve, PumpSwap y Jupiter al validador | PENDIENTE — Pump/PumpSwap tienen builders/estimadores pero aún no productor de evidencia BUY→SELL con simulación dual-RPC, hashes, ATA/rent y deltas exactos. Jupiter preflight verifica mint/WSOL y ATAs del taker, extrae y hashea las cuentas/instrucciones del mensaje unsigned, y simula incluyendo snapshots de todas las cuentas de la ruta en dos RPC. Sigue sin validar semánticamente owners/pools/vaults ni simular SELL sobre estado post-BUY. |
 | C13 | Extender aceptación localnet PAPER a Pump bonding curve | HECHO EN REPO — PR #425 merge `6b29c68`, CI 7/7. Migración 073, contrato API Pump/PumpSwap discriminado, productor Rust, worker/runner tipados y manifiesto dual-RPC para PDA/owners/slots y cuentas global/fee/vault. SPL clásico únicamente. Pendiente aplicar 072/073 y aceptación localnet en VPS tras Fase A; worker desactivado por defecto. Localnet no es Mainnet readiness. |
 
 ### C12 — Plan técnico inmediato para cerrar evidencia de ejecución
@@ -351,12 +351,19 @@ owner/decimals/estado de mint y WSOL en dos RPC, deriva las ATAs canónicas del
 taker para WSOL y el mint destino, y solicita snapshots de wallet/ATAs/mints
 durante la simulación unsigned. Token-2022 conserva el gate de transfer fee.
 
-**C12 sigue abierto.** Faltan la allowlist semántica de cuentas/instrucciones
-Jupiter y de las rutas AMM, fees completos (network/priority/ATA/rent/Jito),
-prueba same-bank de pre/post balances, simulación SELL sobre estado post-BUY,
-digest continuo BUY→SELL y reconciliación final. Los snapshots actuales no
-prueban un round-trip stateful y ningún productor llama todavía a
-`assess_execution_readiness()`.
+**Progreso C12.4 — PR #433 fusionada (`923edb0`, CI 7/7).** El guard Jupiter
+expone las claves estáticas y resueltas de Address Lookup Tables y las cuentas
+por instrucción, genera `account_identity_sha256` y el preflight incluye todas
+las cuentas del mensaje en los snapshots dual-RPC. Se enlaza la identidad de
+cuentas con el digest del estado observado. Esto prueba qué cuentas referencia
+el mensaje, no que cada pool/vault sea semánticamente correcto.
+
+**C12 sigue abierto.** Faltan la allowlist semántica de programas/cuentas,
+fees completos (network/priority/ATA/rent/Jito), prueba same-bank de pre/post
+balances, simulación SELL sobre estado post-BUY, digest continuo BUY→SELL y
+reconciliación final. Los snapshots actuales no prueban un round-trip stateful
+y ningún productor llama todavía a `assess_execution_readiness()`. No se
+permite `execution_ready` por evidencia parcial.
 
 
 
