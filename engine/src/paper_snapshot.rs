@@ -625,6 +625,15 @@ pub fn assess_jupiter_round_trip_quote(
     })
 }
 
+/// Single PAPER ledger-entry gate for executable round-trip evidence.
+/// Strategy profitability is deliberately evaluated separately by the supervisor.
+pub fn paper_fill_evidence_ready(quote: &JupiterRoundTripQuote) -> bool {
+    quote.execution_ready
+        && assess_jupiter_round_trip_quote(quote)
+            .map(|assessment| assessment.paper_simulation_eligible)
+            .unwrap_or(false)
+}
+
 /// 50 bps adverse fill reserve on each leg. The quoted route already includes
 /// its own price impact, so this reserve is not a second impact charge.
 pub const PAPER_QUOTE_SLIPPAGE_RESERVE_BPS_PER_LEG: u16 = 50;
@@ -1674,6 +1683,7 @@ mod tests {
         };
         let assessment = assess_jupiter_round_trip_quote(&quote).unwrap();
         assert!(assessment.paper_simulation_eligible);
+        assert!(paper_fill_evidence_ready(&quote));
         assert!(!assessment.entry_eligible);
 
         // Executability is not profitability. A fully simulated, fee-complete
@@ -1690,6 +1700,7 @@ mod tests {
         indicative.indicative_only = true;
         let assessment = assess_jupiter_round_trip_quote(&indicative).unwrap();
         assert!(!assessment.paper_simulation_eligible);
+        assert!(!paper_fill_evidence_ready(&indicative));
         assert!(!assessment.entry_eligible);
 
         let mut missing_fees = quote.clone();
