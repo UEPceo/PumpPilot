@@ -118,6 +118,7 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
             "network_fees": {}, "missing_network_fees": [],
             "observed_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc),
             "route_pools": [route_account],
+            "allowed_amm_program_ids": [str(MEMO_PROGRAM)],
             "transaction_integrity": {
                 "valid": True, "all_account_keys": [taker, route_account],
                 "invoked_program_ids": [str(MEMO_PROGRAM)],
@@ -183,7 +184,7 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
             result["account_identity_evidence"]["route_pool_owner_evidence"],
             [{
                 "pool": route_account, "owner_program": str(MEMO_PROGRAM),
-                "owner_is_invoked_program": True, "pool_is_non_executable": True,
+                "owner_is_allowlisted_amm_program": True, "pool_is_non_executable": True,
                 "pre_post_owner_stable": True,
             }],
         )
@@ -206,7 +207,7 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
         evidence = validate_jupiter_route_pool_owner_evidence(
             route_pools=[self.pool],
             instruction_account_evidence=self.instructions,
-            invoked_program_ids=[self.program],
+            allowed_amm_program_ids=[self.program],
             account_snapshots={"accounts": self.accounts},
         )
         self.assertEqual(evidence[0]["pool"], self.pool)
@@ -220,7 +221,7 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
             validate_jupiter_route_pool_owner_evidence(
                 route_pools=[self.pool],
                 instruction_account_evidence=[{"program_id": self.program, "account_addresses": []}],
-                invoked_program_ids=[self.program],
+                allowed_amm_program_ids=[self.program],
                 account_snapshots={"accounts": self.accounts},
             )
 
@@ -235,7 +236,7 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
         ):
             validate_jupiter_route_pool_owner_evidence(
                 route_pools=[self.pool], instruction_account_evidence=self.instructions,
-                invoked_program_ids=[self.program], account_snapshots={"accounts": bad},
+                allowed_amm_program_ids=[self.program], account_snapshots={"accounts": bad},
             )
         executable = [{
             "address": self.pool,
@@ -247,7 +248,7 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
         ):
             validate_jupiter_route_pool_owner_evidence(
                 route_pools=[self.pool], instruction_account_evidence=self.instructions,
-                invoked_program_ids=[self.program], account_snapshots={"accounts": executable},
+                allowed_amm_program_ids=[self.program], account_snapshots={"accounts": executable},
             )
 
 
@@ -255,6 +256,7 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
     def setUp(self):
         self.allowlist = patch.dict(os.environ, {
             "PUMPPILOT_LIVE_ALLOWED_PROGRAM_IDS": str(MEMO_PROGRAM),
+            "PUMPPILOT_LIVE_ALLOWED_AMM_PROGRAM_IDS": str(MEMO_PROGRAM),
         })
         self.allowlist.start()
         self.addCleanup(self.allowlist.stop)
