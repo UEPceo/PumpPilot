@@ -24,11 +24,11 @@ WSOL_MINT = "So11111111111111111111111111111111111111112"
 class LocalValidatorError(ValueError):
     pass
 
-def _simulation_fee_lamports(simulation_value: dict[str, Any]) -> int:
-    """Read the Solana simulateTransaction fee from its documented value field."""
-    fee = simulation_value.get("fee") if isinstance(simulation_value, dict) else None
+def _message_fee_lamports(fee_result: dict[str, Any]) -> int:
+    """Read getFeeForMessage's result.value, failing closed on null or malformed data."""
+    fee = fee_result.get("value") if isinstance(fee_result, dict) else None
     if isinstance(fee, bool) or not isinstance(fee, int) or fee < 0:
-        raise LocalValidatorError("local_validator_simulation_fee_missing")
+        raise LocalValidatorError("local_validator_message_fee_missing")
     return fee
 
 
@@ -506,9 +506,7 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
                 base64.b64encode(bytes(signed.message)).decode("ascii"),
                 {"commitment": "confirmed"},
             ])
-            simulation_fee = fee_for_message.get("value") if isinstance(fee_for_message, dict) else None
-            if isinstance(simulation_fee, bool) or not isinstance(simulation_fee, int) or simulation_fee < 0:
-                raise LocalValidatorError("local_validator_message_fee_missing")
+            simulation_fee = _message_fee_lamports(fee_for_message)
             if quote_mode == "token":
                 simulation_deltas = validate_simulated_token_deltas(
                     before=before, simulated=simulated_state,
