@@ -1348,6 +1348,49 @@ fn process_candidate_preselection(
                         decision.action,
                         pumppilot_engine::strategy::EntryAction::EnterPaper
                             | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
+                    ) {
+                        // Only strategy-approved candidates pay for a fresh exact-notional
+                        // Jupiter pair. This keeps quote traffic bounded and preserves the
+                        // three-second freshness budget for candidates that may enter.
+                        quote_assessment_json = match client.paper_round_trip_quote(
+                            mint, quote_size_lamports, 3,
+                        ) {
+                            Ok(quote) => {
+                                let strict = assess_jupiter_round_trip_quote(&quote).ok();
+                                match assess_jupiter_round_trip_quote_model(
+                                    &quote,
+                                    build.input.execution.expected_gross_edge_fraction,
+                                    build.input.execution.minimum_net_edge_fraction,
+                                    build.input.calibration_mode_allowed,
+                                ) {
+                                    Ok(model) => {
+                                        quote_paper_model_eligible = model.paper_model_eligible;
+                                        let reasons = model.reasons.iter()
+                                            .map(|reason| format!("\"{}\"", reason))
+                                            .collect::<Vec<_>>().join(",");
+                                        let stressed = model.stressed_net_return_pct
+                                            .map(|value| value.to_string())
+                                            .unwrap_or_else(|| "null".into());
+                                        let cost = model.round_trip_cost_fraction
+                                            .map(|value| value.to_string())
+                                            .unwrap_or_else(|| "null".into());
+                                        format!(
+                                            "{{\"status\":\"assessed\",\"quote_id\":{},\"age_ms\":{},\"route_return_pct\":{},\"round_trip_cost_fraction\":{},\"model_stressed_net_return_pct\":{},\"strict_transaction_simulation_eligible\":{},\"quote_model_eligible\":{},\"slippage_reserve_bps_per_leg\":{},\"model_only\":true,\"live_execution_authorized\":false,\"reasons\":[{}]}}",
+                                            quote.quote_id, quote.age_ms, model.route_return_pct, cost, stressed,
+                                            strict.map(|value| value.paper_simulation_eligible).unwrap_or(false),
+                                            model.paper_model_eligible, model.slippage_reserve_bps_per_leg, reasons
+                                        )
+                                    }
+                                    Err(_) => "{\"status\":\"invalid_quote_contract\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".into(),
+                                }
+                            }
+                            Err(_) => "{\"status\":\"quote_unavailable\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".into(),
+                        };
+                    }
+                    if matches!(
+                        decision.action,
+                        pumppilot_engine::strategy::EntryAction::EnterPaper
+                            | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
                     ) && !quote_paper_model_eligible {
                         decision.action = pumppilot_engine::strategy::EntryAction::Watch;
                         decision.estimated_position_sol = 0.0;
@@ -1440,7 +1483,7 @@ fn process_candidate_preselection(
                 },
             };
     
-            Ok((source_envelope, quote_assessment_json, adapter_status, decision_json))
+            Ok((source_envelope, quote_assessment_json, adapter_status, decision_json, pumpswap_assessment_json))
         })();
         let (source_envelope, quote_assessment_json, adapter_status, decision_json, pumpswap_assessment_json) = match evaluation {
             Ok(values) => values,
@@ -1452,7 +1495,7 @@ fn process_candidate_preselection(
                     "{\"status\":\"not_assessed\",\"paper_simulation_eligible\":false}".to_string(),
                     "{\"status\":\"unavailable\",\"reason\":\"collector_strategy_input_unavailable\"}".to_string(),
                     incomplete_strategy_decision_json(&missing),
-                    "{\\"status\\":\\"not_assessed\\",\\"venue\\":\\"pumpswap\\",\\"quote_model_eligible\\":false}".to_string(),
+                    "{\"status\":\"not_assessed\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false}".to_string(),
                 )
             }
         };
