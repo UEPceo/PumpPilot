@@ -174,13 +174,15 @@ class _FakeRpcResponse:
 
 
 class _FakeRpcSession:
-    def __init__(self, *, signature, fail_send=False):
+    def __init__(self, *, signature, fail_send=False, fail_unsigned_simulation=False):
         self.signature = signature
         self.fail_send = fail_send
+        self.fail_unsigned_simulation = fail_unsigned_simulation
         self.sent = False
 
     def post(self, url, json=None, headers=None):
         method = (json or {}).get("method")
+        params = (json or {}).get("params") or []
         if method == "getGenesisHash":
             result = RPC_GENESIS
         elif method == "simulateTransaction":
