@@ -1,6 +1,6 @@
 # PumpPilot — Separación de intención de simulación localnet y fill PAPER
 
-Estado: implementación inicial en rama `feat/localnet-paper-intents-2026-12-11`; pendiente CI/revisión; no desplegado ni activado. El contrato de diseño fue auditado contra `main @ 67e7717b05a899e4413d5c69d194cb3cab10165a` (11 dic 2026). No desplegado ni activado.
+Estado: implementación C9 fusionada en PR #418 (`927381026df7fb90a8e83d8d8dbcadd1d18852e7`), CI 7/7; pendiente migración y aceptación VPS controlada. El worker sigue desactivado por defecto. El 11 dic se añadió además aislamiento de ledger por intención en una rama de seguimiento: cada intento usa una carpeta de ledger exclusiva y `--fresh`, para no reutilizar snapshots antiguos del pool.
 
 ## 1. Problema verificado
 
@@ -121,3 +121,20 @@ La tarea queda cerrada cuando:
 5. Se demuestra que Jupiter-only no se ejecuta en PumpSwap, que ningún fill se adelanta a la simulación y que ninguna ruta localnet habilita Mainnet.
 
 Este documento especifica trabajo de código y pruebas. No autoriza despliegue, cambios de base de datos en VPS ni activación de worker.
+
+
+## 8. Follow-up de frescura del snapshot localnet (11 dic 2026)
+
+La primera versión del worker invocaba el runner con su ledger persistente por defecto
+(`/data/localnet`) y sin `--fresh`. Eso podía reutilizar el estado de pool clonado
+por una intención anterior, aunque la nueva intención tuviera una cotización dual-RPC
+más reciente. La rama de seguimiento corrige el aislamiento: usa
+`PAPER_LOCALNET_LEDGER_ROOT` (por defecto `/data/localnet-intents`), crea un
+subdirectorio derivado del UUID de cada intención y lanza el runner con `--fresh`.
+No se comparte estado de pool entre intenciones. El directorio se conserva para
+auditoría/reconciliación; requiere política de retención antes de uso sostenido.
+La corrección aún requiere CI y revisión, y no está desplegada.
+
+La clonación del fixture sigue siendo localnet: el RPC remoto solo aporta cuentas
+públicas al inicializar el ledger. Las transacciones se envían únicamente a
+`127.0.0.1`. Este mecanismo no produce Mainnet `execution_ready`.
