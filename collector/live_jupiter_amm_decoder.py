@@ -137,6 +137,15 @@ def _token_account_identity(
             raise AmmInstructionDecodeError("amm_" + role + "_token_identity_mismatch")
 
 
+
+def _program_account_identity(
+    snapshots: dict[str, dict[str, Any]], address: str, expected_owner: str, role: str,
+) -> None:
+    pre, post = _snapshot_pair(snapshots, address, role)
+    for state in (pre, post):
+        if state.get("owner") != expected_owner or state.get("executable") is not False:
+            raise AmmInstructionDecodeError("amm_" + role + "_program_owner_mismatch")
+
 def _mint_identity(
     snapshots: dict[str, dict[str, Any]], address: str, expected_program: str, role: str,
 ) -> None:
@@ -294,6 +303,12 @@ def _decode_one(
             [b"fee_config", bytes(Pubkey.from_string(program_id))],
             FEE_PROGRAM_ID, "amm_fee_config",
         )
+        _program_account_identity(
+            snapshots, account_map["global_config"], program_id, "global_config",
+        )
+        _program_account_identity(
+            snapshots, account_map["fee_config"], FEE_PROGRAM_ID, "fee_config",
+        )
         base_program, quote_program = (
             account_map.get("base_token_program"), account_map.get("quote_token_program"),
         )
@@ -345,6 +360,8 @@ def _decode_one(
         [b"fee_config", bytes(Pubkey.from_string(program_id))],
         FEE_PROGRAM_ID, "amm_fee_config",
     )
+    _program_account_identity(snapshots, account_map["global"], program_id, "global")
+    _program_account_identity(snapshots, account_map["fee_config"], FEE_PROGRAM_ID, "fee_config")
     _require_pda(
         pool, [b"bonding-curve", bytes(Pubkey.from_string(base_mint))],
         program_id, "amm_bonding_curve",
