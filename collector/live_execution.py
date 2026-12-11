@@ -775,17 +775,17 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
         # therefore cannot consume a signing request. This is only a single-leg
         # preflight; it does not prove stateful BUY→SELL continuity or
         # execution_ready.
-        account_addresses = [unsigned_plan["wallet"]]
+        account_addresses = None
         if unsigned_plan["venue"] in {"pump", "pumpswap"}:
-            account_addresses.extend([
-                unsigned_plan["mint"], unsigned_plan["quote_mint"],
-                unsigned_plan["curve_or_pool"],
-            ])
+            account_addresses = [
+                unsigned_plan["wallet"], unsigned_plan["mint"],
+                unsigned_plan["quote_mint"], unsigned_plan["curve_or_pool"],
+            ]
             account_addresses.extend(
                 item["address"] for item in unsigned_plan["account_evidence"].values()
                 if isinstance(item, dict) and isinstance(item.get("address"), str)
             )
-        account_addresses = sorted(set(account_addresses))
+            account_addresses = sorted(set(account_addresses))
         unsigned_simulation = await simulate_unsigned_on_two_rpcs(
             session, rpc_a, rpc_b, unsigned_plan["unsigned_transaction_base64"],
             account_addresses=account_addresses,
