@@ -2322,6 +2322,12 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                     or route_buy_transfer_fee != 0
                     or route_sell_transfer_fee != 0):
                 raise web.HTTPConflict(text="pumpswap_route_does_not_match_strategy_observation")
+            # Serialize same-account/same-mint intent creation so concurrent
+            # requests receive a deterministic conflict instead of a partial-index 500.
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1 || '|' || $2, 0))",
+                str(account_id), mint,
+            )
             existing = await conn.fetchrow(
                 """SELECT intent_id,idempotency_key,mint,observation_id,strategy_input_digest,
                           pool_address,route_slot,route_observed_at_ms,quote_input_raw,
@@ -2351,12 +2357,6 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                     "persisted": True, "idempotent_replay": True,
                     "intent_id": str(existing["intent_id"]), "status": existing["status"],
                 })
-            # Serialize same-account/same-mint intent creation so concurrent
-            # requests receive a deterministic conflict instead of a partial-index 500.
-            await conn.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended($1 || '|' || $2, 0))",
-                str(account_id), mint,
-            )
             active = await conn.fetchrow(
                 """SELECT intent_id FROM paper_localnet_candidate_intents
                    WHERE account_id=$1 AND mint=$2 AND status IN ('queued','claimed')
