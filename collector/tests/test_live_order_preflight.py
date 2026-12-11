@@ -150,6 +150,9 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
             "transaction_sha256": "a" * 64, "message_sha256": "b" * 64,
             "account_snapshots": {
                 "exact_delta_ready": False, "state_digest_sha256": "c" * 64,
+                "provider_state_agreement": True,
+                "pre_state_slot_a": 98, "pre_state_slot_b": 99,
+                "post_state_slot_a": 100, "post_state_slot_b": 101,
                 "accounts": [{
                     "address": route_account,
                     "pre": {"owner": str(MEMO_PROGRAM), "executable": False},
