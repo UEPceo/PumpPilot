@@ -2,7 +2,7 @@
 
 > Documento de trabajo para que otro agente pueda seguir la tarea paso a paso.
 > Fecha de redacción: 10 dic 2026; última actualización: 11 dic 2026. Estado
-> verificado contra `main @ 19a446de` (merge de la PR #438). Los merges de
+> verificado contra `main @ c3fd4197` (merge de la PR #441). Los merges de
 > GitHub posteriores a la última revisión del VPS no implican despliegue.
 > Actualizar este documento en cada cambio de fase: cambiar el Estado, la fecha
 > y el commit de `main`, nunca borrar el historial de lo ya hecho.
@@ -21,7 +21,7 @@ haya cohorte cerrada, `expected_gross_edge_fraction` sigue en `None`,
 fail-closed. Si el edge no aparece en los datos, se alarga la calibración; no
 se fabrica un número para abrir la puerta.
 
-## 1. Estado actual verificado (11 dic 2026, `main @ 19a446de`)
+## 1. Estado actual verificado (11 dic 2026, `main @ c3fd4197`)
 
 Los resultados de CI se registran por PR en cada frente: el baseline LIVE
 anterior pasó sus suites indicadas y C13 (#425) pasó 7/7. Los merges no
@@ -397,7 +397,7 @@ de vaults/tokens/authority; no es una allowlist semántica completa y no cambia
 `execution_ready=false`.
 
 
-**Progreso C12.8 — PR #441 abierta, base `main` tras fusionar #440.** Se añade
+**Progreso C12.8 — PR #441 fusionada en `main` (`c3fd4197`, CI 7/7).** Se añade
 un decoder semántico fail-closed con IDL oficial de Pump y PumpSwap fijado al
 commit `e244b35ba70864c029411e81ed1bbd4dee4d2926`. Cada hop Jupiter exige
 identidad `ammKey`, input/output mints, discriminator de swap reconocido,

@@ -28,7 +28,7 @@ pre/post delta evidence, or a stateful BUY→SELL round trip. In particular,
 `exact_delta_ready` remains false unless the same-slot condition is actually
 proven. No signing, broadcast, or LIVE authorization is added by this PR.
 
-## Jupiter CPI and semantic AMM evidence (PR #440 merged; PR #441 open)
+## Jupiter CPI and semantic AMM evidence (PR #440 and #441 merged)
 
 PR #440 is merged into main (merge commit `bf017f51`, CI 7/7). Unsigned
 Jupiter BUY simulation requests `innerInstructions` from both RPC providers,
@@ -37,7 +37,7 @@ space including loaded ALT addresses, and requires identical normalized CPI
 evidence. Every routePlan pool must be referenced by an observed CPI whose
 invoked program matches the pool's stable allowlisted owner.
 
-PR #441 adds the next semantic layer. Its pinned decoder covers only Pump
+PR #441 is merged in main (merge commit `c3fd4197`; CI 7/7). Its pinned decoder covers only Pump
 bonding-curve and PumpSwap IDLs from upstream commit
 `e244b35ba70864c029411e81ed1bbd4dee4d2926`. It validates each Jupiter hop's
 input/output mint pair, swap discriminator and Borsh arguments, exact account
@@ -45,7 +45,7 @@ layout, pool/bonding-curve role, taker, program/event-authority PDAs,
 token-program and mint owners, token-account mint/authority, canonical ATAs,
 and quote-side fee/creator ATAs. Unknown programs (including Raydium, Orca and
 Meteora until separately pinned decoders are implemented), discriminators or
-account layouts fail closed. PR #441 remains subject to CI and review.
+account layouts fail closed. PR #441 passed all seven CI jobs before merge.
 
 Neither PR proves same-bank pre/post token deltas or a stateful SELL on the
 post-BUY state. This is not a complete AMM registry and does not change
