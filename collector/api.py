@@ -2220,7 +2220,7 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
     assessed_quote_age_ms = assessment.get("quote_age_ms")
     if (isinstance(assessed_quote_age_ms, bool) or not isinstance(assessed_quote_age_ms, int)
             or not 0 <= assessed_quote_age_ms <= 120_000
-            or not 0 <= quote_age_ms - assessed_quote_age_ms <= 5_000):
+            or not 0 <= quote_age_ms - assessed_quote_age_ms <= 120_000):
         raise web.HTTPConflict(text="localnet_candidate_assessment_quote_age_mismatch")
     route_fingerprint = hashlib.sha256(
         f"{mint}|{venue}|{pool_address}|{route_slot}|{route_observed_at_ms}|{quote_input_raw}".encode()
