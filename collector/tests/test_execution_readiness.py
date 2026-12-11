@@ -17,6 +17,16 @@ def leg(direction):
         "route_fingerprint_sha256": "d" * 64,
         "transaction_sha256": HASH,
         "observed_at": NOW,
+        "blockhash": {
+            "checked": True,
+            "provider_count": 2,
+            "provider_agreement": True,
+            "provider_block_heights": [101, 102],
+            "last_valid_block_height": 200,
+            "remaining_blocks": 98,
+            "minimum_remaining_blocks": 5,
+            "observed_at": NOW,
+        },
         "expected_token_delta_raw": 900 if buy else -900,
         "expected_quote_delta_lamports": -100_000_000 if buy else 105_000_000,
         "expected_transfer_fee_raw": 0,
@@ -55,6 +65,7 @@ def leg(direction):
             "err": None,
             "transaction_sha256": HASH,
             "route_fingerprint_sha256": "d" * 64,
+            "rpc_total_fee_lamports": 15_000,
             "provider_count": 2,
             "provider_agreement": True,
             "provider_slots": [101, 102],
@@ -178,6 +189,20 @@ class ExecutionReadinessTests(unittest.TestCase):
         payload["buy"]["expected_transfer_fee_raw"] = 1
         payload["buy"]["simulation"]["token_transfer_fee_raw"] = 1
         self.assertIn("buy_spl_token_transfer_fee_must_be_zero", self.assess(payload).reasons)
+
+    def test_expired_or_stale_blockhash_fails_closed(self):
+        payload = evidence()
+        payload["buy"]["blockhash"]["remaining_blocks"] = 0
+        self.assertIn("buy_blockhash_expired_or_unsafe", self.assess(payload).reasons)
+
+        payload = evidence()
+        payload["sell"]["blockhash"]["provider_agreement"] = False
+        self.assertIn("sell_blockhash_rpc_quorum_missing", self.assess(payload).reasons)
+
+    def test_rpc_fee_components_must_match_simulation_total(self):
+        payload = evidence()
+        payload["buy"]["simulation"]["rpc_total_fee_lamports"] = 14_999
+        self.assertIn("buy_rpc_fee_components_mismatch", self.assess(payload).reasons)
 
     def test_stale_evidence_never_becomes_execution_ready(self):
         payload = evidence()
