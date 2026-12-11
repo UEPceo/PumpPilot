@@ -58,6 +58,7 @@ from .rpc_rate_limit import (
     wait_for_provider_slot as _wait_for_provider_slot,
     record_provider_rate_limit as _record_provider_rate_limit,
     provider_rate_metrics_snapshot as _provider_rate_metrics_snapshot,
+    validate_provider_rate_limit_config as _validate_provider_rate_limit_config,
 )
 
 LOG = logging.getLogger("pumppilot.collector")
@@ -1202,6 +1203,7 @@ def validate_startup_config() -> None:
     startup. Transient failures (DB, RPC, HTTP) are deliberately NOT
     validated here; the supervisor still restarts those.
     """
+    _validate_provider_rate_limit_config()
     validate_pump_curve_quote_size_config()
     validate_pumpswap_quote_size_config()
     validate_jupiter_quote_size_config()
