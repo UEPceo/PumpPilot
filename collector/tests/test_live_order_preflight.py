@@ -203,7 +203,7 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
             "program_id": self.program, "account_addresses": [self.pool],
         }]
 
-    def test_pool_must_be_instruction_account_owned_by_invoked_program(self):
+    def test_pool_must_be_instruction_account_owned_by_allowlisted_amm_program(self):
         evidence = validate_jupiter_route_pool_owner_evidence(
             route_pools=[self.pool],
             instruction_account_evidence=self.instructions,
@@ -212,7 +212,7 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
         )
         self.assertEqual(evidence[0]["pool"], self.pool)
         self.assertEqual(evidence[0]["owner_program"], self.program)
-        self.assertTrue(evidence[0]["owner_is_invoked_program"])
+        self.assertTrue(evidence[0]["owner_is_allowlisted_amm_program"])
 
     def test_pool_not_referenced_by_instruction_is_rejected(self):
         with self.assertRaisesRegex(
