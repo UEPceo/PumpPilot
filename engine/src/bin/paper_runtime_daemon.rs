@@ -2734,6 +2734,69 @@ fn pumpswap_localnet_intent_eligible(
         && (decision_json.contains("\"action\":\"EnterPaper\"")
             || decision_json.contains("\"action\":\"EnterPaperResearch\""))
 }
+
+/// Convert the collector's persisted Pump bonding-curve quote into the
+/// venue-specific API assessment. This is a localnet intent gate only:
+/// unknown ATA/rent/network costs remain incomplete and execution_ready stays false.
+fn pump_curve_localnet_assessment(
+    curve_quote: &str,
+    now: u64,
+) -> Option<(String, u64, u64, u64, String)> {
+    if curve_quote.trim().is_empty() || curve_quote.trim() == "null" {
+        return None;
+    }
+    let curve = json_field(curve_quote, "curve_address")?.to_string();
+    let valid_pubkey = |value: &str| {
+        (32..=44).contains(&value.len()) && value.bytes().all(
+            |b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'I' | b'O' | b'l')
+        )
+    };
+    if !valid_pubkey(&curve)
+        || json_field(curve_quote, "source")? != "pumpfun_bonding_curve_onchain_rpc"
+        || json_field(curve_quote, "provider_quorum")? != "true"
+        || json_field(curve_quote, "fee_schedule_complete")? != "true"
+        || json_field(curve_quote, "execution_ready")? != "false" {
+        return None;
+    }
+    let slot = json_field(curve_quote, "slot")?.parse::<u64>().ok()?;
+    let observed_at_ms = json_field(curve_quote, "observed_at_ms")?.parse::<u64>().ok()?;
+    let quote_input = json_field(curve_quote, "quote_size_lamports")?.parse::<u64>().ok()?;
+    if slot == 0 || observed_at_ms == 0 || observed_at_ms > now
+        || now.saturating_sub(observed_at_ms) > MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS
+        || quote_input == 0 {
+        return None;
+    }
+    let net_quote = json_raw_value(curve_quote, "net_quote")?;
+    if json_field(net_quote, "venue")? != "pump_bonding_curve"
+        || json_field(net_quote, "execution_ready")? != "false"
+    {
+        return None;
+    }
+    let chain_costs = json_raw_value(net_quote, "chain_costs")?;
+    if json_field(chain_costs, "complete")? != "false" {
+        return None;
+    }
+    let buy_gross = json_field(net_quote, "buy_tokens_gross_raw")?.parse::<u64>().ok()?;
+    let tokens_received = json_field(net_quote, "tokens_received_raw")?.parse::<u64>().ok()?;
+    let tokens_delivered = json_field(net_quote, "tokens_delivered_to_curve_raw")?.parse::<u64>().ok()?;
+    let sell_net = json_field(net_quote, "sell_quote_net_lamports")?.parse::<u64>().ok()?;
+    if buy_gross == 0 || tokens_received == 0 || tokens_delivered == 0
+        || sell_net == 0 || tokens_received > buy_gross {
+        return None;
+    }
+    let quote_age_ms = now.saturating_sub(observed_at_ms);
+    let assessment = format!(
+        "{{\"venue\":\"pump_bonding_curve\",\"curve_address\":\"{}\",\"slot\":{},\"observed_at_ms\":{},\"quote_input_lamports\":{},\"buy_tokens_gross_raw\":{},\"tokens_received_raw\":{},\"tokens_delivered_to_curve_raw\":{},\"sell_quote_net_lamports\":{},\"quote_age_ms\":{},\"fee_schedule_complete\":true,\"provider_quorum\":true,\"execution_ready\":false,\"chain_costs\":{}}}",
+        curve, slot, observed_at_ms, quote_input, buy_gross, tokens_received,
+        tokens_delivered, sell_net, quote_age_ms, chain_costs,
+    );
+    Some((curve, slot, observed_at_ms, quote_input, assessment))
+}
+
+fn pump_curve_localnet_intent_eligible(decision_json: &str) -> bool {
+    decision_json.contains("\"action\":\"EnterPaper\"")
+        || decision_json.contains("\"action\":\"EnterPaperResearch\"")
+}
 fn candidate_observation_id_from_fingerprint(fingerprint: &str) -> String {
     let hash = fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
         (hash ^ byte as u64).wrapping_mul(0x100000001b3)
