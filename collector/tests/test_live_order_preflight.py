@@ -282,6 +282,7 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
         ):
             validate_jupiter_route_pool_owner_evidence(
                 route_pools=[self.pool], instruction_account_evidence=self.instructions,
+                inner_instruction_evidence=self.cpi_instructions,
                 allowed_amm_program_ids=[self.program], account_snapshots=bad,
             )
 
@@ -292,6 +293,7 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
         ):
             validate_jupiter_route_pool_owner_evidence(
                 route_pools=[self.pool], instruction_account_evidence=self.instructions,
+                inner_instruction_evidence=self.cpi_instructions,
                 allowed_amm_program_ids=[self.program], account_snapshots=bad_slots,
             )
         bad_digest = {**self.snapshot, "state_digest_sha256": "invalid"}
@@ -300,6 +302,7 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
         ):
             validate_jupiter_route_pool_owner_evidence(
                 route_pools=[self.pool], instruction_account_evidence=self.instructions,
+                inner_instruction_evidence=self.cpi_instructions,
                 allowed_amm_program_ids=[self.program], account_snapshots=bad_digest,
             )
 
@@ -310,6 +313,7 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
         ):
             validate_jupiter_route_pool_owner_evidence(
                 route_pools=[self.pool], instruction_account_evidence=self.instructions,
+                inner_instruction_evidence=self.cpi_instructions,
                 allowed_amm_program_ids=[self.program], account_snapshots=bad,
             )
 
@@ -334,6 +338,7 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
         ):
             validate_jupiter_route_pool_owner_evidence(
                 route_pools=[self.pool], instruction_account_evidence=self.instructions,
+                inner_instruction_evidence=self.cpi_instructions,
                 allowed_amm_program_ids=[self.program], account_snapshots=snapshot_with_accounts(bad),
             )
         executable = [{
@@ -346,6 +351,7 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
         ):
             validate_jupiter_route_pool_owner_evidence(
                 route_pools=[self.pool], instruction_account_evidence=self.instructions,
+                inner_instruction_evidence=self.cpi_instructions,
                 allowed_amm_program_ids=[self.program], account_snapshots=snapshot_with_accounts(executable),
             )
 
