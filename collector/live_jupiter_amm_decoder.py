@@ -120,6 +120,17 @@ def _validate_instruction_arguments(raw: bytes, args: list[dict[str, Any]]) -> N
     if offset != len(raw):
         raise AmmInstructionDecodeError("amm_cpi_instruction_args_trailing_bytes")
 
+
+def _snapshot_pair(
+    snapshots: dict[str, dict[str, Any]], address: str, role: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    snapshot = snapshots.get(address)
+    pre = snapshot.get("pre") if isinstance(snapshot, dict) else None
+    post = snapshot.get("post") if isinstance(snapshot, dict) else None
+    if not isinstance(pre, dict) or not isinstance(post, dict):
+        raise AmmInstructionDecodeError("amm_" + role + "_snapshot_missing")
+    return pre, post
+
 def _token_account_identity(
     snapshots: dict[str, dict[str, Any]], address: str, *, expected_mint: str,
     expected_owner: str, role: str,
