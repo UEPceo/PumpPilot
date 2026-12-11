@@ -5,6 +5,8 @@ approve programs, resolve lookup-table contents, sign, submit, or claim LIVE rea
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any
 
 
@@ -95,6 +97,10 @@ def validate_jupiter_unsigned_transaction(
             "account_addresses": [all_keys[index] for index in bytes(instruction.accounts)],
         })
 
+    account_identity_sha256 = hashlib.sha256(json.dumps({
+        "all_account_keys": all_keys,
+        "instruction_account_evidence": instruction_evidence,
+    }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return {
         "decoded": True,
         "fee_payer": expected_taker,
@@ -107,6 +113,7 @@ def validate_jupiter_unsigned_transaction(
         "invoked_program_ids": sorted(set(invoked_program_ids)),
         "all_account_keys": all_keys,
         "instruction_account_evidence": instruction_evidence,
+        "account_identity_sha256": account_identity_sha256,
         "account_identity_bound_to_unsigned_message": True,
         "program_allowlist_enforced": True,
         "unsigned": True,
