@@ -39,6 +39,7 @@ jobs:
       SOLANA_PROVIDER_B_BEARER_TOKEN: ${{ secrets.SOLANA_PROVIDER_B_BEARER_TOKEN }}
       JUPITER_API_KEY: ${{ secrets.JUPITER_API_KEY }}
       PUMPPILOT_LIVE_ALLOWED_PROGRAM_IDS: ${{ secrets.PUMPPILOT_LIVE_ALLOWED_PROGRAM_IDS }}
+      PUMPPILOT_LIVE_ALLOWED_AMM_PROGRAM_IDS: ${{ secrets.PUMPPILOT_LIVE_ALLOWED_AMM_PROGRAM_IDS }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -59,6 +60,7 @@ jobs:
           expected_taker = os.environ.get("PUMPPILOT_EXPECTED_LIVE_TAKER_PUBKEY", "").strip()
           amount = os.environ["PUMPPILOT_ORDER_AMOUNT_LAMPORTS"]
           allowlist_raw = os.environ.get("PUMPPILOT_LIVE_ALLOWED_PROGRAM_IDS", "").strip()
+          amm_allowlist_raw = os.environ.get("PUMPPILOT_LIVE_ALLOWED_AMM_PROGRAM_IDS", "").strip()
           alphabet = set("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
           if not 32 <= len(mint) <= 44 or not set(mint) <= alphabet:
               raise SystemExit("mint_must_be_a_valid_solana_base58_public_key")
@@ -75,7 +77,15 @@ jobs:
               raise SystemExit("program_allowlist_must_contain_1_to_32_unique_ids")
           if any(not 32 <= len(item) <= 44 or not set(item) <= alphabet for item in program_ids):
               raise SystemExit("program_allowlist_contains_invalid_base58_public_key")
+          if not amm_allowlist_raw:
+              raise SystemExit("PUMPPILOT_LIVE_ALLOWED_AMM_PROGRAM_IDS_secret_required")
+          amm_program_ids = [item.strip() for item in amm_allowlist_raw.split(",") if item.strip()]
+          if not 1 <= len(amm_program_ids) <= 64 or len(amm_program_ids) != len(set(amm_program_ids)):
+              raise SystemExit("amm_owner_allowlist_must_contain_1_to_64_unique_ids")
+          if any(not 32 <= len(item) <= 44 or not set(item) <= alphabet for item in amm_program_ids):
+              raise SystemExit("amm_owner_allowlist_contains_invalid_base58_public_key")
           print(f"Explicit transaction program allowlist present: {len(program_ids)} IDs.")
+          print(f"Explicit AMM pool-owner allowlist present: {len(amm_program_ids)} IDs.")
           provider_a = os.environ["SOLANA_PROVIDER_A_HTTP"].strip()
           provider_b = os.environ.get("SOLANA_PROVIDER_B_HTTP", "").strip()
           if not provider_a.startswith("https://") or not provider_b.startswith("https://") or provider_a == provider_b:
