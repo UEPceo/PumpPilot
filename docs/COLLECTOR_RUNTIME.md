@@ -51,10 +51,16 @@ supervisor waits with `asyncio.wait(..., return_when=FIRST_COMPLETED)`:
   recreated the same way.
 - A cancelled task cancels the rest and propagates cancellation, so a
   cancellation of `main()` (for example via SIGINT) shuts the worker down
-  instead of restarting it. Note this is cancellation, not a SIGTERM
-  handler: `docker stop` still sends SIGTERM, which terminates the process
-  without draining — that gap (audit P2-10) is still open and is not fixed
-  here.
+  instead of restarting it. SIGTERM is handled the same way: `main()`
+  installs a handler that cancels the worker task exactly once, so
+  `docker stop` runs the graceful shutdown in `main()`'s `finally` block
+  (stop intake, drain the decode queue, cancel the rest within
+  `COLLECTOR_SHUTDOWN_GRACE_SECONDS`) instead of terminating the process
+  mid-flight. A second SIGTERM is ignored so a drain in progress is not
+  interrupted. Both Compose files set `stop_grace_period: 200s` on the
+  collector service — above the 180 s default grace plus the pool close —
+  or Docker would SIGKILL the worker after its 10 s default before the
+  drain finishes. This closes audit gap P2-10.
 
 Deterministic configuration errors do **not** go through the restart loop.
 `main()` calls `validate_startup_config()` before the supervisor starts, so a
