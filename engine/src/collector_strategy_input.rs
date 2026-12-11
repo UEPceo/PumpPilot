@@ -637,10 +637,27 @@ pub fn decode_collector_strategy_input_json(
 }
 
 /// Validate a decoded collector envelope and assemble the only supported StrategyInputBuild.
+pub const MAX_LOCALNET_INTENT_ENVELOPE_AGE_MS: u64 = 120_000;
+
 pub fn adapt_collector_strategy_input(
     envelope: CollectorStrategyInputEnvelope,
     expected_mint: &str,
     now_ms: u64,
+) -> Result<StrategyInputBuild, CollectorAdapterError> {
+    adapt_collector_strategy_input_with_max_age(
+        envelope, expected_mint, now_ms, MAX_ENVELOPE_AGE_MS,
+    )
+}
+
+/// Revalidate the exact immutable StrategyInput carried by a fresh localnet
+/// intent. Its envelope may be older than the 10 s live-decision fetch window,
+/// but never older than 120 s; every component's own provenance freshness gate
+/// remains enforced below.
+pub fn adapt_collector_strategy_input_with_max_age(
+    envelope: CollectorStrategyInputEnvelope,
+    expected_mint: &str,
+    now_ms: u64,
+    max_envelope_age_ms: u64,
 ) -> Result<StrategyInputBuild, CollectorAdapterError> {
     if envelope.schema_version != COLLECTOR_STRATEGY_INPUT_SCHEMA_VERSION {
         return Err(CollectorAdapterError::UnsupportedSchemaVersion);
@@ -651,7 +668,7 @@ pub fn adapt_collector_strategy_input(
     if envelope.generated_at_ms == 0 || envelope.generated_at_ms > now_ms {
         return Err(CollectorAdapterError::InvalidEnvelopeClock);
     }
-    if now_ms.saturating_sub(envelope.generated_at_ms) > MAX_ENVELOPE_AGE_MS {
+    if now_ms.saturating_sub(envelope.generated_at_ms) > max_envelope_age_ms {
         return Err(CollectorAdapterError::StaleEnvelope);
     }
 
