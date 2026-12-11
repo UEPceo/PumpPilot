@@ -236,6 +236,7 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
         self.assertIn(TAKER, report["all_account_keys"])
         self.assertIn(str(MEMO_PROGRAM), report["all_account_keys"])
         self.assertEqual(report["instruction_account_evidence"][0]["program_id"], str(MEMO_PROGRAM))
+        self.assertFalse(report["instruction_account_evidence"][0]["program_account"]["is_writable"])
         self.assertTrue(report["account_identity_bound_to_unsigned_message"])
         self.assertEqual(len(report["account_identity_sha256"]), 64)
         self.assertTrue(report["program_allowlist_enforced"])
@@ -274,6 +275,12 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
         )
         self.assertEqual(report["resolved_lookup_table_count"], 1)
         self.assertEqual(report["loaded_writable_account_count"], 1)
+        self.assertEqual(
+            report["instruction_account_evidence"][0]["accounts"][0],
+            {"address": str(loaded_account), "is_signer": False, "is_writable": True},
+        )
+        self.assertFalse(report["instruction_account_evidence"][0]["program_account"]["is_writable"])
+        self.assertFalse(report["instruction_account_evidence"][0]["program_account"]["is_signer"])
 
     def test_transaction_guard_rejects_unresolved_lookup_table_accounts(self):
         payer = Pubkey.from_string(TAKER)
