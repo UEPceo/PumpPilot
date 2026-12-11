@@ -14,6 +14,7 @@ pub enum MarketRegime {
 #[derive(Clone, Debug)]
 pub struct RegimeObservation {
     pub feed_healthy: bool,
+    /// A fresh, exact-quantity indicative sell quote exists; this is not execution readiness.
     pub sell_quote_fresh: bool,
     /// Positive values mean liquidity has fallen by this percentage over the observation window.
     pub liquidity_drop_pct: Option<f64>,
@@ -257,7 +258,8 @@ impl AdaptiveController {
             reasons.push("rolling_net_expectancy_below_threshold");
         }
 
-        // Without a fresh sell quote, never imply that an exit can be executed.
+        // Without a fresh exact-quantity indicative sell quote, do not model
+        // an exit price or permit new entries. This is not executable readiness.
         if !x.sell_quote_fresh {
             actions.push(PositionAction::FreezeNewEntries);
             reasons.push("sell_quote_stale_or_unavailable");
