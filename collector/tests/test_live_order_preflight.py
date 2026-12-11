@@ -150,6 +150,11 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
             "passed": True, "rpc_a": {"slot": 100, "units_consumed": 1000},
             "rpc_b": {"slot": 101, "units_consumed": 1000}, "slot_delta": 1,
             "transaction_sha256": "a" * 64, "message_sha256": "b" * 64,
+            "inner_instruction_evidence": [{
+                "outer_instruction_index": 0, "program_id": str(MEMO_PROGRAM),
+                "account_addresses": [route_account], "account_indexes": [1],
+                "data_sha256": "c" * 64,
+            }],
             "account_snapshots": {
                 "exact_delta_ready": False, "state_digest_sha256": hashlib.sha256(json.dumps({
                     "addresses": [route_account],
@@ -229,11 +234,17 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
         self.instructions = [{
             "program_id": self.program, "account_addresses": [self.pool],
         }]
+        self.cpi_instructions = [{
+            "outer_instruction_index": 0, "program_id": self.program,
+            "account_addresses": [self.pool], "account_indexes": [1],
+            "data_sha256": "a" * 64,
+        }]
 
     def test_pool_must_be_instruction_account_owned_by_allowlisted_amm_program(self):
         evidence = validate_jupiter_route_pool_owner_evidence(
             route_pools=[self.pool],
             instruction_account_evidence=self.instructions,
+            inner_instruction_evidence=self.cpi_instructions,
             allowed_amm_program_ids=[self.program],
             account_snapshots=self.snapshot,
         )
@@ -248,6 +259,7 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
             validate_jupiter_route_pool_owner_evidence(
                 route_pools=[self.pool],
                 instruction_account_evidence=[{"program_id": self.program, "account_addresses": []}],
+                inner_instruction_evidence=self.cpi_instructions,
                 allowed_amm_program_ids=[self.program],
                 account_snapshots=self.snapshot,
             )
@@ -259,6 +271,7 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
         ):
             validate_jupiter_route_pool_owner_evidence(
                 route_pools=[self.pool], instruction_account_evidence=self.instructions,
+                inner_instruction_evidence=self.cpi_instructions,
                 allowed_amm_program_ids=[self.program], account_snapshots=bad,
             )
 
@@ -334,6 +347,33 @@ class JupiterRoutePoolOwnerEvidenceTests(unittest.TestCase):
             validate_jupiter_route_pool_owner_evidence(
                 route_pools=[self.pool], instruction_account_evidence=self.instructions,
                 allowed_amm_program_ids=[self.program], account_snapshots=snapshot_with_accounts(executable),
+            )
+
+    def test_pool_must_be_referenced_by_cpi_invoked_by_its_snapshot_owner(self):
+        wrong_program = str(Pubkey.new_unique())
+        with self.assertRaisesRegex(
+            LiveOrderPreflightError, "jupiter_route_pool_not_bound_to_owner_cpi"
+        ):
+            validate_jupiter_route_pool_owner_evidence(
+                route_pools=[self.pool],
+                instruction_account_evidence=self.instructions,
+                inner_instruction_evidence=[{
+                    "program_id": wrong_program, "account_addresses": [self.pool],
+                }],
+                allowed_amm_program_ids=[self.program],
+                account_snapshots=self.snapshot,
+            )
+
+    def test_missing_cpi_evidence_fails_closed(self):
+        with self.assertRaisesRegex(
+            LiveOrderPreflightError, "jupiter_amm_cpi_instruction_evidence_missing"
+        ):
+            validate_jupiter_route_pool_owner_evidence(
+                route_pools=[self.pool],
+                instruction_account_evidence=self.instructions,
+                inner_instruction_evidence=[],
+                allowed_amm_program_ids=[self.program],
+                account_snapshots=self.snapshot,
             )
 
 
