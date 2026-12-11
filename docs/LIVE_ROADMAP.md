@@ -325,7 +325,7 @@ pasar todos los jobs requeridos antes de fusionar.
 | C9 | Desacoplar intención localnet de fill/decisión PAPER | HECHO EN REPO — #418 merge `92738102`; #419 merge `6f746c48`; migración 072 y ledger `--fresh` por intención; CI #419 7/7 verde. Pendiente aplicar migración y aceptación localnet en VPS tras Fase A; worker desactivado por defecto; Token-2022 bloqueado. |
 | C10 | Validador venue-neutral de evidencia ejecutable (`collector/execution_readiness.py`) | HECHO EN REPO — #420 merge `a142a42f`; unit tests. Valida evidencia aportada, no construye ni simula transacciones; todavía no está conectado a productores. |
 | C11 | Eliminar costes de red inventados en Pump curve/PumpSwap | HECHO EN REPO — #422 merge `b4f09450`, CI 7/7 verde. Comisión base de red queda desconocida hasta evidencia de transacción; PnL all-in se retiene si faltan costes. No acredita ejecución. |
-| C12 | Conectar productores Pump curve, PumpSwap y Jupiter al validador | PENDIENTE — Pump/PumpSwap tienen builders/estimadores pero aún no productor de evidencia BUY→SELL con simulación dual-RPC, hashes, ATA/rent y deltas exactos. Jupiter preflight verifica mint/WSOL y ATAs del taker, extrae y hashea las cuentas/instrucciones del mensaje unsigned, y simula incluyendo snapshots de todas las cuentas de la ruta en dos RPC. Sigue sin validar semánticamente owners/pools/vaults ni simular SELL sobre estado post-BUY. |
+| C12 | Conectar productores Pump curve, PumpSwap y Jupiter al validador | EN PROGRESO — Jupiter: #440 captura CPI dual-RPC y #441 añade decodificación semántica estricta solo para Pump/PumpSwap, con IDL oficial fijado y validación de roles/ATAs. AMM no soportados fallan cerrados. Aún faltan otros IDL AMM, SELL stateful post-BUY, same-bank deltas, fees completas y producer→validator. Pump/PumpSwap directos siguen sin producer Mainnet completo. |
 | C13 | Extender aceptación localnet PAPER a Pump bonding curve | HECHO EN REPO — PR #425 merge `6b29c68`, CI 7/7. Migración 073, contrato API Pump/PumpSwap discriminado, productor Rust, worker/runner tipados y manifiesto dual-RPC para PDA/owners/slots y cuentas global/fee/vault. SPL clásico únicamente. Pendiente aplicar 072/073 y aceptación localnet en VPS tras Fase A; worker desactivado por defecto. Localnet no es Mainnet readiness. |
 
 ### C12 — Plan técnico inmediato para cerrar evidencia de ejecución
@@ -397,7 +397,25 @@ de vaults/tokens/authority; no es una allowlist semántica completa y no cambia
 `execution_ready=false`.
 
 
-**C12 sigue abierto.** Faltan decodificadores versionados de instrucciones AMM y validación de roles de cuentas/vaults,
+**Progreso C12.8 — PR #441 en preparación, apilada sobre #440.** Se añade
+un decoder semántico fail-closed con IDL oficial de Pump y PumpSwap fijado al
+commit `e244b35ba70864c029411e81ed1bbd4dee4d2926`. Cada hop Jupiter exige
+identidad `ammKey`, input/output mints, discriminator de swap reconocido,
+longitud y orden de cuentas exactos del IDL, user igual al taker, pool/bonding
+curve en el rol correcto, programa invocado y event-authority PDA correctos,
+token programs SPL/Token-2022, mint owners y token-account identities para
+vaults y cuentas de usuario. También deriva y valida las ATAs canónicas donde
+el IDL las define. El decoder vincula cada CPI a su hop y rechaza mints,
+vaults, owners, autoridad o layouts inconsistentes.
+
+La cobertura semántica actual es deliberadamente limitada a Pump bonding curve
+y PumpSwap. Raydium, Orca, Meteora y cualquier otro AMM sin IDL y decoder
+versionados se rechazan; no se infieren layouts a partir del label de Jupiter.
+No se convierte en `execution_ready`: quedan same-bank pre/post deltas, SELL
+simulado sobre el estado post-BUY, fees completas, Token-2022 epoch/config,
+y conexión de productores a `assess_execution_readiness()`.
+
+**C12 sigue abierto.** Faltan decodificadores versionados para los AMM restantes,
 fees completos (network/priority/ATA/rent/Jito), prueba same-bank de pre/post
 balances, simulación SELL sobre estado post-BUY, digest continuo BUY→SELL y
 reconciliación final. Los snapshots actuales no prueban un round-trip stateful
