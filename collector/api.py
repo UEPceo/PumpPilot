@@ -2224,7 +2224,6 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                     or assessment.get("slot") != route_slot
                     or assessment.get("observed_at_ms") != route_observed_at_ms
                     or assessment.get("quote_input_lamports") != quote_input_raw
-                    or assessment.get("tokens_delivered_to_curve_raw") != assessment.get("tokens_delivered_to_curve_raw")
                     or assessment.get("fee_schedule_complete") is not True
                     or assessment.get("provider_quorum") is not True
                     or assessment.get("execution_ready") is not False
@@ -2358,6 +2357,7 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                         or len(values) != 8
                         or values[:7] != (route_slot, route_observed_at_ms, quote_input_raw, quote_input_raw, buy_amount, minimum_buy, minimum_sell)
                         or values[7] <= 0
+                        or values[7] != assessment.get("tokens_delivered_to_curve_raw")
                         or net_quote.get("venue") != "pump_bonding_curve"
                         or net_quote.get("execution_ready") is not False
                         or not isinstance(net_quote.get("chain_costs"), dict)
