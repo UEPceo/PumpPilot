@@ -361,7 +361,8 @@ el mensaje, no que cada pool/vault sea semánticamente correcto.
 **Progreso C12.5 — en PR (dual-RPC snapshot integrity).** El preflight
 Jupiter ahora exige que las snapshots pre y post declaren acuerdo de estado
 entre proveedores, digest SHA-256 válido, slots válidos y separación ≤2 entre
-los dos RPC en cada fase. Rechaza snapshots duplicadas o mal formadas y
+los dos RPC en cada fase. Rechaza snapshots duplicadas o mal formadas, recalcula el digest sobre las
+direcciones y estados pre/post exactos y lo compara con el digest aportado;
 expone el quorum/slots en la evidencia de identidad. Esto no convierte
 `exact_delta_ready` en verdadero: el snapshot pre-observado y el estado
 post-simulado siguen sin probar que ambos pertenecen al mismo bank. El gate
