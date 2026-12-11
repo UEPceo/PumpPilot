@@ -26,6 +26,7 @@ from collector.live_jupiter_transaction_guard import JupiterTransactionGuardErro
 
 MEMO_PROGRAM = Pubkey.from_string("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr")
 TAKER = str(Pubkey.new_unique())
+OUTPUT_MINT = str(Pubkey.new_unique())
 
 
 def _unsigned_jupiter_transaction(*, payer=None, extra_signer=None, signature=None, program=None):
@@ -378,7 +379,7 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
     def payload(self):
         return {
             "inputMint": "So11111111111111111111111111111111111111112",
-            "outputMint": "TokenMint1111111111111111111111111111111111",
+            "outputMint": OUTPUT_MINT,
             "taker": TAKER,
             "inAmount": "10000000",
             "outAmount": "987654321",
@@ -397,7 +398,7 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
             "routePlan": [{"swapInfo": {
                 "label": "PumpSwap", "ammKey": str(Pubkey.new_unique()),
                 "inputMint": "So11111111111111111111111111111111111111112",
-                "outputMint": "TokenMint1111111111111111111111111111111111",
+                "outputMint": OUTPUT_MINT,
             }}],
         }
 
@@ -405,7 +406,7 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
         return parse_execution_order(
             payload,
             input_mint="So11111111111111111111111111111111111111112",
-            output_mint="TokenMint1111111111111111111111111111111111",
+            output_mint=OUTPUT_MINT,
             amount=10_000_000,
             taker=TAKER,
         )
@@ -423,7 +424,7 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
         self.assertEqual(parsed["route_hops"], [{
             "amm_key": parsed["route_pools"][0],
             "input_mint": "So11111111111111111111111111111111111111112",
-            "output_mint": "TokenMint1111111111111111111111111111111111",
+            "output_mint": OUTPUT_MINT,
         }])
         self.assertTrue(parsed["transaction_bytes"])
         self.assertTrue(parsed["transaction_integrity"]["unsigned"])
