@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import time
@@ -374,7 +375,8 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "action": "Watch", "score": 20, "research_mode": False,
             "stages_passed": 1, "stages_total": 7, "reasons": ["newer_watch"],
         }
-        newer["observed_at_ms"] = observed_at_ms + 1
+        await asyncio.sleep(0.01)
+        newer["observed_at_ms"] = int(time.time() * 1000)
         response, _, _ = await self.post_signed_json("/internal/v1/paper/observation", newer)
         self.assertEqual(response.status, 201, await response.text())
         intent = self.localnet_intent_payload(
