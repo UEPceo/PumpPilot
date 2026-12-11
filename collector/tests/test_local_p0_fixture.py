@@ -77,8 +77,10 @@ class _SequencedConnection:
     def __init__(self, rows):
         self.rows = list(rows)
         self.last_query = None
+        self.queries = []
     async def fetchrow(self, query, *args):
         self.last_query = query
+        self.queries.append(query)
         return self.rows.pop(0) if self.rows else None
 
 
@@ -300,7 +302,7 @@ class LocalP0FixtureTests(unittest.TestCase):
             row["pool_address"], row["route_fingerprint_sha256"],
         ))
         self.assertEqual(result["intent_id"], row["intent_id"])
-        self.assertIn("paper_localnet_candidate_intents", pool.connection.last_query)
+        self.assertIn("paper_localnet_candidate_intents", pool.connection.queries[0])
 
     def test_localnet_intent_rejects_route_pool_substitution(self):
         row, latest = self._fresh_intent_rows()
