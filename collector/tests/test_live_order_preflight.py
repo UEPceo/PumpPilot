@@ -143,7 +143,9 @@ class JupiterMintAndAtaEvidenceTests(unittest.IsolatedAsyncioTestCase):
             "passed": True, "rpc_a": {"slot": 100, "units_consumed": 1000},
             "rpc_b": {"slot": 101, "units_consumed": 1000}, "slot_delta": 1,
             "transaction_sha256": "a" * 64, "message_sha256": "b" * 64,
-            "account_snapshots": {"exact_delta_ready": False},
+            "account_snapshots": {
+                "exact_delta_ready": False, "state_digest_sha256": "c" * 64,
+            },
         }
         simulation_mock = AsyncMock(return_value=simulation)
         with patch("collector.live_order_preflight.fetch_execution_order", new=AsyncMock(return_value=buy)), \
