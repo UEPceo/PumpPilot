@@ -2221,6 +2221,8 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
             minimum_sell = assessment.get("sell_quote_net_lamports")
             if (assessment.get("venue") != "pump_bonding_curve"
                     or assessment.get("curve_address") != curve_address
+                    or assessment.get("slot") != route_slot
+                    or assessment.get("observed_at_ms") != route_observed_at_ms
                     or assessment.get("quote_input_lamports") != quote_input_raw
                     or assessment.get("fee_schedule_complete") is not True
                     or assessment.get("provider_quorum") is not True
@@ -2345,6 +2347,7 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                         int(net_quote.get("buy_tokens_gross_raw")),
                         int(net_quote.get("tokens_received_raw")),
                         int(net_quote.get("sell_quote_net_lamports")),
+                        int(net_quote.get("tokens_delivered_to_curve_raw")),
                     )
                 except (TypeError, ValueError):
                     values, slots = (), ()
@@ -2356,12 +2359,12 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                         or any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in slots)
                         or any(abs(v-route_slot)>2 for v in slots)
                         or abs(slots[0]-slots[1])>2
-                        or values != (route_slot, route_observed_at_ms, quote_input_raw, quote_input_raw, buy_amount, minimum_buy, minimum_sell)
+                        or values != (route_slot, route_observed_at_ms, quote_input_raw, quote_input_raw, buy_amount, minimum_buy, minimum_sell, values[7] if len(values) == 8 else 0)
+                        or (len(values) != 8 or values[7] <= 0)
                         or net_quote.get("venue") != "pump_bonding_curve"
                         or net_quote.get("execution_ready") is not False
                         or not isinstance(net_quote.get("chain_costs"), dict)
-                        or net_quote["chain_costs"].get("complete") is not False
-                        or int(net_quote.get("tokens_delivered_to_curve_raw") or 0) <= 0):
+                        or net_quote["chain_costs"].get("complete") is not False):
                     raise web.HTTPConflict(text="pump_curve_route_does_not_match_strategy_observation")
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended($1 || '|' || $2, 0))",
