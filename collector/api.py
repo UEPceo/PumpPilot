@@ -2333,7 +2333,8 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                    RETURNING intent_id,status""",
                 account_id, observation_id, mint, idempotency_key, observation["action"],
                 digest, envelope_text, pool_address, route_slot, route_observed_at_ms,
-                quote_input_raw, quote_age_ms, route_fingerprint,
+                quote_input_raw, buy_token_amount_raw, minimum_buy_token_raw,
+                minimum_sell_quote_raw, quote_age_ms, route_fingerprint,
             )
     return web.json_response({
         "persisted": True, "idempotent_replay": False,
