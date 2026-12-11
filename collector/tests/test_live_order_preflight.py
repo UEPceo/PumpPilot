@@ -260,7 +260,7 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
         table_key = Pubkey.new_unique()
         loaded_account = Pubkey.new_unique()
         message = MessageV0(
-            MessageHeader(1, 0, 0),
+            MessageHeader(1, 0, 1),
             [payer, MEMO_PROGRAM],
             Hash.default(),
             [CompiledInstruction(program_id_index=1, accounts=bytes([2]), data=b"lookup-table-test")],
