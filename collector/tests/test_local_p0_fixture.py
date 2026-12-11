@@ -401,7 +401,7 @@ class LocalP0FixtureTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "strategy_input_digest_mismatch"):
             asyncio.run(_require_fresh_localnet_intent(
                 _SequencedPool([row, latest]), row["intent_id"], row["account_id"],
-                row["mint"], row["pool_address"], row["route_fingerprint_sha256"],
+                row["mint"], "pumpswap", row["pool_address"], row["route_fingerprint_sha256"],
             ))
 
     def test_localnet_intent_rejects_superseded_strategy_observation(self):
