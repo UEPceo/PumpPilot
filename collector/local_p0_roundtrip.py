@@ -426,9 +426,11 @@ async def _auto_pumpswap_manifest(
                 info.get("context", {}).get("slot") if isinstance(info, dict) else None
                 for info in (pool_info, mint_info, quote_info)
             ]
-            if expected_route_slot is not None and (
-                any(isinstance(slot, bool) or not isinstance(slot, int) or slot < expected_route_slot
-                    for slot in source_context_slots)
+            if any(isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0
+                   for slot in source_context_slots):
+                continue
+            if expected_route_slot is not None and any(
+                slot < expected_route_slot for slot in source_context_slots
             ):
                 continue
             if not pool_account or pool_account.get("owner") != str(PUMPSWAP_PROGRAM_ID):
