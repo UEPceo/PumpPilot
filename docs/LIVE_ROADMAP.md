@@ -2,7 +2,7 @@
 
 > Documento de trabajo para que otro agente pueda seguir la tarea paso a paso.
 > Fecha de redacción: 10 dic 2026; última actualización: 11 dic 2026. Estado
-> verificado contra `main @ b4f09450` (merge de la PR #422). Los merges de
+> verificado contra `main @ 6b29c68` (merge de la PR #425). Los merges de
 > GitHub posteriores a la última revisión del VPS no implican despliegue.
 > Actualizar este documento en cada cambio de fase: cambiar el Estado, la fecha
 > y el commit de `main`, nunca borrar el historial de lo ya hecho.
@@ -23,8 +23,9 @@ se fabrica un número para abrir la puerta.
 
 ## 1. Estado actual verificado (11 dic 2026, `main @ 6b29c68`)
 
-Todo lo de esta sección está fusionado en `main` con CI 14/14 en verde, salvo
-que se indique lo contrario. La implementación está completa en el repo; nada
+Los resultados de CI se registran por PR en cada frente: el baseline LIVE
+anterior pasó sus suites indicadas y C13 (#425) pasó 7/7. Los merges no
+implican despliegue ni activación en VPS. La implementación está completa en el repo; nada
 de esto está desplegado en la VPS ni activado.
 
 ### 1.1 Los 6 frentes LIVE — HECHO
