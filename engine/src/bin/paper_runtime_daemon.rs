@@ -1611,10 +1611,19 @@ impl FreshPositionExitQuote {
         mut self,
         position: &pumppilot_engine::paper_execution::PaperPosition,
     ) -> Option<pumppilot_engine::paper_snapshot::JupiterPositionExitQuote> {
-        self.quote.age_ms = quote_age_with_elapsed_ms(self.quote.age_ms, self.received_at);
-        if !self.is_fresh_for(position) {
+        let age_ms = quote_age_with_elapsed_ms(self.quote.age_ms, self.received_at);
+        if self.quote.mint != position.mint
+            || self.quote.token_amount_raw != self.token_amount_raw
+            || self.quote.token_decimals != self.token_decimals
+            || age_ms > 3_000
+            || !paper_exit_quote_model_eligible(
+                &self.quote,
+                &position.mint,
+                self.token_amount_raw,
+            ) {
             return None;
         }
+        self.quote.age_ms = age_ms;
         Some(self.quote)
     }
 }
@@ -1661,11 +1670,10 @@ fn execute_review_exit_if_ready(
     fresh_quote: Option<FreshPositionExitQuote>,
     reasons: &[&str],
 ) -> Result<bool, String> {
-    let mut quote = match fresh_quote.and_then(|fresh| fresh.into_fresh_quote(position)) {
+    let quote = match fresh_quote.and_then(|fresh| fresh.into_fresh_quote(position)) {
         Some(value) => value,
         None => return Ok(false),
     };
-    let token_amount_raw = quote.token_amount_raw;
     let quantity = position.remaining_token_quantity;
     if !quantity.is_finite() || quantity <= 0.0 { return Ok(false); }
     let proceeds_sol = quote.out_amount_lamports as f64 / 1_000_000_000.0;
@@ -1683,8 +1691,6 @@ fn execute_review_exit_if_ready(
     };
     let suffix = now_ms();
     let prefix = position.position_id.chars().take(72).collect::<String>();
-    quote.age_ms = quote_age_with_elapsed_ms(quote.age_ms, quote_received_at);
-    if quote.age_ms > 3_000 { return Ok(false); }
     let request = PaperCloseRequest {
         idempotency_key: format!("review-exit-{prefix}-{suffix}"),
         position_id: position.position_id.clone(),
