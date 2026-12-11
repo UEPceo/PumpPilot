@@ -114,7 +114,7 @@ class LocalnetPaperIntentWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("i.status='claimed'", connection.executed[0])
         self.assertIn("i.claimed_at < now()-interval '10 minutes'", connection.executed[0])
         self.assertIn("THEN 'failed'", connection.executed[0])
-        self.assertIn("THEN 'expired'", connection.executed[0])
+        self.assertIn("ELSE 'expired'", connection.executed[0])
         self.assertIn("paper_strategy_observations", connection.executed[0])
         self.assertIn("entries_frozen=FALSE", connection.executed[0])
 
