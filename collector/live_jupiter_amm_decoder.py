@@ -169,6 +169,26 @@ def _require_ata(actual: str, *, owner: str, mint: str, token_program: str, role
         raise AmmInstructionDecodeError("amm_" + role + "_ata_derivation_mismatch")
 
 
+
+def _require_pda(actual: str, seeds: list[bytes], program_id: str, reason: str) -> None:
+    try:
+        expected, _bump = Pubkey.find_program_address(
+            seeds, Pubkey.from_string(program_id),
+        )
+    except Exception:
+        raise AmmInstructionDecodeError(reason + "_derivation_failed") from None
+    if actual != str(expected):
+        raise AmmInstructionDecodeError(reason + "_pda_mismatch")
+
+
+def _require_pool_program_owner(
+    snapshots: dict[str, dict[str, Any]], pool: str, program_id: str,
+) -> None:
+    pre, post = _snapshot_pair(snapshots, pool, "route_pool")
+    for state in (pre, post):
+        if state.get("owner") != program_id or state.get("executable") is not False:
+            raise AmmInstructionDecodeError("amm_route_pool_owner_or_executable_mismatch")
+
 def _require_event_authority(account_map: dict[str, str], program_id: str) -> None:
     actual = account_map.get("event_authority")
     try:
@@ -256,6 +276,7 @@ def _decode_one(
     if account_map.get("fee_program") not in (None, FEE_PROGRAM_ID):
         raise AmmInstructionDecodeError("amm_cpi_fee_program_mismatch")
     _require_event_authority(account_map, program_id)
+    _require_pool_program_owner(snapshots, pool, program_id)
 
     base_mint = account_map.get("base_mint") or account_map.get("mint")
     quote_mint = account_map.get("quote_mint") or "So11111111111111111111111111111111111111112"
@@ -264,6 +285,15 @@ def _decode_one(
         raise AmmInstructionDecodeError("amm_cpi_route_hop_mint_pair_mismatch")
 
     if program_id == PUMPSWAP_PROGRAM_ID:
+        _require_pda(
+            account_map.get("global_config", ""), [b"global_config"],
+            program_id, "amm_global_config",
+        )
+        _require_pda(
+            account_map.get("fee_config", ""),
+            [b"fee_config", bytes(Pubkey.from_string(program_id))],
+            FEE_PROGRAM_ID, "amm_fee_config",
+        )
         base_program, quote_program = (
             account_map.get("base_token_program"), account_map.get("quote_token_program"),
         )
@@ -309,6 +339,16 @@ def _decode_one(
             "account_layout": "pumpswap_pinned_idl@" + IDL_SOURCE_COMMIT,
         }
 
+    _require_pda(account_map.get("global", ""), [b"global"], program_id, "amm_global")
+    _require_pda(
+        account_map.get("fee_config", ""),
+        [b"fee_config", bytes(Pubkey.from_string(program_id))],
+        FEE_PROGRAM_ID, "amm_fee_config",
+    )
+    _require_pda(
+        pool, [b"bonding-curve", bytes(Pubkey.from_string(base_mint))],
+        program_id, "amm_bonding_curve",
+    )
     token_program = account_map.get("token_program") or account_map.get("base_token_program")
     if token_program not in {TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID}:
         raise AmmInstructionDecodeError("amm_cpi_token_program_unsupported")
