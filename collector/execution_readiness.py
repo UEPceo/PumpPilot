@@ -98,7 +98,7 @@ def _check_fee_schedule(schedule: Any, now: datetime, max_age_ms: int) -> None:
             raise ExecutionEvidenceError("token_2022_transfer_fee_config_missing")
         transfer_bps = _integer(schedule.get("transfer_fee_basis_points"), "token_2022_transfer_fee_bps")
         transfer_max = _integer(schedule.get("transfer_fee_max_raw"), "token_2022_transfer_fee_max")
-        if transfer_bps > 10_000 or transfer_max <= 0:
+        if transfer_bps > 10_000 or (transfer_bps > 0 and transfer_max <= 0):
             raise ExecutionEvidenceError("token_2022_transfer_fee_schedule_invalid")
     elif schedule.get("token_fee_epoch") is not None:
         raise ExecutionEvidenceError("spl_token_fee_epoch_unexpected")
@@ -235,6 +235,9 @@ def _check_leg(
     slot_b = _integer(slots[1], f"{direction}_simulation_slot_b")
     if min(slot_a, slot_b) <= 0 or abs(slot_a - slot_b) > 2:
         raise ExecutionEvidenceError(f"{direction}_simulation_slot_disagreement")
+    simulation_slot = _integer(simulation.get("simulation_slot"), f"{direction}_simulation_context_slot")
+    if min(abs(simulation_slot - slot_a), abs(simulation_slot - slot_b)) > 2:
+        raise ExecutionEvidenceError(f"{direction}_simulation_context_slot_provenance_mismatch")
     _check_fresh(simulation.get("observed_at"), now, max_age_ms, f"{direction}_simulation")
 
     pre_token = _integer(simulation.get("pre_token_raw"), f"{direction}_pre_token")
