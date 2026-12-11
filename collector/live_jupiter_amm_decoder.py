@@ -461,12 +461,16 @@ def validate_jupiter_amm_cpi_semantics(
             raise AmmInstructionDecodeError("amm_account_snapshot_duplicate")
         snapshots[item["address"]] = item
     decoded = []
+    for instruction in inner_instruction_evidence:
+        if (not isinstance(instruction, dict)
+                or not isinstance(instruction.get("program_id"), str)
+                or not isinstance(instruction.get("account_addresses"), list)
+                or any(not isinstance(address, str) for address in instruction["account_addresses"])):
+            raise AmmInstructionDecodeError("amm_cpi_evidence_invalid")
     for hop in route_hops:
         matches = []
         for instruction in inner_instruction_evidence:
-            if not isinstance(instruction, dict):
-                raise AmmInstructionDecodeError("amm_cpi_evidence_invalid")
-            if hop["amm_key"] not in instruction.get("account_addresses", []):
+            if hop["amm_key"] not in instruction["account_addresses"]:
                 continue
             result = _decode_one(instruction, hop=hop, taker=taker, snapshots=snapshots)
             if result is not None:
