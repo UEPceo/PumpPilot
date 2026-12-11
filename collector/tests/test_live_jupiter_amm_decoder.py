@@ -118,6 +118,89 @@ class JupiterAmmSemanticDecoderTests(unittest.TestCase):
         self.assertEqual(evidence[0]["quote_mint"], self.quote_mint)
         self.assertIn("e244b35", evidence[0]["account_layout"])
 
+    def test_decodes_pump_curve_sell_v2_with_exact_pda_and_token_roles(self):
+        idl = json.loads(
+            (Path(__file__).parents[1] / "idl" / "pump.instructions.json").read_text()
+        )
+        definition = next(
+            item for item in idl["instructions"] if item["name"] == "sell_v2"
+        )
+        program = idl["address"]
+        curve = str(Pubkey.new_unique())
+        base = str(Pubkey.new_unique())
+        quote = WSOL
+        ata_program = Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
+        def ata(owner, mint):
+            address, _ = Pubkey.find_program_address(
+                [bytes(Pubkey.from_string(owner)), bytes(Pubkey.from_string(TOKEN_PROGRAM_ID)),
+                 bytes(Pubkey.from_string(mint))], ata_program,
+            )
+            return str(address)
+        event, _ = Pubkey.find_program_address([b"__event_authority"], Pubkey.from_string(program))
+        fee_recipient = str(Pubkey.new_unique())
+        buyback_recipient = str(Pubkey.new_unique())
+        creator_vault = str(Pubkey.new_unique())
+        accounts = {
+            "global": str(Pubkey.new_unique()), "base_mint": base, "quote_mint": quote,
+            "base_token_program": TOKEN_PROGRAM_ID, "quote_token_program": TOKEN_PROGRAM_ID,
+            "associated_token_program": str(ata_program), "fee_recipient": fee_recipient,
+            "associated_quote_fee_recipient": ata(fee_recipient, quote),
+            "buyback_fee_recipient": buyback_recipient,
+            "associated_quote_buyback_fee_recipient": ata(buyback_recipient, quote),
+            "bonding_curve": curve, "associated_base_bonding_curve": ata(curve, base),
+            "associated_quote_bonding_curve": ata(curve, quote), "user": TAKER,
+            "associated_base_user": ata(TAKER, base), "associated_quote_user": ata(TAKER, quote),
+            "creator_vault": creator_vault, "associated_creator_vault": ata(creator_vault, quote),
+            "sharing_config": str(Pubkey.new_unique()),
+            "user_volume_accumulator": str(Pubkey.new_unique()),
+            "associated_user_volume_accumulator": str(Pubkey.new_unique()),
+            "fee_config": str(Pubkey.new_unique()),
+            "fee_program": "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojZV",
+            "system_program": SYSTEM_PROGRAM_ID, "event_authority": str(event),
+            "program": program,
+        }
+        snapshots = {}
+        def state(owner, **extra):
+            return {"pre": {"owner": owner, "executable": False, **extra},
+                    "post": {"owner": owner, "executable": False, **extra}}
+        snapshots[curve] = state(program)
+        snapshots[base] = state(TOKEN_PROGRAM_ID)
+        snapshots[quote] = state(TOKEN_PROGRAM_ID)
+        for field, mint, owner in (
+            ("associated_base_bonding_curve", base, curve),
+            ("associated_quote_bonding_curve", quote, curve),
+            ("associated_base_user", base, TAKER),
+            ("associated_quote_user", quote, TAKER),
+            ("associated_quote_fee_recipient", quote, fee_recipient),
+            ("associated_quote_buyback_fee_recipient", quote, buyback_recipient),
+            ("associated_creator_vault", quote, creator_vault),
+        ):
+            address = accounts[field]
+            snapshots[address] = state(
+                TOKEN_PROGRAM_ID, token_mint=mint, token_owner=owner,
+            )
+        instruction = {
+            "program_id": program, "account_addresses": [accounts[name] for name in definition["accounts"]],
+            "data_hex": (bytes(definition["discriminator"]) + (100).to_bytes(8, "little")
+                         + (1).to_bytes(8, "little")).hex(),
+        }
+        evidence = validate_jupiter_amm_cpi_semantics(
+            inner_instruction_evidence=[instruction],
+            route_hops=[{"amm_key": curve, "input_mint": base, "output_mint": quote}],
+            taker=TAKER,
+            account_snapshots={"accounts": [
+                {"address": address, **value} for address, value in snapshots.items()
+            ]},
+        )
+        self.assertEqual(evidence[0]["pool"], curve)
+        self.assertEqual(evidence[0]["instruction_name"], "sell_v2")
+        self.assertEqual(evidence[0]["pool_role"], "bonding_curve")
+
+    def test_rejects_swap_argument_trailing_bytes(self):
+        bad = {**self.instruction, "data_hex": self.instruction["data_hex"] + "00"}
+        with self.assertRaisesRegex(AmmInstructionDecodeError, "amm_cpi_instruction_args_trailing_bytes"):
+            self._validate(inner_instruction_evidence=[bad])
+
     def test_rejects_wrong_pool_vault_authority(self):
         bad = dict(self.snapshots[self.pool_base_vault])
         bad["pre"] = {**bad["pre"], "token_owner": str(Pubkey.new_unique())}
