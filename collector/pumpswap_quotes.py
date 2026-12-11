@@ -750,7 +750,7 @@ async def pumpswap_quote_loop(pool) -> None:
                             # are therefore policy-grounded, not missing estimates.
                             quote = quote_pumpswap_round_trip(
                                 snapshot, quote_input_raw,
-                                buy_network_fee_raw=5_000, sell_network_fee_raw=5_000,
+                                buy_network_fee_raw=None, sell_network_fee_raw=None,
                                 buy_priority_fee_raw=priority["priority_fee_lamports"],
                                 sell_priority_fee_raw=priority["priority_fee_lamports"],
                                 buy_jito_tip_raw=0, sell_jito_tip_raw=0,
