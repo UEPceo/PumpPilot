@@ -484,7 +484,7 @@ class LocalP0FixtureTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "strategy_observation_superseded"):
             asyncio.run(_require_fresh_localnet_intent(
                 _SequencedPool([row, latest]), row["intent_id"], row["account_id"],
-                row["mint"], row["pool_address"], row["route_fingerprint_sha256"],
+                row["mint"], "pumpswap", row["pool_address"], row["route_fingerprint_sha256"],
             ))
 
     def test_strategy_input_fetch_fails_closed_without_internal_hmac_secret(self):
