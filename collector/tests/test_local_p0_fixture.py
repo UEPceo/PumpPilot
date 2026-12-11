@@ -377,6 +377,80 @@ class LocalP0FixtureTests(unittest.TestCase):
         latest = {"observation_id": observation_id, "action": "EnterPaper"}
         return row, latest
 
+    def _fresh_pump_curve_intent_rows(self):
+        import hashlib
+        import time
+        from uuid import uuid4
+        account_id, intent_id = uuid4(), uuid4()
+        mint = str(Pubkey.new_unique())
+        curve = str(Pubkey.find_program_address(
+            [b"bonding-curve", bytes(Pubkey.from_string(mint))], PUMP_PROGRAM_ID,
+        )[0])
+        observation_id = "pump-obs-" + "b" * 32
+        now_ms = int(time.time() * 1000)
+        envelope = json.dumps({
+            "schema_version": 1, "mint": mint, "generated_at_ms": now_ms,
+            "parts": {}, "provenance": [],
+        }, separators=(",", ":"))
+        digest = hashlib.sha256(envelope.encode()).hexdigest()
+        route_fingerprint = hashlib.sha256(
+            f"{mint}|pump|{curve}|123|{now_ms}|100000000|200000000|199000000|80000000".encode()
+        ).hexdigest()
+        evidence = {
+            "pumpfun_curve_quote": {
+                "source": "pumpfun_bonding_curve_onchain_rpc",
+                "curve_address": curve, "slot": 123,
+                "quote_size_lamports": 100000000,
+                "provider_quorum": True, "fee_schedule_complete": True,
+                "execution_ready": False, "observed_at_ms": now_ms,
+                "net_quote": {
+                    "venue": "pump_bonding_curve",
+                    "quote_input_lamports": 100000000,
+                    "buy_tokens_gross_raw": 200000000,
+                    "tokens_received_raw": 199000000,
+                    "tokens_delivered_to_curve_raw": 198000000,
+                    "sell_quote_net_lamports": 80000000,
+                    "execution_ready": False,
+                    "chain_costs": {"complete": False},
+                },
+            }
+        }
+        row = {
+            "intent_id": intent_id, "account_id": account_id, "observation_id": observation_id,
+            "mint": mint, "status": "claimed", "paused": False, "entries_frozen": False,
+            "action": "EnterPaperResearch", "observed_at_ms": now_ms, "age_ms": 0,
+            "route_observed_at_ms": now_ms, "route_venue": "pump",
+            "pool_address": None, "bonding_curve_address": curve,
+            "route_slot": 123, "quote_input_raw": 100000000,
+            "buy_token_amount_raw": 200000000, "minimum_buy_token_raw": 199000000,
+            "minimum_sell_quote_raw": 80000000,
+            "route_fingerprint_sha256": route_fingerprint,
+            "strategy_input_digest": digest, "strategy_input_envelope": envelope,
+            "evidence": evidence,
+        }
+        latest = {"observation_id": observation_id, "action": "EnterPaperResearch"}
+        return row, latest
+
+    def test_pump_curve_intent_requires_exact_pda_and_net_round_trip(self):
+        row, latest = self._fresh_pump_curve_intent_rows()
+        result = asyncio.run(_require_fresh_localnet_intent(
+            _SequencedPool([row, latest]), row["intent_id"], row["account_id"],
+            row["mint"], "pump", row["bonding_curve_address"],
+            row["route_fingerprint_sha256"],
+        ))
+        self.assertEqual(result["route_venue"], "pump")
+        self.assertIsNone(result["pool_address"])
+
+    def test_pump_curve_intent_rejects_gross_buy_amount_substitution(self):
+        row, latest = self._fresh_pump_curve_intent_rows()
+        row["evidence"]["pumpfun_curve_quote"]["net_quote"]["buy_tokens_gross_raw"] += 1
+        with self.assertRaisesRegex(RuntimeError, "localnet_intent_pump_curve_buy_amount_mismatch"):
+            asyncio.run(_require_fresh_localnet_intent(
+                _SequencedPool([row, latest]), row["intent_id"], row["account_id"],
+                row["mint"], "pump", row["bonding_curve_address"],
+                row["route_fingerprint_sha256"],
+            ))
+
     def test_localnet_intent_requires_exact_fresh_route_and_digest(self):
         row, latest = self._fresh_intent_rows()
         pool = _SequencedPool([row, latest])
