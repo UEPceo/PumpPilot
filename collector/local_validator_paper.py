@@ -502,7 +502,13 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             if not isinstance(simulated_accounts, list) or len(simulated_accounts) != 2:
                 raise LocalValidatorError("local_validator_simulation_accounts_missing")
             simulated_state = {"context": sim.get("context"), "value": simulated_accounts}
-            simulation_fee = _simulation_fee_lamports(sim_value)
+            fee_for_message = await self._rpc(session, "getFeeForMessage", [
+                base64.b64encode(bytes(signed.message)).decode("ascii"),
+                {"commitment": "confirmed"},
+            ])
+            simulation_fee = fee_for_message.get("value") if isinstance(fee_for_message, dict) else None
+            if isinstance(simulation_fee, bool) or not isinstance(simulation_fee, int) or simulation_fee < 0:
+                raise LocalValidatorError("local_validator_message_fee_missing")
             if quote_mode == "token":
                 simulation_deltas = validate_simulated_token_deltas(
                     before=before, simulated=simulated_state,
@@ -602,7 +608,7 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
         if isinstance(network_fee, bool) or not isinstance(network_fee, int) or network_fee < 0:
             raise LocalValidatorError("local_validator_network_fee_missing")
         if simulation_fee != network_fee:
-            raise LocalValidatorError("local_validator_simulation_finalized_fee_mismatch")
+            raise LocalValidatorError("local_validator_message_finalized_fee_mismatch")
         simulation_values = simulated_state.get("value", [])
         simulation_evidence = {
             "origin": "local_validator_simulation",
@@ -613,7 +619,8 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             "output_amount_raw": simulation_deltas["output_amount_raw"],
             "expected_input_raw": expected_input_raw,
             "minimum_output_raw": minimum_output_raw,
-            "network_fee_lamports": simulation_fee,
+            "message_fee_lamports": simulation_fee,
+            "network_fee_lamports": network_fee,
             "pre_state_digest": _account_state_digest(before_values, addresses),
             "post_state_digest": _account_state_digest(simulation_values, addresses),
             "signature_verified": True,
