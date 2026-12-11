@@ -611,8 +611,13 @@ fn process_local_validator_roundtrips(
                 continue;
             }
         };
+        // The localnet runner already revalidated the immutable intent before
+        // and after validator startup. Import may happen minutes later, so replay
+        // the evidence against its own signed snapshot clock, not wall-clock now;
+        // otherwise valid historical provenance would expire while SELL is running.
+        let snapshot_clock_ms = envelope.generated_at_ms;
         let build = match adapt_collector_strategy_input_with_max_age(
-            envelope, &pair.mint, now_ms(), MAX_LOCALNET_INTENT_ENVELOPE_AGE_MS,
+            envelope, &pair.mint, snapshot_clock_ms, MAX_LOCALNET_INTENT_ENVELOPE_AGE_MS,
         ) {
             Ok(value) if value.missing_evidence.is_empty() => value,
             Ok(value) => {
