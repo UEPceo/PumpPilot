@@ -128,6 +128,17 @@ def parse_execution_order(
     route_plan = payload.get("routePlan")
     if not isinstance(route_plan, list) or not route_plan:
         raise LiveOrderPreflightError("route_plan_missing")
+    raw_amm_allowlist = os.getenv("PUMPPILOT_LIVE_ALLOWED_AMM_PROGRAM_IDS", "").strip()
+    allowed_amm_program_ids = {
+        item.strip() for item in raw_amm_allowlist.split(",") if item.strip()
+    }
+    if not allowed_amm_program_ids:
+        raise LiveOrderPreflightError("jupiter_amm_owner_allowlist_missing")
+    try:
+        for program_id in allowed_amm_program_ids:
+            Pubkey.from_string(program_id)
+    except Exception:
+        raise LiveOrderPreflightError("jupiter_amm_owner_allowlist_invalid") from None
     labels = []
     route_pools = []
     for item in route_plan:
@@ -173,6 +184,7 @@ def parse_execution_order(
         "router": router,
         "route_labels": labels,
         "route_pools": route_pools,
+        "allowed_amm_program_ids": sorted(allowed_amm_program_ids),
         "price_impact": str(impact),
         "fee_bps": float(fee_bps),
         "fee_mint": payload.get("feeMint"),
@@ -485,10 +497,10 @@ def derive_jupiter_user_token_accounts(*, taker: str, mint: str, token_program: 
 
 def validate_jupiter_route_pool_owner_evidence(
     *, route_pools: list[str], instruction_account_evidence: list[dict],
-    invoked_program_ids: list[str], account_snapshots: dict,
+    allowed_amm_program_ids: list[str], account_snapshots: dict,
 ) -> list[dict]:
     """Bind every Jupiter routePlan AMM pool to a referenced, non-executable account
-    whose owner is one of the transaction's invoked, allowlisted programs.
+    whose owner is in the separately configured AMM program allowlist.
     """
     if not isinstance(route_pools, list) or not route_pools:
         raise LiveOrderPreflightError("jupiter_route_pool_evidence_missing")
@@ -510,7 +522,9 @@ def validate_jupiter_route_pool_owner_evidence(
         item.get("address"): item for item in snapshots
         if isinstance(item, dict) and isinstance(item.get("address"), str)
     }
-    invoked = set(invoked_program_ids) if isinstance(invoked_program_ids, list) else set()
+    allowed_owners = set(allowed_amm_program_ids) if isinstance(allowed_amm_program_ids, list) else set()
+    if not allowed_owners:
+        raise LiveOrderPreflightError("jupiter_amm_owner_allowlist_missing")
     evidence = []
     for pool in route_pools:
         snapshot = snapshots_by_address.get(pool)
@@ -519,12 +533,12 @@ def validate_jupiter_route_pool_owner_evidence(
         if (not isinstance(pre, dict) or not isinstance(post, dict)
                 or pre.get("executable") is not False
                 or post.get("executable") is not False
-                or pre.get("owner") not in invoked
+                or pre.get("owner") not in allowed_owners
                 or pre.get("owner") != post.get("owner")):
             raise LiveOrderPreflightError("jupiter_route_pool_owner_not_bound_to_invoked_program")
         evidence.append({
             "pool": pool, "owner_program": pre["owner"],
-            "owner_is_invoked_program": True,
+            "owner_is_allowlisted_amm_program": True,
             "pool_is_non_executable": True,
             "pre_post_owner_stable": True,
         })
@@ -592,7 +606,7 @@ async def run_live_order_preflight(
     pool_owner_evidence = validate_jupiter_route_pool_owner_evidence(
         route_pools=route_pools,
         instruction_account_evidence=instruction_account_evidence,
-        invoked_program_ids=buy["transaction_integrity"].get("invoked_program_ids", []),
+        allowed_amm_program_ids=buy.get("allowed_amm_program_ids", []),
         account_snapshots=simulation.get("account_snapshots"),
     )
     round_trip_return = (
