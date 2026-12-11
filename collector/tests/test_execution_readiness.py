@@ -1,0 +1,139 @@
+import unittest
+from datetime import datetime, timezone
+
+from collector.execution_readiness import assess_execution_readiness
+
+
+NOW = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+HASH = "a" * 64
+
+
+def leg(direction):
+    buy = direction == "buy"
+    return {
+        "mint": "mint-example",
+        "owner": "paper-owner",
+        "route_bound": True,
+        "transaction_sha256": HASH,
+        "observed_at": NOW,
+        "expected_token_delta_raw": 900 if buy else -900,
+        "expected_quote_delta_lamports": -100_000_000 if buy else 105_000_000,
+        "fee_schedule": {
+            "complete": True,
+            "account_digest": "b" * 64,
+            "source_slot": 100,
+            "observed_slot": 101,
+            "max_slot_age": 2,
+            "observed_at": NOW,
+            "protocol_fee_bps": 50,
+            "creator_fee_bps": 25,
+            "lp_fee_bps": 20,
+            "block0_fee_bps": 0,
+        },
+        "ata": {
+            "state": "existing",
+            "account_state_verified": True,
+            "rent_lamports": 0,
+            "observed_at": NOW,
+            "owner": "paper-owner",
+            "mint": "mint-example",
+        },
+        "jito_tip_policy": {"mode": "none", "explicit": True},
+        "simulation": {
+            "status": "success",
+            "err": None,
+            "transaction_sha256": HASH,
+            "provider_count": 2,
+            "provider_agreement": True,
+            "provider_slots": [101, 102],
+            "observed_at": NOW,
+            "pre_token_raw": 0 if buy else 900,
+            "post_token_raw": 900 if buy else 0,
+            "pre_quote_lamports": 200_000_000 if buy else 100_000_000,
+            "post_quote_lamports": 100_000_000 if buy else 205_000_000,
+            "protocol_fee_lamports": 50_000,
+            "creator_fee_lamports": 25_000,
+            "lp_fee_lamports": 20_000,
+            "block0_fee_lamports": 0,
+            "network_fee_lamports": 5_000,
+            "priority_fee_lamports": 10_000,
+            "rent_lamports": 0,
+            "jito_tip_lamports": 0,
+            "token_transfer_fee_raw": 100 if buy else 50,
+            "fee_schedule_digest": "b" * 64,
+        },
+    }
+
+
+def evidence():
+    return {
+        "mint": "mint-example",
+        "owner": "paper-owner",
+        "buy": leg("buy"),
+        "sell": leg("sell"),
+    }
+
+
+class ExecutionReadinessTests(unittest.TestCase):
+    def assess(self, payload=None):
+        return assess_execution_readiness(payload or evidence(), now=NOW)
+
+    def test_complete_dual_simulated_round_trip_is_ready(self):
+        result = self.assess()
+        self.assertTrue(result.fee_schedule_complete)
+        self.assertTrue(result.execution_ready)
+        self.assertEqual(result.reasons, ())
+        self.assertEqual(result.net_cost_lamports, 90_000)
+        self.assertEqual(result.net_proceeds_lamports, 90_000)
+
+    def test_missing_simulation_or_fee_schedule_fails_closed(self):
+        payload = evidence()
+        payload["buy"]["simulation"] = None
+        result = self.assess(payload)
+        self.assertFalse(result.execution_ready)
+        self.assertIn("buy_simulation_missing", result.reasons)
+
+        payload = evidence()
+        payload["sell"]["fee_schedule"]["complete"] = False
+        result = self.assess(payload)
+        self.assertFalse(result.fee_schedule_complete)
+        self.assertIn("fee_schedule_incomplete", result.reasons)
+
+    def test_transaction_identity_and_exact_deltas_are_bound(self):
+        payload = evidence()
+        payload["buy"]["simulation"]["transaction_sha256"] = "c" * 64
+        self.assertIn("buy_simulation_transaction_mismatch", self.assess(payload).reasons)
+
+        payload = evidence()
+        payload["sell"]["simulation"]["post_quote_lamports"] += 1
+        self.assertIn("sell_exact_delta_mismatch", self.assess(payload).reasons)
+
+    def test_rpc_quorum_and_slot_agreement_are_required(self):
+        payload = evidence()
+        payload["buy"]["simulation"]["provider_count"] = 1
+        self.assertIn("buy_simulation_quorum_missing", self.assess(payload).reasons)
+
+        payload = evidence()
+        payload["sell"]["simulation"]["provider_slots"] = [100, 104]
+        self.assertIn("sell_simulation_slot_disagreement", self.assess(payload).reasons)
+
+    def test_ata_rent_and_jito_policy_must_reconcile(self):
+        payload = evidence()
+        payload["buy"]["ata"]["state"] = "create"
+        payload["buy"]["ata"]["rent_lamports"] = 2_039_280
+        self.assertIn("buy_ata_rent_simulation_mismatch", self.assess(payload).reasons)
+
+        payload = evidence()
+        payload["sell"]["jito_tip_policy"] = {"mode": "none", "explicit": False}
+        self.assertIn("jito_zero_tip_not_explicit", self.assess(payload).reasons)
+
+    def test_stale_evidence_never_becomes_execution_ready(self):
+        payload = evidence()
+        payload["buy"]["simulation"]["observed_at"] = datetime(
+            2026, 12, 11, 11, 59, 50, tzinfo=timezone.utc
+        )
+        self.assertIn("buy_simulation_stale", self.assess(payload).reasons)
+
+
+if __name__ == "__main__":
+    unittest.main()
