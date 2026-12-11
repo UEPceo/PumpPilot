@@ -22,6 +22,7 @@ from collector.localnet_pump_fixture import _load_manifest
 from collector.pump_instruction_builder import (
     ASSOCIATED_TOKEN_PROGRAM_ID,
     BUYBACK_FEE_RECIPIENT_WALLETS,
+    PUMP_FEE_PROGRAM_ID,
     PUMP_PROGRAM_ID,
     PUMPSWAP_PROGRAM_ID,
     SYSTEM_PROGRAM_ID,
@@ -174,25 +175,67 @@ class LocalP0FixtureTests(unittest.TestCase):
         finally:
             manifest_path.unlink(missing_ok=True)
 
-    def test_auto_pump_manifest_verifies_exact_curve_pda_owners_and_layout(self):
-        mint = str(Pubkey.new_unique())
+    def _pump_manifest_rpc_fixture(self, mint, curve_data, *, curve_owner=None, mint_owner=None,
+                                    complete_override=None, disagree=False):
+        import base64
         curve = str(Pubkey.find_program_address(
             [b"bonding-curve", bytes(Pubkey.from_string(mint))], PUMP_PROGRAM_ID,
         )[0])
+        global_pda = str(Pubkey.find_program_address([b"global"], PUMP_PROGRAM_ID)[0])
+        fee_config = str(Pubkey.find_program_address(
+            [b"fee_config", bytes(PUMP_PROGRAM_ID)], PUMP_FEE_PROGRAM_ID,
+        )[0])
+        event = str(Pubkey.find_program_address([b"__event_authority"], PUMP_PROGRAM_ID)[0])
+        curve_base = str(Pubkey.find_program_address(
+            [bytes(Pubkey.from_string(curve)), bytes(TOKEN_PROGRAM_ID), bytes(Pubkey.from_string(mint))],
+            ASSOCIATED_TOKEN_PROGRAM_ID,
+        )[0])
+        curve_quote = str(Pubkey.find_program_address(
+            [bytes(Pubkey.from_string(curve)), bytes(TOKEN_PROGRAM_ID), bytes(WSOL_MINT)],
+            ASSOCIATED_TOKEN_PROGRAM_ID,
+        )[0])
+        owners = {
+            mint: mint_owner or str(TOKEN_PROGRAM_ID),
+            curve: curve_owner or str(PUMP_PROGRAM_ID),
+            str(WSOL_MINT): str(TOKEN_PROGRAM_ID),
+            global_pda: str(PUMP_PROGRAM_ID),
+            fee_config: str(PUMP_FEE_PROGRAM_ID),
+            event: str(PUMP_PROGRAM_ID),
+            curve_base: str(TOKEN_PROGRAM_ID),
+            curve_quote: str(TOKEN_PROGRAM_ID),
+        }
+        curve_bytes = bytearray(curve_data)
+        if complete_override is not None:
+            curve_bytes[48] = complete_override
+        encoded_curve = base64.b64encode(curve_bytes).decode("ascii")
+
+        def rpc(url, _method, params, _bearer=None):
+            address = params[0]
+            encoded = encoded_curve if address == curve else base64.b64encode(b"AQID").decode("ascii")
+            if disagree and "rpc-b" in url and address == fee_config:
+                encoded = base64.b64encode(b"DIFFERENT").decode("ascii")
+            slot = 500 if "rpc-a" in url else 501
+            return {
+                "context": {"slot": slot},
+                "value": {"owner": owners[address], "data": [encoded, "base64"]},
+            }
+        env = {
+            "SOLANA_PROVIDER_A_HTTP": "https://rpc-a.example",
+            "SOLANA_PROVIDER_B_HTTP": "https://rpc-b.example",
+            "PUMP_LOCALNET_SOURCE_RPC": "https://rpc-a.example",
+        }
+        return env, rpc, curve
+
+    def test_auto_pump_manifest_verifies_exact_curve_pda_owners_and_dual_rpc_state(self):
+        import base64
+        mint = str(Pubkey.new_unique())
         curve_data = bytearray(206)
         curve_data[:8] = bytes.fromhex("17b7f83760d8ac60")
         curve_data[48] = 0
-        import base64
-        encoded_curve = base64.b64encode(curve_data).decode("ascii")
-
-        def rpc(_url, _method, params):
-            address = params[0]
-            owner = str(PUMP_PROGRAM_ID) if address == curve else str(TOKEN_PROGRAM_ID)
-            data = [encoded_curve, "base64"] if address == curve else ["AQID", "base64"]
-            return {"context": {"slot": 500}, "value": {"owner": owner, "data": data}}
-
-        with patch.dict("os.environ", {"PUMP_LOCALNET_SOURCE_RPC": "https://rpc.example"}), \
-             patch("collector.local_p0_roundtrip._rpc", side_effect=rpc):
+        env, rpc, curve = self._pump_manifest_rpc_fixture(mint, curve_data)
+        with patch.dict("os.environ", env), patch(
+            "collector.local_p0_roundtrip._rpc", side_effect=rpc,
+        ):
             manifest_path, selected = asyncio.run(_auto_pump_manifest(mint, curve, 499))
         try:
             venue, accounts, clone_accounts = _load_manifest(manifest_path)
@@ -201,42 +244,50 @@ class LocalP0FixtureTests(unittest.TestCase):
             self.assertEqual(accounts["base_mint"], mint)
             self.assertTrue(selected["curve_owner_verified"])
             self.assertTrue(selected["curve_layout_verified"])
+            self.assertTrue(selected["global_pda_verified"])
+            self.assertTrue(selected["fee_config_pda_verified"])
+            self.assertTrue(selected["curve_vault_atas_verified"])
+            self.assertTrue(selected["dual_rpc_account_state_agreement"])
             self.assertIn(curve, clone_accounts)
         finally:
             manifest_path.unlink(missing_ok=True)
 
-    def test_auto_pump_manifest_rejects_wrong_curve_owner_token2022_and_graduated_curve(self):
+    def test_auto_pump_manifest_rejects_wrong_owner_token2022_graduation_and_rpc_disagreement(self):
         mint = str(Pubkey.new_unique())
-        curve = str(Pubkey.find_program_address(
-            [b"bonding-curve", bytes(Pubkey.from_string(mint))], PUMP_PROGRAM_ID,
-        )[0])
         curve_data = bytearray(206)
         curve_data[:8] = bytes.fromhex("17b7f83760d8ac60")
         curve_data[48] = 0
-        import base64
-        encoded_curve = base64.b64encode(curve_data).decode("ascii")
+        cases = (
+            ({"curve_owner": str(PUMPSWAP_PROGRAM_ID)}, "bonding_curve_owner_mismatch"),
+            ({"mint_owner": str(TOKEN_2022_PROGRAM_ID)}, "requires_legacy_spl_mint"),
+            ({"complete_override": 1}, "already_graduated"),
+            ({"disagree": True}, "account_quorum_mismatch"),
+        )
+        with patch.dict("os.environ", {
+            "SOLANA_PROVIDER_A_HTTP": "https://rpc-a.example",
+            "SOLANA_PROVIDER_B_HTTP": "https://rpc-b.example",
+            "PUMP_LOCALNET_SOURCE_RPC": "https://rpc-a.example",
+        }):
+            for kwargs, error in cases:
+                _env, rpc, _curve = self._pump_manifest_rpc_fixture(mint, curve_data, **kwargs)
+                with patch("collector.local_p0_roundtrip._rpc", side_effect=rpc):
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        asyncio.run(_auto_pump_manifest(mint))
 
-        def rpc_factory(curve_owner=str(PUMP_PROGRAM_ID), mint_owner=str(TOKEN_PROGRAM_ID), complete=0):
-            data = bytearray(curve_data)
-            data[48] = complete
-            encoded = base64.b64encode(data).decode("ascii")
-            def rpc(_url, _method, params):
-                address = params[0]
-                owner = curve_owner if address == curve else mint_owner if address == mint else str(TOKEN_PROGRAM_ID)
-                payload = [encoded, "base64"] if address == curve else ["AQID", "base64"]
-                return {"context": {"slot": 500}, "value": {"owner": owner, "data": payload}}
-            return rpc
-
-        with patch.dict("os.environ", {"PUMP_LOCALNET_SOURCE_RPC": "https://rpc.example"}):
-            with patch("collector.local_p0_roundtrip._rpc", side_effect=rpc_factory(curve_owner=str(PUMPSWAP_PROGRAM_ID))):
-                with self.assertRaisesRegex(RuntimeError, "bonding_curve_owner_mismatch"):
-                    asyncio.run(_auto_pump_manifest(mint))
-            with patch("collector.local_p0_roundtrip._rpc", side_effect=rpc_factory(mint_owner=str(TOKEN_2022_PROGRAM_ID))):
-                with self.assertRaisesRegex(RuntimeError, "requires_legacy_spl_mint"):
-                    asyncio.run(_auto_pump_manifest(mint))
-            with patch("collector.local_p0_roundtrip._rpc", side_effect=rpc_factory(complete=1)):
-                with self.assertRaisesRegex(RuntimeError, "already_graduated"):
-                    asyncio.run(_auto_pump_manifest(mint))
+    def test_auto_pump_manifest_rejects_same_provider_host_and_single_rpc_configuration(self):
+        mint = str(Pubkey.new_unique())
+        with patch.dict("os.environ", {
+            "SOLANA_PROVIDER_A_HTTP": "https://same.example/a",
+            "SOLANA_PROVIDER_B_HTTP": "https://same.example/b",
+            "PUMP_LOCALNET_SOURCE_RPC": "https://same.example/a",
+        }):
+            with self.assertRaisesRegex(RuntimeError, "not_independent"):
+                asyncio.run(_auto_pump_manifest(mint))
+        with patch.dict("os.environ", {
+            "PUMP_LOCALNET_SOURCE_RPC": "https://rpc-a.example",
+        }, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "requires_two_https_rpc"):
+                asyncio.run(_auto_pump_manifest(mint))
 
     def test_auto_manifest_rejects_token2022_and_stale_or_missing_candidates(self):
         pool, mint = str(Pubkey.new_unique()), str(Pubkey.new_unique())
