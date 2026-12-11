@@ -1128,11 +1128,10 @@ fn open_candidate_paper_position(
         fee_fraction,
         slippage_fraction,
     };
-    // Bind the persisted decision to the PumpSwap route the localnet worker
-    // would execute. Route identity comes from the candidate's dual-RPC
-    // PumpSwap quote; `verified` is true only because the entry economics
-    // were assessed on that same PumpSwap quote above (see
-    // PUMPSWAP_ROUTE_FILL_BINDING_ENABLED).
+    // Persist the observed PumpSwap pool identity for audit, but do not
+    // authorize it as the PAPER fill route: the fill fields are sourced from
+    // Jupiter. The worker predicate requires verified=true, which remains
+    // disabled until the actual fill is priced from this same PumpSwap pool.
     let route_binding = verify_pumpswap_route_binding(
         pumpfun_pumpswap_quote,
         now_ms(),
@@ -2116,7 +2115,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn pumpswap_route_binding_rejects_missing_stale_and_wrong_source_quotes() {
         let now = 1_766_000_000_000u64;
         assert_eq!(
@@ -2179,11 +2177,10 @@ mod tests {
             "{{\"execution_route\":{},\"strategy_route\":{}}}",
             &json, &json
         );
-        assert!(entry_evidence.contains("\"execution_route\":{{\"venue\":\"pumpswap\""));
-        assert!(entry_evidence.contains("\"strategy_route\":{{\"venue\":\"pumpswap\""));
+        assert!(entry_evidence.contains("\"execution_route\":{\"venue\":\"pumpswap\""));
+        assert!(entry_evidence.contains("\"strategy_route\":{\"venue\":\"pumpswap\""));
     }
 
-    #[test]
     #[test]
     fn pumpswap_quote_parser_reads_full_round_trip_payload() {
         let now = 1_766_000_000_000u64;
