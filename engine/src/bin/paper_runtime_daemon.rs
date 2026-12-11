@@ -1355,7 +1355,7 @@ fn process_candidate_preselection(
                     // A localnet intent is eligible only after PumpSwap economics
                     // are assessed on the exact route the runner will use.
                     let mut pumpswap_assessment_json =
-                        "{\\"status\\":\\"not_assessed\\",\\"venue\\":\\"pumpswap\\",\\"quote_model_eligible\\":false}".to_string();
+                        "{\"status\":\"not_assessed\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false}".to_string();
                     if matches!(
                         decision.action,
                         pumppilot_engine::strategy::EntryAction::EnterPaper
@@ -1395,9 +1395,9 @@ fn process_candidate_preselection(
                                     let stressed = assessment.stressed_net_return_pct
                                         .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
                                     let reasons = assessment.reasons.iter()
-                                        .map(|reason| format!("\\"{}\\"", reason)).collect::<Vec<_>>().join(",");
+                                        .map(|reason| format!("\"{}\"", reason)).collect::<Vec<_>>().join(",");
                                     pumpswap_assessment_json = format!(
-                                        "{{\\"status\\":\\"assessed\\",\\"venue\\":\\"pumpswap\\",\\"pool_address\\":\\"{}\\",\\"slot\\":{},\\"observed_at_ms\\":{},\\"quote_input_raw\\":{},\\"quote_age_ms\\":{},\\"costs_complete\\":{},\\"round_trip_cost_fraction\\":{},\\"model_stressed_net_return_pct\\":{},\\"quote_model_eligible\\":true,\\"route_identity_verified\\":true,\\"reasons\\":[{}]}}",
+                                        "{{\"status\":\"assessed\",\"venue\":\"pumpswap\",\"pool_address\":\"{}\",\"slot\":{},\"observed_at_ms\":{},\"quote_input_raw\":{},\"quote_age_ms\":{},\"costs_complete\":{},\"round_trip_cost_fraction\":{},\"model_stressed_net_return_pct\":{},\"quote_model_eligible\":true,\"route_identity_verified\":true,\"reasons\":[{}]}}",
                                         route_binding.pool, route_binding.slot, route_binding.observed_at_ms,
                                         route_binding.quote_input_raw, quote.quote_age_ms, quote.costs_complete,
                                         cost, stressed, reasons,
@@ -1467,7 +1467,7 @@ fn process_candidate_preselection(
         // quote-only simulated entry was durably recorded. No live authorization is emitted.
         let audit_source_envelope = audit_safe_collector_envelope(&source_envelope);
         let evidence_json = format!(
-            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\\":{},\\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
+            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
             state, score, flow, buyers, sellers, candles,
             age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             readiness_evidence, adapter_status, audit_source_envelope, missing_evidence, pumpfun_curve_quote,
@@ -1476,10 +1476,10 @@ fn process_candidate_preselection(
         // Do not publish an EnterPaper decision until the persistent PAPER
         // position has actually been committed. The localnet worker consumes the
         // newest decision, so a pending WATCH must remain authoritative across crashes.
-        let entry_candidate = quote_assessment_json.contains("\\"quote_model_eligible\\":true")
-            && pumpswap_assessment_json.contains("\\"quote_model_eligible\\":true")
-            && (decision_json.contains("\\"action\\":\\"EnterPaper\\"")
-                || decision_json.contains("\\"action\\":\\"EnterPaperResearch\\""));
+        let entry_candidate = quote_assessment_json.contains("\"quote_model_eligible\":true")
+            && pumpswap_assessment_json.contains("\"quote_model_eligible\":true")
+            && (decision_json.contains("\"action\":\"EnterPaper\"")
+                || decision_json.contains("\"action\":\"EnterPaperResearch\""));
         // Strategy observations are not fills. Persist the final decision first,
         // then enqueue a separate localnet intent after exact PumpSwap economics
         // and route identity have passed. No prior paper_decisions row is needed.
