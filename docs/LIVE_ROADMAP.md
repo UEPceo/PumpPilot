@@ -2,8 +2,8 @@
 
 > Documento de trabajo para que otro agente pueda seguir la tarea paso a paso.
 > Fecha de redacción: 10 dic 2026; última actualización: 11 dic 2026. Estado
-> verificado contra `main @ 3eb3cfb5` (merge de la PR #412, 11 dic 2026
-> 04:07 CET).
+> verificado contra `main @ 67e7717b` (merge de la PR #416, 11 dic 2026
+> 09:10 CET).
 > Actualizar este documento en cada cambio de fase: cambiar el Estado, la fecha
 > y el commit de `main`, nunca borrar el historial de lo ya hecho.
 
@@ -21,7 +21,7 @@ haya cohorte cerrada, `expected_gross_edge_fraction` sigue en `None`,
 fail-closed. Si el edge no aparece en los datos, se alarga la calibración; no
 se fabrica un número para abrir la puerta.
 
-## 1. Estado actual verificado (11 dic 2026, `main @ 3eb3cfb5`)
+## 1. Estado actual verificado (11 dic 2026, `main @ 67e7717b`)
 
 Todo lo de esta sección está fusionado en `main` con CI 14/14 en verde, salvo
 que se indique lo contrario. La implementación está completa en el repo; nada
@@ -113,34 +113,51 @@ de esto está desplegado en la VPS ni activado.
   chat.** Si una credencial se expone alguna vez, se rota en su panel y se
   vuelve a guardar por el flujo seguro.
 
-### 1.6 Estado de la VPS — PENDIENTE (secuencia en curso)
+### 1.6 Estado de la VPS — EN CURSO (Fase A: A1 hecho, A2 en curso)
 
 - Último parte verificado por el usuario el 10 dic 09:09–09:40 CET:
   `pumppilot-api-1` Up 32 h (healthy), `pumppilot-collector-1` Exited (137)
   hace 23 h, `pumppilot-migrate-1` Exited (0), `pumppilot-paper-runtime-1`
   Up 32 h, `pumppilot-postgres-1` Up 6 días (healthy). **Collector parado,
   sin ingesta nueva.**
-- Bucle de caducidad en tmux (sesión `expire`): último parte del usuario el
-  10 dic 14:48 CET con lotes de 16.645, 16.598, 15.429 y 29.176; **aún sin
-  `DONE expire`**. Las últimas filas ingeridas antes de parar el collector no
-  cumplen 48 h hasta la mañana del 11 dic.
+- **A1 HECHO el 11 dic 09:18 CET:** el usuario avisó de que salió
+  `DONE expire` (tmux `expire` mostró `expired batch: UPDATE 0` y
+  `DONE expire`). Ya no queda ningún pending de más de 48 h.
+- **A2 EN CURSO desde el 11 dic 09:35 CET:** bucle de borrado en tmux
+  (sesión `delete`) con la herramienta sancionada del repo
+  `python -m collector.raw_retention` (un ciclo acotado expire+delete con
+  los mismos ajustes validados del loop, imprime
+  `{"expired": N, "deleted": M}`), lotes de 5.000
+  (`COLLECTOR_RAW_RETENTION_BATCH=5000`), hasta `DONE delete`. Borra filas
+  terminales (decoded, `no_matching_instruction`, `failed_transaction`,
+  `expired`) con más de 48 h, que es la retención diseñada. Comando exacto
+  en el paso A2.
 - Cuenta PAPER `research`: `paused=true`, `entries_frozen=true` (freeze de
   integridad del 6 dic por `paper_runtime_reconciliation_failed` y
   `snapshot_transport_or_validation_failure`; el script no la descongela).
 - La VPS va muy por detrás de `main`: checkout en `c9e011f` (PR #356);
-  necesitará pull al `main` vigente (`3eb3cfb5` al redactar esta
+  necesitará pull al `main` vigente (`67e7717b` al redactar esta
   actualización; si hay merges posteriores, usar el HEAD vigente) antes de
   desplegar.
 - En `/opt/PumpPilot`, `docker compose` solo funciona con
   `--env-file deployment/.env -f deployment/docker-compose.yml`.
 
+### 1.7 Apagado graceful del collector — HECHO (PR #416)
+
+- **PR #416** (merge `67e7717b`, CI 14/14): apagado graceful del collector
+  con SIGTERM (docker stop drena la cola de decode en vez de matar a mitad
+  de ingesta), `stop_grace_period` 200 s en ambos compose; cierra el hueco
+  P2-10 de la auditoría del 9 dic. Solo aplica en el próximo despliegue,
+  sin cambio en la VPS.
+
 ## 2. Fase A — Secuencia VPS (bloqueante para todo lo demás)
 
-**Estado: PENDIENTE.** Esperar a que el usuario avise de que salió
-`DONE expire`. Después, guiado como root por consola, con bloques completos
-copiables, un paso cada vez. Nada de esto se hace sin el sí explícito del
-usuario en el chat para cada paso de la secuencia. Todos los comandos se
-ejecutan como root en `/opt/PumpPilot`; `docker compose` solo funciona con
+**Estado: EN CURSO.** El `DONE expire` ya salió (11 dic 09:18 CET) y el
+paso A1 está hecho; el paso A2 (borrado) está corriendo. Después, guiado
+como root por consola, con bloques completos copiables, un paso cada vez.
+Nada de esto se hace sin el sí explícito del usuario en el chat para cada
+paso de la secuencia. Todos los comandos se ejecutan como root en
+`/opt/PumpPilot`; `docker compose` solo funciona con
 `--env-file deployment/.env -f deployment/docker-compose.yml`.
 
 ### Disparador
@@ -153,6 +170,9 @@ ejecutan como root en `/opt/PumpPilot`; `docker compose` solo funciona con
 
 ### Paso A1 — Confirmar que no quedan pending > 48 h
 
+**Estado: HECHO el 11 dic 09:18 CET** (tmux `expire`: `expired batch:
+UPDATE 0` y `DONE expire`).
+
 - **Criterio de terminado:** aparece `DONE expire` y el conteo de pending
   > 48 h es 0 (filas de `collector_raw_notifications` con
   `decode_status = 'pending'` e ingestadas hace más de 48 h). El bucle de
@@ -163,10 +183,24 @@ ejecutan como root en `/opt/PumpPilot`; `docker compose` solo funciona con
 
 ### Paso A2 — Borrar expiradas por lotes hasta `DONE delete`
 
-- Borrar las filas en estado `expired` por lotes, en tmux, con el mismo
-  patrón por lotes que el bucle de caducidad (el bucle se para solo al
-  vaciarse). No borrar de una sola vez: la tabla es de decenas de GB y un
-  borrado único bloquearía la base de datos.
+**Estado: EN CURSO desde el 11 dic 09:35 CET** (sesión tmux `delete`,
+comando de abajo ejecutado).
+
+- Borrar las filas terminales con más de 48 h con la herramienta sancionada
+  del repo, `python -m collector.raw_retention`: un ciclo acotado
+  expire+delete con los mismos ajustes validados del loop, que imprime
+  `{"expired": N, "deleted": M}`. Borra filas terminales (decoded,
+  `no_matching_instruction`, `failed_transaction`, `expired`) con más de
+  48 h, que es la retención diseñada, no solo las `expired`. No borrar de
+  una sola vez: la tabla es de decenas de GB y un borrado único bloquearía
+  la base de datos. El bucle se para solo al vaciarse.
+- Como root en `/opt/PumpPilot`, en una sesión tmux nueva:
+  ```
+  tmux new -s delete
+  cd /opt/PumpPilot
+  while true; do out=$(docker compose --env-file deployment/.env -f deployment/docker-compose.yml run --rm --no-deps -e COLLECTOR_RAW_RETENTION_BATCH=5000 collector python -m collector.raw_retention) || { echo "ERROR: $out"; break; }; echo "$out"; echo "$out" | grep -q '"deleted": 0' && echo "DONE delete" && break; sleep 2; done
+  ```
+  Para ver el progreso: `tmux capture-pane -t delete -p | tail -5`.
 - **Criterio de terminado:** aparece `DONE delete`.
 
 ### Paso A3 — `VACUUM FULL collector_raw_notifications` con el collector parado
@@ -187,8 +221,8 @@ ejecutan como root en `/opt/PumpPilot`; `docker compose` solo funciona con
   cd /opt/PumpPilot && git pull
   bash deployment/apply_vps_update.sh
   ```
-  El `main` vigente al redactar esta actualización es `3eb3cfb5` (merge de
-  la PR #412); si hay merges posteriores, desplegar el HEAD vigente.
+  El `main` vigente al redactar esta actualización es `67e7717b` (merge de
+  la PR #416); si hay merges posteriores, desplegar el HEAD vigente.
 - Verificar: servicios en marcha, migraciones 064–071 aplicadas, LIVE
   disabled, flags Devnet signing/broadcast en false.
 - **Criterio de terminado:**
@@ -291,6 +325,18 @@ rebase-merge.
 | C6 | Superficie Android del kill switch | PR fusionada, CI 14/14 |
 | C7 | Exención de edge en el import localnet (P0-2) | PR fusionada, CI 14/14 |
 | C8 | Higiene Turnkey pendiente: la clave API debe seguir siendo un usuario de servicio no-root en la sub-org dedicada, solo firma en la key Devnet; rotar de inmediato si se expone | Verificado y documentado en `docs/SECURITY.md` |
+
+**PR #414 — EN BORRADOR, fusión en pausa.** Gate estricto de evidencia de
+ejecución simulada (`collector/execution_readiness.py`), fail-closed:
+valida evidencia (fees, simulación, hash de tx, acuerdo dual-RPC, deltas,
+ATA/rent, Jito) sin simular, firmar ni emitir, sin tocar promoción ni
+entradas PAPER. Head actual `27364c86` (49 commits, +983/−62, 15 ficheros;
+CI 14/14 en verde en ese head). ChatGPT sigue trabajando en ella y amplía
+el alcance: va a cerrar la conexión real entre la evidencia de ejecución y
+el circuito PAPER (que `execution_ready` solo pueda activarse a partir de
+esa evidencia), no solo validaciones aisladas. Eso ya no es el gate
+solo-validación, así que cuando aterrice habrá que **re-revisar el diff
+entero antes de fusionar**. No fusionar hasta que el usuario diga.
 
 ## 5. Fase D — Modo calibración PAPER y cohorte
 
