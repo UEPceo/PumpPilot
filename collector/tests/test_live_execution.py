@@ -184,8 +184,10 @@ class _FakeRpcSession:
         if method == "getGenesisHash":
             result = RPC_GENESIS
         elif method == "simulateTransaction":
+            is_unsigned = (params[1] or {}).get("sigVerify") is False
+            err = {"InstructionError": [0, "Custom"]} if self.fail_unsigned_simulation and is_unsigned else None
             result = {"context": {"slot": 100},
-                      "value": {"err": None, "unitsConsumed": 1000}}
+                      "value": {"err": err, "unitsConsumed": 1000}}
         elif method == "isBlockhashValid":
             result = {"value": True}
         elif method == "getSignatureStatuses":
@@ -328,9 +330,26 @@ class LiveRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["actual_output_amount_raw"], 950000)
         self.assertEqual(journal.rows[request["execution_id"]]["status"], "reconciled")
         event_types = [e["event_type"] for e in journal.events]
-        for expected in ("gate_passed", "turnkey_signed", "dual_simulation_passed",
-                         "broadcast_accepted", "provider_finalized", "balances_reconciled"):
+        for expected in ("gate_passed", "unsigned_dual_simulation_passed", "turnkey_signed",
+                         "dual_simulation_passed", "broadcast_accepted",
+                         "provider_finalized", "balances_reconciled"):
             self.assertIn(expected, event_types)
+
+    async def test_unsigned_simulation_failure_blocks_before_turnkey_signing(self):
+        journal = _MemoryJournal()
+        request = _buy_request()
+        plan = _jupiter_plan(request)
+        session = _FakeRpcSession(signature="1" * 64, fail_unsigned_simulation=True)
+        with self._patched(journal):
+            with patch("collector.live_execution._sign_live_plan", new_callable=AsyncMock) as signer:
+                result = await execute_live_order(
+                    None, request=request, unsigned_plan=plan, session=session,
+                    rpc_a=RPC_A, rpc_b=RPC_B, confirm_live_execution=True,
+                )
+        self.assertEqual(result["status"], "failed_before_broadcast")
+        self.assertEqual(result["failure_code"], "live_signed_simulation_failed")
+        signer.assert_not_awaited()
+        self.assertFalse(result["broadcasted"])
 
     async def test_gate_denial_fails_before_broadcast(self):
         journal = _MemoryJournal()
