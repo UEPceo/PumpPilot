@@ -287,6 +287,8 @@ class LocalP0FixtureTests(unittest.TestCase):
                 },
                 "fee_provenance": {
                     "base_mint_owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                    "provider_a_slot": 123,
+                    "provider_b_slot": 123,
                 },
                 "observed_at_ms": now_ms,
             }
