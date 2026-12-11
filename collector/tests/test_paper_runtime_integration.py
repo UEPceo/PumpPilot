@@ -217,6 +217,8 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     },
                     "fee_provenance": {
                         "base_mint_owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                        "provider_a_slot": route_slot,
+                        "provider_b_slot": route_slot,
                     },
                     "observed_at_ms": observed_at_ms,
                 },
