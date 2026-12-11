@@ -343,7 +343,9 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 uuid.UUID(created["intent_id"]),
             )
             fills = await conn.fetchval(
-                "SELECT count(*) FROM paper_fills WHERE account_id=$1", self.account_id,
+                """SELECT count(*) FROM paper_fills f
+                   JOIN paper_positions p ON p.position_id=f.position_id
+                   WHERE p.account_id=$1""", self.account_id,
             )
             positions = await conn.fetchval(
                 "SELECT count(*) FROM paper_positions WHERE account_id=$1", self.account_id,
