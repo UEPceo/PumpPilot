@@ -2151,6 +2151,155 @@ async def internal_strategy_observation(request: web.Request) -> web.Response:
     return web.json_response({"persisted": True, "idempotent_replay": False}, status=201)
 
 
+async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.Response:
+    """Persist an isolated localnet simulation intent without creating a PAPER fill."""
+    body = await _internal_json_body(request)
+    required = {
+        "account_id", "observation_id", "mint", "idempotency_key",
+        "strategy_input_digest", "strategy_input_envelope", "route_venue",
+        "pool_address", "route_slot", "route_observed_at_ms", "quote_input_raw",
+        "pumpswap_assessment",
+    }
+    if set(body) != required:
+        raise web.HTTPBadRequest(text="invalid_localnet_candidate_intent_fields")
+    try:
+        account_id = uuid.UUID(body["account_id"])
+        observation_id = body["observation_id"]
+        mint = body["mint"]
+        idempotency_key = body["idempotency_key"]
+        digest = body["strategy_input_digest"]
+        envelope_text = body["strategy_input_envelope"]
+        venue = body["route_venue"]
+        pool_address = body["pool_address"]
+        route_slot = body["route_slot"]
+        route_observed_at_ms = body["route_observed_at_ms"]
+        quote_input_raw = body["quote_input_raw"]
+        assessment = body["pumpswap_assessment"]
+        if (not isinstance(observation_id, str) or not 1 <= len(observation_id) <= 128
+                or not isinstance(mint, str) or not 32 <= len(mint) <= 44
+                or any(ch not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" for ch in mint)
+                or not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key) <= 160
+                or not isinstance(digest, str) or len(digest) != 64
+                or any(ch not in "0123456789abcdef" for ch in digest)
+                or not isinstance(envelope_text, str) or not 2 <= len(envelope_text.encode("utf-8")) <= 48000
+                or venue != "pumpswap"
+                or not isinstance(pool_address, str) or not 32 <= len(pool_address) <= 44
+                or any(ch not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" for ch in pool_address)
+                or isinstance(route_slot, bool) or not isinstance(route_slot, int) or route_slot <= 0
+                or isinstance(route_observed_at_ms, bool) or not isinstance(route_observed_at_ms, int) or route_observed_at_ms <= 0
+                or isinstance(quote_input_raw, bool) or not isinstance(quote_input_raw, int) or quote_input_raw <= 0
+                or not isinstance(assessment, dict)):
+            raise ValueError("invalid_localnet_candidate_intent_types")
+        if hashlib.sha256(envelope_text.encode("utf-8")).hexdigest() != digest:
+            raise ValueError("strategy_input_digest_mismatch")
+        envelope = json.loads(envelope_text)
+        if (not isinstance(envelope, dict) or envelope.get("contract_id") != "pumppilot.strategy-input.v1"
+                or envelope.get("mint") != mint or not isinstance(envelope.get("components"), dict)):
+            raise ValueError("strategy_input_envelope_identity_invalid")
+        if (assessment.get("venue") != "pumpswap"
+                or assessment.get("quote_model_eligible") is not True
+                or assessment.get("costs_complete") is not True
+                or assessment.get("quote_input_raw") != quote_input_raw):
+            raise ValueError("pumpswap_economics_assessment_not_eligible")
+        cost = assessment.get("round_trip_cost_fraction")
+        if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(float(cost)) or cost < 0:
+            raise ValueError("pumpswap_round_trip_cost_invalid")
+        if contains_sensitive_key(assessment):
+            raise ValueError("sensitive_pumpswap_assessment_field_rejected")
+    except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+        raise web.HTTPBadRequest(text="invalid_localnet_candidate_intent") from None
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    quote_age_ms = now_ms - route_observed_at_ms
+    if quote_age_ms < 0 or quote_age_ms > 120_000:
+        raise web.HTTPConflict(text="localnet_candidate_route_stale_or_future")
+    route_fingerprint = hashlib.sha256(
+        f"{mint}|{venue}|{pool_address}|{route_slot}|{route_observed_at_ms}|{quote_input_raw}".encode()
+    ).hexdigest()
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            account = await conn.fetchrow(
+                """SELECT account_id,paused,entries_frozen FROM paper_accounts
+                   WHERE account_id=$1 FOR SHARE""", account_id,
+            )
+            if account is None:
+                raise web.HTTPNotFound(text="paper_account_not_found")
+            if account["paused"] is not False or account["entries_frozen"] is not False:
+                raise web.HTTPConflict(text="paper_account_paused_or_frozen")
+            observation = await conn.fetchrow(
+                """SELECT action,observed_at_ms,evidence
+                   FROM paper_strategy_observations
+                   WHERE account_id=$1 AND observation_id=$2 AND mint=$3""",
+                account_id, observation_id, mint,
+            )
+            if observation is None or observation["action"] not in {"EnterPaper", "EnterPaperResearch"}:
+                raise web.HTTPConflict(text="strategy_observation_not_entry_eligible")
+            observation_age_ms = now_ms - int(observation["observed_at_ms"])
+            if observation_age_ms < 0 or observation_age_ms > 120_000:
+                raise web.HTTPConflict(text="strategy_observation_stale_or_future")
+            latest = await conn.fetchrow(
+                """SELECT observation_id,action FROM paper_strategy_observations
+                   WHERE account_id=$1 AND mint=$2
+                   ORDER BY observed_at_ms DESC,created_at DESC,observation_id DESC LIMIT 1""",
+                account_id, mint,
+            )
+            if latest is None or latest["observation_id"] != observation_id or latest["action"] not in {"EnterPaper", "EnterPaperResearch"}:
+                raise web.HTTPConflict(text="strategy_observation_superseded")
+            evidence = observation["evidence"]
+            if isinstance(evidence, str):
+                evidence = json.loads(evidence)
+            route = evidence.get("pumpfun_pumpswap_quote") if isinstance(evidence, dict) else None
+            if (not isinstance(route, dict) or route.get("source") != "pumpfun_pumpswap_dual_rpc"
+                    or route.get("pool_address") != pool_address
+                    or route.get("slot") != route_slot
+                    or int(route.get("quote_input_raw") or 0) != quote_input_raw
+                    or int(route.get("observed_at_ms") or 0) != route_observed_at_ms):
+                raise web.HTTPConflict(text="pumpswap_route_does_not_match_strategy_observation")
+            existing = await conn.fetchrow(
+                """SELECT intent_id,idempotency_key,mint,observation_id,strategy_input_digest,
+                          pool_address,route_slot,route_observed_at_ms,quote_input_raw,
+                          route_fingerprint_sha256,status
+                   FROM paper_localnet_candidate_intents
+                   WHERE account_id=$1 AND observation_id=$2""",
+                account_id, observation_id,
+            )
+            if existing is not None:
+                same = (
+                    existing["idempotency_key"] == idempotency_key
+                    and existing["mint"] == mint
+                    and existing["strategy_input_digest"].strip() == digest
+                    and existing["pool_address"] == pool_address
+                    and existing["route_slot"] == route_slot
+                    and existing["route_observed_at_ms"] == route_observed_at_ms
+                    and existing["quote_input_raw"] == quote_input_raw
+                    and existing["route_fingerprint_sha256"].strip() == route_fingerprint
+                )
+                if not same:
+                    raise web.HTTPConflict(text="localnet_candidate_intent_idempotency_conflict")
+                return web.json_response({
+                    "persisted": True, "idempotent_replay": True,
+                    "intent_id": str(existing["intent_id"]), "status": existing["status"],
+                })
+            intent = await conn.fetchrow(
+                """INSERT INTO paper_localnet_candidate_intents
+                   (account_id,observation_id,mint,idempotency_key,strategy_action,
+                    strategy_input_digest,strategy_input_envelope,route_venue,pool_address,
+                    route_slot,route_observed_at_ms,quote_input_raw,quote_age_ms,
+                    route_fingerprint_sha256)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,'pumpswap',$8,$9,$10,$11,$12,$13)
+                   RETURNING intent_id,status""",
+                account_id, observation_id, mint, idempotency_key, observation["action"],
+                digest, envelope_text, pool_address, route_slot, route_observed_at_ms,
+                quote_input_raw, quote_age_ms, route_fingerprint,
+            )
+    return web.json_response({
+        "persisted": True, "idempotent_replay": False,
+        "intent_id": str(intent["intent_id"]), "status": intent["status"],
+        "route_fingerprint_sha256": route_fingerprint,
+    }, status=201)
+
+
 async def internal_paper_position_exit_quote(request: web.Request) -> web.Response:
     """Fetch a fresh Jupiter sell quote for the exact remaining token quantity."""
     raw = await request.read()
@@ -4502,6 +4651,7 @@ def create_app(
     app.router.add_post("/internal/v1/devnet/orca/executions/{execution_id}/recover", internal_devnet_orca_recover)
     app.router.add_post("/internal/v1/paper/runtime-heartbeat", internal_paper_runtime_heartbeat)
     app.router.add_post("/internal/v1/paper/observation", internal_strategy_observation)
+    app.router.add_post("/internal/v1/paper/localnet-candidate-intent", internal_paper_localnet_candidate_intent)
     app.router.add_post("/internal/v1/paper/entry", internal_paper_entry)
     app.router.add_post("/internal/v1/paper/exit", internal_paper_exit)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/snapshot", internal_paper_account_snapshot)
