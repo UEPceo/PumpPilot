@@ -2229,6 +2229,9 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
         raise web.HTTPBadRequest(text="invalid_localnet_candidate_intent") from None
 
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    envelope_age_ms = now_ms - generated_at_ms
+    if envelope_age_ms < 0 or envelope_age_ms > 120_000:
+        raise web.HTTPConflict(text="strategy_input_envelope_stale_or_future")
     quote_age_ms = now_ms - route_observed_at_ms
     if quote_age_ms < 0 or quote_age_ms > 120_000:
         raise web.HTTPConflict(text="localnet_candidate_route_stale_or_future")
