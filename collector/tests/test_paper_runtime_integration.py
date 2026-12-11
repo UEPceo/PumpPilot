@@ -213,6 +213,9 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         "base_received_raw": 200_000_000,
                         "sell_quote_net_raw": 80_000_000,
                     },
+                    "fee_provenance": {
+                        "base_mint_owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                    },
                     "observed_at_ms": observed_at_ms,
                 },
                 "model_only": True,
