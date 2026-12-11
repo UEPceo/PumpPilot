@@ -190,6 +190,8 @@ def _check_leg(
     _check_blockhash(leg.get("blockhash"), now, max_age_ms, direction)
     _check_fee_schedule(leg.get("fee_schedule"), now, max_age_ms)
     ata_rent = _check_ata(leg.get("ata"), now, max_age_ms)
+    if leg["ata"].get("owner") != expected_owner or leg["ata"].get("mint") != expected_mint:
+        raise ExecutionEvidenceError(f"{direction}_ata_identity_mismatch")
 
     simulation = leg.get("simulation")
     if not isinstance(simulation, dict) or simulation.get("status") != "success":
@@ -295,6 +297,36 @@ def assess_execution_readiness(
         )
         if buy_transfer < 0 or sell_transfer < 0:
             raise ExecutionEvidenceError("transfer_fee_invalid")
+        buy_leg, sell_leg = evidence["buy"], evidence["sell"]
+        buy_sim, sell_sim = buy_leg["simulation"], sell_leg["simulation"]
+        buy_token_in = _integer(buy_sim.get("pre_token_raw"), "buy_pre_token")
+        buy_token_out = _integer(buy_sim.get("post_token_raw"), "buy_post_token")
+        sell_token_in = _integer(sell_sim.get("pre_token_raw"), "sell_pre_token")
+        sell_token_out = _integer(sell_sim.get("post_token_raw"), "sell_post_token")
+        if buy_token_out - buy_token_in <= 0 or sell_token_in - sell_token_out <= 0:
+            raise ExecutionEvidenceError("round_trip_token_delta_invalid")
+        if sell_token_in - sell_token_out != buy_token_out - buy_token_in:
+            raise ExecutionEvidenceError("round_trip_sell_quantity_not_exact_buy_output")
+        if sell_token_in != buy_token_out:
+            raise ExecutionEvidenceError("round_trip_token_balance_discontinuity")
+        if buy_sim.get("post_state_sha256") != sell_sim.get("pre_state_sha256"):
+            raise ExecutionEvidenceError("round_trip_account_state_discontinuity")
+        for direction, simulation in (("buy", buy_sim), ("sell", sell_sim)):
+            for field in ("pre_state_sha256", "post_state_sha256"):
+                value = simulation.get(field)
+                if not isinstance(value, str) or not _SHA256.fullmatch(value):
+                    raise ExecutionEvidenceError(f"{direction}_{field}_invalid")
+        buy_slot = _integer(buy_sim.get("simulation_slot"), "buy_simulation_slot")
+        sell_slot = _integer(sell_sim.get("simulation_slot"), "sell_simulation_slot")
+        if sell_slot < buy_slot:
+            raise ExecutionEvidenceError("round_trip_simulation_slot_order_invalid")
+        if buy_leg["fee_schedule"]["token_program"] != sell_leg["fee_schedule"]["token_program"]:
+            raise ExecutionEvidenceError("round_trip_token_program_mismatch")
+        if buy_leg["fee_schedule"]["token_program"] == "token_2022":
+            if (buy_leg["fee_schedule"].get("token_fee_epoch") != sell_leg["fee_schedule"].get("token_fee_epoch")
+                    or buy_leg["fee_schedule"].get("transfer_fee_config_digest")
+                    != sell_leg["fee_schedule"].get("transfer_fee_config_digest")):
+                raise ExecutionEvidenceError("round_trip_token_2022_fee_config_changed")
         # Transfer taxes are raw token units; they are validated on each leg but
         # deliberately not added to lamport cost totals.
         return ExecutionReadiness(
