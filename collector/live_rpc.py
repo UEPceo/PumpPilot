@@ -647,6 +647,89 @@ def _token_amount_for_owner_mint(balances: list[dict[str, Any]], owner: str, min
     return total
 
 
+def reconcile_finalized_attempt(
+    transaction: dict[str, Any],
+    *,
+    expected_signature: str,
+    expected_wallet: str,
+) -> dict[str, Any]:
+    """Reconcile a landed attempt, including failed swaps that still pay meta.fee.
+
+    This records the exact network fee but deliberately leaves priority-fee
+    attribution, Jito transfer and rent accounting incomplete until those
+    transaction-bound components are independently derived.
+    """
+    meta = transaction.get("meta") if isinstance(transaction, dict) else None
+    tx = transaction.get("transaction") if isinstance(transaction, dict) else None
+    slot = transaction.get("slot") if isinstance(transaction, dict) else None
+    if not isinstance(meta, dict) or not isinstance(tx, dict):
+        raise LiveExecutionError("live_finalized_attempt_metadata_invalid")
+    if isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0:
+        raise LiveExecutionError("live_finalized_attempt_slot_missing")
+    message = tx.get("message") or {}
+    account_keys = message.get("accountKeys")
+    signatures = tx.get("signatures")
+    if not isinstance(account_keys, list) or not account_keys:
+        raise LiveExecutionError("live_finalized_attempt_account_keys_missing")
+    payer = account_keys[0].get("pubkey") if isinstance(account_keys[0], dict) else account_keys[0]
+    if payer != expected_wallet or not isinstance(signatures, list) or not signatures or signatures[0] != expected_signature:
+        raise LiveExecutionError("live_finalized_attempt_signature_binding_mismatch")
+    fee = meta.get("fee")
+    if isinstance(fee, bool) or not isinstance(fee, int) or fee < 0:
+        raise LiveExecutionError("live_finalized_attempt_network_fee_missing")
+    pre_lamports, post_lamports = meta.get("preBalances"), meta.get("postBalances")
+    if (
+        not isinstance(pre_lamports, list) or not isinstance(post_lamports, list)
+        or not pre_lamports or len(pre_lamports) != len(post_lamports)
+        or any(isinstance(x, bool) or not isinstance(x, int) or x < 0
+               for x in pre_lamports + post_lamports)
+    ):
+        raise LiveExecutionError("live_finalized_attempt_lamport_balances_invalid")
+    error = meta.get("err")
+    status = "confirmed_success" if error is None else "confirmed_failure"
+    return {
+        "attempt_status": status,
+        "signature": expected_signature,
+        "finalized_slot": slot,
+        "network_fee_lamports": fee,
+        "wallet_native_delta_lamports": post_lamports[0] - pre_lamports[0],
+        "transaction_error": error,
+        "priority_fee_lamports": None,
+        "jito_tip_paid_lamports": None,
+        "rent_deposit_lamports": None,
+        "rent_refund_lamports": None,
+        "all_in_cost_complete": False,
+        "dual_rpc_reconciled": False,
+    }
+
+
+def reconcile_dual_finalized_attempts(
+    transaction_a: dict[str, Any],
+    transaction_b: dict[str, Any],
+    *,
+    expected_signature: str,
+    expected_wallet: str,
+) -> dict[str, Any]:
+    """Require identical finalized metadata from both RPCs for every landed attempt."""
+    slot_a = transaction_a.get("slot") if isinstance(transaction_a, dict) else None
+    slot_b = transaction_b.get("slot") if isinstance(transaction_b, dict) else None
+    if slot_a != slot_b:
+        raise LiveExecutionError("live_finalized_attempt_slot_disagreement")
+    meta_a = transaction_a.get("meta") if isinstance(transaction_a, dict) else None
+    meta_b = transaction_b.get("meta") if isinstance(transaction_b, dict) else None
+    if not isinstance(meta_a, dict) or not isinstance(meta_b, dict) or meta_a != meta_b:
+        raise LiveExecutionError("live_finalized_attempt_provider_metadata_disagreement")
+    result_a = reconcile_finalized_attempt(
+        transaction_a, expected_signature=expected_signature, expected_wallet=expected_wallet,
+    )
+    result_b = reconcile_finalized_attempt(
+        transaction_b, expected_signature=expected_signature, expected_wallet=expected_wallet,
+    )
+    if result_a != result_b:
+        raise LiveExecutionError("live_finalized_attempt_provider_disagreement")
+    return {**result_a, "dual_rpc_reconciled": True}
+
+
 def reconcile_finalized_swap(
     transaction: dict[str, Any],
     *,
