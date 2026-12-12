@@ -62,17 +62,16 @@ class JitoTipFloorTests(unittest.TestCase):
         self.assertEqual(plan.tip_lamports, 100_000)
         self.assertGreater(plan.expected_incremental_value_lamports, 0)
 
-    def test_downgrades_urgency_when_requested_percentile_exceeds_cap(self):
+    def test_disables_requested_percentile_when_its_floor_exceeds_cap(self):
         snap = parse_jito_tip_floor_payload(payload(), now=NOW)
         plan = plan_jito_tip(
             snap, now=NOW, route_mode="send_transaction", requested_percentile="p99",
             net_edge_lamports=100_000, p_landed_without_tip="0.5",
             p_landed_with_tip="0.6", max_tip_lamports=10_000,
         )
-        self.assertEqual(plan.status, "quote_only")
-        self.assertEqual(plan.selected_percentile, "p25")
-        self.assertEqual(plan.tip_lamports, 10_000)
-        self.assertGreater(plan.expected_incremental_value_lamports, 0)
+        self.assertEqual(plan.status, "disabled")
+        self.assertEqual(plan.reason, "market_tip_floor_exceeds_net_edge_cap")
+        self.assertEqual(plan.tip_lamports, 0)
 
     def test_disables_tip_without_empirical_landing_uplift_or_positive_edge(self):
         snap = parse_jito_tip_floor_payload(payload(), now=NOW)
