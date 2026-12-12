@@ -488,8 +488,8 @@ class LiveReconciliationTests(unittest.TestCase):
         transfer = (2).to_bytes(4, "little") + (1_000).to_bytes(8, "little")
         tx = _tx({
             "err": None, "fee": 5_000,
-            "preBalances": [100_000, 10_000, 0],
-            "postBalances": [95_000, 9_000, 1_000],
+            "preBalances": [100_000, 10_000, 0, 0],
+            "postBalances": [95_000, 9_000, 0, 1_000],
             "preTokenBalances": [], "postTokenBalances": [],
             "innerInstructions": [],
         })
