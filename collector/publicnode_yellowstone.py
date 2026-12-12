@@ -409,9 +409,6 @@ async def publicnode_yellowstone_updates(config: PublicNodeYellowstoneConfig, pr
         grpc.ssl_channel_credentials(),
         options=[
             ("grpc.max_receive_message_length", GRPC_MAX_RECEIVE_BYTES),
-            ("grpc.keepalive_time_ms", 10_000),
-            ("grpc.keepalive_timeout_ms", 5_000),
-            ("grpc.keepalive_permit_without_calls", 1),
         ],
     )
     requests: asyncio.Queue = asyncio.Queue()
