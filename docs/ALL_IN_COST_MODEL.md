@@ -63,7 +63,7 @@ landed transaction metadata and refunds.
 - Failed landed attempts contribute their actual transaction fee.
 - Unknown outcomes cannot be treated as zero cost.
 - Priority fee is not double-counted inside `meta.fee`.
-- Jito tips require observed transfer amounts.
+- Jito tips require observed transfer amounts from finalized instructions; a missing inner-instruction collection is unknown.
 - Rent deposits and refunds remain separately auditable.
 - All historical metrics are rebuilt from the complete attempt ledger before
   any edge is considered all-in.
