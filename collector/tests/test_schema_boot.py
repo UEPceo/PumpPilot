@@ -109,7 +109,7 @@ class DeploymentEntrypointTests(unittest.TestCase):
         self.assertIn("idx_collector_raw_received_at", script)
         self.assertIn("idx_collector_decoded_events_observed_at", script)
         self.assertIn("067_market_snapshot_ohlcv_lookup_index.sql", script)
-        self.assertIn("068_raw_notification_autovacuum_tuning.sql", script)
+        self.assertIn("074_raw_notification_autovacuum_tuning.sql", script)
         self.assertIn("072_paper_localnet_candidate_intents.sql", script)
         self.assertIn("073_paper_localnet_pump_curve_intents.sql", script)
         self.assertIn("--profile localnet", script)
