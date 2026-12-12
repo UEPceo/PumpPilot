@@ -854,7 +854,6 @@ def _rent_cashflow_evidence(
                 return None
 
     # An ATA create must be backed by a matching wallet-funded SystemProgram CreateAccount.
-    created_atas: set[int] = set()
     for row in rows:
         if row["program_id"] != _ASSOCIATED_TOKEN_PROGRAM:
             continue
@@ -873,7 +872,6 @@ def _rent_cashflow_evidence(
                 raise LiveExecutionError("live_rent_new_ata_post_balance_missing")
             if not any(item["account_index"] == ata_index for item in deposit_accounts):
                 return None
-            created_atas.add(ata_index)
 
     # Detect token accounts appearing in this transaction without a recognized ATA/system create.
     for index, token in post_tokens.items():
@@ -968,7 +966,16 @@ def _jito_tip_evidence(
         if program_id != _SYSTEM_PROGRAM:
             return
         data = _decode_base58_instruction_data(raw_data)
-        if len(data) < 4 or int.from_bytes(data[:4], "little") != 2:
+        if len(data) < 4:
+            return
+        discriminator = int.from_bytes(data[:4], "little")
+        if discriminator == 11:
+            indexes = _instruction_account_indexes(raw_accounts)
+            if len(indexes) >= 3 and indexes[2] < len(account_keys):
+                if account_keys[indexes[2]] in _JITO_TIP_ACCOUNTS:
+                    raise LiveExecutionError("live_jito_tip_transfer_with_seed_unsupported")
+            return
+        if discriminator != 2:
             return
         if len(data) != 12:
             raise LiveExecutionError("live_jito_tip_transfer_data_invalid")
@@ -1067,7 +1074,13 @@ def reconcile_finalized_attempt(
         or any(not isinstance(key, str) for key in loaded_writable + loaded_readonly)
     ):
         raise LiveExecutionError("live_finalized_attempt_loaded_addresses_invalid")
-    all_account_keys = account_keys + loaded_writable + loaded_readonly
+    normalized_keys = [
+        key.get("pubkey") if isinstance(key, dict) else key
+        for key in account_keys
+    ]
+    if any(not isinstance(key, str) for key in normalized_keys):
+        raise LiveExecutionError("live_finalized_attempt_account_keys_invalid")
+    all_account_keys = normalized_keys + loaded_writable + loaded_readonly
     if len(pre_lamports) != len(all_account_keys):
         raise LiveExecutionError("live_finalized_attempt_balance_account_count_mismatch")
     error = meta.get("err")
