@@ -654,17 +654,12 @@ _DEFAULT_COMPUTE_UNITS_PER_INSTRUCTION = 200_000
 
 
 def _decode_base58(value: str) -> bytes:
-    alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-    lookup = {char: index for index, char in enumerate(alphabet)}
     if not isinstance(value, str) or not value:
         raise LiveExecutionError("live_compute_budget_instruction_data_invalid")
-    number = 0
-    for char in value:
-        if char not in lookup:
-            raise LiveExecutionError("live_compute_budget_instruction_data_invalid")
-        number = number * 58 + lookup[char]
-    raw = number.to_bytes((number.bit_length() + 7) // 8, "big") if number else b""
-    return b"\\x00" * (len(value) - len(value.lstrip("1"))) + raw
+    try:
+        return _decode_base58_instruction_data(value)
+    except LiveExecutionError:
+        raise LiveExecutionError("live_compute_budget_instruction_data_invalid") from None
 
 
 def _priority_fee_from_message(message: dict[str, Any], meta: dict[str, Any]) -> dict[str, int] | None:
@@ -674,6 +669,7 @@ def _priority_fee_from_message(message: dict[str, Any], meta: dict[str, Any]) ->
     if not isinstance(keys, list) or not isinstance(instructions, list):
         return None
     price_micro_lamports = 0
+    has_price_instruction = False
     requested_limit = None
     non_budget_instruction_count = 0
     for instruction in instructions:
@@ -698,12 +694,12 @@ def _priority_fee_from_message(message: dict[str, Any], meta: dict[str, Any]) ->
                 raise LiveExecutionError("live_compute_unit_limit_instruction_invalid")
             requested_limit = int.from_bytes(data[1:5], "little")
         elif data[0] == 3:
-            if len(data) != 9 or price_micro_lamports != 0:
+            if len(data) != 9 or has_price_instruction:
                 raise LiveExecutionError("live_compute_unit_price_instruction_invalid")
+            has_price_instruction = True
             price_micro_lamports = int.from_bytes(data[1:9], "little")
         elif data[0] in (1, 4):
-            expected_length = 5 if data[0] == 1 else 5
-            if len(data) != expected_length:
+            if len(data) != 5:
                 raise LiveExecutionError("live_compute_budget_instruction_data_invalid")
         else:
             raise LiveExecutionError("live_compute_budget_instruction_data_invalid")
