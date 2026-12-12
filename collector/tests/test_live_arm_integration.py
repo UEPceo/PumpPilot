@@ -4,6 +4,7 @@ import unittest
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
+from unittest.mock import patch
 
 import asyncpg
 
@@ -20,6 +21,11 @@ REASON = "two month live calibration, approved 2026-12-09"
 @unittest.skipUnless(DATABASE_URL, "requires PostgreSQL integration service")
 class LiveArmIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.provider_env = patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": "live-arm-a",
+            "SOLANA_PROVIDER_B_ID": "live-arm-b",
+        })
+        self.provider_env.start()
         await migrate.main()
         self.pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=2)
         self.account_id = await self.pool.fetchval(
@@ -70,6 +76,7 @@ class LiveArmIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 "DELETE FROM collector_feeds WHERE provider_id IN ('live-arm-a','live-arm-b')"
             )
         await self.pool.close()
+        self.provider_env.stop()
 
     async def _control_row(self):
         return await self.pool.fetchrow(

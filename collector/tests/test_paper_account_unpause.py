@@ -1,6 +1,8 @@
 import unittest
+from datetime import datetime, timezone
+from unittest.mock import patch
 
-from collector.paper_account_unpause import decide_unpause
+from collector.paper_account_unpause import _provider_quorum_healthy, decide_unpause
 
 
 def _kwargs(**overrides):
@@ -57,6 +59,57 @@ class PaperUnpauseDecisionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unpause_reason_required"):
             decide_unpause(**_kwargs(reason="short"))
 
+
+
+class _FeedConnection:
+    def __init__(self, rows):
+        self.rows = rows
+        self.query = None
+        self.provider_ids = None
+
+    async def fetch(self, query, provider_ids):
+        self.query = query
+        self.provider_ids = provider_ids
+        return self.rows
+
+
+class PaperUnpauseProviderPreflightTests(unittest.IsolatedAsyncioTestCase):
+    def _feed(self, provider_id):
+        return {
+            "provider_id": provider_id,
+            "connected": True,
+            "integrity_blocked": False,
+            "last_heartbeat_at": datetime.now(timezone.utc),
+        }
+
+    async def test_preflight_queries_only_the_configured_pair(self):
+        env = {
+            "SOLANA_PROVIDER_A_ID": "publicnode",
+            "SOLANA_PROVIDER_B_ID": "solana-public",
+        }
+        conn = _FeedConnection([
+            self._feed("publicnode"),
+            self._feed("solana-public"),
+        ])
+        with patch.dict("os.environ", env, clear=False):
+            self.assertTrue(await _provider_quorum_healthy(conn))
+        self.assertIn("provider_id=ANY($1::text[])", conn.query)
+        self.assertEqual(conn.provider_ids, ["publicnode", "solana-public"])
+
+    async def test_missing_or_extra_configured_feed_fails_closed(self):
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertFalse(await _provider_quorum_healthy(_FeedConnection([])))
+        env = {
+            "SOLANA_PROVIDER_A_ID": "publicnode",
+            "SOLANA_PROVIDER_B_ID": "solana-public",
+        }
+        conn = _FeedConnection([
+            self._feed("publicnode"),
+            self._feed("solana-public"),
+            self._feed("retired-chainstack"),
+        ])
+        with patch.dict("os.environ", env, clear=False):
+            self.assertFalse(await _provider_quorum_healthy(conn))
 
 if __name__ == "__main__":
     unittest.main()
