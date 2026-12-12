@@ -41,10 +41,21 @@ def _tx(meta, signature="signature-1", slot=123):
         "slot": slot,
         "transaction": {
             "signatures": [signature],
-            "message": {"accountKeys": [WALLET]},
+            "message": {"accountKeys": [WALLET], "instructions": []},
         },
         "meta": meta,
     }
+
+
+def _b58(raw):
+    alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    number = int.from_bytes(raw, "big")
+    encoded = ""
+    while number:
+        number, remainder = divmod(number, 58)
+        encoded = alphabet[remainder] + encoded
+    leading = len(raw) - len(raw.lstrip(b"\\x00"))
+    return "1" * leading + (encoded or ("" if leading else "1"))
 
 
 class LiveRpcPairTests(unittest.TestCase):
@@ -295,9 +306,66 @@ class LiveReconciliationTests(unittest.TestCase):
         )
         self.assertEqual(result["attempt_status"], "confirmed_failure")
         self.assertEqual(result["network_fee_lamports"], 7_500)
-        self.assertIsNone(result["priority_fee_lamports"])
+        self.assertEqual(result["priority_fee_lamports"], 0)
         self.assertIsNone(result["jito_tip_paid_lamports"])
         self.assertFalse(result["all_in_cost_complete"])
+
+    def test_priority_fee_uses_exact_finalized_compute_budget_instructions(self):
+        compute_budget = "ComputeBudget111111111111111111111111111111"
+        limit = (2).to_bytes(1, "little") + (1_400_000).to_bytes(4, "little")
+        price = (3).to_bytes(1, "little") + (5_000).to_bytes(8, "little")
+        tx = {
+            "slot": 123,
+            "blockTime": 1_797_000_000,
+            "transaction": {
+                "signatures": ["signature-1"],
+                "message": {
+                    "accountKeys": [WALLET, compute_budget],
+                    "instructions": [
+                        {"programIdIndex": 1, "data": _b58(limit)},
+                        {"programIdIndex": 1, "data": _b58(price)},
+                        {"programIdIndex": 0, "data": "1"},
+                    ],
+                },
+            },
+            "meta": {
+                "err": None, "fee": 12_000,
+                "preBalances": [10_000_000_000, 0],
+                "postBalances": [9_999_988_000, 0],
+                "preTokenBalances": [], "postTokenBalances": [],
+                "computeUnitsConsumed": 1_000_000,
+            },
+        }
+        result = reconcile_finalized_attempt(
+            tx, expected_signature="signature-1", expected_wallet=WALLET,
+        )
+        self.assertEqual(result["priority_fee_lamports"], 7_000)
+        self.assertEqual(result["compute_unit_price_micro_lamports"], 5_000)
+        self.assertEqual(result["compute_unit_limit"], 1_400_000)
+        self.assertEqual(result["network_fee_lamports"], 12_000)
+
+    def test_priority_fee_must_not_exceed_meta_fee(self):
+        compute_budget = "ComputeBudget111111111111111111111111111111"
+        price = (3).to_bytes(1, "little") + (5_000).to_bytes(8, "little")
+        tx = {
+            "slot": 123,
+            "transaction": {
+                "signatures": ["signature-1"],
+                "message": {
+                    "accountKeys": [WALLET, compute_budget],
+                    "instructions": [{"programIdIndex": 1, "data": _b58(price)}],
+                },
+            },
+            "meta": {
+                "err": None, "fee": 1_000,
+                "preBalances": [10_000_000, 0], "postBalances": [9_999_000, 0],
+                "preTokenBalances": [], "postTokenBalances": [],
+            },
+        }
+        with self.assertRaisesRegex(LiveExecutionError, "priority_fee_exceeds_meta_fee"):
+            reconcile_finalized_attempt(
+                tx, expected_signature="signature-1", expected_wallet=WALLET,
+            )
 
     def test_dual_finalized_attempts_require_matching_provider_metadata(self):
         meta = {
