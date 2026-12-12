@@ -307,8 +307,10 @@ class LiveReconciliationTests(unittest.TestCase):
         self.assertEqual(result["attempt_status"], "confirmed_failure")
         self.assertEqual(result["network_fee_lamports"], 7_500)
         self.assertEqual(result["priority_fee_lamports"], 0)
-        self.assertIsNone(result["jito_tip_paid_lamports"])
-        self.assertFalse(result["all_in_cost_complete"])
+        self.assertEqual(result["jito_tip_paid_lamports"], 0)
+        self.assertEqual(result["rent_deposit_lamports"], 0)
+        self.assertEqual(result["rent_refund_lamports"], 0)
+        self.assertTrue(result["all_in_cost_complete"])
 
     def test_priority_fee_uses_exact_finalized_compute_budget_instructions(self):
         compute_budget = "ComputeBudget111111111111111111111111111111"
