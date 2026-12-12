@@ -292,3 +292,42 @@ The latest CI run (head `73ad43d`, run `47286645290`) completed the synthetic 10
 - 100k: net PnL `-5.8862 SOL`, profit factor `0.6695`, win rate `45.00%`.
 
 The separate adaptive soak reports positive OOS results, but its own mode is `synthetic_delayed_regime_signal_not_market_data`; the regime signal is deliberately correlated with a synthetic latent winner/loser switch. Those results validate only that the filter reacts to this constructed scenario. They are **not** evidence of a tradable edge, real-market OOS performance, or expected LIVE profitability. Do not use the adaptive synthetic win rate or profit factor to authorize capital. A real historical replay with point-in-time market/on-chain data, realistic fees/priority fees/transfer fees/slippage and leakage-safe chronological splits remains mandatory.
+
+
+
+## Priority update — all-in costs and manipulation resistance (12 December 2026)
+
+### P0 — All-in attempt-cost ledger
+- [x] Add strict attempt-cost accounting primitive: landed success, landed failure, confirmed-not-landed and unknown outcomes are distinct; unknown is never zero-cost.
+- [x] Count Solana `meta.fee` exactly once; separately attribute priority fee without double counting; count Jito tips only from observed transfers; track ATA/rent deposits and actual refunds.
+- [ ] Connect finalized signature reconciliation to the attempt-cost ledger for every BUY/SELL attempt, including failed, expired, retried and partial transactions.
+- [ ] Derive priority fee from the exact transaction compute-unit limit and compute-budget instructions; retain account-scoped dual-RPC percentile samples as forecast only.
+- [ ] Replace fixed/unrouted Jito assumptions with a measured tip distribution by route, slot congestion and landing target; never mark an estimated tip as observed.
+- [ ] Track every newly created token/WSOL ATA and other rent-exempt account, rent balance locked, closure and actual refund. Distinguish cash requirement from economic loss.
+- [ ] Rebuild historical PAPER/replay trade outcomes and strategy metrics from the full attempt ledger. Include failed attempts and cost attribution; reject records with ambiguous signature status.
+- [ ] Keep `fee_schedule_complete=false` and `execution_ready=false` until the producer supplies transaction-bound, fresh, dual-RPC evidence for every required cost and exact BUY→SELL state.
+
+### P0 — Anti-rug / anti-manipulation gate
+- [ ] Turn creator history, mint controls, top-holder concentration, creator/related-wallet dumps, funding clusters, first-block bundles/snipers, organic unique buyers and wash suspicion into a single typed entry gate with provenance and coverage.
+- [ ] Extend direct funding graph evidence to bounded multi-hop shared-funder clusters with slot/time windows, wallet age and creator launch history. A graph edge is not proof of common beneficial ownership; confidence and source coverage must be retained.
+- [ ] Replace single-wallet buy+sell as a sufficient wash-trade verdict with high-precision coordinated-cycle evidence: linked wallets, opposing flow, repeated amounts/timing, low net inventory change and provider-reconciled events.
+- [ ] Add dev/creator wallet and related-cluster sell-pressure vetoes; require fresh post-launch windows and fail closed on truncated event history.
+- [ ] Measure precision, recall, false-negative cost and coverage on a chronologically split labelled cohort. Do not tune against survivorship-only winners.
+- [ ] Missing critical ownership/funding/flow evidence means WATCH/REJECT, never an inferred safe/false value.
+
+### P1 — Execution, exits and portfolio
+- [ ] Record end-to-end event-to-decision-to-land latency p50/p95/p99 per provider and slot; benchmark only after data integrity and cost accounting are complete.
+- [ ] Add idempotent partial-fill/retry accounting and reconcile every landed signature before retrying or updating remaining position size.
+- [ ] Exit using fresh size-specific executable sell depth, price impact, net proceeds, buyer/volume decay, creator/cluster selling and tracked-wallet exits. Mark-to-market liquidity is not executable depth.
+- [ ] Add adaptive trailing/MAE/MFE features only when computed from point-in-time event data; persist the feature path and exit reason.
+- [ ] Connect the net-edge learner to actual OOS cost-adjusted outcomes before sizing. Use capped fractional Kelly only after a stable positive lower confidence bound; otherwise size zero/research-only.
+- [ ] Enforce hard concurrent-position, daily loss, drawdown, creator/cluster exposure and cross-token correlation limits.
+
+### P1 — Validation and operations
+- [ ] Walk-forward OOS includes failed launches, rugs, dead tokens, decoder misses, censored tokens and all no-trade opportunities; preserve point-in-time coverage and avoid survivorship bias.
+- [ ] Publish per-strategy net expectancy, PF, Sharpe/Sortino, max DD, win rate, MAE/MFE, attempt/failure rate and fee breakdown, with confidence intervals and sample counts.
+- [ ] Compare against no-trade and conservative PAPER baselines on identical candidate cohorts and execution assumptions.
+- [ ] Run prolonged shadow observation with zero signing/broadcast; require stable data coverage, cost reconciliation and OOS gates before a separately approved LIVE audit.
+- [ ] Complete runtime migrations, on-chain reconciliation, cost-failure monitoring, security review, backup/restore and restart/chaos tests before any LIVE consideration.
+
+**Safety invariant:** no model score, latency gain, Jito route or portfolio optimizer can override unknown critical evidence, incomplete all-in costs, stale exit depth, provider disagreement, or a negative/uncalibrated OOS edge.
