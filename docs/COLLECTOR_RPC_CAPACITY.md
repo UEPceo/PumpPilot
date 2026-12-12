@@ -139,7 +139,7 @@ The probe reads up to three recent distinct slots/signatures from provider A's r
 - the number of watched-program transactions found in each block;
 - response bytes and latency.
 
-It performs SELECT-only database access and read-only `getBlock` calls. It does not persist results, change pacing, restart services, sign, or broadcast. It never prints signatures or transaction payloads. The response is capped at 32 MiB by default; a cap hit is reported as an inconclusive sample, not a successful block.
+It performs SELECT-only database access and read-only `getBlock` calls. It does not persist results, change pacing, restart services, sign, or broadcast. It never prints signatures or transaction payloads. The response is capped at 16 MiB by default (32 MiB maximum); sampling stops after an oversized response or HTTP 429 so the probe does not keep downloading large blocks.
 
 Interpretation:
 1. Candidate signature found and complete metadata must be 100% across samples before considering this source for hydration.
