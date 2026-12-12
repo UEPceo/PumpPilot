@@ -497,37 +497,104 @@ def _related_sold_pct(evidence: dict, related: set[str] | None, detected: bool |
 
 
 def _wash_trade(evidence: dict) -> bool | None:
+    """High-precision coordinated wash signal; a single round-trip is not proof."""
     created = evidence.get("created_at_ms")
     now_ms = evidence.get("now_ms")
-    if evidence.get("flows_truncated") or not isinstance(created, int) or not isinstance(now_ms, int):
+    if (
+        evidence.get("flows_truncated") or evidence.get("window_deltas_truncated")
+        or not isinstance(created, int) or not isinstance(now_ms, int)
+    ):
         return None
     end = created + WINDOW_5M_MS
-    by_actor: dict[str, dict[str, bool]] = {}
-    for row in evidence.get("flows") or []:
-        actor = row.get("actor")
-        if not isinstance(actor, str) or not _in_window(row, created, end):
-            continue
-        entry = by_actor.setdefault(actor, {"bought": False, "sold": False, "unreconciled": False})
-        if row.get("reconciled") is not True:
-            entry["unreconciled"] = True
-            continue
-        if row.get("direction") == "inflow_to_token":
-            entry["bought"] = True
-        elif row.get("direction") == "outflow_from_token":
-            entry["sold"] = True
-    if any(item["bought"] and item["sold"] for item in by_actor.values()):
-        return True
-    if any(item["unreconciled"] for item in by_actor.values()):
-        return None
     covered = (
         now_ms >= created + WINDOW_60S_MS
         and evidence.get("launch_completeness") == "complete"
         and evidence.get("feed_healthy") is True
         and _slot_covered(evidence, evidence.get("created_slot"))
     )
-    if covered:
+    if not covered:
+        return None
+
+    # A flow must be independently reconciled by both providers and match an
+    # exact balance-delta signature. Unmatched or incomplete events make the
+    # result unknown rather than being silently ignored.
+    flow_index = {}
+    for flow in evidence.get("flows") or []:
+        if not _in_window(flow, created, end):
+            continue
+        signature = flow.get("signature")
+        actor = flow.get("actor")
+        direction = flow.get("direction")
+        if not isinstance(signature, str) or not signature or not isinstance(actor, str):
+            return None
+        if direction not in ("inflow_to_token", "outflow_from_token"):
+            return None
+        key = (signature, actor, direction)
+        flow_index[key] = flow
+
+    by_actor: dict[str, dict[str, list[tuple[int, int]]]] = {}
+    for row in evidence.get("window_deltas") or []:
+        if not _in_window(row, created, end):
+            continue
+        actor = row.get("actor")
+        relation = row.get("relation")
+        signature = row.get("signature")
+        observed = row.get("observed_at_ms")
+        amount = _delta_amount(row, relation) if relation in ("bought", "sold") else None
+        if (
+            not isinstance(actor, str) or not actor
+            or not isinstance(signature, str) or not signature
+            or not isinstance(observed, int) or amount is None
+        ):
+            return None
+        direction = "inflow_to_token" if relation == "bought" else "outflow_from_token"
+        flow = flow_index.get((signature, actor, direction))
+        if (
+            flow is None or flow.get("reconciled") is not True
+            or flow.get("observed_at_ms") != observed
+        ):
+            return None
+        entry = by_actor.setdefault(actor, {"bought": [], "sold": []})
+        entry[relation].append((observed, amount))
+
+    round_trippers = {}
+    for actor, events in by_actor.items():
+        buys, sells = sorted(events["bought"]), sorted(events["sold"])
+        if not buys or not sells:
+            continue
+        bought = sum(amount for _, amount in buys)
+        sold_after_buy = sum(
+            amount for sold_at, amount in sells
+            if any(buy_at < sold_at for buy_at, _ in buys)
+        )
+        if bought > 0 and sold_after_buy * 100 >= bought * 80:
+            round_trippers[actor] = {
+                "buy_at": min(at for at, _ in buys),
+                "sell_at": min(at for at, _ in sells),
+                "bought": bought,
+                "sold": sold_after_buy,
+            }
+
+    # Require at least three independent round-tripping wallets, tightly
+    # synchronized entry/exit activity, and a provider-confirmed common funder.
+    if len(round_trippers) < 3:
         return False
-    return None
+    buy_times = [item["buy_at"] for item in round_trippers.values()]
+    sell_times = [item["sell_at"] for item in round_trippers.values()]
+    if max(buy_times) - min(buy_times) > 15_000 or max(sell_times) - min(sell_times) > 30_000:
+        return False
+
+    funding_links = evidence.get("wash_funding_links") or []
+    if evidence.get("wash_funding_query_ok") is not True:
+        return None
+    shared_funders: dict[str, set[str]] = {}
+    for link in funding_links:
+        if (_whole(link.get("agreement")) or 0) < 2:
+            continue
+        source, destination = link.get("source"), link.get("destination")
+        if isinstance(source, str) and destination in round_trippers:
+            shared_funders.setdefault(source, set()).add(destination)
+    return any(len(wallets) >= 2 for wallets in shared_funders.values())
 
 
 def _rug_rate(evidence: dict) -> float | None:
@@ -1081,6 +1148,8 @@ async def fetch_strategy_evidence_rows(
         "window_deltas_truncated": False,
         "flows": [],
         "flows_truncated": False,
+        "wash_funding_links": [],
+        "wash_funding_query_ok": False,
         "funding_links": [],
         "funding_query_ok": False,
         "graph_edges": [],
@@ -1191,6 +1260,26 @@ async def fetch_strategy_evidence_rows(
         )]
         fetched["flows_truncated"] = len(flows) > EVENT_ROW_LIMIT
         fetched["flows"] = flows[:EVENT_ROW_LIMIT]
+        wash_actors = sorted({
+            row.get("actor_wallet") for row in fetched.get("window_deltas", [])
+            if isinstance(row.get("actor_wallet"), str) and row.get("actor_wallet")
+        })
+        if wash_actors:
+            try:
+                wash_links = [dict(row) for row in await conn.fetch(
+                    """SELECT source_wallet, destination_wallet, provider_agreement_count
+                       FROM collector_wallet_funding_links
+                       WHERE provider_agreement_count >= 2
+                         AND (source_wallet = ANY($1::text[])
+                              OR destination_wallet = ANY($1::text[]))
+                       LIMIT $2""",
+                    wash_actors, EVENT_ROW_LIMIT + 1,
+                )]
+                fetched["wash_funding_truncated"] = len(wash_links) > EVENT_ROW_LIMIT
+                fetched["wash_funding_links"] = wash_links[:EVENT_ROW_LIMIT]
+                fetched["wash_funding_query_ok"] = not fetched["wash_funding_truncated"]
+            except Exception:
+                fetched["wash_funding_query_ok"] = False
     owners = [owner for owner in holder_owners if isinstance(owner, str) and owner]
     if isinstance(creator, str) and creator:
         links = [dict(row) for row in await conn.fetch(
@@ -1337,10 +1426,18 @@ def build_evidence_input(
         "flows": [{
             "actor": row.get("actor_wallet"),
             "direction": row.get("direction"),
+            "signature": row.get("signature"),
             "observed_at_ms": _ms(row.get("observed_at")),
             "reconciled": _flow_reconciled(row),
         } for row in fetched.get("flows") or []],
         "flows_truncated": bool(fetched.get("flows_truncated")),
+        "wash_funding_links": [{
+            "source": row.get("source_wallet"),
+            "destination": row.get("destination_wallet"),
+            "agreement": row.get("provider_agreement_count"),
+        } for row in fetched.get("wash_funding_links") or []],
+        "wash_funding_query_ok": bool(fetched.get("wash_funding_query_ok"))
+            and not bool(fetched.get("wash_funding_truncated")),
         "funding_links": [{
             "source": row.get("source_wallet"),
             "destination": row.get("destination_wallet"),
