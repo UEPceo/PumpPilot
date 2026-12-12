@@ -837,6 +837,9 @@ def _rent_cashflow_evidence(
             if row["account_addresses"][0] != expected_wallet:
                 continue
             lamports = int.from_bytes(data[4:12], "little")
+            created_owner = str(Pubkey.from_bytes(data[20:52]))
+            if created_owner not in _TOKEN_PROGRAMS:
+                return None
             if lamports <= 0 or pre_lamports[new_account_index] != 0 or post_lamports[new_account_index] < lamports:
                 raise LiveExecutionError("live_rent_create_account_balance_mismatch")
             deposits += lamports
@@ -1075,6 +1078,12 @@ def reconcile_finalized_attempt(
     if priority_fee is not None and priority_fee > fee:
         raise LiveExecutionError("live_priority_fee_exceeds_meta_fee")
     jito = _jito_tip_evidence(message, meta, all_account_keys, expected_wallet)
+    rent = _rent_cashflow_evidence(
+        message, meta, all_account_keys, pre_lamports, post_lamports, expected_wallet,
+    )
+    all_in_complete = (
+        priority is not None and jito is not None and rent is not None
+    )
     return {
         "attempt_status": status,
         "status": status,
@@ -1095,9 +1104,14 @@ def reconcile_finalized_attempt(
         "jito_tip_transfers": None if jito is None else jito["jito_tip_transfers"],
         "jito_tip_evidence_complete": False if jito is None else jito["jito_tip_evidence_complete"],
         "jito_tip_source": None if jito is None else jito["jito_tip_source"],
-        "rent_deposit_lamports": None,
-        "rent_refund_lamports": None,
-        "all_in_cost_complete": False,
+        "rent_deposit_lamports": None if rent is None else rent["rent_deposit_lamports"],
+        "rent_refund_lamports": None if rent is None else rent["rent_refund_lamports"],
+        "rent_still_locked_lamports": None if rent is None else rent["rent_still_locked_lamports"],
+        "rent_deposit_accounts": None if rent is None else rent["rent_deposit_accounts"],
+        "rent_refund_accounts": None if rent is None else rent["rent_refund_accounts"],
+        "rent_evidence_complete": False if rent is None else rent["rent_evidence_complete"],
+        "rent_source": None if rent is None else rent["rent_source"],
+        "all_in_cost_complete": all_in_complete,
         "dual_rpc_reconciled": False,
     }
 
