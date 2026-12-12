@@ -10,6 +10,7 @@ import asyncpg
 from collector import migrate
 from collector.live_arm import arm_account
 from collector.live_execution_journal import (
+    LiveExecutionJournalConflict,
     append_execution_event,
     count_live_open_positions,
     is_buy_closed,
@@ -158,8 +159,12 @@ class LiveExecutionIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 """UPDATE live_executions SET status='reconciled', reconciled_at=now(),
                      final_evidence=$2::jsonb WHERE execution_id=$1""",
                 buy_id,
-                json.dumps({"input_amount_raw": "1000000", "actual_output_amount_raw": "950000",
-                            "network_fee_lamports": 5000}),
+                json.dumps({
+                    "input_amount_raw": "1000000", "actual_output_amount_raw": "950000",
+                    "network_fee_lamports": 5000, "priority_fee_lamports": 1000,
+                    "jito_tip_paid_lamports": 0, "rent_deposit_lamports": 0,
+                    "rent_refund_lamports": 0, "all_in_cost_complete": True,
+                }),
             )
             self.assertEqual(await count_live_open_positions(conn, str(self.account_id)), 1)
             self.assertFalse(await is_buy_closed(conn, buy_id))
@@ -173,17 +178,54 @@ class LiveExecutionIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 """UPDATE live_executions SET status='reconciled', reconciled_at=now(),
                      final_evidence=$2::jsonb WHERE execution_id=$1""",
                 sell["execution_id"],
-                json.dumps({"input_amount_raw": "950000", "actual_output_amount_raw": "900000",
-                            "network_fee_lamports": 5000}),
+                json.dumps({
+                    "input_amount_raw": "950000", "actual_output_amount_raw": "900000",
+                    "network_fee_lamports": 5000, "priority_fee_lamports": 1000,
+                    "jito_tip_paid_lamports": 0, "rent_deposit_lamports": 0,
+                    "rent_refund_lamports": 0, "all_in_cost_complete": True,
+                }),
             )
             self.assertEqual(await count_live_open_positions(conn, str(self.account_id)), 0)
             self.assertTrue(await is_buy_closed(conn, buy_id))
+            # A finalized failed BUY attempt still costs its network fee.
+            failed = _request(self.account_id, self.wallet)
+            await reserve_execution(conn, failed)
+            await conn.execute(
+                """UPDATE live_executions SET status='failed', signature=$2,
+                     failure_code='live_onchain_transaction_failed', final_evidence=$3::jsonb
+                   WHERE execution_id=$1""",
+                failed["execution_id"], "failed-signature",
+                json.dumps({
+                    "network_fee_lamports": 3000, "priority_fee_lamports": 500,
+                    "jito_tip_paid_lamports": 0, "rent_deposit_lamports": 0,
+                    "rent_refund_lamports": 0, "all_in_cost_complete": True,
+                }),
+            )
             day_start = datetime.now(timezone.utc).replace(
                 hour=0, minute=0, second=0, microsecond=0)
             pnl = await live_daily_realized_pnl_lamports(
                 conn, str(self.account_id), day_start=day_start)
-            # 900000 - 1000000 - 5000 - 5000 = -110000
-            self.assertEqual(pnl, -110000)
+            # Gross -100000 less 13000 total fees, including the failed attempt.
+            self.assertEqual(pnl, -113000)
+
+    async def test_daily_pnl_fails_closed_when_attempt_costs_are_incomplete(self):
+        buy = _request(self.account_id, self.wallet)
+        async with self.pool.acquire() as conn:
+            await reserve_execution(conn, buy)
+            await conn.execute(
+                """UPDATE live_executions SET status='reconciled', signature=$2,
+                     reconciled_at=now(), final_evidence=$3::jsonb WHERE execution_id=$1""",
+                buy["execution_id"], "incomplete-cost-signature",
+                json.dumps({"network_fee_lamports": 5000}),
+            )
+            day_start = datetime.now(timezone.utc).replace(
+                hour=0, minute=0, second=0, microsecond=0)
+            with self.assertRaisesRegex(
+                LiveExecutionJournalConflict, "live_attempt_costs_incomplete"
+            ):
+                await live_daily_realized_pnl_lamports(
+                    conn, str(self.account_id), day_start=day_start,
+                )
 
 
 if __name__ == "__main__":
