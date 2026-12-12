@@ -156,17 +156,28 @@ def transaction_to_rpc_json(info, slot: int) -> dict:
     if not _has_field(message, "header"):
         raise ValueError("yellowstone_transaction_header_missing")
 
-    signatures = [b58encode(bytes(item)) for item in tx.signatures]
-    raw_signature = bytes(info.signature) if info.signature else (
-        bytes(tx.signatures[0]) if tx.signatures else b""
-    )
-    if len(raw_signature) != 64 or not signatures:
+    raw_signatures = [bytes(item) for item in tx.signatures]
+    if (not raw_signatures or any(len(item) != 64 for item in raw_signatures)
+            or len(raw_signatures) != int(message.header.num_required_signatures)):
+        raise ValueError("yellowstone_transaction_signature_vector_invalid")
+    signatures = [b58encode(item) for item in raw_signatures]
+    raw_signature = bytes(info.signature) if info.signature else raw_signatures[0]
+    if len(raw_signature) != 64:
         raise ValueError("yellowstone_transaction_signature_invalid")
     signature = b58encode(raw_signature)
     if signatures[0] != signature:
         raise ValueError("yellowstone_transaction_signature_mismatch")
 
     account_keys = [_pubkey(bytes(item), "message.account_keys") for item in message.account_keys]
+    if not account_keys:
+        raise ValueError("yellowstone_transaction_account_keys_missing")
+    if (
+        int(message.header.num_required_signatures) > len(account_keys)
+        or int(message.header.num_readonly_signed_accounts) > int(message.header.num_required_signatures)
+        or int(message.header.num_readonly_unsigned_accounts)
+            > len(account_keys) - int(message.header.num_required_signatures)
+    ):
+        raise ValueError("yellowstone_transaction_header_inconsistent")
     loaded_writable = [
         _pubkey(bytes(item), "meta.loaded_writable_addresses")
         for item in info.meta.loaded_writable_addresses
@@ -233,6 +244,12 @@ def transaction_to_rpc_json(info, slot: int) -> dict:
                 "index": int(group.index),
                 "instructions": converted_inner,
             })
+    for token_balance in (
+        [_token_balance(item) for item in meta.pre_token_balances]
+        + [_token_balance(item) for item in meta.post_token_balances]
+    ):
+        if token_balance["accountIndex"] >= expected_key_count:
+            raise ValueError("yellowstone_token_balance_account_index_invalid")
     rpc_meta = {
         "err": err,
         "fee": int(meta.fee),
