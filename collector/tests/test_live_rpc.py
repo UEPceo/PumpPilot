@@ -607,8 +607,8 @@ class LiveReconciliationTests(unittest.TestCase):
         )
         tx = _tx({
             "err": None, "fee": 5_000,
-            "preBalances": [10_000_000, 0, 0],
-            "postBalances": [9_995_000, 0, 0],
+            "preBalances": [10_000_000, 0, 0, 0],
+            "postBalances": [9_995_000, 0, 0, 0],
             "preTokenBalances": [], "postTokenBalances": [],
             "innerInstructions": [{
                 "index": 0,
@@ -621,9 +621,6 @@ class LiveReconciliationTests(unittest.TestCase):
         tx["transaction"]["message"] = {
             "accountKeys": [WALLET, system, "NewTokenAccount1111111111111111111111111111", token_program],
             "instructions": [{
-                "programIdIndex": 1, "accounts": [0, 2],
-                "data": _b58(create_data),
-            }, {
                 "programIdIndex": 3, "accounts": [2, 0, 0],
                 "data": _b58(bytes([9])),
             }],
