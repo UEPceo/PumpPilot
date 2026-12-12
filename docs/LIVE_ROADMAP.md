@@ -1,9 +1,10 @@
 # PumpPilot — Ruta hacia LIVE funcional y óptimo
 
 > Documento de trabajo para que otro agente pueda seguir la tarea paso a paso.
-> Fecha de redacción: 10 dic 2026; última actualización: 11 dic 2026. Estado
-> verificado contra `main @ c3fd4197` (merge de la PR #441). Los merges de
-> GitHub posteriores a la última revisión del VPS no implican despliegue.
+> Fecha de redacción: 10 dic 2026; última actualización: 12 dic 2026. Estado
+> del repositorio verificado contra `main @ 0e763502` (PR #449). Último HEAD
+> comunicado para la VPS: `bf017f514becd47a98aad429f0e1e2137a023132`.
+> Los cambios de GitHub posteriores a ese checkout no implican despliegue.
 > Actualizar este documento en cada cambio de fase: cambiar el Estado, la fecha
 > y el commit de `main`, nunca borrar el historial de lo ya hecho.
 
@@ -21,12 +22,14 @@ haya cohorte cerrada, `expected_gross_edge_fraction` sigue en `None`,
 fail-closed. Si el edge no aparece en los datos, se alarga la calibración; no
 se fabrica un número para abrir la puerta.
 
-## 1. Estado actual verificado (11 dic 2026, `main @ c3fd4197`)
+## 1. Estado actual verificado (12 dic 2026, `main @ 0e763502`)
 
-Los resultados de CI se registran por PR en cada frente: el baseline LIVE
-anterior pasó sus suites indicadas y C13 (#425) pasó 7/7. Los merges no
-implican despliegue ni activación en VPS. La implementación está completa en el repo; nada
-de esto está desplegado en la VPS ni activado.
+El baseline LIVE y C13 (#425) siguen integrados. La PR #449 añade un probe
+read-only de `getBlock` y está fusionada en `main`; la PR #448 (métricas
+Yellowstone) tiene CI verde pero sigue abierta en draft; la PR #450 (hydration
+`getBlock` de proveedor B) sigue abierta en draft y su CI está en curso. Los
+merges no implican despliegue ni activación en VPS. No se ha autorizado ni
+realizado activación LIVE, signing o broadcast.
 
 ### 1.1 Los 6 frentes LIVE — HECHO
 
@@ -114,35 +117,39 @@ de esto está desplegado en la VPS ni activado.
   chat.** Si una credencial se expone alguna vez, se rota en su panel y se
   vuelve a guardar por el flujo seguro.
 
-### 1.6 Estado de la VPS — limpieza de expiradas completada; VACUUM y despliegue pendientes
+### 1.6 Estado de la VPS — borrado completado; VACUUM ejecutado; despliegue pendiente
 
-El estado de esta subsección es una fotografía del último parte de consola
-comunicado por el usuario; los merges posteriores de GitHub no prueban ningún
-cambio en la VPS.
+Esta sección distingue las salidas confirmadas por el usuario de las
+comprobaciones que todavía faltan. El estado de GitHub no prueba el estado
+del host.
 
-- Último parte verificado por el usuario el 10 dic 09:09–09:40 CET:
-  `pumppilot-api-1` Up 32 h (healthy), `pumppilot-collector-1` Exited (137)
-  hace 23 h, `pumppilot-migrate-1` Exited (0), `pumppilot-paper-runtime-1`
-  Up 32 h, `pumppilot-postgres-1` Up 6 días (healthy). **Collector parado,
-  sin ingesta nueva.**
-- Caducidad (`DONE expire`): el estado de finalización y el conteo final de
-  pendientes >48 h no se han vuelto a confirmar en esta conversación; no
-  marcar A1 como completado sin esa salida.
-- Borrado de filas expiradas: el usuario confirmó `DONE delete`; el último
-  lote informó `DELETE 26098`, seguido de `DELETE 0`. Esto confirma que la
-  consulta de borrado ya no encontró más filas elegibles. No representa el
-  total histórico eliminado ni sustituye la comprobación de A1.
-- `VACUUM FULL collector_raw_notifications` y verificación de tamaño: aún
-  pendientes. No se ha ejecutado desde aquí.
-- Despliegue de `main @ 19a446de`: pendiente; los cambios de GitHub no se han
-  aplicado a la VPS.
-- Cuenta PAPER `research`: `paused=true`, `entries_frozen=true` (freeze de
-  integridad del 6 dic por `paper_runtime_reconciliation_failed` y
-  `snapshot_transport_or_validation_failure`; el script no la descongela).
-- La VPS va muy por detrás de `main`: último checkout comunicado `c9e011f`
-  (PR #356). El HEAD de repo ahora es `b4f09450`; no se ha verificado un pull
-  ni despliegue de las PRs posteriores.
-- En `/opt/PumpPilot`, `docker compose` solo funciona con
+- **Borrado de expiradas (A2): completado.** El usuario confirmó
+  `DONE delete`, con `DELETE 26098` en el último lote y después
+  `DELETE 0`. Esto confirma que no quedaban más filas elegibles para ese
+  proceso de borrado.
+- **VACUUM (A3): ejecutado, compactación aún sin verificar.** El usuario
+  confirmó haber ejecutado
+  `VACUUM (FULL, ANALYZE, VERBOSE) collector_raw_notifications` con el
+  collector detenido. Falta comparar `pg_database_size` y el tamaño de la
+  relación antes/después; no atribuir todavía una cifra de espacio liberado.
+- **Expiración A1:** no hay una salida final inequívoca de `DONE expire`
+  junto con el recuento de pending >48 h. Mantener A1 sin cerrar hasta
+  verificar ambos.
+- **Checkout VPS:** último HEAD comunicado el 12 dic:
+  `bf017f514becd47a98aad429f0e1e2137a023132`. El `main` actual es
+  `0e763502fc6e81f8c6647f948573b5ea83918de9`; la VPS no está acreditada
+  como actualizada a ese commit.
+- **Despliegue:** pendiente. No se ha confirmado pull, aplicación de
+  `deployment/apply_vps_update.sh`, migraciones 072/073 ni verificación
+  posterior de servicios.
+- **Quorum:** último diagnóstico comunicado el 11 dic ~20:56 CET mostraba
+  `publicnode` y `solana-public` conectados, heartbeat reciente,
+  `integrity_blocked=false` y `provider_integrity_alerts=[]`. Es una
+  fotografía anterior al último parte; repetir comprobación tras desplegar.
+- **Cuenta PAPER research:** último estado registrado
+  `paused=true`, `entries_frozen=true`; no consta un unpause posterior.
+  No descongelar ni reanudar automáticamente.
+- El comando Compose en `/opt/PumpPilot` requiere
   `--env-file deployment/.env -f deployment/docker-compose.yml`.
 
 ## 2. Fase A — Secuencia VPS (bloqueante para todo lo demás)
@@ -199,14 +206,15 @@ ejecutan como root en `/opt/PumpPilot`; `docker compose` solo funciona con
   cd /opt/PumpPilot && git pull
   bash deployment/apply_vps_update.sh
   ```
-  El HEAD de repo verificado al actualizar este documento es `19a446de`.
+  El HEAD de repo verificado al actualizar este documento es `0e763502`. La VPS
+sigue en `bf017f5` según el último parte; no asumir que ya se ha hecho pull.
   Desplegar solo después de completar A1–A3 y verificar otra vez el HEAD.
-- Verificar: servicios en marcha, migraciones 064–072 aplicadas, LIVE
+- Verificar: servicios en marcha, migraciones 064–073 aplicadas, LIVE
   disabled, flags Devnet signing/broadcast en false.
 - **Criterio de terminado:**
   `docker compose --env-file deployment/.env -f deployment/docker-compose.yml ps`
   con api healthy, collector y paper-runtime en marcha, y migraciones
-  064–072 registradas.
+  064–073 registradas.
 
 ### Paso A5 — Reconciliar proveedores
 
@@ -265,8 +273,9 @@ ejecutan como root en `/opt/PumpPilot`; `docker compose` solo funciona con
 
 ## 3. Fase B — Walk-forward con datos reales y aceptación localnet
 
-**Estado: PENDIENTE.** La ejecución con datos frescos de VPS y la aceptación
-localnet en el entorno objetivo siguen bloqueadas hasta completar A. El
+**Estado: PENDIENTE / BLOQUEADA POR FASE A.** La ejecución con datos frescos
+de VPS y la aceptación localnet en el entorno objetivo siguen bloqueadas hasta
+completar A. El
 trabajo de código y pruebas puede avanzar en paralelo sin tocar la VPS. C9
 (#418/#419) y C13 (#425) están fusionados en repo; faltan aplicar las
 migraciones 072 y 073 y ejecutar la aceptación controlada después de la
@@ -303,7 +312,7 @@ limpieza/reconciliación.
 
 ## 4. Fase C — Follow-ups de código antes de LIVE
 
-**Estado: C1–C9 HECHOS EN REPO; C10–C12 EN PROGRESO.** C9 está fusionado
+**Estado: C1–C11 y C13 HECHOS EN REPO; C12 ABIERTO. Infraestructura del collector: #447 fusionada, #448 CI verde en draft, #449 fusionada, #450 CI en curso.** C9 está fusionado
 (#418 y #419), con CI de #419 7/7 verde. La aceptación localnet en VPS sigue
 pendiente. #420 añade el validador de evidencia estricto y tests; #421 corrige
 este roadmap/status documental; #422 elimina supuestos de comisión de red en
@@ -327,6 +336,9 @@ pasar todos los jobs requeridos antes de fusionar.
 | C11 | Eliminar costes de red inventados en Pump curve/PumpSwap | HECHO EN REPO — #422 merge `b4f09450`, CI 7/7 verde. Comisión base de red queda desconocida hasta evidencia de transacción; PnL all-in se retiene si faltan costes. No acredita ejecución. |
 | C12 | Conectar productores Pump curve, PumpSwap y Jupiter al validador | EN PROGRESO — Jupiter: #440 captura CPI dual-RPC y #441 añade decodificación semántica estricta solo para Pump/PumpSwap, con IDL oficial fijado y validación de roles/ATAs. AMM no soportados fallan cerrados. Aún faltan otros IDL AMM, SELL stateful post-BUY, same-bank deltas, fees completas y producer→validator. Pump/PumpSwap directos siguen sin producer Mainnet completo. |
 | C13 | Extender aceptación localnet PAPER a Pump bonding curve | HECHO EN REPO — PR #425 merge `6b29c68`, CI 7/7. Migración 073, contrato API Pump/PumpSwap discriminado, productor Rust, worker/runner tipados y manifiesto dual-RPC para PDA/owners/slots y cuentas global/fee/vault. SPL clásico únicamente. Pendiente aplicar 072/073 y aceptación localnet en VPS tras Fase A; worker desactivado por defecto. Localnet no es Mainnet readiness. |
+| C14 | Medir capacidad de Yellowstone/provider A | PR #447 fusionada: stream Yellowstone opcional para A, manteniendo B independiente por WSS/HTTP y quorum 2-de-2. PR #448 añade contadores acotados de tx/min, bytes protobuf, payloads completos/incompletos, persistencia/prefiltro/cola y proyección GiB/día. CI del último run observado `48929703919` en verde; PR #448 sigue abierta en draft. Falta decidir merge y medir en VPS; proyección no equivale a consumo facturado. |
+| C15 | Evaluar hidratación por bloques en proveedor B | PR #449 fusionada en `main @ 0e763502`: probe read-only. Muestra: 3/3 bloques, 3/3 firmas candidatas y metadatos completos; respuesta media ~1.64 MB y latencia ~110 ms. SQL de 15 min: 986 slots, 33,733 firmas candidatas, media 34.21 firmas/slot (mediana 31, p90 52, máximo 143). Potencial de reducir llamadas, no ahorro medido. PR #450 implementa opt-in `getBlock` con caché acotada, single-flight, validación estricta y fallback a `getTransaction`; sigue draft, flag false por defecto, CI pendiente. |
+| C16 | Medir presión RPC/cola antes de habilitar block hydration | Pendiente de CI #450 y prueba controlada. Medir bytes por bloque, slots/min, concurrencia, 429, response cap, fallbacks, metadatos completos, latencia, memoria y evolución del backlog. No subir pacing ni habilitar el flag por la estimación teórica de ahorro. |
 
 ### C12 — Plan técnico inmediato para cerrar evidencia de ejecución
 
@@ -397,7 +409,7 @@ de vaults/tokens/authority; no es una allowlist semántica completa y no cambia
 `execution_ready=false`.
 
 
-**Progreso C12.8 — PR #441 fusionada en `main` (`c3fd4197`, CI 7/7).** Se añade
+**Progreso C12.8 — PR #441 fusionada en `main` (CI 7/7; incluida en el historial previo).** Se añade
 un decoder semántico fail-closed con IDL oficial de Pump y PumpSwap fijado al
 commit `e244b35ba70864c029411e81ed1bbd4dee4d2926`. Cada hop Jupiter exige
 identidad `ammKey`, input/output mints, discriminator de swap reconocido,
@@ -543,6 +555,26 @@ Fracciones del capital inicial; USD al punto de diseño de 100 $:
 - **Si el edge no aparece:** alargar la calibración; no inventar edge, no
   bajar el listón de n ≥ 30 ni del LCB HAC 95 % > 0.
 
+### C14–C16 — Estado de validación del collector (12 dic 2026)
+
+- **PR #447:** integrada; habilita Yellowstone gRPC opcional para el proveedor
+  A. El proveedor B conserva su camino independiente.
+- **PR #448:** `feat/yellowstone-stream-capacity-metrics`, abierta en draft.
+  Último run observado `48929703919` terminó `success`; falta decisión de
+  merge y validación operativa de métricas en VPS.
+- **PR #449:** integrada en `main @ 0e763502`. El probe read-only encontró
+  3/3 bloques, 3/3 firmas y metadatos completos. Media de respuesta ~1.64 MB,
+  latencia ~110 ms. En 15 minutos: 986 slots y 33,733 firmas candidatas
+  (media 34.21/slot, mediana 31, p90 52, máximo 143). La reducción teórica
+  de llamadas no es un resultado medido ni prueba que todas requieran hydrate.
+- **PR #450:** `feat/provider-b-getblock-hydration`, abierta en draft, head
+  `396f199539524dfbc5ae824f4883b98789b40078`. Últimos runs observados
+  `48935310158` y `48935306810` estaban `in_progress`. La función está
+  desactivada por defecto (`COLLECTOR_PROVIDER_B_BLOCK_HYDRATION_ENABLED=false`),
+  limita caché/respuesta/memoria, exige metadatos completos y cae a
+  `getTransaction` ante fallos. No fusionar hasta CI completo en verde y
+  revisión del diff; no desplegar ni habilitar sin medición controlada.
+
 ## 7. Puertas de decisión (el usuario decide; el agente no avanza solo)
 
 | Puerta | Quién decide | Cuándo |
@@ -553,6 +585,8 @@ Fracciones del capital inicial; USD al punto de diseño de 100 $:
 | Subir `--max-slot-gap` por encima de 32 | Usuario, decisión explícita aparte | Solo si el gap confirmado se mantiene > 32 |
 | Escalar notional por encima del 10 % | Usuario, decisión explícita aparte | Solo con cohorte validada |
 | Fusión de PRs con CI en verde | Permiso amplio de repo (9 dic 09:18 CET) | Siempre que la PR esté limpia y la CI en verde |
+| Habilitar `COLLECTOR_PROVIDER_B_BLOCK_HYDRATION_ENABLED` | Usuario, decisión explícita aparte | Solo tras CI verde, despliegue aprobado y medición controlada |
+| Ajustar pacing/capacidad RPC | Usuario, decisión explícita aparte | Solo con métricas de bytes, latencia, 429 y backlog |
 
 ## 8. Límites que no se cruzan
 
