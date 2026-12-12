@@ -348,8 +348,8 @@ def test_wash_trade_requires_coordinated_multi_wallet_shared_funder(complete_evi
     coordinated = {
         **unlinked,
         "wash_funding_links": [
-            {"source": "common-funder", "destination": "ext-1", "agreement": 2},
-            {"source": "common-funder", "destination": "ext-2", "agreement": 2},
+            {"source": "common-funder", "destination": "ext-1", "agreement": 2, "hops": 2},
+            {"source": "common-funder", "destination": "ext-2", "agreement": 2, "hops": 2},
         ],
     }
     assert compute_strategy_evidence(coordinated)["wash_trade_suspected"] is True
