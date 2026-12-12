@@ -186,7 +186,9 @@ jobs:
           cache: pip
           cache-dependency-path: collector/requirements.txt
       - name: Install pinned collector dependencies
-        run: python -m pip install -r collector/requirements.txt pytest==8.3.4
+        run: python -m pip install -r collector/requirements.txt -r collector/requirements-grpc-build.txt pytest==8.3.4
+      - name: Generate pinned Yellowstone gRPC bindings
+        run: python -m collector.generate_yellowstone_proto
       - name: Compile collector
         run: python -m compileall -q collector
       - name: Run collector and API security tests
