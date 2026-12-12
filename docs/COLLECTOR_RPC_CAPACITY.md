@@ -129,7 +129,7 @@ The optional PublicNode Yellowstone consumer emits a `yellowstone_stream_capacit
 - complete versus incomplete transaction payloads;
 - average protobuf bytes per transaction and estimated stream GiB/day;
 - transaction messages/minute;
-- durable raw rows persisted, rows rejected by the existing pre-hydration classifier, and rows queued for decoding;
+- durable raw rows persisted, rows rejected by the existing pre-hydration classifier, and rows accepted by the in-memory decode queue (including notifications already active for that signature);
 - current decode queue depth/capacity.
 
 Example filter:
