@@ -9,7 +9,7 @@ User=root
 Group=pumppilot-monitor
 WorkingDirectory=/opt/PumpPilot
 Environment=PUMPPILOT_SUPERVISOR_REPORT_DIR=/var/lib/pumppilot-supervisor
-ExecStart=/opt/PumpPilot/scripts/paper-supervisor-report.sh
+ExecStart=/usr/bin/bash /opt/PumpPilot/scripts/paper-supervisor-report.sh
 UMask=0027
 NoNewPrivileges=true
 PrivateTmp=true
