@@ -74,6 +74,22 @@ class NotificationInstructionPrefilterTests(unittest.TestCase):
         self.assertIsNone(classify_notification_before_hydration(
             self.notification(logs), self.PROGRAM, self.REGISTRY))
 
+    def test_missing_idl_registry_fails_open(self):
+        logs = [f"Program {self.PROGRAM} invoke [1]", "Program log: Instruction: Withdraw",
+                f"Program {self.PROGRAM} success"]
+        self.assertIsNone(classify_notification_before_hydration(
+            self.notification(logs), self.PROGRAM, {}))
+
+    def test_malformed_invocation_depth_and_mismatched_exit_fail_open(self):
+        bad_depth = [f"Program {self.PROGRAM} invoke [2]",
+                     "Program log: Instruction: Withdraw", f"Program {self.PROGRAM} success"]
+        bad_exit = [f"Program {self.PROGRAM} invoke [1]", "Program log: Instruction: Withdraw",
+                    f"Program {self.CHILD} success"]
+        self.assertIsNone(classify_notification_before_hydration(
+            self.notification(bad_depth), self.PROGRAM, self.REGISTRY))
+        self.assertIsNone(classify_notification_before_hydration(
+            self.notification(bad_exit), self.PROGRAM, self.REGISTRY))
+
     def test_truncated_logs_fail_open(self):
         logs = [f"Program {self.PROGRAM} invoke [1]", "Program log: Instruction: Withdraw",
                 "Log truncated"]
