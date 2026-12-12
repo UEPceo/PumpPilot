@@ -31,20 +31,29 @@ def generate() -> None:
     # collector.yellowstone_generated imports.
     replacements = {
         "geyser_pb2.py": (
-            "import solana_storage_pb2 as solana__storage__pb2",
-            "from . import solana_storage_pb2 as solana__storage__pb2",
+            (
+                "from solana_storage_pb2 import *",
+                "import solana_storage_pb2 as solana__storage__pb2",
+            ),
+            (
+                "from .solana_storage_pb2 import *",
+                "from . import solana_storage_pb2 as solana__storage__pb2",
+            ),
         ),
         "geyser_pb2_grpc.py": (
-            "import geyser_pb2 as geyser__pb2",
-            "from . import geyser_pb2 as geyser__pb2",
+            ("import geyser_pb2 as geyser__pb2",),
+            ("from . import geyser_pb2 as geyser__pb2",),
         ),
     }
-    for filename, (before, after) in replacements.items():
+    for filename, (before_options, after_options) in replacements.items():
         path = OUTPUT_DIR / filename
         source = path.read_text(encoding="utf-8")
-        if before in source:
-            source = source.replace(before, after)
-        elif after not in source:
+        matched = False
+        for before, after in zip(before_options, after_options):
+            if before in source:
+                source = source.replace(before, after)
+                matched = True
+        if not matched and not any(after in source for after in after_options):
             raise RuntimeError(f"yellowstone_generated_import_anchor_missing:{filename}")
         path.write_text(source, encoding="utf-8")
 
