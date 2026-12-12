@@ -301,7 +301,7 @@ The separate adaptive soak reports positive OOS results, but its own mode is `sy
 - [x] Add strict attempt-cost accounting primitive: landed success, landed failure, confirmed-not-landed and unknown outcomes are distinct; unknown is never zero-cost.
 - [x] Count Solana `meta.fee` exactly once; separately attribute priority fee without double counting; count Jito tips only from observed transfers; track ATA/rent deposits and actual refunds.
 - [ ] Connect finalized signature reconciliation to the attempt-cost ledger for every BUY/SELL attempt, including failed, expired, retried and partial transactions.
-- [ ] Derive priority fee from the exact transaction compute-unit limit and compute-budget instructions; retain account-scoped dual-RPC percentile samples as forecast only.
+- [x] Derive landed-attempt priority fee from the finalized Compute Budget instructions and requested CU limit; validate it does not exceed `meta.fee`. Keep account-scoped dual-RPC percentile samples as forecasts only.
 - [ ] Replace fixed/unrouted Jito assumptions with a measured tip distribution by route, slot congestion and landing target; never mark an estimated tip as observed.
 - [ ] Track every newly created token/WSOL ATA and other rent-exempt account, rent balance locked, closure and actual refund. Distinguish cash requirement from economic loss.
 - [ ] Rebuild historical PAPER/replay trade outcomes and strategy metrics from the full attempt ledger. Include failed attempts and cost attribution; reject records with ambiguous signature status.
