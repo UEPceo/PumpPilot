@@ -902,6 +902,48 @@ _SIGNATURE_HYDRATION_CACHE_MAX_ENTRIES = 10_000
 _SIGNATURE_HYDRATION_LOCK = asyncio.Lock()
 
 
+async def load_prehydrated_provider_transactions(
+    pool: asyncpg.Pool, signature: str, slot: int,
+    providers: dict[str, Provider],
+) -> dict[str, dict]:
+    """Reuse durable provider-specific transactions without crossing provider provenance."""
+    if not providers:
+        return {}
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT provider_id,raw_transaction FROM collector_raw_notifications
+               WHERE signature=$1 AND slot=$2 AND provider_id=ANY($3::text[])
+                 AND raw_transaction IS NOT NULL""",
+            signature, slot, list(providers),
+        )
+    transactions: dict[str, dict] = {}
+    conflicts: set[str] = set()
+    for row in rows:
+        provider_id = str(row["provider_id"])
+        payload = row["raw_transaction"]
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except (TypeError, ValueError):
+                continue
+        if (provider_id not in providers or not isinstance(payload, dict)
+                or isinstance(payload.get("slot"), bool)
+                or payload.get("slot") != slot):
+            continue
+        previous = transactions.get(provider_id)
+        if previous is not None and json.dumps(previous, sort_keys=True) != json.dumps(payload, sort_keys=True):
+            conflicts.add(provider_id)
+        else:
+            transactions[provider_id] = payload
+    for provider_id in conflicts:
+        transactions.pop(provider_id, None)
+        LOG.warning(
+            "prehydrated_provider_transaction_conflict provider=%s signature=%s fail_closed=true",
+            provider_id, signature[:10],
+        )
+    return transactions
+
+
 async def fetch_transactions_from_providers(
     session: aiohttp.ClientSession, preferred: Provider,
     providers: dict[str, Provider] | None, signature: str,
@@ -1045,25 +1087,9 @@ async def decode_and_persist(
     # A gRPC transaction is already complete provider-A evidence. Reuse any
     # durable provider-specific transaction payloads for this signature, then
     # hydrate only missing provider views. The A/B quorum still requires both.
-    prehydrated: dict[str, dict] = {}
-    if providers:
-        async with pool.acquire() as conn:
-            rows = await conn.fetch(
-                """SELECT provider_id,raw_transaction FROM collector_raw_notifications
-                   WHERE signature=$1 AND slot=$2 AND provider_id=ANY($3::text[])
-                     AND raw_transaction IS NOT NULL""",
-                signature, slot, list(providers),
-            )
-        for row in rows:
-            payload = row["raw_transaction"]
-            if isinstance(payload, str):
-                try:
-                    payload = json.loads(payload)
-                except (TypeError, ValueError):
-                    continue
-            if isinstance(payload, dict) and payload.get("slot") == slot:
-                prehydrated[str(row["provider_id"])] = payload
-
+    prehydrated = await load_prehydrated_provider_transactions(
+        pool, signature, slot, providers or {},
+    )
     provider_transactions = await fetch_transactions_from_providers(
         session, provider, providers, signature, prehydrated=prehydrated,
     )
