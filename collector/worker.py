@@ -492,7 +492,7 @@ async def fetch_transaction(
     slot: int | None = None,
 ):
     # Only the explicitly configured provider B may use block hydration.
-    # Provider A remains getTransaction/Yelllowstone evidence; the independent
+    # Provider A remains getTransaction/Yellowstone evidence; the independent
     # A/B comparison and provider provenance are unchanged.
     provider_b_id = os.getenv("SOLANA_PROVIDER_B_ID", "").strip()
     if (
@@ -508,6 +508,7 @@ async def fetch_transaction(
             attempts=GET_TRANSACTION_MAX_ATTEMPTS,
             timeout_seconds=HTTP_TIMEOUT_SECONDS,
             max_response_bytes=PROVIDER_B_BLOCK_MAX_RESPONSE_BYTES,
+            commitment=COMMITMENT,
         )
         if block_transaction is not None:
             LOG.debug(
