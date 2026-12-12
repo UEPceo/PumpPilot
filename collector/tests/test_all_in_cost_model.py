@@ -1,3 +1,5 @@
+import hashlib
+import json
 import unittest
 
 from collector.all_in_cost_model import (
@@ -6,7 +8,17 @@ from collector.all_in_cost_model import (
 )
 
 
-HASH = "a" * 64
+def digest(value):
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def seal(raw):
+    if isinstance(raw.get("not_landed_proof"), dict):
+        raw["not_landed_proof_sha256"] = digest(raw["not_landed_proof"])
+    raw.pop("evidence_sha256", None)
+    raw["evidence_sha256"] = digest(raw)
+    return raw
 
 
 def attempt(**overrides):
@@ -25,10 +37,9 @@ def attempt(**overrides):
         "observed_at": "2026-12-12T08:00:00Z",
         "provider_count": 2,
         "provider_agreement": True,
-        "evidence_sha256": HASH,
     }
     raw.update(overrides)
-    return raw
+    return seal(raw)
 
 
 class AllInAttemptCostTests(unittest.TestCase):
@@ -53,12 +64,38 @@ class AllInAttemptCostTests(unittest.TestCase):
             jito_tip_paid_lamports=0,
             rent_deposit_lamports=0,
             rent_refund_lamports=0,
-            not_landed_proof=True,
-            not_landed_proof_sha256="b" * 64,
+            not_landed_proof={
+                "provider_a": "provider-a", "provider_b": "provider-b",
+                "signature": "sig-not-landed", "status_a": None, "status_b": None,
+                "checked_at": "2026-12-12T08:01:00Z",
+            },
         )
         self.assertEqual(validate_attempt_cost(raw).cash_cost_lamports, 0)
         raw["not_landed_proof"] = False
         with self.assertRaisesRegex(AttemptCostError, "not_landed_proof_missing"):
+            validate_attempt_cost(raw)
+
+
+    def test_attempt_digest_binds_every_cost_field(self):
+        raw = attempt()
+        raw["jito_tip_paid_lamports"] += 1
+        with self.assertRaisesRegex(AttemptCostError, "attempt_evidence_digest_mismatch"):
+            validate_attempt_cost(raw)
+
+    def test_not_landed_proof_digest_binds_provider_observations(self):
+        raw = attempt(
+            status="confirmed_not_landed",
+            meta_fee_lamports=0, priority_fee_lamports=0,
+            jito_tip_paid_lamports=0, rent_deposit_lamports=0,
+            rent_refund_lamports=0,
+            not_landed_proof={
+                "provider_a": "provider-a", "provider_b": "provider-b",
+                "signature": "sig-not-landed", "status_a": None, "status_b": None,
+                "checked_at": "2026-12-12T08:01:00Z",
+            },
+        )
+        raw["not_landed_proof"]["provider_b"] = "provider-c"
+        with self.assertRaisesRegex(AttemptCostError, "not_landed_proof_digest_invalid"):
             validate_attempt_cost(raw)
 
     def test_unknown_outcome_never_becomes_zero_cost(self):
