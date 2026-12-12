@@ -127,10 +127,17 @@ async def _get_block(
     started = time.monotonic()
     try:
         async with session.post(provider.http_url, json=request, headers=headers) as response:
-            body = await response.content.read(max_response_bytes + 1)
+            if response.content_length is not None and response.content_length > max_response_bytes:
+                return None, int(response.content_length), (time.monotonic() - started) * 1000, "response_size_cap_exceeded"
+            chunks = []
+            total_bytes = 0
+            async for chunk in response.content.iter_chunked(64 * 1024):
+                total_bytes += len(chunk)
+                if total_bytes > max_response_bytes:
+                    return None, total_bytes, (time.monotonic() - started) * 1000, "response_size_cap_exceeded"
+                chunks.append(chunk)
+            body = b"".join(chunks)
             elapsed_ms = (time.monotonic() - started) * 1000
-            if len(body) > max_response_bytes:
-                return None, len(body), elapsed_ms, "response_size_cap_exceeded"
             if response.status != 200:
                 return None, len(body), elapsed_ms, f"http_{response.status}"
             try:
