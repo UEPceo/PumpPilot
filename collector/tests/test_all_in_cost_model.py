@@ -1,0 +1,140 @@
+import hashlib
+import json
+import unittest
+
+from collector.all_in_cost_model import (
+    AttemptCostError, aggregate_trade_attempt_costs,
+    apply_all_in_attempt_costs, validate_attempt_cost,
+)
+
+
+def digest(value):
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def seal(raw):
+    if isinstance(raw.get("not_landed_proof"), dict):
+        raw["not_landed_proof_sha256"] = digest(raw["not_landed_proof"])
+    raw.pop("evidence_sha256", None)
+    raw["evidence_sha256"] = digest(raw)
+    return raw
+
+
+def attempt(**overrides):
+    raw = {
+        "trade_id": "trade-1",
+        "attempt_id": "attempt-1",
+        "status": "confirmed_success",
+        "meta_fee_lamports": 10_000,
+        "priority_fee_lamports": 4_000,
+        "jito_tip_paid_lamports": 2_000,
+        "rent_deposit_lamports": 2_039_280,
+        "rent_refund_lamports": 0,
+        "prior_rent_balance_lamports": 0,
+        "transaction_error": None,
+        "slot": 100,
+        "observed_at": "2026-12-12T08:00:00Z",
+        "provider_count": 2,
+        "provider_agreement": True,
+    }
+    raw.update(overrides)
+    return seal(raw)
+
+
+class AllInAttemptCostTests(unittest.TestCase):
+    def test_priority_fee_is_included_in_meta_fee_not_double_counted(self):
+        row = validate_attempt_cost(attempt())
+        self.assertEqual(row.base_fee_lamports, 6_000)
+        self.assertEqual(row.total_network_fee_lamports, 10_000)
+        self.assertEqual(row.cash_cost_lamports, 2_051_280)
+
+    def test_landed_failed_transaction_still_costs_network_fee_and_tip(self):
+        rows = aggregate_trade_attempt_costs([
+            attempt(status="confirmed_failure", transaction_error={"InstructionError": [1, "Custom"]})
+        ])
+        self.assertEqual(rows[0].landed_failures, 1)
+        self.assertEqual(rows[0].all_in_cash_cost_lamports, 2_051_280)
+
+    def test_confirmed_not_landed_is_zero_only_with_dual_rpc_proof(self):
+        raw = attempt(
+            status="confirmed_not_landed",
+            meta_fee_lamports=0,
+            priority_fee_lamports=0,
+            jito_tip_paid_lamports=0,
+            rent_deposit_lamports=0,
+            rent_refund_lamports=0,
+            not_landed_proof={
+                "provider_a": "provider-a", "provider_b": "provider-b",
+                "signature": "sig-not-landed", "status_a": None, "status_b": None,
+                "checked_at": "2026-12-12T08:01:00Z",
+            },
+        )
+        self.assertEqual(validate_attempt_cost(raw).cash_cost_lamports, 0)
+        raw["not_landed_proof"] = False
+        with self.assertRaisesRegex(AttemptCostError, "not_landed_proof_missing"):
+            validate_attempt_cost(raw)
+
+
+    def test_attempt_digest_binds_every_cost_field(self):
+        raw = attempt()
+        raw["jito_tip_paid_lamports"] += 1
+        with self.assertRaisesRegex(AttemptCostError, "attempt_evidence_digest_mismatch"):
+            validate_attempt_cost(raw)
+
+    def test_not_landed_proof_digest_binds_provider_observations(self):
+        raw = attempt(
+            status="confirmed_not_landed",
+            meta_fee_lamports=0, priority_fee_lamports=0,
+            jito_tip_paid_lamports=0, rent_deposit_lamports=0,
+            rent_refund_lamports=0,
+            not_landed_proof={
+                "provider_a": "provider-a", "provider_b": "provider-b",
+                "signature": "sig-not-landed", "status_a": None, "status_b": None,
+                "checked_at": "2026-12-12T08:01:00Z",
+            },
+        )
+        raw["not_landed_proof"]["provider_b"] = "provider-c"
+        with self.assertRaisesRegex(AttemptCostError, "not_landed_proof_digest_invalid"):
+            validate_attempt_cost(raw)
+
+    def test_unknown_outcome_never_becomes_zero_cost(self):
+        with self.assertRaisesRegex(AttemptCostError, "attempt_outcome_unknown"):
+            validate_attempt_cost(attempt(status="unknown"))
+
+    def test_missing_fee_fields_fail_closed(self):
+        raw = attempt()
+        del raw["priority_fee_lamports"]
+        with self.assertRaisesRegex(AttemptCostError, "priority_fee_lamports_invalid"):
+            validate_attempt_cost(raw)
+
+    def test_rent_refund_reduces_cash_cost_and_locked_rent(self):
+        rows = aggregate_trade_attempt_costs([
+            attempt(rent_deposit_lamports=2_000, rent_refund_lamports=1_500)
+        ])
+        self.assertEqual(rows[0].rent_still_locked_lamports, 500)
+        self.assertEqual(rows[0].all_in_cash_cost_lamports, 10_000 + 2_000 + 2_000 - 1_500)
+
+    def test_duplicate_attempt_is_rejected(self):
+        with self.assertRaisesRegex(AttemptCostError, "duplicate_attempt_id"):
+            aggregate_trade_attempt_costs([attempt(), attempt()])
+
+    def test_all_in_net_pnl_includes_failed_attempts(self):
+        rows = [
+            attempt(attempt_id="failed", status="confirmed_failure",
+                    transaction_error={"InstructionError": [0, "Custom"]},
+                    rent_deposit_lamports=0, jito_tip_paid_lamports=0),
+            attempt(attempt_id="success", status="confirmed_success",
+                    rent_deposit_lamports=0, jito_tip_paid_lamports=0),
+        ]
+        result = apply_all_in_attempt_costs({"trade-1": 500_000}, rows)
+        self.assertEqual(result["trade-1"]["all_in_attempt_cost_lamports"], 20_000)
+        self.assertEqual(result["trade-1"]["net_after_attempt_cash_cost_lamports"], 480_000)
+
+    def test_costs_without_closed_trade_result_are_not_dropped(self):
+        with self.assertRaisesRegex(AttemptCostError, "costs_without_closed_trade_pnl"):
+            apply_all_in_attempt_costs({"trade-2": 1}, [attempt()])
+
+
+if __name__ == "__main__":
+    unittest.main()
