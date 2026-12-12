@@ -4,7 +4,10 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from unittest.mock import AsyncMock, patch
 
-from collector.gecko_ohlcv import parse_ohlcv_rows, _positive_decimal, fetch_ohlcv, run_ohlcv_loop
+from collector.gecko_ohlcv import (
+    parse_ohlcv_rows, _positive_decimal, fetch_ohlcv, run_ohlcv_loop,
+    retry_after_seconds, _rate_limit_delay,
+)
 
 
 class GeckoOhlcvTests(unittest.TestCase):
@@ -45,6 +48,22 @@ class GeckoOhlcvTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_ohlcv_rows({}, pair_address="Pair1", token_mint="Mint1",
                              fetched_at=self.fetched)
+
+    def test_retry_after_parses_seconds_and_http_dates_with_bounds(self):
+        now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+        self.assertEqual(retry_after_seconds("120"), 120.0)
+        self.assertEqual(retry_after_seconds("99999"), 900.0)
+        self.assertEqual(
+            retry_after_seconds("Wed, 02 Dec 2026 12:02:00 GMT", now=now),
+            120.0,
+        )
+        self.assertEqual(retry_after_seconds("invalid", now=now), 60.0)
+        self.assertEqual(_rate_limit_delay(RuntimeError(
+            "gecko_transient_http_429_retry_after_240"
+        )), 240.0)
+        self.assertEqual(_rate_limit_delay(RuntimeError(
+            "gecko_transient_http_429"
+        )), 60.0)
 
     def test_positive_decimal_rejects_nan_and_zero(self):
         self.assertIsNone(_positive_decimal("NaN"))
@@ -166,6 +185,8 @@ class GeckoOhlcvSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("collector_provider_rate_limits", sql)
         self.assertIn("next_request_at", sql)
         self.assertEqual(args, (module.MIN_REQUEST_INTERVAL_SECONDS,))
+        self.assertIn("now() +", sql)
+        self.assertIn("GREATEST(", sql)
 
     async def test_persist_refreshes_forming_candle_values_but_not_closed_ones(self):
         from collector.gecko_ohlcv import persist_ohlcv

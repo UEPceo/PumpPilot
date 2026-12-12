@@ -255,7 +255,8 @@ FROM (VALUES
   ('061_operator_paper_unpause.sql'),
   ('062_raw_notification_expired_status.sql'),
   ('063_paper_single_open_position_and_risk_review.sql'),
-  ('065_live_arming_audit.sql')
+  ('065_live_arming_audit.sql'),
+  ('067_market_snapshot_ohlcv_lookup_index.sql')
 ) AS expected(version)
 LEFT JOIN schema_migrations applied ON applied.version=expected.version
 WHERE applied.version IS NULL;
@@ -299,6 +300,18 @@ SELECT COALESCE((
 ")"
 if [[ "$observed_index_valid" != "t" ]]; then
   echo "ERROR: decoded event observed_at index is missing or invalid." >&2
+  exit 1
+fi
+market_index_valid="$(db_query "
+SELECT COALESCE((
+  SELECT i.indisvalid
+  FROM pg_index i
+  JOIN pg_class c ON c.oid=i.indexrelid
+  WHERE c.relname='idx_market_snapshots_ohlcv_lookup'
+), FALSE);
+")"
+if [[ "$market_index_valid" != "t" ]]; then
+  echo "ERROR: OHLCV market snapshot lookup index is missing or invalid." >&2
   exit 1
 fi
 
@@ -470,6 +483,7 @@ echo "Required schema migrations, including 057, 058, 059, 060, 061, 062, 063 an
 echo "Retry fairness index: valid"
 echo "Raw received_at index: valid"
 echo "Decoded observed_at index: valid"
+echo "OHLCV market snapshot lookup index: valid"
 echo "Jupiter unsigned transaction hash columns: present"
 echo "Durable LIVE execution control: $live_control_mode"
 echo "Configured PAPER account: $paper_account_state"

@@ -17,6 +17,7 @@ CONCURRENT_INDEX_MIGRATIONS = {
     "052_retry_queue_fairness_index.sql": "idx_collector_raw_retry_fair",
     "058_raw_notification_received_at_index.sql": "idx_collector_raw_received_at",
     "059_decoded_events_observed_at_index.sql": "idx_collector_decoded_events_observed_at",
+    "067_market_snapshot_ohlcv_lookup_index.sql": "idx_market_snapshots_ohlcv_lookup",
 }
 REQUIRED_SCHEMA_COLUMNS = (
     ("collector_jupiter_route_quotes", "buy_transaction_sha256"),
