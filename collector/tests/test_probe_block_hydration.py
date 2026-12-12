@@ -63,6 +63,16 @@ class BlockHydrationProbeTests(unittest.TestCase):
         self.assertFalse(result["candidate_meta_complete"])
         self.assertEqual(result["candidate_meta_missing_fields"], ["logMessages"])
 
+    def test_versioned_candidate_requires_loaded_address_metadata(self):
+        block = self.make_block()
+        block["transactions"][0]["transaction"]["message"]["addressTableLookups"] = [{"accountKey": "lookup"}]
+        result = summarize_block_result(
+            block, slot=123, candidate_signature=SIGNATURE,
+            program_ids=[PROGRAM], response_bytes=1024, latency_ms=20,
+        )
+        self.assertFalse(result["candidate_meta_complete"])
+        self.assertEqual(result["candidate_meta_missing_fields"], ["loadedAddresses"])
+
     def test_null_block_is_not_treated_as_empty_success(self):
         result = summarize_block_result(
             None, slot=123, candidate_signature=SIGNATURE,
