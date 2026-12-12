@@ -192,6 +192,6 @@ def apply_all_in_attempt_costs(
         result[trade_id] = {
             "gross_pnl_lamports": gross,
             "all_in_attempt_cost_lamports": costs,
-            "net_pnl_lamports": gross - costs,
+            "net_after_attempt_cash_cost_lamports": gross - costs,
         }
     return result
