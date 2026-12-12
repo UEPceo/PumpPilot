@@ -50,6 +50,7 @@ from .live_rpc import (
     broadcast_idempotently,
     fetch_finalized_transaction_pair,
     observe_signature_on_two_rpcs,
+    reconcile_dual_finalized_attempts,
     reconcile_dual_finalized_swaps,
     resolve_mainnet_rpc_endpoints,
     simulate_signed_on_two_rpcs,
@@ -880,20 +881,58 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
         await transition_execution(conn, eid, "simulated", "broadcast")
         await wait_finalized_on_two_rpcs(session, rpc_a, rpc_b, signature)
         tx_a, tx_b = await fetch_finalized_transaction_pair(session, rpc_a, rpc_b, signature)
+        attempt = reconcile_dual_finalized_attempts(
+            tx_a, tx_b, expected_signature=signature, expected_wallet=unsigned_plan["wallet"],
+        )
+        if attempt["attempt_status"] == "confirmed_failure":
+            failure_evidence = {
+                **attempt, "venue": unsigned_plan["venue"], "leg": unsigned_plan["leg"],
+                "all_in_cost_complete": False,
+            }
+            await append_execution_event(
+                conn, eid, "provider_finalized", "rpc_a",
+                {"slot": attempt["finalized_slot"], "attempt_status": attempt["attempt_status"],
+                 "network_fee_lamports": attempt["network_fee_lamports"]},
+                signature=signature, slot=attempt["finalized_slot"],
+            )
+            await append_execution_event(
+                conn, eid, "provider_finalized", "rpc_b",
+                {"slot": attempt["finalized_slot"], "attempt_status": attempt["attempt_status"],
+                 "network_fee_lamports": attempt["network_fee_lamports"]},
+                signature=signature, slot=attempt["finalized_slot"],
+            )
+            await transition_execution(
+                conn, eid, "broadcast", "failed", final_evidence=failure_evidence,
+                failure_code="live_onchain_transaction_failed",
+            )
+            await append_execution_event(
+                conn, eid, "execution_failed", "dual_rpc", failure_evidence,
+                signature=signature, slot=attempt["finalized_slot"],
+            )
+            return {
+                "status": "failed_on_chain", "execution_id": str(eid),
+                "signature": signature, "broadcasted": True,
+                "network_fee_lamports": attempt["network_fee_lamports"],
+                "all_in_cost_complete": False, "paper_fill_created": False,
+                "live_enabled": False,
+            }
         reconciled = reconcile_dual_finalized_swaps(
             tx_a, tx_b, expected_signature=signature, expected_wallet=unsigned_plan["wallet"],
             input_mint=unsigned_plan["input_mint"], output_mint=unsigned_plan["output_mint"],
             input_amount_raw=unsigned_plan["input_amount_raw"],
             minimum_output_raw=unsigned_plan["minimum_output_raw"],
         )
-        evidence = {"finalized_slot": reconciled["finalized_slot"],
-                    "network_fee_lamports": reconciled["network_fee_lamports"],
-                    "wallet_native_delta_lamports": reconciled["wallet_native_delta_lamports"],
-                    "input_amount_raw": str(reconciled["input_amount_raw"]),
-                    "actual_output_amount_raw": str(reconciled["actual_output_amount_raw"]),
-                    "minimum_output_raw": str(reconciled["minimum_output_raw"]),
-                    "dual_rpc_reconciled": True, "venue": unsigned_plan["venue"],
-                    "leg": unsigned_plan["leg"]}
+        evidence = {
+            **attempt,
+            "finalized_slot": reconciled["finalized_slot"],
+            "network_fee_lamports": reconciled["network_fee_lamports"],
+            "wallet_native_delta_lamports": reconciled["wallet_native_delta_lamports"],
+            "input_amount_raw": str(reconciled["input_amount_raw"]),
+            "actual_output_amount_raw": str(reconciled["actual_output_amount_raw"]),
+            "minimum_output_raw": str(reconciled["minimum_output_raw"]),
+            "dual_rpc_reconciled": True, "venue": unsigned_plan["venue"],
+            "leg": unsigned_plan["leg"], "all_in_cost_complete": False,
+        }
         await append_execution_event(
             conn, eid, "provider_finalized", "rpc_a",
             {"slot": reconciled["finalized_slot"]}, signature=signature,
