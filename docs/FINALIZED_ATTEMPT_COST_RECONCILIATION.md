@@ -13,10 +13,10 @@ Recovery performs the same dual-provider attempt reconciliation and never rebroa
 The finalized-attempt producer now derives priority-fee attribution from the exact finalized message's Compute Budget instructions: SetComputeUnitPrice, the explicit SetComputeUnitLimit (or Solana's default per-instruction limit), and the finalized consumed-unit bound. The calculated fee must not exceed `meta.fee`. If the message omits sufficient instruction evidence or is malformed, priority attribution remains null and the entry gate stays closed.
 
 It does not yet derive all of:
-- Jito tip transfers to a validated tip-account set;
+- ATA/WSOL account rent deposits, locked balances, closures and actual refunds;
 - ATA/WSOL account rent deposits, locked balances, closures and actual refunds.
 
-Those fields remain null and `all_in_cost_complete=false`. Priority fee is an attribution inside `meta.fee`; it must not be added a second time. No configured or zero PAPER tip is treated as an observed transfer.
+Jito tips are now read from finalized SystemProgram transfer instructions to the eight documented Jito tip accounts, across top-level and inner instructions and including address-table-loaded accounts. The transfer source must be the expected payer; dual-provider reconciliation also requires identical finalized messages. A missing `innerInstructions` collection remains unknown, never zero. ATA/WSOL rent deposits, locked balances, closures and actual refunds remain null, so `all_in_cost_complete=false`. Priority fee is an attribution inside `meta.fee`; it must not be added a second time.
 
 ## Risk gate
 
@@ -31,3 +31,8 @@ SELL exits remain available under the existing policy; incomplete cost evidence 
 ## Scope
 
 Accounting and recovery only. No VPS changes, service restarts, wallet signing, broadcast approval, funds movement, or LIVE activation.
+
+
+## Jito tip evidence
+
+The finalized-attempt reconciler sums only SystemProgram `Transfer` instructions whose destination is in the Jito tip-account allowlist and whose source is the expected wallet. Both outer and inner instructions are required to assert a zero tip; `meta.innerInstructions=null` or absent means unknown. Address-table-loaded keys are resolved using finalized `meta.loadedAddresses`. A transfer to a tip account from another source is ambiguous and rejected. The dual-RPC path compares the complete message as well as finalized metadata. The observed amount is cash cost; it is not inferred from configured tip policy or a tip-floor quote. Rent is still outstanding, so this producer does not mark the overall attempt cost complete.
