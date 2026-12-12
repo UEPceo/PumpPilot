@@ -340,7 +340,11 @@ async def live_daily_realized_pnl_lamports(
         """SELECT EXISTS(
              SELECT 1 FROM live_executions
              WHERE account_id=$1 AND signature IS NOT NULL
-               AND status IN ('reconciled','failed')
+               AND (
+                 status='reconciled'
+                 OR (status='failed' AND final_evidence->>'attempt_status'
+                     IN ('confirmed_success','confirmed_failure'))
+               )
                AND (
                  final_evidence->>'network_fee_lamports' IS NULL
                  OR final_evidence->>'priority_fee_lamports' IS NULL
@@ -391,7 +395,12 @@ async def live_daily_realized_pnl_lamports(
            ), 0)
            FROM live_executions
            WHERE account_id=$1 AND created_at >= $2
-             AND signature IS NOT NULL AND status IN ('reconciled','failed')""",
+             AND signature IS NOT NULL
+             AND (
+               status='reconciled'
+               OR (status='failed' AND final_evidence->>'attempt_status'
+                   IN ('confirmed_success','confirmed_failure'))
+             )""",
         account_id, day_start,
     )
     return int(gross or 0) - int(attempt_cash_costs or 0)
