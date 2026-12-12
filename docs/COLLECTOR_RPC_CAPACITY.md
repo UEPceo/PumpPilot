@@ -121,6 +121,36 @@ The feature defaults to disabled and does not change any live service until
 explicitly enabled in the VPS environment.
 
 
+
+## Provider-B block-hydration feasibility probe
+
+Solana `getBlock` can return every full transaction and status metadata for one confirmed slot. If several Pump/PumpSwap candidates share a slot, one provider-B block read may replace multiple per-signature `getTransaction` calls. This is only a hypothesis until measured: full blocks can be large, and the public endpoint also enforces a 100 MB per 30-second data cap.
+
+A bounded, read-only probe is available:
+
+```bash
+cd /opt/PumpPilot
+docker compose --env-file deployment/.env -f deployment/docker-compose.yml run --rm --no-deps collector python -m collector.probe_block_hydration --samples 3
+```
+
+The probe reads up to three recent distinct slots/signatures from provider A's raw-notification table, requests each full block from provider B with a three-second delay, and reports:
+- whether each block and the sampled candidate signature were returned;
+- whether the candidate has the metadata fields needed by the decoder;
+- the number of watched-program transactions found in each block;
+- response bytes and latency.
+
+It performs SELECT-only database access and read-only `getBlock` calls. It does not persist results, change pacing, restart services, sign, or broadcast. It never prints signatures or transaction payloads. The response is capped at 16 MiB by default (32 MiB maximum); sampling stops after an oversized response or HTTP 429 so the probe does not keep downloading large blocks.
+
+Interpretation:
+1. Candidate signature found and complete metadata must be 100% across samples before considering this source for hydration.
+2. More than one watched-program transaction per returned block indicates potential call reduction; use the observed unique candidate slots/minute, not the signature rate, to estimate required calls.
+3. Compare measured average and peak response bytes against the provider's bandwidth/data limits. For the official public endpoint, Solana currently documents 100 requests/10s per IP, 40 requests/10s per method, and 100 MB per 30s; these shared limits can change and are not a production SLA.
+4. Do not enable block hydration or raise provider-B pacing from probe output alone. First test a longer sample window and verify 429s, completeness, slot consistency, and queue stability.
+
+References:
+- [Solana getBlock method](https://solana.com/developers/docs/rpc/http/getblock)
+- [Solana public RPC endpoints and shared limits](https://solana.com/es/rpc)
+
 ## Yellowstone stream capacity telemetry
 
 The optional PublicNode Yellowstone consumer emits a `yellowstone_stream_capacity` line every 60 seconds while transaction updates are arriving. Its bounded in-memory window reports:
