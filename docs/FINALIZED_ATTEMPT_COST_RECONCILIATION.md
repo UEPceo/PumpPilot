@@ -10,8 +10,9 @@ Recovery performs the same dual-provider attempt reconciliation and never rebroa
 
 ## All-in completeness remains deliberately false
 
-The current finalized-attempt producer knows exact `meta.fee`, but it does not yet derive all of:
-- priority-fee attribution from the exact compute-budget instructions and consumed units;
+The finalized-attempt producer now derives priority-fee attribution from the exact finalized message's Compute Budget instructions: SetComputeUnitPrice, the explicit SetComputeUnitLimit (or Solana's default per-instruction limit), and the finalized consumed-unit bound. The calculated fee must not exceed `meta.fee`. If the message omits sufficient instruction evidence or is malformed, priority attribution remains null and the entry gate stays closed.
+
+It does not yet derive all of:
 - Jito tip transfers to a validated tip-account set;
 - ATA/WSOL account rent deposits, locked balances, closures and actual refunds.
 
