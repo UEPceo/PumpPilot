@@ -257,6 +257,7 @@ FROM (VALUES
   ('063_paper_single_open_position_and_risk_review.sql'),
   ('065_live_arming_audit.sql'),
   ('067_market_snapshot_ohlcv_lookup_index.sql'),
+  ('068_raw_notification_autovacuum_tuning.sql'),
   ('068_raw_notification_autovacuum_tuning.sql')
 ) AS expected(version)
 LEFT JOIN schema_migrations applied ON applied.version=expected.version
