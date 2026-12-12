@@ -767,7 +767,18 @@ def reconcile_finalized_attempt(
                for x in pre_lamports + post_lamports)
     ):
         raise LiveExecutionError("live_finalized_attempt_lamport_balances_invalid")
-    if len(pre_lamports) != len(account_keys):
+    loaded = meta.get("loadedAddresses") or {}
+    if not isinstance(loaded, dict):
+        raise LiveExecutionError("live_finalized_attempt_loaded_addresses_invalid")
+    loaded_writable = loaded.get("writable") or []
+    loaded_readonly = loaded.get("readonly") or []
+    if (
+        not isinstance(loaded_writable, list) or not isinstance(loaded_readonly, list)
+        or any(not isinstance(key, str) for key in loaded_writable + loaded_readonly)
+    ):
+        raise LiveExecutionError("live_finalized_attempt_loaded_addresses_invalid")
+    all_account_keys = account_keys + loaded_writable + loaded_readonly
+    if len(pre_lamports) != len(all_account_keys):
         raise LiveExecutionError("live_finalized_attempt_balance_account_count_mismatch")
     error = meta.get("err")
     status = "confirmed_success" if error is None else "confirmed_failure"
@@ -780,7 +791,8 @@ def reconcile_finalized_attempt(
         )
     except (OverflowError, OSError, ValueError):
         raise LiveExecutionError("live_finalized_attempt_block_time_invalid") from None
-    priority = _priority_fee_from_message(message, meta)
+    priority_message = {**message, "accountKeys": all_account_keys}
+    priority = _priority_fee_from_message(priority_message, meta)
     priority_fee = None if priority is None else priority["priority_fee_lamports"]
     if priority_fee is not None and priority_fee > fee:
         raise LiveExecutionError("live_priority_fee_exceeds_meta_fee")
