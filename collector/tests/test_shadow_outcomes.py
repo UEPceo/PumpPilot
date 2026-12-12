@@ -131,12 +131,13 @@ class ShadowLabelerQueryTests(unittest.IsolatedAsyncioTestCase):
         pool = Pool()
         self.assertEqual(await label_matured_observations(pool, limit=17), 0)
         query = pool.conn.query
-        self.assertIn("JOIN LATERAL", query)
-        self.assertIn("endpoint_at", query)
-        self.assertIn("max_gap <= interval '120 seconds'", query)
-        self.assertNotIn("WHEN 300 THEN 180", query)
-        self.assertIn("sample_count >= 3", query)
-        self.assertIn("ORDER BY observed_at_ms ASC", query)
+        self.assertIn("WITH candidates AS MATERIALIZED", query)
+        self.assertIn("LEFT JOIN LATERAL", query)
+        self.assertIn("hashtextextended", query)
+        self.assertIn("LIMIT $3", query)
+        self.assertNotIn("lag(", query.lower())
+        self.assertNotIn("count(*) FROM collector_market_snapshots", query)
+        self.assertIn("ORDER BY c.observed_at_ms ASC", query)
         self.assertEqual(pool.conn.args[2], 17)
 
 
@@ -170,9 +171,13 @@ class ShadowOhlcvLabelerQueryTests(unittest.IsolatedAsyncioTestCase):
         query = pool.conn.query
         self.assertIn("collector_ohlcv_candles", query)
         self.assertIn("timeframe_seconds=60", query)
-        self.assertIn("max_gap<=interval '120 seconds'", query)
-        self.assertIn("sample_count>=3", query)
-        self.assertEqual(pool.conn.args[1], 17)
+        self.assertIn("WITH candidates AS MATERIALIZED", query)
+        self.assertIn("LEFT JOIN LATERAL", query)
+        self.assertIn("hashtextextended", query)
+        self.assertIn("LIMIT $3", query)
+        self.assertNotIn("lag(", query.lower())
+        self.assertNotIn("count(*) FROM collector_ohlcv_candles", query)
+        self.assertEqual(pool.conn.args[2], 17)
 
 
 if __name__ == "__main__":
