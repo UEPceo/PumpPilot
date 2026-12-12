@@ -530,6 +530,8 @@ def _wash_trade(evidence: dict) -> bool | None:
         if direction not in ("inflow_to_token", "outflow_from_token"):
             return None
         key = (signature, actor, direction)
+        if key in flow_index:
+            return None
         flow_index[key] = flow
 
     by_actor: dict[str, dict[str, list[tuple[int, int]]]] = {}
