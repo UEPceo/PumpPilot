@@ -108,6 +108,8 @@ class DeploymentEntrypointTests(unittest.TestCase):
         self.assertIn("062_raw_notification_expired_status.sql", script)
         self.assertIn("idx_collector_raw_received_at", script)
         self.assertIn("idx_collector_decoded_events_observed_at", script)
+        self.assertIn("067_market_snapshot_ohlcv_lookup_index.sql", script)
+        self.assertIn("idx_market_snapshots_ohlcv_lookup", script)
         self.assertNotIn("getSlot(finalized)", script)
         self.assertNotIn("finalized slots", script)
 
