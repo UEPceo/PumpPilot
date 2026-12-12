@@ -14,7 +14,7 @@ from collector.publicnode_yellowstone import (
     validate_publicnode_provider_binding,
 )
 from collector.decoder import b58encode
-from collector.yellowstone_generated import geyser_pb2
+from collector.yellowstone_generated import geyser_pb2, geyser_pb2_grpc
 
 
 PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
@@ -119,7 +119,7 @@ class YellowstoneStreamTests(unittest.IsolatedAsyncioTestCase):
         channel = FakeChannel()
         stub = FakeStub(channel)
         with patch("collector.publicnode_yellowstone.grpc.aio.secure_channel", return_value=channel), \
-             patch("collector.publicnode_yellowstone.geyser_pb2_grpc.GeyserStub", return_value=stub):
+             patch("collector.yellowstone_generated.geyser_pb2_grpc.GeyserStub", return_value=stub):
             updates = []
             with self.assertRaisesRegex(ConnectionError, "stream_eof"):
                 async for update in publicnode_yellowstone_updates(config, [PROGRAM]):
