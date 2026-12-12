@@ -889,6 +889,7 @@ def _rent_cashflow_evidence(
     refunds = 0
     refund_accounts: list[dict[str, Any]] = []
     closed_token_indexes: set[int] = set()
+    created_token_indexes = {item["account_index"] for item in deposit_accounts}
     for row in rows:
         if row["program_id"] not in _TOKEN_PROGRAMS or not row["data"] or row["data"][0] != 9:
             continue
@@ -898,6 +899,8 @@ def _rent_cashflow_evidence(
         account_index, destination_index, authority_index = indexes[:3]
         token = pre_tokens.get(account_index)
         if token is None:
+            if account_index in created_token_indexes:
+                return None
             continue
         if row["account_addresses"][1] != expected_wallet:
             return None
