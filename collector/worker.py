@@ -376,9 +376,8 @@ def classify_notification_before_hydration(
         if isinstance(entry, dict) and entry.get("program_id") == program_id
         and isinstance(entry.get("name"), str)
     }
-    if not known_names:
-        return None
-
+    # An intact log stack with no invocation of the watched program is
+    # independently conclusive; the IDL is needed only to classify its instructions.
     stack: list[dict[str, Any]] = []
     watched_invocations = 0
     watched_instruction_names: list[str] = []
@@ -424,7 +423,7 @@ def classify_notification_before_hydration(
         return None
     if watched_invocations == 0:
         return "no_matching_instruction"
-    if len(watched_instruction_names) != watched_invocations:
+    if not known_names or len(watched_instruction_names) != watched_invocations:
         return None
     if any(name in SUPPORTED_RELATIONS for name in watched_instruction_names):
         return None
