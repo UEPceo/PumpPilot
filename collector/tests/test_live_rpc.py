@@ -311,6 +311,7 @@ class LiveReconciliationTests(unittest.TestCase):
 
     def test_priority_fee_uses_exact_finalized_compute_budget_instructions(self):
         compute_budget = "ComputeBudget111111111111111111111111111111"
+        system_program = "11111111111111111111111111111111"
         limit = (2).to_bytes(1, "little") + (1_400_000).to_bytes(4, "little")
         price = (3).to_bytes(1, "little") + (5_000).to_bytes(8, "little")
         tx = {
@@ -319,18 +320,18 @@ class LiveReconciliationTests(unittest.TestCase):
             "transaction": {
                 "signatures": ["signature-1"],
                 "message": {
-                    "accountKeys": [WALLET, compute_budget],
+                    "accountKeys": [WALLET, compute_budget, system_program],
                     "instructions": [
                         {"programIdIndex": 1, "data": _b58(limit)},
                         {"programIdIndex": 1, "data": _b58(price)},
-                        {"programIdIndex": 0, "data": "1"},
+                        {"programIdIndex": 2, "data": "1"},
                     ],
                 },
             },
             "meta": {
                 "err": None, "fee": 12_000,
-                "preBalances": [10_000_000_000, 0],
-                "postBalances": [9_999_988_000, 0],
+                "preBalances": [10_000_000_000, 0, 0],
+                "postBalances": [9_999_988_000, 0, 0],
                 "preTokenBalances": [], "postTokenBalances": [],
                 "computeUnitsConsumed": 1_000_000,
             },
@@ -345,6 +346,7 @@ class LiveReconciliationTests(unittest.TestCase):
 
     def test_priority_fee_must_not_exceed_meta_fee(self):
         compute_budget = "ComputeBudget111111111111111111111111111111"
+        limit = (2).to_bytes(1, "little") + (1_400_000).to_bytes(4, "little")
         price = (3).to_bytes(1, "little") + (5_000).to_bytes(8, "little")
         tx = {
             "slot": 123,
@@ -352,7 +354,10 @@ class LiveReconciliationTests(unittest.TestCase):
                 "signatures": ["signature-1"],
                 "message": {
                     "accountKeys": [WALLET, compute_budget],
-                    "instructions": [{"programIdIndex": 1, "data": _b58(price)}],
+                    "instructions": [
+                        {"programIdIndex": 1, "data": _b58(limit)},
+                        {"programIdIndex": 1, "data": _b58(price)},
+                    ],
                 },
             },
             "meta": {
