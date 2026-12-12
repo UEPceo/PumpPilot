@@ -552,6 +552,51 @@ class LiveReconciliationTests(unittest.TestCase):
         self.assertEqual(result["jito_tip_paid_lamports"], 0)
         self.assertTrue(result["all_in_cost_complete"])
 
+    def test_locked_rent_does_not_net_unrelated_account_refund(self):
+        associated = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+        system = "11111111111111111111111111111111"
+        token_program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        ata = "AssociatedToken111111111111111111111111111"
+        mint = "Mint111111111111111111111111111111111111"
+        rent = 2_039_280
+        create_data = (
+            (0).to_bytes(4, "little") + rent.to_bytes(8, "little")
+            + (165).to_bytes(8, "little") + bytes(Pubkey.from_string(token_program))
+        )
+        tx = _tx({
+            "err": None, "fee": 5_000,
+            "preBalances": [10_000_000, 0, 0, 0, 0, 0, rent],
+            "postBalances": [9_995_000, 0, 0, 0, rent, 0, 0],
+            "preTokenBalances": [{
+                "accountIndex": 6, "owner": WALLET, "mint": TOKEN,
+                "uiTokenAmount": {"amount": "0"},
+            }],
+            "postTokenBalances": [{
+                "accountIndex": 4, "owner": WALLET, "mint": mint,
+                "uiTokenAmount": {"amount": "0"},
+            }],
+            "innerInstructions": [{
+                "index": 0,
+                "instructions": [{
+                    "programIdIndex": 2, "accounts": [0, 4],
+                    "data": _b58(create_data),
+                }],
+            }],
+        })
+        tx["transaction"]["message"] = {
+            "accountKeys": [WALLET, associated, system, token_program, ata, mint, "OldTokenAccount111111111111111111111111111"],
+            "instructions": [
+                {"programIdIndex": 1, "accounts": [0, 4, 0, 5, 2, 3], "data": ""},
+                {"programIdIndex": 3, "accounts": [6, 0, 0], "data": _b58(bytes([9]))},
+            ],
+        }
+        result = reconcile_finalized_attempt(
+            tx, expected_signature="signature-1", expected_wallet=WALLET,
+        )
+        self.assertEqual(result["rent_deposit_lamports"], rent)
+        self.assertEqual(result["rent_refund_lamports"], rent)
+        self.assertEqual(result["rent_still_locked_lamports"], rent)
+
     def test_finalized_attempt_records_actual_token_account_rent_refund(self):
         token_program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
         ata = "TokenAccount111111111111111111111111111111"
