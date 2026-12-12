@@ -184,9 +184,15 @@ jobs:
         with:
           python-version: '3.12'
           cache: pip
-          cache-dependency-path: collector/requirements.txt
+          cache-dependency-path: |
+            collector/requirements.txt
+            collector/requirements-grpc-build.txt
       - name: Install pinned collector dependencies
-        run: python -m pip install -r collector/requirements.txt pytest==8.3.4
+        run: python -m pip install -r collector/requirements.txt -r collector/requirements-grpc-build.txt pytest==8.3.4
+      - name: Generate pinned Yellowstone gRPC bindings
+        run: python -m collector.generate_yellowstone_proto
+      - name: Build collector image with generated Yellowstone bindings
+        run: docker build -f collector/Dockerfile -t pumppilot-collector-ci .
       - name: Compile collector
         run: python -m compileall -q collector
       - name: Run collector and API security tests
@@ -220,7 +226,9 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install collector dependencies
-        run: python -m pip install -r collector/requirements.txt
+        run: python -m pip install -r collector/requirements.txt -r collector/requirements-grpc-build.txt
+      - name: Generate pinned Yellowstone gRPC bindings
+        run: python -m collector.generate_yellowstone_proto
       - name: Apply ordered migrations
         run: python -m collector.migrate
       - name: Run PostgreSQL-backed API, graph stream and lab relay tests
