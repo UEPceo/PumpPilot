@@ -648,6 +648,86 @@ def _token_amount_for_owner_mint(balances: list[dict[str, Any]], owner: str, min
     return total
 
 
+_COMPUTE_BUDGET_PROGRAM = "ComputeBudget111111111111111111111111111111"
+_MAX_COMPUTE_UNITS = 1_400_000
+_DEFAULT_COMPUTE_UNITS_PER_INSTRUCTION = 200_000
+
+
+def _decode_base58(value: str) -> bytes:
+    alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    lookup = {char: index for index, char in enumerate(alphabet)}
+    if not isinstance(value, str) or not value:
+        raise LiveExecutionError("live_compute_budget_instruction_data_invalid")
+    number = 0
+    for char in value:
+        if char not in lookup:
+            raise LiveExecutionError("live_compute_budget_instruction_data_invalid")
+        number = number * 58 + lookup[char]
+    raw = number.to_bytes((number.bit_length() + 7) // 8, "big") if number else b""
+    return b"\\x00" * (len(value) - len(value.lstrip("1"))) + raw
+
+
+def _priority_fee_from_message(message: dict[str, Any], meta: dict[str, Any]) -> dict[str, int] | None:
+    """Derive exact priority fee from the finalized message's compute-budget instructions."""
+    keys = message.get("accountKeys")
+    instructions = message.get("instructions")
+    if not isinstance(keys, list) or not isinstance(instructions, list):
+        return None
+    price_micro_lamports = 0
+    requested_limit = None
+    non_budget_instruction_count = 0
+    for instruction in instructions:
+        if not isinstance(instruction, dict):
+            raise LiveExecutionError("live_compute_budget_instruction_invalid")
+        program_id = instruction.get("programId")
+        program_index = instruction.get("programIdIndex")
+        if program_id is None and isinstance(program_index, int) and not isinstance(program_index, bool):
+            if 0 <= program_index < len(keys):
+                key = keys[program_index]
+                program_id = key.get("pubkey") if isinstance(key, dict) else key
+        if not isinstance(program_id, str):
+            return None
+        if program_id != _COMPUTE_BUDGET_PROGRAM:
+            non_budget_instruction_count += 1
+            continue
+        data = _decode_base58(instruction.get("data"))
+        if not data:
+            raise LiveExecutionError("live_compute_budget_instruction_data_invalid")
+        if data[0] == 2:
+            if len(data) != 5 or requested_limit is not None:
+                raise LiveExecutionError("live_compute_unit_limit_instruction_invalid")
+            requested_limit = int.from_bytes(data[1:5], "little")
+        elif data[0] == 3:
+            if len(data) != 9 or price_micro_lamports != 0:
+                raise LiveExecutionError("live_compute_unit_price_instruction_invalid")
+            price_micro_lamports = int.from_bytes(data[1:9], "little")
+        elif data[0] in (1, 4):
+            expected_length = 5 if data[0] == 1 else 5
+            if len(data) != expected_length:
+                raise LiveExecutionError("live_compute_budget_instruction_data_invalid")
+        else:
+            raise LiveExecutionError("live_compute_budget_instruction_data_invalid")
+    if requested_limit is None:
+        requested_limit = min(
+            _MAX_COMPUTE_UNITS,
+            non_budget_instruction_count * _DEFAULT_COMPUTE_UNITS_PER_INSTRUCTION,
+        )
+    if isinstance(requested_limit, bool) or not 0 <= requested_limit <= _MAX_COMPUTE_UNITS:
+        raise LiveExecutionError("live_compute_unit_limit_invalid")
+    consumed = meta.get("computeUnitsConsumed")
+    if consumed is not None and (
+        isinstance(consumed, bool) or not isinstance(consumed, int)
+        or consumed < 0 or consumed > requested_limit
+    ):
+        raise LiveExecutionError("live_compute_units_consumed_invalid")
+    priority = (price_micro_lamports * requested_limit + 999_999) // 1_000_000
+    return {
+        "priority_fee_lamports": priority,
+        "compute_unit_price_micro_lamports": price_micro_lamports,
+        "compute_unit_limit": requested_limit,
+    }
+
+
 def reconcile_finalized_attempt(
     transaction: dict[str, Any],
     *,
@@ -691,11 +771,18 @@ def reconcile_finalized_attempt(
     error = meta.get("err")
     status = "confirmed_success" if error is None else "confirmed_failure"
     block_time = transaction.get("blockTime")
-    observed_at = (
-        datetime.fromtimestamp(block_time, timezone.utc).isoformat().replace("+00:00", "Z")
-        if isinstance(block_time, int) and not isinstance(block_time, bool) and block_time > 0
-        else None
-    )
+    try:
+        observed_at = (
+            datetime.fromtimestamp(block_time, timezone.utc).isoformat().replace("+00:00", "Z")
+            if isinstance(block_time, int) and not isinstance(block_time, bool) and block_time > 0
+            else None
+        )
+    except (OverflowError, OSError, ValueError):
+        raise LiveExecutionError("live_finalized_attempt_block_time_invalid") from None
+    priority = _priority_fee_from_message(message, meta)
+    priority_fee = None if priority is None else priority["priority_fee_lamports"]
+    if priority_fee is not None and priority_fee > fee:
+        raise LiveExecutionError("live_priority_fee_exceeds_meta_fee")
     return {
         "attempt_status": status,
         "status": status,
@@ -707,7 +794,10 @@ def reconcile_finalized_attempt(
         "network_fee_lamports": fee,
         "wallet_native_delta_lamports": post_lamports[0] - pre_lamports[0],
         "transaction_error": error,
-        "priority_fee_lamports": None,
+        "priority_fee_lamports": priority_fee,
+        "priority_fee_source": "finalized_compute_budget_message" if priority is not None else None,
+        "compute_unit_price_micro_lamports": None if priority is None else priority["compute_unit_price_micro_lamports"],
+        "compute_unit_limit": None if priority is None else priority["compute_unit_limit"],
         "jito_tip_paid_lamports": None,
         "rent_deposit_lamports": None,
         "rent_refund_lamports": None,
