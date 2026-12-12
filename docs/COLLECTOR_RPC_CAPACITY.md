@@ -81,3 +81,12 @@ Useful references:
 - [PublicNode Solana RPC and Yellowstone gRPC](https://solana.publicnode.com/)
 
 No RPC interval should be raised solely to clear the queue. The acceptance criterion is sustained dual-provider hydration, zero unresolved integrity alerts, and bounded pending growth—not heartbeat freshness alone.
+
+
+## Pre-hydration Anchor instruction filter
+
+The collector now inspects the invocation stack in persisted `logsSubscribe` logs before scheduling dual-provider `getTransaction` hydration. It skips hydration only when every invocation of the watched Pump/PumpSwap program has exactly one instruction log, each instruction name normalizes to a name in that program's pinned IDL, and none of those names is in the decoder's supported relation map.
+
+The filter is deliberately fail-open. Supported or unknown instruction names, missing instruction logs, malformed or unbalanced invocation stacks, nested-CPI ambiguity, truncated logs, and missing IDL registry data continue to dual-provider hydration. Instruction logs emitted by a nested CPI are attributed to the child frame, not the watched parent program. Raw notifications are persisted before classification, and a prefiltered row is marked `no_matching_instruction` with the current decoder version.
+
+This optimization reduces hydration for account-mention notifications and known unsupported Anchor instructions. It does not weaken A/B quorum for supported candidates, alter retry limits, or infer execution from logs. A future IDL addition remains fail-open until the pinned registry is updated.
