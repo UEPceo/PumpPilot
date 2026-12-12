@@ -301,7 +301,7 @@ The separate adaptive soak reports positive OOS results, but its own mode is `sy
 - [x] Add strict attempt-cost accounting primitive: landed success, landed failure, confirmed-not-landed and unknown outcomes are distinct; unknown is never zero-cost.
 - [x] Count Solana `meta.fee` exactly once; separately attribute priority fee without double counting; count Jito tips only from observed transfers; track ATA/rent deposits and actual refunds.
 - [ ] Connect finalized signature reconciliation to the attempt-cost ledger for every BUY/SELL attempt, including failed, expired, retried and partial transactions.
-- [ ] Derive priority fee from the exact transaction compute-unit limit and compute-budget instructions; retain account-scoped dual-RPC percentile samples as forecast only.
+- [x] Derive landed-attempt priority fee from the finalized Compute Budget instructions and requested CU limit; validate it does not exceed `meta.fee`. Keep account-scoped dual-RPC percentile samples as forecasts only.
 - [ ] Replace fixed/unrouted Jito assumptions with a measured tip distribution by route, slot congestion and landing target; never mark an estimated tip as observed.
 - [ ] Track every newly created token/WSOL ATA and other rent-exempt account, rent balance locked, closure and actual refund. Distinguish cash requirement from economic loss.
 - [ ] Rebuild historical PAPER/replay trade outcomes and strategy metrics from the full attempt ledger. Include failed attempts and cost attribution; reject records with ambiguous signature status.
@@ -331,3 +331,12 @@ The separate adaptive soak reports positive OOS results, but its own mode is `sy
 - [ ] Complete runtime migrations, on-chain reconciliation, cost-failure monitoring, security review, backup/restore and restart/chaos tests before any LIVE consideration.
 
 **Safety invariant:** no model score, latency gain, Jito route or portfolio optimizer can override unknown critical evidence, incomplete all-in costs, stale exit depth, provider disagreement, or a negative/uncalibrated OOS edge.
+
+### P0 — Finalized attempt reconciliation follow-up
+- [x] Reconcile landed failed transactions from two independent finalized RPCs and retain exact `meta.fee` without creating a fill.
+- [x] Include failed landed attempts in daily attempt cash-cost accounting; unresolved signatures block new BUY entries.
+- [x] Fail closed when any landed attempt lacks explicit fee/tip/rent completeness; preserve SELL exit availability.
+- [ ] Derive exact priority fee from compute-budget instructions and `computeUnitsConsumed`.
+- [ ] Derive Jito tip only from validated on-chain transfer instructions to a maintained, audited tip-account set.
+- [ ] Track ATA/WSOL account creation, per-account rent-exempt balances, closure and actual refund.
+- [ ] Feed normalized dual-RPC attempt records into the shared attempt ledger and rebuild historical realized/OOS metrics.

@@ -319,27 +319,108 @@ async def count_live_open_positions(conn, account_id: str) -> int:
 async def live_daily_realized_pnl_lamports(
     conn, account_id: str, *, day_start: datetime,
 ) -> int:
-    """Realized P&L in lamports of round trips closed since ``day_start`` (UTC).
+    """Cash-adjusted daily result; refuse to score an incomplete attempt ledger.
 
-    Per round trip: sell output minus buy input minus both network fees.
-    Missing evidence fields count as zero on the conservative side for the
-    output (full loss) and zero for the input; reconciled rows always carry
-    both, because the runner only writes them from dual reconciliation.
+    Closed swap-side PnL is sell output minus buy input. All landed BUY/SELL
+    attempts in the day (including failed transactions) then contribute their
+    network fee, observed Jito tip and rent deposit less actual rent refund.
+    Priority fee is an attribution inside meta.fee and is not added twice.
     """
-    value = await conn.fetchval(
+    unresolved = await conn.fetchval(
+        """SELECT EXISTS(
+             SELECT 1 FROM live_executions
+             WHERE account_id=$1 AND status IN ('unknown','broadcast','finalized')
+           )""",
+        account_id,
+    )
+    if unresolved:
+        raise LiveExecutionJournalConflict("live_attempt_outcome_unresolved")
+
+    incomplete = await conn.fetchval(
+        """SELECT EXISTS(
+             SELECT 1 FROM live_executions
+             WHERE account_id=$1 AND signature IS NOT NULL
+               AND (
+                 status='reconciled'
+                 OR (status='failed' AND final_evidence->>'attempt_status'
+                     IN ('confirmed_success','confirmed_failure'))
+               )
+               AND (
+                 final_evidence->>'network_fee_lamports' IS NULL
+                 OR final_evidence->>'priority_fee_lamports' IS NULL
+                 OR final_evidence->>'jito_tip_paid_lamports' IS NULL
+                 OR final_evidence->>'rent_deposit_lamports' IS NULL
+                 OR final_evidence->>'rent_refund_lamports' IS NULL
+                 OR final_evidence->>'all_in_cost_complete' IS DISTINCT FROM 'true'
+               )
+           )""",
+        account_id,
+    )
+    if incomplete:
+        raise LiveExecutionJournalConflict("live_attempt_costs_incomplete")
+
+    missing_swap_delta = await conn.fetchval(
+        """SELECT EXISTS(
+             SELECT 1 FROM live_executions AS sell
+             JOIN live_executions AS buy ON buy.execution_id=sell.closes_execution_id
+             WHERE sell.account_id=$1 AND sell.leg='sell' AND sell.status='reconciled'
+               AND sell.reconciled_at >= $2
+               AND (
+                 sell.final_evidence->>'actual_output_amount_raw' IS NULL
+                 OR buy.final_evidence->>'input_amount_raw' IS NULL
+               )
+           )""",
+        account_id, day_start,
+    )
+    if missing_swap_delta:
+        raise LiveExecutionJournalConflict("live_swap_pnl_evidence_incomplete")
+
+    gross = await conn.fetchval(
         """SELECT COALESCE(SUM(
-             COALESCE((sell.final_evidence->>'actual_output_amount_raw')::numeric, 0)
-             - COALESCE((buy.final_evidence->>'input_amount_raw')::numeric, 0)
-             - COALESCE((buy.final_evidence->>'network_fee_lamports')::numeric, 0)
-             - COALESCE((sell.final_evidence->>'network_fee_lamports')::numeric, 0)
+             (sell.final_evidence->>'actual_output_amount_raw')::numeric
+             - (buy.final_evidence->>'input_amount_raw')::numeric
            ), 0)
            FROM live_executions AS sell
-           JOIN live_executions AS buy ON buy.execution_id = sell.closes_execution_id
+           JOIN live_executions AS buy ON buy.execution_id=sell.closes_execution_id
            WHERE sell.account_id=$1 AND sell.leg='sell' AND sell.status='reconciled'
              AND sell.reconciled_at >= $2""",
         account_id, day_start,
     )
-    return int(value or 0)
+    attempt_cash_costs = await conn.fetchval(
+        """WITH closed_trade_executions AS (
+             SELECT buy.execution_id
+             FROM live_executions AS sell
+             JOIN live_executions AS buy ON buy.execution_id=sell.closes_execution_id
+             WHERE sell.account_id=$1 AND sell.leg='sell' AND sell.status='reconciled'
+               AND sell.reconciled_at >= $2
+             UNION
+             SELECT sell.execution_id
+             FROM live_executions AS sell
+             JOIN live_executions AS buy ON buy.execution_id=sell.closes_execution_id
+             WHERE sell.account_id=$1 AND sell.leg='sell' AND sell.status='reconciled'
+               AND sell.reconciled_at >= $2
+           )
+           SELECT COALESCE(SUM(
+             (execution.final_evidence->>'network_fee_lamports')::numeric
+             + (execution.final_evidence->>'jito_tip_paid_lamports')::numeric
+             + (execution.final_evidence->>'rent_deposit_lamports')::numeric
+             - (execution.final_evidence->>'rent_refund_lamports')::numeric
+           ), 0)
+           FROM live_executions AS execution
+           WHERE execution.account_id=$1
+             AND execution.signature IS NOT NULL
+             AND (
+               execution.created_at >= $2
+               OR execution.execution_id IN (SELECT execution_id FROM closed_trade_executions)
+             )
+             AND (
+               execution.status='reconciled'
+               OR (execution.status='failed' AND execution.final_evidence->>'attempt_status'
+                   IN ('confirmed_success','confirmed_failure'))
+             )""",
+        account_id, day_start,
+    )
+    return int(gross or 0) - int(attempt_cash_costs or 0)
 
 
 async def is_buy_closed(conn, buy_execution_id: str) -> bool:

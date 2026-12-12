@@ -67,3 +67,7 @@ landed transaction metadata and refunds.
 - Rent deposits and refunds remain separately auditable.
 - All historical metrics are rebuilt from the complete attempt ledger before
   any edge is considered all-in.
+
+## Provenance limitation
+
+The canonical SHA-256 digest detects changes to a serialized evidence object after the digest is computed; it is not a provider signature and does not authenticate the source. Likewise, `provider_count=2` and `provider_agreement=true` are normalized assertions, not independent RPC verification performed by this module. The production caller must derive them only from the actual dual-provider finalized reconciliation path, retain both provider observations, and reject disagreement. The pure accounting helper does not fetch RPC data or establish provider identity by itself. A future durable attempt ledger must preserve the raw per-provider evidence and its provenance separately from the normalized cost row.

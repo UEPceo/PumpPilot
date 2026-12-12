@@ -10,6 +10,7 @@ import asyncpg
 from collector import migrate
 from collector.live_arm import arm_account
 from collector.live_execution_journal import (
+    LiveExecutionJournalConflict,
     append_execution_event,
     count_live_open_positions,
     is_buy_closed,
@@ -156,10 +157,15 @@ class LiveExecutionIntegrationTests(unittest.IsolatedAsyncioTestCase):
             buy_id = buy["execution_id"]
             await conn.execute(
                 """UPDATE live_executions SET status='reconciled', reconciled_at=now(),
-                     final_evidence=$2::jsonb WHERE execution_id=$1""",
-                buy_id,
-                json.dumps({"input_amount_raw": "1000000", "actual_output_amount_raw": "950000",
-                            "network_fee_lamports": 5000}),
+                     created_at=now()-interval '1 day',
+                     signature=$2, final_evidence=$3::jsonb WHERE execution_id=$1""",
+                buy_id, "buy-success-signature",
+                json.dumps({
+                    "input_amount_raw": "1000000", "actual_output_amount_raw": "950000",
+                    "network_fee_lamports": 5000, "priority_fee_lamports": 1000,
+                    "jito_tip_paid_lamports": 0, "rent_deposit_lamports": 0,
+                    "rent_refund_lamports": 0, "all_in_cost_complete": True,
+                }),
             )
             self.assertEqual(await count_live_open_positions(conn, str(self.account_id)), 1)
             self.assertFalse(await is_buy_closed(conn, buy_id))
@@ -171,19 +177,85 @@ class LiveExecutionIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await reserve_execution(conn, sell)
             await conn.execute(
                 """UPDATE live_executions SET status='reconciled', reconciled_at=now(),
-                     final_evidence=$2::jsonb WHERE execution_id=$1""",
-                sell["execution_id"],
-                json.dumps({"input_amount_raw": "950000", "actual_output_amount_raw": "900000",
-                            "network_fee_lamports": 5000}),
+                     signature=$2, final_evidence=$3::jsonb WHERE execution_id=$1""",
+                sell["execution_id"], "sell-success-signature",
+                json.dumps({
+                    "input_amount_raw": "950000", "actual_output_amount_raw": "900000",
+                    "network_fee_lamports": 5000, "priority_fee_lamports": 1000,
+                    "jito_tip_paid_lamports": 0, "rent_deposit_lamports": 0,
+                    "rent_refund_lamports": 0, "all_in_cost_complete": True,
+                }),
             )
             self.assertEqual(await count_live_open_positions(conn, str(self.account_id)), 0)
             self.assertTrue(await is_buy_closed(conn, buy_id))
+            # A finalized failed BUY attempt still costs its network fee.
+            failed = _request(self.account_id, self.wallet)
+            await reserve_execution(conn, failed)
+            await conn.execute(
+                """UPDATE live_executions SET status='failed', signature=$2,
+                     failure_code='live_onchain_transaction_failed', final_evidence=$3::jsonb
+                   WHERE execution_id=$1""",
+                failed["execution_id"], "failed-signature",
+                json.dumps({
+                    "attempt_status": "confirmed_failure",
+                    "network_fee_lamports": 3000, "priority_fee_lamports": 500,
+                    "jito_tip_paid_lamports": 0, "rent_deposit_lamports": 0,
+                    "rent_refund_lamports": 0, "all_in_cost_complete": True,
+                }),
+            )
+            # A signed-but-never-broadcast failure is not a landed attempt
+            # and must not be charged as a transaction fee.
+            prebroadcast = _request(self.account_id, self.wallet)
+            await reserve_execution(conn, prebroadcast)
+            await conn.execute(
+                """UPDATE live_executions SET status='failed', signature=$2,
+                     failure_code='live_explicit_confirmation_required'
+                   WHERE execution_id=$1""",
+                prebroadcast["execution_id"], "prebroadcast-signature",
+            )
             day_start = datetime.now(timezone.utc).replace(
                 hour=0, minute=0, second=0, microsecond=0)
             pnl = await live_daily_realized_pnl_lamports(
                 conn, str(self.account_id), day_start=day_start)
-            # 900000 - 1000000 - 5000 - 5000 = -110000
-            self.assertEqual(pnl, -110000)
+            # Gross -100000 less 13000 total fees, including the failed attempt.
+            self.assertEqual(pnl, -113000)
+
+    async def test_daily_pnl_fails_closed_for_unresolved_signed_attempt(self):
+        attempt = _request(self.account_id, self.wallet)
+        async with self.pool.acquire() as conn:
+            await reserve_execution(conn, attempt)
+            await conn.execute(
+                """UPDATE live_executions SET status='unknown', signature=$2
+                   WHERE execution_id=$1""",
+                attempt["execution_id"], "unresolved-signature",
+            )
+            day_start = datetime.now(timezone.utc).replace(
+                hour=0, minute=0, second=0, microsecond=0)
+            with self.assertRaisesRegex(
+                LiveExecutionJournalConflict, "live_attempt_outcome_unresolved"
+            ):
+                await live_daily_realized_pnl_lamports(
+                    conn, str(self.account_id), day_start=day_start,
+                )
+
+    async def test_daily_pnl_fails_closed_when_attempt_costs_are_incomplete(self):
+        buy = _request(self.account_id, self.wallet)
+        async with self.pool.acquire() as conn:
+            await reserve_execution(conn, buy)
+            await conn.execute(
+                """UPDATE live_executions SET status='reconciled', signature=$2,
+                     reconciled_at=now(), final_evidence=$3::jsonb WHERE execution_id=$1""",
+                buy["execution_id"], "incomplete-cost-signature",
+                json.dumps({"network_fee_lamports": 5000}),
+            )
+            day_start = datetime.now(timezone.utc).replace(
+                hour=0, minute=0, second=0, microsecond=0)
+            with self.assertRaisesRegex(
+                LiveExecutionJournalConflict, "live_attempt_costs_incomplete"
+            ):
+                await live_daily_realized_pnl_lamports(
+                    conn, str(self.account_id), day_start=day_start,
+                )
 
 
 if __name__ == "__main__":

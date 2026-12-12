@@ -19,6 +19,7 @@ import base64
 import hashlib
 import json
 import os
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -645,6 +646,207 @@ def _token_amount_for_owner_mint(balances: list[dict[str, Any]], owner: str, min
             raise LiveExecutionError("live_token_balance_raw_invalid")
         total += int(amount)
     return total
+
+
+_COMPUTE_BUDGET_PROGRAM = "ComputeBudget111111111111111111111111111111"
+_MAX_COMPUTE_UNITS = 1_400_000
+_DEFAULT_COMPUTE_UNITS_PER_INSTRUCTION = 200_000
+
+
+def _decode_base58(value: str) -> bytes:
+    if not isinstance(value, str) or not value:
+        raise LiveExecutionError("live_compute_budget_instruction_data_invalid")
+    try:
+        return _decode_base58_instruction_data(value)
+    except LiveExecutionError:
+        raise LiveExecutionError("live_compute_budget_instruction_data_invalid") from None
+
+
+def _priority_fee_from_message(message: dict[str, Any], meta: dict[str, Any]) -> dict[str, int] | None:
+    """Derive exact priority fee from the finalized message's compute-budget instructions."""
+    keys = message.get("accountKeys")
+    instructions = message.get("instructions")
+    if not isinstance(keys, list) or not isinstance(instructions, list):
+        return None
+    price_micro_lamports = 0
+    has_price_instruction = False
+    requested_limit = None
+    non_budget_instruction_count = 0
+    for instruction in instructions:
+        if not isinstance(instruction, dict):
+            raise LiveExecutionError("live_compute_budget_instruction_invalid")
+        program_id = instruction.get("programId")
+        program_index = instruction.get("programIdIndex")
+        if program_id is None and isinstance(program_index, int) and not isinstance(program_index, bool):
+            if 0 <= program_index < len(keys):
+                key = keys[program_index]
+                program_id = key.get("pubkey") if isinstance(key, dict) else key
+        if not isinstance(program_id, str):
+            return None
+        if program_id != _COMPUTE_BUDGET_PROGRAM:
+            non_budget_instruction_count += 1
+            continue
+        data = _decode_base58(instruction.get("data"))
+        if not data:
+            raise LiveExecutionError("live_compute_budget_instruction_data_invalid")
+        if data[0] == 2:
+            if len(data) != 5 or requested_limit is not None:
+                raise LiveExecutionError("live_compute_unit_limit_instruction_invalid")
+            requested_limit = int.from_bytes(data[1:5], "little")
+        elif data[0] == 3:
+            if len(data) != 9 or has_price_instruction:
+                raise LiveExecutionError("live_compute_unit_price_instruction_invalid")
+            has_price_instruction = True
+            price_micro_lamports = int.from_bytes(data[1:9], "little")
+        elif data[0] in (1, 4):
+            if len(data) != 5:
+                raise LiveExecutionError("live_compute_budget_instruction_data_invalid")
+        else:
+            raise LiveExecutionError("live_compute_budget_instruction_data_invalid")
+    if requested_limit is not None and (
+        isinstance(requested_limit, bool) or not 1 <= requested_limit <= _MAX_COMPUTE_UNITS
+    ):
+        raise LiveExecutionError("live_compute_unit_limit_invalid")
+    if requested_limit is None:
+        requested_limit = min(
+            _MAX_COMPUTE_UNITS,
+            non_budget_instruction_count * _DEFAULT_COMPUTE_UNITS_PER_INSTRUCTION,
+        )
+    if isinstance(requested_limit, bool) or not 0 <= requested_limit <= _MAX_COMPUTE_UNITS:
+        raise LiveExecutionError("live_compute_unit_limit_invalid")
+    consumed = meta.get("computeUnitsConsumed")
+    if consumed is not None and (
+        isinstance(consumed, bool) or not isinstance(consumed, int)
+        or consumed < 0 or consumed > requested_limit
+    ):
+        raise LiveExecutionError("live_compute_units_consumed_invalid")
+    priority = (price_micro_lamports * requested_limit + 999_999) // 1_000_000
+    return {
+        "priority_fee_lamports": priority,
+        "compute_unit_price_micro_lamports": price_micro_lamports,
+        "compute_unit_limit": requested_limit,
+    }
+
+
+def reconcile_finalized_attempt(
+    transaction: dict[str, Any],
+    *,
+    expected_signature: str,
+    expected_wallet: str,
+) -> dict[str, Any]:
+    """Reconcile a landed attempt, including failed swaps that still pay meta.fee.
+
+    This records exact meta.fee and derives priority-fee attribution from the
+    finalized compute-budget message when the instruction evidence is complete.
+    Jito transfer and rent accounting remain incomplete pending their own
+    transaction-bound evidence producers.
+    """
+    meta = transaction.get("meta") if isinstance(transaction, dict) else None
+    tx = transaction.get("transaction") if isinstance(transaction, dict) else None
+    slot = transaction.get("slot") if isinstance(transaction, dict) else None
+    if not isinstance(meta, dict) or not isinstance(tx, dict):
+        raise LiveExecutionError("live_finalized_attempt_metadata_invalid")
+    if isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0:
+        raise LiveExecutionError("live_finalized_attempt_slot_missing")
+    message = tx.get("message") or {}
+    account_keys = message.get("accountKeys")
+    signatures = tx.get("signatures")
+    if not isinstance(account_keys, list) or not account_keys:
+        raise LiveExecutionError("live_finalized_attempt_account_keys_missing")
+    payer = account_keys[0].get("pubkey") if isinstance(account_keys[0], dict) else account_keys[0]
+    if payer != expected_wallet or not isinstance(signatures, list) or not signatures or signatures[0] != expected_signature:
+        raise LiveExecutionError("live_finalized_attempt_signature_binding_mismatch")
+    fee = meta.get("fee")
+    if isinstance(fee, bool) or not isinstance(fee, int) or fee < 0:
+        raise LiveExecutionError("live_finalized_attempt_network_fee_missing")
+    pre_lamports, post_lamports = meta.get("preBalances"), meta.get("postBalances")
+    if (
+        not isinstance(pre_lamports, list) or not isinstance(post_lamports, list)
+        or not pre_lamports or len(pre_lamports) != len(post_lamports)
+        or any(isinstance(x, bool) or not isinstance(x, int) or x < 0
+               for x in pre_lamports + post_lamports)
+    ):
+        raise LiveExecutionError("live_finalized_attempt_lamport_balances_invalid")
+    loaded = meta.get("loadedAddresses") or {}
+    if not isinstance(loaded, dict):
+        raise LiveExecutionError("live_finalized_attempt_loaded_addresses_invalid")
+    loaded_writable = loaded.get("writable") or []
+    loaded_readonly = loaded.get("readonly") or []
+    if (
+        not isinstance(loaded_writable, list) or not isinstance(loaded_readonly, list)
+        or any(not isinstance(key, str) for key in loaded_writable + loaded_readonly)
+    ):
+        raise LiveExecutionError("live_finalized_attempt_loaded_addresses_invalid")
+    all_account_keys = account_keys + loaded_writable + loaded_readonly
+    if len(pre_lamports) != len(all_account_keys):
+        raise LiveExecutionError("live_finalized_attempt_balance_account_count_mismatch")
+    error = meta.get("err")
+    status = "confirmed_success" if error is None else "confirmed_failure"
+    block_time = transaction.get("blockTime")
+    try:
+        observed_at = (
+            datetime.fromtimestamp(block_time, timezone.utc).isoformat().replace("+00:00", "Z")
+            if isinstance(block_time, int) and not isinstance(block_time, bool) and block_time > 0
+            else None
+        )
+    except (OverflowError, OSError, ValueError):
+        raise LiveExecutionError("live_finalized_attempt_block_time_invalid") from None
+    priority_message = {**message, "accountKeys": all_account_keys}
+    priority = _priority_fee_from_message(priority_message, meta)
+    priority_fee = None if priority is None else priority["priority_fee_lamports"]
+    if priority_fee is not None and priority_fee > fee:
+        raise LiveExecutionError("live_priority_fee_exceeds_meta_fee")
+    return {
+        "attempt_status": status,
+        "status": status,
+        "signature": expected_signature,
+        "slot": slot,
+        "finalized_slot": slot,
+        "observed_at": observed_at,
+        "meta_fee_lamports": fee,
+        "network_fee_lamports": fee,
+        "wallet_native_delta_lamports": post_lamports[0] - pre_lamports[0],
+        "transaction_error": error,
+        "priority_fee_lamports": priority_fee,
+        "priority_fee_source": "finalized_compute_budget_message" if priority is not None else None,
+        "compute_unit_price_micro_lamports": None if priority is None else priority["compute_unit_price_micro_lamports"],
+        "compute_unit_limit": None if priority is None else priority["compute_unit_limit"],
+        "jito_tip_paid_lamports": None,
+        "rent_deposit_lamports": None,
+        "rent_refund_lamports": None,
+        "all_in_cost_complete": False,
+        "dual_rpc_reconciled": False,
+    }
+
+
+def reconcile_dual_finalized_attempts(
+    transaction_a: dict[str, Any],
+    transaction_b: dict[str, Any],
+    *,
+    expected_signature: str,
+    expected_wallet: str,
+) -> dict[str, Any]:
+    """Require identical finalized metadata from both RPCs for every landed attempt."""
+    slot_a = transaction_a.get("slot") if isinstance(transaction_a, dict) else None
+    slot_b = transaction_b.get("slot") if isinstance(transaction_b, dict) else None
+    if slot_a != slot_b:
+        raise LiveExecutionError("live_finalized_attempt_slot_disagreement")
+    meta_a = transaction_a.get("meta") if isinstance(transaction_a, dict) else None
+    meta_b = transaction_b.get("meta") if isinstance(transaction_b, dict) else None
+    if not isinstance(meta_a, dict) or not isinstance(meta_b, dict) or meta_a != meta_b:
+        raise LiveExecutionError("live_finalized_attempt_provider_metadata_disagreement")
+    result_a = reconcile_finalized_attempt(
+        transaction_a, expected_signature=expected_signature, expected_wallet=expected_wallet,
+    )
+    result_b = reconcile_finalized_attempt(
+        transaction_b, expected_signature=expected_signature, expected_wallet=expected_wallet,
+    )
+    if result_a != result_b:
+        raise LiveExecutionError("live_finalized_attempt_provider_disagreement")
+    return {
+        **result_a, "dual_rpc_reconciled": True,
+        "provider_count": 2, "provider_agreement": True,
+    }
 
 
 def reconcile_finalized_swap(
