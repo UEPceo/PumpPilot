@@ -222,6 +222,10 @@ if [[ "$localnet_worker_enabled" == "true" ]]; then
   echo "Starting explicitly enabled loopback-only PAPER localnet worker."
   "${COMPOSE[@]}" --profile localnet up -d --build --force-recreate localnet-paper-worker
 else
+  if "${COMPOSE[@]}" --profile localnet ps --status running --services | grep -Fxq "localnet-paper-worker"; then
+    echo "Stopping localnet worker because PAPER_LOCALNET_WORKER_ENABLED is false."
+    "${COMPOSE[@]}" --profile localnet stop localnet-paper-worker
+  fi
   echo "PAPER localnet worker remains disabled (PAPER_LOCALNET_WORKER_ENABLED=false)."
 fi
 
@@ -518,6 +522,14 @@ echo "Jupiter unsigned transaction hash columns: present"
 echo "Durable LIVE execution control: $live_control_mode"
 echo "Configured PAPER account: $paper_account_state"
 echo "PAPER ledger: ${paper_ledger_counts:-unavailable}; fills=$paper_fill_count; closed outcomes=$paper_outcome_count"
+localnet_intents_table="$(db_query "SELECT to_regclass('paper_localnet_candidate_intents') IS NOT NULL;")"
+if [[ "$localnet_intents_table" != "t" ]]; then
+  echo "ERROR: localnet PAPER candidate-intents table is missing." >&2
+  exit 1
+fi
+echo "PAPER localnet candidate-intents schema: present"
+localnet_worker_state="$("${COMPOSE[@]}" --profile localnet ps --status running --services | grep -Fx "localnet-paper-worker" || true)"
+echo "PAPER localnet worker: ${localnet_worker_state:-stopped}"
 echo "Recent PAPER integrity history:"
 printf '%s\n' "${paper_integrity_history:-none}"
 if [[ "$paper_account_state" == *"paused=true"* || "$paper_account_state" == *"entries_frozen=true"* ]]; then
