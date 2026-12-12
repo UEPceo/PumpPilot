@@ -92,7 +92,7 @@ class AllInAttemptCostTests(unittest.TestCase):
         ]
         result = apply_all_in_attempt_costs({"trade-1": 500_000}, rows)
         self.assertEqual(result["trade-1"]["all_in_attempt_cost_lamports"], 20_000)
-        self.assertEqual(result["trade-1"]["net_pnl_lamports"], 480_000)
+        self.assertEqual(result["trade-1"]["net_after_attempt_cash_cost_lamports"], 480_000)
 
     def test_costs_without_closed_trade_result_are_not_dropped(self):
         with self.assertRaisesRegex(AttemptCostError, "costs_without_closed_trade_pnl"):
