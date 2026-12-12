@@ -496,7 +496,7 @@ fi
 echo
 echo "=== VPS update verification ==="
 "${COMPOSE[@]}" ps
-echo "Required schema migrations, including 057, 058, 059, 060, 061, 062, 063 and 065: applied"
+echo "Required schema migrations, including 057, 058, 059, 060, 061, 062, 063, 065, 067, 072, 073 and 074: applied"
 echo "Retry fairness index: valid"
 echo "Raw received_at index: valid"
 echo "Decoded observed_at index: valid"
