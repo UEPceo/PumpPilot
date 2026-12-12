@@ -226,8 +226,9 @@ Yellowstone gRPC endpoint instead of its WebSocket `logsSubscribe` consumer.
 This is a transport change for the existing `publicnode` provider ID, not a
 third provider or an additional quorum vote. Provider B remains independent.
 Provider A's HTTPS URL remains configured for HTTP fallback and other
-read-only RPC work; its WSS URL remains available for preflight/fallback
-operations but its log consumer is not started while Yellowstone is enabled.
+read-only RPC work. Its WSS URL remains configured so standard mode can be
+restored by disabling Yellowstone, but its WSS consumer and WSS preflight
+probe are skipped while Yellowstone is enabled.
 
 Enable only after creating a free Allnodes/PublicNode token and placing it in
 the VPS secret environment (never in Git or chat):
