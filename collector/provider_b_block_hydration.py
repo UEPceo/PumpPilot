@@ -18,8 +18,8 @@ CACHE_MAX_BLOCKS = 2
 CACHE_MAX_BYTES = 32 * 1024 * 1024
 DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 
-_BLOCK_CACHE: OrderedDict[int, tuple[float, dict[str, Any], int]] = OrderedDict()
-_BLOCK_INFLIGHT: dict[int, asyncio.Task] = {}
+_BLOCK_CACHE: OrderedDict[tuple[str, int], tuple[float, dict[str, Any], int]] = OrderedDict()
+_BLOCK_INFLIGHT: dict[tuple[str, int], asyncio.Task] = {}
 _BLOCK_LOCK = asyncio.Lock()
 
 
@@ -33,7 +33,7 @@ def extract_transaction_from_block(
     block: dict[str, Any], *, slot: int, signature: str,
 ) -> dict[str, Any] | None:
     """Return one exact signature as getTransaction-shaped data, or fail closed."""
-    if not isinstance(block, dict) or not isinstance(slot, int) or slot <= 0:
+    if not isinstance(block, dict) or not isinstance(slot, int) or isinstance(slot, bool) or slot <= 0:
         return None
     transactions = block.get("transactions")
     if not isinstance(transactions, list):
@@ -194,10 +194,10 @@ async def fetch_block_transaction(
         if cached is not None:
             expires, block, _size = cached
             if expires > now:
-                _BLOCK_CACHE.move_to_end(slot)
+                _BLOCK_CACHE.move_to_end(cache_key)
                 return extract_transaction_from_block(block, slot=slot, signature=signature)
-            _BLOCK_CACHE.pop(slot, None)
-        task = _BLOCK_INFLIGHT.get(slot)
+            _BLOCK_CACHE.pop(cache_key, None)
+        task = _BLOCK_INFLIGHT.get(cache_key)
         if task is None:
             async def load():
                 block, size = await _fetch_block(
@@ -217,11 +217,11 @@ async def fetch_block_transaction(
                         ):
                             _BLOCK_CACHE.popitem(last=False)
                         if size <= CACHE_MAX_BYTES:
-                            _BLOCK_CACHE[slot] = (now_inner + CACHE_TTL_SECONDS, block, size)
+                            _BLOCK_CACHE[cache_key] = (now_inner + CACHE_TTL_SECONDS, block, size)
                 return block
 
             task = asyncio.create_task(load())
-            _BLOCK_INFLIGHT[slot] = task
+            _BLOCK_INFLIGHT[cache_key] = task
 
             def cleanup(done: asyncio.Task) -> None:
                 if _BLOCK_INFLIGHT.get(slot) is done:
