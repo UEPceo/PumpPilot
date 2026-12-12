@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
+import json
 import re
 from typing import Any, Iterable
 
@@ -69,6 +71,17 @@ def _timestamp(value: Any) -> None:
         raise AttemptCostError("observed_at_timezone_missing")
 
 
+def _canonical_sha256(value: dict[str, Any]) -> str:
+    try:
+        encoded = json.dumps(
+            value, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False, allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError):
+        raise AttemptCostError("attempt_evidence_not_canonicalizable") from None
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def validate_attempt_cost(raw: Any) -> AttemptCost:
     """Validate one transaction attempt; never infer zero from missing evidence."""
     if not isinstance(raw, dict):
@@ -109,10 +122,22 @@ def validate_attempt_cost(raw: Any) -> AttemptCost:
         # priority fee to it a second time.
         cash_cost = total_fee + tip + rent_deposit - rent_refund
     else:
-        if raw.get("not_landed_proof") is not True:
+        proof = raw.get("not_landed_proof")
+        if not isinstance(proof, dict):
             raise AttemptCostError("not_landed_proof_missing")
+        provider_a, provider_b = proof.get("provider_a"), proof.get("provider_b")
+        if (not isinstance(provider_a, str) or not provider_a.strip()
+                or not isinstance(provider_b, str) or not provider_b.strip()
+                or provider_a == provider_b
+                or not isinstance(proof.get("signature"), str)
+                or not proof.get("signature")
+                or proof.get("status_a") is not None
+                or proof.get("status_b") is not None):
+            raise AttemptCostError("not_landed_proof_invalid")
+        _timestamp(proof.get("checked_at"))
         proof_digest = raw.get("not_landed_proof_sha256")
-        if not isinstance(proof_digest, str) or not _SHA256.fullmatch(proof_digest):
+        if (not isinstance(proof_digest, str) or not _SHA256.fullmatch(proof_digest)
+                or proof_digest != _canonical_sha256(proof)):
             raise AttemptCostError("not_landed_proof_digest_invalid")
         for field in ("meta_fee_lamports", "priority_fee_lamports",
                       "jito_tip_paid_lamports", "rent_deposit_lamports",
@@ -120,6 +145,10 @@ def validate_attempt_cost(raw: Any) -> AttemptCost:
             if _amount(raw.get(field), field) != 0:
                 raise AttemptCostError("not_landed_attempt_cannot_claim_chain_costs")
         base_fee = total_fee = priority_fee = tip = rent_deposit = rent_refund = cash_cost = 0
+
+    evidence_payload = {key: value for key, value in raw.items() if key != "evidence_sha256"}
+    if digest != _canonical_sha256(evidence_payload):
+        raise AttemptCostError("attempt_evidence_digest_mismatch")
 
     return AttemptCost(
         trade_id=trade_id, attempt_id=attempt_id, status=status,
