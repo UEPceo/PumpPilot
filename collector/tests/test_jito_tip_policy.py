@@ -1,9 +1,10 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import json
 
 from collector.jito_tip_policy import (
-    JitoTipPolicyError, parse_jito_tip_floor_payload, plan_jito_tip,
+    JitoTipPolicyError, fetch_jito_tip_floor, parse_jito_tip_floor_payload, plan_jito_tip,
 )
 
 NOW = datetime(2026, 12, 12, 14, 0, tzinfo=timezone.utc)
@@ -23,7 +24,54 @@ def payload(**overrides):
     return [row]
 
 
+class _FakeContent:
+    def __init__(self, raw):
+        self.raw = raw
+
+    async def read(self, size):
+        return self.raw[:size]
+
+
+class _FakeResponse:
+    def __init__(self, raw, status=200):
+        self.content = _FakeContent(raw)
+        self.status = status
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _FakeSession:
+    def __init__(self, raw, status=200):
+        self.raw = raw
+        self.status = status
+        self.url = None
+
+    def get(self, url, timeout):
+        self.url = url
+        self.timeout = timeout
+        return _FakeResponse(self.raw, self.status)
+
+
 class JitoTipFloorTests(unittest.TestCase):
+    def test_fetches_bounded_live_rest_payload(self):
+        session = _FakeSession(json.dumps(payload()).encode())
+        import asyncio
+        snapshot = asyncio.run(fetch_jito_tip_floor(session, now=NOW))
+        self.assertEqual(snapshot.percentile_lamports["p50"], 20_000)
+        self.assertEqual(session.timeout, 3)
+        self.assertEqual(session.url, "https://bundles.jito.wtf/api/v1/bundles/tip_floor")
+
+    def test_fetch_rejects_http_errors_and_oversized_payloads(self):
+        import asyncio
+        with self.assertRaisesRegex(JitoTipPolicyError, "tip_floor_http_status_invalid"):
+            asyncio.run(fetch_jito_tip_floor(_FakeSession(b"[]", status=503), now=NOW))
+        with self.assertRaisesRegex(JitoTipPolicyError, "tip_floor_response_too_large"):
+            asyncio.run(fetch_jito_tip_floor(_FakeSession(b"x" * 256_001), now=NOW))
+
     def test_parses_sol_percentiles_to_lamports_without_float_rounding(self):
         snap = parse_jito_tip_floor_payload(payload(), now=NOW)
         self.assertEqual(snap.percentile_lamports["p25"], 10_000)
