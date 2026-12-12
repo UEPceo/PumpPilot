@@ -120,3 +120,25 @@ provider-B rate increase is still required.
 The feature defaults to disabled and does not change any live service until
 explicitly enabled in the VPS environment.
 
+
+## Yellowstone stream capacity telemetry
+
+The optional PublicNode Yellowstone consumer emits a `yellowstone_stream_capacity` line every 60 seconds while transaction updates are arriving. Its bounded in-memory window reports:
+
+- received transaction messages and protobuf payload bytes;
+- complete versus incomplete transaction payloads;
+- average protobuf bytes per transaction and estimated stream GiB/day;
+- transaction messages/minute;
+- durable raw rows persisted, rows rejected by the existing pre-hydration classifier, and rows queued for decoding;
+- current decode queue depth/capacity.
+
+Example filter:
+
+```bash
+cd /opt/PumpPilot
+docker compose --env-file deployment/.env -f deployment/docker-compose.yml logs --since=30m collector 2>&1 | grep 'yellowstone_stream_capacity'
+```
+
+The GiB/day figure is a projection from observed protobuf message sizes, not a provider invoice estimate: TLS/HTTP2 framing, compression, retransmission, and provider-specific billable-byte rules may differ. Use the provider's usage dashboard as the billing source of truth. The telemetry does not alter filtering, retry, quorum, or request pacing.
+
+Provider-B HTTP capacity remains separately visible through `rpc_capacity` slot grants, decode wait, and cooldown. A second independent transaction stream should not be selected or budgeted until the VPS has produced a representative Yellowstone byte-rate sample and provider-B backlog/429 measurements.
