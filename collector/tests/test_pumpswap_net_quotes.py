@@ -148,6 +148,11 @@ class PumpSwapNetQuoteTests(unittest.TestCase):
                          quote.trading_net_pnl_raw - 14_000)
         self.assertEqual(quote.rent_deposit_raw, 2_000_000)
         self.assertEqual(quote.cash_required_extra_raw, 2_014_000)
+        self.assertTrue(quote.cash_requirements_complete)
+        self.assertEqual(
+            quote.all_in_cash_pnl_raw,
+            quote.trading_net_pnl_raw - 14_000 - 2_000_000,
+        )
 
     def test_priority_fee_uses_common_dual_rpc_slots_and_conservative_p90(self):
         a = [{"slot": i, "prioritizationFee": fee}
@@ -204,10 +209,26 @@ class PumpSwapNetQuoteTests(unittest.TestCase):
             buy_jito_tip_raw=0, sell_jito_tip_raw=0,
         )
         self.assertTrue(quote.costs_complete)
+        self.assertFalse(quote.cash_requirements_complete)
+        self.assertIsNone(quote.all_in_cash_pnl_raw)
         self.assertFalse(quote.execution_ready)
         self.assertEqual(quote.jito_tip_policy, "not_routed_in_paper")
         self.assertEqual(quote.priority_fee_compute_unit_limit, 1_400_000)
         self.assertIsNone(quote.priority_fee_error)
+
+
+    def test_execution_costs_do_not_claim_cash_complete_without_ata_rent(self):
+        quote = quote_pumpswap_round_trip(
+            self._snapshot(), 1_000_000,
+            buy_network_fee_raw=5_000, sell_network_fee_raw=5_000,
+            buy_priority_fee_raw=1_000, sell_priority_fee_raw=1_000,
+            buy_jito_tip_raw=0, sell_jito_tip_raw=0,
+            buy_rent_raw=None, sell_rent_raw=0,
+        )
+        self.assertTrue(quote.costs_complete)
+        self.assertFalse(quote.cash_requirements_complete)
+        self.assertIsNone(quote.cash_required_extra_raw)
+        self.assertIsNone(quote.all_in_cash_pnl_raw)
 
     def test_round_trip_payload_carries_every_field_the_paper_daemon_parses(self):
         """Contract with engine/src/bin/paper_runtime_daemon.rs
