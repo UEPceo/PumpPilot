@@ -935,7 +935,7 @@ async def load_prehydrated_provider_transactions(
                 or not isinstance(payload.get("meta"), dict)):
             continue
         transaction_signatures = (payload.get("transaction") or {}).get("signatures") or []
-        if transaction_signatures and transaction_signatures[0] != signature:
+        if not transaction_signatures or transaction_signatures[0] != signature:
             continue
         if payload.get("signature") is not None and payload.get("signature") != signature:
             continue
