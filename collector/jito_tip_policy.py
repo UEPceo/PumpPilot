@@ -7,6 +7,7 @@ probabilities and a positive incremental expected value.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
@@ -14,6 +15,7 @@ from typing import Any
 
 JITO_TIP_FLOOR_URL = "https://bundles.jito.wtf/api/v1/bundles/tip_floor"
 LAMPORTS_PER_SOL = Decimal(1_000_000_000)
+MAX_TIP_FLOOR_RESPONSE_BYTES = 256_000
 PERCENTILE_FIELDS = {
     "p25": "landed_tips_25th_percentile",
     "p50": "landed_tips_50th_percentile",
@@ -76,6 +78,34 @@ def _parse_time(value: Any) -> datetime:
     if parsed.tzinfo is None:
         raise JitoTipPolicyError("tip_floor_timestamp_timezone_missing")
     return parsed.astimezone(timezone.utc)
+
+
+async def fetch_jito_tip_floor(
+    session: Any,
+    *,
+    now: datetime,
+    max_age_seconds: int = 30,
+    timeout_seconds: int = 3,
+) -> JitoTipFloorSnapshot:
+    """Fetch the public Jito REST snapshot with bounded bytes and freshness checks."""
+    if (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int)
+            or timeout_seconds <= 0):
+        raise JitoTipPolicyError("timeout_seconds_invalid")
+    async with session.get(
+        JITO_TIP_FLOOR_URL, timeout=timeout_seconds,
+    ) as response:
+        if response.status != 200:
+            raise JitoTipPolicyError("tip_floor_http_status_invalid")
+        raw = await response.content.read(MAX_TIP_FLOOR_RESPONSE_BYTES + 1)
+    if len(raw) > MAX_TIP_FLOOR_RESPONSE_BYTES:
+        raise JitoTipPolicyError("tip_floor_response_too_large")
+    try:
+        payload = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise JitoTipPolicyError("tip_floor_json_invalid") from None
+    return parse_jito_tip_floor_payload(
+        payload, now=now, max_age_seconds=max_age_seconds,
+    )
 
 
 def parse_jito_tip_floor_payload(
