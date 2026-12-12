@@ -170,6 +170,9 @@ class GeckoOhlcvSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await claim_next_pair(_FakePool(conn)))
         sql, args = conn.statements[-1]
         self.assertIn("CASE WHEN c.priority <= 1", sql)
+        self.assertIn("DISTINCT ON (s.pair_address)", sql)
+        self.assertNotIn("row_number() OVER", sql)
+        self.assertIn("ORDER BY s.pair_address,s.observed_at DESC", sql)
         self.assertIn("$2", sql)
         self.assertEqual(
             args,

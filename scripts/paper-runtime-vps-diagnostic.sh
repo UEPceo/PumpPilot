@@ -19,7 +19,7 @@ section "ALL CONTAINERS, INCLUDING STOPPED"
 section "SERVICE DEFINITIONS"
 "${COMPOSE[@]}" config --services
 section "CONFIGURATION PRESENCE ONLY (NO VALUES)"
-for key in DATABASE_URL POSTGRES_PASSWORD PUMPPILOT_JWT_SECRET PUMPPILOT_INTERNAL_PAPER_SECRET PAPER_ACCOUNT_ID SOLANA_PROVIDER_A_ID SOLANA_PROVIDER_A_WS SOLANA_PROVIDER_A_HTTP SOLANA_PROVIDER_B_ID SOLANA_PROVIDER_B_WS SOLANA_PROVIDER_B_HTTP SOLANA_PROVIDER_C_ID SOLANA_PROVIDER_C_HTTP SOLANA_PROVIDER_C_MONTHLY_CU_BUDGET; do
+for key in DATABASE_URL POSTGRES_PASSWORD PUMPPILOT_JWT_SECRET PUMPPILOT_INTERNAL_PAPER_SECRET PAPER_ACCOUNT_ID SOLANA_PROVIDER_A_ID SOLANA_PROVIDER_A_WS SOLANA_PROVIDER_A_HTTP SOLANA_PROVIDER_B_ID SOLANA_PROVIDER_B_WS SOLANA_PROVIDER_B_HTTP SOLANA_PROVIDER_C_ID SOLANA_PROVIDER_C_HTTP SOLANA_PROVIDER_C_MONTHLY_CU_BUDGET PAPER_LOCALNET_WORKER_ENABLED; do
   if awk -v k="$key" 'index($0,k"=")==1 && length($0)>length(k)+1 {found=1} END {exit !found}' deployment/.env 2>/dev/null; then printf '%s: present in deployment/.env\n' "$key"
   elif printenv "$key" >/dev/null 2>&1; then printf '%s: present in process environment\n' "$key"
   else printf '%s: NOT CONFIRMED (may be injected elsewhere)\n' "$key"; fi
@@ -44,8 +44,10 @@ QUERIES = {
  "heartbeat": "SELECT max(last_seen_at) latest_heartbeat, count(*) FILTER (WHERE last_seen_at > now()-interval '10 minutes') fresh_instances, count(*) total_instances FROM paper_runtime_heartbeats",
  "ledger": "SELECT (SELECT count(*) FROM paper_positions) positions, (SELECT count(*) FROM paper_fills) fills, (SELECT count(*) FROM paper_edge_outcomes) closed_outcomes",
  "candidate_queue": "SELECT candidate_state,count(*) rows,max(last_seen_at) latest_seen FROM paper_candidate_queue GROUP BY candidate_state ORDER BY candidate_state",
- "curve_quotes": "SELECT count(*) rows, max(observed_at) latest, count(*) FILTER (WHERE execution_ready) execution_ready FROM pumpfun_curve_quotes",
- "pumpswap_quotes": "SELECT count(*) rows, max(observed_at) latest FROM pumpfun_pumpswap_quotes",
+ "curve_quotes": "SELECT count(*) rows, max(observed_at) latest, count(*) FILTER (WHERE observed_at > now()-interval '120 seconds') fresh_120s, count(*) FILTER (WHERE provider_quorum) quorum, count(*) FILTER (WHERE fee_schedule_complete) fee_complete, count(*) FILTER (WHERE execution_ready) execution_ready FROM pumpfun_curve_quotes",
+ "pumpswap_quotes": "SELECT count(*) rows, max(observed_at) latest, count(*) FILTER (WHERE observed_at > now()-interval '10 seconds') fresh_10s, count(*) FILTER (WHERE quote_payload->>'costs_complete'='true') costs_complete, count(*) FILTER (WHERE quote_payload->>'execution_ready'='true') execution_ready FROM pumpfun_pumpswap_quotes",
+ "localnet_intents": "SELECT status,count(*) rows,max(created_at) latest FROM paper_localnet_candidate_intents WHERE created_at > now()-interval '24 hours' GROUP BY status ORDER BY status",
+ "raw_table_stats": "SELECT n_live_tup,n_dead_tup,last_autovacuum,last_autoanalyze, (SELECT reloptions FROM pg_class WHERE oid='collector_raw_notifications'::regclass) reloptions FROM pg_stat_user_tables WHERE relname='collector_raw_notifications'",
  "jupiter_quotes": "SELECT count(*) rows, max(observed_at) latest, count(*) FILTER (WHERE execution_ready) execution_ready FROM collector_jupiter_route_quotes",
  "provider_health": "SELECT f.provider_id,f.connected,f.last_heartbeat_at,f.last_slot,(f.last_error IS NOT NULL) AS has_last_error,f.integrity_blocked,c.last_notification_at,c.latest_seen_slot,c.last_observed_slot,c.last_reconciled_slot FROM collector_feeds f LEFT JOIN collector_provider_checkpoints c USING(provider_id) ORDER BY f.provider_id",
  "provider_integrity_alerts": "SELECT provider_id,alert_type,observed_slot,expected_min_slot,created_at,resolved_at,(evidence_reference IS NOT NULL) AS has_evidence_reference FROM collector_integrity_alerts WHERE resolved_at IS NULL ORDER BY created_at DESC LIMIT 20",

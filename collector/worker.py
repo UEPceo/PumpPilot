@@ -77,6 +77,9 @@ LOG = logging.getLogger("pumppilot.collector")
 COMMITMENT = os.getenv("COLLECTOR_COMMITMENT", "confirmed")
 MAX_HTTP_CONCURRENCY = int(os.getenv("COLLECTOR_MAX_HTTP_CONCURRENCY", "2"))
 MAX_PENDING_DECODE = int(os.getenv("COLLECTOR_MAX_PENDING_DECODE", "200"))
+DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS = max(
+    30, min(900, int(os.getenv("COLLECTOR_DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS", "120")))
+)
 HTTP_TIMEOUT_SECONDS = float(os.getenv("COLLECTOR_HTTP_TIMEOUT_SECONDS", "8"))
 COLLECTOR_RUN_SECONDS = int(os.getenv("COLLECTOR_RUN_SECONDS", "0"))
 SHUTDOWN_GRACE_SECONDS = float(os.getenv("COLLECTOR_SHUTDOWN_GRACE_SECONDS", "180"))
@@ -342,16 +345,22 @@ async def update_heartbeat(pool: asyncpg.Pool, provider_id: str, slot: int) -> N
 
 async def store_raw_notification(
     pool: asyncpg.Pool, provider_id: str, signature: str, slot: int,
-    program_id: str, payload: dict,
+    program_id: str, payload: dict, prefilter_status: str | None = None,
 ) -> int | None:
+    """Persist raw evidence and any conclusive log-only classification in one write."""
+    if prefilter_status not in {None, "failed_transaction", "no_matching_instruction"}:
+        raise ValueError("unsupported_raw_notification_prefilter_status")
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """INSERT INTO collector_raw_notifications
-               (provider_id,signature,slot,program_id,raw_payload,last_decode_attempt_at)
-               VALUES($1,$2,$3,$4,$5::jsonb,now())
+               (provider_id,signature,slot,program_id,raw_payload,
+                decode_status,decoder_version,last_decode_attempt_at)
+               VALUES($1,$2,$3,$4,$5::jsonb,COALESCE($6,'pending'),
+                      CASE WHEN $6::text IS NULL THEN NULL ELSE $7 END,now())
                ON CONFLICT(provider_id,signature,program_id) DO NOTHING
                RETURNING id""",
             provider_id, signature, slot, program_id, json.dumps(payload),
+            prefilter_status, DECODER_VERSION,
         )
         return int(row["id"]) if row else None
 
@@ -444,14 +453,18 @@ def classify_notification_before_hydration(
 async def store_raw_yellowstone_notification(
     pool: asyncpg.Pool, provider_id: str, signature: str, slot: int,
     program_id: str, payload: dict, transaction: dict,
+    prefilter_status: str | None = None,
 ) -> int | None:
-    """Persist PublicNode's provider-A gRPC transaction before it enters the decoder queue."""
+    """Persist raw gRPC evidence and a conclusive log-only classification atomically."""
+    if prefilter_status not in {None, "failed_transaction", "no_matching_instruction"}:
+        raise ValueError("unsupported_raw_notification_prefilter_status")
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """INSERT INTO collector_raw_notifications
                (provider_id,signature,slot,program_id,raw_payload,raw_transaction,
-                transaction_fetched_at,last_decode_attempt_at)
-               VALUES($1,$2,$3,$4,$5::jsonb,$6::jsonb,now(),now())
+                transaction_fetched_at,decode_status,decoder_version,last_decode_attempt_at)
+               VALUES($1,$2,$3,$4,$5::jsonb,$6::jsonb,now(),
+                      COALESCE($7,'pending'),CASE WHEN $7::text IS NULL THEN NULL ELSE $8 END,now())
                ON CONFLICT(provider_id,signature,program_id) DO UPDATE SET
                  raw_transaction=COALESCE(collector_raw_notifications.raw_transaction,
                                            EXCLUDED.raw_transaction),
@@ -460,7 +473,7 @@ async def store_raw_yellowstone_notification(
                    EXCLUDED.transaction_fetched_at)
                RETURNING id""",
             provider_id, signature, slot, program_id,
-            json.dumps(payload), json.dumps(transaction),
+            json.dumps(payload), json.dumps(transaction), prefilter_status, DECODER_VERSION,
         )
         return int(row["id"]) if row else None
 
@@ -1512,6 +1525,46 @@ _DECODE_QUEUE_ACTIVE_SIGNATURES: set[str] = set()
 _DECODE_QUEUE_FULL_COUNTS: dict[str, int] = {}
 
 
+def _evict_stale_decode_queue_head(
+    decode_queue: asyncio.Queue, incoming: tuple,
+    *, max_age_seconds: int = DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS,
+) -> bool:
+    """Replace only a stale queued item with newer persisted work; never delete its DB row."""
+    if max_age_seconds < 1:
+        return False
+    incoming_at = incoming[4] if len(incoming) > 4 else None
+    if not isinstance(incoming_at, datetime):
+        return False
+    try:
+        oldest = decode_queue.get_nowait()
+    except asyncio.QueueEmpty:
+        return False
+    oldest_at = oldest[4] if len(oldest) > 4 else None
+    now = datetime.now(timezone.utc)
+    stale = (
+        isinstance(oldest_at, datetime)
+        and oldest_at.tzinfo is not None
+        and incoming_at.tzinfo is not None
+        and (now - oldest_at).total_seconds() > max_age_seconds
+        and incoming_at > oldest_at
+    )
+    # Balance Queue's unfinished-task counter whether the old item is restored
+    # or intentionally evicted from memory. Its durable raw row remains pending.
+    decode_queue.task_done()
+    if not stale:
+        decode_queue.put_nowait(oldest)
+        return False
+    _DECODE_QUEUE_ACTIVE_IDS.discard(int(oldest[1]))
+    _DECODE_QUEUE_ACTIVE_SIGNATURES.discard(str(oldest[2]))
+    LOG.warning(
+        "decode_queue_stale_item_evicted provider=%s evicted_provider=%s "
+        "evicted_age_seconds=%.0f recovery=persistent_retry",
+        incoming[0].provider_id, oldest[0].provider_id,
+        (now - oldest_at).total_seconds(),
+    )
+    return True
+
+
 def enqueue_persisted_notification(
     decode_queue: asyncio.Queue, notification: tuple, provider_id: str,
 ) -> bool:
@@ -1531,6 +1584,11 @@ def enqueue_persisted_notification(
         _DECODE_QUEUE_ACTIVE_SIGNATURES.add(signature)
         return True
     except asyncio.QueueFull:
+        if _evict_stale_decode_queue_head(decode_queue, notification):
+            decode_queue.put_nowait(notification)
+            _DECODE_QUEUE_ACTIVE_IDS.add(raw_id)
+            _DECODE_QUEUE_ACTIVE_SIGNATURES.add(signature)
+            return True
         count = _DECODE_QUEUE_FULL_COUNTS.get(provider_id, 0) + 1
         _DECODE_QUEUE_FULL_COUNTS[provider_id] = count
         if count == 1 or count % 100 == 0:
@@ -1622,25 +1680,24 @@ async def consume_publicnode_yellowstone(
                 prefiltered_rows = 0
                 queue_accepted_rows = 0
                 for program_id in matched_programs:
+                    prefilter_status = classify_notification_before_hydration(
+                        notification, program_id, registry,
+                    )
                     if transaction is not None:
                         raw_id = await store_raw_yellowstone_notification(
                             pool, provider.provider_id, signature, slot,
-                            program_id, notification, transaction,
+                            program_id, notification, transaction, prefilter_status,
                         )
                     else:
                         raw_id = await store_raw_notification(
                             pool, provider.provider_id, signature, slot,
-                            program_id, notification,
+                            program_id, notification, prefilter_status,
                         )
                     if raw_id is None:
                         continue
                     persisted_rows += 1
-                    prefilter_status = classify_notification_before_hydration(
-                        notification, program_id, registry,
-                    )
                     if prefilter_status is not None:
                         prefiltered_rows += 1
-                        await mark_raw_notification_classified(pool, raw_id, prefilter_status)
                         continue
                     queue_accepted = enqueue_persisted_notification(
                         decode_queue, (provider, raw_id, signature, slot, received_at),
@@ -1777,18 +1834,19 @@ async def consume_provider(
                     received_at = datetime.now(timezone.utc)
                     # Do not use delayed log slots as provider heartbeats: a valid older
                     # transaction can arrive after a newer slotNotification.
+                    # logsSubscribe "mentions" matches account keys, not only actual
+                    # program invocations. Classify obvious non-events before the
+                    # durable INSERT so raw evidence and its terminal status cost one write.
+                    prefilter_status = classify_notification_before_hydration(
+                        message, program_id, registry,
+                    )
                     raw_id = await store_raw_notification(
                         pool, provider.provider_id, signature, slot,
-                        program_id, message,
+                        program_id, message, prefilter_status,
                     )
                     if raw_id is None:
                         continue
-                    # logsSubscribe "mentions" matches account keys, not only actual
-                    # program invocations. Classify obvious non-events from the durable
-                    # notification before spending dual-RPC hydration capacity.
-                    prefilter_status = classify_notification_before_hydration(message, program_id, registry)
                     if prefilter_status is not None:
-                        await mark_raw_notification_classified(pool, raw_id, prefilter_status)
                         continue
                     # Persist raw first. Never block websocket intake on a saturated
                     # in-memory decoder queue: slot heartbeats must keep flowing, while

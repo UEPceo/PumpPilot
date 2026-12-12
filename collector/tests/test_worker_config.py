@@ -37,6 +37,93 @@ class FakeResponse:
             raise ClientResponseError(None, (), status=self.status, request_info=None, history=())
 
 
+class RawNotificationAtomicPrefilterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_plain_raw_insert_persists_prefilter_status_in_one_statement(self):
+        from collector.worker import store_raw_notification
+        from collector.decoder import DECODER_VERSION
+
+        class Connection:
+            def __init__(self):
+                self.calls = []
+            async def fetchrow(self, sql, *args):
+                self.calls.append((sql, args))
+                return {"id": 99}
+
+        class Acquire:
+            def __init__(self, connection):
+                self.connection = connection
+            async def __aenter__(self):
+                return self.connection
+            async def __aexit__(self, *args):
+                return False
+
+        class Pool:
+            def __init__(self):
+                self.connection = Connection()
+            def acquire(self):
+                return Acquire(self.connection)
+
+        pool = Pool()
+        raw_id = await store_raw_notification(
+            pool, "provider-a", "signature-a", 123, "program-a",
+            {"logs": ["conclusive unsupported"]}, "no_matching_instruction",
+        )
+        self.assertEqual(raw_id, 99)
+        self.assertEqual(len(pool.connection.calls), 1)
+        sql, args = pool.connection.calls[0]
+        self.assertIn("decode_status,decoder_version,last_decode_attempt_at", sql)
+        self.assertIn("COALESCE($6,'pending')", sql)
+        self.assertIn("CASE WHEN $6::text IS NULL THEN NULL ELSE $7 END", sql)
+        self.assertEqual(args[5:], ("no_matching_instruction", DECODER_VERSION))
+
+    async def test_yellowstone_raw_insert_persists_prefilter_status_in_one_statement(self):
+        from collector.worker import store_raw_yellowstone_notification
+        from collector.decoder import DECODER_VERSION
+
+        class Connection:
+            def __init__(self):
+                self.calls = []
+            async def fetchrow(self, sql, *args):
+                self.calls.append((sql, args))
+                return {"id": 100}
+
+        class Acquire:
+            def __init__(self, connection):
+                self.connection = connection
+            async def __aenter__(self):
+                return self.connection
+            async def __aexit__(self, *args):
+                return False
+
+        class Pool:
+            def __init__(self):
+                self.connection = Connection()
+            def acquire(self):
+                return Acquire(self.connection)
+
+        pool = Pool()
+        raw_id = await store_raw_yellowstone_notification(
+            pool, "provider-a", "signature-b", 124, "program-a",
+            {"logs": ["conclusive unsupported"]}, {"transaction": "raw"},
+            "failed_transaction",
+        )
+        self.assertEqual(raw_id, 100)
+        self.assertEqual(len(pool.connection.calls), 1)
+        sql, args = pool.connection.calls[0]
+        self.assertIn("decode_status,decoder_version,last_decode_attempt_at", sql)
+        self.assertIn("COALESCE($7,'pending')", sql)
+        self.assertIn("CASE WHEN $7::text IS NULL THEN NULL ELSE $8 END", sql)
+        self.assertEqual(args[6:], ("failed_transaction", DECODER_VERSION))
+
+    async def test_invalid_prefilter_status_is_rejected_before_database_write(self):
+        from collector.worker import store_raw_notification
+        with self.assertRaisesRegex(ValueError, "unsupported_raw_notification_prefilter_status"):
+            await store_raw_notification(
+                object(), "provider-a", "signature-c", 125, "program-a", {},
+                "decoded",
+            )
+
+
 class NotificationInstructionPrefilterTests(unittest.TestCase):
     PROGRAM = "PumpProgram111111111111111111111111111111111"
     CHILD = "NestedProgram1111111111111111111111111111111"
@@ -772,6 +859,58 @@ class NotificationPreHydrationFilterTests(unittest.TestCase):
         self.assertIsNone(classify_notification_before_hydration(
             self.notification({"err": None, "logs": ["x" * 9000]}), self.PROGRAM,
         ))
+
+
+class DecodeQueueFreshnessTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import collector.worker as worker
+        worker._DECODE_QUEUE_ACTIVE_IDS.clear()
+        worker._DECODE_QUEUE_ACTIVE_SIGNATURES.clear()
+
+    async def test_full_queue_evicts_only_a_stale_head_for_newer_persisted_work(self):
+        from datetime import datetime, timedelta, timezone
+        import collector.worker as worker
+        provider = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
+        queue = asyncio.Queue(maxsize=1)
+        old_at = datetime.now(timezone.utc) - timedelta(seconds=180)
+        new_at = datetime.now(timezone.utc)
+        queue.put_nowait((provider, 1, "old-signature", 100, old_at))
+        worker._DECODE_QUEUE_ACTIVE_IDS.add(1)
+        worker._DECODE_QUEUE_ACTIVE_SIGNATURES.add("old-signature")
+
+        accepted = enqueue_persisted_notification(
+            queue, (provider, 2, "new-signature", 200, new_at), "alpha",
+        )
+        self.assertTrue(accepted)
+        self.assertEqual(queue.qsize(), 1)
+        queued = queue.get_nowait()
+        self.assertEqual(queued[1], 2)
+        self.assertNotIn(1, worker._DECODE_QUEUE_ACTIVE_IDS)
+        self.assertNotIn("old-signature", worker._DECODE_QUEUE_ACTIVE_SIGNATURES)
+        self.assertIn(2, worker._DECODE_QUEUE_ACTIVE_IDS)
+        queue.task_done()
+        await asyncio.wait_for(queue.join(), timeout=0.1)
+
+    async def test_full_queue_keeps_recent_head_and_defers_new_notification(self):
+        from datetime import datetime, timedelta, timezone
+        import collector.worker as worker
+        provider = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
+        queue = asyncio.Queue(maxsize=1)
+        recent_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+        new_at = datetime.now(timezone.utc)
+        queue.put_nowait((provider, 3, "recent-signature", 300, recent_at))
+        worker._DECODE_QUEUE_ACTIVE_IDS.add(3)
+        worker._DECODE_QUEUE_ACTIVE_SIGNATURES.add("recent-signature")
+
+        accepted = enqueue_persisted_notification(
+            queue, (provider, 4, "newer-signature", 400, new_at), "alpha",
+        )
+        self.assertFalse(accepted)
+        queued = queue.get_nowait()
+        self.assertEqual(queued[1], 3)
+        self.assertIn(3, worker._DECODE_QUEUE_ACTIVE_IDS)
+        self.assertNotIn(4, worker._DECODE_QUEUE_ACTIVE_IDS)
+        queue.task_done()
 
 
 class DecodeQueueClaimDedupTests(unittest.IsolatedAsyncioTestCase):

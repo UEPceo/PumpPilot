@@ -215,6 +215,20 @@ echo "Applying ordered migrations. Migration 052 builds its large index concurre
 echo "Rebuilding API, collector and PAPER runtime from main."
 "${COMPOSE[@]}" up -d --build --force-recreate api collector paper-runtime
 
+# Explicit opt-in only. This worker broadcasts exclusively to its loopback
+# validator and still requires an unfrozen account plus a fresh signed intent.
+localnet_worker_enabled="$("${COMPOSE[@]}" config --format json | python3 -c 'import json,sys; print(str(json.load(sys.stdin)["services"]["localnet-paper-worker"]["environment"].get("PAPER_LOCALNET_WORKER_ENABLED","false")).lower())')"
+if [[ "$localnet_worker_enabled" == "true" ]]; then
+  echo "Starting explicitly enabled loopback-only PAPER localnet worker."
+  "${COMPOSE[@]}" --profile localnet up -d --build --force-recreate localnet-paper-worker
+else
+  if "${COMPOSE[@]}" --profile localnet ps --status running --services | grep -Fxq "localnet-paper-worker"; then
+    echo "Stopping localnet worker because PAPER_LOCALNET_WORKER_ENABLED is false."
+    "${COMPOSE[@]}" --profile localnet stop localnet-paper-worker
+  fi
+  echo "PAPER localnet worker remains disabled (PAPER_LOCALNET_WORKER_ENABLED=false)."
+fi
+
 api_ready=false
 for attempt in $(seq 1 60); do
   if "${COMPOSE[@]}" exec -T api python -c \
@@ -256,7 +270,10 @@ FROM (VALUES
   ('062_raw_notification_expired_status.sql'),
   ('063_paper_single_open_position_and_risk_review.sql'),
   ('065_live_arming_audit.sql'),
-  ('067_market_snapshot_ohlcv_lookup_index.sql')
+  ('067_market_snapshot_ohlcv_lookup_index.sql'),
+  ('074_raw_notification_autovacuum_tuning.sql'),
+  ('072_paper_localnet_candidate_intents.sql'),
+  ('073_paper_localnet_pump_curve_intents.sql')
 ) AS expected(version)
 LEFT JOIN schema_migrations applied ON applied.version=expected.version
 WHERE applied.version IS NULL;
@@ -479,15 +496,40 @@ fi
 echo
 echo "=== VPS update verification ==="
 "${COMPOSE[@]}" ps
-echo "Required schema migrations, including 057, 058, 059, 060, 061, 062, 063 and 065: applied"
+echo "Required schema migrations, including 057, 058, 059, 060, 061, 062, 063, 065, 067, 072, 073 and 074: applied"
 echo "Retry fairness index: valid"
 echo "Raw received_at index: valid"
 echo "Decoded observed_at index: valid"
 echo "OHLCV market snapshot lookup index: valid"
+raw_autovacuum_ok="$(db_query "
+SELECT
+  COALESCE((SELECT option_value::float <= 0.02
+    FROM pg_options_to_table((SELECT reloptions FROM pg_class
+      WHERE oid='collector_raw_notifications'::regclass))
+    WHERE option_name='autovacuum_vacuum_scale_factor'), FALSE)
+  AND
+  COALESCE((SELECT option_value::int <= 50000
+    FROM pg_options_to_table((SELECT reloptions FROM pg_class
+      WHERE oid='collector_raw_notifications'::regclass))
+    WHERE option_name='autovacuum_vacuum_threshold'), FALSE);
+")"
+if [[ "$raw_autovacuum_ok" != "t" ]]; then
+  echo "ERROR: raw notification autovacuum safeguards are missing." >&2
+  exit 1
+fi
+echo "Raw notification autovacuum: tuned"
 echo "Jupiter unsigned transaction hash columns: present"
 echo "Durable LIVE execution control: $live_control_mode"
 echo "Configured PAPER account: $paper_account_state"
 echo "PAPER ledger: ${paper_ledger_counts:-unavailable}; fills=$paper_fill_count; closed outcomes=$paper_outcome_count"
+localnet_intents_table="$(db_query "SELECT to_regclass('paper_localnet_candidate_intents') IS NOT NULL;")"
+if [[ "$localnet_intents_table" != "t" ]]; then
+  echo "ERROR: localnet PAPER candidate-intents table is missing." >&2
+  exit 1
+fi
+echo "PAPER localnet candidate-intents schema: present"
+localnet_worker_state="$("${COMPOSE[@]}" --profile localnet ps --status running --services | grep -Fx "localnet-paper-worker" || true)"
+echo "PAPER localnet worker: ${localnet_worker_state:-stopped}"
 echo "Recent PAPER integrity history:"
 printf '%s\n' "${paper_integrity_history:-none}"
 if [[ "$paper_account_state" == *"paused=true"* || "$paper_account_state" == *"entries_frozen=true"* ]]; then
