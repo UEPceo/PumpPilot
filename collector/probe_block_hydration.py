@@ -234,7 +234,7 @@ async def run_probe(args) -> int:
                 "source_provider_id": source_provider_id,
                 **result,
             }, sort_keys=True))
-            if error and error.startswith("http_429"):
+            if error and (error.startswith("http_429") or error == "response_size_cap_exceeded"):
                 break
 
     returned = [item for item in results if item.get("block_returned")]
@@ -268,7 +268,7 @@ def main() -> None:
     parser.add_argument("--samples", type=int, default=3)
     parser.add_argument("--delay-seconds", type=float, default=3.0)
     parser.add_argument("--timeout-seconds", type=float, default=30.0)
-    parser.add_argument("--max-response-mb", type=int, default=32)
+    parser.add_argument("--max-response-mb", type=int, default=16)
     args = parser.parse_args()
     if not 1 <= args.lookback_minutes <= 1440:
         parser.error("--lookback-minutes must be between 1 and 1440")
@@ -278,7 +278,7 @@ def main() -> None:
         parser.error("--delay-seconds must be between 1 and 30")
     if not 5 <= args.timeout_seconds <= 120:
         parser.error("--timeout-seconds must be between 5 and 120")
-    if not 1 <= args.max_response_mb <= 64:
+    if not 1 <= args.max_response_mb <= 32:
         parser.error("--max-response-mb must be between 1 and 64")
     args.max_response_bytes = args.max_response_mb * 1024 * 1024
     try:
