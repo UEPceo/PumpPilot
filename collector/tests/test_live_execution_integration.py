@@ -157,8 +157,8 @@ class LiveExecutionIntegrationTests(unittest.IsolatedAsyncioTestCase):
             buy_id = buy["execution_id"]
             await conn.execute(
                 """UPDATE live_executions SET status='reconciled', reconciled_at=now(),
-                     final_evidence=$2::jsonb WHERE execution_id=$1""",
-                buy_id,
+                     signature=$2, final_evidence=$3::jsonb WHERE execution_id=$1""",
+                buy_id, "buy-success-signature",
                 json.dumps({
                     "input_amount_raw": "1000000", "actual_output_amount_raw": "950000",
                     "network_fee_lamports": 5000, "priority_fee_lamports": 1000,
@@ -176,8 +176,8 @@ class LiveExecutionIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await reserve_execution(conn, sell)
             await conn.execute(
                 """UPDATE live_executions SET status='reconciled', reconciled_at=now(),
-                     final_evidence=$2::jsonb WHERE execution_id=$1""",
-                sell["execution_id"],
+                     signature=$2, final_evidence=$3::jsonb WHERE execution_id=$1""",
+                sell["execution_id"], "sell-success-signature",
                 json.dumps({
                     "input_amount_raw": "950000", "actual_output_amount_raw": "900000",
                     "network_fee_lamports": 5000, "priority_fee_lamports": 1000,
