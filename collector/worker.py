@@ -1619,7 +1619,7 @@ async def consume_publicnode_yellowstone(
                 received_at = datetime.now(timezone.utc)
                 persisted_rows = 0
                 prefiltered_rows = 0
-                enqueued_rows = 0
+                queue_accepted_rows = 0
                 for program_id in matched_programs:
                     if transaction is not None:
                         raw_id = await store_raw_yellowstone_notification(
@@ -1641,18 +1641,19 @@ async def consume_publicnode_yellowstone(
                         prefiltered_rows += 1
                         await mark_raw_notification_classified(pool, raw_id, prefilter_status)
                         continue
-                    enqueue_persisted_notification(
+                    queue_accepted = enqueue_persisted_notification(
                         decode_queue, (provider, raw_id, signature, slot, received_at),
                         provider.provider_id,
                     )
-                    enqueued_rows += 1
+                    if queue_accepted:
+                        queue_accepted_rows += 1
                 metrics.record(
                     protobuf_bytes=int(update.transaction.ByteSize()),
                     complete=payload_complete,
                     program_match_confirmed=bool(transaction is not None and matched_programs),
                     persisted_raw_rows=persisted_rows,
                     prefiltered_raw_rows=prefiltered_rows,
-                    enqueued_raw_rows=enqueued_rows,
+                    queue_accepted_raw_rows=queue_accepted_rows,
                 )
                 capacity = metrics.snapshot_if_due(
                     queue_depth=decode_queue.qsize(),
