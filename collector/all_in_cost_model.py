@@ -1,0 +1,197 @@
+"""Strict all-in accounting for landed and failed Solana transaction attempts.
+
+Amounts are lamports and must come from finalized transaction metadata or
+dual-RPC proof. Unknown outcomes are not treated as zero-cost attempts.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+import re
+from typing import Any, Iterable
+
+
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_LANDED = {"confirmed_success", "confirmed_failure"}
+_ALLOWED = _LANDED | {"confirmed_not_landed"}
+
+
+class AttemptCostError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class AttemptCost:
+    trade_id: str
+    attempt_id: str
+    status: str
+    base_fee_lamports: int
+    priority_fee_lamports: int
+    total_network_fee_lamports: int
+    jito_tip_paid_lamports: int
+    rent_deposit_lamports: int
+    rent_refund_lamports: int
+    cash_cost_lamports: int
+    evidence_sha256: str
+
+
+@dataclass(frozen=True)
+class TradeAttemptCosts:
+    trade_id: str
+    attempts: int
+    landed_successes: int
+    landed_failures: int
+    confirmed_not_landed: int
+    base_fee_lamports: int
+    priority_fee_lamports: int
+    total_network_fee_lamports: int
+    jito_tip_paid_lamports: int
+    rent_deposit_lamports: int
+    rent_refund_lamports: int
+    rent_still_locked_lamports: int
+    all_in_cash_cost_lamports: int
+
+
+def _amount(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise AttemptCostError(f"{name}_invalid")
+    return value
+
+
+def _timestamp(value: Any) -> None:
+    if not isinstance(value, str) or not value:
+        raise AttemptCostError("observed_at_missing")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise AttemptCostError("observed_at_invalid") from None
+    if parsed.tzinfo is None:
+        raise AttemptCostError("observed_at_timezone_missing")
+
+
+def validate_attempt_cost(raw: Any) -> AttemptCost:
+    """Validate one transaction attempt; never infer zero from missing evidence."""
+    if not isinstance(raw, dict):
+        raise AttemptCostError("attempt_evidence_missing")
+    trade_id, attempt_id, status = raw.get("trade_id"), raw.get("attempt_id"), raw.get("status")
+    if not isinstance(trade_id, str) or not trade_id.strip():
+        raise AttemptCostError("trade_id_missing")
+    if not isinstance(attempt_id, str) or not attempt_id.strip():
+        raise AttemptCostError("attempt_id_missing")
+    if status not in _ALLOWED:
+        raise AttemptCostError("attempt_outcome_unknown")
+    digest = raw.get("evidence_sha256")
+    if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
+        raise AttemptCostError("attempt_evidence_digest_invalid")
+    _timestamp(raw.get("observed_at"))
+    slot = _amount(raw.get("slot"), "slot")
+    if slot <= 0:
+        raise AttemptCostError("slot_invalid")
+    if raw.get("provider_count") != 2 or raw.get("provider_agreement") is not True:
+        raise AttemptCostError("attempt_dual_rpc_proof_missing")
+
+    if status in _LANDED:
+        total_fee = _amount(raw.get("meta_fee_lamports"), "meta_fee_lamports")
+        priority_fee = _amount(raw.get("priority_fee_lamports"), "priority_fee_lamports")
+        tip = _amount(raw.get("jito_tip_paid_lamports"), "jito_tip_paid_lamports")
+        rent_deposit = _amount(raw.get("rent_deposit_lamports"), "rent_deposit_lamports")
+        rent_refund = _amount(raw.get("rent_refund_lamports"), "rent_refund_lamports")
+        if priority_fee > total_fee:
+            raise AttemptCostError("priority_fee_exceeds_transaction_fee")
+        if rent_refund > rent_deposit + _amount(raw.get("prior_rent_balance_lamports", 0), "prior_rent_balance_lamports"):
+            raise AttemptCostError("rent_refund_exceeds_observed_rent_balance")
+        if status == "confirmed_failure" and raw.get("transaction_error") in (None, "", False):
+            raise AttemptCostError("failed_attempt_error_missing")
+        if status == "confirmed_success" and raw.get("transaction_error") not in (None, "", False):
+            raise AttemptCostError("successful_attempt_has_error")
+        base_fee = total_fee - priority_fee
+        # The RPC meta.fee is already the complete network fee. Do not add
+        # priority fee to it a second time.
+        cash_cost = total_fee + tip + rent_deposit - rent_refund
+    else:
+        if raw.get("not_landed_proof") is not True:
+            raise AttemptCostError("not_landed_proof_missing")
+        proof_digest = raw.get("not_landed_proof_sha256")
+        if not isinstance(proof_digest, str) or not _SHA256.fullmatch(proof_digest):
+            raise AttemptCostError("not_landed_proof_digest_invalid")
+        for field in ("meta_fee_lamports", "priority_fee_lamports",
+                      "jito_tip_paid_lamports", "rent_deposit_lamports",
+                      "rent_refund_lamports"):
+            if _amount(raw.get(field), field) != 0:
+                raise AttemptCostError("not_landed_attempt_cannot_claim_chain_costs")
+        base_fee = total_fee = priority_fee = tip = rent_deposit = rent_refund = cash_cost = 0
+
+    return AttemptCost(
+        trade_id=trade_id, attempt_id=attempt_id, status=status,
+        base_fee_lamports=base_fee, priority_fee_lamports=priority_fee,
+        total_network_fee_lamports=total_fee, jito_tip_paid_lamports=tip,
+        rent_deposit_lamports=rent_deposit, rent_refund_lamports=rent_refund,
+        cash_cost_lamports=cash_cost, evidence_sha256=digest,
+    )
+
+
+def aggregate_trade_attempt_costs(attempts: Iterable[dict[str, Any]]) -> tuple[TradeAttemptCosts, ...]:
+    """Aggregate every attempt by trade; failed landed attempts remain charged."""
+    parsed = [validate_attempt_cost(item) for item in attempts]
+    seen: set[tuple[str, str]] = set()
+    grouped: dict[str, list[AttemptCost]] = {}
+    for item in parsed:
+        key = (item.trade_id, item.attempt_id)
+        if key in seen:
+            raise AttemptCostError("duplicate_attempt_id")
+        seen.add(key)
+        grouped.setdefault(item.trade_id, []).append(item)
+
+    output = []
+    for trade_id in sorted(grouped):
+        rows = grouped[trade_id]
+        rent_deposit = sum(x.rent_deposit_lamports for x in rows)
+        rent_refund = sum(x.rent_refund_lamports for x in rows)
+        output.append(TradeAttemptCosts(
+            trade_id=trade_id,
+            attempts=len(rows),
+            landed_successes=sum(x.status == "confirmed_success" for x in rows),
+            landed_failures=sum(x.status == "confirmed_failure" for x in rows),
+            confirmed_not_landed=sum(x.status == "confirmed_not_landed" for x in rows),
+            base_fee_lamports=sum(x.base_fee_lamports for x in rows),
+            priority_fee_lamports=sum(x.priority_fee_lamports for x in rows),
+            total_network_fee_lamports=sum(x.total_network_fee_lamports for x in rows),
+            jito_tip_paid_lamports=sum(x.jito_tip_paid_lamports for x in rows),
+            rent_deposit_lamports=rent_deposit,
+            rent_refund_lamports=rent_refund,
+            rent_still_locked_lamports=max(0, rent_deposit - rent_refund),
+            all_in_cash_cost_lamports=sum(x.cash_cost_lamports for x in rows),
+        ))
+    return tuple(output)
+
+
+def apply_all_in_attempt_costs(
+    gross_pnl_by_trade: dict[str, int],
+    attempt_costs: Iterable[dict[str, Any]],
+) -> dict[str, dict[str, int]]:
+    """Subtract actual attempt cash costs from gross trade PnL, without fee double-counting.
+
+    gross_pnl_by_trade must exclude network fees, tips and rent cash movements;
+    it must be derived from swap-side quote/token deltas, not wallet lamport deltas.
+    Trades with costs but no closed gross PnL are rejected rather than silently dropped.
+    """
+    if not isinstance(gross_pnl_by_trade, dict) or not gross_pnl_by_trade:
+        raise AttemptCostError("gross_trade_pnl_missing")
+    for trade_id, pnl in gross_pnl_by_trade.items():
+        if not isinstance(trade_id, str) or not trade_id.strip():
+            raise AttemptCostError("gross_trade_id_invalid")
+        if isinstance(pnl, bool) or not isinstance(pnl, int):
+            raise AttemptCostError("gross_trade_pnl_invalid")
+    totals = aggregate_trade_attempt_costs(attempt_costs)
+    cost_map = {x.trade_id: x.all_in_cash_cost_lamports for x in totals}
+    if set(cost_map) - set(gross_pnl_by_trade):
+        raise AttemptCostError("costs_without_closed_trade_pnl")
+    result = {}
+    for trade_id, gross in gross_pnl_by_trade.items():
+        costs = cost_map.get(trade_id, 0)
+        result[trade_id] = {
+            "gross_pnl_lamports": gross,
+            "all_in_attempt_cost_lamports": costs,
+            "net_pnl_lamports": gross - costs,
+        }
+    return result
