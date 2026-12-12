@@ -73,6 +73,23 @@ def load_publicnode_yellowstone_config(env=None) -> PublicNodeYellowstoneConfig:
     )
 
 
+def validate_publicnode_provider_binding(
+    provider_id: str, ws_url: str, http_url: str, endpoint: str,
+) -> None:
+    """Prevent a PublicNode stream from being mislabeled as another provider's evidence."""
+    ws = urlparse(ws_url)
+    http = urlparse(http_url)
+    grpc_endpoint = urlparse("//" + endpoint)
+    if (
+        provider_id != "publicnode"
+        or ws.scheme != "wss" or ws.hostname != "solana-rpc.publicnode.com"
+        or http.scheme != "https" or http.hostname != "solana-rpc.publicnode.com"
+        or grpc_endpoint.hostname != "solana-yellowstone-grpc.publicnode.com"
+        or grpc_endpoint.port != 443
+    ):
+        raise RuntimeError("publicnode_yellowstone_provider_binding_invalid")
+
+
 def _has_field(message, name: str) -> bool:
     try:
         return message.HasField(name)
