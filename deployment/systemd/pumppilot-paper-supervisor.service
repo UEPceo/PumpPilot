@@ -1,0 +1,18 @@
+[Unit]
+Description=PumpPilot read-only PAPER supervisor report
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=root
+Group=pumppilot-monitor
+WorkingDirectory=/opt/PumpPilot
+Environment=PUMPPILOT_SUPERVISOR_REPORT_DIR=/var/lib/pumppilot-supervisor
+ExecStart=/usr/bin/bash /opt/PumpPilot/scripts/paper-supervisor-report.sh
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pumppilot-supervisor
