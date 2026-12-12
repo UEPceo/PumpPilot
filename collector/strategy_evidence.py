@@ -1283,11 +1283,29 @@ async def fetch_strategy_evidence_rows(
         if wash_actors:
             try:
                 wash_links = [dict(row) for row in await conn.fetch(
-                    """SELECT source_wallet, destination_wallet, provider_agreement_count
-                       FROM collector_wallet_funding_links
-                       WHERE provider_agreement_count >= 2
-                         AND (source_wallet = ANY($1::text[])
-                              OR destination_wallet = ANY($1::text[]))
+                    """WITH RECURSIVE funding_walk AS (
+                         SELECT wallet AS target_wallet, wallet AS current_wallet,
+                                ARRAY[wallet]::text[] AS path, 0::int AS hops
+                         FROM unnest($1::text[]) AS seed(wallet)
+                         UNION ALL
+                         SELECT walk.target_wallet, link.source_wallet,
+                                walk.path || link.source_wallet, walk.hops + 1
+                         FROM funding_walk walk
+                         JOIN collector_wallet_funding_links link
+                           ON link.destination_wallet=walk.current_wallet
+                         WHERE walk.hops < 3
+                           AND link.provider_agreement_count=2
+                           AND link.evidence_status='direct_transfer'
+                           AND link.observed_at >= now()-interval '7 days'
+                           AND link.observed_at <= now()
+                           AND link.source_wallet <> ALL(walk.path)
+                       )
+                       SELECT current_wallet AS source_wallet,
+                              target_wallet AS destination_wallet,
+                              2 AS provider_agreement_count, MIN(hops) AS hops
+                       FROM funding_walk
+                       WHERE hops > 0
+                       GROUP BY current_wallet,target_wallet
                        LIMIT $2""",
                     wash_actors, EVENT_ROW_LIMIT + 1,
                 )]
