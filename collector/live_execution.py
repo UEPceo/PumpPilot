@@ -758,6 +758,7 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
     if stored is None:
         raise RuntimeError("live_execution_journal_record_missing")
     signature = None
+    attempt = None
     try:
         # Gate 1 (signing) + dynamic limits, before anything is signed.
         amount_lamports = int(request["input_amount_raw"]) if request["leg"] == "buy" else None
@@ -979,7 +980,16 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
                     {"failure_code": code, "manual_recovery_required": True}, signature=signature,
                 )
                 if current in {"simulated", "broadcast", "finalized"}:
-                    await transition_execution(conn, eid, current, "unknown", failure_code=code)
+                    attempt_evidence = (
+                        {**attempt, "venue": unsigned_plan["venue"],
+                         "leg": unsigned_plan["leg"], "all_in_cost_complete": False}
+                        if isinstance(attempt, dict) and attempt.get("dual_rpc_reconciled") is True
+                        else {}
+                    )
+                    await transition_execution(
+                        conn, eid, current, "unknown", final_evidence=attempt_evidence,
+                        failure_code=code,
+                    )
             except Exception:
                 pass
             return {"status": "unknown_requires_recovery", "execution_id": str(eid),
