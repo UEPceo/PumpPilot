@@ -271,7 +271,7 @@ FROM (VALUES
   ('063_paper_single_open_position_and_risk_review.sql'),
   ('065_live_arming_audit.sql'),
   ('067_market_snapshot_ohlcv_lookup_index.sql'),
-  ('068_raw_notification_autovacuum_tuning.sql'),
+  ('074_raw_notification_autovacuum_tuning.sql'),
   ('072_paper_localnet_candidate_intents.sql'),
   ('073_paper_localnet_pump_curve_intents.sql')
 ) AS expected(version)
