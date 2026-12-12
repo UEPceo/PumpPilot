@@ -109,6 +109,8 @@ class DeploymentEntrypointTests(unittest.TestCase):
         self.assertIn("idx_collector_raw_received_at", script)
         self.assertIn("idx_collector_decoded_events_observed_at", script)
         self.assertIn("067_market_snapshot_ohlcv_lookup_index.sql", script)
+        self.assertIn("068_raw_notification_autovacuum_tuning.sql", script)
+        self.assertIn("autovacuum_vacuum_scale_factor", script)
         self.assertIn("idx_market_snapshots_ohlcv_lookup", script)
         self.assertNotIn("getSlot(finalized)", script)
         self.assertNotIn("finalized slots", script)
