@@ -1,0 +1,295 @@
+"""Optional PublicNode Yellowstone Geyser stream and lossless RPC-shape adapter.
+
+The stream is one transport for provider A (PublicNode), not an additional
+quorum member. Confirmed transaction data is converted into the JSON shape
+consumed by the existing pinned Pump decoder.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import os
+from dataclasses import dataclass
+from urllib.parse import urlparse
+
+import grpc
+
+from .decoder import b58encode
+from .yellowstone_generated import geyser_pb2, geyser_pb2_grpc
+
+
+DEFAULT_ENDPOINT = "solana-yellowstone-grpc.publicnode.com:443"
+GRPC_MAX_RECEIVE_BYTES = 16 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class PublicNodeYellowstoneConfig:
+    enabled: bool
+    endpoint: str
+    token: str
+    stale_seconds: float
+    reconnect_max_seconds: float
+
+
+def load_publicnode_yellowstone_config(env=None) -> PublicNodeYellowstoneConfig:
+    env = os.environ if env is None else env
+    raw_enabled = str(env.get("COLLECTOR_PUBLICNODE_GRPC_ENABLED", "false")).strip().lower()
+    if raw_enabled not in {"true", "false", "1", "0"}:
+        raise RuntimeError("collector_publicnode_grpc_enabled_invalid")
+    enabled = raw_enabled in {"true", "1"}
+    endpoint = str(env.get("COLLECTOR_PUBLICNODE_GRPC_ENDPOINT", DEFAULT_ENDPOINT)).strip()
+    token = str(env.get("COLLECTOR_PUBLICNODE_GRPC_TOKEN", "")).strip()
+    parsed = urlparse("//" + endpoint)
+    try:
+        valid_endpoint = bool(parsed.hostname) and parsed.port == 443 and not parsed.path
+    except ValueError:
+        valid_endpoint = False
+    if not valid_endpoint or "://" in endpoint:
+        raise RuntimeError("collector_publicnode_grpc_endpoint_invalid")
+    try:
+        stale_seconds = float(env.get("COLLECTOR_PUBLICNODE_GRPC_STALE_SECONDS", "45"))
+        reconnect_max = float(env.get("COLLECTOR_PUBLICNODE_GRPC_RECONNECT_MAX_SECONDS", "30"))
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("collector_publicnode_grpc_timing_invalid") from exc
+    if not 15 <= stale_seconds <= 300 or not 1 <= reconnect_max <= 120:
+        raise RuntimeError("collector_publicnode_grpc_timing_out_of_range")
+    if enabled and not token:
+        raise RuntimeError("collector_publicnode_grpc_token_required")
+    return PublicNodeYellowstoneConfig(
+        enabled=enabled,
+        endpoint=endpoint,
+        token=token,
+        stale_seconds=stale_seconds,
+        reconnect_max_seconds=reconnect_max,
+    )
+
+
+def _has_field(message, name: str) -> bool:
+    try:
+        return message.HasField(name)
+    except (AttributeError, ValueError):
+        return False
+
+
+def _pubkey(raw: bytes, field: str) -> str:
+    if not isinstance(raw, bytes) or len(raw) != 32:
+        raise ValueError(f"yellowstone_invalid_pubkey:{field}")
+    return b58encode(raw)
+
+
+def _compiled_instruction(instruction, *, inner: bool = False) -> dict:
+    result = {
+        "programIdIndex": int(instruction.program_id_index),
+        "accounts": list(instruction.accounts),
+        "data": b58encode(bytes(instruction.data)),
+    }
+    if inner and _has_field(instruction, "stack_height"):
+        result["stackHeight"] = int(instruction.stack_height)
+    return result
+
+
+def _token_balance(balance) -> dict:
+    if not _has_field(balance, "ui_token_amount"):
+        raise ValueError("yellowstone_token_balance_amount_missing")
+    amount = str(balance.ui_token_amount.amount)
+    if not amount.isdigit():
+        raise ValueError("yellowstone_token_balance_amount_invalid")
+    return {
+        "accountIndex": int(balance.account_index),
+        "mint": str(balance.mint),
+        "owner": str(balance.owner),
+        "programId": str(balance.program_id),
+        "uiTokenAmount": {
+            "amount": amount,
+            "decimals": int(balance.ui_token_amount.decimals),
+        },
+    }
+
+
+def transaction_to_rpc_json(info, slot: int) -> dict:
+    """Convert a confirmed Yellowstone transaction to the collector's RPC JSON shape.
+
+    The converter preserves every field used by decoder.py and balance_deltas.py.
+    It rejects incomplete transaction/meta payloads instead of manufacturing data.
+    """
+    if isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0:
+        raise ValueError("yellowstone_transaction_slot_invalid")
+    if not _has_field(info, "transaction") or not _has_field(info.transaction, "message"):
+        raise ValueError("yellowstone_transaction_message_missing")
+    if not _has_field(info, "meta"):
+        raise ValueError("yellowstone_transaction_meta_missing")
+
+    tx = info.transaction
+    message = tx.message
+    if not _has_field(message, "header"):
+        raise ValueError("yellowstone_transaction_header_missing")
+
+    signatures = [b58encode(bytes(item)) for item in tx.signatures]
+    raw_signature = bytes(info.signature) if info.signature else (
+        bytes(tx.signatures[0]) if tx.signatures else b""
+    )
+    if len(raw_signature) != 64 or not signatures:
+        raise ValueError("yellowstone_transaction_signature_invalid")
+    signature = b58encode(raw_signature)
+    if signatures[0] != signature:
+        raise ValueError("yellowstone_transaction_signature_mismatch")
+
+    account_keys = [_pubkey(bytes(item), "message.account_keys") for item in message.account_keys]
+    loaded_writable = [
+        _pubkey(bytes(item), "meta.loaded_writable_addresses")
+        for item in info.meta.loaded_writable_addresses
+    ]
+    loaded_readonly = [
+        _pubkey(bytes(item), "meta.loaded_readonly_addresses")
+        for item in info.meta.loaded_readonly_addresses
+    ]
+
+    rpc_message = {
+        "header": {
+            "numRequiredSignatures": int(message.header.num_required_signatures),
+            "numReadonlySignedAccounts": int(message.header.num_readonly_signed_accounts),
+            "numReadonlyUnsignedAccounts": int(message.header.num_readonly_unsigned_accounts),
+        },
+        "accountKeys": account_keys,
+        "recentBlockhash": _pubkey(bytes(message.recent_blockhash), "message.recent_blockhash"),
+        "instructions": [_compiled_instruction(item) for item in message.instructions],
+    }
+    if message.address_table_lookups:
+        rpc_message["addressTableLookups"] = [
+            {
+                "accountKey": _pubkey(bytes(item.account_key), "message.address_table_lookups.account_key"),
+                "writableIndexes": list(item.writable_indexes),
+                "readonlyIndexes": list(item.readonly_indexes),
+            }
+            for item in message.address_table_lookups
+        ]
+
+    meta = info.meta
+    if _has_field(meta, "err"):
+        err = {"yellowstone_error_base64": base64.b64encode(bytes(meta.err.err)).decode("ascii")}
+    else:
+        err = None
+    inner_instructions = []
+    if not meta.inner_instructions_none:
+        for group in meta.inner_instructions:
+            inner_instructions.append({
+                "index": int(group.index),
+                "instructions": [
+                    _compiled_instruction(item, inner=True) for item in group.instructions
+                ],
+            })
+    rpc_meta = {
+        "err": err,
+        "fee": int(meta.fee),
+        "preBalances": [int(item) for item in meta.pre_balances],
+        "postBalances": [int(item) for item in meta.post_balances],
+        "innerInstructions": inner_instructions,
+        "logMessages": None if meta.log_messages_none else list(meta.log_messages),
+        "preTokenBalances": [_token_balance(item) for item in meta.pre_token_balances],
+        "postTokenBalances": [_token_balance(item) for item in meta.post_token_balances],
+        "loadedAddresses": {
+            "writable": loaded_writable,
+            "readonly": loaded_readonly,
+        },
+    }
+    if _has_field(meta, "compute_units_consumed"):
+        rpc_meta["computeUnitsConsumed"] = int(meta.compute_units_consumed)
+    if _has_field(meta, "cost_units"):
+        rpc_meta["costUnits"] = int(meta.cost_units)
+
+    return {
+        "slot": slot,
+        "signature": signature,
+        "transaction": {
+            "signatures": signatures,
+            "message": rpc_message,
+        },
+        "meta": rpc_meta,
+    }
+
+
+def notification_from_yellowstone(transaction: dict) -> dict:
+    """Build the logsNotification envelope expected by durable raw-first intake."""
+    meta = transaction.get("meta") or {}
+    return {
+        "jsonrpc": "2.0",
+        "method": "logsNotification",
+        "params": {
+            "result": {
+                "context": {"slot": int(transaction["slot"])},
+                "value": {
+                    "signature": transaction["signature"],
+                    "err": meta.get("err"),
+                    "logs": meta.get("logMessages"),
+                },
+            },
+        },
+        "_transport": "publicnode_yellowstone_grpc",
+    }
+
+
+def matching_program_ids(transaction: dict, program_ids: list[str]) -> list[str]:
+    """Return watched programs present in static or ALT-loaded transaction keys."""
+    message = (transaction.get("transaction") or {}).get("message") or {}
+    keys = set(message.get("accountKeys") or [])
+    loaded = (transaction.get("meta") or {}).get("loadedAddresses") or {}
+    keys.update(loaded.get("writable") or [])
+    keys.update(loaded.get("readonly") or [])
+    return [program_id for program_id in program_ids if program_id in keys]
+
+
+def build_subscribe_request(program_ids: list[str]):
+    if not program_ids or any(not isinstance(item, str) or not item for item in program_ids):
+        raise ValueError("yellowstone_program_ids_required")
+    request = geyser_pb2.SubscribeRequest(
+        commitment=geyser_pb2.CONFIRMED,
+    )
+    transaction_filter = request.transactions["pump-programs"]
+    transaction_filter.vote = False
+    transaction_filter.failed = False
+    transaction_filter.account_include.extend(sorted(set(program_ids)))
+    request.slots["confirmed"].filter_by_commitment = True
+    return request
+
+
+async def publicnode_yellowstone_updates(config: PublicNodeYellowstoneConfig, program_ids: list[str]):
+    """Yield one stream's updates; caller owns reconnect/backoff and health persistence."""
+    if not config.enabled:
+        raise RuntimeError("collector_publicnode_grpc_disabled")
+    channel = grpc.aio.secure_channel(
+        config.endpoint,
+        grpc.ssl_channel_credentials(),
+        options=[
+            ("grpc.max_receive_message_length", GRPC_MAX_RECEIVE_BYTES),
+            ("grpc.keepalive_time_ms", 10_000),
+            ("grpc.keepalive_timeout_ms", 5_000),
+            ("grpc.keepalive_permit_without_calls", 1),
+        ],
+    )
+    requests: asyncio.Queue = asyncio.Queue()
+
+    async def request_stream():
+        yield build_subscribe_request(program_ids)
+        while True:
+            request = await requests.get()
+            if request is None:
+                return
+            yield request
+
+    call = None
+    try:
+        stub = geyser_pb2_grpc.GeyserStub(channel)
+        call = stub.Subscribe(request_stream(), metadata=(("x-token", config.token),))
+        while True:
+            update = await asyncio.wait_for(call.read(), timeout=config.stale_seconds)
+            if update is grpc.aio.EOF:
+                raise ConnectionError("publicnode_yellowstone_stream_eof")
+            if update.WhichOneof("update_oneof") == "ping":
+                requests.put_nowait(geyser_pb2.SubscribeRequest(
+                    ping=geyser_pb2.SubscribeRequestPing(id=1),
+                ))
+            yield update
+    finally:
+        if call is not None:
+            call.cancel()
+        await channel.close()
