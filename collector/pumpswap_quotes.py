@@ -122,6 +122,8 @@ class PumpSwapRoundTripQuote:
     priority_fee_error: str | None
     jito_tip_policy: str
     execution_ready: bool
+    cash_requirements_complete: bool
+    all_in_cash_pnl_raw: int | None
 
 
 def _digest(owner: str, data: bytes) -> str:
@@ -553,10 +555,18 @@ def quote_pumpswap_round_trip(
            for v in rent_values):
         raise PumpSwapQuoteError("pumpswap_rent_deposit_invalid")
     all_in_pnl = pnl - sum(execution_costs) if costs_complete else None
-    rent_deposit = sum(v for v in rent_values if v is not None) if all(
-        v is not None for v in rent_values) else None
+    rent_complete = all(v is not None for v in rent_values)
+    rent_deposit = sum(rent_values) if rent_complete else None
+    cash_complete = costs_complete and rent_complete
     cash_required = (sum(execution_costs) + rent_deposit
-                     if costs_complete and rent_deposit is not None else None)
+                     if cash_complete else None)
+    # This is a conservative cash-reserve view: refundable rent is treated as
+    # unavailable cash until an actual close/refund is reconciled. It is not
+    # the economic PnL and must never be reported as realized rent loss.
+    all_in_cash_pnl = (
+        pnl - sum(execution_costs) - rent_deposit
+        if cash_complete else None
+    )
     return PumpSwapRoundTripQuote(
         quote_input_raw, buy_base_gross, buy_transfer, base_received,
         sell_transfer, pool_base_in, sell_quote_gross,
@@ -569,6 +579,7 @@ def quote_pumpswap_round_trip(
         costs_complete, all_in_pnl, rent_deposit, rent_deposit, None, cash_required,
         None, PUMPSWAP_PRIORITY_FEE_CU_LIMIT, 0, None, None,
         PUMPSWAP_JITO_TIP_POLICY, False,
+        cash_complete, all_in_cash_pnl,
     )
 
 
