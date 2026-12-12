@@ -909,9 +909,7 @@ def _rent_cashflow_evidence(
         account_index, destination_index, authority_index = indexes[:3]
         token = pre_tokens.get(account_index)
         if token is None:
-            if account_index in created_token_indexes:
-                return None
-            continue
+            return None
         if row["account_addresses"][1] != expected_wallet:
             return None
         if account_index in post_tokens:
