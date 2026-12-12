@@ -100,6 +100,7 @@ class DeploymentEntrypointTests(unittest.TestCase):
             dockerfile,
         )
         self.assertIn('command: ["python", "-m", "collector.worker"]', compose)
+        self.assertIn("COLLECTOR_DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS", compose)
         self.assertIn('command: ["python", "-m", "collector.api"]', compose)
         self.assertIn("start_period: 75m", compose)
         script = (root / "deployment" / "apply_vps_update.sh").read_text(encoding="utf-8")
