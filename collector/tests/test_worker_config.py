@@ -888,8 +888,8 @@ class DecodeQueueFreshnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(1, worker._DECODE_QUEUE_ACTIVE_IDS)
         self.assertNotIn("old-signature", worker._DECODE_QUEUE_ACTIVE_SIGNATURES)
         self.assertIn(2, worker._DECODE_QUEUE_ACTIVE_IDS)
-        self.assertEqual(queue._unfinished_tasks, 1)
         queue.task_done()
+        await asyncio.wait_for(queue.join(), timeout=0.1)
 
     async def test_full_queue_keeps_recent_head_and_defers_new_notification(self):
         from datetime import datetime, timedelta, timezone
