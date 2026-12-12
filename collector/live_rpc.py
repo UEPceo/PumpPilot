@@ -736,9 +736,10 @@ def reconcile_finalized_attempt(
 ) -> dict[str, Any]:
     """Reconcile a landed attempt, including failed swaps that still pay meta.fee.
 
-    This records the exact network fee but deliberately leaves priority-fee
-    attribution, Jito transfer and rent accounting incomplete until those
-    transaction-bound components are independently derived.
+    This records exact meta.fee and derives priority-fee attribution from the
+    finalized compute-budget message when the instruction evidence is complete.
+    Jito transfer and rent accounting remain incomplete pending their own
+    transaction-bound evidence producers.
     """
     meta = transaction.get("meta") if isinstance(transaction, dict) else None
     tx = transaction.get("transaction") if isinstance(transaction, dict) else None
