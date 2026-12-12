@@ -1,10 +1,10 @@
 """Clear one PAPER integrity pause. This does not arm live trading or signing.
 
-An unpause is refused unless the two-provider quorum is healthy at preflight
-time (both feeds connected, not integrity-blocked, heartbeat fresh): clearing
-an integrity pause while the providers that caused it are still blocked
-would re-arm entries on unreconciled state. The payload reports the live
-controls actually stored for the account; nothing here hardcodes them.
+An unpause is refused unless the configured two-provider quorum is healthy at
+preflight time (both feeds connected, not integrity-blocked, heartbeat fresh).
+Historical or retired enabled feed rows are not members of the configured pair
+and must not prevent recovery. The payload reports the live controls actually
+stored for the account; nothing here hardcodes them.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 
 import asyncpg
 
-from .provider_pair import TIEBREAKER_ENDPOINT_LABEL, provider_pair_healthy
+from .provider_pair import configured_provider_ids, provider_pair_healthy
 
 
 def decide_unpause(
@@ -35,7 +35,7 @@ def decide_unpause(
         raise ValueError("paper_account_mode_required")
     if live_mode != "disabled":
         raise ValueError("live_control_must_be_disabled")
-    if not isinstance(reason, str) or any(ch in reason for ch in "\n\r") or not 8 <= len(reason) <= 160:
+    if not isinstance(reason, str) or any(ch in reason for ch in "\\n\\r") or not 8 <= len(reason) <= 160:
         raise ValueError("unpause_reason_required")
     cause = None if entry_freeze_cause in {None, ""} else entry_freeze_cause
     if cause == "risk_limit":
@@ -59,28 +59,26 @@ def parse_args() -> argparse.Namespace:
 
 
 async def _provider_quorum_healthy(conn: asyncpg.Connection) -> bool:
-    """Preflight: the exact two enabled provider feeds must be healthy.
+    """Preflight only the exact configured A/B pair, ignoring historical feeds.
 
-    This is a point-in-time preflight, not a lock: feeds can degrade after
-    the check, but an unpause must never start from already-blocked
-    providers. The collector_feeds rows are the source of truth, so the
-    tool needs no provider env vars to verify them.
-
-    Rows carrying the tiebreaker endpoint label are excluded: the optional
-    tiebreaker provider (Alchemy) also has an enabled collector_feeds row,
-    and counting it would make this preflight fail whenever C is
-    registered, even with a healthy pair.
+    This is a point-in-time preflight, not a lock: feeds can degrade after the
+    check, but an unpause must never start from already-blocked configured
+    providers. The DB query is constrained by the IDs supplied to both the
+    collector and API at startup; unrelated enabled rows cannot become quorum
+    members or veto recovery.
     """
+    provider_ids = configured_provider_ids()
+    if len(provider_ids) != 2:
+        return False
     feeds = await conn.fetch(
         """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
            FROM collector_feeds
-           WHERE enabled=TRUE AND endpoint_label IS DISTINCT FROM $1
+           WHERE enabled=TRUE AND provider_id=ANY($1::text[])
            ORDER BY provider_id""",
-        TIEBREAKER_ENDPOINT_LABEL,
+        list(provider_ids),
     )
     if len(feeds) != 2:
         return False
-    provider_ids = [row["provider_id"] for row in feeds]
     return provider_pair_healthy(
         [dict(row) for row in feeds], provider_ids,
         now=datetime.now(timezone.utc), max_age_seconds=30,
