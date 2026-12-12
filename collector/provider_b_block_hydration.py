@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import time
 from collections import OrderedDict
 from typing import Any
 
@@ -108,14 +107,14 @@ def _cache_bytes() -> int:
 async def _fetch_block(
     session, provider, slot: int, *,
     wait_for_slot, record_rate_limit, attempts: int, timeout_seconds: float,
-    max_response_bytes: int,
+    max_response_bytes: int, commitment: str,
 ) -> tuple[dict[str, Any] | None, int]:
     request = {
         "jsonrpc": "2.0",
         "id": 1,
         "method": "getBlock",
         "params": [slot, {
-            "commitment": "confirmed",
+            "commitment": commitment,
             "encoding": "json",
             "transactionDetails": "full",
             "rewards": False,
@@ -183,6 +182,7 @@ async def fetch_block_transaction(
     wait_for_slot, record_rate_limit, attempts: int = 2,
     timeout_seconds: float = 8.0,
     max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+    commitment: str = "confirmed",
 ) -> dict[str, Any] | None:
     """Fetch/cache one slot and return the exact complete signature transaction."""
     if not isinstance(slot, int) or isinstance(slot, bool) or slot <= 0:
@@ -203,7 +203,7 @@ async def fetch_block_transaction(
                 block, size = await _fetch_block(
                     session, provider, slot, wait_for_slot=wait_for_slot,
                     record_rate_limit=record_rate_limit, attempts=attempts,
-                    timeout_seconds=timeout_seconds, max_response_bytes=max_response_bytes,
+                    timeout_seconds=timeout_seconds, max_response_bytes=max_response_bytes, commitment=commitment,
                 )
                 if block is not None and 0 < size <= CACHE_MAX_BYTES:
                     async with _BLOCK_LOCK:
