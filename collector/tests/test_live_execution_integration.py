@@ -202,12 +202,40 @@ class LiveExecutionIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     "rent_refund_lamports": 0, "all_in_cost_complete": True,
                 }),
             )
+            # A signed-but-never-broadcast failure is not a landed attempt
+            # and must not be charged as a transaction fee.
+            prebroadcast = _request(self.account_id, self.wallet)
+            await reserve_execution(conn, prebroadcast)
+            await conn.execute(
+                """UPDATE live_executions SET status='failed', signature=$2,
+                     failure_code='live_explicit_confirmation_required'
+                   WHERE execution_id=$1""",
+                prebroadcast["execution_id"], "prebroadcast-signature",
+            )
             day_start = datetime.now(timezone.utc).replace(
                 hour=0, minute=0, second=0, microsecond=0)
             pnl = await live_daily_realized_pnl_lamports(
                 conn, str(self.account_id), day_start=day_start)
             # Gross -100000 less 13000 total fees, including the failed attempt.
             self.assertEqual(pnl, -113000)
+
+    async def test_daily_pnl_fails_closed_for_unresolved_signed_attempt(self):
+        attempt = _request(self.account_id, self.wallet)
+        async with self.pool.acquire() as conn:
+            await reserve_execution(conn, attempt)
+            await conn.execute(
+                """UPDATE live_executions SET status='unknown', signature=$2
+                   WHERE execution_id=$1""",
+                attempt["execution_id"], "unresolved-signature",
+            )
+            day_start = datetime.now(timezone.utc).replace(
+                hour=0, minute=0, second=0, microsecond=0)
+            with self.assertRaisesRegex(
+                LiveExecutionJournalConflict, "live_attempt_outcome_unresolved"
+            ):
+                await live_daily_realized_pnl_lamports(
+                    conn, str(self.account_id), day_start=day_start,
+                )
 
     async def test_daily_pnl_fails_closed_when_attempt_costs_are_incomplete(self):
         buy = _request(self.account_id, self.wallet)
