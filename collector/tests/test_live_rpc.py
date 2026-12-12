@@ -54,7 +54,8 @@ def _b58(raw):
     while number:
         number, remainder = divmod(number, 58)
         encoded = alphabet[remainder] + encoded
-    return encoded or "1"
+    leading = len(raw) - len(raw.lstrip(b"\\x00"))
+    return ("1" * leading) + encoded
 
 
 class LiveRpcPairTests(unittest.TestCase):
