@@ -7,7 +7,6 @@ probabilities and a positive incremental expected value.
 """
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
@@ -163,7 +162,6 @@ def plan_jito_tip(
     p1 = _decimal(p_landed_with_tip, "p_landed_with_tip")
     if p0 > 1 or p1 > 1:
         raise JitoTipPolicyError("landing_probability_out_of_range")
-    requested = snapshot.percentile_lamports[requested_percentile]
     economic_cap = 0
     if net_edge_lamports > 0 and p1 > p0 and p1 > 0:
         economic_cap = int(
