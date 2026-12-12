@@ -65,7 +65,7 @@ class YellowstoneDurableHydrationTests(unittest.IsolatedAsyncioTestCase):
         result = await load_prehydrated_provider_transactions(
             pool, "signature", 100, self.providers,
         )
-        self.assertEqual(result, {"publicnode": {"slot": 100, "source": "grpc"}})
+        self.assertEqual(result, {"publicnode": {"slot": 100, "source": "grpc", "transaction": {"signatures": ["signature"]}, "meta": {}}})
         self.assertIn("provider_id=ANY", pool.connection.query[0])
 
     async def test_conflicting_durable_payloads_for_one_provider_fail_closed(self):
