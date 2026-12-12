@@ -151,6 +151,24 @@ class YellowstoneTransactionConversionTests(unittest.TestCase):
             base64.b64encode(b"\x01\x02").decode("ascii"),
         )
 
+    def test_rejects_missing_inner_instruction_metadata(self):
+        info, *_ = self.make_info()
+        info.meta.inner_instructions_none = True
+        with self.assertRaisesRegex(ValueError, "inner_instructions_missing"):
+            transaction_to_rpc_json(info, 12345)
+
+    def test_rejects_incomplete_balance_vectors(self):
+        info, *_ = self.make_info()
+        del info.meta.pre_balances[-1]
+        with self.assertRaisesRegex(ValueError, "balance_vector_length_mismatch"):
+            transaction_to_rpc_json(info, 12345)
+
+    def test_rejects_loaded_address_count_mismatch(self):
+        info, *_ = self.make_info()
+        del info.meta.loaded_writable_addresses[-1]
+        with self.assertRaisesRegex(ValueError, "loaded_address_count_mismatch"):
+            transaction_to_rpc_json(info, 12345)
+
     def test_rejects_mismatched_signature(self):
         info, *_ = self.make_info()
         info.signature = bytes([13]) * 64
