@@ -2,7 +2,7 @@
 # One-command, read-only PumpPilot VPS diagnostic.
 # Run from the repository root. Never prints environment values or changes services/DB.
 set -uo pipefail
-COMPOSE=(docker compose -f deployment/docker-compose.yml)
+COMPOSE=(docker compose); if [[ -f deployment/.env ]]; then COMPOSE+=(--env-file deployment/.env); fi; COMPOSE+=(-f deployment/docker-compose.yml)
 section() { printf '\n========== %s ==========\n' "$1"; }
 if ! command -v docker >/dev/null 2>&1; then echo "ERROR: docker CLI not found"; exit 2; fi
 if ! docker compose version >/dev/null 2>&1; then echo "ERROR: Docker Compose v2 is required"; exit 2; fi
@@ -47,8 +47,8 @@ QUERIES = {
  "curve_quotes": "SELECT count(*) rows, max(observed_at) latest, count(*) FILTER (WHERE execution_ready) execution_ready FROM pumpfun_curve_quotes",
  "pumpswap_quotes": "SELECT count(*) rows, max(observed_at) latest FROM pumpfun_pumpswap_quotes",
  "jupiter_quotes": "SELECT count(*) rows, max(observed_at) latest, count(*) FILTER (WHERE execution_ready) execution_ready FROM collector_jupiter_route_quotes",
- "provider_health": "SELECT f.provider_id,f.connected,f.last_heartbeat_at,f.last_slot,f.last_error,f.integrity_blocked,c.last_notification_at,c.latest_seen_slot,c.last_observed_slot,c.last_reconciled_slot FROM collector_feeds f LEFT JOIN collector_provider_checkpoints c USING(provider_id) ORDER BY f.provider_id",
- "provider_integrity_alerts": "SELECT provider_id,alert_type,observed_slot,expected_min_slot,created_at,resolved_at,evidence_reference FROM collector_integrity_alerts WHERE resolved_at IS NULL ORDER BY created_at DESC LIMIT 20",
+ "provider_health": "SELECT f.provider_id,f.connected,f.last_heartbeat_at,f.last_slot,(f.last_error IS NOT NULL) AS has_last_error,f.integrity_blocked,c.last_notification_at,c.latest_seen_slot,c.last_observed_slot,c.last_reconciled_slot FROM collector_feeds f LEFT JOIN collector_provider_checkpoints c USING(provider_id) ORDER BY f.provider_id",
+ "provider_integrity_alerts": "SELECT provider_id,alert_type,observed_slot,expected_min_slot,created_at,resolved_at,(evidence_reference IS NOT NULL) AS has_evidence_reference FROM collector_integrity_alerts WHERE resolved_at IS NULL ORDER BY created_at DESC LIMIT 20",
  "raw_table_estimate": "SELECT c.reltuples::bigint estimated_rows, pg_size_pretty(pg_total_relation_size(c.oid)) total_size FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() AND c.relname='collector_raw_notifications'",
  "raw_ingestion_recent": "SELECT count(*) FILTER (WHERE received_at > now()-interval '10 minutes') received_10m, count(*) FILTER (WHERE received_at > now()-interval '10 minutes' AND decode_status IN ('pending','transaction_unavailable','decode_error')) pending_or_retry_10m, count(*) FILTER (WHERE received_at > now()-interval '10 minutes' AND decode_status='decoded') decoded_10m, max(received_at) latest_received FROM collector_raw_notifications WHERE received_at > now()-interval '10 minutes'",
  "raw_retry_backlog": "SELECT decode_status,retry_exhausted,CASE WHEN decode_attempts=0 THEN '0' WHEN decode_attempts BETWEEN 1 AND 3 THEN '1-3' WHEN decode_attempts BETWEEN 4 AND 9 THEN '4-9' ELSE '10+' END attempt_band,CASE WHEN received_at >= now()-interval '15 minutes' THEN 'within_retry_age' ELSE 'older_than_retry_age' END age_band,count(*) rows,min(received_at) oldest,max(received_at) newest FROM collector_raw_notifications WHERE received_at > now()-interval '24 hours' AND decode_status IN ('pending','transaction_unavailable','decode_error') GROUP BY decode_status,retry_exhausted,attempt_band,age_band ORDER BY decode_status,age_band,retry_exhausted,attempt_band",
