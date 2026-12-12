@@ -1589,6 +1589,7 @@ async def consume_publicnode_yellowstone(
                         notification = notification_from_yellowstone(transaction)
                         signature = transaction["signature"]
                         transaction = None
+                        payload_complete = False
                         matched_programs = program_ids
                         LOG.warning(
                             "yellowstone_program_identity_incomplete provider=%s slot=%s http_fallback=true",
