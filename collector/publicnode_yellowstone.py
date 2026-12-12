@@ -422,6 +422,7 @@ async def publicnode_yellowstone_updates(config: PublicNodeYellowstoneConfig, pr
             yield request
 
     call = None
+    ping_id = 0
     try:
         stub = geyser_pb2_grpc.GeyserStub(channel)
         call = stub.Subscribe(request_stream(), metadata=(("x-token", config.token),))
@@ -430,8 +431,13 @@ async def publicnode_yellowstone_updates(config: PublicNodeYellowstoneConfig, pr
             if update is grpc.aio.EOF:
                 raise ConnectionError("publicnode_yellowstone_stream_eof")
             if update.WhichOneof("update_oneof") == "ping":
+                # SubscribeUpdatePing is intentionally empty in the Yellowstone
+                # protocol. The client answers with its own monotonically
+                # increasing SubscribeRequestPing ID; the server may reply
+                # with a SubscribeUpdatePong carrying that ID.
+                ping_id += 1
                 requests.put_nowait(geyser_pb2.SubscribeRequest(
-                    ping=geyser_pb2.SubscribeRequestPing(id=int(update.ping.id)),
+                    ping=geyser_pb2.SubscribeRequestPing(id=ping_id),
                 ))
             yield update
     finally:
