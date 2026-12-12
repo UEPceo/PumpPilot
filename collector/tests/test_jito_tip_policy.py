@@ -69,8 +69,10 @@ class JitoTipFloorTests(unittest.TestCase):
             net_edge_lamports=100_000, p_landed_without_tip="0.5",
             p_landed_with_tip="0.6", max_tip_lamports=10_000,
         )
-        self.assertEqual(plan.status, "disabled")
-        self.assertEqual(plan.reason, "market_tip_floor_exceeds_net_edge_cap")
+        self.assertEqual(plan.status, "quote_only")
+        self.assertEqual(plan.selected_percentile, "p25")
+        self.assertEqual(plan.tip_lamports, 10_000)
+        self.assertGreater(plan.expected_incremental_value_lamports, 0)
 
     def test_disables_tip_without_empirical_landing_uplift_or_positive_edge(self):
         snap = parse_jito_tip_floor_payload(payload(), now=NOW)
