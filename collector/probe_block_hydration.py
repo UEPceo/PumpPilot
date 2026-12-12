@@ -67,7 +67,7 @@ def summarize_block_result(
         if not isinstance(message, dict):
             continue
         keys = {
-            key for key in (_account_key(item) for item in message.get("accountKeys", []))
+            key for key in (_account_key(item) for item in (message.get("accountKeys") or []))
             if key is not None
         }
         loaded = meta.get("loadedAddresses") if isinstance(meta, dict) else None
@@ -80,8 +80,13 @@ def summarize_block_result(
             matching_count += 1
         if signature == candidate_signature:
             candidate_found = True
+            required_fields = list(META_FIELDS_REQUIRED)
+            if message.get("addressTableLookups") and (
+                not isinstance(meta, dict) or "loadedAddresses" not in meta
+            ):
+                required_fields.append("loadedAddresses")
             candidate_missing_fields = [
-                field for field in META_FIELDS_REQUIRED
+                field for field in required_fields
                 if not isinstance(meta, dict) or field not in meta
             ]
     return {
