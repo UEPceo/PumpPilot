@@ -10,6 +10,7 @@ import json
 import logging
 import os
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -32,18 +33,34 @@ COLD_POLL_INTERVAL_SECONDS = max(
     POLL_INTERVAL_SECONDS,
     int(os.getenv("OHLCV_COLD_PAIR_REFRESH_SECONDS", "600")),
 )
-# Public GeckoTerminal limits are documented inconsistently (~10 req/min on the
-# DEX API page, 30 calls/min in CoinGecko support). Stay at the conservative
-# end: 6 s spacing is 10 req/min in steady state. A 429 skips one extra slot
-# (see _is_rate_limited / delay_global_request_slot) instead of assuming the
-# higher figure.
+# Keep the conservative 10 requests/minute steady-state budget. A 429
+# installs a provider-wide cooldown using Retry-After when supplied.
 MIN_REQUEST_INTERVAL_SECONDS = max(
     6.0, float(os.getenv("GECKO_MIN_REQUEST_INTERVAL_SECONDS", "6"))
 )
+DEFAULT_429_BACKOFF_SECONDS = 60.0
+MAX_429_BACKOFF_SECONDS = 900.0
 MAX_RESPONSE_BYTES = 2_000_000
 # Short pause after a failed claim/reservation so a sick pool is not hammered
 # in a hot loop.
 CLAIM_RETRY_DELAY_SECONDS = 5
+
+
+def retry_after_seconds(value: str | None, *, now: datetime | None = None) -> float:
+    """Parse Retry-After seconds or HTTP-date, bounded to a 15-minute cooldown."""
+    if value:
+        try:
+            return min(MAX_429_BACKOFF_SECONDS, max(1.0, float(value.strip())))
+        except (TypeError, ValueError):
+            try:
+                retry_at = parsedate_to_datetime(value)
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=timezone.utc)
+                current = now or datetime.now(timezone.utc)
+                return min(MAX_429_BACKOFF_SECONDS, max(1.0, (retry_at - current).total_seconds()))
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return DEFAULT_429_BACKOFF_SECONDS
 
 
 def _positive_decimal(value: Any) -> Decimal | None:
@@ -113,7 +130,10 @@ async def fetch_ohlcv(session: aiohttp.ClientSession, pair_address: str) -> Any:
         "User-Agent": "PumpPilot-market-data/1.0",
     }
     async with session.get(url, params=params, headers=headers) as response:
-        if response.status == 429 or response.status >= 500:
+        if response.status == 429:
+            cooldown = retry_after_seconds(response.headers.get("Retry-After"))
+            raise RuntimeError(f"gecko_transient_http_429_retry_after_{cooldown:g}")
+        if response.status >= 500:
             raise RuntimeError(f"gecko_transient_http_{response.status}")
         response.raise_for_status()
         chunks = []
@@ -351,17 +371,30 @@ def _is_rate_limited(exc: BaseException) -> bool:
     return isinstance(exc, RuntimeError) and str(exc).startswith("gecko_transient_http_429")
 
 
+def _rate_limit_delay(exc: BaseException) -> float:
+    message = str(exc)
+    marker = "gecko_transient_http_429_retry_after_"
+    if message.startswith(marker):
+        try:
+            return min(MAX_429_BACKOFF_SECONDS, max(1.0, float(message[len(marker):])))
+        except ValueError:
+            pass
+    return DEFAULT_429_BACKOFF_SECONDS
+
+
 async def delay_global_request_slot(pool: asyncpg.Pool, delay_seconds: float) -> None:
-    """Skip one shared-budget slot after a 429 so a too-aggressive spacing
-    self-corrects instead of burning the budget on failed requests."""
+    """Persist a shared cooldown; repeated 429s do not add delays cumulatively."""
+    bounded_delay = min(MAX_429_BACKOFF_SECONDS, max(1.0, float(delay_seconds)))
     async with pool.acquire() as conn:
         await conn.execute(
             """UPDATE collector_provider_rate_limits
-               SET next_request_at = GREATEST(next_request_at, now())
-                   + ($1::double precision * interval '1 second'),
+               SET next_request_at = GREATEST(
+                     next_request_at,
+                     now() + ($1::double precision * interval '1 second')
+                   ),
                    updated_at = now()
                WHERE provider = 'geckoterminal'""",
-            float(delay_seconds),
+            bounded_delay,
         )
 
 
@@ -410,7 +443,7 @@ async def run_ohlcv_loop(pool: asyncpg.Pool, session: aiohttp.ClientSession) -> 
             reason = str(exc).replace("\\n", " ")[:140] or type(exc).__name__
             if _is_rate_limited(exc):
                 try:
-                    await delay_global_request_slot(pool, MIN_REQUEST_INTERVAL_SECONDS)
+                    await delay_global_request_slot(pool, _rate_limit_delay(exc))
                 except Exception:
                     LOG.warning("ohlcv rate-limit backoff failed pair=%s", pair)
             await mark_ohlcv_error(pool, mint, pair, f"{type(exc).__name__}:{reason}")
