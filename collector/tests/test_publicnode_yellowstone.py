@@ -1,5 +1,7 @@
+import asyncio
 import base64
 import unittest
+from unittest.mock import patch
 
 from collector.publicnode_yellowstone import (
     build_subscribe_request,
@@ -7,6 +9,7 @@ from collector.publicnode_yellowstone import (
     load_publicnode_yellowstone_config,
     matching_program_ids,
     notification_from_yellowstone,
+    publicnode_yellowstone_updates,
     transaction_to_rpc_json,
     validate_publicnode_provider_binding,
 )
@@ -65,6 +68,70 @@ class PublicNodeYellowstoneConfigTests(unittest.TestCase):
             load_publicnode_yellowstone_config({
                 "COLLECTOR_PUBLICNODE_GRPC_STALE_SECONDS": "2",
             })
+
+
+class YellowstoneStreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stream_subscribes_confirmed_and_echoes_server_ping_id(self):
+        from collector.publicnode_yellowstone import grpc
+
+        config = load_publicnode_yellowstone_config({
+            "COLLECTOR_PUBLICNODE_GRPC_ENABLED": "true",
+            "COLLECTOR_PUBLICNODE_GRPC_TOKEN": "test-token",
+        })
+
+        class FakeChannel:
+            closed = False
+            async def close(self):
+                self.closed = True
+
+        class FakeCall:
+            def __init__(self):
+                self.responses = [
+                    geyser_pb2.SubscribeUpdate(
+                        ping=geyser_pb2.SubscribeUpdatePing(id=77),
+                    ),
+                    geyser_pb2.SubscribeUpdate(
+                        slot=geyser_pb2.SubscribeUpdateSlot(slot=456),
+                    ),
+                    grpc.aio.EOF,
+                ]
+                self.cancelled = False
+            async def read(self):
+                return self.responses.pop(0)
+            def cancel(self):
+                self.cancelled = True
+
+        class FakeStub:
+            def __init__(self, channel):
+                self.call = FakeCall()
+                self.metadata = None
+                self.request_task = None
+                self.initial_request = None
+                self.ping_request = None
+            def Subscribe(self, request_stream, metadata):
+                self.metadata = metadata
+                async def capture_requests():
+                    self.initial_request = await anext(request_stream)
+                    self.ping_request = await anext(request_stream)
+                self.request_task = asyncio.create_task(capture_requests())
+                return self.call
+
+        channel = FakeChannel()
+        stub = FakeStub(channel)
+        with patch("collector.publicnode_yellowstone.grpc.aio.secure_channel", return_value=channel), \
+             patch("collector.publicnode_yellowstone.geyser_pb2_grpc.GeyserStub", return_value=stub):
+            updates = []
+            with self.assertRaisesRegex(ConnectionError, "stream_eof"):
+                async for update in publicnode_yellowstone_updates(config, [PROGRAM]):
+                    updates.append(update)
+
+        await stub.request_task
+        self.assertEqual([item.WhichOneof("update_oneof") for item in updates], ["ping", "slot"])
+        self.assertEqual(stub.initial_request.commitment, geyser_pb2.CONFIRMED)
+        self.assertEqual(stub.ping_request.ping.id, 77)
+        self.assertIn(("x-token", "test-token"), stub.metadata)
+        self.assertTrue(stub.call.cancelled)
+        self.assertTrue(channel.closed)
 
 
 class YellowstoneTransactionConversionTests(unittest.TestCase):
