@@ -703,6 +703,10 @@ def _priority_fee_from_message(message: dict[str, Any], meta: dict[str, Any]) ->
                 raise LiveExecutionError("live_compute_budget_instruction_data_invalid")
         else:
             raise LiveExecutionError("live_compute_budget_instruction_data_invalid")
+    if requested_limit is not None and (
+        isinstance(requested_limit, bool) or not 1 <= requested_limit <= _MAX_COMPUTE_UNITS
+    ):
+        raise LiveExecutionError("live_compute_unit_limit_invalid")
     if requested_limit is None:
         requested_limit = min(
             _MAX_COMPUTE_UNITS,
