@@ -29,6 +29,7 @@ from .publicnode_yellowstone import (
     notification_from_yellowstone,
     publicnode_yellowstone_updates,
     transaction_to_rpc_json,
+    validate_publicnode_provider_binding,
 )
 from .balance_deltas import QUOTE_MINTS, extract_event_balance_deltas
 from .onchain_flows import classify_capital_flow_event
@@ -2107,8 +2108,11 @@ async def main() -> None:
     providers = load_providers()
     registry = load_registry()
     yellowstone_config = load_publicnode_yellowstone_config()
-    if yellowstone_config.enabled and providers[0].provider_id != "publicnode":
-        raise RuntimeError("PublicNode Yellowstone can only replace provider A when provider A is publicnode")
+    if yellowstone_config.enabled:
+        validate_publicnode_provider_binding(
+            providers[0].provider_id, providers[0].ws_url,
+            providers[0].http_url, yellowstone_config.endpoint,
+        )
     if MAX_HTTP_CONCURRENCY < 1 or MAX_PENDING_DECODE < 1:
         raise RuntimeError("collector concurrency and queue limits must be positive")
     validate_startup_config()
