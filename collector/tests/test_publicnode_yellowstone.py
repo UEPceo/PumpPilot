@@ -7,6 +7,7 @@ from collector.publicnode_yellowstone import (
     matching_program_ids,
     notification_from_yellowstone,
     transaction_to_rpc_json,
+    validate_publicnode_provider_binding,
 )
 from collector.decoder import b58encode
 from collector.yellowstone_generated import geyser_pb2
@@ -42,6 +43,21 @@ class PublicNodeYellowstoneConfigTests(unittest.TestCase):
             load_publicnode_yellowstone_config({
                 "COLLECTOR_PUBLICNODE_GRPC_ENDPOINT": "http://example.com:443",
             })
+
+    def test_provider_binding_requires_publicnode_http_ws_and_grpc_hosts(self):
+        validate_publicnode_provider_binding(
+            "publicnode",
+            "wss://solana-rpc.publicnode.com",
+            "https://solana-rpc.publicnode.com",
+            "solana-yellowstone-grpc.publicnode.com:443",
+        )
+        with self.assertRaisesRegex(RuntimeError, "provider_binding_invalid"):
+            validate_publicnode_provider_binding(
+                "publicnode",
+                "wss://solana-rpc.publicnode.com",
+                "https://api.mainnet-beta.solana.com",
+                "solana-yellowstone-grpc.publicnode.com:443",
+            )
 
     def test_rejects_invalid_timing(self):
         with self.assertRaisesRegex(RuntimeError, "timing_out_of_range"):
