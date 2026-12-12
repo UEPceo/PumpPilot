@@ -19,6 +19,7 @@ import base64
 import hashlib
 import json
 import os
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -685,12 +686,24 @@ def reconcile_finalized_attempt(
                for x in pre_lamports + post_lamports)
     ):
         raise LiveExecutionError("live_finalized_attempt_lamport_balances_invalid")
+    if len(pre_lamports) != len(account_keys):
+        raise LiveExecutionError("live_finalized_attempt_balance_account_count_mismatch")
     error = meta.get("err")
     status = "confirmed_success" if error is None else "confirmed_failure"
+    block_time = transaction.get("blockTime")
+    observed_at = (
+        datetime.fromtimestamp(block_time, timezone.utc).isoformat().replace("+00:00", "Z")
+        if isinstance(block_time, int) and not isinstance(block_time, bool) and block_time > 0
+        else None
+    )
     return {
         "attempt_status": status,
+        "status": status,
         "signature": expected_signature,
+        "slot": slot,
         "finalized_slot": slot,
+        "observed_at": observed_at,
+        "meta_fee_lamports": fee,
         "network_fee_lamports": fee,
         "wallet_native_delta_lamports": post_lamports[0] - pre_lamports[0],
         "transaction_error": error,
@@ -727,7 +740,10 @@ def reconcile_dual_finalized_attempts(
     )
     if result_a != result_b:
         raise LiveExecutionError("live_finalized_attempt_provider_disagreement")
-    return {**result_a, "dual_rpc_reconciled": True}
+    return {
+        **result_a, "dual_rpc_reconciled": True,
+        "provider_count": 2, "provider_agreement": True,
+    }
 
 
 def reconcile_finalized_swap(
