@@ -2223,7 +2223,7 @@ async def main() -> None:
         tasks = [asyncio.create_task(factory(), name=name) for name, factory in entries]
         consumer_tasks = [
             task for task, (name, _factory) in zip(tasks, entries)
-            if name.startswith("consume-provider-")
+            if name.startswith("consume-provider-") or name == "consume-publicnode-yellowstone"
         ]
         try:
             if COLLECTOR_RUN_SECONDS > 0:
