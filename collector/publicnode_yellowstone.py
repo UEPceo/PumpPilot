@@ -283,6 +283,50 @@ def notification_from_yellowstone(transaction: dict) -> dict:
     }
 
 
+def fallback_notification_from_yellowstone(info, slot: int) -> dict:
+    """Extract only signature/log evidence when full transaction metadata is incomplete.
+
+    The caller must not persist a transaction payload from this path; the decoder
+    will fetch both independent HTTP views instead.
+    """
+    if isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0:
+        raise ValueError("yellowstone_fallback_slot_invalid")
+    raw_signature = bytes(info.signature) if info.signature else b""
+    if not raw_signature and _has_field(info, "transaction") and info.transaction.signatures:
+        raw_signature = bytes(info.transaction.signatures[0])
+    if len(raw_signature) != 64:
+        raise ValueError("yellowstone_fallback_signature_invalid")
+    if _has_field(info, "transaction") and info.transaction.signatures:
+        if bytes(info.transaction.signatures[0]) != raw_signature:
+            raise ValueError("yellowstone_fallback_signature_mismatch")
+
+    err = None
+    logs = None
+    if _has_field(info, "meta"):
+        if _has_field(info.meta, "err"):
+            err = {
+                "yellowstone_error_base64": base64.b64encode(
+                    bytes(info.meta.err.err)
+                ).decode("ascii")
+            }
+        logs = None if info.meta.log_messages_none else list(info.meta.log_messages)
+    return {
+        "jsonrpc": "2.0",
+        "method": "logsNotification",
+        "params": {
+            "result": {
+                "context": {"slot": slot},
+                "value": {
+                    "signature": b58encode(raw_signature),
+                    "err": err,
+                    "logs": logs,
+                },
+            },
+        },
+        "_transport": "publicnode_yellowstone_grpc_incomplete_fallback",
+    }
+
+
 def matching_program_ids(transaction: dict, program_ids: list[str]) -> list[str]:
     """Return watched programs present in static or ALT-loaded transaction keys."""
     message = (transaction.get("transaction") or {}).get("message") or {}
