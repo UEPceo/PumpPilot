@@ -23,7 +23,7 @@ Every landed attempt must include:
 Base fee is `meta.fee - priority_fee`. Total network cost remains
 `meta.fee`; do not sum base fee + meta.fee. All-in attempt cash cost is:
 
-`meta.fee + observed_jito_tip + rent_deposit - actual_rent_refund`.
+`meta.fee + observed_jito_tip + rent_deposit - actual_rent_refund` (cash outflow).
 
 Rent still locked is reported separately. Until rent is actually refunded, it
 remains a cash requirement and is conservatively included in the cash-cost
@@ -35,9 +35,13 @@ status or missing provenance fails closed. Duplicate attempt IDs are rejected.
 
 Gross trade PnL passed to `apply_all_in_attempt_costs` must be derived from
 swap-side quote/token deltas and exclude network fees, tips and rent cash
-movements. The helper subtracts every attempt cost associated with that trade,
-including landed failures. Do not feed wallet lamport deltas as gross PnL or
-fees will be double-counted.
+movements. The helper subtracts every attempt cash movement associated with that trade,
+including landed failures. Its result is a conservative cash-adjusted result,
+not yet an economic expectancy metric: rent that remains locked in an open ATA
+is cash unavailable but is still an on-chain asset. The final expectancy
+pipeline must reconcile ATA closure/refund or the remaining rent-exempt account
+balance and report both cash requirement and realized rent loss separately.
+Do not feed wallet lamport deltas as gross PnL or fees will be double-counted.
 
 ## What this does not yet claim
 
