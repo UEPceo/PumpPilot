@@ -1651,7 +1651,7 @@ async def consume_publicnode_yellowstone(
                         delay = config.reconnect_max_seconds
                 except Exception:
                     pass
-            retry_in = random.uniform(delay * 0.8, delay * 1.2)
+            retry_in = min(random.uniform(delay * 0.8, delay * 1.2), config.reconnect_max_seconds)
             LOG.warning(
                 "provider disconnected id=%s transport=yellowstone_grpc endpoint=%s reason=%s retry_in=%.1fs",
                 provider.provider_id, config.endpoint, reason, retry_in,
