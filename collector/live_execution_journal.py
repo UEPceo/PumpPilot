@@ -387,8 +387,14 @@ async def live_daily_realized_pnl_lamports(
         account_id, day_start,
     )
     attempt_cash_costs = await conn.fetchval(
-        """WITH closed_trades AS (
-             SELECT buy.execution_id AS buy_execution_id
+        """WITH closed_trade_executions AS (
+             SELECT buy.execution_id
+             FROM live_executions AS sell
+             JOIN live_executions AS buy ON buy.execution_id=sell.closes_execution_id
+             WHERE sell.account_id=$1 AND sell.leg='sell' AND sell.status='reconciled'
+               AND sell.reconciled_at >= $2
+             UNION
+             SELECT sell.execution_id
              FROM live_executions AS sell
              JOIN live_executions AS buy ON buy.execution_id=sell.closes_execution_id
              WHERE sell.account_id=$1 AND sell.leg='sell' AND sell.status='reconciled'
@@ -405,7 +411,7 @@ async def live_daily_realized_pnl_lamports(
              AND execution.signature IS NOT NULL
              AND (
                execution.created_at >= $2
-               OR execution.execution_id IN (SELECT buy_execution_id FROM closed_trades)
+               OR execution.execution_id IN (SELECT execution_id FROM closed_trade_executions)
              )
              AND (
                execution.status='reconciled'
