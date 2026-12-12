@@ -1306,6 +1306,7 @@ async def fetch_strategy_evidence_rows(
                            WHERE destination_wallet=walk.current_wallet
                              AND provider_agreement_count=2
                              AND evidence_status='direct_transfer'
+                             AND transfer_kind IN ('system_sol','wrapped_sol')
                              AND observed_at >= now()-interval '7 days'
                              AND observed_at <= now()
                            ORDER BY observed_at DESC
