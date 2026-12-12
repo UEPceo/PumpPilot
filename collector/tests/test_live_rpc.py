@@ -625,10 +625,12 @@ class LiveReconciliationTests(unittest.TestCase):
                 "data": _b58(bytes([9])),
             }],
         }
-        with self.assertRaisesRegex(LiveExecutionError, "live_rent_create_account_balance_mismatch"):
-            reconcile_finalized_attempt(
-                tx, expected_signature="signature-1", expected_wallet=WALLET,
-            )
+        result = reconcile_finalized_attempt(
+            tx, expected_signature="signature-1", expected_wallet=WALLET,
+        )
+        self.assertIsNone(result["rent_deposit_lamports"])
+        self.assertFalse(result["rent_evidence_complete"])
+        self.assertFalse(result["all_in_cost_complete"])
 
     def test_finalized_attempt_records_actual_token_account_rent_refund(self):
         token_program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
