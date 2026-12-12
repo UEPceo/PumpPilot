@@ -101,16 +101,20 @@ def _token_balance(balance) -> dict:
     if not _has_field(balance, "ui_token_amount"):
         raise ValueError("yellowstone_token_balance_amount_missing")
     amount = str(balance.ui_token_amount.amount)
+    owner = str(balance.owner)
+    decimals = int(balance.ui_token_amount.decimals)
     if not amount.isdigit():
         raise ValueError("yellowstone_token_balance_amount_invalid")
+    if not owner or not 0 <= decimals <= 18:
+        raise ValueError("yellowstone_token_balance_owner_or_decimals_invalid")
     return {
         "accountIndex": int(balance.account_index),
         "mint": str(balance.mint),
-        "owner": str(balance.owner),
+        "owner": owner,
         "programId": str(balance.program_id),
         "uiTokenAmount": {
             "amount": amount,
-            "decimals": int(balance.ui_token_amount.decimals),
+            "decimals": decimals,
         },
     }
 
@@ -152,6 +156,12 @@ def transaction_to_rpc_json(info, slot: int) -> dict:
         _pubkey(bytes(item), "meta.loaded_readonly_addresses")
         for item in info.meta.loaded_readonly_addresses
     ]
+    expected_writable = sum(len(item.writable_indexes) for item in message.address_table_lookups)
+    expected_readonly = sum(len(item.readonly_indexes) for item in message.address_table_lookups)
+    if len(loaded_writable) != expected_writable or len(loaded_readonly) != expected_readonly:
+        raise ValueError("yellowstone_loaded_address_count_mismatch")
+    if info.meta.inner_instructions_none:
+        raise ValueError("yellowstone_inner_instructions_missing")
 
     rpc_message = {
         "header": {
@@ -174,6 +184,15 @@ def transaction_to_rpc_json(info, slot: int) -> dict:
         ]
 
     meta = info.meta
+    expected_key_count = len(account_keys) + len(loaded_writable) + len(loaded_readonly)
+    if (len(meta.pre_balances) != expected_key_count
+            or len(meta.post_balances) != expected_key_count):
+        raise ValueError("yellowstone_balance_vector_length_mismatch")
+    for instruction in rpc_message["instructions"]:
+        if instruction["programIdIndex"] >= expected_key_count or any(
+            index >= expected_key_count for index in instruction["accounts"]
+        ):
+            raise ValueError("yellowstone_outer_instruction_account_index_invalid")
     if _has_field(meta, "err"):
         err = {"yellowstone_error_base64": base64.b64encode(bytes(meta.err.err)).decode("ascii")}
     else:
@@ -181,11 +200,19 @@ def transaction_to_rpc_json(info, slot: int) -> dict:
     inner_instructions = []
     if not meta.inner_instructions_none:
         for group in meta.inner_instructions:
+            if int(group.index) >= len(rpc_message["instructions"]):
+                raise ValueError("yellowstone_inner_instruction_group_index_invalid")
+            converted_inner = [
+                _compiled_instruction(item, inner=True) for item in group.instructions
+            ]
+            for instruction in converted_inner:
+                if instruction["programIdIndex"] >= expected_key_count or any(
+                    index >= expected_key_count for index in instruction["accounts"]
+                ):
+                    raise ValueError("yellowstone_inner_instruction_account_index_invalid")
             inner_instructions.append({
                 "index": int(group.index),
-                "instructions": [
-                    _compiled_instruction(item, inner=True) for item in group.instructions
-                ],
+                "instructions": converted_inner,
             })
     rpc_meta = {
         "err": err,
