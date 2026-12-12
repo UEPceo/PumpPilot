@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import re
 import signal
 import time
@@ -23,6 +24,14 @@ import asyncpg
 import websockets
 
 from .decoder import DECODER_VERSION, SUPPORTED_RELATIONS, decode_transaction, load_registry
+from .publicnode_yellowstone import (
+    load_publicnode_yellowstone_config,
+    matching_program_ids,
+    notification_from_yellowstone,
+    publicnode_yellowstone_updates,
+    transaction_to_rpc_json,
+    validate_publicnode_provider_binding,
+)
 from .balance_deltas import QUOTE_MINTS, extract_event_balance_deltas
 from .onchain_flows import classify_capital_flow_event
 from .onchain_transfers import decode_direct_transfers
@@ -428,6 +437,30 @@ def classify_notification_before_hydration(
     if any(name in SUPPORTED_RELATIONS for name in watched_instruction_names):
         return None
     return "no_matching_instruction"
+
+
+async def store_raw_yellowstone_notification(
+    pool: asyncpg.Pool, provider_id: str, signature: str, slot: int,
+    program_id: str, payload: dict, transaction: dict,
+) -> int | None:
+    """Persist PublicNode's provider-A gRPC transaction before it enters the decoder queue."""
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """INSERT INTO collector_raw_notifications
+               (provider_id,signature,slot,program_id,raw_payload,raw_transaction,
+                transaction_fetched_at,last_decode_attempt_at)
+               VALUES($1,$2,$3,$4,$5::jsonb,$6::jsonb,now(),now())
+               ON CONFLICT(provider_id,signature,program_id) DO UPDATE SET
+                 raw_transaction=COALESCE(collector_raw_notifications.raw_transaction,
+                                           EXCLUDED.raw_transaction),
+                 transaction_fetched_at=COALESCE(
+                   collector_raw_notifications.transaction_fetched_at,
+                   EXCLUDED.transaction_fetched_at)
+               RETURNING id""",
+            provider_id, signature, slot, program_id,
+            json.dumps(payload), json.dumps(transaction),
+        )
+        return int(row["id"]) if row else None
 
 
 async def mark_raw_notification_classified(
@@ -871,9 +904,59 @@ _SIGNATURE_HYDRATION_CACHE_MAX_ENTRIES = 10_000
 _SIGNATURE_HYDRATION_LOCK = asyncio.Lock()
 
 
+async def load_prehydrated_provider_transactions(
+    pool: asyncpg.Pool, signature: str, slot: int,
+    providers: dict[str, Provider],
+) -> dict[str, dict]:
+    """Reuse durable provider-specific transactions without crossing provider provenance."""
+    if not providers:
+        return {}
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT provider_id,raw_transaction FROM collector_raw_notifications
+               WHERE signature=$1 AND slot=$2 AND provider_id=ANY($3::text[])
+                 AND raw_transaction IS NOT NULL""",
+            signature, slot, list(providers),
+        )
+    transactions: dict[str, dict] = {}
+    conflicts: set[str] = set()
+    for row in rows:
+        provider_id = str(row["provider_id"])
+        payload = row["raw_transaction"]
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except (TypeError, ValueError):
+                continue
+        if (provider_id not in providers or not isinstance(payload, dict)
+                or isinstance(payload.get("slot"), bool)
+                or payload.get("slot") != slot
+                or not isinstance(payload.get("transaction"), dict)
+                or not isinstance(payload.get("meta"), dict)):
+            continue
+        transaction_signatures = (payload.get("transaction") or {}).get("signatures") or []
+        if not transaction_signatures or transaction_signatures[0] != signature:
+            continue
+        if payload.get("signature") is not None and payload.get("signature") != signature:
+            continue
+        previous = transactions.get(provider_id)
+        if previous is not None and json.dumps(previous, sort_keys=True) != json.dumps(payload, sort_keys=True):
+            conflicts.add(provider_id)
+        else:
+            transactions[provider_id] = payload
+    for provider_id in conflicts:
+        transactions.pop(provider_id, None)
+        LOG.warning(
+            "prehydrated_provider_transaction_conflict provider=%s signature=%s fail_closed=true",
+            provider_id, signature[:10],
+        )
+    return transactions
+
+
 async def fetch_transactions_from_providers(
     session: aiohttp.ClientSession, preferred: Provider,
     providers: dict[str, Provider] | None, signature: str,
+    prehydrated: dict[str, dict] | None = None,
 ) -> list[tuple[Provider, dict]]:
     """Hydrate a signature once per burst and short cache window, retaining provenance.
 
@@ -903,8 +986,14 @@ async def fetch_transactions_from_providers(
                 )
 
             async def hydrate():
+                supplied = prehydrated or {}
+
                 async def fetch(item: Provider):
+                    transaction = supplied.get(item.provider_id)
+                    if transaction is not None:
+                        return item, transaction
                     return item, await fetch_transaction(session, item, signature)
+
                 results = await asyncio.gather(*(fetch(item) for item in ordered))
                 hydrated = [(item, transaction) for item, transaction in results
                             if transaction is not None]
@@ -1004,11 +1093,14 @@ async def decode_and_persist(
     LOG.debug("decode attempt started provider=%s signature=%s attempt=%s",
               provider.provider_id, signature[:10], attempt_number)
 
-    # A notification from one websocket is only candidate discovery. Hydrate
-    # the signature independently from both configured HTTP RPC providers so
-    # event-source provenance does not depend on both websocket filters working.
+    # A gRPC transaction is already complete provider-A evidence. Reuse any
+    # durable provider-specific transaction payloads for this signature, then
+    # hydrate only missing provider views. The A/B quorum still requires both.
+    prehydrated = await load_prehydrated_provider_transactions(
+        pool, signature, slot, providers or {},
+    )
     provider_transactions = await fetch_transactions_from_providers(
-        session, provider, providers, signature,
+        session, provider, providers, signature, prehydrated=prehydrated,
     )
     expected_sources = len(providers) if providers else 1
     status = "transaction_unavailable"
@@ -1261,6 +1353,7 @@ def validate_startup_config() -> None:
     validated here; the supervisor still restarts those.
     """
     _validate_provider_rate_limit_config()
+    load_publicnode_yellowstone_config()
     validate_pump_curve_quote_size_config()
     validate_pumpswap_quote_size_config()
     validate_jupiter_quote_size_config()
@@ -1444,6 +1537,95 @@ def enqueue_persisted_notification(
                 provider_id, count,
             )
         return False
+
+
+async def consume_publicnode_yellowstone(
+    pool: asyncpg.Pool, provider: Provider, registry: dict,
+    decode_queue: asyncio.Queue,
+) -> None:
+    """Use PublicNode Yellowstone as provider A's feed; it never becomes a third vote."""
+    config = load_publicnode_yellowstone_config()
+    if not config.enabled or provider.provider_id != "publicnode":
+        raise RuntimeError("publicnode_yellowstone_provider_binding_invalid")
+    program_ids = sorted({entry["program_id"] for entry in registry.values()})
+    delay = 1.0
+    while True:
+        try:
+            first_update = True
+            async for update in publicnode_yellowstone_updates(config, program_ids):
+                if first_update:
+                    await mark_provider_connected(pool, provider.provider_id)
+                    LOG.info(
+                        "connected provider=%s transport=yellowstone_grpc endpoint=%s commitment=confirmed",
+                        provider.provider_id, config.endpoint,
+                    )
+                    first_update = False
+                    delay = 1.0
+                kind = update.WhichOneof("update_oneof")
+                if kind == "slot":
+                    slot = int(update.slot.slot)
+                    if slot > 0:
+                        await update_heartbeat(pool, provider.provider_id, slot)
+                    continue
+                if kind != "transaction":
+                    continue
+
+                slot = int(update.transaction.slot)
+                try:
+                    transaction = transaction_to_rpc_json(update.transaction.transaction, slot)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    LOG.warning(
+                        "yellowstone_transaction_rejected provider=%s slot=%s reason=%s",
+                        provider.provider_id, slot, str(exc),
+                    )
+                    continue
+
+                matched_programs = matching_program_ids(transaction, program_ids)
+                if not matched_programs:
+                    continue
+                notification = notification_from_yellowstone(transaction)
+                signature = transaction["signature"]
+                received_at = datetime.now(timezone.utc)
+                for program_id in matched_programs:
+                    raw_id = await store_raw_yellowstone_notification(
+                        pool, provider.provider_id, signature, slot,
+                        program_id, notification, transaction,
+                    )
+                    if raw_id is None:
+                        continue
+                    prefilter_status = classify_notification_before_hydration(
+                        notification, program_id, registry,
+                    )
+                    if prefilter_status is not None:
+                        await mark_raw_notification_classified(pool, raw_id, prefilter_status)
+                        continue
+                    enqueue_persisted_notification(
+                        decode_queue, (provider, raw_id, signature, slot, received_at),
+                        provider.provider_id,
+                    )
+            raise ConnectionError("publicnode_yellowstone_stream_ended")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            reason = type(exc).__name__
+            code = getattr(exc, "code", None)
+            if callable(code):
+                try:
+                    status = code()
+                    status_name = getattr(status, "name", "error")
+                    reason = f"grpc_{status_name}"
+                    if status_name in {"UNAUTHENTICATED", "PERMISSION_DENIED", "INVALID_ARGUMENT", "UNIMPLEMENTED"}:
+                        delay = config.reconnect_max_seconds
+                except Exception:
+                    pass
+            retry_in = random.uniform(delay * 0.8, delay * 1.2)
+            LOG.warning(
+                "provider disconnected id=%s transport=yellowstone_grpc endpoint=%s reason=%s retry_in=%.1fs",
+                provider.provider_id, config.endpoint, reason, retry_in,
+            )
+            await mark_provider_disconnected(pool, provider.provider_id, reason)
+            await asyncio.sleep(retry_in)
+            delay = min(delay * 2, config.reconnect_max_seconds)
 
 
 async def consume_provider(
@@ -1938,6 +2120,12 @@ async def main() -> None:
     database_url = validated_database_url(os.getenv("DATABASE_URL", ""))
     providers = load_providers()
     registry = load_registry()
+    yellowstone_config = load_publicnode_yellowstone_config()
+    if yellowstone_config.enabled:
+        validate_publicnode_provider_binding(
+            providers[0].provider_id, providers[0].ws_url,
+            providers[0].http_url, yellowstone_config.endpoint,
+        )
     if MAX_HTTP_CONCURRENCY < 1 or MAX_PENDING_DECODE < 1:
         raise RuntimeError("collector concurrency and queue limits must be positive")
     validate_startup_config()
@@ -1966,10 +2154,18 @@ async def main() -> None:
         # is a task failure the supervisor can see and restart, not a
         # failure of main() before supervision starts.
         entries: list[tuple[str, Callable[[], Coroutine[Any, Any, None]]]] = [
+            *(
+                [("consume-publicnode-yellowstone",
+                  lambda: consume_publicnode_yellowstone(
+                      pool, providers[0], registry, decode_queue,
+                  ))]
+                if yellowstone_config.enabled else []
+            ),
             *[
                 (f"consume-provider-{p.provider_id}",
                  lambda p=p: consume_provider(pool, p, registry, session, decode_queue))
                 for p in providers
+                if not (yellowstone_config.enabled and p.provider_id == providers[0].provider_id)
             ],
             *[
                 (f"decode-worker-{i}",
