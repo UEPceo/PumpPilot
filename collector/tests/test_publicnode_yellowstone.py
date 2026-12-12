@@ -71,7 +71,7 @@ class PublicNodeYellowstoneConfigTests(unittest.TestCase):
 
 
 class YellowstoneStreamTests(unittest.IsolatedAsyncioTestCase):
-    async def test_stream_subscribes_confirmed_and_echoes_server_ping_id(self):
+    async def test_stream_subscribes_confirmed_and_answers_server_ping(self):
         from collector.publicnode_yellowstone import grpc
 
         config = load_publicnode_yellowstone_config({
@@ -88,7 +88,7 @@ class YellowstoneStreamTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self):
                 self.responses = [
                     geyser_pb2.SubscribeUpdate(
-                        ping=geyser_pb2.SubscribeUpdatePing(id=77),
+                        ping=geyser_pb2.SubscribeUpdatePing(),
                     ),
                     geyser_pb2.SubscribeUpdate(
                         slot=geyser_pb2.SubscribeUpdateSlot(slot=456),
@@ -128,7 +128,7 @@ class YellowstoneStreamTests(unittest.IsolatedAsyncioTestCase):
         await stub.request_task
         self.assertEqual([item.WhichOneof("update_oneof") for item in updates], ["ping", "slot"])
         self.assertEqual(stub.initial_request.commitment, geyser_pb2.CONFIRMED)
-        self.assertEqual(stub.ping_request.ping.id, 77)
+        self.assertEqual(stub.ping_request.ping.id, 1)
         self.assertIn(("x-token", "test-token"), stub.metadata)
         self.assertTrue(stub.call.cancelled)
         self.assertTrue(channel.closed)
