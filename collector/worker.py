@@ -25,6 +25,7 @@ import websockets
 
 from .decoder import DECODER_VERSION, SUPPORTED_RELATIONS, decode_transaction, load_registry
 from .publicnode_yellowstone import (
+    fallback_notification_from_yellowstone,
     load_publicnode_yellowstone_config,
     matching_program_ids,
     notification_from_yellowstone,
@@ -1571,26 +1572,48 @@ async def consume_publicnode_yellowstone(
                     continue
 
                 slot = int(update.transaction.slot)
+                transaction = None
                 try:
                     transaction = transaction_to_rpc_json(update.transaction.transaction, slot)
+                    matched_programs = matching_program_ids(transaction, program_ids)
+                    if not matched_programs:
+                        continue
+                    notification = notification_from_yellowstone(transaction)
+                    signature = transaction["signature"]
                 except (TypeError, ValueError, OverflowError) as exc:
+                    try:
+                        notification = fallback_notification_from_yellowstone(
+                            update.transaction.transaction, slot,
+                        )
+                    except (TypeError, ValueError, OverflowError) as fallback_exc:
+                        LOG.warning(
+                            "yellowstone_transaction_rejected provider=%s slot=%s reason=%s fallback_reason=%s",
+                            provider.provider_id, slot, str(exc), str(fallback_exc),
+                        )
+                        continue
+                    # The subscription filter already matched one of our program IDs,
+                    # but incomplete metadata may prevent identifying which one locally.
+                    # Persist candidate logs under every watched ID and let the normal
+                    # fail-open classifier plus independent HTTP views resolve it.
+                    matched_programs = program_ids
+                    signature = notification["params"]["result"]["value"]["signature"]
                     LOG.warning(
-                        "yellowstone_transaction_rejected provider=%s slot=%s reason=%s",
+                        "yellowstone_transaction_incomplete provider=%s slot=%s reason=%s http_fallback=true",
                         provider.provider_id, slot, str(exc),
                     )
-                    continue
 
-                matched_programs = matching_program_ids(transaction, program_ids)
-                if not matched_programs:
-                    continue
-                notification = notification_from_yellowstone(transaction)
-                signature = transaction["signature"]
                 received_at = datetime.now(timezone.utc)
                 for program_id in matched_programs:
-                    raw_id = await store_raw_yellowstone_notification(
-                        pool, provider.provider_id, signature, slot,
-                        program_id, notification, transaction,
-                    )
+                    if transaction is not None:
+                        raw_id = await store_raw_yellowstone_notification(
+                            pool, provider.provider_id, signature, slot,
+                            program_id, notification, transaction,
+                        )
+                    else:
+                        raw_id = await store_raw_notification(
+                            pool, provider.provider_id, signature, slot,
+                            program_id, notification,
+                        )
                     if raw_id is None:
                         continue
                     prefilter_status = classify_notification_before_hydration(
