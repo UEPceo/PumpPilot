@@ -861,6 +861,58 @@ class NotificationPreHydrationFilterTests(unittest.TestCase):
         ))
 
 
+class DecodeQueueFreshnessTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import collector.worker as worker
+        worker._DECODE_QUEUE_ACTIVE_IDS.clear()
+        worker._DECODE_QUEUE_ACTIVE_SIGNATURES.clear()
+
+    async def test_full_queue_evicts_only_a_stale_head_for_newer_persisted_work(self):
+        from datetime import datetime, timedelta, timezone
+        import collector.worker as worker
+        provider = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
+        queue = asyncio.Queue(maxsize=1)
+        old_at = datetime.now(timezone.utc) - timedelta(seconds=180)
+        new_at = datetime.now(timezone.utc)
+        queue.put_nowait((provider, 1, "old-signature", 100, old_at))
+        worker._DECODE_QUEUE_ACTIVE_IDS.add(1)
+        worker._DECODE_QUEUE_ACTIVE_SIGNATURES.add("old-signature")
+
+        accepted = enqueue_persisted_notification(
+            queue, (provider, 2, "new-signature", 200, new_at), "alpha",
+        )
+        self.assertTrue(accepted)
+        self.assertEqual(queue.qsize(), 1)
+        queued = queue.get_nowait()
+        self.assertEqual(queued[1], 2)
+        self.assertNotIn(1, worker._DECODE_QUEUE_ACTIVE_IDS)
+        self.assertNotIn("old-signature", worker._DECODE_QUEUE_ACTIVE_SIGNATURES)
+        self.assertIn(2, worker._DECODE_QUEUE_ACTIVE_IDS)
+        self.assertEqual(queue._unfinished_tasks, 1)
+        queue.task_done()
+
+    async def test_full_queue_keeps_recent_head_and_defers_new_notification(self):
+        from datetime import datetime, timedelta, timezone
+        import collector.worker as worker
+        provider = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
+        queue = asyncio.Queue(maxsize=1)
+        recent_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+        new_at = datetime.now(timezone.utc)
+        queue.put_nowait((provider, 3, "recent-signature", 300, recent_at))
+        worker._DECODE_QUEUE_ACTIVE_IDS.add(3)
+        worker._DECODE_QUEUE_ACTIVE_SIGNATURES.add("recent-signature")
+
+        accepted = enqueue_persisted_notification(
+            queue, (provider, 4, "newer-signature", 400, new_at), "alpha",
+        )
+        self.assertFalse(accepted)
+        queued = queue.get_nowait()
+        self.assertEqual(queued[1], 3)
+        self.assertIn(3, worker._DECODE_QUEUE_ACTIVE_IDS)
+        self.assertNotIn(4, worker._DECODE_QUEUE_ACTIVE_IDS)
+        queue.task_done()
+
+
 class DecodeQueueClaimDedupTests(unittest.IsolatedAsyncioTestCase):
     async def test_duplicate_raw_id_is_not_enqueued_twice(self):
         import collector.worker as worker
