@@ -1280,7 +1280,9 @@ async def fetch_strategy_evidence_rows(
             row.get("actor_wallet") for row in fetched.get("window_deltas", [])
             if isinstance(row.get("actor_wallet"), str) and row.get("actor_wallet")
         })
-        if wash_actors:
+        if len(wash_actors) > 256:
+            fetched["wash_funding_truncated"] = True
+        elif wash_actors:
             try:
                 wash_links = [dict(row) for row in await conn.fetch(
                     """WITH RECURSIVE funding_walk AS (
@@ -1291,13 +1293,18 @@ async def fetch_strategy_evidence_rows(
                          SELECT walk.target_wallet, link.source_wallet,
                                 walk.path || link.source_wallet, walk.hops + 1
                          FROM funding_walk walk
-                         JOIN collector_wallet_funding_links link
-                           ON link.destination_wallet=walk.current_wallet
-                         WHERE walk.hops < 3
-                           AND link.provider_agreement_count=2
-                           AND link.evidence_status='direct_transfer'
-                           AND link.observed_at >= now()-interval '7 days'
-                           AND link.observed_at <= now()
+                         JOIN LATERAL (
+                           SELECT source_wallet
+                           FROM collector_wallet_funding_links
+                           WHERE destination_wallet=walk.current_wallet
+                             AND provider_agreement_count=2
+                             AND evidence_status='direct_transfer'
+                             AND observed_at >= now()-interval '7 days'
+                             AND observed_at <= now()
+                           ORDER BY observed_at DESC
+                           LIMIT 20
+                         ) link ON TRUE
+                         WHERE walk.hops < 2
                            AND link.source_wallet <> ALL(walk.path)
                        )
                        SELECT current_wallet AS source_wallet,
