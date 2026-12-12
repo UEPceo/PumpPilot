@@ -9,7 +9,7 @@ The strategy evidence gate now requires all of the following before emitting `wa
 3. Two-provider reconciliation for every matched flow.
 4. At least three distinct wallets that each buy and subsequently sell at least 80% of their observed bought amount.
 5. Synchronized buys within 15 seconds and sells within 30 seconds.
-6. A provider-confirmed common funding ancestor shared by at least two of those round-tripping wallets. The ancestry trace follows direct transfers for at most two hops over seven days, with at most 20 incoming edges per wallet and a 256-wallet candidate cap.
+6. A provider-confirmed common funding ancestor shared by at least two of those round-tripping wallets. The ancestry trace follows provider-confirmed direct SOL/WSOL transfers for at most two hops over seven days, with at most 20 incoming edges per wallet and a 256-wallet candidate cap.
 
 A single-wallet buy/sell cycle or a multi-wallet cycle without the shared-funder evidence is not sufficient to classify manipulation. Missing, truncated, unmatched, unreconciled, or unavailable funding evidence remains unknown where it prevents a reliable decision. This deliberately prioritizes precision over recall; it can miss coordinated wash patterns that use unrelated funders, deeper than two-hop funding, transfers older than seven days, or longer timing windows. The ancestry is evidence of observed transfer paths, not proof of beneficial ownership or common control.
 
