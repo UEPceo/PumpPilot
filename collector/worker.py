@@ -930,7 +930,14 @@ async def load_prehydrated_provider_transactions(
                 continue
         if (provider_id not in providers or not isinstance(payload, dict)
                 or isinstance(payload.get("slot"), bool)
-                or payload.get("slot") != slot):
+                or payload.get("slot") != slot
+                or not isinstance(payload.get("transaction"), dict)
+                or not isinstance(payload.get("meta"), dict)):
+            continue
+        transaction_signatures = (payload.get("transaction") or {}).get("signatures") or []
+        if transaction_signatures and transaction_signatures[0] != signature:
+            continue
+        if payload.get("signature") is not None and payload.get("signature") != signature:
             continue
         previous = transactions.get(provider_id)
         if previous is not None and json.dumps(previous, sort_keys=True) != json.dumps(payload, sort_keys=True):
