@@ -174,20 +174,15 @@ def plan_jito_tip(
             "disabled", "no_positive_measured_incremental_value", route_mode,
             requested_percentile, None, 0, economic_cap, p0, p1, 0, age_ms,
         )
-    affordable = [
-        key for key in ("p25", "p50", "p75", "p95", "p99")
-        if key in snapshot.percentile_lamports
-        and snapshot.percentile_lamports[key] <= cap
-    ]
-    requested_order = ("p25", "p50", "p75", "p95", "p99")
-    requested_index = requested_order.index(requested_percentile)
-    eligible = [key for key in affordable if requested_order.index(key) <= requested_index]
-    if not eligible:
+    # Do not silently downgrade to a different percentile: p1 is calibrated
+    # for the requested percentile only. A lower tier needs its own measured
+    # landing-probability pair and a separate plan request.
+    if snapshot.percentile_lamports[requested_percentile] > cap:
         return JitoTipPlan(
             "disabled", "market_tip_floor_exceeds_net_edge_cap", route_mode,
             requested_percentile, None, 0, economic_cap, p0, p1, 0, age_ms,
         )
-    selected = eligible[-1]
+    selected = requested_percentile
     tip = snapshot.percentile_lamports[selected]
     incremental = int((p1 - p0) * Decimal(net_edge_lamports) - p1 * Decimal(tip))
     if incremental <= 0:
