@@ -21,7 +21,7 @@ import aiohttp
 import asyncpg
 import websockets
 
-from .decoder import DECODER_VERSION, decode_transaction, load_registry
+from .decoder import DECODER_VERSION, SUPPORTED_RELATIONS, decode_transaction, load_registry
 from .balance_deltas import QUOTE_MINTS, extract_event_balance_deltas
 from .onchain_flows import classify_capital_flow_event
 from .onchain_transfers import decode_direct_transfers
@@ -344,12 +344,14 @@ async def store_raw_notification(
         return int(row["id"]) if row else None
 
 
-def classify_notification_before_hydration(notification: dict, program_id: str) -> str | None:
-    """Classify notifications that cannot contain a successful invocation of the watched program.
+def classify_notification_before_hydration(
+    notification: dict, program_id: str, registry: dict | None = None,
+) -> str | None:
+    """Prefilter only when every watched invocation is IDL-known and unsupported.
 
-    logsSubscribe mentions are account-key matches, not proof that the program executed.
-    Keep the raw row durable, but avoid an expensive dual-RPC getTransaction for unrelated
-    account mentions and already-failed transactions. Missing/empty logs fail open.
+    Missing, malformed, truncated, unknown or structurally incomplete logs fail open.
+    Instruction names are attributed only to the current invocation stack frame, so a
+    nested CPI instruction cannot be mistaken for the watched program's instruction.
     """
     params = notification.get("params")
     result = params.get("result") if isinstance(params, dict) else None
@@ -361,14 +363,68 @@ def classify_notification_before_hydration(notification: dict, program_id: str) 
     logs = value.get("logs")
     if not isinstance(logs, list) or not logs:
         return None
-    # Solana may truncate oversized transaction logs. Never infer absence of an
-    # invocation from a payload that advertises truncation or approaches the cap.
-    if any(isinstance(line, str) and "log truncated" in line.lower() for line in logs):
+    if any(not isinstance(line, str) for line in logs):
         return None
-    if sum(len(line.encode("utf-8")) for line in logs if isinstance(line, str)) >= 9000:
+    if any("log truncated" in line.lower() for line in logs):
         return None
-    invoke_prefix = f"Program {program_id} invoke ["
-    if any(isinstance(line, str) and line.startswith(invoke_prefix) for line in logs):
+    if sum(len(line.encode("utf-8")) for line in logs) >= 9000:
+        return None
+
+    known_names = {
+        entry.get("name") for entry in (registry or {}).values()
+        if isinstance(entry, dict) and entry.get("program_id") == program_id
+        and isinstance(entry.get("name"), str)
+    }
+    if not known_names:
+        return None
+
+    stack: list[dict[str, Any]] = []
+    watched_invocations = 0
+    watched_instruction_names: list[str] = []
+    for line in logs:
+        if line.startswith("Program ") and " invoke [" in line:
+            match = re.fullmatch(r"Program (\S+) invoke \[(\d+)\]", line)
+            if match is None:
+                return None
+            invoked_program, depth_text = match.groups()
+            if int(depth_text) != len(stack) + 1:
+                return None
+            stack.append({"program_id": invoked_program, "instruction": None})
+            if invoked_program == program_id:
+                watched_invocations += 1
+            continue
+
+        instruction_match = re.fullmatch(r"Program log: Instruction: ([A-Za-z0-9_]+)", line)
+        if instruction_match is not None:
+            if not stack:
+                return None
+            if stack[-1]["program_id"] == program_id:
+                if stack[-1]["instruction"] is not None:
+                    return None
+                name = instruction_match.group(1)
+                if name not in known_names:
+                    return None
+                stack[-1]["instruction"] = name
+                watched_instruction_names.append(name)
+            continue
+
+        if line.startswith("Program ") and (
+            line.endswith(" success") or " failed:" in line
+        ):
+            match = re.match(r"^Program (\S+) (?:success|failed:.*)$", line)
+            if match is None or not stack or stack[-1]["program_id"] != match.group(1):
+                return None
+            frame = stack.pop()
+            if frame["program_id"] == program_id and frame["instruction"] is None:
+                return None
+
+    if stack:
+        return None
+    if watched_invocations == 0:
+        return "no_matching_instruction"
+    if len(watched_instruction_names) != watched_invocations:
+        return None
+    if any(name in SUPPORTED_RELATIONS for name in watched_instruction_names):
         return None
     return "no_matching_instruction"
 
@@ -1487,7 +1543,7 @@ async def consume_provider(
                     # logsSubscribe "mentions" matches account keys, not only actual
                     # program invocations. Classify obvious non-events from the durable
                     # notification before spending dual-RPC hydration capacity.
-                    prefilter_status = classify_notification_before_hydration(message, program_id)
+                    prefilter_status = classify_notification_before_hydration(message, program_id, registry)
                     if prefilter_status is not None:
                         await mark_raw_notification_classified(pool, raw_id, prefilter_status)
                         continue
