@@ -340,3 +340,6 @@ The separate adaptive soak reports positive OOS results, but its own mode is `sy
 - [ ] Derive Jito tip only from validated on-chain transfer instructions to a maintained, audited tip-account set.
 - [ ] Track ATA/WSOL account creation, per-account rent-exempt balances, closure and actual refund.
 - [ ] Feed normalized dual-RPC attempt records into the shared attempt ledger and rebuild historical realized/OOS metrics.
+
+
+- [x] Finalized Jito tip transfer evidence: dual-RPC finalized messages, top-level + inner SystemProgram transfers, Jito tip-account allowlist, loaded-address resolution, and fail-closed missing/ambiguous evidence. Overall all-in remains blocked on ATA/WSOL rent.

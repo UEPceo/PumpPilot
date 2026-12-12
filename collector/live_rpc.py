@@ -728,6 +728,121 @@ def _priority_fee_from_message(message: dict[str, Any], meta: dict[str, Any]) ->
     }
 
 
+_JITO_TIP_ACCOUNTS = frozenset({
+    "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+    "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
+    "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+    "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
+    "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+    "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+    "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+    "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+})
+_SYSTEM_PROGRAM = "11111111111111111111111111111111"
+
+
+def _encode_base58_instruction_data(raw: bytes) -> str:
+    number = int.from_bytes(raw, "big")
+    encoded = ""
+    while number:
+        number, remainder = divmod(number, 58)
+        encoded = _B58_ALPHABET[remainder] + encoded
+    leading = len(raw) - len(raw.lstrip(b"\x00"))
+    return ("1" * leading) + encoded
+
+
+def _instruction_account_indexes(value: Any) -> list[int]:
+    if isinstance(value, list) and all(
+        isinstance(index, int) and not isinstance(index, bool) and index >= 0
+        for index in value
+    ):
+        return value
+    if isinstance(value, str):
+        return _decode_base58_account_indexes(value)
+    raise LiveExecutionError("live_jito_tip_instruction_accounts_invalid")
+
+
+def _jito_tip_evidence(
+    message: dict[str, Any], meta: dict[str, Any],
+    account_keys: list[str], expected_wallet: str,
+) -> dict[str, Any] | None:
+    """Return observed SystemProgram tip transfers; None means evidence incomplete."""
+    if meta.get("err") is not None:
+        return {
+            "jito_tip_paid_lamports": 0, "jito_tip_transfer_count": 0,
+            "jito_tip_transfers": [], "jito_tip_evidence_complete": True,
+            "jito_tip_source": "finalized_failed_transaction_atomic_rollback",
+        }
+    outer = message.get("instructions")
+    inner = meta.get("innerInstructions")
+    if not isinstance(outer, list) or not isinstance(inner, list):
+        return None
+
+    transfers: list[dict[str, Any]] = []
+
+    def inspect(program_id: str, raw_accounts: Any, raw_data: Any, source: str) -> None:
+        if program_id != _SYSTEM_PROGRAM:
+            return
+        data = _decode_base58_instruction_data(raw_data)
+        if len(data) < 4:
+            return
+        discriminator = int.from_bytes(data[:4], "little")
+        if discriminator == 11:
+            indexes = _instruction_account_indexes(raw_accounts)
+            if len(indexes) >= 3 and indexes[2] < len(account_keys):
+                if account_keys[indexes[2]] in _JITO_TIP_ACCOUNTS:
+                    raise LiveExecutionError("live_jito_tip_transfer_with_seed_unsupported")
+            return
+        if discriminator != 2:
+            return
+        if len(data) != 12:
+            raise LiveExecutionError("live_jito_tip_transfer_data_invalid")
+        indexes = _instruction_account_indexes(raw_accounts)
+        if len(indexes) != 2 or any(index >= len(account_keys) for index in indexes):
+            raise LiveExecutionError("live_jito_tip_transfer_accounts_invalid")
+        source_address, destination = account_keys[indexes[0]], account_keys[indexes[1]]
+        if destination not in _JITO_TIP_ACCOUNTS:
+            return
+        amount = int.from_bytes(data[4:12], "little")
+        if amount <= 0 or source_address != expected_wallet:
+            raise LiveExecutionError("live_jito_tip_transfer_source_or_amount_ambiguous")
+        transfers.append({
+            "source": source_address, "destination": destination,
+            "lamports": amount, "instruction_source": source,
+        })
+
+    for instruction in outer:
+        if not isinstance(instruction, dict):
+            raise LiveExecutionError("live_jito_tip_outer_instruction_invalid")
+        program_id = instruction.get("programId")
+        program_index = instruction.get("programIdIndex")
+        if program_id is None and isinstance(program_index, int) and not isinstance(program_index, bool):
+            if program_index < 0 or program_index >= len(account_keys):
+                raise LiveExecutionError("live_jito_tip_program_index_invalid")
+            program_id = account_keys[program_index]
+        if not isinstance(program_id, str):
+            raise LiveExecutionError("live_jito_tip_program_id_missing")
+        inspect(program_id, instruction.get("accounts"), instruction.get("data"), "outer")
+
+    inner_evidence = _inner_instruction_evidence(
+        {"value": {"innerInstructions": inner}}, account_keys, len(outer),
+    )
+    for instruction in inner_evidence:
+        raw = bytes.fromhex(instruction["data_hex"])
+        inspect(
+            instruction["program_id"], instruction["account_indexes"],
+            _encode_base58_instruction_data(raw), "inner",
+        )
+
+    return {
+        "jito_tip_paid_lamports": sum(item["lamports"] for item in transfers),
+        "jito_tip_transfer_count": len(transfers),
+        "jito_tip_transfers": transfers,
+        "jito_tip_evidence_complete": True,
+        "jito_tip_source": "finalized_system_program_transfer_instructions",
+    }
+
+
 def reconcile_finalized_attempt(
     transaction: dict[str, Any],
     *,
@@ -736,10 +851,9 @@ def reconcile_finalized_attempt(
 ) -> dict[str, Any]:
     """Reconcile a landed attempt, including failed swaps that still pay meta.fee.
 
-    This records exact meta.fee and derives priority-fee attribution from the
-    finalized compute-budget message when the instruction evidence is complete.
-    Jito transfer and rent accounting remain incomplete pending their own
-    transaction-bound evidence producers.
+    This records exact meta.fee, priority attribution and finalized Jito
+    tip transfers. ATA/WSOL rent evidence remains incomplete pending its
+    transaction-bound producer.
     """
     meta = transaction.get("meta") if isinstance(transaction, dict) else None
     tx = transaction.get("transaction") if isinstance(transaction, dict) else None
@@ -777,7 +891,13 @@ def reconcile_finalized_attempt(
         or any(not isinstance(key, str) for key in loaded_writable + loaded_readonly)
     ):
         raise LiveExecutionError("live_finalized_attempt_loaded_addresses_invalid")
-    all_account_keys = account_keys + loaded_writable + loaded_readonly
+    normalized_keys = [
+        key.get("pubkey") if isinstance(key, dict) else key
+        for key in account_keys
+    ]
+    if any(not isinstance(key, str) for key in normalized_keys):
+        raise LiveExecutionError("live_finalized_attempt_account_keys_invalid")
+    all_account_keys = normalized_keys + loaded_writable + loaded_readonly
     if len(pre_lamports) != len(all_account_keys):
         raise LiveExecutionError("live_finalized_attempt_balance_account_count_mismatch")
     error = meta.get("err")
@@ -796,6 +916,7 @@ def reconcile_finalized_attempt(
     priority_fee = None if priority is None else priority["priority_fee_lamports"]
     if priority_fee is not None and priority_fee > fee:
         raise LiveExecutionError("live_priority_fee_exceeds_meta_fee")
+    jito = _jito_tip_evidence(message, meta, all_account_keys, expected_wallet)
     return {
         "attempt_status": status,
         "status": status,
@@ -811,7 +932,11 @@ def reconcile_finalized_attempt(
         "priority_fee_source": "finalized_compute_budget_message" if priority is not None else None,
         "compute_unit_price_micro_lamports": None if priority is None else priority["compute_unit_price_micro_lamports"],
         "compute_unit_limit": None if priority is None else priority["compute_unit_limit"],
-        "jito_tip_paid_lamports": None,
+        "jito_tip_paid_lamports": None if jito is None else jito["jito_tip_paid_lamports"],
+        "jito_tip_transfer_count": None if jito is None else jito["jito_tip_transfer_count"],
+        "jito_tip_transfers": None if jito is None else jito["jito_tip_transfers"],
+        "jito_tip_evidence_complete": False if jito is None else jito["jito_tip_evidence_complete"],
+        "jito_tip_source": None if jito is None else jito["jito_tip_source"],
         "rent_deposit_lamports": None,
         "rent_refund_lamports": None,
         "all_in_cost_complete": False,
@@ -841,6 +966,10 @@ def reconcile_dual_finalized_attempts(
     result_b = reconcile_finalized_attempt(
         transaction_b, expected_signature=expected_signature, expected_wallet=expected_wallet,
     )
+    message_a = ((transaction_a.get("transaction") or {}).get("message"))
+    message_b = ((transaction_b.get("transaction") or {}).get("message"))
+    if message_a != message_b:
+        raise LiveExecutionError("live_finalized_attempt_provider_message_disagreement")
     if result_a != result_b:
         raise LiveExecutionError("live_finalized_attempt_provider_disagreement")
     return {
