@@ -2,7 +2,7 @@
 
 ## Purpose
 
-PumpPilot must score trades on net outcomes after every landed attempt, not just successful BUY/SELL simulations. A landed failed transaction still pays the network fee. Priority fees are already part of Solana transaction `meta.fee` and must not be added a second time. Jito tips count only when finalized instruction evidence proves an actual transfer. Unknown outcomes are never zero.
+PumpPilot must score trades on net outcomes after every landed attempt, not just successful BUY/SELL simulations. A landed failed transaction still pays the network fee. Priority fees are already part of Solana transaction `meta.fee` and must not be added a second time. Jito tips and rent deposits/refunds count only when finalized transaction evidence proves them. Unknown outcomes are never zero.
 
 ## Accounting contract
 
@@ -18,13 +18,19 @@ A confirmed-not-landed attempt is zero-cost only with dual-provider proof and ex
 
 ## Finalized evidence producers
 
-The LIVE finalized-attempt producer now derives priority-fee attribution from finalized Compute Budget instructions and observes Jito tips from top-level and inner SystemProgram transfers to the validated eight-account Jito tip set, including loaded addresses. The transfer source must be the expected wallet; unsupported TransferWithSeed-to-tip instructions fail closed. Missing inner instructions remain unknown. Finalized failed transactions still pay `meta.fee`, but have zero tip/rent state changes because Solana transaction state changes are atomic.
+The LIVE finalized-attempt producer now:
+- derives priority-fee attribution from finalized Compute Budget instructions;
+- observes Jito tips from top-level and inner SystemProgram transfers to the validated Jito tip-account set, including loaded addresses;
+- records wallet-funded SPL Token/Token-2022 account creation deposits and observed CloseAccount rent refunds;
+- excludes WSOL token principal from rent refunds and reports remaining locked rent separately;
+- treats missing inner instructions, unsupported account-creation patterns, ambiguous sources, untracked closures and create-then-close token accounts within one attempt as unknown; locked rent is calculated per account so unrelated refunds cannot offset new deposits;
+- treats landed failed transactions as paying `meta.fee` but having zero tip/rent state changes due to Solana transaction atomic rollback.
 
 The pure accounting helper does not fetch RPC data or authenticate provider identity. SHA-256 detects changes to normalized evidence but is not a provider signature. The production caller must derive dual-provider claims only from actual independent finalized RPC reconciliation and retain raw per-provider evidence/provenance.
 
 ## Remaining work before strategy promotion
 
-ATA/WSOL rent deposits and actual refunds are still missing from the finalized attempt producer. Quote-time cost forecasts still need realistic account-scoped priority-fee samples, actual transaction CU limits, dynamic Jito tip-floor estimates and explicit failure/landing probabilities. Historical strategy metrics and expectancy have not yet been rebuilt from the complete attempt ledger. Unsupported evidence remains fail-closed.
+Quote-time cost forecasts still need realistic account-scoped priority-fee samples, actual transaction CU limits, dynamic Jito tip-floor estimates and explicit failure/landing probabilities. A quote forecast is not realized spend. Historical strategy metrics and expectancy have not yet been rebuilt from the complete attempt ledger. Unsupported rent patterns remain fail-closed.
 
 ## Acceptance
 

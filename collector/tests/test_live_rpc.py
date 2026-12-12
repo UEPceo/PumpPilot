@@ -54,7 +54,8 @@ def _b58(raw):
     while number:
         number, remainder = divmod(number, 58)
         encoded = alphabet[remainder] + encoded
-    return encoded or "1"
+    leading = len(raw) - len(raw.lstrip(b"\x00"))
+    return ("1" * leading) + encoded
 
 
 class LiveRpcPairTests(unittest.TestCase):
@@ -307,7 +308,9 @@ class LiveReconciliationTests(unittest.TestCase):
         self.assertEqual(result["network_fee_lamports"], 7_500)
         self.assertEqual(result["priority_fee_lamports"], 0)
         self.assertEqual(result["jito_tip_paid_lamports"], 0)
-        self.assertFalse(result["all_in_cost_complete"])
+        self.assertEqual(result["rent_deposit_lamports"], 0)
+        self.assertEqual(result["rent_refund_lamports"], 0)
+        self.assertTrue(result["all_in_cost_complete"])
 
     def test_priority_fee_uses_exact_finalized_compute_budget_instructions(self):
         compute_budget = "ComputeBudget111111111111111111111111111111"
@@ -415,7 +418,7 @@ class LiveReconciliationTests(unittest.TestCase):
                 tx_a, tx_b, expected_signature="signature-1", expected_wallet=WALLET,
             )
 
-    def test_finalized_attempt_sums_outer_and_inner_jito_tip_transfers(self):
+    def test_finalized_attempt_sums_outer_and_inner_jito_tips_with_complete_cost_evidence(self):
         tip_a = "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5"
         tip_b = "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe"
         system = "11111111111111111111111111111111"
@@ -448,7 +451,12 @@ class LiveReconciliationTests(unittest.TestCase):
         self.assertEqual(result["jito_tip_transfer_count"], 2)
         self.assertTrue(result["jito_tip_evidence_complete"])
         self.assertEqual(result["jito_tip_source"], "finalized_system_program_transfer_instructions")
-        self.assertFalse(result["all_in_cost_complete"])
+        # Both outer/inner instructions and the empty token-balance evidence are
+        # complete, so this fixture proves zero rent rather than unknown rent.
+        self.assertEqual(result["rent_deposit_lamports"], 0)
+        self.assertEqual(result["rent_refund_lamports"], 0)
+        self.assertTrue(result["rent_evidence_complete"])
+        self.assertTrue(result["all_in_cost_complete"])
 
     def test_jito_tip_uses_loaded_addresses_and_missing_inner_evidence_is_unknown(self):
         tip = "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT"
@@ -504,6 +512,175 @@ class LiveReconciliationTests(unittest.TestCase):
             reconcile_finalized_attempt(
                 tx, expected_signature="signature-1", expected_wallet=WALLET,
             )
+
+    def test_finalized_attempt_accounts_for_new_ata_rent_deposit(self):
+        associated = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+        system = "11111111111111111111111111111111"
+        token_program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        ata = "AssociatedToken111111111111111111111111111"
+        mint = "Mint111111111111111111111111111111111111"
+        rent = 2_039_280
+        create_data = (
+            (0).to_bytes(4, "little") + rent.to_bytes(8, "little")
+            + (165).to_bytes(8, "little") + bytes(Pubkey.from_string(token_program))
+        )
+        tx = _tx({
+            "err": None, "fee": 5_000,
+            "preBalances": [10_000_000, 0, 0, 0, 0, 0],
+            "postBalances": [10_000_000 - rent - 5_000, 0, 0, 0, rent, 0],
+            "preTokenBalances": [],
+            "postTokenBalances": [{
+                "accountIndex": 4, "owner": WALLET, "mint": mint,
+                "uiTokenAmount": {"amount": "0"},
+            }],
+            "innerInstructions": [{
+                "index": 0,
+                "instructions": [{
+                    "programIdIndex": 2, "accounts": [0, 4],
+                    "data": _b58(create_data),
+                }],
+            }],
+        })
+        tx["transaction"]["message"] = {
+            "accountKeys": [WALLET, associated, system, token_program, ata, mint],
+            "instructions": [{
+                "programIdIndex": 1, "accounts": [0, 4, 0, 5, 2, 3], "data": "",
+            }],
+        }
+        result = reconcile_finalized_attempt(
+            tx, expected_signature="signature-1", expected_wallet=WALLET,
+        )
+        self.assertEqual(result["rent_deposit_lamports"], rent)
+        self.assertEqual(result["rent_refund_lamports"], 0)
+        self.assertEqual(result["rent_still_locked_lamports"], rent)
+        self.assertTrue(result["rent_evidence_complete"])
+        self.assertEqual(result["jito_tip_paid_lamports"], 0)
+        self.assertTrue(result["all_in_cost_complete"])
+
+    def test_locked_rent_does_not_net_unrelated_account_refund(self):
+        associated = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+        system = "11111111111111111111111111111111"
+        token_program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        ata = "AssociatedToken111111111111111111111111111"
+        mint = "Mint111111111111111111111111111111111111"
+        rent = 2_039_280
+        create_data = (
+            (0).to_bytes(4, "little") + rent.to_bytes(8, "little")
+            + (165).to_bytes(8, "little") + bytes(Pubkey.from_string(token_program))
+        )
+        tx = _tx({
+            "err": None, "fee": 5_000,
+            "preBalances": [10_000_000, 0, 0, 0, 0, 0, rent],
+            "postBalances": [9_995_000, 0, 0, 0, rent, 0, 0],
+            "preTokenBalances": [{
+                "accountIndex": 6, "owner": WALLET, "mint": TOKEN,
+                "uiTokenAmount": {"amount": "0"},
+            }],
+            "postTokenBalances": [{
+                "accountIndex": 4, "owner": WALLET, "mint": mint,
+                "uiTokenAmount": {"amount": "0"},
+            }],
+            "innerInstructions": [{
+                "index": 0,
+                "instructions": [{
+                    "programIdIndex": 2, "accounts": [0, 4],
+                    "data": _b58(create_data),
+                }],
+            }],
+        })
+        tx["transaction"]["message"] = {
+            "accountKeys": [WALLET, associated, system, token_program, ata, mint, "OldTokenAccount111111111111111111111111111"],
+            "instructions": [
+                {"programIdIndex": 1, "accounts": [0, 4, 0, 5, 2, 3], "data": ""},
+                {"programIdIndex": 3, "accounts": [6, 0, 0], "data": _b58(bytes([9]))},
+            ],
+        }
+        result = reconcile_finalized_attempt(
+            tx, expected_signature="signature-1", expected_wallet=WALLET,
+        )
+        self.assertEqual(result["rent_deposit_lamports"], rent)
+        self.assertEqual(result["rent_refund_lamports"], rent)
+        self.assertEqual(result["rent_still_locked_lamports"], rent)
+
+    def test_created_and_closed_token_account_in_one_attempt_is_unknown(self):
+        system = "11111111111111111111111111111111"
+        token_program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        rent = 2_039_280
+        create_data = (
+            (0).to_bytes(4, "little") + rent.to_bytes(8, "little")
+            + (165).to_bytes(8, "little") + bytes(Pubkey.from_string(token_program))
+        )
+        tx = _tx({
+            "err": None, "fee": 5_000,
+            "preBalances": [10_000_000, 0, 0, 0],
+            "postBalances": [9_995_000, 0, 0, 0],
+            "preTokenBalances": [], "postTokenBalances": [],
+            "innerInstructions": [{
+                "index": 0,
+                "instructions": [{
+                    "programIdIndex": 1, "accounts": [0, 2],
+                    "data": _b58(create_data),
+                }],
+            }],
+        })
+        tx["transaction"]["message"] = {
+            "accountKeys": [WALLET, system, "NewTokenAccount1111111111111111111111111111", token_program],
+            "instructions": [{
+                "programIdIndex": 3, "accounts": [2, 0, 0],
+                "data": _b58(bytes([9])),
+            }],
+        }
+        result = reconcile_finalized_attempt(
+            tx, expected_signature="signature-1", expected_wallet=WALLET,
+        )
+        self.assertIsNone(result["rent_deposit_lamports"])
+        self.assertFalse(result["rent_evidence_complete"])
+        self.assertFalse(result["all_in_cost_complete"])
+
+    def test_finalized_attempt_records_actual_token_account_rent_refund(self):
+        token_program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        ata = "TokenAccount111111111111111111111111111111"
+        rent = 2_039_280
+        tx = _tx({
+            "err": None, "fee": 5_000,
+            "preBalances": [10_000_000, 0, rent],
+            "postBalances": [10_000_000 + rent - 5_000, 0, 0],
+            "preTokenBalances": [{
+                "accountIndex": 2, "owner": WALLET, "mint": TOKEN,
+                "uiTokenAmount": {"amount": "0"},
+            }],
+            "postTokenBalances": [],
+            "innerInstructions": [],
+        })
+        tx["transaction"]["message"] = {
+            "accountKeys": [WALLET, token_program, ata],
+            "instructions": [{
+                "programIdIndex": 1, "accounts": [2, 0, 0],
+                "data": _b58(bytes([9])),
+            }],
+        }
+        result = reconcile_finalized_attempt(
+            tx, expected_signature="signature-1", expected_wallet=WALLET,
+        )
+        self.assertEqual(result["rent_deposit_lamports"], 0)
+        self.assertEqual(result["rent_refund_lamports"], rent)
+        self.assertEqual(result["rent_still_locked_lamports"], 0)
+        self.assertTrue(result["rent_evidence_complete"])
+        self.assertTrue(result["all_in_cost_complete"])
+
+    def test_rent_evidence_stays_unknown_when_inner_instructions_are_missing(self):
+        tx = _tx({
+            "err": None, "fee": 5_000,
+            "preBalances": [10_000_000], "postBalances": [9_995_000],
+            "preTokenBalances": [], "postTokenBalances": [],
+        })
+        result = reconcile_finalized_attempt(
+            tx, expected_signature="signature-1", expected_wallet=WALLET,
+        )
+        self.assertIsNone(result["rent_deposit_lamports"])
+        self.assertIsNone(result["rent_refund_lamports"])
+        self.assertFalse(result["rent_evidence_complete"])
+        self.assertFalse(result["all_in_cost_complete"])
 
     def test_reconciles_buy_using_native_debit_when_wsol_ata_is_closed(self):
         tx = _tx({
