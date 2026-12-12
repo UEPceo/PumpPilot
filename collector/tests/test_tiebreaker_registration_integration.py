@@ -1,6 +1,7 @@
 import asyncio
 import os
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timezone
 
 import asyncpg
@@ -85,11 +86,12 @@ class TiebreakerRegistrationIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await register_tiebreaker_provider(self.pool, TIEBREAKER)
         async with self.pool.acquire() as conn:
             # Three enabled rows exist now (pair + tiebreaker); the
-            # preflight must still see a healthy pair, not fail on the
-            # extra row. No provider env vars are set: the preflight
-            # derives the pair from the feed rows, excluding the
-            # tiebreaker by its endpoint label.
-            self.assertTrue(await _provider_quorum_healthy(conn))
+            # preflight must query only the explicitly configured A/B pair.
+            with patch.dict(os.environ, {
+                "SOLANA_PROVIDER_A_ID": PROVIDER_A,
+                "SOLANA_PROVIDER_B_ID": PROVIDER_B,
+            }):
+                self.assertTrue(await _provider_quorum_healthy(conn))
 
     async def test_register_tiebreaker_is_idempotent(self):
         await register_tiebreaker_provider(self.pool, TIEBREAKER)
