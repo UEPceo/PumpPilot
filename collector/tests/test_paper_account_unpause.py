@@ -60,9 +60,6 @@ class PaperUnpauseDecisionTests(unittest.TestCase):
             decide_unpause(**_kwargs(reason="short"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class _FeedConnection:
     def __init__(self, rows):
@@ -114,4 +111,5 @@ class PaperUnpauseProviderPreflightTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict("os.environ", env, clear=False):
             self.assertFalse(await _provider_quorum_healthy(conn))
 
-
+if __name__ == "__main__":
+    unittest.main()
