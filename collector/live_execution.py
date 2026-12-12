@@ -26,6 +26,7 @@ from uuid import UUID
 import aiohttp
 
 from .live_execution_journal import (
+    LiveExecutionJournalConflict,
     append_execution_event,
     count_live_open_positions,
     live_daily_realized_pnl_lamports,
@@ -669,7 +670,12 @@ async def _enforce_dynamic_limits(conn, *, state, request: dict[str, Any]) -> No
         if open_positions >= state.max_open_positions:
             raise LiveExecutionError("live_open_position_limit_reached")
         day_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-        pnl = await live_daily_realized_pnl_lamports(conn, state.account_id, day_start=day_start)
+        try:
+            pnl = await live_daily_realized_pnl_lamports(
+                conn, state.account_id, day_start=day_start,
+            )
+        except LiveExecutionJournalConflict as exc:
+            raise LiveExecutionError(str(exc)) from None
         max_loss_lamports = int(state.max_daily_loss_sol * LAMPORTS_PER_SOL)
         if pnl <= -max_loss_lamports:
             raise LiveExecutionError("live_daily_loss_limit_reached")
