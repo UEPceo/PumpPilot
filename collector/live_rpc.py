@@ -827,6 +827,12 @@ def _rent_cashflow_evidence(
         return None
     pre_tokens = _token_balance_index(meta.get("preTokenBalances"), len(account_keys), expected_wallet)
     post_tokens = _token_balance_index(meta.get("postTokenBalances"), len(account_keys), expected_wallet)
+    close_instruction_indexes = {
+        row["account_indexes"][0] for row in rows
+        if row["program_id"] in _TOKEN_PROGRAMS
+        and row["data"] and row["data"][0] == 9
+        and row["account_indexes"]
+    }
 
     deposits = 0
     deposit_accounts: list[dict[str, Any]] = []
@@ -847,7 +853,11 @@ def _rent_cashflow_evidence(
             created_owner = _encode_base58_instruction_data(data[20:52])
             if created_owner not in _TOKEN_PROGRAMS:
                 return None
-            if lamports <= 0 or pre_lamports[new_account_index] != 0 or post_lamports[new_account_index] < lamports:
+            if lamports <= 0 or pre_lamports[new_account_index] != 0:
+                raise LiveExecutionError("live_rent_create_account_balance_mismatch")
+            if post_lamports[new_account_index] < lamports:
+                if new_account_index in close_instruction_indexes and post_lamports[new_account_index] == 0:
+                    return None
                 raise LiveExecutionError("live_rent_create_account_balance_mismatch")
             deposits += lamports
             deposit_accounts.append({
