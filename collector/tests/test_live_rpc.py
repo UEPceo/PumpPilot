@@ -418,7 +418,7 @@ class LiveReconciliationTests(unittest.TestCase):
                 tx_a, tx_b, expected_signature="signature-1", expected_wallet=WALLET,
             )
 
-    def test_finalized_attempt_sums_outer_and_inner_jito_tip_transfers(self):
+    def test_finalized_attempt_sums_outer_and_inner_jito_tips_with_complete_cost_evidence(self):
         tip_a = "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5"
         tip_b = "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe"
         system = "11111111111111111111111111111111"
@@ -451,7 +451,12 @@ class LiveReconciliationTests(unittest.TestCase):
         self.assertEqual(result["jito_tip_transfer_count"], 2)
         self.assertTrue(result["jito_tip_evidence_complete"])
         self.assertEqual(result["jito_tip_source"], "finalized_system_program_transfer_instructions")
-        self.assertFalse(result["all_in_cost_complete"])
+        # Both outer/inner instructions and the empty token-balance evidence are
+        # complete, so this fixture proves zero rent rather than unknown rent.
+        self.assertEqual(result["rent_deposit_lamports"], 0)
+        self.assertEqual(result["rent_refund_lamports"], 0)
+        self.assertTrue(result["rent_evidence_complete"])
+        self.assertTrue(result["all_in_cost_complete"])
 
     def test_jito_tip_uses_loaded_addresses_and_missing_inner_evidence_is_unknown(self):
         tip = "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT"
