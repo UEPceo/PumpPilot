@@ -268,7 +268,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class Tab { RADAR, MAP, WALLET, LAB }
+private enum class Tab { RADAR, MAP, WALLET, SETTINGS }
 
 private data class LabScenario(val name:String,val expected:String,val dangerous:Boolean)
 
@@ -803,12 +803,12 @@ fun PumpPilotScreen() {
                 NavigationBarItem(selected=tab==Tab.RADAR,onClick={tab=Tab.RADAR},icon={},label={Text("Inicio")})
                 NavigationBarItem(selected=tab==Tab.MAP,onClick={tab=Tab.MAP},icon={},label={Text("On-chain")})
                 NavigationBarItem(selected=tab==Tab.WALLET,onClick={tab=Tab.WALLET},icon={},label={Text("Cartera")})
+                NavigationBarItem(selected=tab==Tab.SETTINGS,onClick={tab=Tab.SETTINGS},icon={},label={Text("Ajustes")})
             }
         }) { padding ->
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(padding).padding(horizontal=16.dp, vertical=12.dp), verticalArrangement=Arrangement.spacedBy(12.dp)) {
                 Text("PUMPPILOT", style=MaterialTheme.typography.titleLarge, color=Color.White)
                 Text("SOLANA  /  PUMP.FUN  /  PAPER RESEARCH", style=MaterialTheme.typography.labelSmall, color=Muted)
-                LocalRuntimePanel()
                 when(tab) {
                     Tab.RADAR -> RadarScreen(
                         running, connected, status, pairingCode, authStatus, accessToken != null,
@@ -821,15 +821,31 @@ fun PumpPilotScreen() {
                         onPair={ pairDevice() },
                         onRevoke={ revokeDevice() },
                         onToggle={ toggleFeed() },
+                        showSetupOnly = false,
                     )
                     Tab.MAP -> WalletMapScreen(graphEvents, sessionManager, accessToken) { events, cursor ->
                         graphCursor = cursor
                         events.forEach { addGraphEvent(it) }
                     }
                     Tab.WALLET -> WalletManagementScreen()
-                    Tab.LAB -> Unit
+                    Tab.SETTINGS -> Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        LocalRuntimePanel()
+                        RadarScreen(
+                            running, connected, status, pairingCode, authStatus, accessToken != null,
+                            paperAccount = paperAccount,
+                            apiBaseUrl = apiBaseUrl,
+                            endpointStatus = endpointStatus,
+                            onEndpointSave = { saveApiEndpoint(it) },
+                            onEndpointTest = { testApiEndpoint(it) },
+                            onPairCodeChange = { pairingCode = it },
+                            onPair = { pairDevice() },
+                            onRevoke = { revokeDevice() },
+                            onToggle = { toggleFeed() },
+                            showSetupOnly = true,
+                        )
+                    }
                 }
-                BrainConsole(
+                if (tab == Tab.RADAR) BrainConsole(
                     expanded = brainExpanded,
                     onExpandedChange = { brainExpanded = it },
                     status = status,
@@ -980,10 +996,12 @@ private fun RadarScreen(
     onPair: () -> Unit,
     onRevoke: () -> Unit,
     onToggle: () -> Unit,
+    showSetupOnly: Boolean,
 ) {
     var endpointDraft by remember(apiBaseUrl) {
         mutableStateOf(apiBaseUrl.takeUnless { it.contains(".invalid") }.orEmpty())
     }
+    if (showSetupOnly) {
     PanelCard {
         Text("CONEXIÓN CON VPS", color=Cyan, style=MaterialTheme.typography.titleMedium)
         OutlinedTextField(
@@ -1028,6 +1046,7 @@ private fun RadarScreen(
         }
         Text("El refresh token se cifra con Android Keystore. El access token solo permanece en memoria.", color=Muted, style=MaterialTheme.typography.bodySmall)
     }
+    } else {
     PanelCard {
         Text(if(connected) "FEED CONECTADO" else if(running) "CONECTANDO" else "RADAR DETENIDO", style=MaterialTheme.typography.titleMedium)
         Text(status, color=Muted)
@@ -1063,6 +1082,7 @@ private fun RadarScreen(
     PanelCard {
         Text("EVENTOS RECIENTES", style=MaterialTheme.typography.titleMedium)
         Text("El grafo solo incorpora instrucciones decodificadas de transacciones confirmadas.", color=Muted)
+    }
     }
 }
 
@@ -1429,9 +1449,6 @@ private fun WalletManagementScreen() {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("DEPÓSITOS Y RETIRADAS", color = Cyan, style = MaterialTheme.typography.titleMedium)
                 Text("Depósito: copia la dirección pública anterior y verifica la red antes de enviar SOL.", color = Muted)
-                Button(onClick = {}, enabled = false, modifier = Modifier.fillMaxWidth()) {
-                    Text("RETIRAR · BLOQUEADO")
-                }
                 Text(
                     "Las retiradas seguirán deshabilitadas hasta completar la firma Turnkey integrada en Android, la simulación exacta, el envío y la conciliación finalizada en cadena.",
                     color = Muted,
