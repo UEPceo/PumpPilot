@@ -66,6 +66,7 @@ from .provider_pair import TIEBREAKER_ENDPOINT_LABEL, configured_tiebreaker_id
 from .yellowstone_stream_metrics import YellowstoneStreamWindow
 from .tiebreaker_cu_usage import make_db_cu_recorder
 from .alchemy_tiebreak import resolve_decode_dispute, set_cu_recorder
+from .provider_b_block_hydration import fetch_block_transaction
 from .rpc_rate_limit import (
     wait_for_provider_slot as _wait_for_provider_slot,
     record_provider_rate_limit as _record_provider_rate_limit,
@@ -91,6 +92,14 @@ PENDING_RETRY_QUEUE_HIGH_WATERMARK = float(os.getenv("COLLECTOR_PENDING_RETRY_QU
 PENDING_RETRY_QUEUE_LOW_WATERMARK = float(os.getenv("COLLECTOR_PENDING_RETRY_QUEUE_LOW_WATERMARK", "0.25"))
 PENDING_MAX_AGE_SECONDS = int(os.getenv("COLLECTOR_PENDING_MAX_AGE_SECONDS", "900"))
 GET_TRANSACTION_MAX_ATTEMPTS = max(1, min(3, int(os.getenv("COLLECTOR_GET_TRANSACTION_MAX_ATTEMPTS", "2"))))
+# Provider B can hydrate many signatures with one confirmed getBlock request.
+# Disabled by default until the operator explicitly enables it after VPS validation.
+PROVIDER_B_BLOCK_HYDRATION_ENABLED = os.getenv(
+    "COLLECTOR_PROVIDER_B_BLOCK_HYDRATION_ENABLED", "false"
+).strip().lower() in {"1", "true", "yes", "on"}
+PROVIDER_B_BLOCK_MAX_RESPONSE_BYTES = max(
+    1, min(32, int(os.getenv("COLLECTOR_PROVIDER_B_BLOCK_MAX_RESPONSE_MB", "16")))
+) * 1024 * 1024
 RECONNECT_MAX_SECONDS = 30
 # A slotNotification a few slots below the high-water mark is normal on a
 # public RPC: reconnects land on a different load-balanced backend node, and
@@ -479,7 +488,40 @@ async def mark_raw_notification_classified(
         )
 
 
-async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, signature: str):
+async def fetch_transaction(
+    session: aiohttp.ClientSession, provider: Provider, signature: str,
+    slot: int | None = None,
+):
+    # Only the explicitly configured provider B may use block hydration.
+    # Provider A remains getTransaction/Yellowstone evidence; the independent
+    # A/B comparison and provider provenance are unchanged.
+    provider_b_id = os.getenv("SOLANA_PROVIDER_B_ID", "").strip()
+    if (
+        PROVIDER_B_BLOCK_HYDRATION_ENABLED
+        and provider_b_id
+        and provider.provider_id == provider_b_id
+        and isinstance(slot, int) and not isinstance(slot, bool) and slot > 0
+    ):
+        block_transaction = await fetch_block_transaction(
+            session, provider, signature, slot,
+            wait_for_slot=_wait_for_provider_slot,
+            record_rate_limit=_record_provider_rate_limit,
+            attempts=GET_TRANSACTION_MAX_ATTEMPTS,
+            timeout_seconds=HTTP_TIMEOUT_SECONDS,
+            max_response_bytes=PROVIDER_B_BLOCK_MAX_RESPONSE_BYTES,
+            commitment=COMMITMENT,
+        )
+        if block_transaction is not None:
+            LOG.debug(
+                "getBlock hydrated provider=%s slot=%s signature=%s",
+                provider.provider_id, slot, signature[:10],
+            )
+            return block_transaction
+        LOG.info(
+            "getBlock fallback to getTransaction provider=%s slot=%s signature=%s",
+            provider.provider_id, slot, signature[:10],
+        )
+
     request = {
         "jsonrpc": "2.0", "id": 1, "method": "getTransaction",
         "params": [signature, {
@@ -958,6 +1000,7 @@ async def load_prehydrated_provider_transactions(
 async def fetch_transactions_from_providers(
     session: aiohttp.ClientSession, preferred: Provider,
     providers: dict[str, Provider] | None, signature: str,
+    slot: int | None = None,
     prehydrated: dict[str, dict] | None = None,
 ) -> list[tuple[Provider, dict]]:
     """Hydrate a signature once per burst and short cache window, retaining provenance.
@@ -994,7 +1037,7 @@ async def fetch_transactions_from_providers(
                     transaction = supplied.get(item.provider_id)
                     if transaction is not None:
                         return item, transaction
-                    return item, await fetch_transaction(session, item, signature)
+                    return item, await fetch_transaction(session, item, signature, slot=slot)
 
                 results = await asyncio.gather(*(fetch(item) for item in ordered))
                 hydrated = [(item, transaction) for item, transaction in results
@@ -1102,7 +1145,7 @@ async def decode_and_persist(
         pool, signature, slot, providers or {},
     )
     provider_transactions = await fetch_transactions_from_providers(
-        session, provider, providers, signature, prehydrated=prehydrated,
+        session, provider, providers, signature, slot=slot, prehydrated=prehydrated,
     )
     expected_sources = len(providers) if providers else 1
     status = "transaction_unavailable"
