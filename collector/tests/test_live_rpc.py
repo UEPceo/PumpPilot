@@ -344,6 +344,30 @@ class LiveReconciliationTests(unittest.TestCase):
         self.assertEqual(result["compute_unit_limit"], 1_400_000)
         self.assertEqual(result["network_fee_lamports"], 12_000)
 
+    def test_finalized_attempt_accounts_for_versioned_loaded_addresses(self):
+        tx = {
+            "slot": 123,
+            "transaction": {
+                "signatures": ["signature-1"],
+                "message": {"accountKeys": [WALLET], "instructions": []},
+            },
+            "meta": {
+                "err": None, "fee": 5_000,
+                "preBalances": [10_000_000, 0, 0],
+                "postBalances": [9_995_000, 0, 0],
+                "preTokenBalances": [], "postTokenBalances": [],
+                "loadedAddresses": {
+                    "writable": ["LoadedWritable111111111111111111111111111"],
+                    "readonly": ["LoadedReadonly1111111111111111111111111"],
+                },
+            },
+        }
+        result = reconcile_finalized_attempt(
+            tx, expected_signature="signature-1", expected_wallet=WALLET,
+        )
+        self.assertEqual(result["network_fee_lamports"], 5_000)
+        self.assertEqual(result["priority_fee_lamports"], 0)
+
     def test_priority_fee_must_not_exceed_meta_fee(self):
         compute_budget = "ComputeBudget111111111111111111111111111111"
         limit = (2).to_bytes(1, "little") + (1_400_000).to_bytes(4, "little")
