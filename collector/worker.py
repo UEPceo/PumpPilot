@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import signal
 import time
 from collections.abc import Callable, Coroutine
@@ -401,7 +402,8 @@ def classify_notification_before_hydration(
             if stack[-1]["program_id"] == program_id:
                 if stack[-1]["instruction"] is not None:
                     return None
-                name = instruction_match.group(1)
+                raw_name = instruction_match.group(1)
+                name = re.sub(r"(?<!^)(?=[A-Z])", "_", raw_name).lower()
                 if name not in known_names:
                     return None
                 stack[-1]["instruction"] = name
