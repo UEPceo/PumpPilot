@@ -928,7 +928,7 @@ def _encode_base58_instruction_data(raw: bytes) -> str:
     while number:
         number, remainder = divmod(number, 58)
         encoded = _B58_ALPHABET[remainder] + encoded
-    leading = len(raw) - len(raw.lstrip(b"\\x00"))
+    leading = len(raw) - len(raw.lstrip(b"\x00"))
     return ("1" * leading) + encoded
 
 
