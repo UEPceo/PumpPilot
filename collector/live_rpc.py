@@ -815,6 +815,13 @@ def _rent_cashflow_evidence(
     pre_lamports: list[int], post_lamports: list[int], expected_wallet: str,
 ) -> dict[str, Any] | None:
     """Track wallet-funded account creation and observed token-account rent refunds."""
+    if meta.get("err") is not None:
+        return {
+            "rent_deposit_lamports": 0, "rent_refund_lamports": 0,
+            "rent_still_locked_lamports": 0, "rent_deposit_accounts": [],
+            "rent_refund_accounts": [], "rent_evidence_complete": True,
+            "rent_source": "finalized_failed_transaction_atomic_rollback",
+        }
     rows = _finalized_instruction_rows(message, meta, account_keys)
     if rows is None:
         return None
@@ -955,6 +962,12 @@ def _jito_tip_evidence(
     account_keys: list[str], expected_wallet: str,
 ) -> dict[str, Any] | None:
     """Return observed SystemProgram tip transfers; None means evidence incomplete."""
+    if meta.get("err") is not None:
+        return {
+            "jito_tip_paid_lamports": 0, "jito_tip_transfer_count": 0,
+            "jito_tip_transfers": [], "jito_tip_evidence_complete": True,
+            "jito_tip_source": "finalized_failed_transaction_atomic_rollback",
+        }
     outer = message.get("instructions")
     inner = meta.get("innerInstructions")
     if not isinstance(outer, list) or not isinstance(inner, list):
