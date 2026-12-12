@@ -35,7 +35,7 @@ def decide_unpause(
         raise ValueError("paper_account_mode_required")
     if live_mode != "disabled":
         raise ValueError("live_control_must_be_disabled")
-    if not isinstance(reason, str) or any(ch in reason for ch in "\\n\\r") or not 8 <= len(reason) <= 160:
+    if not isinstance(reason, str) or any(ch in reason for ch in "\n\r") or not 8 <= len(reason) <= 160:
         raise ValueError("unpause_reason_required")
     cause = None if entry_freeze_cause in {None, ""} else entry_freeze_cause
     if cause == "risk_limit":
