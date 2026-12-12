@@ -65,14 +65,18 @@ class YellowstoneTransactionConversionTests(unittest.TestCase):
         message.header.num_readonly_unsigned_accounts = 1
         message.account_keys.extend([owner, bytes([11]) * 32])
         message.recent_blockhash = bytes([12]) * 32
+        lookup = message.address_table_lookups.add()
+        lookup.account_key = bytes([13]) * 32
+        lookup.writable_indexes = bytes([0])
+        lookup.readonly_indexes = bytes([1])
         instruction = message.instructions.add()
         instruction.program_id_index = 1
         instruction.accounts = bytes([0, 1, 2])
         instruction.data = bytes([1, 2, 3])
         meta = info.meta
         meta.fee = 5000
-        meta.pre_balances.extend([100000, 0])
-        meta.post_balances.extend([95000, 0])
+        meta.pre_balances.extend([100000, 0, 0, 0])
+        meta.post_balances.extend([95000, 0, 0, 0])
         meta.log_messages.extend([
             f"Program {PROGRAM} invoke [1]",
             "Program log: Instruction: Buy",
@@ -114,7 +118,7 @@ class YellowstoneTransactionConversionTests(unittest.TestCase):
         self.assertEqual(message["instructions"][0]["accounts"], [0, 1, 2])
         self.assertEqual(message["instructions"][0]["data"], b58encode(bytes([1, 2, 3])))
         self.assertEqual(result["meta"]["fee"], 5000)
-        self.assertEqual(result["meta"]["preBalances"], [100000, 0])
+        self.assertEqual(result["meta"]["preBalances"], [100000, 0, 0, 0])
         self.assertEqual(result["meta"]["innerInstructions"][0]["instructions"][0]["stackHeight"], 2)
         self.assertEqual(result["meta"]["preTokenBalances"][0]["uiTokenAmount"]["amount"], "100")
         self.assertEqual(result["meta"]["postTokenBalances"][0]["uiTokenAmount"]["amount"], "125")
