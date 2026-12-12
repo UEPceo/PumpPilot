@@ -1,0 +1,83 @@
+# Collector RPC capacity and scaling
+
+## Current safety model
+
+The collector persists WebSocket notifications first, then hydrates each candidate independently through both configured A/B HTTP providers. A transaction is not considered dual-provider evidence when only one side returns it. Provider C (Alchemy) remains an optional dispute tiebreaker and is not a quorum member.
+
+The shared request limiter is per provider. The deployed default is `COLLECTOR_RPC_MIN_INTERVAL_SECONDS=1.5`, which allows at most 40 request slots per minute per provider before background traffic, cooldowns, network latency, or provider-side limits. Because each candidate signature needs one `getTransaction` response from A and one from B, the theoretical paired ceiling is 40 signatures/minute when both providers use the same interval. Actual capacity is lower because background RPC methods share each provider's slot budget.
+
+The VPS diagnostic previously showed approximately 15,051 pending signatures in 15 minutes (about 1,003/minute). That is roughly 25 times the theoretical paired ceiling at the current default. Increasing decode workers alone cannot fix this: workers would mostly wait on the same per-provider gates.
+
+## Per-provider pacing
+
+The collector accepts optional overrides:
+
+- `COLLECTOR_RPC_MIN_INTERVAL_SECONDS_A`
+- `COLLECTOR_RPC_MIN_INTERVAL_SECONDS_B`
+
+Each value maps to the provider ID configured in `SOLANA_PROVIDER_A_ID` or `SOLANA_PROVIDER_B_ID`. If omitted, the existing `COLLECTOR_RPC_MIN_INTERVAL_SECONDS` value is used. Values must be between 0.05 and 60 seconds; invalid settings fail startup. Do not lower an interval without verifying that provider's method-specific quota and observing sustained 429/error rates.
+
+The defaults remain unchanged. The feature exposes independent tuning; it does not automatically increase request rates.
+
+## Runtime diagnostics
+
+The collector emits periodic `rpc_capacity` log lines with:
+
+- total slots granted per provider;
+- decode versus background slot grants;
+- average time spent waiting for a slot;
+- configured minimum interval;
+- current decode waiters and remaining 429 cooldown.
+
+Read them with:
+
+```bash
+cd /opt/PumpPilot
+docker compose --env-file deployment/.env -f deployment/docker-compose.yml logs --since=15m collector 2>&1 | grep 'rpc_capacity'
+```
+
+Interpretation:
+
+- High decode slot wait with almost no background slots means the provider's request budget is dominated by transaction hydration.
+- High background slot grants during a growing pending backlog indicate that non-decode RPC work is consuming material capacity.
+- A non-zero cooldown means a provider returned 429 and the limiter is holding subsequent calls.
+- Different A/B slot counts or wait times can justify different intervals, but only within each provider's documented method and account limits.
+
+## Provider alternatives checked on 11 December 2026
+
+These are candidates for a controlled benchmark, not endorsements or automatic failover targets:
+
+| Provider | Published free access | Mainnet transaction streaming | Assessment for this collector |
+|---|---|---|---|
+| PublicNode | Public HTTP/WS plus a free Allnodes API token | Yellowstone gRPC token available; limits are unpublished | Best zero-cost streaming experiment because PublicNode is already provider A. It can remove A-side per-signature HTTP hydration if its stream carries complete transaction metadata. |
+| Helius | 1M credits/month and 10 RPC requests/second | Mainnet LaserStream is not included in the free plan | Potential HTTP/WS benchmark, but the monthly credit pool is likely too small for sustained high-volume dual reads. |
+| Alchemy | 30M compute units/month and 300 CU/s (published as about 15 RPS) | Solana gRPC is paid, listed from $75/TB | C is currently reserved for dispute tiebreaking; do not silently promote it into the A/B quorum. |
+| Chainstack | Developer plan: 3M request units/month and 5 RPS on Solana mainnet | Mainnet Yellowstone is a paid add-on | Useful as a separate HTTP/WS benchmark, but the free mainnet rate is below the current observed candidate arrival rate. |
+| Solana public RPC | Keyless, shared endpoint | No Yellowstone gRPC | Official documentation warns it is not intended for production and publishes changeable per-IP limits. Keep it as a constrained fallback, not the capacity plan. |
+
+Published plan limits and feature availability change. For each candidate, measure the exact `getTransaction` method cost, 429 rate, historical retention, WebSocket stability, and response completeness. Headline RPS alone is not a sufficient selection metric.
+
+Sources:
+- [PublicNode Solana endpoints and free Yellowstone token](https://solana.publicnode.com/)
+- [Chainstack comparison of free Solana RPC limits](https://chainstack.com/learn/compare/free-solana-rpc/)
+- [Alchemy pricing and compute-unit limits](https://www.alchemy.com/pricing)
+- [Solana public RPC limits and production warning](https://solana.com/developers/docs/references/clusters)
+
+## Higher-throughput ingestion options
+
+The strongest architectural alternative to one HTTP `getTransaction` call per signature is a filtered transaction stream that delivers the transaction payload directly. Solana Yellowstone Geyser supports transaction streams; PublicNode documents a Solana Yellowstone endpoint and says a free API token is required. This is a candidate for a controlled integration test, not an enabled production source.
+
+Potential staged design:
+
+1. Keep the existing A/B pair as the required independent evidence sources.
+2. Test Yellowstone delivery on one provider and compare its signatures, slots, transaction payloads, reconnect gaps, and replay behaviour against that provider's HTTP RPC.
+3. Only replace that provider's hydration path after proving equivalent transaction completeness and provenance.
+4. Keep the other quorum member independent; never count a stream and HTTP endpoint backed by the same provider as two votes.
+5. Keep C as tiebreaker only.
+
+Useful references:
+- [Solana RPC provider selection and workload limits](https://solana.com/developers/docs/rpc/providers)
+- [Solana Yellowstone transaction indexing](https://solana.com/developers/docs/payments/accept-payments/indexing)
+- [PublicNode Solana RPC and Yellowstone gRPC](https://solana.publicnode.com/)
+
+No RPC interval should be raised solely to clear the queue. The acceptance criterion is sustained dual-provider hydration, zero unresolved integrity alerts, and bounded pending growth—not heartbeat freshness alone.

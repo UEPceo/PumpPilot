@@ -43,6 +43,10 @@ class ProviderRateState:
     # callers check this counter without holding the lock so a decode caller
     # that is queued behind background work still jumps the queue.
     decode_waiters: int = 0
+    slot_grants: int = 0
+    decode_slot_grants: int = 0
+    background_slot_grants: int = 0
+    slot_wait_seconds_total: float = 0.0
 
 
 _PROVIDER_RATE_STATES: dict[str, ProviderRateState] = {}
@@ -65,6 +69,55 @@ def provider_id_for_url(url: str) -> str:
     return urlparse(url).hostname or "unknown-provider"
 
 
+def _minimum_interval_seconds(provider_id: str) -> float:
+    """Resolve an optional per-provider interval, falling back to the shared default."""
+    suffix = next((item for item in ("A", "B", "C")
+                   if os.getenv(f"SOLANA_PROVIDER_{item}_ID", "").strip() == provider_id), None)
+    raw = os.getenv(f"COLLECTOR_RPC_MIN_INTERVAL_SECONDS_{suffix}") if suffix else None
+    if raw is None:
+        raw = os.getenv("COLLECTOR_RPC_MIN_INTERVAL_SECONDS", "1.0")
+    try:
+        interval = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("rpc_min_interval_invalid") from exc
+    if not 0.05 <= interval <= 60.0:
+        raise ValueError("rpc_min_interval_out_of_range")
+    return interval
+
+
+def validate_provider_rate_limit_config() -> None:
+    """Validate shared and configured A/B/C pacing values before tasks start."""
+    _minimum_interval_seconds("__unconfigured_provider__")
+    for suffix in ("A", "B", "C"):
+        provider_id = os.getenv(f"SOLANA_PROVIDER_{suffix}_ID", "").strip()
+        if provider_id:
+            _minimum_interval_seconds(provider_id)
+
+
+def provider_rate_metrics_snapshot(reset: bool = False) -> list[dict]:
+    """Return bounded in-memory slot/wait counters for periodic diagnostics."""
+    now = asyncio.get_running_loop().time()
+    result = []
+    for provider_id, state in sorted(_PROVIDER_RATE_STATES.items()):
+        interval = _minimum_interval_seconds(provider_id)
+        result.append({
+            "provider_id": provider_id,
+            "slot_grants": state.slot_grants,
+            "decode_slot_grants": state.decode_slot_grants,
+            "background_slot_grants": state.background_slot_grants,
+            "slot_wait_seconds_total": round(state.slot_wait_seconds_total, 3),
+            "decode_waiters": state.decode_waiters,
+            "cooldown_remaining_seconds": round(max(0.0, state.cooldown_until - now), 2),
+            "minimum_interval_seconds": interval,
+        })
+        if reset:
+            state.slot_grants = 0
+            state.decode_slot_grants = 0
+            state.background_slot_grants = 0
+            state.slot_wait_seconds_total = 0.0
+    return result
+
+
 def _background_max_defer_seconds() -> float:
     try:
         return max(0.0, float(os.getenv("COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS", "5.0")))
@@ -79,6 +132,7 @@ async def wait_for_provider_slot(provider_id: str, priority: str = DEFAULT_PRIOR
         raise ValueError("rpc_priority_unknown")
     state = _provider_rate_state(provider_id)
     loop = asyncio.get_running_loop()
+    requested_at = loop.time()
     if priority == DECODE_PRIORITY:
         state.decode_waiters += 1
     try:
@@ -97,11 +151,14 @@ async def wait_for_provider_slot(provider_id: str, priority: str = DEFAULT_PRIOR
                 if wait <= 0:
                     break
                 await asyncio.sleep(wait)
-            try:
-                interval = max(0.05, float(os.getenv("COLLECTOR_RPC_MIN_INTERVAL_SECONDS", "1.0")))
-            except (TypeError, ValueError):
-                interval = 1.0
+            interval = _minimum_interval_seconds(provider_id)
             state.next_request_at = loop.time() + interval
+            state.slot_grants += 1
+            state.slot_wait_seconds_total += max(0.0, loop.time() - requested_at)
+            if priority == DECODE_PRIORITY:
+                state.decode_slot_grants += 1
+            else:
+                state.background_slot_grants += 1
     finally:
         if priority == DECODE_PRIORITY:
             state.decode_waiters -= 1

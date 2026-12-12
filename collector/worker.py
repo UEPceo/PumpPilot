@@ -57,6 +57,8 @@ from .alchemy_tiebreak import resolve_decode_dispute, set_cu_recorder
 from .rpc_rate_limit import (
     wait_for_provider_slot as _wait_for_provider_slot,
     record_provider_rate_limit as _record_provider_rate_limit,
+    provider_rate_metrics_snapshot as _provider_rate_metrics_snapshot,
+    validate_provider_rate_limit_config as _validate_provider_rate_limit_config,
 )
 
 LOG = logging.getLogger("pumppilot.collector")
@@ -72,7 +74,7 @@ BACKGROUND_TASK_RESTART_DELAY_SECONDS = float(
 )
 PENDING_RETRY_BATCH_SIZE = int(os.getenv("COLLECTOR_PENDING_RETRY_BATCH_SIZE", "20"))
 PENDING_RETRY_INTERVAL_SECONDS = float(os.getenv("COLLECTOR_PENDING_RETRY_INTERVAL_SECONDS", "15"))
-PENDING_RETRY_MAX_CONSECUTIVE_YIELDS = max(1, min(20, int(os.getenv("COLLECTOR_PENDING_RETRY_MAX_CONSECUTIVE_YIELDS", "3"))))
+PENDING_RETRY_MAX_CONSECUTIVE_YIELDS = int(os.getenv("COLLECTOR_PENDING_RETRY_MAX_CONSECUTIVE_YIELDS", "3"))
 PENDING_RETRY_QUEUE_HIGH_WATERMARK = float(os.getenv("COLLECTOR_PENDING_RETRY_QUEUE_HIGH_WATERMARK", "0.60"))
 PENDING_RETRY_QUEUE_LOW_WATERMARK = float(os.getenv("COLLECTOR_PENDING_RETRY_QUEUE_LOW_WATERMARK", "0.25"))
 PENDING_MAX_AGE_SECONDS = int(os.getenv("COLLECTOR_PENDING_MAX_AGE_SECONDS", "900"))
@@ -1201,6 +1203,7 @@ def validate_startup_config() -> None:
     startup. Transient failures (DB, RPC, HTTP) are deliberately NOT
     validated here; the supervisor still restarts those.
     """
+    _validate_provider_rate_limit_config()
     validate_pump_curve_quote_size_config()
     validate_pumpswap_quote_size_config()
     validate_jupiter_quote_size_config()
@@ -1840,6 +1843,32 @@ def install_sigterm_handler() -> _SigtermShutdown | None:
     return handler
 
 
+async def rpc_capacity_diagnostics_loop() -> None:
+    """Emit per-provider RPC slot pressure without changing request pacing."""
+    try:
+        interval = max(15.0, float(os.getenv("COLLECTOR_RPC_DIAGNOSTICS_INTERVAL_SECONDS", "60")))
+    except (TypeError, ValueError):
+        interval = 60.0
+        LOG.warning("invalid COLLECTOR_RPC_DIAGNOSTICS_INTERVAL_SECONDS; using 60")
+    while True:
+        await asyncio.sleep(interval)
+        for item in _provider_rate_metrics_snapshot(reset=True):
+            if (item["slot_grants"] == 0 and item["cooldown_remaining_seconds"] == 0
+                    and item["decode_waiters"] == 0):
+                continue
+            grants = item["slot_grants"]
+            avg_wait = item["slot_wait_seconds_total"] / grants if grants else 0.0
+            LOG.info(
+                "rpc_capacity provider=%s slots=%s decode_slots=%s background_slots=%s "
+                "avg_slot_wait_seconds=%.3f min_interval_seconds=%.3f "
+                "decode_waiters=%s cooldown_remaining_seconds=%.2f",
+                item["provider_id"], grants, item["decode_slot_grants"],
+                item["background_slot_grants"], avg_wait,
+                item["minimum_interval_seconds"], item["decode_waiters"],
+                item["cooldown_remaining_seconds"],
+            )
+
+
 async def main() -> None:
     logging.basicConfig(
         level=os.getenv("LOG_LEVEL", "INFO"),
@@ -1892,6 +1921,7 @@ async def main() -> None:
             ],
             ("reprocess-pending",
              lambda: reprocess_pending(pool, provider_map, session, registry, semaphore, decode_queue)),
+            ("rpc-capacity-diagnostics", lambda: rpc_capacity_diagnostics_loop()),
             ("monitor-loop", lambda: monitor_loop(pool)),
             ("discovery-loop", lambda: discovery_loop(pool)),
             ("launch-checkpoint-loop", lambda: launch_checkpoint_loop(pool)),
