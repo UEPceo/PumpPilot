@@ -924,10 +924,20 @@ def _rent_cashflow_evidence(
                 and post_lamports[index] == 0 and index not in closed_token_indexes):
             return None
 
+    refunds_by_account = {
+        item["account_index"]: item["lamports"] for item in refund_accounts
+    }
+    deposits_by_account = {
+        item["account_index"]: item["lamports"] for item in deposit_accounts
+    }
+    locked_rent = sum(
+        max(0, amount - refunds_by_account.get(index, 0))
+        for index, amount in deposits_by_account.items()
+    )
     return {
         "rent_deposit_lamports": deposits,
         "rent_refund_lamports": refunds,
-        "rent_still_locked_lamports": max(0, deposits - refunds),
+        "rent_still_locked_lamports": locked_rent,
         "rent_deposit_accounts": deposit_accounts,
         "rent_refund_accounts": refund_accounts,
         "rent_evidence_complete": True,
