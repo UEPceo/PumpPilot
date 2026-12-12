@@ -114,10 +114,7 @@ def complete_evidence():
         "first_block_truncated": False,
         "window_deltas": [],
         "window_deltas_truncated": False,
-        "flows": [{
-            "actor": "ext-1", "direction": "inflow_to_token",
-            "observed_at_ms": CREATED_MS + 2_000, "reconciled": True,
-        }],
+        "flows": [],
         "flows_truncated": False,
         "funding_links": [
             {"source": "funder", "destination": "creator-wallet", "agreement": 2},
@@ -308,18 +305,60 @@ def test_bundle_pct_unavailable_when_same_slot_buyer_funding_is_unknown(complete
     assert compute_strategy_evidence(only_creator)["creator_bundle_supply_pct"] == 2.0
 
 
-def test_wash_trade_suspected_true_false_and_unknown(complete_evidence):
+def _wash_round_trip_rows(actors):
+    deltas, flows = [], []
+    for index, actor in enumerate(actors):
+        buy_at = CREATED_MS + 1_000 + index * 1_000
+        sell_at = CREATED_MS + 10_000 + index * 1_000
+        for relation, observed, amount, signature, direction in (
+            ("bought", buy_at, 1_000, f"{actor}-buy", "inflow_to_token"),
+            ("sold", sell_at, -950, f"{actor}-sell", "outflow_from_token"),
+        ):
+            deltas.append({
+                "actor": actor, "relation": relation, "observed_at_ms": observed,
+                "token_delta": amount, "delta_complete": True, "signature": signature,
+            })
+            flows.append({
+                "actor": actor, "direction": direction, "observed_at_ms": observed,
+                "signature": signature, "reconciled": True,
+            })
+    return deltas, flows
+
+
+def test_wash_trade_requires_coordinated_multi_wallet_shared_funder(complete_evidence):
     assert compute_strategy_evidence(complete_evidence)["wash_trade_suspected"] is False
-    washed = {**complete_evidence, "flows": [
-        {"actor": "ext-1", "direction": "inflow_to_token", "observed_at_ms": CREATED_MS + 1_000, "reconciled": True},
-        {"actor": "ext-1", "direction": "outflow_from_token", "observed_at_ms": CREATED_MS + 2_000, "reconciled": True},
-    ]}
-    assert compute_strategy_evidence(washed)["wash_trade_suspected"] is True
-    unreconciled = {**complete_evidence, "flows": [
-        {"actor": "ext-1", "direction": "inflow_to_token", "observed_at_ms": CREATED_MS + 1_000, "reconciled": False},
-        {"actor": "ext-1", "direction": "outflow_from_token", "observed_at_ms": CREATED_MS + 2_000, "reconciled": False},
-    ]}
+
+    # A single wallet buying and selling is not enough to label manipulation.
+    deltas, flows = _wash_round_trip_rows(["ext-1"])
+    single = {**complete_evidence, "window_deltas": deltas, "flows": flows}
+    assert compute_strategy_evidence(single)["wash_trade_suspected"] is False
+
+    # Three synchronized round-trippers without a confirmed shared funder
+    # remain non-positive; funding-query failures are unknown, not clean.
+    deltas, flows = _wash_round_trip_rows(["ext-1", "ext-2", "ext-3"])
+    unlinked = {
+        **complete_evidence, "window_deltas": deltas, "flows": flows,
+        "wash_funding_query_ok": True, "wash_funding_links": [],
+    }
+    assert compute_strategy_evidence(unlinked)["wash_trade_suspected"] is False
+
+    coordinated = {
+        **unlinked,
+        "wash_funding_links": [
+            {"source": "common-funder", "destination": "ext-1", "agreement": 2, "hops": 2},
+            {"source": "common-funder", "destination": "ext-2", "agreement": 2, "hops": 2},
+        ],
+    }
+    assert compute_strategy_evidence(coordinated)["wash_trade_suspected"] is True
+
+    unreconciled = {
+        **coordinated,
+        "flows": [{**row, "reconciled": False} for row in flows],
+    }
     assert compute_strategy_evidence(unreconciled)["wash_trade_suspected"] is None
+
+    unknown_funding = {**coordinated, "wash_funding_query_ok": False}
+    assert compute_strategy_evidence(unknown_funding)["wash_trade_suspected"] is None
 
 
 def test_funding_cluster_false_when_known_funder_does_not_hold(complete_evidence):
