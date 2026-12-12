@@ -747,7 +747,7 @@ def _encode_base58_instruction_data(raw: bytes) -> str:
     while number:
         number, remainder = divmod(number, 58)
         encoded = _B58_ALPHABET[remainder] + encoded
-    leading = len(raw) - len(raw.lstrip(b"\\x00"))
+    leading = len(raw) - len(raw.lstrip(b"\x00"))
     return ("1" * leading) + encoded
 
 
@@ -784,7 +784,16 @@ def _jito_tip_evidence(
         if program_id != _SYSTEM_PROGRAM:
             return
         data = _decode_base58_instruction_data(raw_data)
-        if len(data) < 4 or int.from_bytes(data[:4], "little") != 2:
+        if len(data) < 4:
+            return
+        discriminator = int.from_bytes(data[:4], "little")
+        if discriminator == 11:
+            indexes = _instruction_account_indexes(raw_accounts)
+            if len(indexes) >= 3 and indexes[2] < len(account_keys):
+                if account_keys[indexes[2]] in _JITO_TIP_ACCOUNTS:
+                    raise LiveExecutionError("live_jito_tip_transfer_with_seed_unsupported")
+            return
+        if discriminator != 2:
             return
         if len(data) != 12:
             raise LiveExecutionError("live_jito_tip_transfer_data_invalid")
@@ -882,7 +891,13 @@ def reconcile_finalized_attempt(
         or any(not isinstance(key, str) for key in loaded_writable + loaded_readonly)
     ):
         raise LiveExecutionError("live_finalized_attempt_loaded_addresses_invalid")
-    all_account_keys = account_keys + loaded_writable + loaded_readonly
+    normalized_keys = [
+        key.get("pubkey") if isinstance(key, dict) else key
+        for key in account_keys
+    ]
+    if any(not isinstance(key, str) for key in normalized_keys):
+        raise LiveExecutionError("live_finalized_attempt_account_keys_invalid")
+    all_account_keys = normalized_keys + loaded_writable + loaded_readonly
     if len(pre_lamports) != len(all_account_keys):
         raise LiveExecutionError("live_finalized_attempt_balance_account_count_mismatch")
     error = meta.get("err")
