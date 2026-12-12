@@ -196,6 +196,7 @@ class LiveExecutionIntegrationTests(unittest.IsolatedAsyncioTestCase):
                    WHERE execution_id=$1""",
                 failed["execution_id"], "failed-signature",
                 json.dumps({
+                    "attempt_status": "confirmed_failure",
                     "network_fee_lamports": 3000, "priority_fee_lamports": 500,
                     "jito_tip_paid_lamports": 0, "rent_deposit_lamports": 0,
                     "rent_refund_lamports": 0, "all_in_cost_complete": True,
