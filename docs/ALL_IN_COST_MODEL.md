@@ -23,7 +23,7 @@ The LIVE finalized-attempt producer now:
 - observes Jito tips from top-level and inner SystemProgram transfers to the validated Jito tip-account set, including loaded addresses;
 - records wallet-funded SPL Token/Token-2022 account creation deposits and observed CloseAccount rent refunds;
 - excludes WSOL token principal from rent refunds and reports remaining locked rent separately;
-- treats missing inner instructions, unsupported account-creation patterns, ambiguous sources and untracked closures as unknown;
+- treats missing inner instructions, unsupported account-creation patterns, ambiguous sources, untracked closures and create-then-close token accounts within one attempt as unknown; locked rent is calculated per account so unrelated refunds cannot offset new deposits;
 - treats landed failed transactions as paying `meta.fee` but having zero tip/rent state changes due to Solana transaction atomic rollback.
 
 The pure accounting helper does not fetch RPC data or authenticate provider identity. SHA-256 detects changes to normalized evidence but is not a provider signature. The production caller must derive dual-provider claims only from actual independent finalized RPC reconciliation and retain raw per-provider evidence/provenance.
