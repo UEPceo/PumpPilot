@@ -12,7 +12,7 @@ zero-cost only with dual-provider proof; an unknown outcome is never zero.
 ## Accounting contract
 
 `collector/all_in_cost_model.py` validates and aggregates attempt evidence.
-Every landed attempt must include:
+Every landed attempt must include a canonical SHA-256 digest of the complete evidence object (excluding only the digest field); the validator recomputes it and rejects tampering. Every landed attempt must include:
 
 - finalized status (success or failure), slot, timestamp and evidence digest;
 - dual-RPC agreement;
