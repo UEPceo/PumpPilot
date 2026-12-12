@@ -57,7 +57,7 @@ class NotificationInstructionPrefilterTests(unittest.TestCase):
     def test_known_unsupported_instruction_is_prefiltered(self):
         logs = [f"Program {self.PROGRAM} invoke [1]", "Program log: Instruction: Withdraw",
                 f"Program {self.PROGRAM} success"]
-        registry = {"unsupported": {"program_id": self.PROGRAM, "name": "Withdraw"}}
+        registry = {"unsupported": {"program_id": self.PROGRAM, "name": "withdraw"}}
         self.assertEqual(classify_notification_before_hydration(
             self.notification(logs), self.PROGRAM, registry), "no_matching_instruction")
 
