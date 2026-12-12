@@ -215,6 +215,16 @@ echo "Applying ordered migrations. Migration 052 builds its large index concurre
 echo "Rebuilding API, collector and PAPER runtime from main."
 "${COMPOSE[@]}" up -d --build --force-recreate api collector paper-runtime
 
+# Explicit opt-in only. This worker broadcasts exclusively to its loopback
+# validator and still requires an unfrozen account plus a fresh signed intent.
+localnet_worker_enabled="$("${COMPOSE[@]}" config --format json | python3 -c 'import json,sys; print(str(json.load(sys.stdin)["services"]["localnet-paper-worker"]["environment"].get("PAPER_LOCALNET_WORKER_ENABLED","false")).lower())')"
+if [[ "$localnet_worker_enabled" == "true" ]]; then
+  echo "Starting explicitly enabled loopback-only PAPER localnet worker."
+  "${COMPOSE[@]}" --profile localnet up -d --build --force-recreate localnet-paper-worker
+else
+  echo "PAPER localnet worker remains disabled (PAPER_LOCALNET_WORKER_ENABLED=false)."
+fi
+
 api_ready=false
 for attempt in $(seq 1 60); do
   if "${COMPOSE[@]}" exec -T api python -c \
@@ -258,7 +268,8 @@ FROM (VALUES
   ('065_live_arming_audit.sql'),
   ('067_market_snapshot_ohlcv_lookup_index.sql'),
   ('068_raw_notification_autovacuum_tuning.sql'),
-  ('068_raw_notification_autovacuum_tuning.sql')
+  ('072_paper_localnet_candidate_intents.sql'),
+  ('073_paper_localnet_pump_curve_intents.sql')
 ) AS expected(version)
 LEFT JOIN schema_migrations applied ON applied.version=expected.version
 WHERE applied.version IS NULL;
