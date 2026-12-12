@@ -244,10 +244,9 @@ def transaction_to_rpc_json(info, slot: int) -> dict:
                 "index": int(group.index),
                 "instructions": converted_inner,
             })
-    for token_balance in (
-        [_token_balance(item) for item in meta.pre_token_balances]
-        + [_token_balance(item) for item in meta.post_token_balances]
-    ):
+    pre_token_balances = [_token_balance(item) for item in meta.pre_token_balances]
+    post_token_balances = [_token_balance(item) for item in meta.post_token_balances]
+    for token_balance in pre_token_balances + post_token_balances:
         if token_balance["accountIndex"] >= expected_key_count:
             raise ValueError("yellowstone_token_balance_account_index_invalid")
     rpc_meta = {
@@ -257,8 +256,8 @@ def transaction_to_rpc_json(info, slot: int) -> dict:
         "postBalances": [int(item) for item in meta.post_balances],
         "innerInstructions": inner_instructions,
         "logMessages": None if meta.log_messages_none else list(meta.log_messages),
-        "preTokenBalances": [_token_balance(item) for item in meta.pre_token_balances],
-        "postTokenBalances": [_token_balance(item) for item in meta.post_token_balances],
+        "preTokenBalances": pre_token_balances,
+        "postTokenBalances": post_token_balances,
         "loadedAddresses": {
             "writable": loaded_writable,
             "readonly": loaded_readonly,
