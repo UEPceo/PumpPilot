@@ -90,3 +90,33 @@ The collector now inspects the invocation stack in persisted `logsSubscribe` log
 The filter is deliberately fail-open. Supported or unknown instruction names, missing instruction logs, malformed or unbalanced invocation stacks, nested-CPI ambiguity, truncated logs, and missing IDL registry data continue to dual-provider hydration. Instruction logs emitted by a nested CPI are attributed to the child frame, not the watched parent program. Raw notifications are persisted before classification, and a prefiltered row is marked `no_matching_instruction` with the current decoder version.
 
 This optimization reduces hydration for account-mention notifications and known unsupported Anchor instructions. It does not weaken A/B quorum for supported candidates, alter retry limits, or infer execution from logs. A future IDL addition remains fail-open until the pinned registry is updated.
+
+## PublicNode Yellowstone gRPC (optional provider-A transport)
+
+The collector now has an opt-in confirmed-transaction stream for provider A
+(PublicNode). It can replace A's WebSocket log consumer and supply A's
+transaction payload directly, reducing the normal decode path from two
+`getTransaction` calls to one independent provider-B HTTP call when the
+gRPC payload is already persisted. The existing dual-provider comparison is
+unchanged: PublicNode gRPC is still provider A, provider B remains the second
+independent view, and Alchemy remains tiebreaker-only.
+
+This is not yet a measured throughput result. PublicNode describes its shared
+gRPC endpoint as token-gated and rate-limited/best-effort, but does not publish
+a numeric sustained transaction-stream quota on its endpoint page. Validate
+stream continuity, payload completeness, queue depth, provider-B 429s and
+actual hydrated signatures/minute before changing provider-B pacing.
+
+This removes provider A's per-signature HTTP hydration when the gRPC payload
+has already been durably persisted, but it does **not** remove provider B's
+independent `getTransaction` requirement. With the current 1.5-second
+provider-B interval, the theoretical ceiling remains about 40 signatures/minute
+before background traffic and cooldowns. The observed intake (~1,003 pending
+signatures/minute) is still far above that ceiling. Do not interpret this PR
+as resolving backlog capacity by itself; a second independent high-throughput
+transaction source, a validated batching strategy, or a separately measured
+provider-B rate increase is still required.
+
+The feature defaults to disabled and does not change any live service until
+explicitly enabled in the VPS environment.
+

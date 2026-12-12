@@ -16,10 +16,17 @@ import asyncpg
 import websockets
 
 from .decoder import load_registry
+from .publicnode_yellowstone import (
+    load_publicnode_yellowstone_config,
+    ping_publicnode_yellowstone,
+    validate_publicnode_provider_binding,
+)
 from .worker import load_providers
 
 
-async def probe_provider(provider, program_ids: list[str], timeout: float = 8.0) -> dict:
+async def probe_provider(
+    provider, program_ids: list[str], timeout: float = 8.0, *, probe_websocket: bool = True,
+) -> dict:
     client_timeout = aiohttp.ClientTimeout(total=timeout)
     headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else {}
     async with aiohttp.ClientSession(timeout=client_timeout) as session:
@@ -44,6 +51,15 @@ async def probe_provider(provider, program_ids: list[str], timeout: float = 8.0)
             if body.get("error") or not isinstance(body.get("result"), int):
                 raise RuntimeError("RPC getSlot failed")
             slot = body["result"]
+
+    if not probe_websocket:
+        return {
+            "provider_id": provider.provider_id,
+            "host": urlparse(provider.http_url).hostname,
+            "solana_core": version,
+            "confirmed_slot": slot,
+            "websocket_probe": "skipped_replaced_by_yellowstone",
+        }
 
     ws_headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
     async with websockets.connect(
@@ -114,17 +130,30 @@ async def run_preflight() -> dict:
     if not database_url:
         raise RuntimeError("DATABASE_URL is required")
     providers = load_providers()
+    yellowstone_config = load_publicnode_yellowstone_config()
+    if yellowstone_config.enabled:
+        validate_publicnode_provider_binding(
+            providers[0].provider_id, providers[0].ws_url,
+            providers[0].http_url, yellowstone_config.endpoint,
+        )
     registry = load_registry()
     program_ids = sorted({entry["program_id"] for entry in registry.values()})
     if not program_ids:
         raise RuntimeError("decoder registry contains no program IDs")
     # Probe providers independently; a failure in either blocks staging readiness.
+    async def probe_active_transport(provider):
+        if yellowstone_config.enabled and provider.provider_id == "publicnode":
+            return await probe_provider(provider, program_ids, probe_websocket=False)
+        return await probe_provider(provider, program_ids)
+
     results = await asyncio.gather(
-        *(probe_provider(provider, program_ids) for provider in providers)
+        *(probe_active_transport(provider) for provider in providers)
     )
+    yellowstone = await ping_publicnode_yellowstone(yellowstone_config)
     database = await check_database(database_url, {p.provider_id for p in providers})
     return {"ready_for_observation": True, "mode": "read-only-observation",
-            "providers": results, "database": database,
+            "providers": results, "publicnode_yellowstone": yellowstone,
+            "database": database,
             "limitations": ["No price/liquidity oracle or executable sell quote is validated.",
                             "No paper orders, signing, or live trading are enabled."]}
 

@@ -58,3 +58,12 @@ docker compose -f docker-compose.collector.yml --profile paper-runtime up -d --b
 - The adaptive supervisor deliberately sets `sell_quote_fresh=false`. It may freeze entries, request a reduction or mark exit review, but cannot simulate a trustworthy market exit or execute a sell without a fresh size-specific quote and validated pool depth.
 - Historical scans may be incomplete due provider retention, indexing delay, rate limits, forks or unsupported instructions. Unknown raw transactions remain stored; they are not silently treated as valid decoded swaps.
 - No signing, wallet custody, live trading or automatic exits are implemented.
+
+## PublicNode Yellowstone option
+
+The collector supports an opt-in confirmed Yellowstone gRPC stream for the
+existing PublicNode provider A. It replaces A's WSS log consumer while
+retaining A HTTPS fallback and independent provider B. The gRPC stream does
+not count as a third quorum member. See [COLLECTOR_RUNTIME.md](COLLECTOR_RUNTIME.md#optional-publicnode-yellowstone-transaction-feed)
+for token setup, failure behavior, and the fail-closed quorum contract.
+
