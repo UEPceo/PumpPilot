@@ -3,6 +3,7 @@ import unittest
 
 from collector.publicnode_yellowstone import (
     build_subscribe_request,
+    fallback_notification_from_yellowstone,
     load_publicnode_yellowstone_config,
     matching_program_ids,
     notification_from_yellowstone,
@@ -168,6 +169,21 @@ class YellowstoneTransactionConversionTests(unittest.TestCase):
         del info.meta.loaded_writable_addresses[-1]
         with self.assertRaisesRegex(ValueError, "loaded_address_count_mismatch"):
             transaction_to_rpc_json(info, 12345)
+
+    def test_incomplete_transaction_keeps_logs_for_http_fallback(self):
+        info, signature, *_ = self.make_info()
+        info.meta.inner_instructions_none = True
+        notification = fallback_notification_from_yellowstone(info, 12345)
+        value = notification["params"]["result"]["value"]
+        self.assertEqual(value["signature"], b58encode(signature))
+        self.assertEqual(value["logs"][1], "Program log: Instruction: Buy")
+        self.assertEqual(notification["_transport"], "publicnode_yellowstone_grpc_incomplete_fallback")
+
+    def test_incomplete_fallback_rejects_signature_mismatch(self):
+        info, *_ = self.make_info()
+        info.signature = bytes([14]) * 64
+        with self.assertRaisesRegex(ValueError, "fallback_signature_mismatch"):
+            fallback_notification_from_yellowstone(info, 12345)
 
     def test_rejects_mismatched_signature(self):
         info, *_ = self.make_info()
