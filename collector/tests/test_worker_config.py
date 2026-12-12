@@ -731,7 +731,7 @@ class NotificationPreHydrationFilterTests(unittest.TestCase):
             "err": None,
             "logs": [
                 "Program ComputeBudget111111111111111111111111111111 invoke [1]",
-                "Program 9KGuApSJZmxHaFzk7pYM6W3feZvowVT1q6thnEGsTfzv success",
+                "Program ComputeBudget111111111111111111111111111111 success",
             ],
         })
         self.assertEqual(
