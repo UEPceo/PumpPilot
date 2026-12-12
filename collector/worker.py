@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import re
 import signal
 import time
@@ -1552,6 +1553,7 @@ async def consume_publicnode_yellowstone(
                         provider.provider_id, config.endpoint,
                     )
                     first_update = False
+                    delay = 1.0
                 kind = update.WhichOneof("update_oneof")
                 if kind == "slot":
                     slot = int(update.slot.slot)
@@ -1603,15 +1605,19 @@ async def consume_publicnode_yellowstone(
             if callable(code):
                 try:
                     status = code()
-                    reason = f"grpc_{getattr(status, 'name', 'error')}"
+                    status_name = getattr(status, "name", "error")
+                    reason = f"grpc_{status_name}"
+                    if status_name in {"UNAUTHENTICATED", "PERMISSION_DENIED", "INVALID_ARGUMENT", "UNIMPLEMENTED"}:
+                        delay = config.reconnect_max_seconds
                 except Exception:
                     pass
+            retry_in = random.uniform(delay * 0.8, delay * 1.2)
             LOG.warning(
                 "provider disconnected id=%s transport=yellowstone_grpc endpoint=%s reason=%s retry_in=%.1fs",
-                provider.provider_id, config.endpoint, reason, delay,
+                provider.provider_id, config.endpoint, reason, retry_in,
             )
             await mark_provider_disconnected(pool, provider.provider_id, reason)
-            await asyncio.sleep(delay)
+            await asyncio.sleep(retry_in)
             delay = min(delay * 2, config.reconnect_max_seconds)
 
 
