@@ -24,7 +24,9 @@ from .publicnode_yellowstone import (
 from .worker import load_providers
 
 
-async def probe_provider(provider, program_ids: list[str], timeout: float = 8.0) -> dict:
+async def probe_provider(
+    provider, program_ids: list[str], timeout: float = 8.0, *, probe_websocket: bool = True,
+) -> dict:
     client_timeout = aiohttp.ClientTimeout(total=timeout)
     headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else {}
     async with aiohttp.ClientSession(timeout=client_timeout) as session:
@@ -49,6 +51,15 @@ async def probe_provider(provider, program_ids: list[str], timeout: float = 8.0)
             if body.get("error") or not isinstance(body.get("result"), int):
                 raise RuntimeError("RPC getSlot failed")
             slot = body["result"]
+
+    if not probe_websocket:
+        return {
+            "provider_id": provider.provider_id,
+            "host": urlparse(provider.http_url).hostname,
+            "solana_core": version,
+            "confirmed_slot": slot,
+            "websocket_probe": "skipped_replaced_by_yellowstone",
+        }
 
     ws_headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
     async with websockets.connect(
@@ -131,7 +142,15 @@ async def run_preflight() -> dict:
         raise RuntimeError("decoder registry contains no program IDs")
     # Probe providers independently; a failure in either blocks staging readiness.
     results = await asyncio.gather(
-        *(probe_provider(provider, program_ids) for provider in providers)
+        *(
+            probe_provider(
+                provider, program_ids,
+                probe_websocket=not (
+                    yellowstone_config.enabled and provider.provider_id == "publicnode"
+                ),
+            )
+            for provider in providers
+        )
     )
     yellowstone = await ping_publicnode_yellowstone(yellowstone_config)
     database = await check_database(database_url, {p.provider_id for p in providers})
