@@ -1,0 +1,232 @@
+"""Bounded provider-B getBlock hydration helpers.
+
+The caller owns provider selection and the fallback to getTransaction. This
+module only extracts an exact, complete transaction view from a confirmed block.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from collections import OrderedDict
+from typing import Any
+
+LOG = logging.getLogger("pumppilot.collector.block_hydration")
+
+CACHE_TTL_SECONDS = 12.0
+CACHE_MAX_BLOCKS = 2
+CACHE_MAX_BYTES = 32 * 1024 * 1024
+DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+_BLOCK_CACHE: OrderedDict[int, tuple[float, dict[str, Any], int]] = OrderedDict()
+_BLOCK_INFLIGHT: dict[int, asyncio.Task] = {}
+_BLOCK_LOCK = asyncio.Lock()
+
+
+def clear_block_cache() -> None:
+    """Clear process-local cache; intended for deterministic tests and shutdown."""
+    _BLOCK_CACHE.clear()
+    _BLOCK_INFLIGHT.clear()
+
+
+def extract_transaction_from_block(
+    block: dict[str, Any], *, slot: int, signature: str,
+) -> dict[str, Any] | None:
+    """Return one exact signature as getTransaction-shaped data, or fail closed."""
+    if not isinstance(block, dict) or not isinstance(slot, int) or slot <= 0:
+        return None
+    transactions = block.get("transactions")
+    if not isinstance(transactions, list):
+        return None
+
+    matches: list[dict[str, Any]] = []
+    for entry in transactions:
+        if not isinstance(entry, dict):
+            continue
+        transaction = entry.get("transaction")
+        if not isinstance(transaction, dict):
+            continue
+        signatures = transaction.get("signatures")
+        if isinstance(signatures, list) and signatures and signatures[0] == signature:
+            matches.append(entry)
+    if len(matches) != 1:
+        return None
+
+    entry = matches[0]
+    transaction = entry.get("transaction")
+    meta = entry.get("meta")
+    if not isinstance(transaction, dict) or not isinstance(meta, dict):
+        return None
+    message = transaction.get("message")
+    signatures = transaction.get("signatures")
+    if not isinstance(message, dict) or not isinstance(signatures, list) or not signatures:
+        return None
+    if signatures[0] != signature:
+        return None
+
+    required_meta = (
+        "fee", "err", "preBalances", "postBalances", "innerInstructions",
+        "logMessages", "preTokenBalances", "postTokenBalances",
+    )
+    if any(key not in meta for key in required_meta):
+        return None
+    if (isinstance(meta.get("fee"), bool) or not isinstance(meta.get("fee"), int)
+            or not isinstance(meta.get("preBalances"), list)
+            or not isinstance(meta.get("postBalances"), list)
+            or not isinstance(meta.get("preTokenBalances"), list)
+            or not isinstance(meta.get("postTokenBalances"), list)):
+        return None
+
+    # Address-table transactions require loaded addresses to decode account
+    # indices correctly. Missing them must trigger the caller's getTransaction fallback.
+    lookups = message.get("addressTableLookups")
+    if lookups and not isinstance(meta.get("loadedAddresses"), dict):
+        return None
+    if isinstance(meta.get("loadedAddresses"), dict):
+        loaded = meta["loadedAddresses"]
+        if not isinstance(loaded.get("writable", []), list) or not isinstance(loaded.get("readonly", []), list):
+            return None
+
+    version = entry.get("version")
+    if version not in (None, "legacy", 0, 1):
+        return None
+
+    return {
+        "slot": slot,
+        "blockTime": block.get("blockTime"),
+        "transaction": transaction,
+        "meta": meta,
+        "signature": signature,
+    }
+
+
+def _cache_bytes() -> int:
+    return sum(item[2] for item in _BLOCK_CACHE.values())
+
+
+async def _fetch_block(
+    session, provider, slot: int, *,
+    wait_for_slot, record_rate_limit, attempts: int, timeout_seconds: float,
+    max_response_bytes: int,
+) -> tuple[dict[str, Any] | None, int]:
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getBlock",
+        "params": [slot, {
+            "commitment": "confirmed",
+            "encoding": "json",
+            "transactionDetails": "full",
+            "rewards": False,
+            "maxSupportedTransactionVersion": 1,
+        }],
+    }
+    for attempt in range(attempts):
+        delay = min(0.5 * (2 ** attempt), 2.0)
+        try:
+            await wait_for_slot(provider.provider_id, priority="decode")
+            headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
+            async with session.post(
+                provider.http_url, json=request, headers=headers,
+                timeout=timeout_seconds,
+            ) as response:
+                if response.status in (401, 403):
+                    LOG.warning("getBlock authorization rejected provider=%s status=%s fail_closed=true",
+                                provider.provider_id, response.status)
+                    return None, 0
+                if response.status == 429 or response.status >= 500:
+                    retry_after = response.headers.get("Retry-After")
+                    if response.status == 429:
+                        delay = record_rate_limit(provider.provider_id, retry_after)
+                    if attempt + 1 < attempts:
+                        await asyncio.sleep(delay)
+                        continue
+                    return None, 0
+                response.raise_for_status()
+                if response.content_length is not None and response.content_length > max_response_bytes:
+                    LOG.warning("getBlock response cap exceeded provider=%s slot=%s bytes=%s",
+                                provider.provider_id, slot, response.content_length)
+                    return None, 0
+                raw = await response.content.read(max_response_bytes + 1)
+                if len(raw) > max_response_bytes:
+                    LOG.warning("getBlock response cap exceeded provider=%s slot=%s cap_bytes=%s",
+                                provider.provider_id, slot, max_response_bytes)
+                    return None, len(raw)
+                body = json.loads(raw)
+                if body.get("error"):
+                    error = body["error"]
+                    code = error.get("code") if isinstance(error, dict) else "unknown"
+                    LOG.info("getBlock RPC unavailable provider=%s slot=%s code=%s",
+                             provider.provider_id, slot, code)
+                    if attempt + 1 < attempts and code in (-32005, -32004, -32002):
+                        await asyncio.sleep(delay)
+                        continue
+                    return None, len(raw)
+                block = body.get("result")
+                if not isinstance(block, dict):
+                    return None, len(raw)
+                return block, len(raw)
+        except Exception as exc:
+            # Do not leak endpoint URLs, bearer tokens, or exception messages.
+            if attempt + 1 < attempts:
+                await asyncio.sleep(delay)
+                continue
+            LOG.info("getBlock transport unavailable provider=%s slot=%s reason=%s",
+                     provider.provider_id, slot, type(exc).__name__)
+            return None, 0
+    return None, 0
+
+
+async def fetch_block_transaction(
+    session, provider, signature: str, slot: int, *,
+    wait_for_slot, record_rate_limit, attempts: int = 2,
+    timeout_seconds: float = 8.0,
+    max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+) -> dict[str, Any] | None:
+    """Fetch/cache one slot and return the exact complete signature transaction."""
+    if not isinstance(slot, int) or isinstance(slot, bool) or slot <= 0:
+        return None
+    loop = asyncio.get_running_loop()
+    async with _BLOCK_LOCK:
+        now = loop.time()
+        cached = _BLOCK_CACHE.get(slot)
+        if cached is not None:
+            expires, block, _size = cached
+            if expires > now:
+                _BLOCK_CACHE.move_to_end(slot)
+                return extract_transaction_from_block(block, slot=slot, signature=signature)
+            _BLOCK_CACHE.pop(slot, None)
+        task = _BLOCK_INFLIGHT.get(slot)
+        if task is None:
+            async def load():
+                block, size = await _fetch_block(
+                    session, provider, slot, wait_for_slot=wait_for_slot,
+                    record_rate_limit=record_rate_limit, attempts=attempts,
+                    timeout_seconds=timeout_seconds, max_response_bytes=max_response_bytes,
+                )
+                if block is not None and 0 < size <= CACHE_MAX_BYTES:
+                    async with _BLOCK_LOCK:
+                        now_inner = loop.time()
+                        for key, (expiry, _value, _bytes) in list(_BLOCK_CACHE.items()):
+                            if expiry <= now_inner:
+                                _BLOCK_CACHE.pop(key, None)
+                        while _BLOCK_CACHE and (
+                            len(_BLOCK_CACHE) >= CACHE_MAX_BLOCKS
+                            or _cache_bytes() + size > CACHE_MAX_BYTES
+                        ):
+                            _BLOCK_CACHE.popitem(last=False)
+                        if size <= CACHE_MAX_BYTES:
+                            _BLOCK_CACHE[slot] = (now_inner + CACHE_TTL_SECONDS, block, size)
+                return block
+
+            task = asyncio.create_task(load())
+            _BLOCK_INFLIGHT[slot] = task
+
+            def cleanup(done: asyncio.Task) -> None:
+                if _BLOCK_INFLIGHT.get(slot) is done:
+                    _BLOCK_INFLIGHT.pop(slot, None)
+
+            task.add_done_callback(cleanup)
+    block = await asyncio.shield(task)
+    return extract_transaction_from_block(block, slot=slot, signature=signature) if block else None
