@@ -42,9 +42,11 @@ def generate() -> None:
     for filename, (before, after) in replacements.items():
         path = OUTPUT_DIR / filename
         source = path.read_text(encoding="utf-8")
-        if before not in source:
+        if before in source:
+            source = source.replace(before, after)
+        elif after not in source:
             raise RuntimeError(f"yellowstone_generated_import_anchor_missing:{filename}")
-        path.write_text(source.replace(before, after), encoding="utf-8")
+        path.write_text(source, encoding="utf-8")
 
     required = ("geyser_pb2.py", "geyser_pb2_grpc.py", "solana_storage_pb2.py")
     missing = [name for name in required if not (OUTPUT_DIR / name).is_file()]
