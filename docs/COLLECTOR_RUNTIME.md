@@ -9,7 +9,10 @@ The worker requires exactly two independent providers, each with a WSS endpoint 
 For each logs notification:
 1. Update provider heartbeat and high-water slot.
 2. Persist the complete raw notification in `collector_raw_notifications`.
-3. Fetch the confirmed transaction through the same provider's HTTPS endpoint.
+3. Obtain the confirmed provider-specific transaction view: provider A may use
+   its optional PublicNode Yellowstone gRPC payload; otherwise the collector
+   fetches through that provider's HTTPS endpoint. Provider B remains HTTPS
+   hydrated so the second independent view is preserved.
 4. Decode outer and CPI instructions in execution order against the pinned IDL snapshots.
 5. Persist supported create/buy/sell observations and wallet graph evidence idempotently.
 
@@ -215,3 +218,44 @@ The Rust engine now includes a dependency-free HMAC-SHA256 HTTP client for the t
 PaperBook exposes copy-on-write open_persisted/close_persisted methods. They build a candidate in-memory state, persist the corresponding fill and position snapshot, and publish the candidate only after the API acknowledges the database commit. A lost response can be retried with the same idempotency key. The Rust HMAC implementation is checked against a fixed cross-language vector matching the Python API verifier.
 
 The client is started by the collector Compose stack as the `paper-runtime` service, which runs continuously (`PAPER_OBSERVATION_MINUTES: "0"`). Startup snapshot deserialization/restoration is wired into the long-running Rust paper process, and periodic reconciliation runs on `PAPER_RECONCILE_INTERVAL_SECONDS` (default 15 s). The HTTP calls are synchronous and intended for paper orchestration, not a latency-sensitive live execution path.
+
+## Optional PublicNode Yellowstone transaction feed
+
+Provider A can optionally consume confirmed transactions through PublicNode's
+Yellowstone gRPC endpoint instead of its WebSocket `logsSubscribe` consumer.
+This is a transport change for the existing `publicnode` provider ID, not a
+third provider or an additional quorum vote. Provider B remains independent.
+Provider A's HTTPS URL remains configured for HTTP fallback and other
+read-only RPC work; its WSS URL remains available for preflight/fallback
+operations but its log consumer is not started while Yellowstone is enabled.
+
+Enable only after creating a free Allnodes/PublicNode token and placing it in
+the VPS secret environment (never in Git or chat):
+
+- `COLLECTOR_PUBLICNODE_GRPC_ENABLED=true`
+- `COLLECTOR_PUBLICNODE_GRPC_ENDPOINT=solana-yellowstone-grpc.publicnode.com:443`
+- `COLLECTOR_PUBLICNODE_GRPC_TOKEN=<secret>`
+
+The client authenticates with the Yellowstone `x-token` metadata header and
+subscribes at `confirmed` commitment to Pump/PumpSwap program account keys
+plus confirmed slot updates. A gRPC transaction is converted from the pinned
+Yellowstone protobuf schema into the same transaction JSON shape consumed by
+the existing decoder, then persisted in provider A's `raw_transaction`
+column before queueing. The decoder reuses that provider-specific durable
+payload and hydrates only missing provider views. A successful decode still
+requires both provider A and independent provider B transaction evidence.
+Alchemy remains a dispute tiebreaker only.
+
+The stream has bounded stale detection and exponential reconnect. No
+`from_slot` replay is assumed because PublicNode's published endpoint page
+does not specify a replay window or guarantee. During a stream interruption,
+provider B's independent WSS feed can still discover candidates and provider
+A HTTPS remains the fallback for A-side transaction evidence; if B discovers
+a candidate before its gRPC sibling row is persisted, the decoder may still
+make the A HTTPS call. This is intentional fail-safe behavior, not a quorum
+relaxation.
+
+The feature is disabled by default. The preflight performs an authenticated
+Yellowstone Ping when enabled. The token must be configured on the VPS before
+enabling the flag; do not paste it into ChatGPT or commit it to the repository.
+
