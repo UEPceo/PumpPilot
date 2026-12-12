@@ -18,7 +18,9 @@ from collector.live_rpc import (
     RpcEndpoint,
     _validate_rpc_pair,
     broadcast_idempotently,
+    reconcile_dual_finalized_attempts,
     reconcile_dual_finalized_swaps,
+    reconcile_finalized_attempt,
     reconcile_finalized_swap,
     resolve_mainnet_rpc_endpoints,
     simulate_signed_on_two_rpcs,
@@ -279,6 +281,44 @@ class LiveUnsignedSimulationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LiveReconciliationTests(unittest.TestCase):
+    def test_finalized_failed_attempt_records_network_fee_without_claiming_all_in(self):
+        tx = _tx({
+            "err": {"InstructionError": [2, "Custom"]},
+            "fee": 7_500,
+            "preBalances": [10_000_000_000],
+            "postBalances": [9_999_992_500],
+            "preTokenBalances": [],
+            "postTokenBalances": [],
+        })
+        result = reconcile_finalized_attempt(
+            tx, expected_signature="signature-1", expected_wallet=WALLET,
+        )
+        self.assertEqual(result["attempt_status"], "confirmed_failure")
+        self.assertEqual(result["network_fee_lamports"], 7_500)
+        self.assertIsNone(result["priority_fee_lamports"])
+        self.assertIsNone(result["jito_tip_paid_lamports"])
+        self.assertFalse(result["all_in_cost_complete"])
+
+    def test_dual_finalized_attempts_require_matching_provider_metadata(self):
+        meta = {
+            "err": {"InstructionError": [0, "Custom"]},
+            "fee": 8_000,
+            "preBalances": [10_000_000_000],
+            "postBalances": [9_999_992_000],
+            "preTokenBalances": [], "postTokenBalances": [],
+        }
+        tx_a, tx_b = _tx(meta), _tx(dict(meta))
+        result = reconcile_dual_finalized_attempts(
+            tx_a, tx_b, expected_signature="signature-1", expected_wallet=WALLET,
+        )
+        self.assertTrue(result["dual_rpc_reconciled"])
+        self.assertEqual(result["attempt_status"], "confirmed_failure")
+        tx_b["meta"]["fee"] = 9_000
+        with self.assertRaisesRegex(LiveExecutionError, "provider_metadata_disagreement"):
+            reconcile_dual_finalized_attempts(
+                tx_a, tx_b, expected_signature="signature-1", expected_wallet=WALLET,
+            )
+
     def test_reconciles_buy_using_native_debit_when_wsol_ata_is_closed(self):
         tx = _tx({
             "err": None,
