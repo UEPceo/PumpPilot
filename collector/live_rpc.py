@@ -1137,7 +1137,9 @@ def reconcile_finalized_attempt(
         message, meta, all_account_keys, pre_lamports, post_lamports, expected_wallet,
     )
     all_in_complete = (
-        priority is not None and jito is not None and rent is not None
+        priority is not None
+        and jito is not None and jito.get("jito_tip_evidence_complete") is True
+        and rent is not None and rent.get("rent_evidence_complete") is True
     )
     return {
         "attempt_status": status,
