@@ -883,6 +883,7 @@ def _rent_cashflow_evidence(
 
     refunds = 0
     refund_accounts: list[dict[str, Any]] = []
+    closed_token_indexes: set[int] = set()
     for row in rows:
         if row["program_id"] not in _TOKEN_PROGRAMS or not row["data"] or row["data"][0] != 9:
             continue
@@ -890,10 +891,12 @@ def _rent_cashflow_evidence(
         if len(indexes) < 3:
             raise LiveExecutionError("live_rent_close_account_instruction_invalid")
         account_index, destination_index, authority_index = indexes[:3]
-        if row["account_addresses"][1] != expected_wallet:
-            continue
         token = pre_tokens.get(account_index)
-        if token is None or account_index in post_tokens:
+        if token is None:
+            continue
+        if row["account_addresses"][1] != expected_wallet:
+            return None
+        if account_index in post_tokens:
             raise LiveExecutionError("live_rent_close_account_token_balance_missing")
         if post_lamports[account_index] != 0 or pre_lamports[account_index] <= 0:
             raise LiveExecutionError("live_rent_close_account_balance_mismatch")
@@ -904,11 +907,17 @@ def _rent_cashflow_evidence(
             raise LiveExecutionError("live_rent_native_account_balance_invalid")
         refund = pre_lamports[account_index] - token_amount
         refunds += refund
+        closed_token_indexes.add(account_index)
         refund_accounts.append({
             "account": row["account_addresses"][0],
             "lamports": refund,
             "account_index": account_index,
         })
+
+    for index in pre_tokens:
+        if (index not in post_tokens and pre_lamports[index] > 0
+                and post_lamports[index] == 0 and index not in closed_token_indexes):
+            return None
 
     return {
         "rent_deposit_lamports": deposits,
