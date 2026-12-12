@@ -37,6 +37,93 @@ class FakeResponse:
             raise ClientResponseError(None, (), status=self.status, request_info=None, history=())
 
 
+class RawNotificationAtomicPrefilterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_plain_raw_insert_persists_prefilter_status_in_one_statement(self):
+        from collector.worker import store_raw_notification
+        from collector.decoder import DECODER_VERSION
+
+        class Connection:
+            def __init__(self):
+                self.calls = []
+            async def fetchrow(self, sql, *args):
+                self.calls.append((sql, args))
+                return {"id": 99}
+
+        class Acquire:
+            def __init__(self, connection):
+                self.connection = connection
+            async def __aenter__(self):
+                return self.connection
+            async def __aexit__(self, *args):
+                return False
+
+        class Pool:
+            def __init__(self):
+                self.connection = Connection()
+            def acquire(self):
+                return Acquire(self.connection)
+
+        pool = Pool()
+        raw_id = await store_raw_notification(
+            pool, "provider-a", "signature-a", 123, "program-a",
+            {"logs": ["conclusive unsupported"]}, "no_matching_instruction",
+        )
+        self.assertEqual(raw_id, 99)
+        self.assertEqual(len(pool.connection.calls), 1)
+        sql, args = pool.connection.calls[0]
+        self.assertIn("decode_status,decoder_version,last_decode_attempt_at", sql)
+        self.assertIn("COALESCE($6,'pending')", sql)
+        self.assertIn("CASE WHEN $6::text IS NULL THEN NULL ELSE $7 END", sql)
+        self.assertEqual(args[5:], ("no_matching_instruction", DECODER_VERSION))
+
+    async def test_yellowstone_raw_insert_persists_prefilter_status_in_one_statement(self):
+        from collector.worker import store_raw_yellowstone_notification
+        from collector.decoder import DECODER_VERSION
+
+        class Connection:
+            def __init__(self):
+                self.calls = []
+            async def fetchrow(self, sql, *args):
+                self.calls.append((sql, args))
+                return {"id": 100}
+
+        class Acquire:
+            def __init__(self, connection):
+                self.connection = connection
+            async def __aenter__(self):
+                return self.connection
+            async def __aexit__(self, *args):
+                return False
+
+        class Pool:
+            def __init__(self):
+                self.connection = Connection()
+            def acquire(self):
+                return Acquire(self.connection)
+
+        pool = Pool()
+        raw_id = await store_raw_yellowstone_notification(
+            pool, "provider-a", "signature-b", 124, "program-a",
+            {"logs": ["conclusive unsupported"]}, {"transaction": "raw"},
+            "failed_transaction",
+        )
+        self.assertEqual(raw_id, 100)
+        self.assertEqual(len(pool.connection.calls), 1)
+        sql, args = pool.connection.calls[0]
+        self.assertIn("decode_status,decoder_version,last_decode_attempt_at", sql)
+        self.assertIn("COALESCE($7,'pending')", sql)
+        self.assertIn("CASE WHEN $7::text IS NULL THEN NULL ELSE $8 END", sql)
+        self.assertEqual(args[6:], ("failed_transaction", DECODER_VERSION))
+
+    async def test_invalid_prefilter_status_is_rejected_before_database_write(self):
+        from collector.worker import store_raw_notification
+        with self.assertRaisesRegex(ValueError, "unsupported_raw_notification_prefilter_status"):
+            await store_raw_notification(
+                object(), "provider-a", "signature-c", 125, "program-a", {},
+                "decoded",
+            )
+
+
 class NotificationInstructionPrefilterTests(unittest.TestCase):
     PROGRAM = "PumpProgram111111111111111111111111111111111"
     CHILD = "NestedProgram1111111111111111111111111111111"
