@@ -533,6 +533,7 @@ def _wash_trade(evidence: dict) -> bool | None:
         flow_index[key] = flow
 
     by_actor: dict[str, dict[str, list[tuple[int, int]]]] = {}
+    matched_flow_keys = set()
     for row in evidence.get("window_deltas") or []:
         if not _in_window(row, created, end):
             continue
@@ -556,8 +557,12 @@ def _wash_trade(evidence: dict) -> bool | None:
             or flow.get("observed_at_ms") != observed
         ):
             return None
+        matched_flow_keys.add((signature, actor, direction))
         entry = by_actor.setdefault(actor, {"bought": [], "sold": []})
         entry[relation].append((observed, amount))
+
+    if set(flow_index) != matched_flow_keys:
+        return None
 
     round_trippers = {}
     for actor, events in by_actor.items():
