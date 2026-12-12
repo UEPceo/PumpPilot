@@ -37,6 +37,81 @@ class FakeResponse:
             raise ClientResponseError(None, (), status=self.status, request_info=None, history=())
 
 
+class NotificationInstructionPrefilterTests(unittest.TestCase):
+    PROGRAM = "PumpProgram111111111111111111111111111111111"
+    CHILD = "NestedProgram1111111111111111111111111111111"
+    REGISTRY = {
+        "known-unsupported": {"program_id": PROGRAM, "name": "withdraw"},
+        "known-supported": {"program_id": PROGRAM, "name": "buy"},
+    }
+
+    def notification(self, logs):
+        return {"params": {"result": {"value": {"err": None, "logs": logs}}}}
+
+    def test_unrelated_account_mention_is_prefiltered(self):
+        logs = [f"Program {self.CHILD} invoke [1]", "Program log: Instruction: Transfer",
+                f"Program {self.CHILD} success"]
+        self.assertEqual(classify_notification_before_hydration(
+            self.notification(logs), self.PROGRAM, self.REGISTRY), "no_matching_instruction")
+
+    def test_known_unsupported_instruction_is_prefiltered(self):
+        logs = [f"Program {self.PROGRAM} invoke [1]", "Program log: Instruction: Withdraw",
+                f"Program {self.PROGRAM} success"]
+        registry = {"unsupported": {"program_id": self.PROGRAM, "name": "withdraw"}}
+        self.assertEqual(classify_notification_before_hydration(
+            self.notification(logs), self.PROGRAM, registry), "no_matching_instruction")
+
+    def test_supported_instruction_fails_open_to_hydration(self):
+        logs = [f"Program {self.PROGRAM} invoke [1]", "Program log: Instruction: Buy",
+                f"Program {self.PROGRAM} success"]
+        self.assertIsNone(classify_notification_before_hydration(
+            self.notification(logs), self.PROGRAM, self.REGISTRY))
+
+    def test_unknown_instruction_fails_open(self):
+        logs = [f"Program {self.PROGRAM} invoke [1]",
+                "Program log: Instruction: NewInstructionNotInPinnedIdl",
+                f"Program {self.PROGRAM} success"]
+        self.assertIsNone(classify_notification_before_hydration(
+            self.notification(logs), self.PROGRAM, self.REGISTRY))
+
+    def test_missing_idl_registry_fails_open(self):
+        logs = [f"Program {self.PROGRAM} invoke [1]", "Program log: Instruction: Withdraw",
+                f"Program {self.PROGRAM} success"]
+        self.assertIsNone(classify_notification_before_hydration(
+            self.notification(logs), self.PROGRAM, {}))
+
+    def test_malformed_invocation_depth_and_mismatched_exit_fail_open(self):
+        bad_depth = [f"Program {self.PROGRAM} invoke [2]",
+                     "Program log: Instruction: Withdraw", f"Program {self.PROGRAM} success"]
+        bad_exit = [f"Program {self.PROGRAM} invoke [1]", "Program log: Instruction: Withdraw",
+                    f"Program {self.CHILD} success"]
+        self.assertIsNone(classify_notification_before_hydration(
+            self.notification(bad_depth), self.PROGRAM, self.REGISTRY))
+        self.assertIsNone(classify_notification_before_hydration(
+            self.notification(bad_exit), self.PROGRAM, self.REGISTRY))
+
+    def test_truncated_logs_fail_open(self):
+        logs = [f"Program {self.PROGRAM} invoke [1]", "Program log: Instruction: Withdraw",
+                "Log truncated"]
+        self.assertIsNone(classify_notification_before_hydration(
+            self.notification(logs), self.PROGRAM, self.REGISTRY))
+
+    def test_nested_cpi_instruction_is_not_attributed_to_parent_program(self):
+        logs = [f"Program {self.PROGRAM} invoke [1]", f"Program {self.CHILD} invoke [2]",
+                "Program log: Instruction: Buy", f"Program {self.CHILD} success",
+                "Program log: Instruction: Withdraw", f"Program {self.PROGRAM} success"]
+        self.assertEqual(classify_notification_before_hydration(
+            self.notification(logs), self.PROGRAM, self.REGISTRY), "no_matching_instruction")
+
+    def test_missing_instruction_log_and_unbalanced_stack_fail_open(self):
+        missing = [f"Program {self.PROGRAM} invoke [1]", f"Program {self.PROGRAM} success"]
+        unbalanced = [f"Program {self.PROGRAM} invoke [1]", "Program log: Instruction: Withdraw"]
+        self.assertIsNone(classify_notification_before_hydration(
+            self.notification(missing), self.PROGRAM, self.REGISTRY))
+        self.assertIsNone(classify_notification_before_hydration(
+            self.notification(unbalanced), self.PROGRAM, self.REGISTRY))
+
+
 class FakeSession:
     def __init__(self, responses):
         self.responses = iter(responses)
@@ -656,7 +731,7 @@ class NotificationPreHydrationFilterTests(unittest.TestCase):
             "err": None,
             "logs": [
                 "Program ComputeBudget111111111111111111111111111111 invoke [1]",
-                "Program 9KGuApSJZmxHaFzk7pYM6W3feZvowVT1q6thnEGsTfzv success",
+                "Program ComputeBudget111111111111111111111111111111 success",
             ],
         })
         self.assertEqual(
