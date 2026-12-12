@@ -2,7 +2,7 @@
 
 > Documento de trabajo para que otro agente pueda seguir la tarea paso a paso.
 > Fecha de redacción: 10 dic 2026; última actualización: 12 dic 2026. Estado
-> del repositorio verificado contra `main @ b4921d97` (PR #454 integrada).
+> del repositorio verificado contra `main @ 15dd3fe` (PR #454 y actualización del roadmap integradas).
 > Último HEAD comunicado para la VPS:
 > `bf017f514becd47a98aad429f0e1e2137a023132`; no se ha verificado despliegue.
 > Los cambios de GitHub posteriores a ese checkout no implican despliegue.
@@ -23,14 +23,18 @@ haya cohorte cerrada, `expected_gross_edge_fraction` sigue en `None`,
 fail-closed. Si el edge no aparece en los datos, se alarga la calibración; no
 se fabrica un número para abrir la puerta.
 
-## 1. Estado actual verificado (12 dic 2026, `main @ 0e763502`)
+## 1. Estado actual verificado (12 dic 2026, `main @ 15dd3fe`)
 
-El baseline LIVE y C13 (#425) siguen integrados. La PR #449 añade un probe
-read-only de `getBlock` y está fusionada en `main`; la PR #448 (métricas
-Yellowstone) tiene CI verde pero sigue abierta en draft; la PR #450 (hydration
-`getBlock` de proveedor B) sigue abierta en draft y su CI está en curso. Los
-merges no implican despliegue ni activación en VPS. No se ha autorizado ni
-realizado activación LIVE, signing o broadcast.
+El baseline LIVE y C13 (#425) siguen integrados. Las PR #449, #452, #453 y
+#454 están fusionadas en `main`; #454 añade el gate de wash coordinado de alta
+precisión. La PR #448 (métricas Yellowstone) sigue abierta en draft. La PR
+#450 (hydration `getBlock` de proveedor B) sigue abierta en draft con el job
+Collector relanzado tras cancelación. La PR #455 (reconciliación de intentos
+finalizados y costes diarios) sigue abierta en draft; se añadió una corrección
+para incluir los costes de ambas patas cuando el round-trip cierra después de
+medianoche y su CI está en curso. Los merges no implican despliegue ni
+activación en VPS. No se ha autorizado ni realizado activación LIVE, signing
+o broadcast.
 
 ### 1.1 Los 6 frentes LIVE — HECHO
 
