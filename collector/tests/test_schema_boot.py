@@ -23,6 +23,10 @@ class SchemaBootTests(unittest.TestCase):
             concurrent_index_name("059_decoded_events_observed_at_index.sql"),
             "idx_collector_decoded_events_observed_at",
         )
+        self.assertEqual(
+            concurrent_index_name("067_market_snapshot_ohlcv_lookup_index.sql"),
+            "idx_market_snapshots_ohlcv_lookup",
+        )
         self.assertIsNone(concurrent_index_name("054_jupiter_unsigned_order_transactions.sql"))
         for name, index_name in CONCURRENT_INDEX_MIGRATIONS.items():
             self.assertTrue(index_name.isidentifier())
