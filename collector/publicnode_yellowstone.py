@@ -252,6 +252,36 @@ def build_subscribe_request(program_ids: list[str]):
     return request
 
 
+async def ping_publicnode_yellowstone(
+    config: PublicNodeYellowstoneConfig, timeout_seconds: float = 8.0,
+) -> dict:
+    """Verify TLS, token authentication and the PublicNode Yellowstone service."""
+    if not config.enabled:
+        return {"enabled": False, "checked": False}
+    channel = grpc.aio.secure_channel(
+        config.endpoint,
+        grpc.ssl_channel_credentials(),
+        options=[("grpc.max_receive_message_length", GRPC_MAX_RECEIVE_BYTES)],
+    )
+    try:
+        stub = geyser_pb2_grpc.GeyserStub(channel)
+        response = await stub.Ping(
+            geyser_pb2.PingRequest(count=1),
+            metadata=(("x-token", config.token),),
+            timeout=timeout_seconds,
+        )
+        if int(response.count) != 1:
+            raise RuntimeError("publicnode_yellowstone_ping_mismatch")
+        return {
+            "enabled": True,
+            "checked": True,
+            "endpoint": config.endpoint,
+            "authenticated": True,
+        }
+    finally:
+        await channel.close()
+
+
 async def publicnode_yellowstone_updates(config: PublicNodeYellowstoneConfig, program_ids: list[str]):
     """Yield one stream's updates; caller owns reconnect/backoff and health persistence."""
     if not config.enabled:
