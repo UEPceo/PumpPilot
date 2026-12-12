@@ -3,6 +3,7 @@ import os
 import unittest
 from datetime import datetime, timezone
 from decimal import Decimal
+from unittest.mock import patch
 from uuid import uuid4
 
 import asyncpg
@@ -114,13 +115,17 @@ class LiveExecutionIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
             # Arming does not consult the kill switch (the gate is the
             # enforcement point), so it succeeds while the switch is engaged.
-            result = await arm_account(
-                self.pool, self.account_id, action="armed",
-                operator="int-test", reason="integration arm, approved test",
-                cluster="mainnet-beta", capital_sol=Decimal("100"),
-                max_trade_sol=Decimal("0.5"), max_daily_loss_sol=Decimal("1"),
-                max_open_positions=2,
-            )
+            with patch.dict(os.environ, {
+                "SOLANA_PROVIDER_A_ID": "live-exec-a",
+                "SOLANA_PROVIDER_B_ID": "live-exec-b",
+            }):
+                result = await arm_account(
+                    self.pool, self.account_id, action="armed",
+                    operator="int-test", reason="integration arm, approved test",
+                    cluster="mainnet-beta", capital_sol=Decimal("100"),
+                    max_trade_sol=Decimal("0.5"), max_daily_loss_sol=Decimal("1"),
+                    max_open_positions=2,
+                )
             self.assertEqual(result["status"], "armed")
             state = await load_live_gate_state(conn, str(self.account_id))
             self.assertEqual(
