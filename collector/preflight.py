@@ -19,6 +19,7 @@ from .decoder import load_registry
 from .publicnode_yellowstone import (
     load_publicnode_yellowstone_config,
     ping_publicnode_yellowstone,
+    validate_publicnode_provider_binding,
 )
 from .worker import load_providers
 
@@ -119,8 +120,11 @@ async def run_preflight() -> dict:
         raise RuntimeError("DATABASE_URL is required")
     providers = load_providers()
     yellowstone_config = load_publicnode_yellowstone_config()
-    if yellowstone_config.enabled and providers[0].provider_id != "publicnode":
-        raise RuntimeError("PublicNode Yellowstone can only replace provider A when provider A is publicnode")
+    if yellowstone_config.enabled:
+        validate_publicnode_provider_binding(
+            providers[0].provider_id, providers[0].ws_url,
+            providers[0].http_url, yellowstone_config.endpoint,
+        )
     registry = load_registry()
     program_ids = sorted({entry["program_id"] for entry in registry.values()})
     if not program_ids:
