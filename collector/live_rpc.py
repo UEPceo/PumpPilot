@@ -767,6 +767,12 @@ def _jito_tip_evidence(
     account_keys: list[str], expected_wallet: str,
 ) -> dict[str, Any] | None:
     """Return observed SystemProgram tip transfers; None means evidence incomplete."""
+    if meta.get("err") is not None:
+        return {
+            "jito_tip_paid_lamports": 0, "jito_tip_transfer_count": 0,
+            "jito_tip_transfers": [], "jito_tip_evidence_complete": True,
+            "jito_tip_source": "finalized_failed_transaction_atomic_rollback",
+        }
     outer = message.get("instructions")
     inner = meta.get("innerInstructions")
     if not isinstance(outer, list) or not isinstance(inner, list):
