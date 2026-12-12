@@ -387,18 +387,29 @@ async def live_daily_realized_pnl_lamports(
         account_id, day_start,
     )
     attempt_cash_costs = await conn.fetchval(
-        """SELECT COALESCE(SUM(
-             (final_evidence->>'network_fee_lamports')::numeric
-             + (final_evidence->>'jito_tip_paid_lamports')::numeric
-             + (final_evidence->>'rent_deposit_lamports')::numeric
-             - (final_evidence->>'rent_refund_lamports')::numeric
+        """WITH closed_trades AS (
+             SELECT buy.execution_id AS buy_execution_id
+             FROM live_executions AS sell
+             JOIN live_executions AS buy ON buy.execution_id=sell.closes_execution_id
+             WHERE sell.account_id=$1 AND sell.leg='sell' AND sell.status='reconciled'
+               AND sell.reconciled_at >= $2
+           )
+           SELECT COALESCE(SUM(
+             (execution.final_evidence->>'network_fee_lamports')::numeric
+             + (execution.final_evidence->>'jito_tip_paid_lamports')::numeric
+             + (execution.final_evidence->>'rent_deposit_lamports')::numeric
+             - (execution.final_evidence->>'rent_refund_lamports')::numeric
            ), 0)
-           FROM live_executions
-           WHERE account_id=$1 AND created_at >= $2
-             AND signature IS NOT NULL
+           FROM live_executions AS execution
+           WHERE execution.account_id=$1
+             AND execution.signature IS NOT NULL
              AND (
-               status='reconciled'
-               OR (status='failed' AND final_evidence->>'attempt_status'
+               execution.created_at >= $2
+               OR execution.execution_id IN (SELECT buy_execution_id FROM closed_trades)
+             )
+             AND (
+               execution.status='reconciled'
+               OR (execution.status='failed' AND execution.final_evidence->>'attempt_status'
                    IN ('confirmed_success','confirmed_failure'))
              )""",
         account_id, day_start,
