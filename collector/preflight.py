@@ -16,6 +16,10 @@ import asyncpg
 import websockets
 
 from .decoder import load_registry
+from .publicnode_yellowstone import (
+    load_publicnode_yellowstone_config,
+    ping_publicnode_yellowstone,
+)
 from .worker import load_providers
 
 
@@ -114,6 +118,9 @@ async def run_preflight() -> dict:
     if not database_url:
         raise RuntimeError("DATABASE_URL is required")
     providers = load_providers()
+    yellowstone_config = load_publicnode_yellowstone_config()
+    if yellowstone_config.enabled and providers[0].provider_id != "publicnode":
+        raise RuntimeError("PublicNode Yellowstone can only replace provider A when provider A is publicnode")
     registry = load_registry()
     program_ids = sorted({entry["program_id"] for entry in registry.values()})
     if not program_ids:
@@ -122,9 +129,11 @@ async def run_preflight() -> dict:
     results = await asyncio.gather(
         *(probe_provider(provider, program_ids) for provider in providers)
     )
+    yellowstone = await ping_publicnode_yellowstone(yellowstone_config)
     database = await check_database(database_url, {p.provider_id for p in providers})
     return {"ready_for_observation": True, "mode": "read-only-observation",
-            "providers": results, "database": database,
+            "providers": results, "publicnode_yellowstone": yellowstone,
+            "database": database,
             "limitations": ["No price/liquidity oracle or executable sell quote is validated.",
                             "No paper orders, signing, or live trading are enabled."]}
 
