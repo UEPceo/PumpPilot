@@ -15,7 +15,16 @@ from urllib.parse import urlparse
 import grpc
 
 from .decoder import b58encode
-from .yellowstone_generated import geyser_pb2, geyser_pb2_grpc
+
+
+def _proto_modules():
+    try:
+        from .yellowstone_generated import geyser_pb2, geyser_pb2_grpc
+    except ImportError as exc:
+        raise RuntimeError(
+            "yellowstone_proto_bindings_missing: run python -m collector.generate_yellowstone_proto"
+        ) from exc
+    return geyser_pb2, geyser_pb2_grpc
 
 
 DEFAULT_ENDPOINT = "solana-yellowstone-grpc.publicnode.com:443"
@@ -239,6 +248,7 @@ def matching_program_ids(transaction: dict, program_ids: list[str]) -> list[str]
 
 
 def build_subscribe_request(program_ids: list[str]):
+    geyser_pb2, _ = _proto_modules()
     if not program_ids or any(not isinstance(item, str) or not item for item in program_ids):
         raise ValueError("yellowstone_program_ids_required")
     request = geyser_pb2.SubscribeRequest(
@@ -258,6 +268,7 @@ async def ping_publicnode_yellowstone(
     """Verify TLS, token authentication and the PublicNode Yellowstone service."""
     if not config.enabled:
         return {"enabled": False, "checked": False}
+    geyser_pb2, geyser_pb2_grpc = _proto_modules()
     channel = grpc.aio.secure_channel(
         config.endpoint,
         grpc.ssl_channel_credentials(),
@@ -286,6 +297,7 @@ async def publicnode_yellowstone_updates(config: PublicNodeYellowstoneConfig, pr
     """Yield one stream's updates; caller owns reconnect/backoff and health persistence."""
     if not config.enabled:
         raise RuntimeError("collector_publicnode_grpc_disabled")
+    geyser_pb2, geyser_pb2_grpc = _proto_modules()
     channel = grpc.aio.secure_channel(
         config.endpoint,
         grpc.ssl_channel_credentials(),
