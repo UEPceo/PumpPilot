@@ -2,8 +2,9 @@
 
 > Documento de trabajo para que otro agente pueda seguir la tarea paso a paso.
 > Fecha de redacción: 10 dic 2026; última actualización: 12 dic 2026. Estado
-> del repositorio verificado contra `main @ 0e763502` (PR #449). Último HEAD
-> comunicado para la VPS: `bf017f514becd47a98aad429f0e1e2137a023132`.
+> del repositorio verificado contra `main @ b4921d97` (PR #454 integrada).
+> Último HEAD comunicado para la VPS:
+> `bf017f514becd47a98aad429f0e1e2137a023132`; no se ha verificado despliegue.
 > Los cambios de GitHub posteriores a ese checkout no implican despliegue.
 > Actualizar este documento en cada cambio de fase: cambiar el Estado, la fecha
 > y el commit de `main`, nunca borrar el historial de lo ya hecho.
@@ -621,3 +622,18 @@ Fracciones del capital inicial; USD al punto de diseño de 100 $:
   abiertas, CI por job y bloqueos; trabaja en lo que bloquee o se pueda
   mejorar; sin LIVE, fondos, firmas ni broadcast; sin cambios en la VPS sin
   sí explícito del usuario.
+
+
+## 10. Seguimiento de trabajo — 12 dic 2026, actualización verificada
+
+Estado de GitHub, no de VPS:
+
+- **PR #452 y #453:** integradas previamente. #452 incorpora el modelo de coste por intento con estados landed success/failure/not-landed/unknown; meta.fee se cuenta una sola vez, los tips solo cuando se observan y rent deposit/refund se separan. El helper no autentica por sí mismo la identidad de proveedores: el caller debe aportar reconciliación dual real y conservar provenance.
+- **PR #454:** integrada en main, merge commit b4921d97e684db0f5becb422a354b55bb2b4de9a; CI 7/7 verde. La señal de wash requiere ≥3 wallets round-trip, ≥80 % sell-through, sincronía temporal y ancestro común de funding SOL/WSOL confirmado por dos proveedores. Un patrón aislado de compra/venta no se etiqueta como wash. Los enlaces de funding no prueban titularidad común.
+- **PR #455:** abierta en draft. Captura intentos finalizados fallidos, atribución de priority fee desde instrucciones Compute Budget, incluye fallos landed en el coste diario y bloquea BUY cuando el ledger está incompleto o hay intentos unresolved. Se corrigió el corte temporal del PnL: al cerrar una operación hoy, el cálculo incluye los costes de ambas ejecuciones BUY/SELL aunque una se haya creado antes de medianoche. Prueba de integración añadida para BUY del día anterior. Nuevo CI del head 81a1da9867c1e550a2eb9d99449a81d24bd22c95 en cola al actualizar este apartado; no fusionar hasta 7/7 verde sobre el head final y base actualizada.
+- **PR #450:** abierta en draft. El job de Collector fue cancelado y se relanzó individualmente; al último sondeo estaba in_progress. Flag COLLECTOR_PROVIDER_B_BLOCK_HYDRATION_ENABLED=false; no habilitar sin CI verde y prueba de carga controlada.
+- **Costes all-in aún incompletos:** Jito tip y ATA/WSOL rent todavía no se producen como evidencia transaction-bound en #455. Por tanto all_in_cost_complete=false y execution_ready=false deben mantenerse; no considerar el expectancy all-in ni abrir la puerta de BUY LIVE.
+- **Siguiente secuencia de código:** terminar #455 y su ledger de intentos; implementar detección exacta de Jito tip (instrucciones top-level + inner instructions, cuentas tip validadas, ALT y evidencia completa); después ATA/WSOL rent (creación, saldo bloqueado, cierre y refund observado); luego reconstrucción histórica de métricas netas. En paralelo continuar anti-rug/anti-bundle, wallet freshness con cobertura explícita, exits dinámicos, sizing por expectancy neta y walk-forward OOS con rugs/dead/no-trades.
+- **Operaciones:** no se han realizado cambios en VPS, servicios, base de datos, PAPER pause/freeze, signing, broadcast ni activación LIVE. El HEAD de VPS sigue siendo el último comunicado, no una verificación actual.
+
+La secuencia y las puertas de decisión de las secciones anteriores siguen vigentes; esta actualización no autoriza despliegue ni activación.
