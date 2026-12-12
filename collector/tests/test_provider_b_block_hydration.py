@@ -83,7 +83,7 @@ class ProviderBBlockHydrationTests(unittest.TestCase):
             self.block, slot=123, signature="sig-1",
         ))
 
-    def test_invalid_slot_is_rejected(self):
+    def test_boolean_slot_is_rejected(self):\n        self.assertIsNone(extract_transaction_from_block(\n            self.block, slot=True, signature="sig-1",\n        ))\n\n    def test_invalid_slot_is_rejected(self):
         self.assertIsNone(extract_transaction_from_block(
             self.block, slot=0, signature="sig-1",
         ))
