@@ -157,6 +157,7 @@ class LiveExecutionIntegrationTests(unittest.IsolatedAsyncioTestCase):
             buy_id = buy["execution_id"]
             await conn.execute(
                 """UPDATE live_executions SET status='reconciled', reconciled_at=now(),
+                     created_at=now()-interval '1 day',
                      signature=$2, final_evidence=$3::jsonb WHERE execution_id=$1""",
                 buy_id, "buy-success-signature",
                 json.dumps({
