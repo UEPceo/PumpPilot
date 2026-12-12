@@ -57,9 +57,9 @@ class YellowstoneDurableHydrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_loads_only_slot_matched_provider_specific_transactions(self):
         rows = [
-            {"provider_id": "publicnode", "raw_transaction": json.dumps({"slot": 100, "source": "grpc"})},
-            {"provider_id": "solana-public", "raw_transaction": {"slot": 99, "source": "stale"}},
-            {"provider_id": "unknown", "raw_transaction": {"slot": 100, "source": "foreign"}},
+            {"provider_id": "publicnode", "raw_transaction": json.dumps({"slot": 100, "source": "grpc", "transaction": {"signatures": ["signature"]}, "meta": {}})},
+            {"provider_id": "solana-public", "raw_transaction": {"slot": 99, "source": "stale", "transaction": {"signatures": ["signature"]}, "meta": {}}},
+            {"provider_id": "unknown", "raw_transaction": {"slot": 100, "source": "foreign", "transaction": {"signatures": ["signature"]}, "meta": {}}},
         ]
         pool = FakePool(rows)
         result = await load_prehydrated_provider_transactions(
@@ -70,8 +70,8 @@ class YellowstoneDurableHydrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_conflicting_durable_payloads_for_one_provider_fail_closed(self):
         rows = [
-            {"provider_id": "publicnode", "raw_transaction": {"slot": 100, "value": "a"}},
-            {"provider_id": "publicnode", "raw_transaction": {"slot": 100, "value": "b"}},
+            {"provider_id": "publicnode", "raw_transaction": {"slot": 100, "value": "a", "transaction": {"signatures": ["signature"]}, "meta": {}}},
+            {"provider_id": "publicnode", "raw_transaction": {"slot": 100, "value": "b", "transaction": {"signatures": ["signature"]}, "meta": {}}},
         ]
         result = await load_prehydrated_provider_transactions(
             FakePool(rows), "signature", 100, self.providers,
