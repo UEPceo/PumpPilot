@@ -9,7 +9,10 @@ The worker requires exactly two independent providers, each with a WSS endpoint 
 For each logs notification:
 1. Update provider heartbeat and high-water slot.
 2. Persist the complete raw notification in `collector_raw_notifications`.
-3. Fetch the confirmed transaction through the same provider's HTTPS endpoint.
+3. Obtain the confirmed provider-specific transaction view: provider A may use
+   its optional PublicNode Yellowstone gRPC payload; otherwise the collector
+   fetches through that provider's HTTPS endpoint. Provider B remains HTTPS
+   hydrated so the second independent view is preserved.
 4. Decode outer and CPI instructions in execution order against the pinned IDL snapshots.
 5. Persist supported create/buy/sell observations and wallet graph evidence idempotently.
 
