@@ -129,6 +129,13 @@ services:
       SOLANA_PROVIDER_B_WS: ${SOLANA_PROVIDER_B_WS:?Set independent provider B WSS}
       SOLANA_PROVIDER_B_HTTP: ${SOLANA_PROVIDER_B_HTTP:?Set independent provider B HTTPS}
       SOLANA_PROVIDER_B_BEARER_TOKEN: ${SOLANA_PROVIDER_B_BEARER_TOKEN:-}
+      # Optional PublicNode Yellowstone feed replaces provider A's WSS consumer.
+      # It remains the same provider-A quorum member; B stays independent.
+      COLLECTOR_PUBLICNODE_GRPC_ENABLED: ${COLLECTOR_PUBLICNODE_GRPC_ENABLED:-false}
+      COLLECTOR_PUBLICNODE_GRPC_ENDPOINT: ${COLLECTOR_PUBLICNODE_GRPC_ENDPOINT:-solana-yellowstone-grpc.publicnode.com:443}
+      COLLECTOR_PUBLICNODE_GRPC_TOKEN: ${COLLECTOR_PUBLICNODE_GRPC_TOKEN:-}
+      COLLECTOR_PUBLICNODE_GRPC_STALE_SECONDS: ${COLLECTOR_PUBLICNODE_GRPC_STALE_SECONDS:-45}
+      COLLECTOR_PUBLICNODE_GRPC_RECONNECT_MAX_SECONDS: ${COLLECTOR_PUBLICNODE_GRPC_RECONNECT_MAX_SECONDS:-30}
       # Optional tiebreaker provider C (Alchemy): witness and decode
       # tiebreaker only, no websocket, no quorum vote. Optional so the
       # collector still starts with only the A/B pair configured.
