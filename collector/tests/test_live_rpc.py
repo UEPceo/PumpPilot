@@ -597,6 +597,44 @@ class LiveReconciliationTests(unittest.TestCase):
         self.assertEqual(result["rent_refund_lamports"], rent)
         self.assertEqual(result["rent_still_locked_lamports"], rent)
 
+    def test_created_and_closed_token_account_in_one_attempt_is_unknown(self):
+        system = "11111111111111111111111111111111"
+        token_program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        rent = 2_039_280
+        create_data = (
+            (0).to_bytes(4, "little") + rent.to_bytes(8, "little")
+            + (165).to_bytes(8, "little") + bytes(Pubkey.from_string(token_program))
+        )
+        tx = _tx({
+            "err": None, "fee": 5_000,
+            "preBalances": [10_000_000, 0, 0],
+            "postBalances": [9_995_000, 0, 0],
+            "preTokenBalances": [], "postTokenBalances": [],
+            "innerInstructions": [{
+                "index": 0,
+                "instructions": [{
+                    "programIdIndex": 1, "accounts": [0, 2],
+                    "data": _b58(create_data),
+                }],
+            }],
+        })
+        tx["transaction"]["message"] = {
+            "accountKeys": [WALLET, system, "NewTokenAccount1111111111111111111111111111", token_program],
+            "instructions": [{
+                "programIdIndex": 1, "accounts": [0, 2],
+                "data": _b58(create_data),
+            }, {
+                "programIdIndex": 3, "accounts": [2, 0, 0],
+                "data": _b58(bytes([9])),
+            }],
+        }
+        result = reconcile_finalized_attempt(
+            tx, expected_signature="signature-1", expected_wallet=WALLET,
+        )
+        self.assertIsNone(result["rent_deposit_lamports"])
+        self.assertFalse(result["rent_evidence_complete"])
+        self.assertFalse(result["all_in_cost_complete"])
+
     def test_finalized_attempt_records_actual_token_account_rent_refund(self):
         token_program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
         ata = "TokenAccount111111111111111111111111111111"
