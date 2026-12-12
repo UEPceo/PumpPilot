@@ -837,7 +837,7 @@ def _rent_cashflow_evidence(
             if row["account_addresses"][0] != expected_wallet:
                 continue
             lamports = int.from_bytes(data[4:12], "little")
-            created_owner = str(Pubkey.from_bytes(data[20:52]))
+            created_owner = _encode_base58_instruction_data(data[20:52])
             if created_owner not in _TOKEN_PROGRAMS:
                 return None
             if lamports <= 0 or pre_lamports[new_account_index] != 0 or post_lamports[new_account_index] < lamports:
