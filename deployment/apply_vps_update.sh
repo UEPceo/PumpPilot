@@ -256,7 +256,8 @@ FROM (VALUES
   ('062_raw_notification_expired_status.sql'),
   ('063_paper_single_open_position_and_risk_review.sql'),
   ('065_live_arming_audit.sql'),
-  ('067_market_snapshot_ohlcv_lookup_index.sql')
+  ('067_market_snapshot_ohlcv_lookup_index.sql'),
+  ('068_raw_notification_autovacuum_tuning.sql')
 ) AS expected(version)
 LEFT JOIN schema_migrations applied ON applied.version=expected.version
 WHERE applied.version IS NULL;
@@ -484,6 +485,23 @@ echo "Retry fairness index: valid"
 echo "Raw received_at index: valid"
 echo "Decoded observed_at index: valid"
 echo "OHLCV market snapshot lookup index: valid"
+raw_autovacuum_ok="$(db_query "
+SELECT
+  COALESCE((SELECT option_value::float <= 0.02
+    FROM pg_options_to_table((SELECT reloptions FROM pg_class
+      WHERE oid='collector_raw_notifications'::regclass))
+    WHERE option_name='autovacuum_vacuum_scale_factor'), FALSE)
+  AND
+  COALESCE((SELECT option_value::int <= 50000
+    FROM pg_options_to_table((SELECT reloptions FROM pg_class
+      WHERE oid='collector_raw_notifications'::regclass))
+    WHERE option_name='autovacuum_vacuum_threshold'), FALSE);
+")"
+if [[ "$raw_autovacuum_ok" != "t" ]]; then
+  echo "ERROR: raw notification autovacuum safeguards are missing." >&2
+  exit 1
+fi
+echo "Raw notification autovacuum: tuned"
 echo "Jupiter unsigned transaction hash columns: present"
 echo "Durable LIVE execution control: $live_control_mode"
 echo "Configured PAPER account: $paper_account_state"
