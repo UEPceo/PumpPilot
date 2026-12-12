@@ -63,6 +63,7 @@ from .raw_retention import (
 )
 from .migrate import assert_required_schema
 from .provider_pair import TIEBREAKER_ENDPOINT_LABEL, configured_tiebreaker_id
+from .yellowstone_stream_metrics import YellowstoneStreamWindow
 from .tiebreaker_cu_usage import make_db_cu_recorder
 from .alchemy_tiebreak import resolve_decode_dispute, set_cu_recorder
 from .rpc_rate_limit import (
@@ -1549,6 +1550,7 @@ async def consume_publicnode_yellowstone(
     if not config.enabled or provider.provider_id != "publicnode":
         raise RuntimeError("publicnode_yellowstone_provider_binding_invalid")
     program_ids = sorted({entry["program_id"] for entry in registry.values()})
+    metrics = YellowstoneStreamWindow()
     delay = 1.0
     while True:
         try:
@@ -1613,6 +1615,9 @@ async def consume_publicnode_yellowstone(
                     )
 
                 received_at = datetime.now(timezone.utc)
+                persisted_rows = 0
+                prefiltered_rows = 0
+                enqueued_rows = 0
                 for program_id in matched_programs:
                     if transaction is not None:
                         raw_id = await store_raw_yellowstone_notification(
@@ -1626,16 +1631,34 @@ async def consume_publicnode_yellowstone(
                         )
                     if raw_id is None:
                         continue
+                    persisted_rows += 1
                     prefilter_status = classify_notification_before_hydration(
                         notification, program_id, registry,
                     )
                     if prefilter_status is not None:
+                        prefiltered_rows += 1
                         await mark_raw_notification_classified(pool, raw_id, prefilter_status)
                         continue
                     enqueue_persisted_notification(
                         decode_queue, (provider, raw_id, signature, slot, received_at),
                         provider.provider_id,
                     )
+                    enqueued_rows += 1
+                metrics.record(
+                    protobuf_bytes=int(update.transaction.ByteSize()),
+                    complete=transaction is not None,
+                    program_match_confirmed=bool(transaction is not None and matched_programs),
+                    persisted_raw_rows=persisted_rows,
+                    prefiltered_raw_rows=prefiltered_rows,
+                    enqueued_raw_rows=enqueued_rows,
+                )
+                capacity = metrics.snapshot_if_due(
+                    queue_depth=decode_queue.qsize(),
+                    queue_capacity=decode_queue.maxsize,
+                )
+                if capacity is not None:
+                    LOG.info("yellowstone_stream_capacity provider=%s metrics=%s",
+                             provider.provider_id, json.dumps(capacity, sort_keys=True))
             raise ConnectionError("publicnode_yellowstone_stream_ended")
         except asyncio.CancelledError:
             raise
