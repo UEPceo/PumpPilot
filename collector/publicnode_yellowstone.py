@@ -64,6 +64,8 @@ def load_publicnode_yellowstone_config(env=None) -> PublicNodeYellowstoneConfig:
         raise RuntimeError("collector_publicnode_grpc_timing_out_of_range")
     if enabled and not token:
         raise RuntimeError("collector_publicnode_grpc_token_required")
+    if enabled:
+        _proto_modules()
     return PublicNodeYellowstoneConfig(
         enabled=enabled,
         endpoint=endpoint,
