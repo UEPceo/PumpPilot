@@ -5,3 +5,7 @@ websockets==15.0.1
 # Solana Foundation Turnkey-backed signer; currently used for read-only availability preflight only.
 solana-keychain[turnkey]==2.0.0
 solders==0.29.0
+
+# Optional PublicNode Yellowstone transaction stream.
+grpcio==1.86.0
+protobuf==7.37.0
