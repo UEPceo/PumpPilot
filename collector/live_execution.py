@@ -1014,6 +1014,43 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
                     "signature": signature, "rebroadcasted": False}
         await wait_finalized_on_two_rpcs(session, rpc_a, rpc_b, signature, timeout_seconds=timeout_seconds)
         tx_a, tx_b = await fetch_finalized_transaction_pair(session, rpc_a, rpc_b, signature)
+        attempt = reconcile_dual_finalized_attempts(
+            tx_a, tx_b, expected_signature=signature, expected_wallet=execution["wallet"],
+        )
+        if attempt["attempt_status"] == "confirmed_failure":
+            failure_evidence = {**attempt, "recovered_after_restart": True,
+                                "all_in_cost_complete": False}
+            await append_execution_event(
+                conn, execution_id, "provider_finalized", "rpc_a",
+                {"slot": attempt["finalized_slot"], "attempt_status": attempt["attempt_status"],
+                 "network_fee_lamports": attempt["network_fee_lamports"]},
+                signature=signature, slot=attempt["finalized_slot"],
+            )
+            await append_execution_event(
+                conn, execution_id, "provider_finalized", "rpc_b",
+                {"slot": attempt["finalized_slot"], "attempt_status": attempt["attempt_status"],
+                 "network_fee_lamports": attempt["network_fee_lamports"]},
+                signature=signature, slot=attempt["finalized_slot"],
+            )
+            if status == "finalized":
+                await transition_execution(conn, execution_id, "finalized", "unknown",
+                                            failure_code="live_onchain_transaction_failed")
+                status = "unknown"
+            await transition_execution(
+                conn, execution_id, status, "failed", final_evidence=failure_evidence,
+                failure_code="live_onchain_transaction_failed",
+            )
+            await append_execution_event(
+                conn, execution_id, "execution_failed", "dual_rpc", failure_evidence,
+                signature=signature, slot=attempt["finalized_slot"],
+            )
+            return {
+                "status": "failed_on_chain", "execution_id": str(execution_id),
+                "signature": signature, "recovered": True, "rebroadcasted": False,
+                "network_fee_lamports": attempt["network_fee_lamports"],
+                "all_in_cost_complete": False, "paper_fill_created": False,
+                "live_enabled": False,
+            }
         reconciled = reconcile_dual_finalized_swaps(
             tx_a, tx_b, expected_signature=signature, expected_wallet=execution["wallet"],
             input_mint=execution["input_mint"], output_mint=execution["output_mint"],
@@ -1023,13 +1060,17 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
     finally:
         if own_session:
             await session.close()
-    evidence = {"finalized_slot": reconciled["finalized_slot"],
-                "network_fee_lamports": reconciled["network_fee_lamports"],
-                "wallet_native_delta_lamports": reconciled["wallet_native_delta_lamports"],
-                "input_amount_raw": str(reconciled["input_amount_raw"]),
-                "actual_output_amount_raw": str(reconciled["actual_output_amount_raw"]),
-                "minimum_output_raw": str(reconciled["minimum_output_raw"]),
-                "dual_rpc_reconciled": True, "recovered_after_restart": True}
+    evidence = {
+        **attempt,
+        "finalized_slot": reconciled["finalized_slot"],
+        "network_fee_lamports": reconciled["network_fee_lamports"],
+        "wallet_native_delta_lamports": reconciled["wallet_native_delta_lamports"],
+        "input_amount_raw": str(reconciled["input_amount_raw"]),
+        "actual_output_amount_raw": str(reconciled["actual_output_amount_raw"]),
+        "minimum_output_raw": str(reconciled["minimum_output_raw"]),
+        "dual_rpc_reconciled": True, "recovered_after_restart": True,
+        "all_in_cost_complete": False,
+    }
     if status not in {"broadcast", "unknown", "finalized"}:
         return {"status": "recovery_state_not_supported", "stored_status": status,
                 "rebroadcasted": False}
