@@ -15,7 +15,9 @@ LOG = logging.getLogger("pumppilot.collector.block_hydration")
 
 CACHE_TTL_SECONDS = 12.0
 CACHE_MAX_BLOCKS = 2
-CACHE_MAX_BYTES = 32 * 1024 * 1024\n# Parsed Python objects can occupy several times their JSON wire size.\nCACHE_MEMORY_EXPANSION_FACTOR = 8
+CACHE_MAX_BYTES = 32 * 1024 * 1024
+# Parsed Python objects can occupy several times their JSON wire size.
+CACHE_MEMORY_EXPANSION_FACTOR = 8
 DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 
 _BLOCK_CACHE: OrderedDict[tuple[str, int], tuple[float, dict[str, Any], int]] = OrderedDict()
