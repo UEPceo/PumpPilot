@@ -54,7 +54,7 @@ def _b58(raw):
     while number:
         number, remainder = divmod(number, 58)
         encoded = alphabet[remainder] + encoded
-    leading = len(raw) - len(raw.lstrip(b"\\x00"))
+    leading = len(raw) - len(raw.lstrip(b"\x00"))
     return ("1" * leading) + encoded
 
 
