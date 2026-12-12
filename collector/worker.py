@@ -1575,8 +1575,10 @@ async def consume_publicnode_yellowstone(
 
                 slot = int(update.transaction.slot)
                 transaction = None
+                payload_complete = False
                 try:
                     transaction = transaction_to_rpc_json(update.transaction.transaction, slot)
+                    payload_complete = True
                     matched_programs = matching_program_ids(transaction, program_ids)
                     if matched_programs:
                         notification = notification_from_yellowstone(transaction)
@@ -1646,7 +1648,7 @@ async def consume_publicnode_yellowstone(
                     enqueued_rows += 1
                 metrics.record(
                     protobuf_bytes=int(update.transaction.ByteSize()),
-                    complete=transaction is not None,
+                    complete=payload_complete,
                     program_match_confirmed=bool(transaction is not None and matched_programs),
                     persisted_raw_rows=persisted_rows,
                     prefiltered_raw_rows=prefiltered_rows,
