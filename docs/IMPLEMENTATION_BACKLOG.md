@@ -331,3 +331,12 @@ The separate adaptive soak reports positive OOS results, but its own mode is `sy
 - [ ] Complete runtime migrations, on-chain reconciliation, cost-failure monitoring, security review, backup/restore and restart/chaos tests before any LIVE consideration.
 
 **Safety invariant:** no model score, latency gain, Jito route or portfolio optimizer can override unknown critical evidence, incomplete all-in costs, stale exit depth, provider disagreement, or a negative/uncalibrated OOS edge.
+
+### P0 — Finalized attempt reconciliation follow-up
+- [x] Reconcile landed failed transactions from two independent finalized RPCs and retain exact `meta.fee` without creating a fill.
+- [x] Include failed landed attempts in daily attempt cash-cost accounting; unresolved signatures block new BUY entries.
+- [x] Fail closed when any landed attempt lacks explicit fee/tip/rent completeness; preserve SELL exit availability.
+- [ ] Derive exact priority fee from compute-budget instructions and `computeUnitsConsumed`.
+- [ ] Derive Jito tip only from validated on-chain transfer instructions to a maintained, audited tip-account set.
+- [ ] Track ATA/WSOL account creation, per-account rent-exempt balances, closure and actual refund.
+- [ ] Feed normalized dual-RPC attempt records into the shared attempt ledger and rebuild historical realized/OOS metrics.
