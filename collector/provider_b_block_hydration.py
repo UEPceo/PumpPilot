@@ -15,7 +15,7 @@ LOG = logging.getLogger("pumppilot.collector.block_hydration")
 
 CACHE_TTL_SECONDS = 12.0
 CACHE_MAX_BLOCKS = 2
-CACHE_MAX_BYTES = 32 * 1024 * 1024
+CACHE_MAX_BYTES = 32 * 1024 * 1024\n# Parsed Python objects can occupy several times their JSON wire size.\nCACHE_MEMORY_EXPANSION_FACTOR = 8
 DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 
 _BLOCK_CACHE: OrderedDict[tuple[str, int], tuple[float, dict[str, Any], int]] = OrderedDict()
@@ -213,11 +213,11 @@ async def fetch_block_transaction(
                                 _BLOCK_CACHE.pop(key, None)
                         while _BLOCK_CACHE and (
                             len(_BLOCK_CACHE) >= CACHE_MAX_BLOCKS
-                            or _cache_bytes() + size > CACHE_MAX_BYTES
+                            or _cache_bytes() + estimated_memory > CACHE_MAX_BYTES
                         ):
                             _BLOCK_CACHE.popitem(last=False)
                         if size <= CACHE_MAX_BYTES:
-                            _BLOCK_CACHE[cache_key] = (now_inner + CACHE_TTL_SECONDS, block, size)
+                            _BLOCK_CACHE[cache_key] = (now_inner + CACHE_TTL_SECONDS, block, estimated_memory)
                 return block
 
             task = asyncio.create_task(load())
