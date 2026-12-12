@@ -141,16 +141,13 @@ async def run_preflight() -> dict:
     if not program_ids:
         raise RuntimeError("decoder registry contains no program IDs")
     # Probe providers independently; a failure in either blocks staging readiness.
+    async def probe_active_transport(provider):
+        if yellowstone_config.enabled and provider.provider_id == "publicnode":
+            return await probe_provider(provider, program_ids, probe_websocket=False)
+        return await probe_provider(provider, program_ids)
+
     results = await asyncio.gather(
-        *(
-            probe_provider(
-                provider, program_ids,
-                probe_websocket=not (
-                    yellowstone_config.enabled and provider.provider_id == "publicnode"
-                ),
-            )
-            for provider in providers
-        )
+        *(probe_active_transport(provider) for provider in providers)
     )
     yellowstone = await ping_publicnode_yellowstone(yellowstone_config)
     database = await check_database(database_url, {p.provider_id for p in providers})
