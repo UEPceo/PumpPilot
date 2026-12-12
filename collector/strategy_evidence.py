@@ -538,9 +538,11 @@ def _wash_trade(evidence: dict) -> bool | None:
             continue
         actor = row.get("actor")
         relation = row.get("relation")
+        if relation not in ("bought", "sold"):
+            continue
         signature = row.get("signature")
         observed = row.get("observed_at_ms")
-        amount = _delta_amount(row, relation) if relation in ("bought", "sold") else None
+        amount = _delta_amount(row, relation)
         if (
             not isinstance(actor, str) or not actor
             or not isinstance(signature, str) or not signature
@@ -563,14 +565,27 @@ def _wash_trade(evidence: dict) -> bool | None:
         if not buys or not sells:
             continue
         bought = sum(amount for _, amount in buys)
-        sold_after_buy = sum(
-            amount for sold_at, amount in sells
-            if any(buy_at < sold_at for buy_at, _ in buys)
+        inventory = 0
+        sold_after_buy = 0
+        first_sell_after_buy = None
+        timeline = sorted(
+            [(at, "buy", amount) for at, amount in buys]
+            + [(at, "sell", amount) for at, amount in sells],
+            key=lambda item: (item[0], 0 if item[1] == "buy" else 1),
         )
-        if bought > 0 and sold_after_buy * 100 >= bought * 80:
+        for observed_at, side, amount in timeline:
+            if side == "buy":
+                inventory += amount
+            elif inventory > 0:
+                matched = min(inventory, amount)
+                inventory -= matched
+                sold_after_buy += matched
+                if first_sell_after_buy is None:
+                    first_sell_after_buy = observed_at
+        if bought > 0 and sold_after_buy * 100 >= bought * 80 and first_sell_after_buy is not None:
             round_trippers[actor] = {
                 "buy_at": min(at for at, _ in buys),
-                "sell_at": min(at for at, _ in sells),
+                "sell_at": first_sell_after_buy,
                 "bought": bought,
                 "sold": sold_after_buy,
             }
