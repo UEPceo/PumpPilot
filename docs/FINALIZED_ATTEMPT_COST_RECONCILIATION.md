@@ -20,7 +20,7 @@ For finalized failed transactions, the tip is zero because instruction state cha
 
 The finalized attempt path records wallet-funded SystemProgram CreateAccount deposits for SPL Token and Token-2022 accounts, including ATA creates verified against the Associated Token Account Program instruction. It records rent refunds only from observed SPL Token/Token-2022 CloseAccount instructions that return the account to the expected wallet. For WSOL accounts, the native token principal is excluded from the rent refund; only the rent reserve is counted. Loaded addresses are resolved against finalized balance arrays.
 
-Missing inner instructions, unsupported CreateAccountWithSeed, non-token program-owned account creation, unmatched new token accounts, or untracked closures leave rent evidence unknown. `rent_still_locked_lamports` is reported separately from realized cashflow. This is deliberately conservative: unsupported account-creation/closure patterns fail closed rather than being assumed zero. Finalized failed transactions have zero rent cashflow because their state changes are rolled back.
+Missing inner instructions, unsupported CreateAccountWithSeed, non-token program-owned account creation, unmatched new token accounts, untracked closures, or a token account created and closed in the same attempt leave rent evidence unknown. `rent_still_locked_lamports` is reported separately from realized cashflow and is calculated per account, so an unrelated ATA refund cannot offset a newly locked ATA deposit. This is deliberately conservative: unsupported account-creation/closure patterns fail closed rather than being assumed zero. Finalized failed transactions have zero rent cashflow because their state changes are rolled back.
 
 ## Daily risk gate
 
