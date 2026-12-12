@@ -1234,7 +1234,8 @@ async def fetch_strategy_evidence_rows(
     if isinstance(created_at, datetime):
         window_end = created_at + timedelta(minutes=5)
         deltas = [dict(row) for row in await conn.fetch(
-            """SELECT actor_wallet, relation, observed_at, token_delta_raw::text AS token_delta_raw,
+            """SELECT actor_wallet, relation, observed_at, signature,
+                      token_delta_raw::text AS token_delta_raw,
                       balance_status, direction_consistent
                FROM collector_event_balance_deltas
                WHERE mint=$1 AND observed_at >= $2 AND observed_at <= $3
