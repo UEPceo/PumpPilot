@@ -124,68 +124,57 @@ async def label_matured_observations(pool, *, limit: int = 200) -> int:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984210)
             observations = await conn.fetch(
-                """WITH observation_entry AS (
+                """WITH candidates AS MATERIALIZED (
                      SELECT o.account_id,o.observation_id,o.mint,o.action,o.score,
-                            o.evidence,o.observed_at_ms,e.snapshot_id AS entry_snapshot_id,
-                            e.pair_address,e.observed_at AS entry_at
+                            o.evidence,o.observed_at_ms
                      FROM paper_strategy_observations o
-                     JOIN LATERAL (
-                       SELECT snapshot_id,pair_address,observed_at
-                       FROM collector_market_snapshots s
-                       WHERE s.token_mint=o.mint AND s.target_is_base=TRUE
-                         AND s.price_usd>0 AND s.liquidity_usd>0
-                         AND s.observed_at >= to_timestamp(o.observed_at_ms/1000.0)
-                         AND s.observed_at <= to_timestamp(o.observed_at_ms/1000.0)
-                             + interval '120 seconds'
-                       ORDER BY s.observed_at ASC,s.liquidity_usd DESC
-                       LIMIT 1
-                     ) e ON TRUE
-                     WHERE o.observed_at_ms <= $1
-                   ),
-                   missing AS (
-                     SELECT e.*,h.seconds AS horizon_seconds,
-                            e.entry_at + h.seconds * interval '1 second' AS target_at,
-                            e.entry_at + (h.seconds+120) * interval '1 second' AS deadline_at
-                     FROM observation_entry e
-                     CROSS JOIN unnest(ARRAY[300,900,3600]::int[]) h(seconds)
-                     WHERE e.observed_at_ms <= $2 - (h.seconds+120)::bigint*1000
-                       AND NOT EXISTS (
-                         SELECT 1 FROM paper_strategy_shadow_outcomes x
-                         WHERE x.account_id=e.account_id AND x.observation_id=e.observation_id
-                           AND x.horizon_seconds=h.seconds
-                       )
-                   ),
-                   eligible AS (
-                     SELECT m.*,ep.endpoint_at,
-                            (SELECT count(*) FROM collector_market_snapshots s
-                             WHERE s.token_mint=m.mint AND s.pair_address=m.pair_address
-                               AND s.target_is_base=TRUE AND s.price_usd>0 AND s.liquidity_usd>0
-                               AND s.observed_at BETWEEN m.entry_at AND ep.endpoint_at) AS sample_count,
-                            (SELECT max(path.observed_at-path.prev_at)
-                             FROM (
-                               SELECT s.observed_at,
-                                      lag(s.observed_at) OVER(ORDER BY s.observed_at,s.snapshot_id) AS prev_at
-                               FROM collector_market_snapshots s
-                               WHERE s.token_mint=m.mint AND s.pair_address=m.pair_address
-                                 AND s.target_is_base=TRUE AND s.price_usd>0 AND s.liquidity_usd>0
-                                 AND s.observed_at BETWEEN m.entry_at AND ep.endpoint_at
-                             ) path WHERE path.prev_at IS NOT NULL) AS max_gap
-                     FROM missing m
-                     JOIN LATERAL (
-                       SELECT min(s.observed_at) AS endpoint_at
-                       FROM collector_market_snapshots s
-                       WHERE s.token_mint=m.mint AND s.pair_address=m.pair_address
-                         AND s.target_is_base=TRUE AND s.price_usd>0 AND s.liquidity_usd>0
-                         AND s.observed_at BETWEEN m.target_at AND m.deadline_at
-                     ) ep ON ep.endpoint_at IS NOT NULL
+                     WHERE EXISTS (
+                       SELECT 1
+                       FROM unnest(ARRAY[300,900,3600]::int[]) h(seconds)
+                       WHERE o.observed_at_ms <= $1-(h.seconds+120)::bigint*1000
+                         AND NOT EXISTS (
+                           SELECT 1 FROM paper_strategy_shadow_outcomes x
+                           WHERE x.account_id=o.account_id
+                             AND x.observation_id=o.observation_id
+                             AND x.horizon_seconds=h.seconds
+                         )
+                     )
+                     -- Rotate the bounded batch on every invocation. This prevents
+                     -- observations with missing market paths from pinning the queue.
+                     ORDER BY hashtextextended(
+                       o.account_id::text || ':' || o.observation_id::text, $2::bigint
+                     ), o.observed_at_ms ASC
+                     LIMIT $3
                    )
-                   SELECT account_id,observation_id,mint,action,score,evidence,observed_at_ms,
-                          array_agg(horizon_seconds ORDER BY horizon_seconds) AS missing_horizons
-                   FROM eligible
-                   WHERE sample_count >= 3 AND max_gap <= interval '120 seconds'
-                   GROUP BY account_id,observation_id,mint,action,score,evidence,observed_at_ms
-                   ORDER BY observed_at_ms ASC
-                   LIMIT $3""",
+                   SELECT c.*,
+                          ARRAY(
+                            SELECT h.seconds
+                            FROM unnest(ARRAY[300,900,3600]::int[]) h(seconds)
+                            WHERE c.observed_at_ms <= $1-(h.seconds+120)::bigint*1000
+                              AND NOT EXISTS (
+                                SELECT 1 FROM paper_strategy_shadow_outcomes x
+                                WHERE x.account_id=c.account_id
+                                  AND x.observation_id=c.observation_id
+                                  AND x.horizon_seconds=h.seconds
+                              )
+                            ORDER BY h.seconds
+                          ) AS missing_horizons,
+                          e.snapshot_id AS entry_snapshot_id,
+                          e.pair_address,
+                          e.observed_at AS entry_at
+                   FROM candidates c
+                   LEFT JOIN LATERAL (
+                     SELECT snapshot_id,pair_address,observed_at
+                     FROM collector_market_snapshots s
+                     WHERE s.token_mint=c.mint AND s.target_is_base=TRUE
+                       AND s.price_usd>0 AND s.liquidity_usd>0
+                       AND s.observed_at >= to_timestamp(c.observed_at_ms/1000.0)
+                       AND s.observed_at <= to_timestamp(c.observed_at_ms/1000.0)
+                           + interval '120 seconds'
+                     ORDER BY s.observed_at ASC,s.liquidity_usd DESC
+                     LIMIT 1
+                   ) e ON TRUE
+                   ORDER BY c.observed_at_ms ASC""",
                 int(now.timestamp() * 1000),
                 int(now.timestamp() * 1000),
                 limit,
@@ -194,18 +183,7 @@ async def label_matured_observations(pool, *, limit: int = 200) -> int:
                 observed_at = datetime.fromtimestamp(
                     observation["observed_at_ms"] / 1000, tz=timezone.utc
                 )
-                entry = await conn.fetchrow(
-                    """SELECT snapshot_id,pair_address,price_usd,observed_at
-                       FROM collector_market_snapshots
-                       WHERE token_mint=$1 AND target_is_base=TRUE
-                         AND price_usd>0 AND liquidity_usd>0
-                         AND observed_at >= $2
-                         AND observed_at <= $2 + interval '120 seconds'
-                       ORDER BY observed_at ASC,liquidity_usd DESC
-                       LIMIT 1""",
-                    observation["mint"], observed_at,
-                )
-                if entry is None:
+                if observation["entry_snapshot_id"] is None:
                     entry_missing += len(observation["missing_horizons"])
                     continue
                 rows = await conn.fetch(
@@ -216,7 +194,7 @@ async def label_matured_observations(pool, *, limit: int = 200) -> int:
                          AND observed_at >= $3
                          AND observed_at <= $3 + interval '3720 seconds'
                        ORDER BY observed_at ASC,snapshot_id ASC""",
-                    observation["mint"], entry["pair_address"], entry["observed_at"],
+                    observation["mint"], observation["pair_address"], observation["entry_at"],
                 )
                 snapshot_path = [dict(row) for row in rows]
                 for horizon in observation["missing_horizons"]:
@@ -335,66 +313,58 @@ async def label_matured_ohlcv_observations(pool, *, limit: int = 200) -> int:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984210)
             observations = await conn.fetch(
-                """WITH observation_entry AS (
-                     SELECT o.account_id,o.observation_id,o.mint,o.action,o.score,o.evidence,
-                            o.observed_at_ms,e.pair_address,e.candle_opened_at AS entry_at
+                """WITH candidates AS MATERIALIZED (
+                     SELECT o.account_id,o.observation_id,o.mint,o.action,o.score,
+                            o.evidence,o.observed_at_ms
                      FROM paper_strategy_observations o
-                     JOIN LATERAL (
-                       SELECT pair_address,candle_opened_at
-                       FROM collector_ohlcv_candles c
-                       WHERE c.token_mint=o.mint AND c.timeframe_seconds=60
-                         AND c.candle_opened_at >= to_timestamp(o.observed_at_ms/1000.0)
-                         AND c.candle_opened_at <= to_timestamp(o.observed_at_ms/1000.0)
-                             + interval '120 seconds'
-                       ORDER BY c.candle_opened_at ASC LIMIT 1
-                     ) e ON TRUE
-                   ),
-                   missing AS (
-                     SELECT e.*,h.seconds AS horizon_seconds,
-                            e.entry_at+h.seconds*interval '1 second' AS target_at,
-                            e.entry_at+(h.seconds+120)*interval '1 second' AS deadline_at
-                     FROM observation_entry e
-                     CROSS JOIN unnest(ARRAY[300,900,3600]::int[]) h(seconds)
-                     WHERE e.observed_at_ms <= $1-(h.seconds+120)::bigint*1000
-                       AND NOT EXISTS (
-                         SELECT 1 FROM paper_strategy_shadow_outcomes x
-                         WHERE x.account_id=e.account_id AND x.observation_id=e.observation_id
-                           AND x.horizon_seconds=h.seconds
-                       )
-                   ),
-                   eligible AS (
-                     SELECT m.*,ep.endpoint_at,
-                            (SELECT count(*) FROM collector_ohlcv_candles c
-                             WHERE c.token_mint=m.mint AND c.pair_address=m.pair_address
-                               AND c.timeframe_seconds=60
-                               AND c.candle_opened_at BETWEEN m.entry_at AND ep.endpoint_at) sample_count,
-                            (SELECT max(path.candle_opened_at-path.prev_at)
-                             FROM (
-                               SELECT c.candle_opened_at,
-                                      lag(c.candle_opened_at) OVER(ORDER BY c.candle_opened_at) AS prev_at
-                               FROM collector_ohlcv_candles c
-                               WHERE c.token_mint=m.mint AND c.pair_address=m.pair_address
-                                 AND c.timeframe_seconds=60
-                                 AND c.candle_opened_at BETWEEN m.entry_at AND ep.endpoint_at
-                             ) path WHERE path.prev_at IS NOT NULL) AS max_gap
-                     FROM missing m
-                     JOIN LATERAL (
-                       SELECT min(c.candle_opened_at) AS endpoint_at
-                       FROM collector_ohlcv_candles c
-                       WHERE c.token_mint=m.mint AND c.pair_address=m.pair_address
-                         AND c.timeframe_seconds=60
-                         AND c.candle_opened_at BETWEEN m.target_at AND m.deadline_at
-                     ) ep ON ep.endpoint_at IS NOT NULL
+                     WHERE EXISTS (
+                       SELECT 1
+                       FROM unnest(ARRAY[300,900,3600]::int[]) h(seconds)
+                       WHERE o.observed_at_ms <= $1-(h.seconds+120)::bigint*1000
+                         AND NOT EXISTS (
+                           SELECT 1 FROM paper_strategy_shadow_outcomes x
+                           WHERE x.account_id=o.account_id
+                             AND x.observation_id=o.observation_id
+                             AND x.horizon_seconds=h.seconds
+                         )
+                     )
+                     ORDER BY hashtextextended(
+                       o.account_id::text || ':' || o.observation_id::text, $2::bigint
+                     ), o.observed_at_ms ASC
+                     LIMIT $3
                    )
-                   SELECT account_id,observation_id,mint,action,score,evidence,observed_at_ms,
-                          pair_address,entry_at,array_agg(horizon_seconds ORDER BY horizon_seconds) AS missing_horizons
-                   FROM eligible
-                   WHERE sample_count>=3 AND max_gap<=interval '120 seconds'
-                   GROUP BY account_id,observation_id,mint,action,score,evidence,observed_at_ms,pair_address,entry_at
-                   ORDER BY observed_at_ms ASC LIMIT $2""",
-                now_ms, limit,
+                   SELECT c.*,
+                          ARRAY(
+                            SELECT h.seconds
+                            FROM unnest(ARRAY[300,900,3600]::int[]) h(seconds)
+                            WHERE c.observed_at_ms <= $1-(h.seconds+120)::bigint*1000
+                              AND NOT EXISTS (
+                                SELECT 1 FROM paper_strategy_shadow_outcomes x
+                                WHERE x.account_id=c.account_id
+                                  AND x.observation_id=c.observation_id
+                                  AND x.horizon_seconds=h.seconds
+                              )
+                            ORDER BY h.seconds
+                          ) AS missing_horizons,
+                          e.pair_address,
+                          e.candle_opened_at AS entry_at
+                   FROM candidates c
+                   LEFT JOIN LATERAL (
+                     SELECT pair_address,candle_opened_at
+                     FROM collector_ohlcv_candles candle
+                     WHERE candle.token_mint=c.mint AND candle.timeframe_seconds=60
+                       AND candle.candle_opened_at >= to_timestamp(c.observed_at_ms/1000.0)
+                       AND candle.candle_opened_at <= to_timestamp(c.observed_at_ms/1000.0)
+                           + interval '120 seconds'
+                     ORDER BY candle.candle_opened_at ASC
+                     LIMIT 1
+                   ) e ON TRUE
+                   ORDER BY c.observed_at_ms ASC""",
+                now_ms, now_ms, limit,
             )
             for observation in observations:
+                if observation["entry_at"] is None:
+                    continue
                 candles = await conn.fetch(
                     """SELECT pair_address,candle_opened_at,open_usd,high_usd,low_usd,close_usd
                        FROM collector_ohlcv_candles
