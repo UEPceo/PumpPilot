@@ -114,10 +114,7 @@ def complete_evidence():
         "first_block_truncated": False,
         "window_deltas": [],
         "window_deltas_truncated": False,
-        "flows": [{
-            "actor": "ext-1", "direction": "inflow_to_token",
-            "observed_at_ms": CREATED_MS + 2_000, "signature": "fixture-buy", "reconciled": True,
-        }],
+        "flows": [],
         "flows_truncated": False,
         "funding_links": [
             {"source": "funder", "destination": "creator-wallet", "agreement": 2},
