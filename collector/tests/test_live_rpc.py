@@ -415,6 +415,96 @@ class LiveReconciliationTests(unittest.TestCase):
                 tx_a, tx_b, expected_signature="signature-1", expected_wallet=WALLET,
             )
 
+    def test_finalized_attempt_sums_outer_and_inner_jito_tip_transfers(self):
+        tip_a = "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5"
+        tip_b = "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe"
+        system = "11111111111111111111111111111111"
+        transfer_outer = (2).to_bytes(4, "little") + (12_000).to_bytes(8, "little")
+        transfer_inner = (2).to_bytes(4, "little") + (8_000).to_bytes(8, "little")
+        tx = _tx({
+            "err": None, "fee": 10_000,
+            "preBalances": [1_000_000, 0, 0, 0],
+            "postBalances": [970_000, 0, 0, 0],
+            "preTokenBalances": [], "postTokenBalances": [],
+            "innerInstructions": [{
+                "index": 0,
+                "instructions": [{
+                    "programIdIndex": 1, "accounts": [0, 3],
+                    "data": _b58(transfer_inner),
+                }],
+            }],
+        })
+        tx["transaction"]["message"] = {
+            "accountKeys": [WALLET, system, tip_a, tip_b],
+            "instructions": [{
+                "programIdIndex": 1, "accounts": [0, 2],
+                "data": _b58(transfer_outer),
+            }],
+        }
+        result = reconcile_finalized_attempt(
+            tx, expected_signature="signature-1", expected_wallet=WALLET,
+        )
+        self.assertEqual(result["jito_tip_paid_lamports"], 20_000)
+        self.assertEqual(result["jito_tip_transfer_count"], 2)
+        self.assertTrue(result["jito_tip_evidence_complete"])
+        self.assertEqual(result["jito_tip_source"], "finalized_system_program_transfer_instructions")
+        self.assertFalse(result["all_in_cost_complete"])
+
+    def test_jito_tip_uses_loaded_addresses_and_missing_inner_evidence_is_unknown(self):
+        tip = "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT"
+        system = "11111111111111111111111111111111"
+        transfer = (2).to_bytes(4, "little") + (5_500).to_bytes(8, "little")
+        tx = _tx({
+            "err": None, "fee": 5_000,
+            "preBalances": [100_000, 0, 0],
+            "postBalances": [89_500, 0, 5_500],
+            "preTokenBalances": [], "postTokenBalances": [],
+            "loadedAddresses": {"writable": [tip], "readonly": []},
+            "innerInstructions": [],
+        })
+        tx["transaction"]["message"] = {
+            "accountKeys": [WALLET, system],
+            "instructions": [{
+                "programIdIndex": 1, "accounts": [0, 2],
+                "data": _b58(transfer),
+            }],
+        }
+        result = reconcile_finalized_attempt(
+            tx, expected_signature="signature-1", expected_wallet=WALLET,
+        )
+        self.assertEqual(result["jito_tip_paid_lamports"], 5_500)
+
+        tx["meta"].pop("innerInstructions")
+        incomplete = reconcile_finalized_attempt(
+            tx, expected_signature="signature-1", expected_wallet=WALLET,
+        )
+        self.assertIsNone(incomplete["jito_tip_paid_lamports"])
+        self.assertFalse(incomplete["jito_tip_evidence_complete"])
+
+    def test_jito_tip_from_unexpected_source_fails_closed(self):
+        tip = "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5"
+        system = "11111111111111111111111111111111"
+        other_wallet = "OtherWallet111111111111111111111111111111"
+        transfer = (2).to_bytes(4, "little") + (1_000).to_bytes(8, "little")
+        tx = _tx({
+            "err": None, "fee": 5_000,
+            "preBalances": [100_000, 10_000, 0],
+            "postBalances": [95_000, 9_000, 1_000],
+            "preTokenBalances": [], "postTokenBalances": [],
+            "innerInstructions": [],
+        })
+        tx["transaction"]["message"] = {
+            "accountKeys": [WALLET, system, other_wallet, tip],
+            "instructions": [{
+                "programIdIndex": 1, "accounts": [2, 3],
+                "data": _b58(transfer),
+            }],
+        }
+        with self.assertRaisesRegex(LiveExecutionError, "jito_tip_transfer_source_or_amount_ambiguous"):
+            reconcile_finalized_attempt(
+                tx, expected_signature="signature-1", expected_wallet=WALLET,
+            )
+
     def test_reconciles_buy_using_native_debit_when_wsol_ata_is_closed(self):
         tx = _tx({
             "err": None,
