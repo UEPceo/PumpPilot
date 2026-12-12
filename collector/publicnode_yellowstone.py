@@ -374,7 +374,7 @@ async def publicnode_yellowstone_updates(config: PublicNodeYellowstoneConfig, pr
                 raise ConnectionError("publicnode_yellowstone_stream_eof")
             if update.WhichOneof("update_oneof") == "ping":
                 requests.put_nowait(geyser_pb2.SubscribeRequest(
-                    ping=geyser_pb2.SubscribeRequestPing(id=1),
+                    ping=geyser_pb2.SubscribeRequestPing(id=int(update.ping.id)),
                 ))
             yield update
     finally:
