@@ -1576,10 +1576,20 @@ async def consume_publicnode_yellowstone(
                 try:
                     transaction = transaction_to_rpc_json(update.transaction.transaction, slot)
                     matched_programs = matching_program_ids(transaction, program_ids)
-                    if not matched_programs:
-                        continue
-                    notification = notification_from_yellowstone(transaction)
-                    signature = transaction["signature"]
+                    if matched_programs:
+                        notification = notification_from_yellowstone(transaction)
+                        signature = transaction["signature"]
+                    else:
+                        # The server filter matched, but local account-key mapping was
+                        # incomplete. Keep the candidate and let dual HTTP hydration decide.
+                        notification = notification_from_yellowstone(transaction)
+                        signature = transaction["signature"]
+                        transaction = None
+                        matched_programs = program_ids
+                        LOG.warning(
+                            "yellowstone_program_identity_incomplete provider=%s slot=%s http_fallback=true",
+                            provider.provider_id, slot,
+                        )
                 except (TypeError, ValueError, OverflowError) as exc:
                     try:
                         notification = fallback_notification_from_yellowstone(
