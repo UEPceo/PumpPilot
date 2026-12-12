@@ -18,7 +18,7 @@ class YellowstoneStreamWindow:
     protobuf_bytes: int = 0
     persisted_raw_rows: int = 0
     prefiltered_raw_rows: int = 0
-    enqueued_raw_rows: int = 0
+    queue_accepted_raw_rows: int = 0
 
     def __post_init__(self) -> None:
         if self.interval_seconds <= 0:
@@ -32,9 +32,9 @@ class YellowstoneStreamWindow:
         program_match_confirmed: bool,
         persisted_raw_rows: int,
         prefiltered_raw_rows: int,
-        enqueued_raw_rows: int,
+        queue_accepted_raw_rows: int,
     ) -> None:
-        values = (protobuf_bytes, persisted_raw_rows, prefiltered_raw_rows, enqueued_raw_rows)
+        values = (protobuf_bytes, persisted_raw_rows, prefiltered_raw_rows, queue_accepted_raw_rows)
         if any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in values):
             raise ValueError("yellowstone_metrics_count_invalid")
         self.transactions_received += 1
@@ -44,7 +44,7 @@ class YellowstoneStreamWindow:
         self.protobuf_bytes += protobuf_bytes
         self.persisted_raw_rows += persisted_raw_rows
         self.prefiltered_raw_rows += prefiltered_raw_rows
-        self.enqueued_raw_rows += enqueued_raw_rows
+        self.queue_accepted_raw_rows += queue_accepted_raw_rows
 
     def snapshot_if_due(
         self,
@@ -81,7 +81,7 @@ class YellowstoneStreamWindow:
                 if minutes > 0 else 0,
             "persisted_raw_rows": self.persisted_raw_rows,
             "prefiltered_raw_rows": self.prefiltered_raw_rows,
-            "enqueued_raw_rows": self.enqueued_raw_rows,
+            "queue_accepted_raw_rows": self.queue_accepted_raw_rows,
             "queue_depth": queue_depth,
             "queue_capacity": queue_capacity,
         }
@@ -93,5 +93,5 @@ class YellowstoneStreamWindow:
         self.protobuf_bytes = 0
         self.persisted_raw_rows = 0
         self.prefiltered_raw_rows = 0
-        self.enqueued_raw_rows = 0
+        self.queue_accepted_raw_rows = 0
         return snapshot
