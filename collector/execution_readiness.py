@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 import re
 from typing import Any
 
+MAINNET_GENESIS_HASH = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2"
+
 
 class ExecutionEvidenceError(ValueError):
     pass
@@ -65,7 +67,36 @@ def _check_fresh(value: Any, now: datetime, max_age_ms: int, name: str) -> None:
         raise ExecutionEvidenceError(f"{name}_stale")
 
 
-def _check_fee_schedule(schedule: Any, now: datetime, max_age_ms: int) -> None:
+def _check_provider_ids(value: Any, expected: set[str], name: str) -> None:
+    if (not isinstance(value, list) or len(value) != 2
+            or any(not isinstance(item, str) or not item for item in value)
+            or len(set(value)) != 2 or set(value) != expected):
+        raise ExecutionEvidenceError(f"{name}_provider_identity_mismatch")
+
+
+def _check_mainnet_provider_context(evidence: dict[str, Any]) -> set[str]:
+    if (evidence.get("cluster") != "mainnet-beta"
+            or evidence.get("genesis_hash") != MAINNET_GENESIS_HASH):
+        raise ExecutionEvidenceError("mainnet_cluster_identity_missing_or_mismatch")
+    providers = evidence.get("providers")
+    if not isinstance(providers, list) or len(providers) != 2:
+        raise ExecutionEvidenceError("mainnet_dual_provider_context_missing")
+    provider_ids: set[str] = set()
+    for provider in providers:
+        if not isinstance(provider, dict):
+            raise ExecutionEvidenceError("mainnet_provider_context_invalid")
+        provider_id = provider.get("provider_id")
+        if (not isinstance(provider_id, str) or not provider_id.strip()
+                or provider_id in provider_ids):
+            raise ExecutionEvidenceError("mainnet_provider_identity_not_independent")
+        provider_ids.add(provider_id)
+        if (provider.get("genesis_hash") != MAINNET_GENESIS_HASH
+                or provider.get("transport") != "https"):
+            raise ExecutionEvidenceError("mainnet_provider_cluster_or_transport_mismatch")
+    return provider_ids
+
+
+def _check_fee_schedule(schedule: Any, now: datetime, max_age_ms: int, expected_provider_ids: set[str]) -> None:
     if not isinstance(schedule, dict) or schedule.get("complete") is not True:
         raise ExecutionEvidenceError("fee_schedule_incomplete")
     digest = schedule.get("account_digest")
@@ -78,6 +109,7 @@ def _check_fee_schedule(schedule: Any, now: datetime, max_age_ms: int) -> None:
         raise ExecutionEvidenceError("fee_schedule_slot_stale")
     if schedule.get("provider_count") != 2 or schedule.get("provider_agreement") is not True:
         raise ExecutionEvidenceError("fee_schedule_dual_rpc_quorum_missing")
+    _check_provider_ids(schedule.get("provider_ids"), expected_provider_ids, "fee_schedule")
     provider_slots = schedule.get("provider_slots")
     if not isinstance(provider_slots, list) or len(provider_slots) != 2:
         raise ExecutionEvidenceError("fee_schedule_provider_slots_missing")
@@ -111,11 +143,12 @@ def _check_fee_schedule(schedule: Any, now: datetime, max_age_ms: int) -> None:
             raise ExecutionEvidenceError(f"fee_{field}_out_of_range")
 
 
-def _check_blockhash(blockhash: Any, now: datetime, max_age_ms: int, direction: str) -> None:
+def _check_blockhash(blockhash: Any, now: datetime, max_age_ms: int, direction: str, expected_provider_ids: set[str]) -> None:
     if not isinstance(blockhash, dict) or blockhash.get("checked") is not True:
         raise ExecutionEvidenceError(f"{direction}_blockhash_not_checked")
     if blockhash.get("provider_count") != 2 or blockhash.get("provider_agreement") is not True:
         raise ExecutionEvidenceError(f"{direction}_blockhash_rpc_quorum_missing")
+    _check_provider_ids(blockhash.get("provider_ids"), expected_provider_ids, f"{direction}_blockhash")
     heights = blockhash.get("provider_block_heights")
     if not isinstance(heights, list) or len(heights) != 2:
         raise ExecutionEvidenceError(f"{direction}_blockhash_provider_heights_missing")
@@ -193,7 +226,7 @@ def _check_tip_policy(policy: Any, simulated_tip: int) -> None:
 
 def _check_leg(
     leg: Any, *, direction: str, now: datetime, max_age_ms: int,
-    expected_mint: str, expected_owner: str,
+    expected_mint: str, expected_owner: str, expected_provider_ids: set[str],
 ) -> tuple[int, int]:
     if not isinstance(leg, dict):
         raise ExecutionEvidenceError(f"{direction}_leg_missing")
@@ -208,8 +241,8 @@ def _check_leg(
     if not isinstance(tx_hash, str) or not _SHA256.fullmatch(tx_hash):
         raise ExecutionEvidenceError(f"{direction}_transaction_hash_invalid")
     _check_fresh(leg.get("observed_at"), now, max_age_ms, f"{direction}_quote")
-    _check_blockhash(leg.get("blockhash"), now, max_age_ms, direction)
-    _check_fee_schedule(leg.get("fee_schedule"), now, max_age_ms)
+    _check_blockhash(leg.get("blockhash"), now, max_age_ms, direction, expected_provider_ids)
+    _check_fee_schedule(leg.get("fee_schedule"), now, max_age_ms, expected_provider_ids)
     ata_rent = _check_ata(
         leg.get("ata"), now, max_age_ms, expected_owner=expected_owner,
         expected_mint=expected_mint, expected_token_program=leg["fee_schedule"]["token_program"],
@@ -228,6 +261,7 @@ def _check_leg(
         raise ExecutionEvidenceError(f"{direction}_simulation_route_mismatch")
     if simulation.get("provider_count") != 2 or simulation.get("provider_agreement") is not True:
         raise ExecutionEvidenceError(f"{direction}_simulation_quorum_missing")
+    _check_provider_ids(simulation.get("provider_ids"), expected_provider_ids, f"{direction}_simulation")
     slots = simulation.get("provider_slots")
     if not isinstance(slots, list) or len(slots) != 2:
         raise ExecutionEvidenceError(f"{direction}_simulation_slots_missing")
@@ -310,17 +344,21 @@ def assess_execution_readiness(
         raise ExecutionEvidenceError("max_age_ms_invalid")
     if not isinstance(evidence, dict):
         return ExecutionReadiness(False, False, ("execution_evidence_missing",), None, None)
+    try:
+        expected_provider_ids = _check_mainnet_provider_context(evidence)
+    except ExecutionEvidenceError as exc:
+        return ExecutionReadiness(False, False, (str(exc),), None, None)
     mint, owner = evidence.get("mint"), evidence.get("owner")
     if not isinstance(mint, str) or not mint or not isinstance(owner, str) or not owner:
         return ExecutionReadiness(False, False, ("execution_identity_missing",), None, None)
     try:
         buy_cost, buy_transfer = _check_leg(
             evidence.get("buy"), direction="buy", now=current, max_age_ms=max_age_ms,
-            expected_mint=mint, expected_owner=owner,
+            expected_mint=mint, expected_owner=owner, expected_provider_ids=expected_provider_ids,
         )
         sell_cost, sell_transfer = _check_leg(
             evidence.get("sell"), direction="sell", now=current, max_age_ms=max_age_ms,
-            expected_mint=mint, expected_owner=owner,
+            expected_mint=mint, expected_owner=owner, expected_provider_ids=expected_provider_ids,
         )
         # BUY and SELL are sequential on the same wallet state. The BUY may
         # create the ATA and pay rent, but by the SELL leg that ATA must already

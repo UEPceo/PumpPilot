@@ -32,6 +32,7 @@ def leg(direction):
             "checked": True,
             "provider_count": 2,
             "provider_agreement": True,
+            "provider_ids": ["rpc-a.example", "rpc-b.example"],
             "provider_block_heights": [101, 102],
             "last_valid_block_height": 200,
             "remaining_blocks": 98,
@@ -46,6 +47,7 @@ def leg(direction):
             "account_digest": "b" * 64,
             "provider_count": 2,
             "provider_agreement": True,
+            "provider_ids": ["rpc-a.example", "rpc-b.example"],
             "provider_slots": [101, 102],
             "token_program": "spl_token",
             "protocol_fee_lamports": 50_000,
@@ -80,6 +82,7 @@ def leg(direction):
             "rpc_total_fee_lamports": 15_000,
             "provider_count": 2,
             "provider_agreement": True,
+            "provider_ids": ["rpc-a.example", "rpc-b.example"],
             "provider_slots": [101, 102],
             "observed_at": NOW,
             "simulation_slot": 101 if buy else 103,
@@ -105,6 +108,12 @@ def leg(direction):
 
 def evidence():
     return {
+        "cluster": "mainnet-beta",
+        "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2",
+        "providers": [
+            {"provider_id": "rpc-a.example", "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2", "transport": "https"},
+            {"provider_id": "rpc-b.example", "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2", "transport": "https"},
+        ],
         "mint": MINT,
         "owner": OWNER,
         "buy": leg("buy"),
@@ -269,6 +278,30 @@ class ExecutionReadinessTests(unittest.TestCase):
             2026, 12, 11, 11, 59, 50, tzinfo=timezone.utc
         )
         self.assertIn("buy_simulation_stale", self.assess(payload).reasons)
+
+
+    def test_localnet_or_unknown_cluster_cannot_be_execution_ready(self):
+        payload = evidence()
+        payload["cluster"] = "localnet"
+        self.assertIn("mainnet_cluster_identity_missing_or_mismatch", self.assess(payload).reasons)
+
+        payload = evidence()
+        payload["genesis_hash"] = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
+        self.assertIn("mainnet_cluster_identity_missing_or_mismatch", self.assess(payload).reasons)
+
+    def test_mainnet_provider_context_requires_distinct_https_rpc_identities(self):
+        payload = evidence()
+        payload["providers"][1]["provider_id"] = payload["providers"][0]["provider_id"]
+        self.assertIn("mainnet_provider_identity_not_independent", self.assess(payload).reasons)
+
+        payload = evidence()
+        payload["providers"][1]["transport"] = "http"
+        self.assertIn("mainnet_provider_cluster_or_transport_mismatch", self.assess(payload).reasons)
+
+    def test_each_simulation_must_bind_the_same_mainnet_provider_pair(self):
+        payload = evidence()
+        payload["sell"]["simulation"]["provider_ids"] = ["rpc-a.example", "other.example"]
+        self.assertIn("sell_simulation_provider_identity_mismatch", self.assess(payload).reasons)
 
 
 if __name__ == "__main__":
