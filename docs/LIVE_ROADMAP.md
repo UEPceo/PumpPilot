@@ -453,18 +453,23 @@ stateful Mainnet-fork verificable, reconciliación final y conexión de producto
 a `assess_execution_readiness()`. Los snapshots de `simulateTransaction`
 independientes no prueban un round-trip stateful.
 
-**C12.9 — endurecimiento del contrato de evidencia (PR en preparación).** El
-validador exige una sesión de fork compartida por BUY y SELL, un digest común
-del contexto inmutable, modo `sequential_fork`, digest de traza común, transición BUY=0/SELL=1 y
-conteo exacto de dos transiciones, además de la continuidad de balances y
-digests. Esta metadata es una condición necesaria del contrato del productor,
-no una prueba criptográfica ni una simulación: el productor deberá derivarla
-de una traza inmutable (`stateful_trace_sha256`) que demuestre que SELL se
-ejecutó sobre el estado mutado por BUY. El contrato sigue sin productor conectado y no cambia el estado
-operativo: `execution_ready=false` hasta disponer de esa evidencia y validar
-costes completos en Mainnet. El fixture localnet existente demuestra BUY→SELL
-secuencial solo en su ledger local con pagador efímero; no puede promoverse a
-evidencia Mainnet.
+**C12.9 — contrato de provenance (PR #487 integrada, CI head 7/7).** El
+validador Mainnet exige una sesión stateful compartida, contexto y digest de
+traza comunes, modo `sequential_fork`, BUY=0/SELL=1 y dos transiciones. Es
+metadata necesaria, no prueba por sí sola ni conecta un productor Mainnet.
+
+**C12.10 — traza stateful localnet (PR en preparación).** El backend localnet
+captura el mismo conjunto de cuentas de usuario/payer/ruta en BUY y SELL,
+incluidos pool/curve/vaults; calcula pre/post digests sobre el conjunto
+completo, exige continuidad BUY post-state = SELL pre-state, genesis/payer/
+account-set idénticos y persiste una traza ordenada e idempotente en el journal.
+Esto fortalece la evidencia `paper_simulation_ready` y la auditoría de la
+transición local. Sigue siendo `cluster=localnet`, con payer efímero, SPL
+clásico y costes priority/Jito no representativos; no satisface C12 Mainnet ni
+puede marcar `execution_ready`.
+
+C12 sigue bloqueante: falta un productor stateful Mainnet-fork verificable,
+conexión por venue, same-bank deltas, fees completas y reconciliación final.
 
 
 
