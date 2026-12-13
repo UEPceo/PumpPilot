@@ -110,6 +110,8 @@ class LocalP0FixtureTests(unittest.TestCase):
             "origin": "local_validator_confirmed_execution",
             "cluster": "localnet",
             "genesis_hash": "genesis-hash-local-validator",
+            "state_account_count": 8,
+            "state_account_addresses_sha256": "9" * 64,
             "payer": str(Pubkey.new_unique()),
             "pre_state_digest": ("a" if leg == "buy" else "b") * 64,
             "post_state_digest": ("b" if leg == "buy" else "c") * 64,
