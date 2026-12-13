@@ -84,7 +84,6 @@ def leg(direction):
             "stateful_execution_mode": "sequential_fork",
             "simulator_id": "agave-stateful-fork-v1",
             "stateful_session_id": "test-stateful-session-0001",
-        "source_snapshot_slot": 101,
             "stateful_context_sha256": "e" * 64,
             "stateful_trace_sha256": "f" * 64,
             "state_transition_index": 0 if buy else 1,
@@ -149,6 +148,7 @@ def evidence():
         "quote_mint": MINT,
         "venue": "pump_curve",
         "route_fingerprint_sha256": "d" * 64,
+        "source_snapshot_slot": 101,
         "route_state_accounts": accounts,
         "route_state_accounts_sha256": account_digest,
         "source_rpc_attestations": [
@@ -178,6 +178,20 @@ def evidence():
             "post_state_sha256": sim["post_state_sha256"],
             "simulation_slot": sim["simulation_slot"],
             "route_state_accounts_sha256": account_digest,
+            "pre_token_raw": sim["pre_token_raw"],
+            "post_token_raw": sim["post_token_raw"],
+            "pre_quote_lamports": sim["pre_quote_lamports"],
+            "post_quote_lamports": sim["post_quote_lamports"],
+            "token_delta_raw": sim["post_token_raw"] - sim["pre_token_raw"],
+            "quote_delta_lamports": sim["post_quote_lamports"] - sim["pre_quote_lamports"],
+            "fee_schedule_digest": payload[direction]["fee_schedule"]["account_digest"],
+            "cost_components_lamports": {
+                field: sim[field] for field in (
+                    "protocol_fee_lamports", "creator_fee_lamports", "lp_fee_lamports",
+                    "block0_fee_lamports", "network_fee_lamports", "priority_fee_lamports",
+                    "rent_lamports", "jito_tip_lamports", "token_transfer_fee_raw",
+                )
+            },
         })
     trace_digest = _canonical_digest(trace)
     for direction in ("buy", "sell"):
