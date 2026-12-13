@@ -1,6 +1,6 @@
 # C12 — Stateful execution evidence contract
 
-Status: design contract for implementation; **not an execution authorization**.
+Status: validator contract implemented in PR #490; Mainnet producers are not yet connected. **Not an execution authorization.**
 
 ## Purpose
 
@@ -42,7 +42,7 @@ Each transition binds:
 - raw wallet token and quote balances before and after, plus exact deltas;
 - fee schedule digest and all-in per-leg cost evidence: protocol, creator, LP, Block0, network, priority, rent and Jito tip, plus Token-2022 transfer-fee raw units and epoch/config provenance.
 
-The validator recomputes transaction hashes from the supplied bytes, recomputes the context and trace digests, and checks every trace field against the corresponding BUY/SELL leg evidence. A caller-supplied 64-character digest alone is never evidence.
+The validator recomputes transaction hashes from the supplied bytes, recomputes the context and trace digests, checks every trace field against the corresponding BUY/SELL leg evidence, validates fresh source attestations against the declared provider pair, and distinguishes simulator identity from source-RPC quorum. A caller-supplied 64-character digest alone is never evidence.
 
 ## Cross-transition invariants
 
