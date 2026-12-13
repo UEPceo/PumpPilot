@@ -26,7 +26,7 @@ The LIVE finalized-attempt producer now:
 - treats missing inner instructions, unsupported account-creation patterns, ambiguous sources, untracked closures and create-then-close token accounts within one attempt as unknown; locked rent is calculated per account so unrelated refunds cannot offset new deposits;
 - treats landed failed transactions as paying `meta.fee` but having zero tip/rent state changes due to Solana transaction atomic rollback.
 
-The pure accounting helper does not fetch RPC data or authenticate provider identity. SHA-256 detects changes to normalized evidence but is not a provider signature. The production caller must derive dual-provider claims only from actual independent finalized RPC reconciliation and retain raw per-provider evidence/provenance.
+Landed attempts must carry explicit dual-RPC reconciliation, `attempt_cost_evidence_complete=true`, finalized `meta.fee` provenance, Compute Budget priority-fee attribution, complete Jito instruction evidence and complete ATA/rent instruction evidence. A completeness boolean without these source fields is rejected. SHA-256 detects changes to normalized evidence but is not a provider signature. The production caller must derive dual-provider claims only from actual independent finalized RPC reconciliation and retain raw per-provider evidence/provenance. SHA-256 detects changes to normalized evidence but is not a provider signature. The production caller must derive dual-provider claims only from actual independent finalized RPC reconciliation and retain raw per-provider evidence/provenance.
 
 ## Remaining work before strategy promotion
 
