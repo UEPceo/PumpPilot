@@ -1127,7 +1127,7 @@ mod tests {
     }
 
     #[test]
-    fn json_decoder_rejects_gapped_ohlcv_even_when_rows_are_individually_valid() {
+    fn json_decoder_downgrades_malformed_ohlcv_without_discarding_envelope() {
         let json = br#"{
           "schema_version":1,"mint":"11111111111111111111111111111111","generated_at_ms":10000,
           "components":{
