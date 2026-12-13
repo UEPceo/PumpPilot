@@ -1075,25 +1075,51 @@ class LiveBroadcastTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RentAccountHistoryTests(unittest.TestCase):
+    def setUp(self):
+        self.wallet = str(Pubkey.new_unique())
+
     def _attempt(self, signature, slot, deposits=None, refunds=None):
         return {
             "signature": signature, "slot": slot, "finalized_slot": slot,
+            "wallet_address": self.wallet,
             "attempt_status": "confirmed_success", "dual_rpc_reconciled": True,
             "rent_evidence_complete": True,
             "rent_deposit_accounts": deposits or [],
             "rent_refund_accounts": refunds or [],
         }
 
+    def _reconcile(self, attempts):
+        return reconcile_rent_account_history(attempts, history_coverage=self._coverage(attempts))
+
+    def _coverage(self, attempts):
+        unique = {item["signature"]: item for item in attempts}
+        signatures = sorted(unique)
+        digest = hashlib.sha256("\\n".join(signatures).encode("utf-8")).hexdigest()
+        first_seen = min(item["finalized_slot"] for item in unique.values())
+        through = max(item["finalized_slot"] for item in unique.values())
+        providers = [
+            {"provider_id": "rpc-provider-a.example", "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2",
+             "pagination_complete": True, "first_seen_slot": first_seen,
+             "finalized_through_slot": through, "signature_count": len(signatures), "signature_digest": digest},
+            {"provider_id": "rpc-provider-b.example", "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2",
+             "pagination_complete": True, "first_seen_slot": first_seen,
+             "finalized_through_slot": through, "signature_count": len(signatures), "signature_digest": digest},
+        ]
+        return {"schema_version": 1, "wallet_address": self.wallet,
+                "source": "getSignaturesForAddress_full_pagination", "pagination_complete": True,
+                "first_seen_slot": first_seen, "finalized_through_slot": through,
+                "signatures": signatures, "signature_digest": digest, "providers": providers}
+
     def test_create_then_close_across_transactions_reconciles_by_address(self):
         account = str(Pubkey.new_unique())
-        result = reconcile_rent_account_history([
+        result = self._reconcile([
             self._attempt("create-signature", 100, deposits=[
                 {"account": account, "lamports": 2_039_280, "account_index": 3},
             ]),
             self._attempt("close-signature", 120, refunds=[
                 {"account": account, "lamports": 2_039_280, "account_index": 9},
             ]),
-        ], history_complete=True)
+        ])
         self.assertEqual(result["rent_deposit_lamports"], 2_039_280)
         self.assertEqual(result["rent_refund_lamports"], 2_039_280)
         self.assertEqual(result["rent_still_locked_lamports"], 0)
@@ -1204,6 +1230,32 @@ class RentAccountHistoryTests(unittest.TestCase):
                     {"account": "not-a-solana-address", "lamports": 2_039_280, "account_index": 3},
                 ]),
             ], history_complete=True)
+
+
+    def test_coverage_requires_two_distinct_providers(self):
+        attempts = [self._attempt("coverage-signature", 100)]
+        coverage = self._coverage(attempts)
+        coverage["providers"][1]["provider_id"] = coverage["providers"][0]["provider_id"]
+        with self.assertRaisesRegex(LiveExecutionError, "provider_identity_not_independent"):
+            reconcile_rent_account_history(attempts, history_coverage=coverage)
+
+    def test_coverage_signature_set_must_match_hydrated_attempts(self):
+        attempts = [self._attempt("coverage-signature", 100)]
+        coverage = self._coverage(attempts)
+        coverage["signatures"] = ["unhydrated-signature"]
+        coverage["signature_digest"] = hashlib.sha256(b"unhydrated-signature").hexdigest()
+        for provider in coverage["providers"]:
+            provider["signature_digest"] = coverage["signature_digest"]
+            provider["signature_count"] = 1
+        with self.assertRaisesRegex(LiveExecutionError, "coverage_signature_set_mismatch"):
+            reconcile_rent_account_history(attempts, history_coverage=coverage)
+
+    def test_coverage_requires_complete_pagination_on_both_providers(self):
+        attempts = [self._attempt("coverage-signature", 100)]
+        coverage = self._coverage(attempts)
+        coverage["providers"][1]["pagination_complete"] = False
+        with self.assertRaisesRegex(LiveExecutionError, "provider_pagination_incomplete"):
+            reconcile_rent_account_history(attempts, history_coverage=coverage)
 
 
 if __name__ == "__main__":
