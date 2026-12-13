@@ -46,6 +46,11 @@ def validate_recomputable_stateful_evidence(evidence: dict[str, Any], expected_p
         if not isinstance(manifest.get(field), str) or not manifest[field].strip():
             raise ExecutionEvidenceError(f"stateful_manifest_{field}_missing")
     _digest(manifest.get("route_fingerprint_sha256"), "stateful_manifest_route_digest_invalid")
+    if manifest.get("mint") != evidence.get("mint") or manifest.get("wallet_owner") != evidence.get("owner"):
+        raise ExecutionEvidenceError("stateful_manifest_wallet_or_mint_mismatch")
+    source_snapshot_slot = manifest.get("source_snapshot_slot")
+    if isinstance(source_snapshot_slot, bool) or not isinstance(source_snapshot_slot, int) or source_snapshot_slot <= 0:
+        raise ExecutionEvidenceError("stateful_manifest_source_snapshot_slot_invalid")
 
     accounts = manifest.get("route_state_accounts")
     if (not isinstance(accounts, list) or not accounts
@@ -85,6 +90,8 @@ def validate_recomputable_stateful_evidence(evidence: dict[str, Any], expected_p
         raise ExecutionEvidenceError("stateful_manifest_source_provider_pair_mismatch")
     if abs(slots[0] - slots[1]) > 2:
         raise ExecutionEvidenceError("stateful_manifest_source_slots_disagree")
+    if any(abs(slot - source_snapshot_slot) > 2 for slot in slots):
+        raise ExecutionEvidenceError("stateful_manifest_source_snapshot_slot_mismatch")
 
     trace = evidence.get("stateful_trace")
     if not isinstance(trace, list) or len(trace) != 2:
