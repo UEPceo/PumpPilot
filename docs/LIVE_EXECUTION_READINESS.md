@@ -199,3 +199,27 @@ activation (initialize + arming) is a separate explicit user decision.
 ## Adaptive-learning boundary (verified 2026-12-03)
 
 The persistent adaptive learner is connected to the PAPER supervisor only. It restores and refreshes from closed, reconciled PAPER outcomes. The typed candidate observer may persist a decision using the restored learner, but it does not create a paper order, fill, or position. No LIVE execution outcome currently feeds a learner. See `docs/LIVE_E2E_ADAPTIVE_LEARNING_AUDIT.md` for the verified stage matrix and remaining acceptance sequence.
+
+## Stateful simulation lineage gate (C12 follow-up)
+
+The readiness validator now rejects a pair of individually successful BUY and
+SELL simulations unless both carry an explicit `stateful_fork` lineage
+contract. The BUY must be sequence 1 rooted at the fork's dual-RPC source
+snapshot; the SELL must be sequence 2 in the same fork session and base
+snapshot, with its parent transaction hash bound to the exact BUY transaction.
+Each leg's state commitment must equal its simulated post-state digest, and
+the existing cross-leg check still requires BUY post-state to equal SELL
+pre-state and the exact acquired token lot to be sold. BUY and SELL transaction
+hashes must be distinct.
+
+This closes a validator acceptance gap: two independent simulations can no
+longer pass merely by presenting compatible-looking pre/post hashes and
+increasing slots. The lineage fields are producer assertions, not a
+cryptographic attestation of the simulator or a substitute for independent
+reproduction. A future producer must create them only from a controlled
+stateful fork cloned from the same dual-RPC Mainnet base snapshot, execute BUY
+then SELL sequentially in that fork, and preserve the transaction/state
+digests. No current Mainnet producer emits this contract; therefore this
+change does not make any venue execution-ready and does not change the
+fail-closed status. The producer integration, exact fee provenance, finalized
+reconciliation and operational acceptance remain open.
