@@ -214,18 +214,29 @@ def calculate_net_round_trip(
                         ("block0_fee_bps", fees.block0_fee_bps)):
         if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= max_fee_bps:
             raise NetQuoteError(f"{name}_invalid")
-    if fees.source_slot <= 0 or fees.observed_slot < fees.source_slot:
+    if (isinstance(fees.source_slot, bool) or not isinstance(fees.source_slot, int)
+            or isinstance(fees.observed_slot, bool) or not isinstance(fees.observed_slot, int)
+            or isinstance(fees.max_slot_age, bool) or not isinstance(fees.max_slot_age, int)
+            or fees.source_slot <= 0 or fees.observed_slot < fees.source_slot
+            or fees.max_slot_age <= 0):
         raise NetQuoteError("fee_evidence_slot_invalid")
     if fees.observed_slot - fees.source_slot > fees.max_slot_age:
         raise NetQuoteError("fee_evidence_stale")
+    if not isinstance(fees.token_program, TokenProgram):
+        raise NetQuoteError("token_program_unknown")
+    if fees.token_transfer_fee_complete is not True:
+        raise NetQuoteError("token_transfer_fee_incomplete")
     if fees.token_program == TokenProgram.TOKEN_2022:
-        if not fees.token_transfer_fee_complete or fees.fee_epoch is None or fees.fee_epoch < 0:
+        if (isinstance(fees.fee_epoch, bool) or not isinstance(fees.fee_epoch, int)
+                or fees.fee_epoch < 0):
             raise NetQuoteError("token_2022_transfer_fee_incomplete")
     elif fees.token_program == TokenProgram.LEGACY:
         if fees.fee_epoch is not None:
             raise NetQuoteError("legacy_token_fee_epoch_unexpected")
     else:
         raise NetQuoteError("token_program_unknown")
+    if isinstance(max_fee_bps, bool) or not isinstance(max_fee_bps, int) or not 0 <= max_fee_bps <= 10_000:
+        raise NetQuoteError("max_fee_bps_invalid")
 
     required_execution_costs = (
         "buy_priority_fee_lamports", "sell_priority_fee_lamports",
