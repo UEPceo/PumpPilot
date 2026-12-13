@@ -1476,7 +1476,8 @@ def reconcile_rent_account_history(
         })
 
     return {
-        "rent_history_complete": True,
+        "rent_history_manifest_consistent": True,
+        "rent_history_complete": False,
         "rent_history_source": "dual_rpc_finalized_attempts_by_public_account_address",
         "rent_history_wallet": coverage["wallet_address"],
         "rent_history_first_seen_slot": coverage["first_seen_slot"],
