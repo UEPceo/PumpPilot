@@ -102,6 +102,17 @@ def leg(direction):
             "jito_tip_lamports": 0,
             "token_transfer_fee_raw": 0,
             "fee_schedule_digest": "b" * 64,
+            "stateful_fork": {
+                "mode": "sequential_fork",
+                "session_sha256": "e" * 64,
+                "base_slot": 101,
+                "base_state_sha256": "1" * 64,
+                "source_provider_ids": ["rpc-a.example", "rpc-b.example"],
+                "source_provider_slots": [101, 102],
+                "sequence": 1 if buy else 2,
+                "parent_transaction_sha256": None if buy else HASH,
+                "state_commitment_sha256": ("2" if buy else "3") * 64,
+            },
         },
     }
 
@@ -225,6 +236,32 @@ class ExecutionReadinessTests(unittest.TestCase):
         payload["sell"]["expected_token_delta_raw"] = -901
         self.assertIn(
             "round_trip_sell_quantity_not_exact_buy_output",
+            self.assess(payload).reasons,
+        )
+
+    def test_isolated_leg_simulations_without_stateful_fork_fail_closed(self):
+        payload = evidence()
+        del payload["buy"]["simulation"]["stateful_fork"]
+        self.assertIn("buy_stateful_fork_evidence_missing", self.assess(payload).reasons)
+
+    def test_stateful_fork_sell_must_be_child_of_buy_transaction(self):
+        payload = evidence()
+        payload["sell"]["simulation"]["stateful_fork"]["parent_transaction_sha256"] = "f" * 64
+        self.assertIn(
+            "sell_stateful_fork_parent_transaction_mismatch",
+            self.assess(payload).reasons,
+        )
+
+    def test_stateful_fork_legs_must_share_one_base_snapshot_and_session(self):
+        payload = evidence()
+        payload["sell"]["simulation"]["stateful_fork"]["session_sha256"] = "f" * 64
+        self.assertIn("round_trip_stateful_fork_lineage_mismatch", self.assess(payload).reasons)
+
+    def test_stateful_fork_must_bind_base_snapshot_to_dual_rpc_source(self):
+        payload = evidence()
+        payload["buy"]["simulation"]["stateful_fork"]["source_provider_slots"] = [100, 104]
+        self.assertIn(
+            "buy_stateful_fork_source_slots_invalid",
             self.assess(payload).reasons,
         )
 
