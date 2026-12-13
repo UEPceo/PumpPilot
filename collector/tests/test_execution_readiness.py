@@ -109,7 +109,10 @@ def leg(direction):
                 "base_slot": 101,
                 "base_state_sha256": "1" * 64,
                 "source_provider_ids": ["rpc-a.example", "rpc-b.example"],
-                "source_provider_slots": [101, 102],
+                "source_provider_slots": [
+                    {"provider_id": "rpc-a.example", "slot": 101},
+                    {"provider_id": "rpc-b.example", "slot": 102},
+                ],
                 "sequence": 1 if buy else 2,
                 "parent_transaction_sha256": None if buy else "a" * 64,
                 "state_commitment_sha256": ("2" if buy else "3") * 64,
@@ -271,9 +274,22 @@ class ExecutionReadinessTests(unittest.TestCase):
 
     def test_stateful_fork_must_bind_base_snapshot_to_dual_rpc_source(self):
         payload = evidence()
-        payload["buy"]["simulation"]["stateful_fork"]["source_provider_slots"] = [100, 104]
+        payload["buy"]["simulation"]["stateful_fork"]["source_provider_slots"] = [
+            {"provider_id": "rpc-a.example", "slot": 100},
+            {"provider_id": "rpc-b.example", "slot": 104},
+        ]
         self.assertIn(
             "buy_stateful_fork_source_slots_invalid",
+            self.assess(payload).reasons,
+        )
+
+    def test_stateful_fork_source_slots_must_bind_provider_identity(self):
+        payload = evidence()
+        payload["buy"]["simulation"]["stateful_fork"]["source_provider_slots"][0]["provider_id"] = (
+            "rpc-other.example"
+        )
+        self.assertIn(
+            "buy_stateful_fork_source_provider_mismatch",
             self.assess(payload).reasons,
         )
 
