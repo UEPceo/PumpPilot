@@ -1,8 +1,8 @@
 """Strict gate for net, simulated Solana swap evidence.
 
-This module does not simulate or execute transactions. It validates evidence produced
-by a transaction simulator and independent RPC observers. Missing, stale, conflicting,
-or internally inconsistent evidence always keeps execution_ready false.
+This module does not simulate or execute transactions. It validates sequential stateful
+simulator evidence, a trusted simulator signature, and independent RPC attestations of
+the source snapshot. Missing, stale, conflicting, or inconsistent evidence fails closed.
 """
 from __future__ import annotations
 
