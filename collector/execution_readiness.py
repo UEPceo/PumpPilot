@@ -255,6 +255,35 @@ def _check_leg(
         raise ExecutionEvidenceError(f"{direction}_simulation_missing")
     if simulation.get("err") is not None:
         raise ExecutionEvidenceError(f"{direction}_simulation_failed")
+    # Two independent stateless RPC simulations are not a sequential round trip.
+    # Require explicit provenance from one trusted stateful fork session, with
+    # BUY as transition 0 and SELL as transition 1. This is a producer contract,
+    # not a cryptographic proof: the producer must bind these fields to its
+    # immutable execution trace and source-state manifest.
+    if simulation.get("stateful_execution") is not True:
+        raise ExecutionEvidenceError(f"{direction}_stateful_simulation_required")
+    if simulation.get("stateful_execution_mode") != "sequential_fork":
+        raise ExecutionEvidenceError(f"{direction}_stateful_execution_mode_invalid")
+    session_id = simulation.get("stateful_session_id")
+    if not isinstance(session_id, str) or not 16 <= len(session_id) <= 128:
+        raise ExecutionEvidenceError(f"{direction}_stateful_session_id_invalid")
+    context_digest = simulation.get("stateful_context_sha256")
+    if not isinstance(context_digest, str) or not _SHA256.fullmatch(context_digest):
+        raise ExecutionEvidenceError(f"{direction}_stateful_context_digest_invalid")
+    trace_digest = simulation.get("stateful_trace_sha256")
+    if not isinstance(trace_digest, str) or not _SHA256.fullmatch(trace_digest):
+        raise ExecutionEvidenceError(f"{direction}_stateful_trace_digest_invalid")
+    expected_transition = 0 if direction == "buy" else 1
+    transition_index = _integer(
+        simulation.get("state_transition_index"), f"{direction}_state_transition_index",
+    )
+    transition_count = _integer(
+        simulation.get("state_transition_count"), f"{direction}_state_transition_count",
+    )
+    if transition_index != expected_transition:
+        raise ExecutionEvidenceError(f"{direction}_state_transition_order_invalid")
+    if transition_count != 2:
+        raise ExecutionEvidenceError(f"{direction}_state_transition_count_invalid")
     if simulation.get("transaction_sha256") != tx_hash:
         raise ExecutionEvidenceError(f"{direction}_simulation_transaction_mismatch")
     if simulation.get("route_fingerprint_sha256") != route_hash:
@@ -370,6 +399,12 @@ def assess_execution_readiness(
             raise ExecutionEvidenceError("transfer_fee_invalid")
         buy_leg, sell_leg = evidence["buy"], evidence["sell"]
         buy_sim, sell_sim = buy_leg["simulation"], sell_leg["simulation"]
+        if buy_sim["stateful_session_id"] != sell_sim["stateful_session_id"]:
+            raise ExecutionEvidenceError("round_trip_stateful_session_mismatch")
+        if buy_sim["stateful_context_sha256"] != sell_sim["stateful_context_sha256"]:
+            raise ExecutionEvidenceError("round_trip_stateful_context_mismatch")
+        if buy_sim["stateful_trace_sha256"] != sell_sim["stateful_trace_sha256"]:
+            raise ExecutionEvidenceError("round_trip_stateful_trace_mismatch")
         buy_token_in = _integer(buy_sim.get("pre_token_raw"), "buy_pre_token")
         buy_token_out = _integer(buy_sim.get("post_token_raw"), "buy_post_token")
         sell_token_in = _integer(sell_sim.get("pre_token_raw"), "sell_pre_token")
