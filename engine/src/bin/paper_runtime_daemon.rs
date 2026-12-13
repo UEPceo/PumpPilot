@@ -439,6 +439,107 @@ fn json_raw_value<'a>(object: &'a str, key: &str) -> Option<&'a str> {
     Some(&object[offset..offset + end])
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PaperRiskBudget {
+    equity_sol: f64,
+    available_capital_sol: f64,
+    max_position_sol: f64,
+    requested_quote_sol: f64,
+}
+
+/// Derive a conservative PAPER notional ceiling from the reconciled fill ledger.
+/// Open positions are charged at remaining cost basis and the reserve is already
+/// removed from available capital. Unrealized gains are deliberately not counted:
+/// the current recovery snapshot does not provide complete mark-to-market equity.
+fn assess_paper_risk_budget(
+    snapshot: &str,
+    quote_size_lamports: u64,
+) -> Result<PaperRiskBudget, &'static str> {
+    if json_field(snapshot, "reconciliation") != Some("passed")
+        || json_field(snapshot, "source") != Some("postgresql_fill_ledger") {
+        return Err("paper_account_snapshot_not_reconciled");
+    }
+    let account = json_raw_value(snapshot, "account")
+        .ok_or("paper_account_snapshot_account_missing")?;
+    let risk = json_raw_value(snapshot, "risk")
+        .ok_or("paper_account_snapshot_risk_missing")?;
+    if json_field(risk, "mark_to_market_available") != Some("false")
+        || json_field(risk, "risk_snapshot_completeness") != Some("partial") {
+        return Err("paper_equity_basis_not_conservative");
+    }
+    if json_field(account, "account_mode") != Some("research") {
+        return Err("paper_risk_budget_requires_research_account");
+    }
+    if json_field(account, "paused") != Some("false")
+        || json_field(account, "entries_frozen") != Some("false") {
+        return Err("paper_account_paused_or_frozen");
+    }
+    let number = |object: &str, key: &str| {
+        json_field(object, key).and_then(|value| value.parse::<f64>().ok())
+    };
+    let equity = number(risk, "equity_realized_only_sol")
+        .ok_or("paper_equity_missing")?;
+    let available = number(risk, "estimated_available_capital_sol")
+        .ok_or("paper_available_capital_missing")?;
+    let exposure = number(risk, "open_cost_basis_exposure_sol")
+        .ok_or("paper_open_exposure_missing")?;
+    let max_single = number(account, "max_single_position_fraction")
+        .ok_or("paper_max_single_fraction_missing")?;
+    let max_aggregate = number(account, "max_aggregate_exposure_fraction")
+        .ok_or("paper_max_aggregate_fraction_missing")?;
+    let risk_fraction = number(account, "risk_fraction")
+        .ok_or("paper_risk_fraction_missing")?;
+    let stop_distance = number(account, "stop_distance_fraction")
+        .ok_or("paper_stop_distance_missing")?;
+    let daily_pnl = number(risk, "daily_realized_pnl_24h_sol")
+        .ok_or("paper_daily_pnl_missing")?;
+    let open_positions = json_field(risk, "open_position_count")
+        .and_then(|value| value.parse::<usize>().ok())
+        .ok_or("paper_open_position_count_missing")?;
+    let max_open_positions = json_field(account, "max_open_positions")
+        .and_then(|value| value.parse::<usize>().ok())
+        .ok_or("paper_max_open_positions_missing")?;
+    if max_open_positions == 0 || open_positions >= max_open_positions {
+        return Err("paper_open_position_limit_reached");
+    }
+    if daily_pnl.is_finite() && daily_pnl <= -(equity * 0.02) {
+        return Err("paper_daily_loss_limit_reached");
+    }
+    if !equity.is_finite() || equity <= 0.0
+        || !available.is_finite() || available < 0.0
+        || !exposure.is_finite() || exposure < 0.0
+        || !daily_pnl.is_finite()
+        || !max_single.is_finite() || !(0.0..=1.0).contains(&max_single)
+        || !max_aggregate.is_finite() || !(0.0..=1.0).contains(&max_aggregate)
+        || !risk_fraction.is_finite() || !(0.0..=0.01).contains(&risk_fraction)
+        || !stop_distance.is_finite() || stop_distance <= 0.0 || stop_distance > 1.0
+    {
+        return Err("paper_risk_snapshot_invalid");
+    }
+    let single_position_cap = equity * max_single;
+    let per_trade_risk_cap = equity * risk_fraction / stop_distance;
+    let remaining_aggregate_cap = (equity * max_aggregate - exposure).max(0.0);
+    let max_position = available
+        .min(single_position_cap)
+        .min(per_trade_risk_cap)
+        .min(remaining_aggregate_cap);
+    let requested = quote_size_lamports as f64 / 1_000_000_000.0;
+    if !max_position.is_finite() || max_position <= 0.0
+        || !requested.is_finite() || requested <= 0.0
+    {
+        return Err("paper_risk_budget_zero_or_invalid");
+    }
+    if requested > max_position + 1e-12 {
+        return Err("requested_quote_exceeds_current_paper_risk_budget");
+    }
+    Ok(PaperRiskBudget {
+        equity_sol: equity,
+        available_capital_sol: available,
+        max_position_sol: max_position,
+        requested_quote_sol: requested,
+    })
+}
+
 fn candidate_objects(body: &str) -> Result<Vec<&str>, String> {
     let key = "\"candidates\"";
     let key_start = body.find(key).ok_or("candidate_queue_missing_array")? + key.len();
@@ -1563,11 +1664,43 @@ fn process_candidate_preselection(
         // Store the source envelope once at the evidence root below. Duplicating it
         // inside readiness_evidence can exceed the 48 KiB API evidence / 64 KiB
         // authenticated request limits for otherwise valid candidate observations.
-        let readiness_evidence = format!(
-            "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"pumpfun_pumpswap_quote\":{}}}",
-            candidate_readiness_evidence, adapter_status, pumpfun_pumpswap_quote
+        // Re-read the durable account ledger for each candidate. The fixed-size
+        // route quote may only be used when it fits the latest conservative account
+        // risk budget; missing or stale ledger evidence never authorizes an intent.
+        let strategy_entry_candidate = matches!(
+            json_field(&decision_json, "action"),
+            Some("EnterPaper") | Some("EnterPaperResearch")
         );
-        let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote, decision_json, quote_assessment_json);
+        let (paper_risk_budget_allowed, paper_risk_budget_json) = if strategy_entry_candidate {
+            match client.account_snapshot(account_id) {
+                Ok(snapshot) => match assess_paper_risk_budget(&snapshot, quote_size_lamports) {
+                    Ok(budget) => (
+                        true,
+                        format!(
+                            "{{\"status\":\"allowed\",\"equity_basis\":\"realized_only_cost_basis_conservative\",\"equity_sol\":{},\"available_capital_sol\":{},\"max_position_sol\":{},\"requested_quote_sol\":{},\"mark_to_market_used\":false}}",
+                            budget.equity_sol, budget.available_capital_sol,
+                            budget.max_position_sol, budget.requested_quote_sol
+                        ),
+                    ),
+                    Err(reason) => (
+                        false,
+                        format!("{{\"status\":\"blocked\",\"reason\":\"{}\",\"mark_to_market_used\":false}}", reason),
+                    ),
+                },
+                Err(_) => (
+                    false,
+                    "{\"status\":\"blocked\",\"reason\":\"paper_account_snapshot_unavailable\",\"mark_to_market_used\":false}".to_string(),
+                ),
+            }
+        } else {
+            (false, "{\"status\":\"not_applicable\",\"mark_to_market_used\":false}".to_string())
+        };
+        let readiness_evidence = format!(
+            "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"pumpfun_pumpswap_quote\":{},\"paper_risk_budget\":{}}}",
+            candidate_readiness_evidence, adapter_status, pumpfun_pumpswap_quote,
+            paper_risk_budget_json
+        );
+        let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote, decision_json, quote_assessment_json, paper_risk_budget_json);
         let observation_id = candidate_observation_id_from_fingerprint(&fingerprint);
         // Candidate observations preserve the learner's actual decision and whether a
         // quote-only simulated entry was durably recorded. No live authorization is emitted.
@@ -1581,7 +1714,7 @@ fn process_candidate_preselection(
         );
         // The strategy observation is durable before the independent localnet
         // intent is created. Neither row is a fill or a PAPER position.
-        let entry_candidate = pumpswap_localnet_intent_eligible(
+        let entry_candidate = paper_risk_budget_allowed && pumpswap_localnet_intent_eligible(
             &decision_json, &pumpswap_assessment_json,
         );
         // Strategy observations are not fills. Persist the final decision first,
@@ -1591,6 +1724,10 @@ fn process_candidate_preselection(
             account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
         ).map_err(|error| format!("candidate_decision_persist:{error}"))?;
         let mut pumpswap_intent_queued = false;
+        if strategy_entry_candidate && !paper_risk_budget_allowed {
+            eprintln!("paper_runtime_localnet_intent_deferred mint={} reason=paper_balance_risk_budget_blocked evidence={}",
+                &mint[..mint.len().min(10)], paper_risk_budget_json);
+        }
         if entry_candidate {
             let route_binding = verify_pumpswap_route_binding(pumpfun_pumpswap_quote, now_ms(), true);
             if !route_binding.source_verified || !route_binding.route_identity_verified
@@ -1612,7 +1749,7 @@ fn process_candidate_preselection(
         // Pump curve is evaluated independently and remains a safe fallback
         // when PumpSwap economics or route identity do not pass. Prefer a
         // valid PumpSwap intent when both venues are independently eligible.
-        if !pumpswap_intent_queued && pump_curve_localnet_intent_eligible(&decision_json) {
+        if paper_risk_budget_allowed && !pumpswap_intent_queued && pump_curve_localnet_intent_eligible(&decision_json) {
             match pump_curve_localnet_assessment(pumpfun_curve_quote, now_ms()) {
                 Some((curve, slot, observed_at_ms, quote_input, assessment_json)) => {
                     client.record_localnet_candidate_intent(
@@ -3550,6 +3687,73 @@ mod candidate_queue_json_tests {
         assert_ne!(
             super::candidate_observation_id_from_fingerprint(first),
             super::candidate_observation_id_from_fingerprint(refreshed),
+        );
+    }
+
+    #[test]
+    fn paper_risk_budget_scales_with_conservative_account_equity_and_exposure() {
+        let snapshot = r#"{
+            "reconciliation":"passed","source":"postgresql_fill_ledger",
+            "account":{"account_mode":"research","paused":false,"entries_frozen":false,"max_open_positions":5,
+                "max_single_position_fraction":"0.10","max_aggregate_exposure_fraction":"0.60",
+                "risk_fraction":"0.01","stop_distance_fraction":"0.10"},
+            "risk":{"equity_realized_only_sol":"1.0","estimated_available_capital_sol":"0.50",
+                "open_cost_basis_exposure_sol":"0.10","daily_realized_pnl_24h_sol":"0",
+                "open_position_count":0,"mark_to_market_available":false,
+                "risk_snapshot_completeness":"partial"}
+        }"#;
+        let budget = super::assess_paper_risk_budget(snapshot, 100_000_000)
+            .expect("0.1 SOL quote is within 1 SOL account's 0.1 SOL single-trade cap");
+        assert!((budget.max_position_sol - 0.10).abs() < 1e-9);
+        assert!((budget.requested_quote_sol - 0.10).abs() < 1e-9);
+        assert!(super::assess_paper_risk_budget(snapshot, 100_000_001).is_err());
+    }
+
+    #[test]
+    fn paper_risk_budget_fails_closed_on_partial_or_frozen_account_state() {
+        let frozen = r#"{
+            "reconciliation":"passed","source":"postgresql_fill_ledger",
+            "account":{"account_mode":"research","paused":false,"entries_frozen":true,"max_open_positions":5,
+                "max_single_position_fraction":"0.10","max_aggregate_exposure_fraction":"0.60",
+                "risk_fraction":"0.01","stop_distance_fraction":"0.10"},
+            "risk":{"equity_realized_only_sol":"1.0","estimated_available_capital_sol":"0.50",
+                "open_cost_basis_exposure_sol":"0.10","daily_realized_pnl_24h_sol":"0",
+                "open_position_count":0,"mark_to_market_available":false,
+                "risk_snapshot_completeness":"partial"}
+        }"#;
+        assert_eq!(
+            super::assess_paper_risk_budget(frozen, 10_000_000),
+            Err("paper_account_paused_or_frozen"),
+        );
+        let unreconciled = frozen.replace("\"reconciliation\":\"passed\"", "\"reconciliation\":\"failed\"");
+        assert_eq!(
+            super::assess_paper_risk_budget(&unreconciled, 10_000_000),
+            Err("paper_account_snapshot_not_reconciled"),
+        );
+    }
+
+    #[test]
+    fn paper_risk_budget_blocks_daily_loss_and_open_position_limit() {
+        let base = r#"{
+            "reconciliation":"passed","source":"postgresql_fill_ledger",
+            "account":{"account_mode":"research","paused":false,"entries_frozen":false,
+                "max_open_positions":5,"max_single_position_fraction":"0.10",
+                "max_aggregate_exposure_fraction":"0.60","risk_fraction":"0.01",
+                "stop_distance_fraction":"0.10"},
+            "risk":{"equity_realized_only_sol":"1.0","estimated_available_capital_sol":"0.50",
+                "open_cost_basis_exposure_sol":"0.10","daily_realized_pnl_24h_sol":"0",
+                "open_position_count":0,"mark_to_market_available":false,
+                "risk_snapshot_completeness":"partial"}
+        }"#;
+        let daily_loss = base.replace("\"daily_realized_pnl_24h_sol\":\"0\"", "\"daily_realized_pnl_24h_sol\":\"-0.02\"");
+        assert_eq!(
+            super::assess_paper_risk_budget(&daily_loss, 10_000_000),
+            Err("paper_daily_loss_limit_reached"),
+        );
+        let max_positions = base.replace("\"open_position_count\":0", "\"open_position_count\":5");
+        assert_eq!(
+            super::assess_paper_risk_budget(&max_positions, 10_000_000),
+            Err("paper_open_position_limit_reached"),
         );
     }
 
