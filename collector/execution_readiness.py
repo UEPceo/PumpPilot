@@ -288,19 +288,12 @@ def _check_leg(
         raise ExecutionEvidenceError(f"{direction}_simulation_transaction_mismatch")
     if simulation.get("route_fingerprint_sha256") != route_hash:
         raise ExecutionEvidenceError(f"{direction}_simulation_route_mismatch")
-    if simulation.get("provider_count") != 2 or simulation.get("provider_agreement") is not True:
-        raise ExecutionEvidenceError(f"{direction}_simulation_quorum_missing")
-    _check_provider_ids(simulation.get("provider_ids"), expected_provider_ids, f"{direction}_simulation")
-    slots = simulation.get("provider_slots")
-    if not isinstance(slots, list) or len(slots) != 2:
-        raise ExecutionEvidenceError(f"{direction}_simulation_slots_missing")
-    slot_a = _integer(slots[0], f"{direction}_simulation_slot_a")
-    slot_b = _integer(slots[1], f"{direction}_simulation_slot_b")
-    if min(slot_a, slot_b) <= 0 or abs(slot_a - slot_b) > 2:
-        raise ExecutionEvidenceError(f"{direction}_simulation_slot_disagreement")
+    simulator_id = simulation.get("simulator_id")
+    if not isinstance(simulator_id, str) or not simulator_id.strip():
+        raise ExecutionEvidenceError(f"{direction}_stateful_simulator_identity_missing")
     simulation_slot = _integer(simulation.get("simulation_slot"), f"{direction}_simulation_context_slot")
-    if min(abs(simulation_slot - slot_a), abs(simulation_slot - slot_b)) > 2:
-        raise ExecutionEvidenceError(f"{direction}_simulation_context_slot_provenance_mismatch")
+    if simulation_slot <= 0:
+        raise ExecutionEvidenceError(f"{direction}_simulation_context_slot_invalid")
     _check_fresh(simulation.get("observed_at"), now, max_age_ms, f"{direction}_simulation")
 
     pre_token = _integer(simulation.get("pre_token_raw"), f"{direction}_pre_token")
@@ -382,7 +375,7 @@ def assess_execution_readiness(
         return ExecutionReadiness(False, False, ("execution_identity_missing",), None, None)
     try:
         from .stateful_evidence import validate_recomputable_stateful_evidence
-        validate_recomputable_stateful_evidence(evidence)
+        validate_recomputable_stateful_evidence(evidence, expected_provider_ids)
         buy_cost, buy_transfer = _check_leg(
             evidence.get("buy"), direction="buy", now=current, max_age_ms=max_age_ms,
             expected_mint=mint, expected_owner=owner, expected_provider_ids=expected_provider_ids,
