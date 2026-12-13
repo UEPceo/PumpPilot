@@ -67,6 +67,12 @@ def validate_recomputable_stateful_evidence(evidence: dict[str, Any], expected_p
     account_digest = canonical_json_sha256(accounts)
     if manifest.get("route_state_accounts_sha256") != account_digest:
         raise ExecutionEvidenceError("stateful_manifest_route_accounts_digest_mismatch")
+    resolved_manifest = manifest.get("resolved_lookup_tables")
+    if not isinstance(resolved_manifest, dict):
+        raise ExecutionEvidenceError("stateful_manifest_lookup_tables_missing")
+    lookup_manifest_digest = canonical_json_sha256(resolved_manifest)
+    if manifest.get("resolved_lookup_tables_sha256") != lookup_manifest_digest:
+        raise ExecutionEvidenceError("stateful_manifest_lookup_tables_digest_mismatch")
 
     attestations = manifest.get("source_rpc_attestations")
     if not isinstance(attestations, list) or len(attestations) != 2:
@@ -84,6 +90,8 @@ def validate_recomputable_stateful_evidence(evidence: dict[str, Any], expected_p
             raise ExecutionEvidenceError("stateful_manifest_source_rpc_identity_mismatch")
         if item.get("account_set_sha256") != account_digest:
             raise ExecutionEvidenceError("stateful_manifest_source_account_set_mismatch")
+        if item.get("lookup_tables_sha256") != lookup_manifest_digest:
+            raise ExecutionEvidenceError("stateful_manifest_source_lookup_tables_mismatch")
         slot = item.get("observed_slot")
         if isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0:
             raise ExecutionEvidenceError("stateful_manifest_source_slot_invalid")
@@ -136,6 +144,58 @@ def validate_recomputable_stateful_evidence(evidence: dict[str, Any], expected_p
         tx_digest = hashlib.sha256(tx_bytes).hexdigest()
         if _digest(transition.get("transaction_sha256"), "stateful_trace_transaction_digest_invalid") != tx_digest:
             raise ExecutionEvidenceError("stateful_trace_transaction_digest_mismatch")
+
+        # Reconstruct the compiled Solana message account keys. A caller-provided
+        # account manifest is not proof of the accounts actually referenced by
+        # the serialized transaction, especially for v0 Address Lookup Tables.
+        try:
+            from solders.transaction import VersionedTransaction
+            from solders.pubkey import Pubkey
+            transaction = VersionedTransaction.from_bytes(tx_bytes)
+            message = transaction.message
+            static_keys = [str(key) for key in message.account_keys]
+            lookups = list(getattr(message, "address_table_lookups", ()) or ())
+            resolved = transition.get("resolved_lookup_tables")
+            if not isinstance(resolved, dict):
+                raise ValueError("lookup table resolution missing")
+            lookup_keys = {str(item.account_key) for item in lookups}
+            if set(resolved) != lookup_keys:
+                raise ValueError("lookup table resolution incomplete")
+            loaded_writable, loaded_readonly = [], []
+            for lookup in lookups:
+                table_key = str(lookup.account_key)
+                addresses = resolved.get(table_key)
+                if not isinstance(addresses, list) or not addresses or len(addresses) > 256:
+                    raise ValueError("lookup table addresses invalid")
+                for address in addresses:
+                    if str(Pubkey.from_string(address)) != address:
+                        raise ValueError("lookup table address noncanonical")
+                writable_indexes = list(bytes(lookup.writable_indexes))
+                readonly_indexes = list(bytes(lookup.readonly_indexes))
+                if (len(set(writable_indexes)) != len(writable_indexes)
+                        or len(set(readonly_indexes)) != len(readonly_indexes)
+                        or set(writable_indexes) & set(readonly_indexes)
+                        or any(i >= len(addresses) for i in writable_indexes + readonly_indexes)):
+                    raise ValueError("lookup table index invalid")
+                loaded_writable.extend(addresses[i] for i in writable_indexes)
+                loaded_readonly.extend(addresses[i] for i in readonly_indexes)
+            actual_keys = static_keys + loaded_writable + loaded_readonly
+            if (not actual_keys or actual_keys[0] != manifest["payer"]
+                    or len(actual_keys) != len(set(actual_keys))):
+                raise ValueError("transaction account keys invalid")
+            declared_keys = transition.get("transaction_account_keys")
+            if declared_keys != actual_keys:
+                raise ValueError("transaction account key list mismatch")
+            if not set(actual_keys).issubset(set(accounts)):
+                raise ValueError("transaction account absent from source snapshot")
+            lookup_digest = canonical_json_sha256(resolved)
+            if lookup_digest != manifest.get("resolved_lookup_tables_sha256"):
+                raise ValueError("lookup table digest differs from source snapshot")
+            if transition.get("resolved_lookup_tables_sha256") != lookup_digest:
+                raise ValueError("transition lookup table digest mismatch")
+        except Exception:
+            raise ExecutionEvidenceError(f"stateful_trace_{direction}_transaction_accounts_unverifiable") from None
+
         leg = evidence.get(direction)
         if not isinstance(leg, dict) or leg.get("transaction_sha256") != tx_digest:
             raise ExecutionEvidenceError(f"{direction}_transaction_bytes_not_bound_to_leg")
