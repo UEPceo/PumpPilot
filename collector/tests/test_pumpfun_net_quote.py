@@ -43,6 +43,16 @@ class PumpNetQuoteTests(unittest.TestCase):
         self.assertEqual(result.net_pnl_lamports, 16_670_000)
         self.assertEqual(result.net_return_bps, 1609)
 
+    def test_rent_on_both_legs_changes_cash_requirement_not_realized_pnl(self):
+        result = calculate_net_round_trip(
+            fee_evidence(),
+            amounts(buy_rent_lamports=1_000, sell_rent_lamports=2_000),
+        )
+        self.assertEqual(result.total_rent_locked_lamports, 3_000)
+        self.assertEqual(result.total_cash_requirement_lamports, 101_518_000)
+        self.assertEqual(result.net_pnl_lamports, 16_670_000)
+        self.assertEqual(result.net_return_bps, 1642)
+
     def test_unknown_or_incomplete_fee_schedule_fails_closed(self):
         for evidence in (
             FeeScheduleEvidence(None, 50, 0, 0, TokenProgram.LEGACY, True, None, 100, 100),
