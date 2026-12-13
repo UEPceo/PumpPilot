@@ -16,6 +16,10 @@ fi
 
 COMPOSE=(docker compose --env-file "$ENV_FILE" -f deployment/docker-compose.yml)
 ORIGINAL_PAPER_ACCOUNT_ID="$("${COMPOSE[@]}" config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["paper-runtime"]["environment"]["PAPER_ACCOUNT_ID"])')"
+ORIGINAL_PAPER_RUNTIME_RUNNING=false
+if "${COMPOSE[@]}" ps --services --filter status=running | grep -Fxq "paper-runtime"; then
+  ORIGINAL_PAPER_RUNTIME_RUNNING=true
+fi
 if [[ ! "$ORIGINAL_PAPER_ACCOUNT_ID" =~ ^[0-9a-fA-F-]{36}$ ]]; then
   echo "configured PAPER_ACCOUNT_ID could not be resolved; refusing localnet acceptance" >&2
   exit 2
@@ -29,7 +33,11 @@ cleanup() {
   if [[ -n "$P0_TEST_ACCOUNT_ID" ]]; then
     env "PAPER_ACCOUNT_ID=$P0_TEST_ACCOUNT_ID" "${COMPOSE[@]}" stop paper-runtime >/dev/null 2>&1 || true
   fi
-  env "PAPER_ACCOUNT_ID=$ORIGINAL_PAPER_ACCOUNT_ID" "${COMPOSE[@]}" up -d paper-runtime >/dev/null 2>&1 || true
+  if [[ "$ORIGINAL_PAPER_RUNTIME_RUNNING" == "true" ]]; then
+    env "PAPER_ACCOUNT_ID=$ORIGINAL_PAPER_ACCOUNT_ID" "${COMPOSE[@]}" up -d paper-runtime >/dev/null 2>&1 || true
+  else
+    env "PAPER_ACCOUNT_ID=$ORIGINAL_PAPER_ACCOUNT_ID" "${COMPOSE[@]}" stop paper-runtime >/dev/null 2>&1 || true
+  fi
 }
 trap cleanup EXIT
 
