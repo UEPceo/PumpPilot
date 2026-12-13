@@ -1291,7 +1291,7 @@ def _validate_rent_history_coverage(
             or any(not isinstance(value, str) or not value for value in signatures)
             or len(set(signatures)) != len(signatures)):
         raise LiveExecutionError("live_rent_history_coverage_signatures_invalid")
-    signature_digest = hashlib.sha256("\\n".join(sorted(signatures)).encode("utf-8")).hexdigest()
+    signature_digest = hashlib.sha256("\n".join(sorted(signatures)).encode("utf-8")).hexdigest()
     if coverage.get("signature_digest") != signature_digest:
         raise LiveExecutionError("live_rent_history_coverage_digest_mismatch")
     unique_attempts: dict[str, dict[str, Any]] = {}
