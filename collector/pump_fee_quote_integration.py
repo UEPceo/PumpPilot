@@ -16,8 +16,6 @@ from .pump_account_decoders import (
     calculate_transfer_fee, decode_pump_global_fees, decode_pump_fee_config,
     decode_token2022_transfer_fee_config,
 )
-PUMP_PROVIDER_MAX_SLOT_GAP = 32
-
 from .pump_fee_evidence import (
     DualRpcFeeEvidence, derive_pump_fee_account_addresses,
     fetch_dual_rpc_account_batch, fetch_dual_rpc_epoch,
@@ -26,6 +24,8 @@ from .pumpfun_net_quote import (
     FeeScheduleEvidence, FeeTier, NetQuoteError, PumpFeeRates, TokenProgram,
     bonding_curve_fee_rates, bonding_curve_market_cap_lamports,
 )
+
+PUMP_PROVIDER_MAX_SLOT_GAP = 32
 
 SPL_TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 
@@ -40,7 +40,7 @@ def _require_evidence(value: DualRpcFeeEvidence | None, kind: str) -> DualRpcFee
     if (any(isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0
             for slot in (value.provider_a_slot, value.provider_b_slot, value.conservative_slot))
             or value.conservative_slot != min(value.provider_a_slot, value.provider_b_slot)
-            or abs(value.provider_a_slot - value.provider_b_slot) > 2
+            or abs(value.provider_a_slot - value.provider_b_slot) > PUMP_PROVIDER_MAX_SLOT_GAP
             or not isinstance(value.account_digest, str)
             or len(value.account_digest) != 64
             or any(ch not in "0123456789abcdef" for ch in value.account_digest.lower())):
