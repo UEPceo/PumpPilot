@@ -270,6 +270,9 @@ def _check_leg(
     context_digest = simulation.get("stateful_context_sha256")
     if not isinstance(context_digest, str) or not _SHA256.fullmatch(context_digest):
         raise ExecutionEvidenceError(f"{direction}_stateful_context_digest_invalid")
+    trace_digest = simulation.get("stateful_trace_sha256")
+    if not isinstance(trace_digest, str) or not _SHA256.fullmatch(trace_digest):
+        raise ExecutionEvidenceError(f"{direction}_stateful_trace_digest_invalid")
     expected_transition = 0 if direction == "buy" else 1
     transition_index = _integer(
         simulation.get("state_transition_index"), f"{direction}_state_transition_index",
@@ -400,6 +403,8 @@ def assess_execution_readiness(
             raise ExecutionEvidenceError("round_trip_stateful_session_mismatch")
         if buy_sim["stateful_context_sha256"] != sell_sim["stateful_context_sha256"]:
             raise ExecutionEvidenceError("round_trip_stateful_context_mismatch")
+        if buy_sim["stateful_trace_sha256"] != sell_sim["stateful_trace_sha256"]:
+            raise ExecutionEvidenceError("round_trip_stateful_trace_mismatch")
         buy_token_in = _integer(buy_sim.get("pre_token_raw"), "buy_pre_token")
         buy_token_out = _integer(buy_sim.get("post_token_raw"), "buy_post_token")
         sell_token_in = _integer(sell_sim.get("pre_token_raw"), "sell_pre_token")
