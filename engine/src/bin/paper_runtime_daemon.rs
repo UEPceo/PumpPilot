@@ -2345,7 +2345,6 @@ mod tests {
         // not turn the already-approved strategy decision into WATCH or
         // prevent the independently validated Pump curve assessment.
         assert!(!pumpswap_localnet_intent_eligible(strategy_decision, pumpswap_rejected));
-        assert!(strategy_decision_approved_for_localnet(strategy_decision));
         assert!(pump_curve_localnet_intent_eligible(strategy_decision));
     }
 
@@ -2915,11 +2914,6 @@ fn pump_curve_localnet_intent_eligible(decision_json: &str) -> bool {
         || decision_json.contains("\"action\":\"EnterPaperResearch\"")
 }
 
-/// A venue-specific quote failure must never rewrite the strategy action.
-/// This predicate is intentionally independent from PumpSwap/Pump quote state.
-fn strategy_decision_approved_for_localnet(decision_json: &str) -> bool {
-    pump_curve_localnet_intent_eligible(decision_json)
-}
 fn candidate_observation_id_from_fingerprint(fingerprint: &str) -> String {
     let hash = fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
         (hash ^ byte as u64).wrapping_mul(0x100000001b3)
