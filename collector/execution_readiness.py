@@ -1,13 +1,14 @@
 """Strict gate for net, simulated Solana swap evidence.
 
-This module does not simulate or execute transactions. It validates evidence produced
-by a transaction simulator and independent RPC observers. Missing, stale, conflicting,
-or internally inconsistent evidence always keeps execution_ready false.
+This module does not simulate or execute transactions. It validates sequential stateful
+simulator evidence, a trusted simulator signature, and independent RPC attestations of
+the source snapshot. Missing, stale, conflicting, or inconsistent evidence fails closed.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import os
 import re
 from typing import Any
 
@@ -288,19 +289,12 @@ def _check_leg(
         raise ExecutionEvidenceError(f"{direction}_simulation_transaction_mismatch")
     if simulation.get("route_fingerprint_sha256") != route_hash:
         raise ExecutionEvidenceError(f"{direction}_simulation_route_mismatch")
-    if simulation.get("provider_count") != 2 or simulation.get("provider_agreement") is not True:
-        raise ExecutionEvidenceError(f"{direction}_simulation_quorum_missing")
-    _check_provider_ids(simulation.get("provider_ids"), expected_provider_ids, f"{direction}_simulation")
-    slots = simulation.get("provider_slots")
-    if not isinstance(slots, list) or len(slots) != 2:
-        raise ExecutionEvidenceError(f"{direction}_simulation_slots_missing")
-    slot_a = _integer(slots[0], f"{direction}_simulation_slot_a")
-    slot_b = _integer(slots[1], f"{direction}_simulation_slot_b")
-    if min(slot_a, slot_b) <= 0 or abs(slot_a - slot_b) > 2:
-        raise ExecutionEvidenceError(f"{direction}_simulation_slot_disagreement")
+    simulator_id = simulation.get("simulator_id")
+    if not isinstance(simulator_id, str) or not simulator_id.strip():
+        raise ExecutionEvidenceError(f"{direction}_stateful_simulator_identity_missing")
     simulation_slot = _integer(simulation.get("simulation_slot"), f"{direction}_simulation_context_slot")
-    if min(abs(simulation_slot - slot_a), abs(simulation_slot - slot_b)) > 2:
-        raise ExecutionEvidenceError(f"{direction}_simulation_context_slot_provenance_mismatch")
+    if simulation_slot <= 0:
+        raise ExecutionEvidenceError(f"{direction}_simulation_context_slot_invalid")
     _check_fresh(simulation.get("observed_at"), now, max_age_ms, f"{direction}_simulation")
 
     pre_token = _integer(simulation.get("pre_token_raw"), f"{direction}_pre_token")
@@ -361,10 +355,10 @@ def _check_leg(
 def assess_execution_readiness(
     evidence: Any, *, now: datetime | None = None, max_age_ms: int = 3_000,
 ) -> ExecutionReadiness:
-    """Return readiness only for complete, fresh, dual-observed simulated legs.
+    """Validate complete stateful-fork evidence plus a trusted simulator signature.
 
-    This is an evidence validator, not a simulator. It must only receive simulation
-    output generated from the exact unsigned transaction bytes being assessed.
+    The dual RPCs attest the source snapshot; one stateful simulator executes the
+    sequential BUY→SELL fork. This validator does not create either evidence stream.
     """
     current = now or datetime.now(timezone.utc)
     if current.tzinfo is None:
@@ -435,6 +429,11 @@ def assess_execution_readiness(
                 raise ExecutionEvidenceError("round_trip_token_2022_fee_config_changed")
         # Transfer taxes are raw token units; they are validated on each leg but
         # deliberately not added to lamport cost totals.
+        from .stateful_evidence import validate_recomputable_stateful_evidence
+        validate_recomputable_stateful_evidence(
+            evidence, expected_provider_ids, now=current, max_age_ms=max_age_ms,
+            trusted_simulator_pubkey=os.getenv("PUMPPILOT_STATEFUL_SIMULATOR_TRUSTED_PUBKEY"),
+        )
         return ExecutionReadiness(
             True, True, (), buy_cost, sell_cost,
         )
