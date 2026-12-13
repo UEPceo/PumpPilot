@@ -21,12 +21,13 @@ ATA = ata_for(TOKEN_PROGRAM)
 
 def leg(direction):
     buy = direction == "buy"
+    tx_hash = "a" * 64 if buy else "c" * 64
     return {
         "mint": MINT,
         "owner": OWNER,
         "route_bound": True,
         "route_fingerprint_sha256": "d" * 64,
-        "transaction_sha256": HASH,
+        "transaction_sha256": tx_hash,
         "observed_at": NOW,
         "blockhash": {
             "checked": True,
@@ -110,7 +111,7 @@ def leg(direction):
                 "source_provider_ids": ["rpc-a.example", "rpc-b.example"],
                 "source_provider_slots": [101, 102],
                 "sequence": 1 if buy else 2,
-                "parent_transaction_sha256": None if buy else HASH,
+                "parent_transaction_sha256": None if buy else "a" * 64,
                 "state_commitment_sha256": ("2" if buy else "3") * 64,
             },
         },
@@ -243,6 +244,13 @@ class ExecutionReadinessTests(unittest.TestCase):
         payload = evidence()
         del payload["buy"]["simulation"]["stateful_fork"]
         self.assertIn("buy_stateful_fork_evidence_missing", self.assess(payload).reasons)
+
+    def test_buy_and_sell_must_have_distinct_transaction_hashes(self):
+        payload = evidence()
+        payload["sell"]["transaction_sha256"] = payload["buy"]["transaction_sha256"]
+        payload["sell"]["simulation"]["transaction_sha256"] = payload["buy"]["transaction_sha256"]
+        payload["sell"]["simulation"]["stateful_fork"]["parent_transaction_sha256"] = payload["buy"]["transaction_sha256"]
+        self.assertIn("round_trip_transaction_identity_reused", self.assess(payload).reasons)
 
     def test_stateful_fork_sell_must_be_child_of_buy_transaction(self):
         payload = evidence()
