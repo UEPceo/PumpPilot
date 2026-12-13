@@ -1088,7 +1088,7 @@ class RentAccountHistoryTests(unittest.TestCase):
         }
 
     def test_create_then_close_across_transactions_reconciles_by_address(self):
-        account = "RentAccount111111111111111111111111111111"
+        account = str(Pubkey.new_unique())
         result = reconcile_rent_account_history([
             self._attempt("create-signature", 100, deposits=[
                 {"account": account, "lamports": 2_039_280, "account_index": 3},
@@ -1103,7 +1103,7 @@ class RentAccountHistoryTests(unittest.TestCase):
         self.assertTrue(result["rent_history_complete"])
 
     def test_replayed_signature_is_idempotent(self):
-        account = "RentAccount111111111111111111111111111111"
+        account = str(Pubkey.new_unique())
         attempt = self._attempt("create-signature", 100, deposits=[
             {"account": account, "lamports": 2_039_280, "account_index": 3},
         ])
@@ -1111,6 +1111,7 @@ class RentAccountHistoryTests(unittest.TestCase):
             [attempt, dict(attempt)], history_complete=True,
         )
         self.assertEqual(result["attempt_count"], 1)
+        self.assertEqual(result["duplicate_replay_count"], 1)
         self.assertEqual(result["rent_deposit_lamports"], 2_039_280)
         self.assertEqual(result["rent_still_locked_lamports"], 2_039_280)
 
@@ -1121,7 +1122,7 @@ class RentAccountHistoryTests(unittest.TestCase):
             ])
 
     def test_refund_without_observed_creation_fails_closed(self):
-        account = "RentAccount111111111111111111111111111111"
+        account = str(Pubkey.new_unique())
         with self.assertRaisesRegex(LiveExecutionError, "refund_without_deposit"):
             reconcile_rent_account_history([
                 self._attempt("close-signature", 120, refunds=[
@@ -1130,7 +1131,7 @@ class RentAccountHistoryTests(unittest.TestCase):
             ], history_complete=True)
 
     def test_duplicate_close_fails_closed(self):
-        account = "RentAccount111111111111111111111111111111"
+        account = str(Pubkey.new_unique())
         with self.assertRaisesRegex(LiveExecutionError, "refund_without_deposit"):
             reconcile_rent_account_history([
                 self._attempt("create-signature", 100, deposits=[
@@ -1145,7 +1146,7 @@ class RentAccountHistoryTests(unittest.TestCase):
             ], history_complete=True)
 
     def test_same_slot_cross_transaction_order_is_ambiguous(self):
-        account = "RentAccount111111111111111111111111111111"
+        account = str(Pubkey.new_unique())
         with self.assertRaisesRegex(LiveExecutionError, "same_slot_order_ambiguous"):
             reconcile_rent_account_history([
                 self._attempt("create-signature", 100, deposits=[
@@ -1157,7 +1158,7 @@ class RentAccountHistoryTests(unittest.TestCase):
             ], history_complete=True)
 
     def test_conflicting_duplicate_signature_fails_closed(self):
-        account = "RentAccount111111111111111111111111111111"
+        account = str(Pubkey.new_unique())
         first = self._attempt("same-signature", 100, deposits=[
             {"account": account, "lamports": 2_039_280, "account_index": 3},
         ])
@@ -1170,7 +1171,7 @@ class RentAccountHistoryTests(unittest.TestCase):
             )
 
     def test_account_can_be_recreated_after_a_fully_reconciled_close(self):
-        account = "RentAccount111111111111111111111111111111"
+        account = str(Pubkey.new_unique())
         result = reconcile_rent_account_history([
             self._attempt("create-1", 100, deposits=[
                 {"account": account, "lamports": 2_039_280, "account_index": 3},
@@ -1185,6 +1186,26 @@ class RentAccountHistoryTests(unittest.TestCase):
         self.assertEqual(result["rent_deposit_lamports"], 4_089_280)
         self.assertEqual(result["rent_refund_lamports"], 2_039_280)
         self.assertEqual(result["rent_still_locked_lamports"], 2_050_000)
+
+    def test_same_transaction_create_close_must_bind_same_account_index(self):
+        account = str(Pubkey.new_unique())
+        with self.assertRaisesRegex(LiveExecutionError, "same_transaction_account_index_disagreement"):
+            reconcile_rent_account_history([
+                self._attempt("same-tx", 100, deposits=[
+                    {"account": account, "lamports": 2_039_280, "account_index": 3},
+                ], refunds=[
+                    {"account": account, "lamports": 2_039_280, "account_index": 4},
+                ]),
+            ], history_complete=True)
+
+    def test_failed_attempt_cannot_claim_committed_rent_events(self):
+        account = str(Pubkey.new_unique())
+        attempt = self._attempt("failed-tx", 100, deposits=[
+            {"account": account, "lamports": 2_039_280, "account_index": 3},
+        ])
+        attempt["attempt_status"] = "confirmed_failure"
+        with self.assertRaisesRegex(LiveExecutionError, "failed_attempt_has_rent_events"):
+            reconcile_rent_account_history([attempt], history_complete=True)
 
 
 if __name__ == "__main__":
