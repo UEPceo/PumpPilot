@@ -87,7 +87,10 @@ rent and setup transaction network fees in the BUY evidence. The runner:
    checks the same local validator genesis, payer and account-set fingerprint,
    and seals both ordered transitions into one SHA-256 trace. The trace and its
    session/context digests are appended idempotently to the SELL journal as
-   `stateful_round_trip_reconciled`.
+   `stateful_round_trip_reconciled`. Migration
+   `075_localnet_stateful_round_trip_event.sql` expands the journal event
+   constraint; it is included in the repository but has not been applied to
+   the VPS.
 
 This trace is strictly `cluster=localnet` evidence. It proves state continuity
 inside that disposable local ledger only; it is not dual-RPC Mainnet evidence,
