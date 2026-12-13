@@ -316,6 +316,32 @@ class LiveReconciliationTests(unittest.TestCase):
         self.assertTrue(result["rent_evidence_complete"])
         self.assertTrue(result["attempt_cost_evidence_complete"])
 
+    def test_failed_attempt_uses_atomic_rollback_without_parsing_attempted_tip(self):
+        system = "11111111111111111111111111111111"
+        tip = "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5"
+        tx = _tx({
+            "err": {"InstructionError": [0, "Custom"]},
+            "fee": 7_500,
+            "preBalances": [1_000_000, 0, 0],
+            "postBalances": [992_500, 0, 0],
+            "preTokenBalances": [], "postTokenBalances": [],
+        })
+        tx["transaction"]["message"] = {
+            "accountKeys": [WALLET, system, tip],
+            "instructions": [{
+                "programIdIndex": 1, "accounts": [0, 2], "data": "not-valid-base58",
+            }],
+        }
+        result = reconcile_finalized_attempt(
+            tx, expected_signature="signature-1", expected_wallet=WALLET,
+        )
+        self.assertEqual(result["jito_tip_paid_lamports"], 0)
+        self.assertEqual(result["rent_deposit_lamports"], 0)
+        self.assertEqual(result["rent_refund_lamports"], 0)
+        self.assertEqual(result["jito_tip_source"], "finalized_failed_transaction_atomic_rollback")
+        self.assertEqual(result["rent_source"], "finalized_failed_transaction_atomic_rollback")
+        self.assertTrue(result["attempt_cost_evidence_complete"])
+
     def test_priority_fee_uses_exact_finalized_compute_budget_instructions(self):
         compute_budget = "ComputeBudget111111111111111111111111111111"
         system_program = "11111111111111111111111111111111"
