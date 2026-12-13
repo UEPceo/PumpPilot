@@ -217,7 +217,7 @@ echo "Rebuilding API, collector and PAPER runtime from main."
 
 # Explicit opt-in only. This worker broadcasts exclusively to its loopback
 # validator and still requires an unfrozen account plus a fresh signed intent.
-localnet_worker_enabled="$("${COMPOSE[@]}" config --format json | python3 -c 'import json,sys; print(str(json.load(sys.stdin)["services"]["localnet-paper-worker"]["environment"].get("PAPER_LOCALNET_WORKER_ENABLED","false")).lower())')"
+localnet_worker_enabled="$("${COMPOSE[@]}" --profile localnet config --format json | python3 -c 'import json,sys; print(str(json.load(sys.stdin)["services"]["localnet-paper-worker"]["environment"].get("PAPER_LOCALNET_WORKER_ENABLED","false")).lower())')"
 if [[ "$localnet_worker_enabled" == "true" ]]; then
   echo "Starting explicitly enabled loopback-only PAPER localnet worker."
   "${COMPOSE[@]}" --profile localnet up -d --build --force-recreate localnet-paper-worker
