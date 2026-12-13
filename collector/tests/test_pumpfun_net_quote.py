@@ -36,10 +36,12 @@ class PumpNetQuoteTests(unittest.TestCase):
         result = calculate_net_round_trip(fee_evidence(), amounts())
         self.assertEqual(result.received_tokens_raw, 990_000)
         self.assertEqual(result.sellable_tokens_raw, 980_100)
-        self.assertEqual(result.total_entry_cost_lamports, 103_554_280)
+        self.assertEqual(result.total_entry_cost_lamports, 101_515_000)
+        self.assertEqual(result.total_cash_requirement_lamports, 103_554_280)
+        self.assertEqual(result.total_rent_locked_lamports, 2_039_280)
         self.assertEqual(result.net_exit_proceeds_lamports, 118_185_000)
-        self.assertEqual(result.net_pnl_lamports, 14_630_720)
-        self.assertEqual(result.net_return_bps, 1412)
+        self.assertEqual(result.net_pnl_lamports, 16_670_000)
+        self.assertEqual(result.net_return_bps, 1609)
 
     def test_unknown_or_incomplete_fee_schedule_fails_closed(self):
         for evidence in (
