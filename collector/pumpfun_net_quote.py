@@ -176,7 +176,7 @@ class NetRoundTrip:
     sellable_tokens_raw: int
     # Economic entry cost excludes refundable rent-exempt deposits.
     total_entry_cost_lamports: int
-    # Cash required includes economic entry cost plus rent locked on both legs.
+    # Cash required includes entry, both-leg rent and sell-side network/priority/tip reserve.
     total_cash_requirement_lamports: int
     buy_rent_locked_lamports: int
     sell_rent_locked_lamports: int
@@ -275,7 +275,12 @@ def calculate_net_round_trip(
     ))
     entry = amounts.buy_input_lamports + buy_fees
     rent_locked = amounts.buy_rent_lamports + amounts.sell_rent_lamports
-    cash_requirement = entry + rent_locked
+    sell_execution_reserve = (
+        amounts.sell_network_fee_lamports
+        + amounts.sell_priority_fee_lamports
+        + amounts.sell_jito_tip_lamports
+    )
+    cash_requirement = entry + rent_locked + sell_execution_reserve
     if amounts.gross_sell_output_lamports <= sell_fees:
         raise NetQuoteError("sell_costs_exceed_gross_proceeds")
     exit_net = amounts.gross_sell_output_lamports - sell_fees
