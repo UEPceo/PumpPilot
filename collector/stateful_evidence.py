@@ -30,7 +30,10 @@ def _digest(value: Any, reason: str) -> str:
     return value
 
 
-def validate_recomputable_stateful_evidence(evidence: dict[str, Any], expected_provider_ids: set[str], *, now: datetime, max_age_ms: int) -> None:
+def validate_recomputable_stateful_evidence(
+    evidence: dict[str, Any], expected_provider_ids: set[str], *,
+    now: datetime, max_age_ms: int, trusted_simulator_pubkey: str | None,
+) -> None:
     """Reject opaque hashes: recompute manifest and ordered BUY→SELL trace digests."""
     manifest = evidence.get("stateful_context_manifest")
     if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
@@ -245,3 +248,61 @@ def validate_recomputable_stateful_evidence(evidence: dict[str, Any], expected_p
                 or sim.get("stateful_trace_sha256") != trace_digest
                 or sim.get("stateful_session_id") != manifest["stateful_session_id"]):
             raise ExecutionEvidenceError(f"{direction}_simulation_stateful_manifest_binding_mismatch")
+
+    # A caller-supplied simulator_id is descriptive, not an identity proof.
+    # Require a detached Ed25519 attestation rooted in an operator-configured
+    # public key; no embedded/untrusted key can establish its own trust.
+    if not isinstance(trusted_simulator_pubkey, str) or not trusted_simulator_pubkey:
+        raise ExecutionEvidenceError("stateful_simulator_trust_anchor_missing")
+    attestation = evidence.get("stateful_simulator_attestation")
+    if not isinstance(attestation, dict):
+        raise ExecutionEvidenceError("stateful_simulator_attestation_missing")
+    signature_text = attestation.get("signature_base58")
+    signed_payload = {key: value for key, value in attestation.items() if key != "signature_base58"}
+    required_digests = ("simulator_build_sha256", "fork_snapshot_sha256", "execution_trace_sha256",
+                        "context_sha256", "trace_sha256")
+    for field in required_digests:
+        _digest(attestation.get(field), f"stateful_simulator_{field}_invalid")
+    if (attestation.get("schema_version") != 1
+            or attestation.get("execution_environment") != "mainnet_fork"
+            or attestation.get("source_genesis_hash") != MAINNET_GENESIS_HASH
+            or attestation.get("stateful_session_id") != manifest["stateful_session_id"]
+            or attestation.get("context_sha256") != context_digest
+            or attestation.get("trace_sha256") != trace_digest
+            or attestation.get("execution_trace_sha256") != trace_digest):
+        raise ExecutionEvidenceError("stateful_simulator_attestation_context_mismatch")
+    simulator_id = attestation.get("simulator_id")
+    if not isinstance(simulator_id, str) or not simulator_id.strip():
+        raise ExecutionEvidenceError("stateful_simulator_attestation_identity_missing")
+    if any(evidence[side]["simulation"].get("simulator_id") != simulator_id for side in expected):
+        raise ExecutionEvidenceError("stateful_simulator_attestation_identity_mismatch")
+    signer = attestation.get("signer_pubkey")
+    if signer != trusted_simulator_pubkey:
+        raise ExecutionEvidenceError("stateful_simulator_attestation_signer_untrusted")
+    observed_at = attestation.get("observed_at")
+    if not isinstance(observed_at, str) or not observed_at:
+        raise ExecutionEvidenceError("stateful_simulator_attestation_time_missing")
+    try:
+        observed = datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
+    except ValueError:
+        raise ExecutionEvidenceError("stateful_simulator_attestation_time_invalid") from None
+    if observed.tzinfo is None:
+        raise ExecutionEvidenceError("stateful_simulator_attestation_time_invalid")
+    age_ms = (now - observed.astimezone(timezone.utc)).total_seconds() * 1000
+    if age_ms < -250 or age_ms > max_age_ms:
+        raise ExecutionEvidenceError("stateful_simulator_attestation_stale")
+    try:
+        from solders.pubkey import Pubkey
+        from solders.signature import Signature
+        trusted_key = Pubkey.from_string(trusted_simulator_pubkey)
+        if str(trusted_key) != trusted_simulator_pubkey:
+            raise ValueError("noncanonical trusted key")
+        signature = Signature.from_string(signature_text)
+        signed_bytes = json.dumps(
+            signed_payload, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=True, allow_nan=False,
+        ).encode("utf-8")
+        if not signature.verify(trusted_key, signed_bytes):
+            raise ValueError("signature verification failed")
+    except Exception:
+        raise ExecutionEvidenceError("stateful_simulator_attestation_signature_invalid") from None
