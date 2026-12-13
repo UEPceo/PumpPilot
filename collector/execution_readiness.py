@@ -370,10 +370,21 @@ def _check_stateful_fork_lineage(
     source_slots = fork.get("source_provider_slots")
     if not isinstance(source_slots, list) or len(source_slots) != 2:
         raise ExecutionEvidenceError(f"{direction}_stateful_fork_source_slots_missing")
-    source_a = _integer(source_slots[0], f"{direction}_stateful_fork_source_slot_a")
-    source_b = _integer(source_slots[1], f"{direction}_stateful_fork_source_slot_b")
-    if (min(source_a, source_b) <= 0 or abs(source_a - source_b) > 2
-            or base_slot not in source_slots):
+    slots_by_provider: dict[str, int] = {}
+    for item in source_slots:
+        if not isinstance(item, dict):
+            raise ExecutionEvidenceError(f"{direction}_stateful_fork_source_slot_invalid")
+        provider_id = item.get("provider_id")
+        if not isinstance(provider_id, str) or provider_id in slots_by_provider:
+            raise ExecutionEvidenceError(f"{direction}_stateful_fork_source_slot_invalid")
+        slots_by_provider[provider_id] = _integer(
+            item.get("slot"), f"{direction}_stateful_fork_source_slot",
+        )
+    if set(slots_by_provider) != expected_provider_ids:
+        raise ExecutionEvidenceError(f"{direction}_stateful_fork_source_provider_mismatch")
+    source_values = list(slots_by_provider.values())
+    if (min(source_values) <= 0 or max(source_values) - min(source_values) > 2
+            or base_slot not in source_values):
         raise ExecutionEvidenceError(f"{direction}_stateful_fork_source_slots_invalid")
     return session, base_slot, base_state
 
