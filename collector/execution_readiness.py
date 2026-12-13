@@ -357,7 +357,8 @@ def _check_stateful_fork_lineage(
     sequence = _integer(fork.get("sequence"), f"{direction}_stateful_fork_sequence")
     if sequence != expected_sequence:
         raise ExecutionEvidenceError(f"{direction}_stateful_fork_sequence_invalid")
-    if fork.get("parent_transaction_sha256") != expected_parent_transaction_sha256:
+    if ("parent_transaction_sha256" not in fork
+            or fork.get("parent_transaction_sha256") != expected_parent_transaction_sha256):
         raise ExecutionEvidenceError(f"{direction}_stateful_fork_parent_transaction_mismatch")
     if fork.get("state_commitment_sha256") != simulation.get("post_state_sha256"):
         raise ExecutionEvidenceError(f"{direction}_stateful_fork_state_commitment_mismatch")
