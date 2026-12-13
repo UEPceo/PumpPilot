@@ -634,7 +634,7 @@ class LiveReconciliationTests(unittest.TestCase):
 
     def test_finalized_attempt_accounts_for_wallet_funded_create_account_with_seed(self):
         token_program = Pubkey.from_string("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
-        wallet = str(Pubkey.default())
+        wallet = WSOL
         base = Pubkey.from_string(wallet)
         seed = "pumppilot-wsol"
         account = Pubkey.create_with_seed(base, seed, token_program)
@@ -677,7 +677,7 @@ class LiveReconciliationTests(unittest.TestCase):
 
     def test_create_account_with_seed_wrong_derived_address_keeps_rent_unknown(self):
         token_program = Pubkey.from_string("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
-        wallet = str(Pubkey.default())
+        wallet = WSOL
         base = Pubkey.from_string(wallet)
         seed = "pumppilot-wsol"
         rent = 2_039_280
