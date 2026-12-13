@@ -381,6 +381,8 @@ def assess_execution_readiness(
     if not isinstance(mint, str) or not mint or not isinstance(owner, str) or not owner:
         return ExecutionReadiness(False, False, ("execution_identity_missing",), None, None)
     try:
+        from .stateful_evidence import validate_recomputable_stateful_evidence
+        validate_recomputable_stateful_evidence(evidence)
         buy_cost, buy_transfer = _check_leg(
             evidence.get("buy"), direction="buy", now=current, max_age_ms=max_age_ms,
             expected_mint=mint, expected_owner=owner, expected_provider_ids=expected_provider_ids,
