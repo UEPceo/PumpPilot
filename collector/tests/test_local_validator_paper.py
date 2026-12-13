@@ -1,5 +1,5 @@
 import unittest
-from collector.local_validator_paper import LocalValidatorError, validate_simulated_token_deltas, validate_simulated_lamport_quote_deltas, _account_state_digest
+from collector.local_validator_paper import LocalValidatorError, validate_simulated_token_deltas, validate_simulated_lamport_quote_deltas, _account_state_digest, _normalize_route_state_accounts
 
 def account(mint, owner, amount, decimals=9):
     return {"owner":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
@@ -59,6 +59,22 @@ class LocalValidatorPaperTests(unittest.TestCase):
                 leg="buy", expected_input_raw=100_000_000, minimum_output_raw=5_000_000,
                 network_fee_lamports=5_000, rent_in_execution_lamports=2_000_000,
             )
+
+    def test_route_state_accounts_are_canonical_unique_and_sorted(self):
+        from solders.pubkey import Pubkey
+        token = str(Pubkey.new_unique())
+        quote = str(Pubkey.new_unique())
+        a, b = str(Pubkey.new_unique()), str(Pubkey.new_unique())
+        self.assertEqual(
+            _normalize_route_state_accounts([b, a], token_account=token, quote_account=quote),
+            sorted([a, b]),
+        )
+        with self.assertRaisesRegex(LocalValidatorError, "duplicate_or_reserved"):
+            _normalize_route_state_accounts([a, a], token_account=token, quote_account=quote)
+        with self.assertRaisesRegex(LocalValidatorError, "duplicate_or_reserved"):
+            _normalize_route_state_accounts([token], token_account=token, quote_account=quote)
+        with self.assertRaisesRegex(LocalValidatorError, "pubkey_invalid"):
+            _normalize_route_state_accounts(["not-a-pubkey"], token_account=token, quote_account=quote)
 
     def test_account_state_digest_is_stable_and_binds_addresses_and_balances(self):
         accounts = [account(self.mint, self.owner, 10), account(self.quote, self.owner, 20)]
