@@ -642,6 +642,12 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             "quote_mode": quote_mode, "rent_in_execution_lamports": rent_in_execution_lamports,
             "transaction_signature": signature,
             "transaction_digest": hashlib.sha256(signed_raw).hexdigest(),
+            "genesis_hash": genesis_hash,
+            "state_account_count": len(addresses),
+            "state_account_addresses_sha256": hashlib.sha256(
+                json.dumps(addresses, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+            ).hexdigest(),
+            "state_scope": "user_and_route_message_accounts",
             "pre_state_digest": _account_state_digest(before_values, addresses),
             "post_state_digest": _account_state_digest(after_values, addresses),
             "transaction_built": True, "simulation_succeeded": True,
