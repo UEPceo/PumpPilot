@@ -1132,13 +1132,10 @@ def reconcile_finalized_attempt(
     priority_fee = None if priority is None else priority["priority_fee_lamports"]
     if priority_fee is not None and priority_fee > fee:
         raise LiveExecutionError("live_priority_fee_exceeds_meta_fee")
-    jito = _jito_tip_evidence(message, meta, all_account_keys, expected_wallet)
-    rent = _rent_cashflow_evidence(
-        message, meta, all_account_keys, pre_lamports, post_lamports, expected_wallet,
-    )
     if status == "confirmed_failure":
         # Solana transactions are atomic: instruction transfers and account
-        # creation/closure are rolled back. Only meta.fee is charged.
+        # creation/closure are rolled back. Only meta.fee is charged, so do not
+        # parse attempted state changes as paid tips or committed rent.
         jito = {
             "jito_tip_paid_lamports": 0, "jito_tip_transfer_count": 0,
             "jito_tip_transfers": [], "jito_tip_evidence_complete": True,
@@ -1150,6 +1147,11 @@ def reconcile_finalized_attempt(
             "rent_refund_accounts": [], "rent_evidence_complete": True,
             "rent_source": "finalized_failed_transaction_atomic_rollback",
         }
+    else:
+        jito = _jito_tip_evidence(message, meta, all_account_keys, expected_wallet)
+        rent = _rent_cashflow_evidence(
+            message, meta, all_account_keys, pre_lamports, post_lamports, expected_wallet,
+        )
     attempt_cost_complete = (
         priority is not None
         and jito is not None and jito.get("jito_tip_evidence_complete") is True
