@@ -353,11 +353,12 @@ def _check_leg(
 
 def assess_execution_readiness(
     evidence: Any, *, now: datetime | None = None, max_age_ms: int = 3_000,
+    trusted_simulator_pubkey: str | None = None,
 ) -> ExecutionReadiness:
-    """Return readiness only for complete, fresh, dual-observed simulated legs.
+    """Validate complete stateful-fork evidence plus a trusted simulator signature.
 
-    This is an evidence validator, not a simulator. It must only receive simulation
-    output generated from the exact unsigned transaction bytes being assessed.
+    The dual RPCs attest the source snapshot; one stateful simulator executes the
+    sequential BUY→SELL fork. This validator does not create either evidence stream.
     """
     current = now or datetime.now(timezone.utc)
     if current.tzinfo is None:
@@ -375,7 +376,10 @@ def assess_execution_readiness(
         return ExecutionReadiness(False, False, ("execution_identity_missing",), None, None)
     try:
         from .stateful_evidence import validate_recomputable_stateful_evidence
-        validate_recomputable_stateful_evidence(evidence, expected_provider_ids, now=current, max_age_ms=max_age_ms)
+        validate_recomputable_stateful_evidence(
+            evidence, expected_provider_ids, now=current, max_age_ms=max_age_ms,
+            trusted_simulator_pubkey=trusted_simulator_pubkey,
+        )
         buy_cost, buy_transfer = _check_leg(
             evidence.get("buy"), direction="buy", now=current, max_age_ms=max_age_ms,
             expected_mint=mint, expected_owner=owner, expected_provider_ids=expected_provider_ids,
