@@ -10,7 +10,7 @@ Status: design contract for implementation; **not an execution authorization**.
 
 All manifest and trace digests use UTF-8 JSON with:
 - object keys sorted lexicographically;
-- separators `(',', ':');
+- separators `(',', ':')`;
 - `ensure_ascii=True`;
 - no NaN/Infinity;
 - SHA-256 over the resulting bytes, lowercase hexadecimal.
