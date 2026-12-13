@@ -104,6 +104,18 @@ def validate_attempt_cost(raw: Any) -> AttemptCost:
         raise AttemptCostError("attempt_dual_rpc_proof_missing")
 
     if status in _LANDED:
+        if raw.get("dual_rpc_reconciled") is not True:
+            raise AttemptCostError("attempt_dual_rpc_proof_missing")
+        if raw.get("all_in_cost_complete") is not True:
+            raise AttemptCostError("attempt_all_in_evidence_incomplete")
+        if raw.get("meta_fee_source") != "finalized_transaction_meta":
+            raise AttemptCostError("attempt_meta_fee_provenance_missing")
+        if raw.get("priority_fee_source") != "finalized_compute_budget_message":
+            raise AttemptCostError("attempt_priority_fee_provenance_missing")
+        if raw.get("jito_tip_evidence_complete") is not True:
+            raise AttemptCostError("attempt_jito_evidence_incomplete")
+        if raw.get("rent_evidence_complete") is not True:
+            raise AttemptCostError("attempt_rent_evidence_incomplete")
         total_fee = _amount(raw.get("meta_fee_lamports"), "meta_fee_lamports")
         priority_fee = _amount(raw.get("priority_fee_lamports"), "priority_fee_lamports")
         tip = _amount(raw.get("jito_tip_paid_lamports"), "jito_tip_paid_lamports")
@@ -115,6 +127,16 @@ def validate_attempt_cost(raw: Any) -> AttemptCost:
             raise AttemptCostError("rent_refund_exceeds_observed_rent_balance")
         if status == "confirmed_failure" and raw.get("transaction_error") in (None, "", False):
             raise AttemptCostError("failed_attempt_error_missing")
+        if status == "confirmed_failure":
+            if raw.get("jito_tip_source") != "finalized_failed_transaction_atomic_rollback":
+                raise AttemptCostError("failed_attempt_tip_rollback_proof_missing")
+            if raw.get("rent_source") != "finalized_failed_transaction_atomic_rollback":
+                raise AttemptCostError("failed_attempt_rent_rollback_proof_missing")
+        else:
+            if raw.get("jito_tip_source") != "finalized_system_program_transfer_instructions":
+                raise AttemptCostError("attempt_jito_tip_provenance_missing")
+            if raw.get("rent_source") != "finalized_system_create_and_token_close_instructions":
+                raise AttemptCostError("attempt_rent_provenance_missing")
         if status == "confirmed_success" and raw.get("transaction_error") not in (None, "", False):
             raise AttemptCostError("successful_attempt_has_error")
         # Solana transaction state changes are atomic. A landed failure pays
