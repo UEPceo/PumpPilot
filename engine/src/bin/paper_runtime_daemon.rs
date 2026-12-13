@@ -509,7 +509,7 @@ fn assess_paper_risk_budget(
     {
         return Err("paper_risk_budget_zero_or_invalid");
     }
-    if requested > max_position + 1e-9 {
+    if requested > max_position + 1e-12 {
         return Err("requested_quote_exceeds_current_paper_risk_budget");
     }
     Ok(PaperRiskBudget {
