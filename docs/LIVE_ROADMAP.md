@@ -2,8 +2,8 @@
 
 > Documento de trabajo para que otro agente pueda seguir la tarea paso a paso.
 > Fecha de redacción: 10 dic 2026; última actualización: 13 dic 2026. Estado
-> del repositorio actualizado tras PR #475; HEAD de `main` verificado:
-> `9993c512a662953593470241d76fce9fbf83c923`. La VPS no está verificada en este commit.
+> del repositorio actualizado tras PR #478; HEAD de `main` verificado:
+> `1d25f5799993a00db36336a0ec6e5caa9398c1f0`. La VPS no está verificada en este commit.
 > Último HEAD comunicado para la VPS:
 > `bf017f514becd47a98aad429f0e1e2137a023132`; no se ha verificado despliegue.
 > Los cambios de GitHub posteriores a ese checkout no implican despliegue.
@@ -24,11 +24,11 @@ haya cohorte cerrada, `expected_gross_edge_fraction` sigue en `None`,
 fail-closed. Si el edge no aparece en los datos, se alarga la calibración; no
 se fabrica un número para abrir la puerta.
 
-## 1. Estado actual verificado (12 dic 2026, `main @ 15dd3fe`)
+## 1. Estado actual verificado (13 dic 2026, `main @ 1d25f57`)
 
 El baseline LIVE y C13 (#425) siguen integrados. Las PR #449, #452, #453 y
 #454 están fusionadas en `main`; #454 añade el gate de wash coordinado de alta
-precisión. La PR #448 (métricas Yellowstone) sigue abierta en draft. La PR
+precisión. La PR #448 (métricas Yellowstone) está integrada; #450 sigue abierta en draft. La PR
 #450 (hydration `getBlock` de proveedor B) sigue abierta en draft con el job
 Collector relanzado tras cancelación. La PR #455 (reconciliación de intentos
 finalizados y costes diarios) sigue abierta en draft; se añadió una corrección
@@ -143,7 +143,7 @@ del host.
   verificar ambos.
 - **Checkout VPS:** último HEAD comunicado el 12 dic:
   `bf017f514becd47a98aad429f0e1e2137a023132`. El `main` actual es
-  `0e763502fc6e81f8c6647f948573b5ea83918de9`; la VPS no está acreditada
+  `1d25f5799993a00db36336a0ec6e5caa9398c1f0`; la VPS no está acreditada
   como actualizada a ese commit.
 - **Despliegue:** pendiente. No se ha confirmado pull, aplicación de
   `deployment/apply_vps_update.sh`, migraciones 072/073 ni verificación
@@ -166,8 +166,11 @@ del host.
 - **PR #473 integrada:** provenance de costes por intento ligada a transacciones observadas; separa cash requirement, coste realizado y rent bloqueado. Los intentos fallidos solo contabilizan cargos realmente materializados.
 - **PR #475 integrada en `main` (`9993c512`):** las cotizaciones Pump separan PnL económico de cash requirement, reportan rent bloqueado por BUY/SELL y rechazan valores implícitos de cero para priority fee, rent y Jito tip.
 - Los siete jobs requeridos del CI de #475 finalizaron correctamente antes del merge. Esto valida el cambio en CI, no el despliegue ni la ejecución en VPS.
-- **El modelo all-in sigue incompleto como sistema:** Pump curve/PumpSwap/Jupiter siguen sin un productor Mainnet completo conectado a `assess_execution_readiness()`. Pump curve todavía declara rent/ATA y network fee sin evidencia como desconocidos; PumpSwap mantiene `execution_ready=false`. El validador C10 exige evidencia completa, pero no la produce.
-- **Estado de activación:** PAPER no se declara operativo de extremo a extremo. LIVE signing/broadcast permanece bloqueado y no se ha ejecutado ninguna operación real.
+- **PR #455 integrada** (`20a421422a7fe6ea3e871fb9839c3606680373ba`): los intentos finalizados fallidos se reconcilian sin atribuir tips/rent revertidos; el ledger bloquea nuevas entradas si hay costes incompletos o intentos unresolved. La reconciliación de tips inspecciona instrucciones top-level e inner y exige cuentas Jito validadas; evidencia ausente sigue siendo desconocida.
+- **PR #448 integrada** (`b76ee080c45561123cc3eb84bbe00f05983338f3`): métricas de capacidad Yellowstone acotadas; falta medición operativa sostenida en VPS.
+- **PR #478 integrada** (`1d25f5799993a00db36336a0ec6e5caa9398c1f0`): continuidad de ATA secuencial; BUY puede crearla y pagar rent, pero SELL debe observarla existente.
+- **C12 sigue abierto:** no hay productor Mainnet completo por venue conectado a `assess_execution_readiness()`. El builder Pump/PumpSwap actual es unsigned y de una instrucción; preflight BUY dual-RPC no demuestra SELL sobre estado posterior a BUY ni deltas same-bank. Costes sin provenance transaction-bound siguen incompletos.
+- **Estado de activación:** PAPER no se declara operativo E2E; LIVE signing/broadcast permanece bloqueado y no se ha ejecutado ninguna operación real.
 
 
 ## 2. Fase A — Secuencia VPS (bloqueante para todo lo demás)
@@ -224,7 +227,7 @@ ejecutan como root en `/opt/PumpPilot`; `docker compose` solo funciona con
   cd /opt/PumpPilot && git pull
   bash deployment/apply_vps_update.sh
   ```
-  El HEAD de repo verificado al actualizar este documento es `0e763502`. La VPS
+  El HEAD de repo verificado al actualizar este documento es `1d25f579`. La VPS
 sigue en `bf017f5` según el último parte; no asumir que ya se ha hecho pull.
   Desplegar solo después de completar A1–A3 y verificar otra vez el HEAD.
 - Verificar: servicios en marcha, migraciones 064–073 aplicadas, LIVE
@@ -573,21 +576,19 @@ Fracciones del capital inicial; USD al punto de diseño de 100 $:
 - **Si el edge no aparece:** alargar la calibración; no inventar edge, no
   bajar el listón de n ≥ 30 ni del LCB HAC 95 % > 0.
 
-### C14–C16 — Estado de validación del collector (12 dic 2026)
+### C14–C16 — Estado de validación del collector (13 dic 2026)
 
 - **PR #447:** integrada; habilita Yellowstone gRPC opcional para el proveedor
   A. El proveedor B conserva su camino independiente.
-- **PR #448:** `feat/yellowstone-stream-capacity-metrics`, abierta en draft.
-  Último run observado `48929703919` terminó `success`; falta decisión de
-  merge y validación operativa de métricas en VPS.
-- **PR #449:** integrada en `main @ 0e763502`. El probe read-only encontró
+- **PR #448:** integrada en `main` (`b76ee080c45561123cc3eb84bbe00f05983338f3`, head `722dd5e44c177deee90c76950ab313e4a4747fa2`). Añade métricas de capacidad acotadas; falta validación operativa sostenida en VPS.
+- **PR #449:** integrada en `main @ 1d25f579`. El probe read-only encontró
   3/3 bloques, 3/3 firmas y metadatos completos. Media de respuesta ~1.64 MB,
   latencia ~110 ms. En 15 minutos: 986 slots y 33,733 firmas candidatas
   (media 34.21/slot, mediana 31, p90 52, máximo 143). La reducción teórica
   de llamadas no es un resultado medido ni prueba que todas requieran hydrate.
 - **PR #450:** `feat/provider-b-getblock-hydration`, abierta en draft, head
-  `396f199539524dfbc5ae824f4883b98789b40078`. Últimos runs observados
-  `48935310158` y `48935306810` estaban `in_progress`. La función está
+  `064db0252b18400596b4679d90291317f855bb95` (mergeable según último fetch).
+  La función está
   desactivada por defecto (`COLLECTOR_PROVIDER_B_BLOCK_HYDRATION_ENABLED=false`),
   limita caché/respuesta/memoria, exige metadatos completos y cae a
   `getTransaction` ante fallos. No fusionar hasta CI completo en verde y
@@ -647,10 +648,10 @@ Estado de GitHub, no de VPS:
 
 - **PR #452 y #453:** integradas previamente. #452 incorpora el modelo de coste por intento con estados landed success/failure/not-landed/unknown; meta.fee se cuenta una sola vez, los tips solo cuando se observan y rent deposit/refund se separan. El helper no autentica por sí mismo la identidad de proveedores: el caller debe aportar reconciliación dual real y conservar provenance.
 - **PR #454:** integrada en main, merge commit b4921d97e684db0f5becb422a354b55bb2b4de9a; CI 7/7 verde. La señal de wash requiere ≥3 wallets round-trip, ≥80 % sell-through, sincronía temporal y ancestro común de funding SOL/WSOL confirmado por dos proveedores. Un patrón aislado de compra/venta no se etiqueta como wash. Los enlaces de funding no prueban titularidad común.
-- **PR #455:** abierta en draft. Captura intentos finalizados fallidos, atribución de priority fee desde instrucciones Compute Budget, incluye fallos landed en el coste diario y bloquea BUY cuando el ledger está incompleto o hay intentos unresolved. Se corrigió el corte temporal del PnL: al cerrar una operación hoy, el cálculo incluye los costes de ambas ejecuciones BUY/SELL aunque una se haya creado antes de medianoche. Prueba de integración añadida para BUY del día anterior. Nuevo CI del head 81a1da9867c1e550a2eb9d99449a81d24bd22c95 en cola al actualizar este apartado; no fusionar hasta 7/7 verde sobre el head final y base actualizada.
-- **PR #450:** abierta en draft. El job de Collector fue cancelado y se relanzó individualmente; al último sondeo estaba in_progress. Flag COLLECTOR_PROVIDER_B_BLOCK_HYDRATION_ENABLED=false; no habilitar sin CI verde y prueba de carga controlada.
-- **Costes all-in aún incompletos:** Jito tip y ATA/WSOL rent todavía no se producen como evidencia transaction-bound en #455. Por tanto all_in_cost_complete=false y execution_ready=false deben mantenerse; no considerar el expectancy all-in ni abrir la puerta de BUY LIVE.
-- **Siguiente secuencia de código:** terminar #455 y su ledger de intentos; implementar detección exacta de Jito tip (instrucciones top-level + inner instructions, cuentas tip validadas, ALT y evidencia completa); después ATA/WSOL rent (creación, saldo bloqueado, cierre y refund observado); luego reconstrucción histórica de métricas netas. En paralelo continuar anti-rug/anti-bundle, wallet freshness con cobertura explícita, exits dinámicos, sizing por expectancy neta y walk-forward OOS con rugs/dead/no-trades.
+- **PR #455:** integrada en `main` (`20a421422a7fe6ea3e871fb9839c3606680373ba`). Reconcilia intentos fallidos finalizados, atribuye priority fee, incluye costes landed en el día correcto y bloquea BUY ante costes incompletos o intentos unresolved.
+- **PR #450:** abierta en draft, head `064db0252b18400596b4679d90291317f855bb95`; flag `COLLECTOR_PROVIDER_B_BLOCK_HYDRATION_ENABLED=false`. No habilitar sin CI verde, revisión y prueba de carga controlada.
+- **Costes all-in aún incompletos:** #455 añade evidencia transaction-bound para Jito tip y flujos de rent soportados (System CreateAccount/ATA y Token Close), dual-RPC y provenance. CreateAccountWithSeed y flujos no reconocidos siguen unknown. Priority fee depende de decodificación completa de Compute Budget; Token-2022 requiere evidencia de epoch/config. El quote path Mainnet aún no produce el contrato completo BUY→SELL; `execution_ready=false` permanece obligatorio.
+- **Siguiente secuencia de código:** (1) cerrar C12 con productores venue-specific: transacción exacta, simulación BUY→SELL stateful, deltas same-bank, fees completas y conexión al validador; (2) completar flujos de rent no soportados y reconciliar rent bloqueado/refundido a través de varios intentos; (3) reconstruir métricas históricas netas desde journals reconciliados; (4) completar validación OOS con rugs, launches fallidos y tokens no vendibles. Mantener LIVE bloqueado.
 - **Operaciones:** no se han realizado cambios en VPS, servicios, base de datos, PAPER pause/freeze, signing, broadcast ni activación LIVE. El HEAD de VPS sigue siendo el último comunicado, no una verificación actual.
 
 La secuencia y las puertas de decisión de las secciones anteriores siguen vigentes; esta actualización no autoriza despliegue ni activación.
