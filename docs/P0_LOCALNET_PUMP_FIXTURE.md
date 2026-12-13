@@ -79,6 +79,20 @@ rent and setup transaction network fees in the BUY evidence. The runner:
 5. Uses the exact net token amount received by BUY as the SELL input and
    persists separate journal keys `<roundtrip_id>:buy` and
    `<roundtrip_id>:sell`.
+6. Captures the same ordered set of user, payer and route-message accounts on
+   both legs, including pool/curve and vault accounts. The per-leg pre/post
+   state digests bind the addresses and returned account data, not just the
+   user's two token accounts.
+7. Requires BUY's finalized post-state digest to equal SELL's pre-state digest,
+   checks the same local validator genesis, payer and account-set fingerprint,
+   and seals both ordered transitions into one SHA-256 trace. The trace and its
+   session/context digests are appended idempotently to the SELL journal as
+   `stateful_round_trip_reconciled`.
+
+This trace is strictly `cluster=localnet` evidence. It proves state continuity
+inside that disposable local ledger only; it is not dual-RPC Mainnet evidence,
+does not provide complete priority/Jito/Token-2022 costs, and must never be
+passed as Mainnet `execution_ready`.
 
 The source RPC is not a transaction destination. No Mainnet wallet, private
 key, or Devnet approval is used.
