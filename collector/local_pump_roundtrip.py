@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import secrets
 import time
@@ -54,6 +55,109 @@ def _signed_transaction(instructions: list[Instruction], payer: Pubkey, keypair,
     message = Message.new_with_blockhash(instructions, payer, Hash.from_string(blockhash))
     transaction = VersionedTransaction(message, [keypair])
     return base64.b64encode(bytes(transaction)).decode("ascii")
+
+
+def _stateful_roundtrip_provenance(
+    *, round_trip_id: str, venue: str, mint: str, quote_mint: str,
+    token_account: str, quote_account: str, buy: Mapping[str, Any],
+    sell: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Bind the two finalized localnet legs to one ordered state transition trace."""
+    def required_text(row: Mapping[str, Any], key: str) -> str:
+        value = row.get(key)
+        if not isinstance(value, str) or not value:
+            raise LocalValidatorError(f"local_fixture_stateful_{key}_missing")
+        return value
+
+    def required_int(row: Mapping[str, Any], key: str) -> int:
+        value = row.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise LocalValidatorError(f"local_fixture_stateful_{key}_invalid")
+        return value
+
+    if venue not in {"pump", "pumpswap"} or not isinstance(round_trip_id, str) or not round_trip_id:
+        raise LocalValidatorError("local_fixture_stateful_context_invalid")
+    if buy.get("origin") != "local_validator_confirmed_execution" or sell.get("origin") != "local_validator_confirmed_execution":
+        raise LocalValidatorError("local_fixture_stateful_origin_invalid")
+    if buy.get("cluster") != "localnet" or sell.get("cluster") != "localnet":
+        raise LocalValidatorError("local_fixture_stateful_cluster_invalid")
+
+    genesis_hash = required_text(buy, "genesis_hash")
+    if required_text(sell, "genesis_hash") != genesis_hash:
+        raise LocalValidatorError("local_fixture_stateful_genesis_mismatch")
+    payer = required_text(buy, "payer")
+    if required_text(sell, "payer") != payer:
+        raise LocalValidatorError("local_fixture_stateful_payer_mismatch")
+
+    buy_pre = required_text(buy, "pre_state_digest")
+    buy_post = required_text(buy, "post_state_digest")
+    sell_pre = required_text(sell, "pre_state_digest")
+    sell_post = required_text(sell, "post_state_digest")
+    for label, digest in (("buy_pre", buy_pre), ("buy_post", buy_post),
+                          ("sell_pre", sell_pre), ("sell_post", sell_post)):
+        if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest.lower()):
+            raise LocalValidatorError(f"local_fixture_stateful_{label}_digest_invalid")
+    if buy_post != sell_pre:
+        raise LocalValidatorError("local_fixture_stateful_buy_sell_state_discontinuity")
+
+    buy_output = required_int(buy, "output_amount_raw")
+    sell_input = required_int(sell, "input_amount_raw")
+    if buy_output != sell_input:
+        raise LocalValidatorError("local_fixture_stateful_sell_quantity_mismatch")
+    buy_slot = required_int(buy, "slot")
+    sell_slot = required_int(sell, "slot")
+    buy_sim_slot = required_int(buy, "simulation_slot")
+    sell_sim_slot = required_int(sell, "simulation_slot")
+    if sell_slot < buy_slot or sell_sim_slot < buy_sim_slot:
+        raise LocalValidatorError("local_fixture_stateful_transition_order_invalid")
+
+    context = {
+        "schema_version": 1, "cluster": "localnet", "mode": "sequential_fork",
+        "genesis_hash": genesis_hash, "payer": payer, "mint": mint,
+        "quote_mint": quote_mint, "venue": venue, "round_trip_id": round_trip_id,
+        "token_account": token_account, "quote_account": quote_account,
+        "initial_state_digest": buy_pre,
+    }
+    canonical = lambda value: json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+    ).encode("utf-8")
+    context_digest = hashlib.sha256(canonical(context)).hexdigest()
+    session_id = hashlib.sha256(
+        b"pumppilot-localnet-stateful-session:v1:" + context_digest.encode("ascii")
+    ).hexdigest()
+    transitions = []
+    for index, (leg, row) in enumerate((("buy", buy), ("sell", sell))):
+        transitions.append({
+            "index": index, "leg": leg,
+            "transaction_signature": required_text(row, "transaction_signature"),
+            "transaction_digest": required_text(row, "transaction_digest"),
+            "pre_state_digest": required_text(row, "pre_state_digest"),
+            "post_state_digest": required_text(row, "post_state_digest"),
+            "simulation_slot": required_int(row, "simulation_slot"),
+            "finalized_slot": required_int(row, "slot"),
+            "input_amount_raw": required_int(row, "input_amount_raw"),
+            "output_amount_raw": required_int(row, "output_amount_raw"),
+            "network_fees_lamports": required_int(row, "network_fees_lamports"),
+        })
+    trace = {
+        "schema_version": 1, "cluster": "localnet",
+        "stateful_session_id": session_id,
+        "stateful_context_sha256": context_digest,
+        "state_transition_count": 2, "transitions": transitions,
+    }
+    trace_digest = hashlib.sha256(canonical(trace)).hexdigest()
+    return {
+        "stateful_execution": True,
+        "stateful_execution_mode": "sequential_fork",
+        "stateful_cluster": "localnet",
+        "stateful_session_id": session_id,
+        "stateful_context_sha256": context_digest,
+        "stateful_trace_sha256": trace_digest,
+        "state_transition_count": 2,
+        "buy_state_transition_index": 0,
+        "sell_state_transition_index": 1,
+        "state_continuity_verified": True,
+    }
 
 
 async def fetch_strategy_input_envelope(
@@ -413,7 +517,13 @@ async def execute_local_pump_round_trip(
     )
     if int(sell["input_amount_raw"]) != exact_bought_raw:
         raise LocalValidatorError("local_fixture_sell_not_exact_buy_quantity")
+    provenance = _stateful_roundtrip_provenance(
+        round_trip_id=round_trip_id, venue=venue, mint=mint, quote_mint=WSOL_MINT,
+        token_account=base_ata, quote_account=quote_account, buy=buy, sell=sell,
+    )
+    buy = {**buy, **provenance, "state_transition_index": 0}
+    sell = {**sell, **provenance, "state_transition_index": 1}
     return {"origin": "local_validator_confirmed_execution", "cluster": "localnet",
             "round_trip_id": round_trip_id, "mint": mint,
-            "buy": buy, "sell": sell, "signed": True, "broadcast": True,
+            **provenance, "buy": buy, "sell": sell, "signed": True, "broadcast": True,
             "both_finalized_and_reconciled": True}
