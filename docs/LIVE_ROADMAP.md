@@ -2,8 +2,8 @@
 
 > Documento de trabajo para que otro agente pueda seguir la tarea paso a paso.
 > Fecha de redacción: 10 dic 2026; última actualización: 13 dic 2026. Estado
-> del repositorio actualizado tras PR #478; HEAD de `main` verificado:
-> `1d25f5799993a00db36336a0ec6e5caa9398c1f0`. La VPS no está verificada en este commit.
+> del repositorio actualizado tras PR #485; HEAD de `main` verificado:
+> `84220b6f135f724c2cd25749e3f2c9baa2a4df97`. La VPS no está verificada en este commit.
 > Último HEAD comunicado para la VPS:
 > `bf017f514becd47a98aad429f0e1e2137a023132`; no se ha verificado despliegue.
 > Los cambios de GitHub posteriores a ese checkout no implican despliegue.
@@ -24,16 +24,15 @@ haya cohorte cerrada, `expected_gross_edge_fraction` sigue en `None`,
 fail-closed. Si el edge no aparece en los datos, se alarga la calibración; no
 se fabrica un número para abrir la puerta.
 
-## 1. Estado actual verificado (13 dic 2026, `main @ 1d25f57`)
+## 1. Estado actual verificado (13 dic 2026, `main @ 84220b6`)
 
 El baseline LIVE y C13 (#425) siguen integrados. Las PR #449, #452, #453 y
 #454 están fusionadas en `main`; #454 añade el gate de wash coordinado de alta
 precisión. La PR #448 (métricas Yellowstone) está integrada; #450 sigue abierta en draft. La PR
 #450 (hydration `getBlock` de proveedor B) sigue abierta en draft con el job
-Collector relanzado tras cancelación. La PR #455 (reconciliación de intentos
-finalizados y costes diarios) sigue abierta en draft; se añadió una corrección
-para incluir los costes de ambas patas cuando el round-trip cierra después de
-medianoche y su CI está en curso. Los merges no implican despliegue ni
+Collector relanzado tras cancelación. La PR #455 (reconciliación de intentos finalizados y costes diarios) está
+integrada; los intentos fallidos no atribuyen tips/rent revertidos y el ledger
+bloquea nuevas entradas ante costes incompletos o intentos unresolved. Los merges no implican despliegue ni
 activación en VPS. No se ha autorizado ni realizado activación LIVE, signing
 o broadcast.
 
@@ -665,7 +664,9 @@ Estado verificado en GitHub; no acredita despliegue en VPS:
 - **PR #483** integrada: el validador de execution readiness exige contexto Mainnet y el mismo par de proveedores dual-RPC en blockhash, fee y simulación. Sigue siendo un validador; no hay productor Mainnet completo conectado.
 - **PR #484** integrada: aclara que un manifiesto de rent no acredita cobertura criptográfica/completa del historial; `rent_history_complete=false` permanece hasta evidencia verificable.
 - **PR #485** integrada en `main`, merge commit `84220b6f135f724c2cd25749e3f2c9baa2a4df97`. El P0 acceptance runner consume `paper_localnet_candidate_intents` y la observación de estrategia vigente, ejecuta un único intent con `PAPER_LOCALNET_WORKER_ONCE=true`, y usa una cuenta research única, separada de la cuenta PAPER de producción. El worker persistente sigue desactivado por defecto. El script valida BUY durable, recuperación, SELL, restauración del outcome e idempotencia; la ejecución real de esta aceptación en VPS sigue pendiente.
-- CI del head de #485: run `49102184924`, 7/7 jobs correctos. En el merge commit, CI run `49104317471` estaba en curso al actualizar este documento; no declarar aún el commit integrado como CI-green hasta que termine. La batería Devnet run `49104317431` terminó correctamente, pero su job de operación real quedó `skipped` tras el preflight read-only; no hubo swap Devnet.
+- CI del head de #485: run `49102184924`, 7/7 jobs correctos. El workflow push del merge commit (`49104317471`) terminó `cancelled`: 3 jobs correctos y 4 cancelados. Por tanto, el PR pasó 7/7 antes del merge, pero el workflow del merge SHA no acredita 7/7; no presentarlo como CI-green. La batería Devnet run `49104317431` terminó correctamente, pero su job de operación real quedó `skipped` tras el preflight read-only; no hubo swap Devnet.
 - **C12 sigue abierto y bloqueante:** no existe todavía un productor Mainnet end-to-end conectado a `assess_execution_readiness()` que pruebe BUY→SELL stateful, deltas same-bank y schedule completo de costes por venue. Las PR #483/#484 endurecen evidencia y contabilidad, pero no cambian `execution_ready=false` cuando falta cualquiera de esos datos.
+- Auditoría de código tras #485: `collector/pump_instruction_builder.py::build_unsigned_swap_transaction()` compila una única instrucción de swap en una transacción legacy; `collector/live_order_preflight.py::simulate_dual_rpc()` simula cada transacción de forma independiente y no persiste el estado simulado. Por ello, dos llamadas BUY/SELL no prueban continuidad post-BUY. No fabricar `pre_state_sha256`/`post_state_sha256` ni adaptar snapshots independientes como si fueran una simulación secuencial.
+- Diseño técnico pendiente para C12: productor por venue que obtenga un snapshot completo y coherente de cuentas desde el mismo contexto de slot, cree un entorno de simulación stateful reproducible, ejecute BUY y luego SELL sobre el estado mutado, extraiga balances y fees por transacción, y ate cada resultado a bytes/hash, ruta, slot, genesis y par RPC. Si la infraestructura no puede demostrar la continuidad del estado y la cobertura de costes, el venue seguirá bloqueado.
 - **Siguiente secuencia de ingeniería:** (1) auditar el contrato y los productores actuales de quotes Pump curve/PumpSwap/Jupiter frente al esquema de `assess_execution_readiness()`; (2) implementar un productor venue-specific solo cuando pueda obtener transacción exacta y simulación stateful BUY→SELL, dual-RPC same-bank y fees completas; (3) añadir tests de integración productor→validador y casos negativos; (4) conectar PAPER solo después de pasar esos tests. Si un venue no permite reproducir el estado post-BUY, dejarlo `research_only` y no promoverlo a `execution_ready`.
 - **Operaciones:** no se han aplicado migraciones 072/073, no se ha ejecutado el acceptance script en VPS, no se ha desplegado ni activado el worker, no se ha descongelado PAPER y no se ha armado LIVE. La VPS no está verificada en el merge commit.
