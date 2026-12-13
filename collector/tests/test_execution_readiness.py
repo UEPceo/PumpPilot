@@ -1,3 +1,6 @@
+import base64
+import hashlib
+import json
 import unittest
 from datetime import datetime, timezone
 
@@ -113,8 +116,13 @@ def leg(direction):
     }
 
 
+def _canonical_digest(value):
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def evidence():
-    return {
+    payload = {
         "cluster": "mainnet-beta",
         "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2",
         "providers": [
@@ -126,6 +134,57 @@ def evidence():
         "buy": leg("buy"),
         "sell": leg("sell"),
     }
+    accounts = sorted([OWNER, MINT, ATA])
+    account_digest = _canonical_digest(accounts)
+    manifest = {
+        "schema_version": 1,
+        "cluster": "mainnet-beta",
+        "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2",
+        "stateful_session_id": "test-stateful-session-0001",
+        "payer": OWNER,
+        "wallet_owner": OWNER,
+        "mint": MINT,
+        "quote_mint": MINT,
+        "venue": "pump_curve",
+        "route_fingerprint_sha256": "d" * 64,
+        "route_state_accounts": accounts,
+        "route_state_accounts_sha256": account_digest,
+        "source_rpc_attestations": [
+            {"provider_id": "rpc-a.example", "transport": "https", "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2", "observed_slot": 101, "observed_at": NOW.isoformat(), "account_set_sha256": account_digest},
+            {"provider_id": "rpc-b.example", "transport": "https", "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2", "observed_slot": 102, "observed_at": NOW.isoformat(), "account_set_sha256": account_digest},
+        ],
+    }
+    context_digest = _canonical_digest(manifest)
+    trace = []
+    for index, direction in enumerate(("buy", "sell")):
+        tx_bytes = (direction + "-unsigned-transaction-fixture").encode()
+        tx_digest = hashlib.sha256(tx_bytes).hexdigest()
+        payload[direction]["transaction_sha256"] = tx_digest
+        sim = payload[direction]["simulation"]
+        sim["transaction_sha256"] = tx_digest
+        sim["stateful_context_sha256"] = context_digest
+        sim["stateful_session_id"] = manifest["stateful_session_id"]
+        trace.append({
+            "direction": direction,
+            "transition_index": index,
+            "stateful_session_id": manifest["stateful_session_id"],
+            "context_sha256": context_digest,
+            "route_fingerprint_sha256": "d" * 64,
+            "transaction_bytes_base64": base64.b64encode(tx_bytes).decode(),
+            "transaction_sha256": tx_digest,
+            "pre_state_sha256": sim["pre_state_sha256"],
+            "post_state_sha256": sim["post_state_sha256"],
+            "simulation_slot": sim["simulation_slot"],
+            "route_state_accounts_sha256": account_digest,
+        })
+    trace_digest = _canonical_digest(trace)
+    for direction in ("buy", "sell"):
+        payload[direction]["simulation"]["stateful_trace_sha256"] = trace_digest
+    payload["stateful_context_manifest"] = manifest
+    payload["stateful_context_sha256"] = context_digest
+    payload["stateful_trace"] = trace
+    payload["stateful_trace_sha256"] = trace_digest
+    return payload
 
 
 class ExecutionReadinessTests(unittest.TestCase):
