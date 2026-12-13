@@ -289,14 +289,18 @@ class ExecutionReadinessTests(unittest.TestCase):
         payload["sell"]["simulation"]["post_quote_lamports"] += 1
         self.assertIn("sell_exact_delta_mismatch", self.assess(payload).reasons)
 
-    def test_rpc_quorum_and_slot_agreement_are_required(self):
+    def test_stateful_simulator_is_separate_from_source_rpc_quorum(self):
         payload = evidence()
         payload["buy"]["simulation"]["simulator_id"] = ""
         self.assertIn("buy_stateful_simulator_identity_missing", self.assess(payload).reasons)
 
         payload = evidence()
-        payload["sell"]["simulation"]["provider_slots"] = [100, 104]
-        self.assertIn("sell_simulation_slot_disagreement", self.assess(payload).reasons)
+        for side in ("buy", "sell"):
+            payload[side]["simulation"].pop("provider_count", None)
+            payload[side]["simulation"].pop("provider_agreement", None)
+            payload[side]["simulation"].pop("provider_ids", None)
+            payload[side]["simulation"].pop("provider_slots", None)
+        self.assertTrue(self.assess(payload).execution_ready)
 
     def test_ata_rent_and_jito_policy_must_reconcile(self):
         payload = evidence()
