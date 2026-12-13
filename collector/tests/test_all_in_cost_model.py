@@ -38,7 +38,7 @@ def attempt(**overrides):
         "provider_count": 2,
         "provider_agreement": True,
         "dual_rpc_reconciled": True,
-        "all_in_cost_complete": True,
+        "attempt_cost_evidence_complete": True,
         "meta_fee_source": "finalized_transaction_meta",
         "priority_fee_source": "finalized_compute_budget_message",
         "jito_tip_evidence_complete": True,
