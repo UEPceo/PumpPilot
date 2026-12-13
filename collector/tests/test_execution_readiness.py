@@ -252,6 +252,59 @@ def evidence():
     return payload
 
 
+def refresh_stateful_evidence(payload):
+    """Rebuild signed stateful fixture provenance after a deliberate leg mutation."""
+    manifest = payload["stateful_context_manifest"]
+    accounts = set(manifest["route_state_accounts"])
+    for side in ("buy", "sell"):
+        accounts.add(payload[side]["ata"]["address"])
+    manifest["route_state_accounts"] = sorted(accounts)
+    account_digest = _canonical_digest(manifest["route_state_accounts"])
+    manifest["route_state_accounts_sha256"] = account_digest
+    for attestation in manifest["source_rpc_attestations"]:
+        attestation["account_set_sha256"] = account_digest
+    context_digest = _canonical_digest(manifest)
+    payload["stateful_context_sha256"] = context_digest
+
+    for transition, side in zip(payload["stateful_trace"], ("buy", "sell")):
+        sim = payload[side]["simulation"]
+        transition["context_sha256"] = context_digest
+        transition["route_state_accounts_sha256"] = account_digest
+        transition["pre_state_sha256"] = sim["pre_state_sha256"]
+        transition["post_state_sha256"] = sim["post_state_sha256"]
+        transition["simulation_slot"] = sim["simulation_slot"]
+        for field in ("pre_token_raw", "post_token_raw", "pre_quote_lamports", "post_quote_lamports"):
+            transition[field] = sim[field]
+        transition["token_delta_raw"] = sim["post_token_raw"] - sim["pre_token_raw"]
+        transition["quote_delta_lamports"] = sim["post_quote_lamports"] - sim["pre_quote_lamports"]
+        transition["fee_schedule_digest"] = payload[side]["fee_schedule"]["account_digest"]
+        transition["cost_components"] = {
+            field: sim[field] for field in (
+                "protocol_fee_lamports", "creator_fee_lamports", "lp_fee_lamports",
+                "block0_fee_lamports", "network_fee_lamports", "priority_fee_lamports",
+                "rent_lamports", "jito_tip_lamports", "token_transfer_fee_raw",
+            )
+        }
+
+    trace_digest = _canonical_digest(payload["stateful_trace"])
+    payload["stateful_trace_sha256"] = trace_digest
+    for side in ("buy", "sell"):
+        sim = payload[side]["simulation"]
+        sim["stateful_context_sha256"] = context_digest
+        sim["stateful_trace_sha256"] = trace_digest
+
+    attestation = payload["stateful_simulator_attestation"]
+    attestation["context_sha256"] = context_digest
+    attestation["trace_sha256"] = trace_digest
+    attestation["execution_trace_sha256"] = trace_digest
+    attestation.pop("signature_base58", None)
+    signed_bytes = json.dumps(
+        attestation, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=True, allow_nan=False,
+    ).encode("utf-8")
+    attestation["signature_base58"] = str(SIMULATOR_KEYPAIR.sign_message(signed_bytes))
+
+
 class ExecutionReadinessTests(unittest.TestCase):
     def assess(self, payload=None):
         with patch.dict(os.environ, {
@@ -327,6 +380,7 @@ class ExecutionReadinessTests(unittest.TestCase):
         payload["buy"]["simulation"]["token_transfer_fee_raw"] = 100
         payload["sell"]["expected_transfer_fee_raw"] = 90
         payload["sell"]["simulation"]["token_transfer_fee_raw"] = 90
+        refresh_stateful_evidence(payload)
         result = self.assess(payload)
         self.assertTrue(result.execution_ready)
 
@@ -386,15 +440,15 @@ class ExecutionReadinessTests(unittest.TestCase):
     def test_round_trip_stateful_provenance_must_share_one_session_and_context(self):
         payload = evidence()
         payload["sell"]["simulation"]["stateful_session_id"] = "different-session-0002"
-        self.assertIn("sell_simulation_stateful_manifest_binding_mismatch", self.assess(payload).reasons)
+        self.assertIn("round_trip_stateful_session_mismatch", self.assess(payload).reasons)
 
         payload = evidence()
         payload["sell"]["simulation"]["stateful_context_sha256"] = "a" * 64
-        self.assertIn("sell_simulation_stateful_manifest_binding_mismatch", self.assess(payload).reasons)
+        self.assertIn("round_trip_stateful_context_mismatch", self.assess(payload).reasons)
 
         payload = evidence()
         payload["sell"]["simulation"]["stateful_trace_sha256"] = "b" * 64
-        self.assertIn("sell_simulation_stateful_manifest_binding_mismatch", self.assess(payload).reasons)
+        self.assertIn("round_trip_stateful_trace_mismatch", self.assess(payload).reasons)
 
     def test_round_trip_stateful_transition_order_is_buy_then_sell(self):
         payload = evidence()
@@ -406,6 +460,7 @@ class ExecutionReadinessTests(unittest.TestCase):
         payload["buy"]["ata"]["state"] = "create"
         payload["buy"]["ata"]["rent_lamports"] = 2_039_280
         payload["buy"]["simulation"]["rent_lamports"] = 2_039_280
+        refresh_stateful_evidence(payload)
         result = self.assess(payload)
         self.assertTrue(result.execution_ready)
         self.assertEqual(result.buy_all_in_fees_lamports, 2_149_280)
