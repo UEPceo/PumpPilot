@@ -16,6 +16,8 @@ from .pump_account_decoders import (
     calculate_transfer_fee, decode_pump_global_fees, decode_pump_fee_config,
     decode_token2022_transfer_fee_config,
 )
+PUMP_PROVIDER_MAX_SLOT_GAP = 32
+
 from .pump_fee_evidence import (
     DualRpcFeeEvidence, derive_pump_fee_account_addresses,
     fetch_dual_rpc_account_batch, fetch_dual_rpc_epoch,
@@ -112,7 +114,7 @@ async def fetch_bonding_curve_fee_schedule(session, *, curve_state: Any):
     account_pairs = await fetch_dual_rpc_account_batch(
         session, addresses=[addresses["global"], addresses["fee_config"], addresses["mint"]],
         rpc_a=rpc_a, rpc_b=rpc_b, bearer_a=bearer_a, bearer_b=bearer_b,
-        min_context_slot=curve_state.slot, max_slot_gap=2,
+        min_context_slot=curve_state.slot, max_slot_gap=PUMP_PROVIDER_MAX_SLOT_GAP,
     )
     global_ev = _dual_rpc_evidence_from_batch(
         "pump_global", addresses["global"], account_pairs[addresses["global"]],
@@ -148,7 +150,7 @@ def build_bonding_curve_fee_schedule_for_state(
     token_2022_evidence: DualRpcFeeEvidence | None = None,
     epoch: int | None = None,
     observed_slot: int | None = None,
-    max_slot_age: int = 2,
+    max_slot_age: int = PUMP_PROVIDER_MAX_SLOT_GAP,
 ) -> tuple[FeeScheduleEvidence, PumpFeeRates, dict[str, Any]]:
     global_ev = _require_evidence(global_evidence, "pump_global")
     config_ev = _require_evidence(fee_config_evidence, "pump_fee_config")
@@ -278,7 +280,7 @@ def build_bonding_curve_fee_schedule_for_state(
     return schedule, rates, provenance
 
 
-def calculate_pump_net_round_trip(*, curve_state: Any, global_evidence: DualRpcFeeEvidence, fee_config_evidence: DualRpcFeeEvidence, mint_owner: str, amounts, token_2022_evidence: DualRpcFeeEvidence | None = None, epoch: int | None = None, observed_slot: int | None = None, max_slot_age: int = 2):
+def calculate_pump_net_round_trip(*, curve_state: Any, global_evidence: DualRpcFeeEvidence, fee_config_evidence: DualRpcFeeEvidence, mint_owner: str, amounts, token_2022_evidence: DualRpcFeeEvidence | None = None, epoch: int | None = None, observed_slot: int | None = None, max_slot_age: int = PUMP_PROVIDER_MAX_SLOT_GAP):
     """Use the shared net-of-cost calculator with the verified Pump fee schedule."""
     from .pumpfun_net_quote import calculate_net_round_trip
     schedule, rates, provenance = build_bonding_curve_fee_schedule_for_state(
