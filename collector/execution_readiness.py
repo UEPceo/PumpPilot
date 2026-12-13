@@ -271,9 +271,15 @@ def _check_leg(
     if not isinstance(context_digest, str) or not _SHA256.fullmatch(context_digest):
         raise ExecutionEvidenceError(f"{direction}_stateful_context_digest_invalid")
     expected_transition = 0 if direction == "buy" else 1
-    if simulation.get("state_transition_index") != expected_transition:
+    transition_index = _integer(
+        simulation.get("state_transition_index"), f"{direction}_state_transition_index",
+    )
+    transition_count = _integer(
+        simulation.get("state_transition_count"), f"{direction}_state_transition_count",
+    )
+    if transition_index != expected_transition:
         raise ExecutionEvidenceError(f"{direction}_state_transition_order_invalid")
-    if simulation.get("state_transition_count") != 2:
+    if transition_count != 2:
         raise ExecutionEvidenceError(f"{direction}_state_transition_count_invalid")
     if simulation.get("transaction_sha256") != tx_hash:
         raise ExecutionEvidenceError(f"{direction}_simulation_transaction_mismatch")
