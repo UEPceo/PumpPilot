@@ -106,8 +106,8 @@ def validate_attempt_cost(raw: Any) -> AttemptCost:
     if status in _LANDED:
         if raw.get("dual_rpc_reconciled") is not True:
             raise AttemptCostError("attempt_dual_rpc_proof_missing")
-        if raw.get("all_in_cost_complete") is not True:
-            raise AttemptCostError("attempt_all_in_evidence_incomplete")
+        if raw.get("attempt_cost_evidence_complete") is not True:
+            raise AttemptCostError("attempt_cost_evidence_incomplete")
         if raw.get("meta_fee_source") != "finalized_transaction_meta":
             raise AttemptCostError("attempt_meta_fee_provenance_missing")
         if raw.get("priority_fee_source") != "finalized_compute_budget_message":
