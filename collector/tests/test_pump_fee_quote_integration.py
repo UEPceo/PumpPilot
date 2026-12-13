@@ -76,6 +76,7 @@ class PumpFeeQuoteIntegrationTests(unittest.IsolatedAsyncioTestCase):
         batch.assert_awaited_once()
         self.assertEqual(batch.await_args.kwargs["addresses"], ["global", "fee-config", "mint"])
         self.assertEqual(batch.await_args.kwargs["min_context_slot"], self.curve.slot)
+        self.assertEqual(batch.await_args.kwargs["max_slot_gap"], 32)
         self.assertTrue(schedule.token_transfer_fee_complete)
         self.assertEqual(rates.protocol_fee_bps, 50)
         self.assertEqual(provenance["source_slots"]["conservative"], 101)
@@ -161,14 +162,14 @@ class PumpFeeQuoteIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
 
     def test_fee_evidence_accepts_provider_slot_spread_within_32_slot_quorum(self):
-        def paired(value, kind, owner):
+        def paired(value, kind):
             return DualRpcFeeEvidence(
                 kind, "address-" + kind, 100, 116, 100,
                 "d" * 64, value,
             )
-        global_ev = paired(self.global_ev.decoded, "pump_global", PUMP_PROGRAM_ID)
-        config_ev = paired(self.config_ev.decoded, "pump_fee_config", PUMP_FEES_PROGRAM_ID)
-        mint_ev = paired(self.mint_ev.decoded, "spl_token_mint", SPL_TOKEN)
+        global_ev = paired(self.global_ev.decoded, "pump_global")
+        config_ev = paired(self.config_ev.decoded, "pump_fee_config")
+        mint_ev = paired(self.mint_ev.decoded, "spl_token_mint")
         curve = SimpleNamespace(
             mint="mint", token_total_supply=1_000_000,
             virtual_quote_reserves=1_000, virtual_token_reserves=1_000, slot=116,
