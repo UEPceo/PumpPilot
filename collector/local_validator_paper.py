@@ -296,6 +296,9 @@ class LocalValidatorSimulationBackend:
             raise LocalValidatorError("transaction_program_allowlist_mismatch")
         addresses = [token_account, quote_account]
         async with aiohttp.ClientSession(timeout=self.timeout) as session:
+            genesis_hash = await self._rpc(session, "getGenesisHash", [])
+            if not isinstance(genesis_hash, str) or not 32 <= len(genesis_hash) <= 64:
+                raise LocalValidatorError("local_validator_genesis_hash_invalid")
             before = await self._rpc(session, "getMultipleAccounts",
                 [addresses, {"encoding":"jsonParsed","commitment":"processed"}])
             sim = await self._rpc(session, "simulateTransaction", [
@@ -626,7 +629,15 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
         return {**deltas, "origin":"local_validator_confirmed_execution",
             "transaction_signature":sent,
             "transaction_digest":hashlib.sha256(signed_raw).hexdigest(),
-            "slot":tx_slot, "network_fee_lamports":meta.get("fee"),
+            "pre_state_digest":final_evidence["pre_state_digest"],
+            "post_state_digest":final_evidence["post_state_digest"],
+            "simulation_slot":simulation_deltas["simulation_slot"],
+            "slot":tx_slot, "genesis_hash":genesis_hash,
+            "network_fee_lamports":meta.get("fee"),
+            "network_fees_lamports":final_evidence["network_fee_lamports"],
+            "priority_fees_lamports":final_evidence["priority_fees_lamports"],
+            "rent_lamports":final_evidence["rent_lamports"],
+            "jito_tip_lamports":final_evidence["jito_tip_lamports"],
             "simulation_only":False, "signed":True, "broadcast":True,
             "cluster":"localnet", "payer":self.payer_pubkey,
             "journal_execution_id":str(journal_execution_id), "journal_status":"reconciled"}
