@@ -81,6 +81,7 @@ def leg(direction):
             "stateful_execution_mode": "sequential_fork",
             "stateful_session_id": "test-stateful-session-0001",
             "stateful_context_sha256": "e" * 64,
+            "stateful_trace_sha256": "f" * 64,
             "state_transition_index": 0 if buy else 1,
             "state_transition_count": 2,
             "transaction_sha256": HASH,
@@ -257,8 +258,12 @@ class ExecutionReadinessTests(unittest.TestCase):
         self.assertIn("round_trip_stateful_session_mismatch", self.assess(payload).reasons)
 
         payload = evidence()
-        payload["sell"]["simulation"]["stateful_context_sha256"] = "f" * 64
+        payload["sell"]["simulation"]["stateful_context_sha256"] = "a" * 64
         self.assertIn("round_trip_stateful_context_mismatch", self.assess(payload).reasons)
+
+        payload = evidence()
+        payload["sell"]["simulation"]["stateful_trace_sha256"] = "b" * 64
+        self.assertIn("round_trip_stateful_trace_mismatch", self.assess(payload).reasons)
 
     def test_round_trip_stateful_transition_order_is_buy_then_sell(self):
         payload = evidence()
