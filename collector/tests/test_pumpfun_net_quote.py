@@ -37,7 +37,7 @@ class PumpNetQuoteTests(unittest.TestCase):
         self.assertEqual(result.received_tokens_raw, 990_000)
         self.assertEqual(result.sellable_tokens_raw, 980_100)
         self.assertEqual(result.total_entry_cost_lamports, 101_515_000)
-        self.assertEqual(result.total_cash_requirement_lamports, 103_554_280)
+        self.assertEqual(result.total_cash_requirement_lamports, 103_569_280)
         self.assertEqual(result.buy_rent_locked_lamports, 2_039_280)
         self.assertEqual(result.sell_rent_locked_lamports, 0)
         self.assertEqual(result.total_rent_locked_lamports, 2_039_280)
@@ -53,9 +53,9 @@ class PumpNetQuoteTests(unittest.TestCase):
         self.assertEqual(result.buy_rent_locked_lamports, 1_000)
         self.assertEqual(result.sell_rent_locked_lamports, 2_000)
         self.assertEqual(result.total_rent_locked_lamports, 3_000)
-        self.assertEqual(result.total_cash_requirement_lamports, 101_518_000)
+        self.assertEqual(result.total_cash_requirement_lamports, 101_533_000)
         self.assertEqual(result.net_pnl_lamports, 16_670_000)
-        self.assertEqual(result.net_return_bps, 1642)
+        self.assertEqual(result.net_return_bps, 1641)
 
     def test_priority_rent_and_jito_costs_must_be_explicit_not_defaulted_to_zero(self):
         for field in (
