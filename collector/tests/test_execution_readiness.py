@@ -248,8 +248,12 @@ class ExecutionReadinessTests(unittest.TestCase):
     def test_buy_and_sell_must_have_distinct_transaction_hashes(self):
         payload = evidence()
         payload["sell"]["transaction_sha256"] = payload["buy"]["transaction_sha256"]
-        payload["sell"]["simulation"]["transaction_sha256"] = payload["buy"]["transaction_sha256"]
-        payload["sell"]["simulation"]["stateful_fork"]["parent_transaction_sha256"] = payload["buy"]["transaction_sha256"]
+        payload["sell"]["simulation"]["transaction_sha256"] = (
+            payload["buy"]["transaction_sha256"]
+        )
+        payload["sell"]["simulation"]["stateful_fork"]["parent_transaction_sha256"] = (
+            payload["buy"]["transaction_sha256"]
+        )
         self.assertIn("round_trip_transaction_identity_reused", self.assess(payload).reasons)
 
     def test_stateful_fork_sell_must_be_child_of_buy_transaction(self):
