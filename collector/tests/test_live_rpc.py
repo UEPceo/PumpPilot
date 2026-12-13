@@ -1091,7 +1091,7 @@ class RentAccountHistoryTests(unittest.TestCase):
     def _coverage(self, attempts):
         unique = {item["signature"]: item for item in attempts}
         signatures = sorted(unique)
-        digest = hashlib.sha256("\\n".join(signatures).encode("utf-8")).hexdigest()
+        digest = hashlib.sha256("\n".join(signatures).encode("utf-8")).hexdigest()
         first_seen = min(item["finalized_slot"] for item in unique.values())
         through = max(item["finalized_slot"] for item in unique.values())
         providers = [
