@@ -1483,10 +1483,12 @@ fn process_candidate_preselection(
                                     pumpfun_pumpswap_quote, now_ms(), true,
                                 );
                                 if !route_binding.route_identity_verified {
-                                    decision.action = pumppilot_engine::strategy::EntryAction::Watch;
-                                    decision.estimated_position_sol = 0.0;
-                                    decision.research_mode = false;
-                                    decision.reasons.push("pumpswap_route_identity_unverified");
+                                    // Preserve the strategy decision. Route identity is a
+                                    // venue-local gate and must not suppress the Pump path.
+                                    pumpswap_assessment_json = format!(
+                                        "{{\"status\":\"route_identity_unverified\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false,\"reason\":\"{}\"}}",
+                                        route_binding.reason,
+                                    );
                                 } else {
                                     let cost = assessment.round_trip_cost_fraction
                                         .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
@@ -1504,10 +1506,11 @@ fn process_candidate_preselection(
                                 }
                             }
                             _ => {
-                                decision.action = pumppilot_engine::strategy::EntryAction::Watch;
-                                decision.estimated_position_sol = 0.0;
-                                decision.research_mode = false;
-                                decision.reasons.push("pumpswap_round_trip_quote_model_gate_closed");
+                                // Venue rejection is not a strategy rejection. Keep the
+                                // strategy-approved action intact so an independently
+                                // validated Pump bonding-curve route can still be considered.
+                                pumpswap_assessment_json =
+                                    "{\"status\":\"round_trip_quote_model_gate_closed\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false}".to_string();
                             }
                         }
                     }
@@ -1587,6 +1590,7 @@ fn process_candidate_preselection(
         client.record_candidate_strategy_decision(
             account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
         ).map_err(|error| format!("candidate_decision_persist:{error}"))?;
+        let mut pumpswap_intent_queued = false;
         if entry_candidate {
             let route_binding = verify_pumpswap_route_binding(pumpfun_pumpswap_quote, now_ms(), true);
             if !route_binding.source_verified || !route_binding.route_identity_verified
@@ -1600,10 +1604,15 @@ fn process_candidate_preselection(
                     "pumpswap", &route_binding.pool, route_binding.slot, route_binding.observed_at_ms,
                     route_binding.quote_input_raw, &pumpswap_assessment_json,
                 ).map_err(|error| format!("localnet_candidate_intent_persist:{error}"))?;
+                pumpswap_intent_queued = true;
                 eprintln!("paper_runtime_localnet_intent_queued venue=pumpswap mint={} pool={} observation_id={}",
                     &mint[..mint.len().min(10)], route_binding.pool, observation_id);
             }
-        } else if pump_curve_localnet_intent_eligible(&decision_json) {
+        }
+        // Pump curve is evaluated independently and remains a safe fallback
+        // when PumpSwap economics or route identity do not pass. Prefer a
+        // valid PumpSwap intent when both venues are independently eligible.
+        if !pumpswap_intent_queued && pump_curve_localnet_intent_eligible(&decision_json) {
             match pump_curve_localnet_assessment(pumpfun_curve_quote, now_ms()) {
                 Some((curve, slot, observed_at_ms, quote_input, assessment_json)) => {
                     client.record_localnet_candidate_intent(
@@ -2328,6 +2337,30 @@ mod tests {
     }
 
     #[test]
+    fn pump_curve_candidate_survives_independent_pumpswap_rejection() {
+        let strategy_decision = r#"{"action":"EnterPaperResearch","score":82,"research_mode":true}"#;
+        let pumpswap_rejected = r#"{"status":"round_trip_quote_model_gate_closed","venue":"pumpswap","quote_model_eligible":false}"#;
+
+        // A missing/uneconomic PumpSwap route blocks only PumpSwap. It must
+        // not turn the already-approved strategy decision into WATCH or
+        // prevent the independently validated Pump curve assessment.
+        assert!(!pumpswap_localnet_intent_eligible(strategy_decision, pumpswap_rejected));
+        assert!(strategy_decision_approved_for_localnet(strategy_decision));
+        assert!(pump_curve_localnet_intent_eligible(strategy_decision));
+    }
+
+    #[test]
+    fn pumpswap_candidate_is_preferred_but_pump_fallback_remains_available() {
+        let strategy_decision = r#"{"action":"EnterPaper","score":91}"#;
+        let pumpswap_approved = r#"{"status":"assessed","venue":"pumpswap","quote_model_eligible":true}"#;
+        let pumpswap_rejected = r#"{"status":"route_identity_unverified","venue":"pumpswap","quote_model_eligible":false}"#;
+
+        assert!(pumpswap_localnet_intent_eligible(strategy_decision, pumpswap_approved));
+        assert!(!pumpswap_localnet_intent_eligible(strategy_decision, pumpswap_rejected));
+        assert!(pump_curve_localnet_intent_eligible(strategy_decision));
+    }
+
+    #[test]
     fn pumpswap_quote_must_match_the_entry_quote_size() {
         // Audit 2026-12-09 P2-6: PAPER_QUOTE_SIZE_LAMPORTS sizes the entry
         // while PUMPSWAP_QUOTE_SIZE_SOL sizes the PumpSwap quote. The
@@ -2880,6 +2913,12 @@ fn pump_curve_localnet_assessment(
 fn pump_curve_localnet_intent_eligible(decision_json: &str) -> bool {
     decision_json.contains("\"action\":\"EnterPaper\"")
         || decision_json.contains("\"action\":\"EnterPaperResearch\"")
+}
+
+/// A venue-specific quote failure must never rewrite the strategy action.
+/// This predicate is intentionally independent from PumpSwap/Pump quote state.
+fn strategy_decision_approved_for_localnet(decision_json: &str) -> bool {
+    pump_curve_localnet_intent_eligible(decision_json)
 }
 fn candidate_observation_id_from_fingerprint(fingerprint: &str) -> String {
     let hash = fingerprint.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
