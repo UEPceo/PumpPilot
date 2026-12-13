@@ -85,6 +85,16 @@ def _stateful_roundtrip_provenance(
     genesis_hash = required_text(buy, "genesis_hash")
     if required_text(sell, "genesis_hash") != genesis_hash:
         raise LocalValidatorError("local_fixture_stateful_genesis_mismatch")
+    state_account_addresses_sha256 = required_text(buy, "state_account_addresses_sha256")
+    if len(state_account_addresses_sha256) != 64 or any(
+        ch not in "0123456789abcdef" for ch in state_account_addresses_sha256.lower()
+    ):
+        raise LocalValidatorError("local_fixture_stateful_account_manifest_digest_invalid")
+    if required_text(sell, "state_account_addresses_sha256") != state_account_addresses_sha256:
+        raise LocalValidatorError("local_fixture_stateful_account_manifest_mismatch")
+    state_account_count = required_int(buy, "state_account_count")
+    if required_int(sell, "state_account_count") != state_account_count:
+        raise LocalValidatorError("local_fixture_stateful_account_count_mismatch")
     payer = required_text(buy, "payer")
     if required_text(sell, "payer") != payer:
         raise LocalValidatorError("local_fixture_stateful_payer_mismatch")
@@ -117,6 +127,8 @@ def _stateful_roundtrip_provenance(
         "quote_mint": quote_mint, "venue": venue, "round_trip_id": round_trip_id,
         "token_account": token_account, "quote_account": quote_account,
         "initial_state_digest": buy_pre,
+        "state_account_count": state_account_count,
+        "state_account_addresses_sha256": state_account_addresses_sha256,
     }
     canonical = lambda value: json.dumps(
         value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
@@ -135,6 +147,8 @@ def _stateful_roundtrip_provenance(
             "post_state_digest": required_text(row, "post_state_digest"),
             "simulation_slot": required_int(row, "simulation_slot"),
             "finalized_slot": required_int(row, "slot"),
+            "state_account_count": required_int(row, "state_account_count"),
+            "state_account_addresses_sha256": required_text(row, "state_account_addresses_sha256"),
             "input_amount_raw": required_int(row, "input_amount_raw"),
             "output_amount_raw": required_int(row, "output_amount_raw"),
             "network_fees_lamports": required_int(row, "network_fees_lamports"),
