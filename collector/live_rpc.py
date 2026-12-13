@@ -1149,6 +1149,7 @@ def reconcile_finalized_attempt(
         "finalized_slot": slot,
         "observed_at": observed_at,
         "meta_fee_lamports": fee,
+        "meta_fee_source": "finalized_transaction_meta",
         "network_fee_lamports": fee,
         "wallet_native_delta_lamports": post_lamports[0] - pre_lamports[0],
         "transaction_error": error,
