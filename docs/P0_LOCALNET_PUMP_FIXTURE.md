@@ -133,12 +133,11 @@ production PAPER account. Test outcomes remain in the dedicated research
 account and must not be included in the production OOS sample. The script does
 not change `deployment/.env` and does not enable the opt-in localnet worker.
 
-With no argument, the runner selects the freshest eligible SOL-quoted PumpSwap
-pool from Neon (last 120 seconds), then verifies the pool owner and both legacy
-SPL Token mint owners against the read-only source RPC before creating a
-temporary manifest. If you want to pin a specific pool, pass a completed
-manifest path instead. The run fails closed when no fresh eligible pool or
-fresh strategy-approved PAPER decision is available. The script:
+For the intent-bound worker path, the runner selects no substitute pool:
+it must find the exact route address, slot and fingerprint already stored in
+the fresh candidate intent, and fails closed if the on-chain owner/layout or
+dual-provider state does not match. Standalone manual fixture runs may still
+use an explicit manifest. The script:
 
 1. Executes and journals a finalized localnet BUY→SELL round trip.
 2. Stops the normal PAPER daemon and runs a one-off daemon with the
