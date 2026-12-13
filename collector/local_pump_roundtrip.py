@@ -457,6 +457,10 @@ async def execute_local_pump_round_trip(
     rent_lamports += execution_rent_lamports
     quote_mode = "lamports" if venue == "pump" else "token"
     quote_account = backend.payer_pubkey if quote_mode == "lamports" else quote_ata
+    # Snapshot every route/venue account from the verified manifest on both
+    # legs, not only the two user token accounts. This makes the cross-leg
+    # digest continuity cover the curve/pool and vault state mutated by BUY.
+    route_state_accounts = sorted(set(bound.values()) - {base_ata, quote_account})
 
     async with aiohttp.ClientSession(timeout=backend.timeout) as session:
         buy_blockhash = await _latest_blockhash(session, backend.rpc_url)
@@ -485,6 +489,7 @@ async def execute_local_pump_round_trip(
         strategy_input_envelope=strategy_input_envelope, paper_account_id=paper_account_id, rent_lamports=rent_lamports,
         additional_network_fees_lamports=setup_network_fees, quote_mode=quote_mode,
         rent_in_execution_lamports=execution_rent_lamports,
+        route_state_accounts=route_state_accounts,
     )
     exact_bought_raw = int(buy["output_amount_raw"])
     if exact_bought_raw <= 0:
@@ -513,7 +518,8 @@ async def execute_local_pump_round_trip(
         leg="sell", expected_input_raw=exact_bought_raw,
         minimum_output_raw=minimum_sell_quote_raw,
         idempotency_key=f"{round_trip_id}:sell", decision_digest=decision_digest,
-        strategy_input_envelope=strategy_input_envelope, paper_account_id=paper_account_id, quote_mode=quote_mode,
+        strategy_input_envelope=strategy_input_envelope, paper_account_id=paper_account_id,
+        quote_mode=quote_mode, route_state_accounts=route_state_accounts,
     )
     if int(sell["input_amount_raw"]) != exact_bought_raw:
         raise LocalValidatorError("local_fixture_sell_not_exact_buy_quantity")
