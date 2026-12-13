@@ -51,6 +51,22 @@ def attempt(**overrides):
 
 
 class AllInAttemptCostTests(unittest.TestCase):
+    def test_completeness_flags_without_component_provenance_fail_closed(self):
+        cases = (
+            ("meta_fee_source", "attempt_meta_fee_provenance_missing"),
+            ("priority_fee_source", "attempt_priority_fee_provenance_missing"),
+            ("jito_tip_evidence_complete", "attempt_jito_evidence_incomplete"),
+            ("rent_evidence_complete", "attempt_rent_evidence_incomplete"),
+        )
+        for field, expected in cases:
+            with self.subTest(field=field):
+                raw = attempt()
+                raw.pop("evidence_sha256", None)
+                raw.pop(field, None)
+                raw = seal(raw)
+                with self.assertRaisesRegex(AttemptCostError, expected):
+                    validate_attempt_cost(raw)
+
     def test_priority_fee_is_included_in_meta_fee_not_double_counted(self):
         row = validate_attempt_cost(attempt())
         self.assertEqual(row.base_fee_lamports, 6_000)
