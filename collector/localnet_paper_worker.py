@@ -266,6 +266,7 @@ async def main() -> None:
         if not table_exists:
             raise RuntimeError("paper_localnet_candidate_intents_migration_missing")
         print("paper_localnet_worker_ready cluster=localnet_only queue=candidate_intents", flush=True)
+        once = os.environ.get("PAPER_LOCALNET_WORKER_ONCE", "false").strip().lower() == "true"
         while True:
             try:
                 await _expire_stale(pool, account_id)
@@ -285,6 +286,8 @@ async def main() -> None:
                     f"error_class={type(error).__name__}",
                     file=sys.stderr, flush=True,
                 )
+            if once:
+                break
             await asyncio.sleep(poll_seconds)
     finally:
         await pool.close()
