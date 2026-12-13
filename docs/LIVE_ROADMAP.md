@@ -458,12 +458,12 @@ validador Mainnet exige una sesión stateful compartida, contexto y digest de
 traza comunes, modo `sequential_fork`, BUY=0/SELL=1 y dos transiciones. Es
 metadata necesaria, no prueba por sí sola ni conecta un productor Mainnet.
 
-**C12.10 — traza stateful localnet (PR en preparación).** El backend localnet
+**C12.10 — traza stateful localnet (PR #488 abierta; CI en curso).** El backend localnet
 captura el mismo conjunto de cuentas de usuario/payer/ruta en BUY y SELL,
 incluidos pool/curve/vaults; calcula pre/post digests sobre el conjunto
 completo, exige continuidad BUY post-state = SELL pre-state, genesis/payer/
-account-set idénticos y persiste una traza ordenada e idempotente en el journal.
-Esto fortalece la evidencia `paper_simulation_ready` y la auditoría de la
+account-set idénticos y persiste una traza ordenada e idempotente en el journal mediante la nueva
+migración 075 (incluida en repo, pendiente de VPS). Esto fortalece la evidencia `paper_simulation_ready` y la auditoría de la
 transición local. Sigue siendo `cluster=localnet`, con payer efímero, SPL
 clásico y costes priority/Jito no representativos; no satisface C12 Mainnet ni
 puede marcar `execution_ready`.
