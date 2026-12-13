@@ -167,28 +167,37 @@ check_disk_headroom
 echo "Disk preflight passed for checkout, backup and PostgreSQL volume:"
 df -h "$ROOT" "$BACKUP_DIR" "$POSTGRES_DATA_PATH"
 
-# Reserve the full logical database size plus 5 GiB on the backup filesystem.
-# Custom-format dumps are compressed, but do not assume a compression ratio for
-# the large raw-notification history.
-DATABASE_SIZE_BYTES="$("${COMPOSE[@]}" exec -T postgres sh -lc \
-  'psql -X -q -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT pg_database_size(current_database())"')"
-if [[ ! "$DATABASE_SIZE_BYTES" =~ ^[0-9]+$ ]]; then
-  echo "ERROR: could not determine PostgreSQL database size; refusing backup." >&2
+# Keep a real 5 GiB reserve allocated on the backup filesystem while
+# pg_dump writes its compressed custom-format output. This avoids assuming a
+# compression ratio for the raw-notification history: if the dump grows beyond
+# available space, pg_dump fails before migrations and the partial file is
+# removed. The reserve also guarantees that the backup cannot consume the
+# filesystem's final 5 GiB.
+BACKUP_RESERVE_FILE=""
+cleanup_backup_reserve() {
+  if [[ -n "$BACKUP_RESERVE_FILE" ]]; then
+    rm -f -- "$BACKUP_RESERVE_FILE"
+    BACKUP_RESERVE_FILE=""
+  fi
+}
+trap cleanup_backup_reserve EXIT
+BACKUP_RESERVE_FILE="$(mktemp "$BACKUP_DIR/.pumppilot-backup-reserve-XXXXXX")"
+if ! fallocate -l "$((minimum_kb * 1024))" "$BACKUP_RESERVE_FILE"; then
+  echo "ERROR: could not reserve 5 GiB of backup filesystem headroom." >&2
   exit 1
 fi
-BACKUP_FREE_KB="$(df -Pk "$BACKUP_DIR" | awk 'NR==2 {print $4}')"
-REQUIRED_BACKUP_KB=$(( (DATABASE_SIZE_BYTES + 1023) / 1024 + minimum_kb ))
-if [[ -z "$BACKUP_FREE_KB" ]] || (( BACKUP_FREE_KB < REQUIRED_BACKUP_KB )); then
-  echo "ERROR: backup filesystem needs database size plus 5 GiB free before migration." >&2
-  echo "Database size: $(( (DATABASE_SIZE_BYTES + 1023) / 1024 / 1024 )) MiB"
-  df -h "$BACKUP_DIR"
+# Require another 5 GiB of genuinely free space in addition to the allocated
+# reserve before starting pg_dump; this avoids beginning a backup that cannot
+# finish while preserving the operator's minimum filesystem headroom.
+if ! check_disk_headroom; then
+  echo "ERROR: at least 5 GiB must remain free in addition to the backup reserve." >&2
   exit 1
 fi
 
 # Take and verify a host-side backup before any schema change. Keep it outside
 # the checkout so it cannot dirty git status or be accidentally committed.
 BACKUP_FILE="$(mktemp "$BACKUP_DIR/pumppilot-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")"
-echo "Creating a PostgreSQL custom-format backup before migrations."
+echo "Creating a PostgreSQL custom-format backup before migrations (5 GiB reserve held)."
 if ! "${COMPOSE[@]}" exec -T postgres sh -lc \
   'pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > "$BACKUP_FILE"; then
   rm -f "$BACKUP_FILE"
@@ -203,9 +212,15 @@ if [[ ! -s "$BACKUP_FILE" ]] || ! "${COMPOSE[@]}" exec -T -i postgres pg_restore
 fi
 echo "Verified PostgreSQL backup: $BACKUP_FILE"
 
-# Backup creation can consume significant disk; recheck all three filesystems.
+# Check the 5 GiB reserve is still intact before releasing it. A failed check
+# leaves migrations untouched; EXIT cleanup releases only the reserve file.
 if ! check_disk_headroom; then
   echo "ERROR: disk headroom fell below 5 GiB after backup; migrations were not started." >&2
+  exit 1
+fi
+cleanup_backup_reserve
+if ! check_disk_headroom; then
+  echo "ERROR: disk headroom fell below 5 GiB after releasing backup reserve; migrations were not started." >&2
   exit 1
 fi
 
