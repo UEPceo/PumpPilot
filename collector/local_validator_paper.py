@@ -664,6 +664,8 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             "post_state_digest":final_evidence["post_state_digest"],
             "simulation_slot":simulation_deltas["simulation_slot"],
             "slot":tx_slot, "genesis_hash":genesis_hash,
+            "state_account_count":final_evidence["state_account_count"],
+            "state_account_addresses_sha256":final_evidence["state_account_addresses_sha256"],
             "network_fee_lamports":meta.get("fee"),
             "network_fees_lamports":final_evidence["network_fee_lamports"],
             "priority_fees_lamports":final_evidence["priority_fees_lamports"],
