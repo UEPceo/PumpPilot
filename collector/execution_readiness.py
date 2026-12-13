@@ -375,11 +375,6 @@ def assess_execution_readiness(
     if not isinstance(mint, str) or not mint or not isinstance(owner, str) or not owner:
         return ExecutionReadiness(False, False, ("execution_identity_missing",), None, None)
     try:
-        from .stateful_evidence import validate_recomputable_stateful_evidence
-        validate_recomputable_stateful_evidence(
-            evidence, expected_provider_ids, now=current, max_age_ms=max_age_ms,
-            trusted_simulator_pubkey=os.getenv("PUMPPILOT_STATEFUL_SIMULATOR_TRUSTED_PUBKEY"),
-        )
         buy_cost, buy_transfer = _check_leg(
             evidence.get("buy"), direction="buy", now=current, max_age_ms=max_age_ms,
             expected_mint=mint, expected_owner=owner, expected_provider_ids=expected_provider_ids,
@@ -434,6 +429,11 @@ def assess_execution_readiness(
                 raise ExecutionEvidenceError("round_trip_token_2022_fee_config_changed")
         # Transfer taxes are raw token units; they are validated on each leg but
         # deliberately not added to lamport cost totals.
+        from .stateful_evidence import validate_recomputable_stateful_evidence
+        validate_recomputable_stateful_evidence(
+            evidence, expected_provider_ids, now=current, max_age_ms=max_age_ms,
+            trusted_simulator_pubkey=os.getenv("PUMPPILOT_STATEFUL_SIMULATOR_TRUSTED_PUBKEY"),
+        )
         return ExecutionReadiness(
             True, True, (), buy_cost, sell_cost,
         )
