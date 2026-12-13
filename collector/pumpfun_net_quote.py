@@ -4,6 +4,8 @@ This module deliberately does not decode on-chain fee accounts or claim a quote 
 executable. Callers must supply fee values decoded from fresh, verified account
 state. Unknown fee schedules and incomplete Token-2022 evidence are rejected.
 Slippage/price impact are execution constraints, never fee line items.
+Refundable rent-exempt deposits are reported as locked capital and cash
+requirements, not deducted from realized economic PnL.
 """
 from __future__ import annotations
 
@@ -160,21 +162,28 @@ class RoundTripAmounts:
     sell_block0_fee_lamports: int
     buy_network_fee_lamports: int
     sell_network_fee_lamports: int
-    buy_priority_fee_lamports: int = 0
-    sell_priority_fee_lamports: int = 0
-    buy_rent_lamports: int = 0
-    sell_rent_lamports: int = 0
-    buy_jito_tip_lamports: int = 0
-    sell_jito_tip_lamports: int = 0
+    buy_priority_fee_lamports: int | None = None
+    sell_priority_fee_lamports: int | None = None
+    buy_rent_lamports: int | None = None
+    sell_rent_lamports: int | None = None
+    buy_jito_tip_lamports: int | None = None
+    sell_jito_tip_lamports: int | None = None
 
 
 @dataclass(frozen=True)
 class NetRoundTrip:
     received_tokens_raw: int
     sellable_tokens_raw: int
+    # Economic entry cost excludes refundable rent-exempt deposits.
     total_entry_cost_lamports: int
+    # Cash required includes economic entry cost plus rent locked on both legs.
+    total_cash_requirement_lamports: int
+    buy_rent_locked_lamports: int
+    sell_rent_locked_lamports: int
+    total_rent_locked_lamports: int
     net_exit_proceeds_lamports: int
     net_pnl_lamports: int
+    # Return is measured against total cash requirement, including locked rent.
     net_return_bps: int
 
 
@@ -218,6 +227,14 @@ def calculate_net_round_trip(
     else:
         raise NetQuoteError("token_program_unknown")
 
+    required_execution_costs = (
+        "buy_priority_fee_lamports", "sell_priority_fee_lamports",
+        "buy_rent_lamports", "sell_rent_lamports",
+        "buy_jito_tip_lamports", "sell_jito_tip_lamports",
+    )
+    for name in required_execution_costs:
+        if getattr(amounts, name) is None:
+            raise NetQuoteError(f"{name}_missing")
     for name, value in amounts.__dict__.items():
         _nonnegative(name, value)
     if amounts.buy_input_lamports <= 0 or amounts.gross_buy_tokens_raw <= 0:
@@ -236,15 +253,17 @@ def calculate_net_round_trip(
         amounts.buy_protocol_fee_lamports, amounts.buy_creator_fee_lamports,
         amounts.buy_lp_fee_lamports, amounts.buy_block0_fee_lamports,
         amounts.buy_network_fee_lamports, amounts.buy_priority_fee_lamports,
-        amounts.buy_rent_lamports, amounts.buy_jito_tip_lamports,
+        amounts.buy_jito_tip_lamports,
     ))
     sell_fees = sum((
         amounts.sell_protocol_fee_lamports, amounts.sell_creator_fee_lamports,
         amounts.sell_lp_fee_lamports, amounts.sell_block0_fee_lamports,
         amounts.sell_network_fee_lamports, amounts.sell_priority_fee_lamports,
-        amounts.sell_rent_lamports, amounts.sell_jito_tip_lamports,
+        amounts.sell_jito_tip_lamports,
     ))
     entry = amounts.buy_input_lamports + buy_fees
+    rent_locked = amounts.buy_rent_lamports + amounts.sell_rent_lamports
+    cash_requirement = entry + rent_locked
     if amounts.gross_sell_output_lamports <= sell_fees:
         raise NetQuoteError("sell_costs_exceed_gross_proceeds")
     exit_net = amounts.gross_sell_output_lamports - sell_fees
@@ -253,7 +272,11 @@ def calculate_net_round_trip(
         received_tokens_raw=received,
         sellable_tokens_raw=amounts.sell_token_input_raw - amounts.sell_transfer_fee_tokens_raw,
         total_entry_cost_lamports=entry,
+        total_cash_requirement_lamports=cash_requirement,
+        buy_rent_locked_lamports=amounts.buy_rent_lamports,
+        sell_rent_locked_lamports=amounts.sell_rent_lamports,
+        total_rent_locked_lamports=rent_locked,
         net_exit_proceeds_lamports=exit_net,
         net_pnl_lamports=pnl,
-        net_return_bps=(pnl * 10_000) // entry,
+        net_return_bps=(pnl * 10_000) // cash_requirement,
     )
