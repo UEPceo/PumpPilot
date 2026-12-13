@@ -84,6 +84,7 @@ def leg(direction):
             "stateful_execution_mode": "sequential_fork",
             "simulator_id": "agave-stateful-fork-v1",
             "stateful_session_id": "test-stateful-session-0001",
+        "source_snapshot_slot": 101,
             "stateful_context_sha256": "e" * 64,
             "stateful_trace_sha256": "f" * 64,
             "state_transition_index": 0 if buy else 1,
