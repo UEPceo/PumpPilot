@@ -1265,22 +1265,103 @@ def reconcile_dual_finalized_attempts(
 
 
 
+def _validate_rent_history_coverage(
+    attempts: list[dict[str, Any]], coverage: Any,
+) -> dict[str, Any]:
+    """Validate a dual-provider, fully paginated wallet-history coverage manifest.
+
+    This checks internal consistency only. The producer must obtain the provider
+    fields from independent HTTPS RPCs and retain the original responses; this
+    manifest is not a cryptographic attestation from either RPC operator.
+    """
+    if not isinstance(coverage, dict) or coverage.get("schema_version") != 1:
+        raise LiveExecutionError("live_rent_history_coverage_unproven")
+    wallet = coverage.get("wallet_address")
+    try:
+        from solders.pubkey import Pubkey
+        Pubkey.from_string(wallet)
+    except Exception:
+        raise LiveExecutionError("live_rent_history_coverage_wallet_invalid") from None
+    if coverage.get("source") != "getSignaturesForAddress_full_pagination":
+        raise LiveExecutionError("live_rent_history_coverage_source_invalid")
+    if coverage.get("pagination_complete") is not True:
+        raise LiveExecutionError("live_rent_history_pagination_incomplete")
+    signatures = coverage.get("signatures")
+    if (not isinstance(signatures, list) or not signatures or len(signatures) > 1_000_000
+            or any(not isinstance(value, str) or not value for value in signatures)
+            or len(set(signatures)) != len(signatures)):
+        raise LiveExecutionError("live_rent_history_coverage_signatures_invalid")
+    signature_digest = hashlib.sha256("\n".join(sorted(signatures)).encode("utf-8")).hexdigest()
+    if coverage.get("signature_digest") != signature_digest:
+        raise LiveExecutionError("live_rent_history_coverage_digest_mismatch")
+    unique_attempts: dict[str, dict[str, Any]] = {}
+    for attempt in attempts:
+        if not isinstance(attempt, dict):
+            raise LiveExecutionError("live_rent_history_attempt_invalid")
+        signature = attempt.get("signature")
+        slot = attempt.get("finalized_slot", attempt.get("slot"))
+        if not isinstance(signature, str) or not signature:
+            raise LiveExecutionError("live_rent_history_binding_invalid")
+        if attempt.get("wallet_address") != wallet:
+            raise LiveExecutionError("live_rent_history_wallet_binding_mismatch")
+        if isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0:
+            raise LiveExecutionError("live_rent_history_binding_invalid")
+        previous = unique_attempts.get(signature)
+        if previous is not None and previous.get("finalized_slot", previous.get("slot")) != slot:
+            raise LiveExecutionError("live_rent_history_duplicate_signature_conflict")
+        unique_attempts[signature] = attempt
+    if set(signatures) != set(unique_attempts):
+        raise LiveExecutionError("live_rent_history_coverage_signature_set_mismatch")
+    first_seen_slot = coverage.get("first_seen_slot")
+    finalized_through_slot = coverage.get("finalized_through_slot")
+    if (isinstance(first_seen_slot, bool) or not isinstance(first_seen_slot, int)
+            or isinstance(finalized_through_slot, bool) or not isinstance(finalized_through_slot, int)
+            or first_seen_slot <= 0 or finalized_through_slot < first_seen_slot):
+        raise LiveExecutionError("live_rent_history_coverage_slot_range_invalid")
+    attempt_slots = [int(item.get("finalized_slot", item.get("slot"))) for item in unique_attempts.values()]
+    if min(attempt_slots) != first_seen_slot or max(attempt_slots) > finalized_through_slot:
+        raise LiveExecutionError("live_rent_history_coverage_slot_range_mismatch")
+    providers = coverage.get("providers")
+    if not isinstance(providers, list) or len(providers) != 2:
+        raise LiveExecutionError("live_rent_history_coverage_dual_rpc_required")
+    provider_ids: set[str] = set()
+    for provider in providers:
+        if not isinstance(provider, dict):
+            raise LiveExecutionError("live_rent_history_provider_attestation_invalid")
+        provider_id = provider.get("provider_id")
+        if not isinstance(provider_id, str) or not provider_id.strip() or provider_id in provider_ids:
+            raise LiveExecutionError("live_rent_history_provider_identity_not_independent")
+        provider_ids.add(provider_id)
+        if provider.get("genesis_hash") != MAINNET_GENESIS_HASH:
+            raise LiveExecutionError("live_rent_history_provider_genesis_mismatch")
+        if provider.get("pagination_complete") is not True:
+            raise LiveExecutionError("live_rent_history_provider_pagination_incomplete")
+        if (provider.get("first_seen_slot") != first_seen_slot
+                or provider.get("finalized_through_slot") != finalized_through_slot
+                or provider.get("signature_count") != len(signatures)
+                or provider.get("signature_digest") != signature_digest):
+            raise LiveExecutionError("live_rent_history_provider_coverage_disagreement")
+    return {"wallet_address": wallet, "first_seen_slot": first_seen_slot,
+            "finalized_through_slot": finalized_through_slot,
+            "signature_digest": signature_digest, "provider_ids": sorted(provider_ids)}
+
+
 def reconcile_rent_account_history(
     attempts: list[dict[str, Any]],
     *,
-    history_complete: bool = False,
+    history_coverage: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Aggregate rent lifecycle events by public account address across finalized attempts.
 
-    The caller must attest that the supplied sequence covers each account from
-    its creation through its latest observed close. Each attempt must already
-    have been reconciled against two independent finalized RPC providers.
-    Account indexes are deliberately ignored across transactions.
+    The caller supplies a dual-provider, fully paginated wallet-history manifest.
+    Every wallet transaction must be present and have complete rent evidence;
+    each attempt must already be reconciled against two finalized RPC providers.
+    Account indexes are deliberately ignored across transactions. Coverage
+    fields are consistency-checked, not cryptographically authenticated here.
     """
-    if history_complete is not True:
-        raise LiveExecutionError("live_rent_history_coverage_unproven")
     if not isinstance(attempts, list) or not attempts:
         raise LiveExecutionError("live_rent_history_attempts_missing")
+    coverage = _validate_rent_history_coverage(attempts, history_coverage)
 
     # A replay of an identical finalized signature is idempotent. Conflicting
     # copies of the same signature indicate corrupt or mixed evidence.
@@ -1397,6 +1478,11 @@ def reconcile_rent_account_history(
     return {
         "rent_history_complete": True,
         "rent_history_source": "dual_rpc_finalized_attempts_by_public_account_address",
+        "rent_history_wallet": coverage["wallet_address"],
+        "rent_history_first_seen_slot": coverage["first_seen_slot"],
+        "rent_history_finalized_through_slot": coverage["finalized_through_slot"],
+        "rent_history_signature_digest": coverage["signature_digest"],
+        "rent_history_provider_ids": coverage["provider_ids"],
         "attempt_count": len(unique),
         "rent_deposit_lamports": total_deposits,
         "rent_refund_lamports": total_refunds,
