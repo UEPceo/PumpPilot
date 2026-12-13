@@ -162,12 +162,12 @@ class RoundTripAmounts:
     sell_block0_fee_lamports: int
     buy_network_fee_lamports: int
     sell_network_fee_lamports: int
-    buy_priority_fee_lamports: int = 0
-    sell_priority_fee_lamports: int = 0
-    buy_rent_lamports: int = 0
-    sell_rent_lamports: int = 0
-    buy_jito_tip_lamports: int = 0
-    sell_jito_tip_lamports: int = 0
+    buy_priority_fee_lamports: int | None = None
+    sell_priority_fee_lamports: int | None = None
+    buy_rent_lamports: int | None = None
+    sell_rent_lamports: int | None = None
+    buy_jito_tip_lamports: int | None = None
+    sell_jito_tip_lamports: int | None = None
 
 
 @dataclass(frozen=True)
@@ -227,6 +227,14 @@ def calculate_net_round_trip(
     else:
         raise NetQuoteError("token_program_unknown")
 
+    required_execution_costs = (
+        "buy_priority_fee_lamports", "sell_priority_fee_lamports",
+        "buy_rent_lamports", "sell_rent_lamports",
+        "buy_jito_tip_lamports", "sell_jito_tip_lamports",
+    )
+    for name in required_execution_costs:
+        if getattr(amounts, name) is None:
+            raise NetQuoteError(f"{name}_missing")
     for name, value in amounts.__dict__.items():
         _nonnegative(name, value)
     if amounts.buy_input_lamports <= 0 or amounts.gross_buy_tokens_raw <= 0:
