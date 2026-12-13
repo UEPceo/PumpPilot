@@ -655,17 +655,14 @@ class LiveReconciliationTests(unittest.TestCase):
                 "accountIndex": 1, "owner": wallet, "mint": WSOL,
                 "uiTokenAmount": {"amount": "0"},
             }],
-            "innerInstructions": [{
-                "index": 0,
-                "instructions": [{
-                    "programIdIndex": 2, "accounts": [0, 1, 0],
-                    "data": _b58(create_data),
-                }],
-            }],
+            "innerInstructions": [],
         })
         tx["transaction"]["message"] = {
             "accountKeys": [wallet, str(account), "11111111111111111111111111111111"],
-            "instructions": [],
+            "instructions": [{
+                "programIdIndex": 2, "accounts": [0, 1, 0],
+                "data": _b58(create_data),
+            }],
         }
         result = reconcile_finalized_attempt(
             tx, expected_signature="signature-1", expected_wallet=wallet,
@@ -697,17 +694,15 @@ class LiveReconciliationTests(unittest.TestCase):
                 "accountIndex": 1, "owner": wallet, "mint": WSOL,
                 "uiTokenAmount": {"amount": "0"},
             }],
-            "innerInstructions": [{
-                "index": 0,
-                "instructions": [{
-                    "programIdIndex": 2, "accounts": [0, 1, 0],
-                    "data": _b58(create_data),
-                }],
-            }],
+            "innerInstructions": [],
         })
+        wrong_account = str(Pubkey.new_unique())
         tx["transaction"]["message"] = {
-            "accountKeys": [wallet, "WrongDerivedAccount111111111111111111111111111", "11111111111111111111111111111111"],
-            "instructions": [],
+            "accountKeys": [wallet, wrong_account, "11111111111111111111111111111111"],
+            "instructions": [{
+                "programIdIndex": 2, "accounts": [0, 1, 0],
+                "data": _b58(create_data),
+            }],
         }
         result = reconcile_finalized_attempt(
             tx, expected_signature="signature-1", expected_wallet=wallet,
