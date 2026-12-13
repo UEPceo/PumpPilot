@@ -151,6 +151,28 @@ def validate_recomputable_stateful_evidence(evidence: dict[str, Any], expected_p
         if transition.get("route_state_accounts_sha256") != account_digest:
             raise ExecutionEvidenceError(f"stateful_trace_{direction}_account_set_mismatch")
 
+        # Bind the trace to the exact balance deltas and all-in cost evidence
+        # that the readiness calculator consumes; a trace hash alone is not enough.
+        balance_fields = ("pre_token_raw", "post_token_raw", "pre_quote_lamports", "post_quote_lamports")
+        for field in balance_fields:
+            if transition.get(field) != sim.get(field):
+                raise ExecutionEvidenceError(f"stateful_trace_{direction}_{field}_mismatch")
+        if transition.get("token_delta_raw") != sim.get("post_token_raw", 0) - sim.get("pre_token_raw", 0):
+            raise ExecutionEvidenceError(f"stateful_trace_{direction}_token_delta_mismatch")
+        if transition.get("quote_delta_lamports") != sim.get("post_quote_lamports", 0) - sim.get("pre_quote_lamports", 0):
+            raise ExecutionEvidenceError(f"stateful_trace_{direction}_quote_delta_mismatch")
+        schedule = leg.get("fee_schedule")
+        if not isinstance(schedule, dict) or transition.get("fee_schedule_digest") != schedule.get("account_digest"):
+            raise ExecutionEvidenceError(f"stateful_trace_{direction}_fee_schedule_digest_mismatch")
+        trace_costs = transition.get("cost_components_lamports")
+        if not isinstance(trace_costs, dict):
+            raise ExecutionEvidenceError(f"stateful_trace_{direction}_cost_components_missing")
+        for field in ("protocol_fee_lamports", "creator_fee_lamports", "lp_fee_lamports",
+                      "block0_fee_lamports", "network_fee_lamports", "priority_fee_lamports",
+                      "rent_lamports", "jito_tip_lamports", "token_transfer_fee_raw"):
+            if trace_costs.get(field) != sim.get(field):
+                raise ExecutionEvidenceError(f"stateful_trace_{direction}_{field}_mismatch")
+
     trace_digest = canonical_json_sha256(trace)
     if _digest(evidence.get("stateful_trace_sha256"), "stateful_trace_digest_invalid") != trace_digest:
         raise ExecutionEvidenceError("stateful_trace_digest_not_recomputable")
