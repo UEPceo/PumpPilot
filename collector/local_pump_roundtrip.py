@@ -139,10 +139,15 @@ def _stateful_roundtrip_provenance(
     ).hexdigest()
     transitions = []
     for index, (leg, row) in enumerate((("buy", buy), ("sell", sell))):
+        transaction_digest = required_text(row, "transaction_digest")
+        if len(transaction_digest) != 64 or any(
+            ch not in "0123456789abcdef" for ch in transaction_digest.lower()
+        ):
+            raise LocalValidatorError(f"local_fixture_stateful_{leg}_transaction_digest_invalid")
         transitions.append({
             "index": index, "leg": leg,
             "transaction_signature": required_text(row, "transaction_signature"),
-            "transaction_digest": required_text(row, "transaction_digest"),
+            "transaction_digest": transaction_digest,
             "pre_state_digest": required_text(row, "pre_state_digest"),
             "post_state_digest": required_text(row, "post_state_digest"),
             "simulation_slot": required_int(row, "simulation_slot"),
