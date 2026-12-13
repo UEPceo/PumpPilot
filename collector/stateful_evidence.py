@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import re
+from datetime import datetime, timezone
 from typing import Any
 
 from .execution_readiness import ExecutionEvidenceError, MAINNET_GENESIS_HASH
@@ -29,7 +30,7 @@ def _digest(value: Any, reason: str) -> str:
     return value
 
 
-def validate_recomputable_stateful_evidence(evidence: dict[str, Any], expected_provider_ids: set[str]) -> None:
+def validate_recomputable_stateful_evidence(evidence: dict[str, Any], expected_provider_ids: set[str], *, now: datetime, max_age_ms: int) -> None:
     """Reject opaque hashes: recompute manifest and ordered BUY→SELL trace digests."""
     manifest = evidence.get("stateful_context_manifest")
     if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
@@ -57,6 +58,12 @@ def validate_recomputable_stateful_evidence(evidence: dict[str, Any], expected_p
             or any(not isinstance(a, str) or not a for a in accounts)
             or accounts != sorted(set(accounts))):
         raise ExecutionEvidenceError("stateful_manifest_route_accounts_invalid")
+    try:
+        from solders.pubkey import Pubkey
+        if any(str(Pubkey.from_string(address)) != address for address in accounts):
+            raise ValueError("noncanonical pubkey")
+    except Exception:
+        raise ExecutionEvidenceError("stateful_manifest_route_account_pubkey_invalid") from None
     account_digest = canonical_json_sha256(accounts)
     if manifest.get("route_state_accounts_sha256") != account_digest:
         raise ExecutionEvidenceError("stateful_manifest_route_accounts_digest_mismatch")
@@ -84,6 +91,15 @@ def validate_recomputable_stateful_evidence(evidence: dict[str, Any], expected_p
         observed_at = item.get("observed_at")
         if not isinstance(observed_at, str) or not observed_at:
             raise ExecutionEvidenceError("stateful_manifest_source_observation_time_missing")
+        try:
+            observed = datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
+        except ValueError:
+            raise ExecutionEvidenceError("stateful_manifest_source_observation_time_invalid") from None
+        if observed.tzinfo is None:
+            raise ExecutionEvidenceError("stateful_manifest_source_observation_time_invalid")
+        age_ms = (now - observed.astimezone(timezone.utc)).total_seconds() * 1000
+        if age_ms < -250 or age_ms > max_age_ms:
+            raise ExecutionEvidenceError("stateful_manifest_source_observation_stale")
     if len(set(provider_ids)) != 2:
         raise ExecutionEvidenceError("stateful_manifest_source_providers_not_independent")
     if set(provider_ids) != expected_provider_ids:
