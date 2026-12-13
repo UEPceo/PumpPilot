@@ -91,6 +91,19 @@ class PumpNetQuoteTests(unittest.TestCase):
         with self.assertRaisesRegex(NetQuoteError, "fee_evidence_stale"):
             calculate_net_round_trip(fee_evidence(source=90, observed=100), amounts())
 
+    def test_fee_evidence_types_and_explicit_completeness_are_strict(self):
+        bad = (
+            (FeeScheduleEvidence(100, 50, 0, 0, TokenProgram.LEGACY, "yes", None, 100, 100), "token_transfer_fee_incomplete"),
+            (FeeScheduleEvidence(100, 50, 0, 0, TokenProgram.LEGACY, True, None, True, 100), "fee_evidence_slot_invalid"),
+            (FeeScheduleEvidence(100, 50, 0, 0, TokenProgram.LEGACY, True, None, 100, 100, 1.5), "fee_evidence_slot_invalid"),
+        )
+        for evidence, reason in bad:
+            with self.subTest(reason=reason):
+                with self.assertRaisesRegex(NetQuoteError, reason):
+                    calculate_net_round_trip(evidence, amounts())
+        with self.assertRaisesRegex(NetQuoteError, "max_fee_bps_invalid"):
+            calculate_net_round_trip(fee_evidence(), amounts(), max_fee_bps=True)
+
     def test_sell_must_use_exact_net_buy_amount(self):
         with self.assertRaisesRegex(NetQuoteError, "sell_input_must_equal_net_buy_output"):
             calculate_net_round_trip(fee_evidence(), amounts(sell_token_input_raw=1_000_000))
