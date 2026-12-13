@@ -1,8 +1,9 @@
 # PumpPilot — Ruta hacia LIVE funcional y óptimo
 
 > Documento de trabajo para que otro agente pueda seguir la tarea paso a paso.
-> Fecha de redacción: 10 dic 2026; última actualización: 12 dic 2026. Estado
-> del repositorio verificado contra `main @ 15dd3fe` (PR #454 y actualización del roadmap integradas).
+> Fecha de redacción: 10 dic 2026; última actualización: 13 dic 2026. Estado
+> del repositorio actualizado tras PR #475; HEAD de `main` verificado:
+> `9993c512a662953593470241d76fce9fbf83c923`. La VPS no está verificada en este commit.
 > Último HEAD comunicado para la VPS:
 > `bf017f514becd47a98aad429f0e1e2137a023132`; no se ha verificado despliegue.
 > Los cambios de GitHub posteriores a ese checkout no implican despliegue.
@@ -156,6 +157,18 @@ del host.
   No descongelar ni reanudar automáticamente.
 - El comando Compose en `/opt/PumpPilot` requiere
   `--env-file deployment/.env -f deployment/docker-compose.yml`.
+
+
+### 1.7 Actualización de costes y gates (13 dic 2026)
+
+- **PR #471 integrada:** planificador de Jito tip floor con límites económicos y evidencia de probabilidad de inclusión. No está conectado al quote path; no se deben inferir tips cero ni probabilidades sin muestra empírica.
+- **PR #472 integrada:** el ledger/evidence Rust separa rent-exempt refundable como capital bloqueado y no como pérdida realizada.
+- **PR #473 integrada:** provenance de costes por intento ligada a transacciones observadas; separa cash requirement, coste realizado y rent bloqueado. Los intentos fallidos solo contabilizan cargos realmente materializados.
+- **PR #475 integrada en `main` (`9993c512`):** las cotizaciones Pump separan PnL económico de cash requirement, reportan rent bloqueado por BUY/SELL y rechazan valores implícitos de cero para priority fee, rent y Jito tip.
+- Los siete jobs requeridos del CI de #475 finalizaron correctamente antes del merge. Esto valida el cambio en CI, no el despliegue ni la ejecución en VPS.
+- **El modelo all-in sigue incompleto como sistema:** Pump curve/PumpSwap/Jupiter siguen sin un productor Mainnet completo conectado a `assess_execution_readiness()`. Pump curve todavía declara rent/ATA y network fee sin evidencia como desconocidos; PumpSwap mantiene `execution_ready=false`. El validador C10 exige evidencia completa, pero no la produce.
+- **Estado de activación:** PAPER no se declara operativo de extremo a extremo. LIVE signing/broadcast permanece bloqueado y no se ha ejecutado ninguna operación real.
+
 
 ## 2. Fase A — Secuencia VPS (bloqueante para todo lo demás)
 
