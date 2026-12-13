@@ -515,7 +515,7 @@ impl PaperBook {
         }
 
         let evidence = format!(
-            "{},\"execution_round_trip\":{{\"origin\":\"local_validator_confirmed_execution\",\"mint\":\"{}\",\"buy_digest\":\"{}\",\"sell_digest\":\"{}\",\"buy_pre_state_digest\":\"{}\",\"buy_post_state_digest\":\"{}\",\"sell_pre_state_digest\":\"{}\",\"sell_post_state_digest\":\"{}\",\"buy_slot\":{},\"sell_slot\":{},\"buy_input_raw\":\"{}\",\"buy_output_raw\":\"{}\",\"sell_input_raw\":\"{}\",\"sell_output_raw\":\"{}\",\"buy_transfer_fee_raw\":\"{}\",\"sell_transfer_fee_raw\":\"{}\",\"buy_network_fees_lamports\":\"{}\",\"sell_network_fees_lamports\":\"{}\",\"buy_rent_lamports\":\"{}\",\"sell_rent_lamports\":\"{}\"}}}}",
+            "{},\"execution_round_trip\":{{\"origin\":\"local_validator_confirmed_execution\",\"mint\":\"{}\",\"buy_digest\":\"{}\",\"sell_digest\":\"{}\",\"buy_pre_state_digest\":\"{}\",\"buy_post_state_digest\":\"{}\",\"sell_pre_state_digest\":\"{}\",\"sell_post_state_digest\":\"{}\",\"buy_slot\":{},\"sell_slot\":{},\"buy_input_raw\":\"{}\",\"buy_output_raw\":\"{}\",\"sell_input_raw\":\"{}\",\"sell_output_raw\":\"{}\",\"buy_transfer_fee_raw\":\"{}\",\"sell_transfer_fee_raw\":\"{}\",\"buy_network_fees_lamports\":\"{}\",\"sell_network_fees_lamports\":\"{}\",\"buy_rent_lamports\":\"{}\",\"sell_rent_lamports\":\"{}\",\"buy_rent_locked_sol\":{},\"sell_rent_locked_sol\":{},\"total_rent_locked_sol\":{},\"realized_rent_loss_sol\":0}}}}",
             strategy_evidence_json.trim_end().strip_suffix('}').ok_or("strategy_evidence_json_invalid")?,
             escape_evidence_json(&buy_report.mint),
             buy_report.transaction_digest, sell_report.transaction_digest,
@@ -527,6 +527,8 @@ impl PaperBook {
             buy_report.transfer_fee_raw, sell_report.transfer_fee_raw,
             buy_report.network_fees_lamports, sell_report.network_fees_lamports,
             buy_report.rent_lamports, sell_report.rent_lamports,
+            amounts.buy_rent_locked_sol, amounts.sell_rent_locked_sol,
+            amounts.total_rent_locked_sol,
         );
         if !is_json_object(&evidence) {
             return Err("validated_round_trip_evidence_serialization_failed".into());
