@@ -632,6 +632,87 @@ class LiveReconciliationTests(unittest.TestCase):
         self.assertEqual(result["rent_refund_lamports"], rent)
         self.assertEqual(result["rent_still_locked_lamports"], rent)
 
+    def test_finalized_attempt_accounts_for_wallet_funded_create_account_with_seed(self):
+        token_program = Pubkey.from_string("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
+        base = Pubkey.from_string(WALLET)
+        seed = "pumppilot-wsol"
+        account = Pubkey.create_with_seed(base, seed, token_program)
+        rent = 2_039_280
+        seed_bytes = seed.encode("utf-8")
+        create_data = (
+            (3).to_bytes(4, "little") + bytes(base)
+            + len(seed_bytes).to_bytes(8, "little") + seed_bytes
+            + rent.to_bytes(8, "little") + (165).to_bytes(8, "little")
+            + bytes(token_program)
+        )
+        tx = _tx({
+            "err": None, "fee": 5_000,
+            "preBalances": [10_000_000, 0, 0],
+            "postBalances": [10_000_000 - rent - 5_000, rent, 0],
+            "preTokenBalances": [],
+            "postTokenBalances": [{
+                "accountIndex": 1, "owner": WALLET, "mint": WSOL,
+                "uiTokenAmount": {"amount": "0"},
+            }],
+            "innerInstructions": [{
+                "index": 0,
+                "instructions": [{
+                    "programIdIndex": 2, "accounts": [0, 1, 0],
+                    "data": _b58(create_data),
+                }],
+            }],
+        })
+        tx["transaction"]["message"] = {
+            "accountKeys": [WALLET, str(account), "11111111111111111111111111111111"],
+            "instructions": [],
+        }
+        result = reconcile_finalized_attempt(
+            tx, expected_signature="signature-1", expected_wallet=WALLET,
+        )
+        self.assertEqual(result["rent_deposit_lamports"], rent)
+        self.assertEqual(result["rent_still_locked_lamports"], rent)
+        self.assertEqual(result["rent_deposit_accounts"][0]["account"], str(account))
+        self.assertTrue(result["rent_evidence_complete"])
+
+    def test_create_account_with_seed_wrong_derived_address_keeps_rent_unknown(self):
+        token_program = Pubkey.from_string("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
+        base = Pubkey.from_string(WALLET)
+        seed = "pumppilot-wsol"
+        rent = 2_039_280
+        seed_bytes = seed.encode("utf-8")
+        create_data = (
+            (3).to_bytes(4, "little") + bytes(base)
+            + len(seed_bytes).to_bytes(8, "little") + seed_bytes
+            + rent.to_bytes(8, "little") + (165).to_bytes(8, "little")
+            + bytes(token_program)
+        )
+        tx = _tx({
+            "err": None, "fee": 5_000,
+            "preBalances": [10_000_000, 0, 0],
+            "postBalances": [10_000_000 - rent - 5_000, rent, 0],
+            "preTokenBalances": [],
+            "postTokenBalances": [{
+                "accountIndex": 1, "owner": WALLET, "mint": WSOL,
+                "uiTokenAmount": {"amount": "0"},
+            }],
+            "innerInstructions": [{
+                "index": 0,
+                "instructions": [{
+                    "programIdIndex": 2, "accounts": [0, 1, 0],
+                    "data": _b58(create_data),
+                }],
+            }],
+        })
+        tx["transaction"]["message"] = {
+            "accountKeys": [WALLET, "WrongDerivedAccount111111111111111111111111111", "11111111111111111111111111111111"],
+            "instructions": [],
+        }
+        result = reconcile_finalized_attempt(
+            tx, expected_signature="signature-1", expected_wallet=WALLET,
+        )
+        self.assertIsNone(result["rent_deposit_lamports"])
+        self.assertFalse(result["rent_evidence_complete"])
+
     def test_created_and_closed_token_account_in_one_attempt_is_unknown(self):
         system = "11111111111111111111111111111111"
         token_program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
