@@ -6,12 +6,18 @@ from datetime import datetime, timezone
 
 from collector.execution_readiness import assess_execution_readiness
 from solders.pubkey import Pubkey
+from solders.hash import Hash
+from solders.instruction import AccountMeta, Instruction
+from solders.keypair import Keypair
+from solders.message import Message
+from solders.transaction import VersionedTransaction
 
 
 NOW = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
 HASH = "a" * 64
 MINT = "So11111111111111111111111111111111111111112"
-OWNER = "11111111111111111111111111111111"
+TEST_KEYPAIR = Keypair.from_seed(bytes(range(32)))
+OWNER = str(TEST_KEYPAIR.pubkey())
 TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
 ATA_PROGRAM = Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
@@ -20,6 +26,19 @@ def ata_for(token_program):
 
 
 ATA = ata_for(TOKEN_PROGRAM)
+
+
+def transaction_fixture_bytes():
+    instruction = Instruction(
+        Pubkey.from_string(TOKEN_PROGRAM), b"\\x01",
+        [
+            AccountMeta(Pubkey.from_string(OWNER), True, True),
+            AccountMeta(Pubkey.from_string(MINT), False, False),
+            AccountMeta(Pubkey.from_string(ATA), False, True),
+        ],
+    )
+    message = Message.new_with_blockhash([instruction], TEST_KEYPAIR.pubkey(), Hash.default())
+    return bytes(VersionedTransaction(message, [TEST_KEYPAIR]))
 
 
 def leg(direction):
@@ -135,8 +154,10 @@ def evidence():
         "buy": leg("buy"),
         "sell": leg("sell"),
     }
-    accounts = sorted([OWNER, MINT, ATA])
+    accounts = sorted([OWNER, MINT, ATA, TOKEN_PROGRAM])
     account_digest = _canonical_digest(accounts)
+    resolved_lookup_tables = {}
+    lookup_digest = _canonical_digest(resolved_lookup_tables)
     manifest = {
         "schema_version": 1,
         "cluster": "mainnet-beta",
@@ -151,15 +172,17 @@ def evidence():
         "source_snapshot_slot": 101,
         "route_state_accounts": accounts,
         "route_state_accounts_sha256": account_digest,
+        "resolved_lookup_tables": resolved_lookup_tables,
+        "resolved_lookup_tables_sha256": lookup_digest,
         "source_rpc_attestations": [
-            {"provider_id": "rpc-a.example", "transport": "https", "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2", "observed_slot": 101, "observed_at": NOW.isoformat(), "account_set_sha256": account_digest},
+            {"provider_id": "rpc-a.example", "transport": "https", "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2", "observed_slot": 101, "observed_at": NOW.isoformat(), "account_set_sha256": account_digest, "lookup_tables_sha256": lookup_digest},
             {"provider_id": "rpc-b.example", "transport": "https", "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2", "observed_slot": 102, "observed_at": NOW.isoformat(), "account_set_sha256": account_digest},
         ],
     }
     context_digest = _canonical_digest(manifest)
     trace = []
     for index, direction in enumerate(("buy", "sell")):
-        tx_bytes = (direction + "-unsigned-transaction-fixture").encode()
+        tx_bytes = transaction_fixture_bytes()
         tx_digest = hashlib.sha256(tx_bytes).hexdigest()
         payload[direction]["transaction_sha256"] = tx_digest
         sim = payload[direction]["simulation"]
@@ -178,6 +201,9 @@ def evidence():
             "post_state_sha256": sim["post_state_sha256"],
             "simulation_slot": sim["simulation_slot"],
             "route_state_accounts_sha256": account_digest,
+            "transaction_account_keys": [str(key) for key in VersionedTransaction.from_bytes(tx_bytes).message.account_keys],
+            "resolved_lookup_tables": resolved_lookup_tables,
+            "resolved_lookup_tables_sha256": lookup_digest,
             "pre_token_raw": sim["pre_token_raw"],
             "post_token_raw": sim["post_token_raw"],
             "pre_quote_lamports": sim["pre_quote_lamports"],
