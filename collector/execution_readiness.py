@@ -329,6 +329,50 @@ def _check_leg(
     return total, costs["token_transfer_fee_raw"]
 
 
+
+def _check_stateful_fork_lineage(
+    simulation: dict[str, Any], *, direction: str,
+    expected_provider_ids: set[str], expected_sequence: int,
+    expected_parent_transaction_sha256: str | None,
+) -> tuple[str, int, str]:
+    """Require explicit lineage from a sequential stateful fork, not two isolated sims."""
+    fork = simulation.get("stateful_fork")
+    if not isinstance(fork, dict):
+        raise ExecutionEvidenceError(f"{direction}_stateful_fork_evidence_missing")
+    if fork.get("mode") != "sequential_fork":
+        raise ExecutionEvidenceError(f"{direction}_stateful_fork_mode_invalid")
+    session = fork.get("session_sha256")
+    base_state = fork.get("base_state_sha256")
+    if not isinstance(session, str) or not _SHA256.fullmatch(session):
+        raise ExecutionEvidenceError(f"{direction}_stateful_fork_session_invalid")
+    if not isinstance(base_state, str) or not _SHA256.fullmatch(base_state):
+        raise ExecutionEvidenceError(f"{direction}_stateful_fork_base_state_invalid")
+    base_slot = _integer(fork.get("base_slot"), f"{direction}_stateful_fork_base_slot")
+    simulation_slot = _integer(simulation.get("simulation_slot"), f"{direction}_simulation_slot")
+    if base_slot <= 0 or simulation_slot < base_slot:
+        raise ExecutionEvidenceError(f"{direction}_stateful_fork_slot_order_invalid")
+    sequence = _integer(fork.get("sequence"), f"{direction}_stateful_fork_sequence")
+    if sequence != expected_sequence:
+        raise ExecutionEvidenceError(f"{direction}_stateful_fork_sequence_invalid")
+    if fork.get("parent_transaction_sha256") != expected_parent_transaction_sha256:
+        raise ExecutionEvidenceError(f"{direction}_stateful_fork_parent_transaction_mismatch")
+    if fork.get("state_commitment_sha256") != simulation.get("post_state_sha256"):
+        raise ExecutionEvidenceError(f"{direction}_stateful_fork_state_commitment_mismatch")
+    if direction == "buy" and simulation.get("pre_state_sha256") != base_state:
+        raise ExecutionEvidenceError("buy_stateful_fork_base_state_mismatch")
+    _check_provider_ids(
+        fork.get("source_provider_ids"), expected_provider_ids,
+        f"{direction}_stateful_fork_source",
+    )
+    source_slots = fork.get("source_provider_slots")
+    if not isinstance(source_slots, list) or len(source_slots) != 2:
+        raise ExecutionEvidenceError(f"{direction}_stateful_fork_source_slots_missing")
+    source_a = _integer(source_slots[0], f"{direction}_stateful_fork_source_slot_a")
+    source_b = _integer(source_slots[1], f"{direction}_stateful_fork_source_slot_b")
+    if min(source_a, source_b) <= 0 or abs(source_a - source_b) > 2 or base_slot not in source_slots:
+        raise ExecutionEvidenceError(f"{direction}_stateful_fork_source_slots_invalid")
+    return session, base_slot, base_state
+
 def assess_execution_readiness(
     evidence: Any, *, now: datetime | None = None, max_age_ms: int = 3_000,
 ) -> ExecutionReadiness:
@@ -360,6 +404,18 @@ def assess_execution_readiness(
             evidence.get("sell"), direction="sell", now=current, max_age_ms=max_age_ms,
             expected_mint=mint, expected_owner=owner, expected_provider_ids=expected_provider_ids,
         )
+        buy_leg, sell_leg = evidence["buy"], evidence["sell"]
+        buy_sim, sell_sim = buy_leg["simulation"], sell_leg["simulation"]
+        buy_fork = _check_stateful_fork_lineage(
+            buy_sim, direction="buy", expected_provider_ids=expected_provider_ids,
+            expected_sequence=1, expected_parent_transaction_sha256=None,
+        )
+        sell_fork = _check_stateful_fork_lineage(
+            sell_sim, direction="sell", expected_provider_ids=expected_provider_ids,
+            expected_sequence=2, expected_parent_transaction_sha256=buy_leg["transaction_sha256"],
+        )
+        if sell_fork != buy_fork:
+            raise ExecutionEvidenceError("round_trip_stateful_fork_lineage_mismatch")
         # BUY and SELL are sequential on the same wallet state. The BUY may
         # create the ATA and pay rent, but by the SELL leg that ATA must already
         # exist; charging a second create/rent would describe an impossible
