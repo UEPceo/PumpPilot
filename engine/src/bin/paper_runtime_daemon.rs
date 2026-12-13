@@ -508,6 +508,7 @@ fn assess_paper_risk_budget(
     if !equity.is_finite() || equity <= 0.0
         || !available.is_finite() || available < 0.0
         || !exposure.is_finite() || exposure < 0.0
+        || !daily_pnl.is_finite()
         || !max_single.is_finite() || !(0.0..=1.0).contains(&max_single)
         || !max_aggregate.is_finite() || !(0.0..=1.0).contains(&max_aggregate)
         || !risk_fraction.is_finite() || !(0.0..=0.01).contains(&risk_fraction)
@@ -3692,12 +3693,13 @@ mod candidate_queue_json_tests {
     #[test]
     fn paper_risk_budget_scales_with_conservative_account_equity_and_exposure() {
         let snapshot = r#"{
-            "reconciliation":"passed",
-            "account":{"account_mode":"research","paused":false,"entries_frozen":false,
+            "reconciliation":"passed","source":"postgresql_fill_ledger",
+            "account":{"account_mode":"research","paused":false,"entries_frozen":false,"max_open_positions":5,
                 "max_single_position_fraction":"0.10","max_aggregate_exposure_fraction":"0.60",
                 "risk_fraction":"0.01","stop_distance_fraction":"0.10"},
             "risk":{"equity_realized_only_sol":"1.0","estimated_available_capital_sol":"0.50",
-                "open_cost_basis_exposure_sol":"0.10","mark_to_market_available":false,
+                "open_cost_basis_exposure_sol":"0.10","daily_realized_pnl_24h_sol":"0",
+                "open_position_count":0,"mark_to_market_available":false,
                 "risk_snapshot_completeness":"partial"}
         }"#;
         let budget = super::assess_paper_risk_budget(snapshot, 100_000_000)
@@ -3710,12 +3712,14 @@ mod candidate_queue_json_tests {
     #[test]
     fn paper_risk_budget_fails_closed_on_partial_or_frozen_account_state() {
         let frozen = r#"{
-            "reconciliation":"passed",
-            "account":{"account_mode":"research","paused":false,"entries_frozen":true,
+            "reconciliation":"passed","source":"postgresql_fill_ledger",
+            "account":{"account_mode":"research","paused":false,"entries_frozen":true,"max_open_positions":5,
                 "max_single_position_fraction":"0.10","max_aggregate_exposure_fraction":"0.60",
                 "risk_fraction":"0.01","stop_distance_fraction":"0.10"},
             "risk":{"equity_realized_only_sol":"1.0","estimated_available_capital_sol":"0.50",
-                "open_cost_basis_exposure_sol":"0.10"}
+                "open_cost_basis_exposure_sol":"0.10","daily_realized_pnl_24h_sol":"0",
+                "open_position_count":0,"mark_to_market_available":false,
+                "risk_snapshot_completeness":"partial"}
         }"#;
         assert_eq!(
             super::assess_paper_risk_budget(frozen, 10_000_000),
@@ -3725,6 +3729,31 @@ mod candidate_queue_json_tests {
         assert_eq!(
             super::assess_paper_risk_budget(&unreconciled, 10_000_000),
             Err("paper_account_snapshot_not_reconciled"),
+        );
+    }
+
+    #[test]
+    fn paper_risk_budget_blocks_daily_loss_and_open_position_limit() {
+        let base = r#"{
+            "reconciliation":"passed","source":"postgresql_fill_ledger",
+            "account":{"account_mode":"research","paused":false,"entries_frozen":false,
+                "max_open_positions":5,"max_single_position_fraction":"0.10",
+                "max_aggregate_exposure_fraction":"0.60","risk_fraction":"0.01",
+                "stop_distance_fraction":"0.10"},
+            "risk":{"equity_realized_only_sol":"1.0","estimated_available_capital_sol":"0.50",
+                "open_cost_basis_exposure_sol":"0.10","daily_realized_pnl_24h_sol":"0",
+                "open_position_count":0,"mark_to_market_available":false,
+                "risk_snapshot_completeness":"partial"}
+        }"#;
+        let daily_loss = base.replace("\"daily_realized_pnl_24h_sol\":\"0\"", "\"daily_realized_pnl_24h_sol\":\"-0.02\"");
+        assert_eq!(
+            super::assess_paper_risk_budget(&daily_loss, 10_000_000),
+            Err("paper_daily_loss_limit_reached"),
+        );
+        let max_positions = base.replace("\"open_position_count\":0", "\"open_position_count\":5");
+        assert_eq!(
+            super::assess_paper_risk_budget(&max_positions, 10_000_000),
+            Err("paper_open_position_limit_reached"),
         );
     }
 
