@@ -314,15 +314,15 @@ class ExecutionReadinessTests(unittest.TestCase):
     def test_round_trip_stateful_provenance_must_share_one_session_and_context(self):
         payload = evidence()
         payload["sell"]["simulation"]["stateful_session_id"] = "different-session-0002"
-        self.assertIn("round_trip_stateful_session_mismatch", self.assess(payload).reasons)
+        self.assertIn("sell_simulation_stateful_manifest_binding_mismatch", self.assess(payload).reasons)
 
         payload = evidence()
         payload["sell"]["simulation"]["stateful_context_sha256"] = "a" * 64
-        self.assertIn("round_trip_stateful_context_mismatch", self.assess(payload).reasons)
+        self.assertIn("sell_simulation_stateful_manifest_binding_mismatch", self.assess(payload).reasons)
 
         payload = evidence()
         payload["sell"]["simulation"]["stateful_trace_sha256"] = "b" * 64
-        self.assertIn("round_trip_stateful_trace_mismatch", self.assess(payload).reasons)
+        self.assertIn("sell_simulation_stateful_manifest_binding_mismatch", self.assess(payload).reasons)
 
     def test_round_trip_stateful_transition_order_is_buy_then_sell(self):
         payload = evidence()
@@ -415,6 +415,7 @@ class ExecutionReadinessTests(unittest.TestCase):
     def test_route_account_manifest_must_be_sorted_unique_and_recomputed(self):
         payload = evidence()
         payload["stateful_context_manifest"]["route_state_accounts"].append(OWNER)
+        payload["stateful_context_sha256"] = _canonical_digest(payload["stateful_context_manifest"])
         self.assertIn("stateful_manifest_route_accounts_invalid", self.assess(payload).reasons)
 
     def test_source_rpc_attestations_must_be_independent_and_agree(self):
