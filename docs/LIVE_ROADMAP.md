@@ -354,7 +354,7 @@ pasar todos los jobs requeridos antes de fusionar.
 | C9 | Desacoplar intención localnet de fill/decisión PAPER | HECHO EN REPO — #418 merge `92738102`; #419 merge `6f746c48`; migración 072 y ledger `--fresh` por intención; CI #419 7/7 verde. Pendiente aplicar migración y aceptación localnet en VPS tras Fase A; worker desactivado por defecto; Token-2022 bloqueado. |
 | C10 | Validador venue-neutral de evidencia ejecutable (`collector/execution_readiness.py`) | HECHO EN REPO — #420 merge `a142a42f`; unit tests. Valida evidencia aportada, no construye ni simula transacciones; todavía no está conectado a productores. |
 | C11 | Eliminar costes de red inventados en Pump curve/PumpSwap | HECHO EN REPO — #422 merge `b4f09450`, CI 7/7 verde. Comisión base de red queda desconocida hasta evidencia de transacción; PnL all-in se retiene si faltan costes. No acredita ejecución. |
-| C12 | Conectar productores Pump curve, PumpSwap y Jupiter al validador | EN PROGRESO — Jupiter: #440 captura CPI dual-RPC y #441 añade decodificación semántica estricta solo para Pump/PumpSwap, con IDL oficial fijado y validación de roles/ATAs. AMM no soportados fallan cerrados. Aún faltan otros IDL AMM, SELL stateful post-BUY, same-bank deltas, fees completas y producer→validator. Pump/PumpSwap directos siguen sin producer Mainnet completo. |
+| C12 | Conectar productores Pump curve, PumpSwap y Jupiter al validador | EN PROGRESO — Jupiter: #440 captura CPI dual-RPC y #441 añade decodificación semántica estricta solo para Pump/PumpSwap. El validador ahora exige provenance explícita de una sesión stateful BUY→SELL compartida; todavía no existe productor Mainnet que la genere ni una simulación Mainnet-fork verificable. Faltan otros IDL AMM, same-bank deltas y fees completas. Pump/PumpSwap directos siguen sin producer Mainnet completo. |
 | C13 | Extender aceptación localnet PAPER a Pump bonding curve | HECHO EN REPO — PR #425 merge `6b29c68`, CI 7/7. Migración 073, contrato API Pump/PumpSwap discriminado, productor Rust, worker/runner tipados y manifiesto dual-RPC para PDA/owners/slots y cuentas global/fee/vault. SPL clásico únicamente. Pendiente aplicar 072/073 y aceptación localnet en VPS tras Fase A; worker desactivado por defecto. Localnet no es Mainnet readiness. |
 | C14 | Medir capacidad de Yellowstone/provider A | PR #447 fusionada: stream Yellowstone opcional para A, manteniendo B independiente por WSS/HTTP y quorum 2-de-2. PR #448 añade contadores acotados de tx/min, bytes protobuf, payloads completos/incompletos, persistencia/prefiltro/cola y proyección GiB/día. CI del último run observado `48929703919` en verde; PR #448 sigue abierta en draft. Falta decidir merge y medir en VPS; proyección no equivale a consumo facturado. |
 | C15 | Evaluar hidratación por bloques en proveedor B | PR #449 fusionada en `main @ 0e763502`: probe read-only. Muestra: 3/3 bloques, 3/3 firmas candidatas y metadatos completos; respuesta media ~1.64 MB y latencia ~110 ms. SQL de 15 min: 986 slots, 33,733 firmas candidatas, media 34.21 firmas/slot (mediana 31, p90 52, máximo 143). Potencial de reducir llamadas, no ahorro medido. PR #450 implementa opt-in `getBlock` con caché acotada, single-flight, validación estricta y fallback a `getTransaction`; sigue draft, flag false por defecto, CI pendiente. |
@@ -448,11 +448,23 @@ simulado sobre el estado post-BUY, fees completas, Token-2022 epoch/config,
 y conexión de productores a `assess_execution_readiness()`.
 
 **C12 sigue abierto.** Faltan decodificadores versionados para los AMM restantes,
-fees completos (network/priority/ATA/rent/Jito), prueba same-bank de pre/post
-balances, simulación SELL sobre estado post-BUY, digest continuo BUY→SELL y
-reconciliación final. Los snapshots actuales no prueban un round-trip stateful
-y ningún productor llama todavía a `assess_execution_readiness()`. No se
-permite `execution_ready` por evidencia parcial.
+fees completos (network/priority/ATA/rent/Jito), una implementación de simulación
+stateful Mainnet-fork verificable, reconciliación final y conexión de productores
+a `assess_execution_readiness()`. Los snapshots de `simulateTransaction`
+independientes no prueban un round-trip stateful.
+
+**C12.9 — endurecimiento del contrato de evidencia (PR en preparación).** El
+validador exige una sesión de fork compartida por BUY y SELL, un digest común
+del contexto inmutable, modo `sequential_fork`, transición BUY=0/SELL=1 y
+conteo exacto de dos transiciones, además de la continuidad de balances y
+digests. Esta metadata es una condición necesaria del contrato del productor,
+no una prueba criptográfica ni una simulación: el productor deberá derivarla
+de una traza inmutable que demuestre que SELL se ejecutó sobre el estado mutado
+por BUY. El contrato sigue sin productor conectado y no cambia el estado
+operativo: `execution_ready=false` hasta disponer de esa evidencia y validar
+costes completos en Mainnet. El fixture localnet existente demuestra BUY→SELL
+secuencial solo en su ledger local con pagador efímero; no puede promoverse a
+evidencia Mainnet.
 
 
 
@@ -665,7 +677,7 @@ Estado verificado en GitHub; no acredita despliegue en VPS:
 - **PR #484** integrada: aclara que un manifiesto de rent no acredita cobertura criptográfica/completa del historial; `rent_history_complete=false` permanece hasta evidencia verificable.
 - **PR #485** integrada en `main`, merge commit `84220b6f135f724c2cd25749e3f2c9baa2a4df97`. El P0 acceptance runner consume `paper_localnet_candidate_intents` y la observación de estrategia vigente, ejecuta un único intent con `PAPER_LOCALNET_WORKER_ONCE=true`, y usa una cuenta research única, separada de la cuenta PAPER de producción. El worker persistente sigue desactivado por defecto. El script valida BUY durable, recuperación, SELL, restauración del outcome e idempotencia; la ejecución real de esta aceptación en VPS sigue pendiente.
 - CI del head de #485: run `49102184924`, 7/7 jobs correctos. El workflow push del merge commit (`49104317471`) terminó `cancelled`: 3 jobs correctos y 4 cancelados. Por tanto, el PR pasó 7/7 antes del merge, pero el workflow del merge SHA no acredita 7/7; no presentarlo como CI-green. La batería Devnet run `49104317431` terminó correctamente, pero su job de operación real quedó `skipped` tras el preflight read-only; no hubo swap Devnet.
-- **C12 sigue abierto y bloqueante:** no existe todavía un productor Mainnet end-to-end conectado a `assess_execution_readiness()` que pruebe BUY→SELL stateful, deltas same-bank y schedule completo de costes por venue. Las PR #483/#484 endurecen evidencia y contabilidad, pero no cambian `execution_ready=false` cuando falta cualquiera de esos datos.
+- **C12 sigue abierto y bloqueante:** no existe todavía un productor Mainnet end-to-end conectado a `assess_execution_readiness()` que pruebe BUY→SELL stateful, deltas same-bank y schedule completo de costes por venue. Esta rama añade el contrato de provenance de sesión stateful compartida (BUY=0, SELL=1, contexto inmutable común); no lo presenta como prueba por sí solo ni conecta un productor. Las PR #483/#484 endurecen evidencia y contabilidad, pero no habilitan `execution_ready` cuando falta cualquiera de esos datos.
 - Auditoría de código tras #485: `collector/pump_instruction_builder.py::build_unsigned_swap_transaction()` compila una única instrucción de swap en una transacción legacy; `collector/live_order_preflight.py::simulate_dual_rpc()` simula cada transacción de forma independiente y no persiste el estado simulado. Por ello, dos llamadas BUY/SELL no prueban continuidad post-BUY. No fabricar `pre_state_sha256`/`post_state_sha256` ni adaptar snapshots independientes como si fueran una simulación secuencial.
 - Diseño técnico pendiente para C12: productor por venue que obtenga un snapshot completo y coherente de cuentas desde el mismo contexto de slot, cree un entorno de simulación stateful reproducible, ejecute BUY y luego SELL sobre el estado mutado, extraiga balances y fees por transacción, y ate cada resultado a bytes/hash, ruta, slot, genesis y par RPC. Si la infraestructura no puede demostrar la continuidad del estado y la cobertura de costes, el venue seguirá bloqueado.
 - **Siguiente secuencia de ingeniería:** (1) auditar el contrato y los productores actuales de quotes Pump curve/PumpSwap/Jupiter frente al esquema de `assess_execution_readiness()`; (2) implementar un productor venue-specific solo cuando pueda obtener transacción exacta y simulación stateful BUY→SELL, dual-RPC same-bank y fees completas; (3) añadir tests de integración productor→validador y casos negativos; (4) conectar PAPER solo después de pasar esos tests. Si un venue no permite reproducir el estado post-BUY, dejarlo `research_only` y no promoverlo a `execution_ready`.
