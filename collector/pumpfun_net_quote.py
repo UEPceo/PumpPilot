@@ -172,14 +172,14 @@ class RoundTripAmounts:
 class NetRoundTrip:
     received_tokens_raw: int
     sellable_tokens_raw: int
-    /// Economic entry cost excludes refundable rent-exempt deposits.
+    # Economic entry cost excludes refundable rent-exempt deposits.
     total_entry_cost_lamports: int
-    /// Cash required includes economic entry cost plus rent locked on both legs.
+    # Cash required includes economic entry cost plus rent locked on both legs.
     total_cash_requirement_lamports: int
     total_rent_locked_lamports: int
     net_exit_proceeds_lamports: int
     net_pnl_lamports: int
-    /// Return is measured against total cash requirement, including locked rent.
+    # Return is measured against total cash requirement, including locked rent.
     net_return_bps: int
 
 
