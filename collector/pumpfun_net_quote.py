@@ -172,9 +172,14 @@ class RoundTripAmounts:
 class NetRoundTrip:
     received_tokens_raw: int
     sellable_tokens_raw: int
+    /// Economic entry cost excludes refundable rent-exempt deposits.
     total_entry_cost_lamports: int
+    /// Cash required includes economic entry cost plus rent locked on both legs.
+    total_cash_requirement_lamports: int
+    total_rent_locked_lamports: int
     net_exit_proceeds_lamports: int
     net_pnl_lamports: int
+    /// Return is measured against total cash requirement, including locked rent.
     net_return_bps: int
 
 
@@ -236,15 +241,17 @@ def calculate_net_round_trip(
         amounts.buy_protocol_fee_lamports, amounts.buy_creator_fee_lamports,
         amounts.buy_lp_fee_lamports, amounts.buy_block0_fee_lamports,
         amounts.buy_network_fee_lamports, amounts.buy_priority_fee_lamports,
-        amounts.buy_rent_lamports, amounts.buy_jito_tip_lamports,
+        amounts.buy_jito_tip_lamports,
     ))
     sell_fees = sum((
         amounts.sell_protocol_fee_lamports, amounts.sell_creator_fee_lamports,
         amounts.sell_lp_fee_lamports, amounts.sell_block0_fee_lamports,
         amounts.sell_network_fee_lamports, amounts.sell_priority_fee_lamports,
-        amounts.sell_rent_lamports, amounts.sell_jito_tip_lamports,
+        amounts.sell_jito_tip_lamports,
     ))
     entry = amounts.buy_input_lamports + buy_fees
+    rent_locked = amounts.buy_rent_lamports + amounts.sell_rent_lamports
+    cash_requirement = entry + rent_locked
     if amounts.gross_sell_output_lamports <= sell_fees:
         raise NetQuoteError("sell_costs_exceed_gross_proceeds")
     exit_net = amounts.gross_sell_output_lamports - sell_fees
@@ -253,7 +260,9 @@ def calculate_net_round_trip(
         received_tokens_raw=received,
         sellable_tokens_raw=amounts.sell_token_input_raw - amounts.sell_transfer_fee_tokens_raw,
         total_entry_cost_lamports=entry,
+        total_cash_requirement_lamports=cash_requirement,
+        total_rent_locked_lamports=rent_locked,
         net_exit_proceeds_lamports=exit_net,
         net_pnl_lamports=pnl,
-        net_return_bps=(pnl * 10_000) // entry,
+        net_return_bps=(pnl * 10_000) // cash_requirement,
     )
