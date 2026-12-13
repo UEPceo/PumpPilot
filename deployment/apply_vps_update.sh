@@ -186,6 +186,13 @@ if ! fallocate -l "$((minimum_kb * 1024))" "$BACKUP_RESERVE_FILE"; then
   echo "ERROR: could not reserve 5 GiB of backup filesystem headroom." >&2
   exit 1
 fi
+# Require another 5 GiB of genuinely free space in addition to the allocated
+# reserve before starting pg_dump; this avoids beginning a backup that cannot
+# finish while preserving the operator's minimum filesystem headroom.
+if ! check_disk_headroom; then
+  echo "ERROR: at least 5 GiB must remain free in addition to the backup reserve." >&2
+  exit 1
+fi
 
 # Take and verify a host-side backup before any schema change. Keep it outside
 # the checkout so it cannot dirty git status or be accidentally committed.
