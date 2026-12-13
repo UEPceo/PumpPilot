@@ -165,10 +165,15 @@ pub struct ValidatedRoundTrip {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaperRoundTripAmounts {
     pub buy_input_sol: f64,
+    /// Realized network, priority and Jito costs; excludes refundable rent.
     pub buy_fees_sol: f64,
+    pub buy_rent_locked_sol: f64,
     pub bought_token_quantity: f64,
     pub sell_proceeds_sol: f64,
+    /// Realized network, priority and Jito costs; excludes refundable rent.
     pub sell_fees_sol: f64,
+    pub sell_rent_locked_sol: f64,
+    pub total_rent_locked_sol: f64,
     pub sold_token_quantity: f64,
     pub net_pnl_sol: f64,
 }
@@ -182,7 +187,6 @@ impl ValidatedRoundTrip {
         // costs charged outside those token-account deltas to avoid double counting.
         fn external_lamport_costs(report: &ExecutionEvidenceReport) -> Result<u64, EvidenceError> {
             report.network_fees_lamports.checked_add(report.priority_fees_lamports)
-                .and_then(|v| v.checked_add(report.rent_lamports))
                 .and_then(|v| v.checked_add(report.jito_tip_lamports))
                 .ok_or(EvidenceError::FeeOverflow)
         }
@@ -196,21 +200,30 @@ impl ValidatedRoundTrip {
         let token_scale = 10_f64.powi(buy.token_decimals as i32);
         let buy_input_sol = buy.input_amount_raw as f64 / 1_000_000_000.0;
         let buy_fees_sol = external_lamport_costs(buy)? as f64 / 1_000_000_000.0;
+        let buy_rent_locked_sol = buy.rent_lamports as f64 / 1_000_000_000.0;
         let bought_token_quantity = buy.output_amount_raw as f64 / token_scale;
         let sell_proceeds_sol = sell.output_amount_raw as f64 / 1_000_000_000.0;
         let sell_fees_sol = external_lamport_costs(sell)? as f64 / 1_000_000_000.0;
+        let sell_rent_locked_sol = sell.rent_lamports as f64 / 1_000_000_000.0;
+        let total_rent_locked_sol = buy_rent_locked_sol + sell_rent_locked_sol;
         let sold_token_quantity = sell.input_amount_raw as f64 / token_scale;
+        // Rent-exempt deposits remain wallet capital while the accounts exist.
+        // They are reported separately and are not realized PnL costs until a
+        // proven account close shows that some rent was not refunded.
         let net_pnl_sol = sell_proceeds_sol - sell_fees_sol - buy_input_sol - buy_fees_sol;
-        let values = [buy_input_sol, buy_fees_sol, bought_token_quantity,
-                      sell_proceeds_sol, sell_fees_sol, sold_token_quantity, net_pnl_sol];
+        let values = [buy_input_sol, buy_fees_sol, buy_rent_locked_sol,
+                      bought_token_quantity, sell_proceeds_sol, sell_fees_sol,
+                      sell_rent_locked_sol, total_rent_locked_sol,
+                      sold_token_quantity, net_pnl_sol];
         if values.iter().any(|value| !value.is_finite())
             || buy_input_sol <= 0.0 || bought_token_quantity <= 0.0
             || sell_proceeds_sol <= 0.0 || sold_token_quantity <= 0.0 {
             return Err(EvidenceError::ZeroAmount);
         }
         Ok(PaperRoundTripAmounts {
-            buy_input_sol, buy_fees_sol, bought_token_quantity,
-            sell_proceeds_sol, sell_fees_sol, sold_token_quantity, net_pnl_sol,
+            buy_input_sol, buy_fees_sol, buy_rent_locked_sol, bought_token_quantity,
+            sell_proceeds_sol, sell_fees_sol, sell_rent_locked_sol, total_rent_locked_sol,
+            sold_token_quantity, net_pnl_sol,
         })
     }
 
@@ -441,6 +454,24 @@ mod tests {
         assert!((amounts.sell_proceeds_sol - 0.0049).abs() < 1e-12);
         assert!((amounts.sell_fees_sol - 0.000006).abs() < 1e-12);
         assert!((amounts.sold_token_quantity - 0.123456).abs() < 1e-12);
+        assert!((amounts.net_pnl_sol + 0.000112).abs() < 1e-12);
+    }
+
+    #[test]
+    fn refundable_rent_is_reported_as_locked_capital_not_realized_loss() {
+        let mut buy_report = report(ExecutionLeg::Buy);
+        let sell_report = report(ExecutionLeg::Sell);
+        buy_report.rent_lamports = 2_039_280;
+        let round_trip = ValidatedRoundTrip::validate(
+            buy_report.validate().unwrap(),
+            sell_report.validate().unwrap(),
+        ).unwrap();
+        let amounts = round_trip.paper_amounts().unwrap();
+        assert!((amounts.buy_fees_sol - 0.000006).abs() < 1e-12);
+        assert!((amounts.buy_rent_locked_sol - 0.00203928).abs() < 1e-12);
+        assert_eq!(amounts.sell_rent_locked_sol, 0.0);
+        assert!((amounts.total_rent_locked_sol - 0.00203928).abs() < 1e-12);
+        // Net PnL excludes the still-recoverable rent deposit.
         assert!((amounts.net_pnl_sol + 0.000112).abs() < 1e-12);
     }
 

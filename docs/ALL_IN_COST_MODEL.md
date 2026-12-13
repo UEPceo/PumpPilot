@@ -12,7 +12,7 @@ Base fee is `meta.fee - priority_fee`. Total network cost remains `meta.fee`; do
 
 `meta.fee + observed_jito_tip + rent_deposit - actual_rent_refund`
 
-Rent still locked is reported separately. It is cash unavailable but remains an on-chain asset; report cash requirement and realized rent loss separately. Gross trade PnL passed to `apply_all_in_attempt_costs` must come from swap-side quote/token deltas and exclude fees, tips and rent cash movements. Do not feed wallet lamport deltas as gross PnL or costs will be double-counted.
+Rent still locked is reported separately. It is cash unavailable but remains an on-chain asset; report cash requirement and realized rent loss separately. The validated PAPER round-trip PnL excludes refundable rent deposits and records BUY/SELL rent locked separately; only a proven account-close shortfall can become realized rent loss. Gross trade PnL passed to `apply_all_in_attempt_costs` must come from swap-side quote/token deltas and exclude fees, tips and rent cash movements. Do not feed wallet lamport deltas as gross PnL or costs will be double-counted.
 
 A confirmed-not-landed attempt is zero-cost only with dual-provider proof and explicit zero-cost fields. A finalized landed failure pays its exact `meta.fee`, but has zero Jito tip and rent state changes because Solana rolls back all transaction state atomically; the accounting validator rejects any failed-attempt tip or rent amount. Unknown outcomes, missing fees, ambiguous signature status or missing provenance fail closed. Duplicate attempt IDs are rejected.
 
