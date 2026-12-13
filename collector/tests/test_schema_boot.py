@@ -114,6 +114,7 @@ class DeploymentEntrypointTests(unittest.TestCase):
         self.assertIn("072_paper_localnet_candidate_intents.sql", script)
         self.assertIn("073_paper_localnet_pump_curve_intents.sql", script)
         self.assertIn("--profile localnet", script)
+        self.assertIn('--profile localnet config --format json | python3 -c', script)
         self.assertIn("PAPER_LOCALNET_WORKER_ENABLED", script)
         self.assertIn("autovacuum_vacuum_scale_factor", script)
         self.assertIn("idx_market_snapshots_ohlcv_lookup", script)
