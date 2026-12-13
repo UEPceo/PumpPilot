@@ -57,6 +57,16 @@ class PumpNetQuoteTests(unittest.TestCase):
         self.assertEqual(result.net_pnl_lamports, 16_670_000)
         self.assertEqual(result.net_return_bps, 1642)
 
+    def test_priority_rent_and_jito_costs_must_be_explicit_not_defaulted_to_zero(self):
+        for field in (
+            "buy_priority_fee_lamports", "sell_priority_fee_lamports",
+            "buy_rent_lamports", "sell_rent_lamports",
+            "buy_jito_tip_lamports", "sell_jito_tip_lamports",
+        ):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(NetQuoteError, field + "_missing"):
+                    calculate_net_round_trip(fee_evidence(), amounts(**{field: None}))
+
     def test_unknown_or_incomplete_fee_schedule_fails_closed(self):
         for evidence in (
             FeeScheduleEvidence(None, 50, 0, 0, TokenProgram.LEGACY, True, None, 100, 100),
