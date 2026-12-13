@@ -27,13 +27,11 @@ class LocalValidatorError(ValueError):
 
 def _normalize_route_state_accounts(
     route_state_accounts: list[str] | None, *, token_account: str, quote_account: str,
-    transaction_account_keys: list[str],
 ) -> list[str]:
     if route_state_accounts is None:
         return []
     if not isinstance(route_state_accounts, list) or len(route_state_accounts) > 96:
         raise LocalValidatorError("local_validator_route_state_accounts_invalid")
-    transaction_keys = set(transaction_account_keys)
     normalized: list[str] = []
     for value in route_state_accounts:
         try:
@@ -42,8 +40,6 @@ def _normalize_route_state_accounts(
             raise LocalValidatorError("local_validator_route_state_account_pubkey_invalid") from None
         if address != value or address in {token_account, quote_account} or address in normalized:
             raise LocalValidatorError("local_validator_route_state_account_duplicate_or_reserved")
-        if address not in transaction_keys:
-            raise LocalValidatorError("local_validator_route_state_account_not_in_transaction")
         normalized.append(address)
     return sorted(normalized)
 
@@ -317,7 +313,6 @@ class LocalValidatorSimulationBackend:
             raise LocalValidatorError("token_accounts_not_in_transaction")
         normalized_route_accounts = _normalize_route_state_accounts(
             route_state_accounts, token_account=token_account, quote_account=quote_account,
-            transaction_account_keys=account_keys,
         )
         allowed = set(expected_program_ids) | {COMPUTE_BUDGET_PROGRAM}
         if set(invoked) - allowed or not set(expected_program_ids).issubset(set(invoked)):
