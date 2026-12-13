@@ -329,7 +329,6 @@ def _check_leg(
     return total, costs["token_transfer_fee_raw"]
 
 
-
 def _check_stateful_fork_lineage(
     simulation: dict[str, Any], *, direction: str,
     expected_provider_ids: set[str], expected_sequence: int,
@@ -347,8 +346,12 @@ def _check_stateful_fork_lineage(
         raise ExecutionEvidenceError(f"{direction}_stateful_fork_session_invalid")
     if not isinstance(base_state, str) or not _SHA256.fullmatch(base_state):
         raise ExecutionEvidenceError(f"{direction}_stateful_fork_base_state_invalid")
-    base_slot = _integer(fork.get("base_slot"), f"{direction}_stateful_fork_base_slot")
-    simulation_slot = _integer(simulation.get("simulation_slot"), f"{direction}_simulation_slot")
+    base_slot = _integer(
+        fork.get("base_slot"), f"{direction}_stateful_fork_base_slot",
+    )
+    simulation_slot = _integer(
+        simulation.get("simulation_slot"), f"{direction}_simulation_slot",
+    )
     if base_slot <= 0 or simulation_slot < base_slot:
         raise ExecutionEvidenceError(f"{direction}_stateful_fork_slot_order_invalid")
     sequence = _integer(fork.get("sequence"), f"{direction}_stateful_fork_sequence")
@@ -369,9 +372,11 @@ def _check_stateful_fork_lineage(
         raise ExecutionEvidenceError(f"{direction}_stateful_fork_source_slots_missing")
     source_a = _integer(source_slots[0], f"{direction}_stateful_fork_source_slot_a")
     source_b = _integer(source_slots[1], f"{direction}_stateful_fork_source_slot_b")
-    if min(source_a, source_b) <= 0 or abs(source_a - source_b) > 2 or base_slot not in source_slots:
+    if (min(source_a, source_b) <= 0 or abs(source_a - source_b) > 2
+            or base_slot not in source_slots):
         raise ExecutionEvidenceError(f"{direction}_stateful_fork_source_slots_invalid")
     return session, base_slot, base_state
+
 
 def assess_execution_readiness(
     evidence: Any, *, now: datetime | None = None, max_age_ms: int = 3_000,
