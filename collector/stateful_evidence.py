@@ -1,0 +1,137 @@
+"""Canonical, recomputable stateful execution evidence validation."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import re
+from typing import Any
+
+from .execution_readiness import ExecutionEvidenceError, MAINNET_GENESIS_HASH
+
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def canonical_json_sha256(value: Any) -> str:
+    try:
+        encoded = json.dumps(
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError):
+        raise ExecutionEvidenceError("stateful_manifest_not_canonical_json") from None
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _digest(value: Any, reason: str) -> str:
+    if not isinstance(value, str) or not _SHA256.fullmatch(value):
+        raise ExecutionEvidenceError(reason)
+    return value
+
+
+def validate_recomputable_stateful_evidence(evidence: dict[str, Any]) -> None:
+    """Reject opaque hashes: recompute manifest and ordered BUY→SELL trace digests."""
+    manifest = evidence.get("stateful_context_manifest")
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
+        raise ExecutionEvidenceError("stateful_context_manifest_missing_or_unsupported")
+    context_digest = canonical_json_sha256(manifest)
+    if _digest(evidence.get("stateful_context_sha256"), "stateful_context_digest_invalid") != context_digest:
+        raise ExecutionEvidenceError("stateful_context_digest_not_recomputable")
+
+    if (manifest.get("cluster") != "mainnet-beta"
+            or manifest.get("genesis_hash") != MAINNET_GENESIS_HASH):
+        raise ExecutionEvidenceError("stateful_manifest_mainnet_identity_mismatch")
+    for field in ("stateful_session_id", "payer", "wallet_owner", "mint",
+                  "quote_mint", "venue", "route_fingerprint_sha256"):
+        if not isinstance(manifest.get(field), str) or not manifest[field].strip():
+            raise ExecutionEvidenceError(f"stateful_manifest_{field}_missing")
+    _digest(manifest.get("route_fingerprint_sha256"), "stateful_manifest_route_digest_invalid")
+
+    accounts = manifest.get("route_state_accounts")
+    if (not isinstance(accounts, list) or not accounts
+            or any(not isinstance(a, str) or not a for a in accounts)
+            or accounts != sorted(set(accounts))):
+        raise ExecutionEvidenceError("stateful_manifest_route_accounts_invalid")
+    account_digest = canonical_json_sha256(accounts)
+    if manifest.get("route_state_accounts_sha256") != account_digest:
+        raise ExecutionEvidenceError("stateful_manifest_route_accounts_digest_mismatch")
+
+    attestations = manifest.get("source_rpc_attestations")
+    if not isinstance(attestations, list) or len(attestations) != 2:
+        raise ExecutionEvidenceError("stateful_manifest_source_rpc_quorum_missing")
+    provider_ids = []
+    slots = []
+    for item in attestations:
+        if not isinstance(item, dict):
+            raise ExecutionEvidenceError("stateful_manifest_source_rpc_invalid")
+        provider = item.get("provider_id")
+        if not isinstance(provider, str) or not provider.strip():
+            raise ExecutionEvidenceError("stateful_manifest_source_provider_missing")
+        provider_ids.append(provider)
+        if item.get("transport") != "https" or item.get("genesis_hash") != MAINNET_GENESIS_HASH:
+            raise ExecutionEvidenceError("stateful_manifest_source_rpc_identity_mismatch")
+        if item.get("account_set_sha256") != account_digest:
+            raise ExecutionEvidenceError("stateful_manifest_source_account_set_mismatch")
+        slot = item.get("observed_slot")
+        if isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0:
+            raise ExecutionEvidenceError("stateful_manifest_source_slot_invalid")
+        slots.append(slot)
+        observed_at = item.get("observed_at")
+        if not isinstance(observed_at, str) or not observed_at:
+            raise ExecutionEvidenceError("stateful_manifest_source_observation_time_missing")
+    if len(set(provider_ids)) != 2:
+        raise ExecutionEvidenceError("stateful_manifest_source_providers_not_independent")
+    if abs(slots[0] - slots[1]) > 2:
+        raise ExecutionEvidenceError("stateful_manifest_source_slots_disagree")
+
+    trace = evidence.get("stateful_trace")
+    if not isinstance(trace, list) or len(trace) != 2:
+        raise ExecutionEvidenceError("stateful_trace_must_have_two_transitions")
+    expected = ("buy", "sell")
+    for index, (transition, direction) in enumerate(zip(trace, expected)):
+        if not isinstance(transition, dict):
+            raise ExecutionEvidenceError("stateful_trace_transition_invalid")
+        if transition.get("direction") != direction or transition.get("transition_index") != index:
+            raise ExecutionEvidenceError("stateful_trace_transition_order_invalid")
+        if transition.get("stateful_session_id") != manifest["stateful_session_id"]:
+            raise ExecutionEvidenceError("stateful_trace_session_mismatch")
+        if transition.get("context_sha256") != context_digest:
+            raise ExecutionEvidenceError("stateful_trace_context_mismatch")
+        if transition.get("route_fingerprint_sha256") != manifest["route_fingerprint_sha256"]:
+            raise ExecutionEvidenceError("stateful_trace_route_mismatch")
+        tx_b64 = transition.get("transaction_bytes_base64")
+        if not isinstance(tx_b64, str) or not tx_b64:
+            raise ExecutionEvidenceError("stateful_trace_transaction_bytes_missing")
+        try:
+            tx_bytes = base64.b64decode(tx_b64, validate=True)
+        except (ValueError, TypeError):
+            raise ExecutionEvidenceError("stateful_trace_transaction_bytes_invalid") from None
+        if not tx_bytes:
+            raise ExecutionEvidenceError("stateful_trace_transaction_bytes_empty")
+        tx_digest = hashlib.sha256(tx_bytes).hexdigest()
+        if _digest(transition.get("transaction_sha256"), "stateful_trace_transaction_digest_invalid") != tx_digest:
+            raise ExecutionEvidenceError("stateful_trace_transaction_digest_mismatch")
+        leg = evidence.get(direction)
+        if not isinstance(leg, dict) or leg.get("transaction_sha256") != tx_digest:
+            raise ExecutionEvidenceError(f"{direction}_transaction_bytes_not_bound_to_leg")
+        sim = leg.get("simulation")
+        if not isinstance(sim, dict):
+            raise ExecutionEvidenceError(f"{direction}_simulation_missing")
+        for field in ("pre_state_sha256", "post_state_sha256"):
+            _digest(transition.get(field), f"stateful_trace_{direction}_{field}_invalid")
+            if transition[field] != sim.get(field):
+                raise ExecutionEvidenceError(f"stateful_trace_{direction}_{field}_mismatch")
+        if transition.get("simulation_slot") != sim.get("simulation_slot"):
+            raise ExecutionEvidenceError(f"stateful_trace_{direction}_slot_mismatch")
+        if transition.get("route_state_accounts_sha256") != account_digest:
+            raise ExecutionEvidenceError(f"stateful_trace_{direction}_account_set_mismatch")
+
+    trace_digest = canonical_json_sha256(trace)
+    if _digest(evidence.get("stateful_trace_sha256"), "stateful_trace_digest_invalid") != trace_digest:
+        raise ExecutionEvidenceError("stateful_trace_digest_not_recomputable")
+    for direction in expected:
+        sim = evidence[direction]["simulation"]
+        if (sim.get("stateful_context_sha256") != context_digest
+                or sim.get("stateful_trace_sha256") != trace_digest
+                or sim.get("stateful_session_id") != manifest["stateful_session_id"]):
+            raise ExecutionEvidenceError(f"{direction}_simulation_stateful_manifest_binding_mismatch")
