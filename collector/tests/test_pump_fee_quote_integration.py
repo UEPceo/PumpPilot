@@ -76,6 +76,7 @@ class PumpFeeQuoteIntegrationTests(unittest.IsolatedAsyncioTestCase):
         batch.assert_awaited_once()
         self.assertEqual(batch.await_args.kwargs["addresses"], ["global", "fee-config", "mint"])
         self.assertEqual(batch.await_args.kwargs["min_context_slot"], self.curve.slot)
+        self.assertEqual(batch.await_args.kwargs["max_slot_gap"], 32)
         self.assertTrue(schedule.token_transfer_fee_complete)
         self.assertEqual(rates.protocol_fee_bps, 50)
         self.assertEqual(provenance["source_slots"]["conservative"], 101)
@@ -160,9 +161,31 @@ class PumpFeeQuoteIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 fee_config_evidence=self.config_ev, mint_owner="unknown",
             )
 
+    def test_fee_evidence_accepts_provider_slot_spread_within_32_slot_quorum(self):
+        def paired(value, kind):
+            return DualRpcFeeEvidence(
+                kind, "address-" + kind, 100, 116, 100,
+                "d" * 64, value,
+            )
+        global_ev = paired(self.global_ev.decoded, "pump_global")
+        config_ev = paired(self.config_ev.decoded, "pump_fee_config")
+        mint_ev = paired(self.mint_ev.decoded, "spl_token_mint")
+        curve = SimpleNamespace(
+            mint="mint", token_total_supply=1_000_000,
+            virtual_quote_reserves=1_000, virtual_token_reserves=1_000, slot=116,
+        )
+        schedule, _, _ = build_bonding_curve_fee_schedule_for_state(
+            curve_state=curve, global_evidence=global_ev,
+            fee_config_evidence=config_ev, mint_owner=SPL_TOKEN,
+            token_2022_evidence=mint_ev,
+        )
+        self.assertEqual(schedule.source_slot, 100)
+        self.assertEqual(schedule.observed_slot, 116)
+        self.assertEqual(schedule.max_slot_age, 32)
+
     def test_stale_fee_accounts_fail_closed(self):
         old = ev("pump_fee_config", PUMP_FEES_PROGRAM_ID,
-                 self.config_ev.decoded, slot=90)
+                 self.config_ev.decoded, slot=60)
         with self.assertRaisesRegex(PumpFeeIntegrationError, "stale"):
             build_bonding_curve_fee_schedule_for_state(
                 curve_state=self.curve, global_evidence=self.global_ev,

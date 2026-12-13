@@ -27,6 +27,7 @@ from .rpc_rate_limit import wait_for_provider_slot, record_provider_rate_limit
 
 LOG = logging.getLogger("pumppilot.pumpfun_curve_quotes")
 PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+PUMP_PROVIDER_MAX_SLOT_GAP = 32
 BONDING_CURVE_DISCRIMINATOR = bytes.fromhex("17b7f83760d8ac60")
 SOL_MINT = "So11111111111111111111111111111111111111112"
 LAMPORTS_PER_SOL = 1_000_000_000
@@ -363,7 +364,7 @@ async def fetch_quorum_curve(session: aiohttp.ClientSession, mint: str) -> Curve
         and a.created_at_slot == b.created_at_slot
         and a.tax_exempt_creator == b.tax_exempt_creator
     )
-    if abs(a.slot - b.slot) > 2 or not same_state:
+    if abs(a.slot - b.slot) > PUMP_PROVIDER_MAX_SLOT_GAP or not same_state:
         raise RuntimeError("pump_curve_provider_quorum_conflict")
     # Keep the older of the two context slots as the conservative observation slot.
     return a if a.slot <= b.slot else b

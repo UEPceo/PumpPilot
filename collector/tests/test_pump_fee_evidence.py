@@ -139,6 +139,30 @@ class PumpFeeEvidenceTests(unittest.IsolatedAsyncioTestCase):
                     rpc_b="https://b.example", max_slot_gap=2,
                 )
 
+    async def test_account_batch_accepts_identical_state_within_32_slot_window(self):
+        class Response:
+            status = 200
+            headers = {}
+            def __init__(self, slot): self.slot = slot
+            async def json(self, content_type=None):
+                return {"result": {"context": {"slot": self.slot}, "value": [
+                    {"owner": "owner", "data": [base64.b64encode(b"same").decode(), "base64"]}
+                ]}}
+        class Context:
+            def __init__(self, response): self.response = response
+            async def __aenter__(self): return self.response
+            async def __aexit__(self, *args): return False
+        class Session:
+            def post(self, url, **kwargs):
+                return Context(Response(100 if url.endswith("a.example") else 116))
+        with patch("collector.pump_fee_evidence.wait_for_rpc_url", new=AsyncMock()):
+            result = await fetch_dual_rpc_account_batch(
+                Session(), addresses=["mint"], rpc_a="https://a.example",
+                rpc_b="https://b.example", max_slot_gap=32,
+            )
+        self.assertEqual(result["mint"][0].slot, 100)
+        self.assertEqual(result["mint"][1].slot, 116)
+
     async def test_account_batch_rejects_context_behind_minimum(self):
         class Response:
             status = 200

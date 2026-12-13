@@ -51,6 +51,7 @@ PUMPSWAP_JITO_TIP_POLICY = "not_routed_in_paper"
 
 WSOL_MINT = "So11111111111111111111111111111111111111112"
 PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+PUMPSWAP_PROVIDER_MAX_SLOT_GAP = 32
 
 
 class PumpSwapQuoteError(ValueError):
@@ -174,7 +175,7 @@ def _protocol_fee_bps_for_quote(global_cfg) -> int:
 async def fetch_pumpswap_snapshot(
     session: aiohttp.ClientSession, *, mint: str,
     rpc_a: str, rpc_b: str, bearer_a: str = "", bearer_b: str = "",
-    pool_index: int = 0, max_slot_age: int = 4,
+    pool_index: int = 0, max_slot_age: int = PUMPSWAP_PROVIDER_MAX_SLOT_GAP,
 ) -> PumpSwapSnapshot:
     """Read pool, vaults, mint and fee accounts twice; require byte-identical state."""
     _validate_rpc_pair(rpc_a, rpc_b)
