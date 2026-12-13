@@ -172,6 +172,17 @@ class LocalP0FixtureTests(unittest.TestCase):
 
         sell = self._stateful_leg(leg="sell")
         sell["payer"] = buy["payer"]
+        sell["state_account_addresses_sha256"] = "8" * 64
+        with self.assertRaisesRegex(LocalValidatorError, "account_manifest_mismatch"):
+            _stateful_roundtrip_provenance(
+                round_trip_id="localnet-roundtrip-0001", venue="pump",
+                mint=str(Pubkey.new_unique()), quote_mint=str(WSOL_MINT),
+                token_account=str(Pubkey.new_unique()), quote_account=buy["payer"],
+                buy=buy, sell=sell,
+            )
+
+        sell = self._stateful_leg(leg="sell")
+        sell["payer"] = buy["payer"]
         sell["input_amount_raw"] = 99
         with self.assertRaisesRegex(LocalValidatorError, "sell_quantity_mismatch"):
             _stateful_roundtrip_provenance(
