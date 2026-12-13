@@ -2288,6 +2288,26 @@ mod tests {
     }
 
     #[test]
+    fn candidate_strategy_input_prefetch_is_bounded_and_deduplicated() {
+        let mints = (0..7).map(|i| format!("mint-{i}"))
+            .chain(["mint-1".to_string(), "mint-4".to_string()])
+            .collect::<Vec<_>>();
+        let active = AtomicUsize::new(0);
+        let maximum = AtomicUsize::new(0);
+        let results = super::load_candidate_strategy_inputs(&mints, 3, |mint| {
+            let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+            maximum.fetch_max(current, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(10));
+            active.fetch_sub(1, Ordering::SeqCst);
+            Ok(format!("{mint}-evidence"))
+        });
+        assert_eq!(results.len(), 7);
+        assert!(maximum.load(Ordering::SeqCst) > 1);
+        assert!(maximum.load(Ordering::SeqCst) <= 3);
+        assert_eq!(results["mint-1"].as_deref(), Ok("mint-1-evidence"));
+    }
+
+    #[test]
     fn empty_market_mint_list_is_safe() {
         let contexts = load_market_contexts(&[], 0, |_| unreachable!());
         assert!(contexts.is_empty());
