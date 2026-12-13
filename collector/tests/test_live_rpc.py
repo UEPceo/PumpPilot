@@ -559,7 +559,7 @@ class LiveReconciliationTests(unittest.TestCase):
         self.assertEqual(result["rent_still_locked_lamports"], rent)
         self.assertTrue(result["rent_evidence_complete"])
         self.assertEqual(result["jito_tip_paid_lamports"], 0)
-        self.assertTrue(result["all_in_cost_complete"])
+        self.assertTrue(result["attempt_cost_evidence_complete"])
 
     def test_locked_rent_does_not_net_unrelated_account_refund(self):
         associated = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
@@ -639,7 +639,7 @@ class LiveReconciliationTests(unittest.TestCase):
         )
         self.assertIsNone(result["rent_deposit_lamports"])
         self.assertFalse(result["rent_evidence_complete"])
-        self.assertFalse(result["all_in_cost_complete"])
+        self.assertFalse(result["attempt_cost_evidence_complete"])
 
     def test_finalized_attempt_records_actual_token_account_rent_refund(self):
         token_program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
@@ -670,7 +670,7 @@ class LiveReconciliationTests(unittest.TestCase):
         self.assertEqual(result["rent_refund_lamports"], rent)
         self.assertEqual(result["rent_still_locked_lamports"], 0)
         self.assertTrue(result["rent_evidence_complete"])
-        self.assertTrue(result["all_in_cost_complete"])
+        self.assertTrue(result["attempt_cost_evidence_complete"])
 
     def test_rent_evidence_stays_unknown_when_inner_instructions_are_missing(self):
         tx = _tx({
@@ -684,7 +684,7 @@ class LiveReconciliationTests(unittest.TestCase):
         self.assertIsNone(result["rent_deposit_lamports"])
         self.assertIsNone(result["rent_refund_lamports"])
         self.assertFalse(result["rent_evidence_complete"])
-        self.assertFalse(result["all_in_cost_complete"])
+        self.assertFalse(result["attempt_cost_evidence_complete"])
 
     def test_reconciles_buy_using_native_debit_when_wsol_ata_is_closed(self):
         tx = _tx({
