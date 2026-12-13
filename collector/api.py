@@ -3782,8 +3782,12 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     # Keep the newest bounded window; never let a long-lived token history invalidate
     # the entire evidence envelope merely because the collector retains more history.
     ordered_candles = list(reversed(candles))[-300:]
-    candle_latest_ms = (
-        int(ordered_candles[-1]["candle_opened_at"].timestamp() * 1000)
+    # Component provenance must describe when the source data was observed,
+    # not when the newest candle interval opened. The oldest fetch timestamp in
+    # the included window is conservative: it proves every candle is at least
+    # this recent, while the per-row decoder independently checks each fetch.
+    candle_observed_ms = (
+        min(int(row["fetched_at"].timestamp() * 1000) for row in ordered_candles)
         if ordered_candles else None
     )
     candle_gaps = [
@@ -3813,7 +3817,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     components["ohlcv_history"] = {
         "status": "available" if candle_history_complete else "partial",
         "source": "collector_ohlcv_candles",
-        "observed_at_ms": candle_latest_ms,
+        "observed_at_ms": candle_observed_ms,
         "field_path": "ohlcv_history",
         "data": {
             "timeframe_seconds": 60,
