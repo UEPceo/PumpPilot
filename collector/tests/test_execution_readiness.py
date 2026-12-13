@@ -17,6 +17,7 @@ NOW = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
 HASH = "a" * 64
 MINT = "So11111111111111111111111111111111111111112"
 TEST_KEYPAIR = Keypair.from_seed(bytes(range(32)))
+SIMULATOR_KEYPAIR = Keypair.from_seed(bytes(reversed(range(32))))
 OWNER = str(TEST_KEYPAIR.pubkey())
 TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
@@ -226,12 +227,35 @@ def evidence():
     payload["stateful_context_sha256"] = context_digest
     payload["stateful_trace"] = trace
     payload["stateful_trace_sha256"] = trace_digest
+    simulator_attestation = {
+        "schema_version": 1,
+        "simulator_id": "agave-stateful-fork-v1",
+        "execution_environment": "mainnet_fork",
+        "source_genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2",
+        "stateful_session_id": manifest["stateful_session_id"],
+        "context_sha256": context_digest,
+        "trace_sha256": trace_digest,
+        "execution_trace_sha256": trace_digest,
+        "simulator_build_sha256": "c" * 64,
+        "fork_snapshot_sha256": "e" * 64,
+        "observed_at": NOW.isoformat(),
+        "signer_pubkey": str(SIMULATOR_KEYPAIR.pubkey()),
+    }
+    signed_bytes = json.dumps(
+        simulator_attestation, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=True, allow_nan=False,
+    ).encode("utf-8")
+    simulator_attestation["signature_base58"] = str(SIMULATOR_KEYPAIR.sign_message(signed_bytes))
+    payload["stateful_simulator_attestation"] = simulator_attestation
     return payload
 
 
 class ExecutionReadinessTests(unittest.TestCase):
     def assess(self, payload=None):
-        return assess_execution_readiness(payload or evidence(), now=NOW)
+        return assess_execution_readiness(
+            payload or evidence(), now=NOW,
+            trusted_simulator_pubkey=str(SIMULATOR_KEYPAIR.pubkey()),
+        )
 
     def test_complete_dual_simulated_round_trip_is_ready(self):
         result = self.assess()
@@ -466,6 +490,19 @@ class ExecutionReadinessTests(unittest.TestCase):
         payload["stateful_context_manifest"]["source_rpc_attestations"][1]["provider_id"] = "rpc-a.example"
         payload["stateful_context_sha256"] = _canonical_digest(payload["stateful_context_manifest"])
         self.assertIn("stateful_manifest_source_providers_not_independent", self.assess(payload).reasons)
+
+    def test_stateful_simulator_requires_trusted_ed25519_attestation(self):
+        payload = evidence()
+        payload["stateful_simulator_attestation"]["signature_base58"] = str(TEST_KEYPAIR.sign_message(b"forged"))
+        self.assertIn("stateful_simulator_attestation_signature_invalid", self.assess(payload).reasons)
+
+        payload = evidence()
+        payload["stateful_simulator_attestation"]["signer_pubkey"] = str(TEST_KEYPAIR.pubkey())
+        self.assertIn("stateful_simulator_attestation_signer_untrusted", self.assess(payload).reasons)
+
+        payload = evidence()
+        result = assess_execution_readiness(payload, now=NOW)
+        self.assertIn("stateful_simulator_trust_anchor_missing", result.reasons)
 
     def test_stateful_trace_binds_exact_balances_and_cost_components(self):
         payload = evidence()
