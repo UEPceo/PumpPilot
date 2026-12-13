@@ -171,6 +171,7 @@ def _stateful_roundtrip_provenance(
         "buy_state_transition_index": 0,
         "sell_state_transition_index": 1,
         "state_continuity_verified": True,
+        "stateful_trace": trace,
     }
 
 
@@ -541,7 +542,17 @@ async def execute_local_pump_round_trip(
         round_trip_id=round_trip_id, venue=venue, mint=mint, quote_mint=WSOL_MINT,
         token_account=base_ata, quote_account=quote_account, buy=buy, sell=sell,
     )
-    buy = {**buy, **provenance, "state_transition_index": 0}
+    from .local_execution_journal import append_event
+    await append_event(
+        await backend.journal_pool.acquire().__aenter__(),
+        UUID(sell["journal_execution_id"]),
+        "stateful_round_trip_reconciled", "localnet",
+        {key: value for key, value in provenance.items() if key != "stateful_trace"}
+        | {"stateful_trace": provenance["stateful_trace"]},
+        signature=sell["transaction_signature"], slot=sell["slot"],
+    )
+    buy = {**buy, **{key: value for key, value in provenance.items() if key != "stateful_trace"},
+           "state_transition_index": 0}
     sell = {**sell, **provenance, "state_transition_index": 1}
     return {"origin": "local_validator_confirmed_execution", "cluster": "localnet",
             "round_trip_id": round_trip_id, "mint": mint,
