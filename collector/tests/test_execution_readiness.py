@@ -29,9 +29,9 @@ def ata_for(token_program):
 ATA = ata_for(TOKEN_PROGRAM)
 
 
-def transaction_fixture_bytes():
+def transaction_fixture_bytes(direction):
     instruction = Instruction(
-        Pubkey.from_string(TOKEN_PROGRAM), b"\\x01",
+        Pubkey.from_string(TOKEN_PROGRAM), b"\\x01" if direction == "buy" else b"\\x02",
         [
             AccountMeta(Pubkey.from_string(OWNER), True, True),
             AccountMeta(Pubkey.from_string(MINT), False, False),
@@ -177,13 +177,13 @@ def evidence():
         "resolved_lookup_tables_sha256": lookup_digest,
         "source_rpc_attestations": [
             {"provider_id": "rpc-a.example", "transport": "https", "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2", "observed_slot": 101, "observed_at": NOW.isoformat(), "account_set_sha256": account_digest, "lookup_tables_sha256": lookup_digest},
-            {"provider_id": "rpc-b.example", "transport": "https", "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2", "observed_slot": 102, "observed_at": NOW.isoformat(), "account_set_sha256": account_digest},
+            {"provider_id": "rpc-b.example", "transport": "https", "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2", "observed_slot": 102, "observed_at": NOW.isoformat(), "account_set_sha256": account_digest, "lookup_tables_sha256": lookup_digest},
         ],
     }
     context_digest = _canonical_digest(manifest)
     trace = []
     for index, direction in enumerate(("buy", "sell")):
-        tx_bytes = transaction_fixture_bytes()
+        tx_bytes = transaction_fixture_bytes(direction)
         tx_digest = hashlib.sha256(tx_bytes).hexdigest()
         payload[direction]["transaction_sha256"] = tx_digest
         sim = payload[direction]["simulation"]
@@ -490,6 +490,11 @@ class ExecutionReadinessTests(unittest.TestCase):
         payload["stateful_context_manifest"]["source_rpc_attestations"][1]["provider_id"] = "rpc-a.example"
         payload["stateful_context_sha256"] = _canonical_digest(payload["stateful_context_manifest"])
         self.assertIn("stateful_manifest_source_providers_not_independent", self.assess(payload).reasons)
+
+    def test_trace_account_keys_must_match_serialized_message(self):
+        payload = evidence()
+        payload["stateful_trace"][0]["transaction_account_keys"].reverse()
+        self.assertIn("stateful_trace_buy_transaction_accounts_unverifiable", self.assess(payload).reasons)
 
     def test_stateful_simulator_requires_trusted_ed25519_attestation(self):
         payload = evidence()
