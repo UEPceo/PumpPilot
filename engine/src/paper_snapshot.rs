@@ -2506,8 +2506,10 @@ mod tests {
         assert_eq!(parsed[0].sell_signature, sell_sig);
         assert_eq!(parsed[0].decision_digest, digest);
         let amounts = parsed[0].round_trip.paper_amounts().unwrap();
-        assert!((amounts.buy_fees_sol - 0.002005).abs() < 1e-12);
-        assert!((amounts.net_pnl_sol - 0.00799).abs() < 1e-12);
+        assert!((amounts.buy_fees_sol - 0.000005).abs() < 1e-12);
+        assert!((amounts.buy_rent_locked_sol - 0.002).abs() < 1e-12);
+        assert!((amounts.total_rent_locked_sol - 0.002).abs() < 1e-12);
+        assert!((amounts.net_pnl_sol - 0.00999).abs() < 1e-12);
     }
 
     #[test]
