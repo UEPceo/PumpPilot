@@ -191,6 +191,7 @@ services:
       # Production supervisor is continuous; bounded observation windows are for explicit local diagnostics only.
       PAPER_OBSERVATION_MINUTES: "0"
       PAPER_MARKET_CONTEXT_CONCURRENCY: ${PAPER_MARKET_CONTEXT_CONCURRENCY:-8}
+      PAPER_STRATEGY_INPUT_FETCH_CONCURRENCY: ${PAPER_STRATEGY_INPUT_FETCH_CONCURRENCY:-4}
     depends_on:
       api:
         condition: service_healthy
