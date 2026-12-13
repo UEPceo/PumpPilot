@@ -38,6 +38,8 @@ class PumpNetQuoteTests(unittest.TestCase):
         self.assertEqual(result.sellable_tokens_raw, 980_100)
         self.assertEqual(result.total_entry_cost_lamports, 101_515_000)
         self.assertEqual(result.total_cash_requirement_lamports, 103_554_280)
+        self.assertEqual(result.buy_rent_locked_lamports, 2_039_280)
+        self.assertEqual(result.sell_rent_locked_lamports, 0)
         self.assertEqual(result.total_rent_locked_lamports, 2_039_280)
         self.assertEqual(result.net_exit_proceeds_lamports, 118_185_000)
         self.assertEqual(result.net_pnl_lamports, 16_670_000)
@@ -48,6 +50,8 @@ class PumpNetQuoteTests(unittest.TestCase):
             fee_evidence(),
             amounts(buy_rent_lamports=1_000, sell_rent_lamports=2_000),
         )
+        self.assertEqual(result.buy_rent_locked_lamports, 1_000)
+        self.assertEqual(result.sell_rent_locked_lamports, 2_000)
         self.assertEqual(result.total_rent_locked_lamports, 3_000)
         self.assertEqual(result.total_cash_requirement_lamports, 101_518_000)
         self.assertEqual(result.net_pnl_lamports, 16_670_000)
