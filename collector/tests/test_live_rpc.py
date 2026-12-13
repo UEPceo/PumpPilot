@@ -634,7 +634,8 @@ class LiveReconciliationTests(unittest.TestCase):
 
     def test_finalized_attempt_accounts_for_wallet_funded_create_account_with_seed(self):
         token_program = Pubkey.from_string("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
-        base = Pubkey.from_string(WALLET)
+        wallet = str(Pubkey.default())
+        base = Pubkey.from_string(wallet)
         seed = "pumppilot-wsol"
         account = Pubkey.create_with_seed(base, seed, token_program)
         rent = 2_039_280
@@ -651,7 +652,7 @@ class LiveReconciliationTests(unittest.TestCase):
             "postBalances": [10_000_000 - rent - 5_000, rent, 0],
             "preTokenBalances": [],
             "postTokenBalances": [{
-                "accountIndex": 1, "owner": WALLET, "mint": WSOL,
+                "accountIndex": 1, "owner": wallet, "mint": WSOL,
                 "uiTokenAmount": {"amount": "0"},
             }],
             "innerInstructions": [{
@@ -663,11 +664,11 @@ class LiveReconciliationTests(unittest.TestCase):
             }],
         })
         tx["transaction"]["message"] = {
-            "accountKeys": [WALLET, str(account), "11111111111111111111111111111111"],
+            "accountKeys": [wallet, str(account), "11111111111111111111111111111111"],
             "instructions": [],
         }
         result = reconcile_finalized_attempt(
-            tx, expected_signature="signature-1", expected_wallet=WALLET,
+            tx, expected_signature="signature-1", expected_wallet=wallet,
         )
         self.assertEqual(result["rent_deposit_lamports"], rent)
         self.assertEqual(result["rent_still_locked_lamports"], rent)
@@ -676,7 +677,8 @@ class LiveReconciliationTests(unittest.TestCase):
 
     def test_create_account_with_seed_wrong_derived_address_keeps_rent_unknown(self):
         token_program = Pubkey.from_string("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
-        base = Pubkey.from_string(WALLET)
+        wallet = str(Pubkey.default())
+        base = Pubkey.from_string(wallet)
         seed = "pumppilot-wsol"
         rent = 2_039_280
         seed_bytes = seed.encode("utf-8")
@@ -692,7 +694,7 @@ class LiveReconciliationTests(unittest.TestCase):
             "postBalances": [10_000_000 - rent - 5_000, rent, 0],
             "preTokenBalances": [],
             "postTokenBalances": [{
-                "accountIndex": 1, "owner": WALLET, "mint": WSOL,
+                "accountIndex": 1, "owner": wallet, "mint": WSOL,
                 "uiTokenAmount": {"amount": "0"},
             }],
             "innerInstructions": [{
@@ -704,11 +706,11 @@ class LiveReconciliationTests(unittest.TestCase):
             }],
         })
         tx["transaction"]["message"] = {
-            "accountKeys": [WALLET, "WrongDerivedAccount111111111111111111111111111", "11111111111111111111111111111111"],
+            "accountKeys": [wallet, "WrongDerivedAccount111111111111111111111111111", "11111111111111111111111111111111"],
             "instructions": [],
         }
         result = reconcile_finalized_attempt(
-            tx, expected_signature="signature-1", expected_wallet=WALLET,
+            tx, expected_signature="signature-1", expected_wallet=wallet,
         )
         self.assertIsNone(result["rent_deposit_lamports"])
         self.assertFalse(result["rent_evidence_complete"])
