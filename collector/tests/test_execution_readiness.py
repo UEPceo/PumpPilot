@@ -77,6 +77,12 @@ def leg(direction):
         "simulation": {
             "status": "success",
             "err": None,
+            "stateful_execution": True,
+            "stateful_execution_mode": "sequential_fork",
+            "stateful_session_id": "test-stateful-session-0001",
+            "stateful_context_sha256": "e" * 64,
+            "state_transition_index": 0 if buy else 1,
+            "state_transition_count": 2,
             "transaction_sha256": HASH,
             "route_fingerprint_sha256": "d" * 64,
             "rpc_total_fee_lamports": 15_000,
@@ -235,6 +241,29 @@ class ExecutionReadinessTests(unittest.TestCase):
             "round_trip_account_state_discontinuity",
             self.assess(payload).reasons,
         )
+
+    def test_round_trip_requires_explicit_stateful_fork_provenance(self):
+        payload = evidence()
+        del payload["buy"]["simulation"]["stateful_execution"]
+        self.assertIn("buy_stateful_simulation_required", self.assess(payload).reasons)
+
+        payload = evidence()
+        payload["sell"]["simulation"]["stateful_execution_mode"] = "independent_rpc"
+        self.assertIn("sell_stateful_execution_mode_invalid", self.assess(payload).reasons)
+
+    def test_round_trip_stateful_provenance_must_share_one_session_and_context(self):
+        payload = evidence()
+        payload["sell"]["simulation"]["stateful_session_id"] = "different-session-0002"
+        self.assertIn("round_trip_stateful_session_mismatch", self.assess(payload).reasons)
+
+        payload = evidence()
+        payload["sell"]["simulation"]["stateful_context_sha256"] = "f" * 64
+        self.assertIn("round_trip_stateful_context_mismatch", self.assess(payload).reasons)
+
+    def test_round_trip_stateful_transition_order_is_buy_then_sell(self):
+        payload = evidence()
+        payload["sell"]["simulation"]["state_transition_index"] = 0
+        self.assertIn("sell_state_transition_order_invalid", self.assess(payload).reasons)
 
     def test_sequential_round_trip_pays_ata_rent_only_on_buy(self):
         payload = evidence()
