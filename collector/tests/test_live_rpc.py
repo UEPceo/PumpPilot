@@ -774,8 +774,6 @@ class LiveReconciliationTests(unittest.TestCase):
         self.assertEqual(result["rent_deposit_lamports"], 0)
         self.assertEqual(result["rent_refund_lamports"], rent)
         self.assertEqual(result["rent_still_locked_lamports"], 0)
-        self.assertTrue(result["rent_history_manifest_consistent"])
-        self.assertFalse(result["rent_history_complete"])
         self.assertTrue(result["rent_evidence_complete"])
         self.assertTrue(result["attempt_cost_evidence_complete"])
 
@@ -1125,6 +1123,8 @@ class RentAccountHistoryTests(unittest.TestCase):
         self.assertEqual(result["rent_deposit_lamports"], 2_039_280)
         self.assertEqual(result["rent_refund_lamports"], 2_039_280)
         self.assertEqual(result["rent_still_locked_lamports"], 0)
+        self.assertTrue(result["rent_history_manifest_consistent"])
+        self.assertFalse(result["rent_history_complete"])
 
     def test_replayed_signature_is_idempotent(self):
         account = str(Pubkey.new_unique())
