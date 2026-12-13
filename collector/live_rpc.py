@@ -1150,7 +1150,7 @@ def reconcile_finalized_attempt(
             "rent_refund_accounts": [], "rent_evidence_complete": True,
             "rent_source": "finalized_failed_transaction_atomic_rollback",
         }
-    all_in_complete = (
+    attempt_cost_complete = (
         priority is not None
         and jito is not None and jito.get("jito_tip_evidence_complete") is True
         and rent is not None and rent.get("rent_evidence_complete") is True
@@ -1183,7 +1183,7 @@ def reconcile_finalized_attempt(
         "rent_refund_accounts": None if rent is None else rent["rent_refund_accounts"],
         "rent_evidence_complete": False if rent is None else rent["rent_evidence_complete"],
         "rent_source": None if rent is None else rent["rent_source"],
-        "attempt_cost_evidence_complete": all_in_complete,
+        "attempt_cost_evidence_complete": attempt_cost_complete,
         "dual_rpc_reconciled": False,
     }
 
