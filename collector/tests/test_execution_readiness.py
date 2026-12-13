@@ -185,7 +185,7 @@ def evidence():
             "token_delta_raw": sim["post_token_raw"] - sim["pre_token_raw"],
             "quote_delta_lamports": sim["post_quote_lamports"] - sim["pre_quote_lamports"],
             "fee_schedule_digest": payload[direction]["fee_schedule"]["account_digest"],
-            "cost_components_lamports": {
+            "cost_components": {
                 field: sim[field] for field in (
                     "protocol_fee_lamports", "creator_fee_lamports", "lp_fee_lamports",
                     "block0_fee_lamports", "network_fee_lamports", "priority_fee_lamports",
@@ -440,6 +440,21 @@ class ExecutionReadinessTests(unittest.TestCase):
         payload["stateful_context_manifest"]["source_rpc_attestations"][1]["provider_id"] = "rpc-a.example"
         payload["stateful_context_sha256"] = _canonical_digest(payload["stateful_context_manifest"])
         self.assertIn("stateful_manifest_source_providers_not_independent", self.assess(payload).reasons)
+
+    def test_stateful_trace_binds_exact_balances_and_cost_components(self):
+        payload = evidence()
+        payload["stateful_trace"][0]["token_delta_raw"] += 1
+        payload["stateful_trace_sha256"] = _canonical_digest(payload["stateful_trace"])
+        for side in ("buy", "sell"):
+            payload[side]["simulation"]["stateful_trace_sha256"] = payload["stateful_trace_sha256"]
+        self.assertIn("stateful_trace_buy_token_delta_mismatch", self.assess(payload).reasons)
+
+        payload = evidence()
+        payload["stateful_trace"][1]["cost_components"]["priority_fee_lamports"] += 1
+        payload["stateful_trace_sha256"] = _canonical_digest(payload["stateful_trace"])
+        for side in ("buy", "sell"):
+            payload[side]["simulation"]["stateful_trace_sha256"] = payload["stateful_trace_sha256"]
+        self.assertIn("stateful_trace_sell_priority_fee_lamports_mismatch", self.assess(payload).reasons)
 
 if __name__ == "__main__":
     unittest.main()
