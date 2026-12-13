@@ -272,6 +272,7 @@ FROM (VALUES
   ('065_live_arming_audit.sql'),
   ('067_market_snapshot_ohlcv_lookup_index.sql'),
   ('074_raw_notification_autovacuum_tuning.sql'),
+  ('075_localnet_stateful_round_trip_event.sql'),
   ('072_paper_localnet_candidate_intents.sql'),
   ('073_paper_localnet_pump_curve_intents.sql')
 ) AS expected(version)

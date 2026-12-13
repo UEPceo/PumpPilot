@@ -37,3 +37,16 @@ class LocalExecutionJournalValidationTests(unittest.TestCase):
         validate_event("broadcast_attempted","localnet",{"attempt":1})
         with self.assertRaisesRegex(ValueError,"event_type_invalid"):
             validate_event("delete","localnet",{})
+
+    def test_accepts_stateful_round_trip_reconciliation_event(self):
+        validate_event("stateful_round_trip_reconciled", "localnet", {
+            "stateful_execution": True,
+            "stateful_execution_mode": "sequential_fork",
+            "stateful_cluster": "localnet",
+            "stateful_session_id": "c" * 64,
+            "stateful_context_sha256": "d" * 64,
+            "stateful_trace_sha256": "e" * 64,
+            "state_transition_count": 2,
+            "state_continuity_verified": True,
+            "stateful_trace": {"transitions": [{"index": 0}, {"index": 1}]},
+        })

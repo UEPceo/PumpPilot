@@ -11,6 +11,7 @@ from typing import Any
 import aiohttp
 from solders.transaction import VersionedTransaction
 from solders.signature import Signature
+from solders.pubkey import Pubkey
 
 TOKEN_PROGRAM_IDS = frozenset({
     "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
@@ -23,6 +24,25 @@ WSOL_MINT = "So11111111111111111111111111111111111111112"
 
 class LocalValidatorError(ValueError):
     pass
+
+def _normalize_route_state_accounts(
+    route_state_accounts: list[str] | None, *, token_account: str, quote_account: str,
+) -> list[str]:
+    if route_state_accounts is None:
+        return []
+    if not isinstance(route_state_accounts, list) or len(route_state_accounts) > 96:
+        raise LocalValidatorError("local_validator_route_state_accounts_invalid")
+    normalized: list[str] = []
+    for value in route_state_accounts:
+        try:
+            address = str(Pubkey.from_string(value))
+        except Exception:
+            raise LocalValidatorError("local_validator_route_state_account_pubkey_invalid") from None
+        if address != value or address in {token_account, quote_account} or address in normalized:
+            raise LocalValidatorError("local_validator_route_state_account_duplicate_or_reserved")
+        normalized.append(address)
+    return sorted(normalized)
+
 
 def _account_state_digest(accounts: list[dict[str, Any]], addresses: list[str]) -> str:
     if len(accounts) != len(addresses) or not accounts:
@@ -373,6 +393,7 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
         strategy_input_envelope: str | None = None, rent_lamports: int = 0,
         additional_network_fees_lamports: int = 0, quote_mode: str = "token",
         rent_in_execution_lamports: int = 0, paper_account_id: str | None = None,
+        route_state_accounts: list[str] | None = None,
         resolved_lookup_tables: dict[str, list[str]] | None = None) -> dict[str, Any]:
         import asyncio
         from uuid import NAMESPACE_URL, UUID, uuid5
@@ -391,6 +412,9 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             raise LocalValidatorError("transaction_program_allowlist_empty")
         if token_account not in account_keys or quote_account not in account_keys:
             raise LocalValidatorError("token_accounts_not_in_transaction")
+        normalized_route_accounts = _normalize_route_state_accounts(
+            route_state_accounts, token_account=token_account, quote_account=quote_account,
+        )
         allowed = set(expected_program_ids) | {COMPUTE_BUDGET_PROGRAM}
         if set(invoked) - allowed or not set(expected_program_ids).issubset(set(invoked)):
             raise LocalValidatorError("transaction_program_allowlist_mismatch")
@@ -435,7 +459,8 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
                 "request_evidence": {"paper_account_id": paper_account_id, "decision_digest": decision_digest, "program_ids": sorted(expected_program_ids),
                     "strategy_input_envelope": strategy_input_envelope, "rent_lamports": rent_lamports,
                     "additional_network_fees_lamports": additional_network_fees_lamports,
-                    "quote_mode": quote_mode, "rent_in_execution_lamports": rent_in_execution_lamports},
+                    "quote_mode": quote_mode, "rent_in_execution_lamports": rent_in_execution_lamports,
+                    "route_state_accounts": normalized_route_accounts},
             }
             async with self.journal_pool.acquire() as conn:
                 async with conn.transaction():
@@ -446,13 +471,16 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
                         {"unsigned_transaction_sha256": request["unsigned_transaction_sha256"]})
             journal_execution_id = execution_id
 
-        addresses = [token_account, quote_account]
+        addresses = [token_account, quote_account, *normalized_route_accounts]
         async with aiohttp.ClientSession(timeout=self.timeout) as session:
+            genesis_hash = await self._rpc(session, "getGenesisHash", [])
+            if not isinstance(genesis_hash, str) or not 32 <= len(genesis_hash) <= 64:
+                raise LocalValidatorError("local_validator_genesis_hash_invalid")
             before = await self._rpc(session, "getMultipleAccounts",
                 [addresses, {"encoding":"jsonParsed","commitment":"confirmed"}])
             # Verify account ownership and canonical ATAs before signing or submission.
             before_values = before.get("value") if isinstance(before, dict) else None
-            if not isinstance(before_values, list) or len(before_values) != 2:
+            if not isinstance(before_values, list) or len(before_values) != len(addresses):
                 raise LocalValidatorError("local_validator_prestate_accounts_missing")
             _token_account(before_values[0], mint=mint, owner=self.payer_pubkey)
             legacy_token_program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
@@ -491,7 +519,7 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
                 raise LocalValidatorError("local_validator_signed_simulation_failed")
             simulation_completed_monotonic = time.monotonic()
             simulated_accounts = sim_value.get("accounts")
-            if not isinstance(simulated_accounts, list) or len(simulated_accounts) != 2:
+            if not isinstance(simulated_accounts, list) or len(simulated_accounts) != len(addresses):
                 raise LocalValidatorError("local_validator_simulation_accounts_missing")
             simulated_state = {"context": sim.get("context"), "value": simulated_accounts}
             simulation_fee = sim_value.get("meta", {}).get("fee")
@@ -614,6 +642,12 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             "quote_mode": quote_mode, "rent_in_execution_lamports": rent_in_execution_lamports,
             "transaction_signature": signature,
             "transaction_digest": hashlib.sha256(signed_raw).hexdigest(),
+            "genesis_hash": genesis_hash,
+            "state_account_count": len(addresses),
+            "state_account_addresses_sha256": hashlib.sha256(
+                json.dumps(addresses, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+            ).hexdigest(),
+            "state_scope": "user_and_route_message_accounts",
             "pre_state_digest": _account_state_digest(before_values, addresses),
             "post_state_digest": _account_state_digest(after_values, addresses),
             "transaction_built": True, "simulation_succeeded": True,
@@ -626,7 +660,17 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
         return {**deltas, "origin":"local_validator_confirmed_execution",
             "transaction_signature":sent,
             "transaction_digest":hashlib.sha256(signed_raw).hexdigest(),
-            "slot":tx_slot, "network_fee_lamports":meta.get("fee"),
+            "pre_state_digest":final_evidence["pre_state_digest"],
+            "post_state_digest":final_evidence["post_state_digest"],
+            "simulation_slot":simulation_deltas["simulation_slot"],
+            "slot":tx_slot, "genesis_hash":genesis_hash,
+            "state_account_count":final_evidence["state_account_count"],
+            "state_account_addresses_sha256":final_evidence["state_account_addresses_sha256"],
+            "network_fee_lamports":meta.get("fee"),
+            "network_fees_lamports":final_evidence["network_fee_lamports"],
+            "priority_fees_lamports":final_evidence["priority_fees_lamports"],
+            "rent_lamports":final_evidence["rent_lamports"],
+            "jito_tip_lamports":final_evidence["jito_tip_lamports"],
             "simulation_only":False, "signed":True, "broadcast":True,
             "cluster":"localnet", "payer":self.payer_pubkey,
             "journal_execution_id":str(journal_execution_id), "journal_status":"reconciled"}
