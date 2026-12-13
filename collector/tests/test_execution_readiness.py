@@ -1,7 +1,9 @@
 import base64
 import hashlib
 import json
+import os
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timezone
 
 from collector.execution_readiness import assess_execution_readiness
@@ -252,10 +254,10 @@ def evidence():
 
 class ExecutionReadinessTests(unittest.TestCase):
     def assess(self, payload=None):
-        return assess_execution_readiness(
-            payload or evidence(), now=NOW,
-            trusted_simulator_pubkey=str(SIMULATOR_KEYPAIR.pubkey()),
-        )
+        with patch.dict(os.environ, {
+            "PUMPPILOT_STATEFUL_SIMULATOR_TRUSTED_PUBKEY": str(SIMULATOR_KEYPAIR.pubkey()),
+        }):
+            return assess_execution_readiness(payload or evidence(), now=NOW)
 
     def test_complete_dual_simulated_round_trip_is_ready(self):
         result = self.assess()
@@ -506,7 +508,8 @@ class ExecutionReadinessTests(unittest.TestCase):
         self.assertIn("stateful_simulator_attestation_signer_untrusted", self.assess(payload).reasons)
 
         payload = evidence()
-        result = assess_execution_readiness(payload, now=NOW)
+        with patch.dict(os.environ, {}, clear=True):
+            result = assess_execution_readiness(payload, now=NOW)
         self.assertIn("stateful_simulator_trust_anchor_missing", result.reasons)
 
     def test_stateful_trace_binds_exact_balances_and_cost_components(self):
