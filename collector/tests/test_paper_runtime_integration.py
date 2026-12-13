@@ -910,6 +910,11 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ohlcv["data"]["candles"][0]["open"], "2.000000000000000000")
         self.assertEqual(ohlcv["data"]["candles"][0]["provider"], provider_a)
         self.assertIsInstance(ohlcv["data"]["candles"][0]["fetched_at_ms"], int)
+        self.assertEqual(
+            ohlcv["observed_at_ms"],
+            min(row["fetched_at_ms"] for row in ohlcv["data"]["candles"]),
+            "component provenance must use source fetch time, not candle-open time",
+        )
 
         # Stale candle provenance must downgrade OHLCV to partial rather than
         # make the whole StrategyInput evidence envelope undecodable in Rust.

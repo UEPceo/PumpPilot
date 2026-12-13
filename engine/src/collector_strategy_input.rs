@@ -555,12 +555,17 @@ pub fn decode_collector_strategy_input_json(
         }
     });
 
-    let candles = if let Some(data) = component_data(components, "ohlcv_history")? {
-        let component_status = components.get("ohlcv_history")
-            .and_then(|v| v.get("status")).and_then(|v| v.as_str()).unwrap_or("");
-        if component_status != "available" {
-            None
-        } else {
+    // OHLCV is an optional indicator input. A malformed or internally inconsistent
+    // candle window must be downgraded to unavailable rather than discarding the
+    // other independently authenticated evidence in the envelope. StrategyInput
+    // adaptation still requires candles and therefore remains WATCH-only.
+    let candles = component_data(components, "ohlcv_history").ok().flatten().and_then(|data| {
+        let decoded = (|| -> Result<Option<Vec<crate::market::Candle>>, CollectorAdapterError> {
+            let component_status = components.get("ohlcv_history")
+                .and_then(|v| v.get("status")).and_then(|v| v.as_str()).unwrap_or("");
+            if component_status != "available" {
+                return Ok(None);
+            }
             if json_u64(data, "timeframe_seconds") != Some(60)
                 || data.get("provider_consistent").and_then(|v| v.as_bool()) != Some(true) {
                 return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history"));
@@ -602,12 +607,15 @@ pub fn decode_collector_strategy_input_json(
                     close: json_f64(row, "close").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
                     volume: json_f64(row, "volume").ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?,
                 };
-                if !candle.is_valid() { return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history")); }
+                if !candle.is_valid() {
+                    return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history"));
+                }
                 decoded.push(candle);
             }
-            Some(decoded)
-        }
-    } else { None };
+            Ok(Some(decoded))
+        })();
+        decoded.ok().flatten()
+    });
 
     let mut provenance = Vec::new();
     for name in [
@@ -1092,7 +1100,7 @@ mod tests {
     }
 
     #[test]
-    fn json_decoder_rejects_candle_provider_mismatch() {
+    fn json_decoder_downgrades_candle_provider_mismatch_without_discarding_envelope() {
         let candles = (0..35).map(|i| format!(
             r#"{{"opened_at_ms":{},"open":1,"high":1.2,"low":0.9,"close":1.1,"volume":5,"provider":"{}","fetched_at_ms":3099000}}"#,
             1_000_000u64 + i * 60_000,
@@ -1110,14 +1118,16 @@ mod tests {
             "account_risk_snapshot":{{"status":"missing","source":null,"observed_at_ms":null,"field_path":"account_risk_snapshot","data":null}}
           }}
         }}"#, candles);
-        assert_eq!(
-            decode_collector_strategy_input_json(with_valid_manifest(json.as_bytes()).as_bytes(), "11111111111111111111111111111111").unwrap_err(),
-            CollectorAdapterError::InvalidComponentData("ohlcv_history")
-        );
+        let decoded = decode_collector_strategy_input_json(
+            with_valid_manifest(json.as_bytes()).as_bytes(),
+            "11111111111111111111111111111111",
+        ).expect("invalid optional OHLCV must not discard the authenticated envelope");
+        assert!(decoded.parts.candles.is_none());
+        assert!(decoded.parts.snapshot.is_some());
     }
 
     #[test]
-    fn json_decoder_rejects_gapped_ohlcv_even_when_rows_are_individually_valid() {
+    fn json_decoder_downgrades_malformed_ohlcv_without_discarding_envelope() {
         let json = br#"{
           "schema_version":1,"mint":"11111111111111111111111111111111","generated_at_ms":10000,
           "components":{
@@ -1133,10 +1143,12 @@ mod tests {
             "account_risk_snapshot":{"status":"missing","source":null,"observed_at_ms":null,"field_path":"account_risk_snapshot","data":null}
           }
         }"#;
-        assert_eq!(
-            decode_collector_strategy_input_json(with_valid_manifest(json).as_bytes(), "11111111111111111111111111111111").unwrap_err(),
-            CollectorAdapterError::InvalidComponentData("ohlcv_history")
-        );
+        let decoded = decode_collector_strategy_input_json(
+            with_valid_manifest(json).as_bytes(),
+            "11111111111111111111111111111111",
+        ).expect("gapped optional OHLCV must not discard the authenticated envelope");
+        assert!(decoded.parts.candles.is_none());
+        assert!(decoded.parts.snapshot.is_some());
     }
 
     #[test]
