@@ -4,6 +4,8 @@ This module deliberately does not decode on-chain fee accounts or claim a quote 
 executable. Callers must supply fee values decoded from fresh, verified account
 state. Unknown fee schedules and incomplete Token-2022 evidence are rejected.
 Slippage/price impact are execution constraints, never fee line items.
+Refundable rent-exempt deposits are reported as locked capital and cash
+requirements, not deducted from realized economic PnL.
 """
 from __future__ import annotations
 
