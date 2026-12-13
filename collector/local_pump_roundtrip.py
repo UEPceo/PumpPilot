@@ -543,14 +543,13 @@ async def execute_local_pump_round_trip(
         token_account=base_ata, quote_account=quote_account, buy=buy, sell=sell,
     )
     from .local_execution_journal import append_event
-    await append_event(
-        await backend.journal_pool.acquire().__aenter__(),
-        UUID(sell["journal_execution_id"]),
-        "stateful_round_trip_reconciled", "localnet",
-        {key: value for key, value in provenance.items() if key != "stateful_trace"}
-        | {"stateful_trace": provenance["stateful_trace"]},
-        signature=sell["transaction_signature"], slot=sell["slot"],
-    )
+    async with backend.journal_pool.acquire() as conn:
+        await append_event(
+            conn, UUID(sell["journal_execution_id"]),
+            "stateful_round_trip_reconciled", "localnet",
+            provenance,
+            signature=sell["transaction_signature"], slot=sell["slot"],
+        )
     buy = {**buy, **{key: value for key, value in provenance.items() if key != "stateful_trace"},
            "state_transition_index": 0}
     sell = {**sell, **provenance, "state_transition_index": 1}
