@@ -310,7 +310,11 @@ class LiveReconciliationTests(unittest.TestCase):
         self.assertEqual(result["jito_tip_paid_lamports"], 0)
         self.assertEqual(result["rent_deposit_lamports"], 0)
         self.assertEqual(result["rent_refund_lamports"], 0)
-        self.assertTrue(result["all_in_cost_complete"])
+        self.assertEqual(result["jito_tip_source"], "finalized_failed_transaction_atomic_rollback")
+        self.assertEqual(result["rent_source"], "finalized_failed_transaction_atomic_rollback")
+        self.assertTrue(result["jito_tip_evidence_complete"])
+        self.assertTrue(result["rent_evidence_complete"])
+        self.assertTrue(result["attempt_cost_evidence_complete"])
 
     def test_priority_fee_uses_exact_finalized_compute_budget_instructions(self):
         compute_budget = "ComputeBudget111111111111111111111111111111"
@@ -456,7 +460,7 @@ class LiveReconciliationTests(unittest.TestCase):
         self.assertEqual(result["rent_deposit_lamports"], 0)
         self.assertEqual(result["rent_refund_lamports"], 0)
         self.assertTrue(result["rent_evidence_complete"])
-        self.assertTrue(result["all_in_cost_complete"])
+        self.assertTrue(result["attempt_cost_evidence_complete"])
 
     def test_jito_tip_uses_loaded_addresses_and_missing_inner_evidence_is_unknown(self):
         tip = "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT"
