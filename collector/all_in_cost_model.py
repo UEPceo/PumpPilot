@@ -48,6 +48,7 @@ class TradeAttemptCosts:
     priority_fee_lamports: int
     total_network_fee_lamports: int
     jito_tip_paid_lamports: int
+    realized_attempt_cost_lamports: int
     rent_deposit_lamports: int
     rent_refund_lamports: int
     rent_still_locked_lamports: int
@@ -212,6 +213,10 @@ def aggregate_trade_attempt_costs(attempts: Iterable[dict[str, Any]]) -> tuple[T
             priority_fee_lamports=sum(x.priority_fee_lamports for x in rows),
             total_network_fee_lamports=sum(x.total_network_fee_lamports for x in rows),
             jito_tip_paid_lamports=sum(x.jito_tip_paid_lamports for x in rows),
+            realized_attempt_cost_lamports=(
+                sum(x.total_network_fee_lamports for x in rows)
+                + sum(x.jito_tip_paid_lamports for x in rows)
+            ),
             rent_deposit_lamports=rent_deposit,
             rent_refund_lamports=rent_refund,
             rent_still_locked_lamports=max(0, rent_deposit - rent_refund),
@@ -224,11 +229,13 @@ def apply_all_in_attempt_costs(
     gross_pnl_by_trade: dict[str, int],
     attempt_costs: Iterable[dict[str, Any]],
 ) -> dict[str, dict[str, int]]:
-    """Subtract actual attempt cash costs from gross trade PnL, without fee double-counting.
+    """Apply realized attempt costs to gross PnL and report rent liquidity separately.
 
-    gross_pnl_by_trade must exclude network fees, tips and rent cash movements;
-    it must be derived from swap-side quote/token deltas, not wallet lamport deltas.
-    Trades with costs but no closed gross PnL are rejected rather than silently dropped.
+    Gross PnL must exclude network fees, tips and rent cash movements and must
+    come from swap-side quote/token deltas, not wallet lamport deltas. Refundable
+    rent still locked is a cash requirement, not a realized loss. It is not
+    deducted from economic PnL unless a separate finalized closure proves loss.
+    Trades with costs but no closed gross PnL are rejected.
     """
     if not isinstance(gross_pnl_by_trade, dict) or not gross_pnl_by_trade:
         raise AttemptCostError("gross_trade_pnl_missing")
@@ -238,15 +245,21 @@ def apply_all_in_attempt_costs(
         if isinstance(pnl, bool) or not isinstance(pnl, int):
             raise AttemptCostError("gross_trade_pnl_invalid")
     totals = aggregate_trade_attempt_costs(attempt_costs)
-    cost_map = {x.trade_id: x.all_in_cash_cost_lamports for x in totals}
+    cost_map = {x.trade_id: x.realized_attempt_cost_lamports for x in totals}
+    cash_map = {x.trade_id: x.all_in_cash_cost_lamports for x in totals}
+    locked_map = {x.trade_id: x.rent_still_locked_lamports for x in totals}
     if set(cost_map) - set(gross_pnl_by_trade):
         raise AttemptCostError("costs_without_closed_trade_pnl")
     result = {}
     for trade_id, gross in gross_pnl_by_trade.items():
-        costs = cost_map.get(trade_id, 0)
+        realized_costs = cost_map.get(trade_id, 0)
+        cash_requirement = cash_map.get(trade_id, 0)
+        locked_rent = locked_map.get(trade_id, 0)
         result[trade_id] = {
             "gross_pnl_lamports": gross,
-            "all_in_attempt_cost_lamports": costs,
-            "net_after_attempt_cash_cost_lamports": gross - costs,
+            "realized_attempt_cost_lamports": realized_costs,
+            "all_in_attempt_cash_requirement_lamports": cash_requirement,
+            "rent_still_locked_lamports": locked_rent,
+            "net_after_realized_attempt_cost_lamports": gross - realized_costs,
         }
     return result
