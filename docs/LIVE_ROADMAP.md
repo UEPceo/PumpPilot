@@ -687,3 +687,33 @@ Estado verificado en GitHub; no acredita despliegue en VPS:
 - Diseño técnico pendiente para C12: productor por venue que obtenga un snapshot completo y coherente de cuentas desde el mismo contexto de slot, cree un entorno de simulación stateful reproducible, ejecute BUY y luego SELL sobre el estado mutado, extraiga balances y fees por transacción, y ate cada resultado a bytes/hash, ruta, slot, genesis y par RPC. Si la infraestructura no puede demostrar la continuidad del estado y la cobertura de costes, el venue seguirá bloqueado.
 - **Siguiente secuencia de ingeniería:** (1) auditar el contrato y los productores actuales de quotes Pump curve/PumpSwap/Jupiter frente al esquema de `assess_execution_readiness()`; (2) implementar un productor venue-specific solo cuando pueda obtener transacción exacta y simulación stateful BUY→SELL, dual-RPC same-bank y fees completas; (3) añadir tests de integración productor→validador y casos negativos; (4) conectar PAPER solo después de pasar esos tests. Si un venue no permite reproducir el estado post-BUY, dejarlo `research_only` y no promoverlo a `execution_ready`.
 - **Operaciones:** no se han aplicado migraciones 072/073, no se ha ejecutado el acceptance script en VPS, no se ha desplegado ni activado el worker, no se ha descongelado PAPER y no se ha armado LIVE. La VPS no está verificada en el merge commit.
+
+
+## 12. Seguimiento de trabajo — 13 dic 2026, PR #488 y auditoría C12
+
+**Estado verificado en GitHub:**
+- `main` apunta a `e1e99fb472934bb1778d753fb921558f3bdbaf84` (merge de PR #488).
+- CI del merge SHA: run `49108641942`, **7/7 jobs success**. La batería Devnet asociada terminó success como preflight; no se ejecutó un swap real.
+- PR #488 integra la traza stateful localnet descrita en C12.10. La migración 075 está en el repositorio, pero no se ha aplicado en VPS.
+- Esta verificación no acredita checkout/despliegue VPS ni aceptación operativa localnet.
+
+**Auditoría del productor frente a `assess_execution_readiness()`:**
+1. `collector/pumpfun_curve_quotes.py`: el productor persiste explícitamente `execution_ready=false`. El cálculo de round-trip es una cotización de reservas; la persistencia invoca la obtención de fee schedule, pero pasa network fees desconocidas (`None`) y no genera transacciones BUY/SELL firmadas/simuladas con deltas observados. No satisface el contrato del validador.
+2. `collector/pumpswap_quotes.py`: rechaza pools especiales/boost no soportados y su quote path conserva network fees desconocidas en el flujo observado. El quote model no produce la pareja de transacciones ni la traza stateful exigida. No satisface el contrato.
+3. `collector/live_order_preflight.py`: construye y simula la orden BUY en dos RPC, obtiene una cotización SELL indicativa separada y enumera como ausentes los deltas same-bank, la traza BUY→SELL stateful, el modelo stressed de costes completo y la simulación SELL fresca en el momento de salida. Devuelve `execution_ready=false`.
+4. `collector/live_rpc.py::simulate_unsigned_on_two_rpcs()`: dos simulaciones independientes de `simulateTransaction` son stateless y el propio docstring declara que no prueban BUY→SELL stateful ni `execution_ready`.
+5. `collector/execution_readiness.py`: exige en cada leg fees completas, blockhash dual-RPC, ATA/rent verificados, exact deltas, policy Jito explícita, y provenance `sequential_fork`; exige continuidad BUY post-state = SELL pre-state y misma sesión/contexto/traza. El validador solo valida el contrato, no produce ni autentica por sí mismo el contenido del fork.
+
+**Bloqueo arquitectónico identificado (no parchear con metadata):**
+- El validador exige `simulation.provider_count=2`, `provider_agreement=true` y dos `provider_ids` dentro de cada simulación stateful. Un fork secuencial reproducible es normalmente un único estado de ejecución local; los dos RPC Mainnet pueden atestiguar el snapshot fuente y sus slots, pero no convierten dos simulaciones stateless independientes en una misma ejecución secuencial. El contrato debe separar claramente (a) simulador stateful único y su traza reproducible, de (b) atestaciones dual-RPC del snapshot/identidad/slot/fee accounts. No etiquetar el fork local como Mainnet ni duplicar artificialmente el simulador para satisfacer el quorum.
+- Los hashes de sesión/contexto/traza son referencias de provenance, no una prueba autónoma. El productor debe sellar un manifiesto canónico que permita recomputar hashes, enlazar bytes exactos de las transacciones, cuentas de ruta, snapshot inicial, mutaciones BUY→SELL y deltas/costes por transición.
+- Un fork basado en `solana-test-validator --clone` puede servir como simulación de investigación/PAPER con genesis local y estado clonado limitado; por sí solo no es una simulación Mainnet dual-RPC ni demuestra integridad/cobertura completa de todas las cuentas y programas dinámicos. No debe promoverse a `execution_ready`.
+
+**Siguiente trabajo C12, orden obligatorio:**
+1. Definir y testear un contrato separado para `stateful_simulator_attestation` y `source_state_dual_rpc_attestation`; mantener genesis/cluster de cada ámbito explícitos y no intercambiables.
+2. Definir el manifiesto canónico de fork y su verificación: snapshot inicial completo de cuentas de mensaje/ruta y fee config, hashes de transacciones unsigned exactas, orden de transiciones, pre/post account digests, balances raw y costes por leg; recomputación local de cada digest. Falta de cobertura → fail-closed.
+3. Implementar primero el productor Pump bonding curve como `research_only`/PAPER fork, con BUY y SELL secuenciales sobre el mismo estado mutado. La salida debe declarar el alcance real de cuentas/programas clonados, rent/ATA y costes que no puedan modelarse.
+4. Mantener el puente a `assess_execution_readiness()` desconectado hasta que el contrato diferencie simulación stateful y quorum de observación y hasta que el productor complete todos los costes exigidos. PumpSwap/Jupiter permanecen bloqueados hasta su propio productor.
+5. Tests negativos: cuentas de ruta ausentes, digest/manifiesto alterado, transacción distinta del hash, transición fuera de orden, discontinuidad BUY→SELL, slots/fuentes dual-RPC divergentes, fee schedule stale/incompleto, rent/priority/Jito desconocidos y Token-2022 sin epoch/config.
+
+**Operaciones:** sin despliegue VPS, sin aplicar migración 075, sin iniciar worker persistente, sin modificar pause/freeze, sin activar PAPER ni LIVE. `execution_ready=false` se mantiene para todos los productores actuales.
