@@ -16,6 +16,7 @@ from collector.local_pump_roundtrip import (
     PUMPSWAP_POOL_ACCOUNT_SIZE,
     PUMPSWAP_USER_VOLUME_ACCOUNT_SIZE,
     fetch_strategy_input_envelope,
+    _stateful_roundtrip_provenance,
 )
 from collector.local_validator_paper import LocalValidatorError
 from collector.localnet_pump_fixture import _load_manifest
@@ -103,6 +104,80 @@ class LocalP0FixtureTests(unittest.TestCase):
             }, temporary)
         self.addCleanup(Path(temporary.name).unlink, missing_ok=True)
         return Path(temporary.name)
+
+    def _stateful_leg(self, *, leg: str) -> dict:
+        return {
+            "origin": "local_validator_confirmed_execution",
+            "cluster": "localnet",
+            "genesis_hash": "genesis-hash-local-validator",
+            "payer": str(Pubkey.new_unique()),
+            "pre_state_digest": ("a" if leg == "buy" else "b") * 64,
+            "post_state_digest": ("b" if leg == "buy" else "c") * 64,
+            "output_amount_raw": 100 if leg == "buy" else 90,
+            "input_amount_raw": 50 if leg == "buy" else 100,
+            "slot": 100 if leg == "buy" else 101,
+            "simulation_slot": 99 if leg == "buy" else 100,
+            "transaction_signature": f"{leg}-signature",
+            "transaction_digest": ("d" if leg == "buy" else "e") * 64,
+            "network_fees_lamports": 5_000,
+        }
+
+    def test_localnet_stateful_provenance_binds_one_ordered_buy_sell_trace(self):
+        buy = self._stateful_leg(leg="buy")
+        sell = self._stateful_leg(leg="sell")
+        sell["payer"] = buy["payer"]
+        result = _stateful_roundtrip_provenance(
+            round_trip_id="localnet-roundtrip-0001", venue="pump",
+            mint=str(Pubkey.new_unique()), quote_mint=str(WSOL_MINT),
+            token_account=str(Pubkey.new_unique()), quote_account=buy["payer"],
+            buy=buy, sell=sell,
+        )
+        self.assertTrue(result["stateful_execution"])
+        self.assertEqual(result["stateful_execution_mode"], "sequential_fork")
+        self.assertEqual(result["stateful_cluster"], "localnet")
+        self.assertEqual(result["buy_state_transition_index"], 0)
+        self.assertEqual(result["sell_state_transition_index"], 1)
+        self.assertEqual(result["state_transition_count"], 2)
+        self.assertTrue(result["state_continuity_verified"])
+        self.assertEqual(len(result["stateful_context_sha256"]), 64)
+        self.assertEqual(len(result["stateful_trace_sha256"]), 64)
+
+    def test_localnet_stateful_provenance_rejects_state_discontinuity(self):
+        buy = self._stateful_leg(leg="buy")
+        sell = self._stateful_leg(leg="sell")
+        sell["payer"] = buy["payer"]
+        sell["pre_state_digest"] = "f" * 64
+        with self.assertRaisesRegex(LocalValidatorError, "state_discontinuity"):
+            _stateful_roundtrip_provenance(
+                round_trip_id="localnet-roundtrip-0001", venue="pump",
+                mint=str(Pubkey.new_unique()), quote_mint=str(WSOL_MINT),
+                token_account=str(Pubkey.new_unique()), quote_account=buy["payer"],
+                buy=buy, sell=sell,
+            )
+
+    def test_localnet_stateful_provenance_rejects_genesis_and_quantity_mismatch(self):
+        buy = self._stateful_leg(leg="buy")
+        sell = self._stateful_leg(leg="sell")
+        sell["payer"] = buy["payer"]
+        sell["genesis_hash"] = "different-local-validator-genesis"
+        with self.assertRaisesRegex(LocalValidatorError, "genesis_mismatch"):
+            _stateful_roundtrip_provenance(
+                round_trip_id="localnet-roundtrip-0001", venue="pump",
+                mint=str(Pubkey.new_unique()), quote_mint=str(WSOL_MINT),
+                token_account=str(Pubkey.new_unique()), quote_account=buy["payer"],
+                buy=buy, sell=sell,
+            )
+
+        sell = self._stateful_leg(leg="sell")
+        sell["payer"] = buy["payer"]
+        sell["input_amount_raw"] = 99
+        with self.assertRaisesRegex(LocalValidatorError, "sell_quantity_mismatch"):
+            _stateful_roundtrip_provenance(
+                round_trip_id="localnet-roundtrip-0001", venue="pump",
+                mint=str(Pubkey.new_unique()), quote_mint=str(WSOL_MINT),
+                token_account=str(Pubkey.new_unique()), quote_account=buy["payer"],
+                buy=buy, sell=sell,
+            )
 
     def test_pumpswap_manifest_derives_pool_vaults_fee_config_and_buyback_ata(self):
         pool, mint = Pubkey.new_unique(), Pubkey.new_unique()
