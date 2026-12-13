@@ -37,6 +37,14 @@ def attempt(**overrides):
         "observed_at": "2026-12-12T08:00:00Z",
         "provider_count": 2,
         "provider_agreement": True,
+        "dual_rpc_reconciled": True,
+        "all_in_cost_complete": True,
+        "meta_fee_source": "finalized_transaction_meta",
+        "priority_fee_source": "finalized_compute_budget_message",
+        "jito_tip_evidence_complete": True,
+        "jito_tip_source": "finalized_system_program_transfer_instructions",
+        "rent_evidence_complete": True,
+        "rent_source": "finalized_system_create_and_token_close_instructions",
     }
     raw.update(overrides)
     return seal(raw)
@@ -54,7 +62,9 @@ class AllInAttemptCostTests(unittest.TestCase):
             attempt(status="confirmed_failure",
                     transaction_error={"InstructionError": [1, "Custom"]},
                     jito_tip_paid_lamports=0, rent_deposit_lamports=0,
-                    rent_refund_lamports=0)
+                    rent_refund_lamports=0,
+                    jito_tip_source="finalized_failed_transaction_atomic_rollback",
+                    rent_source="finalized_failed_transaction_atomic_rollback")
         ])
         self.assertEqual(rows[0].landed_failures, 1)
         self.assertEqual(rows[0].total_network_fee_lamports, 10_000)
@@ -67,6 +77,8 @@ class AllInAttemptCostTests(unittest.TestCase):
                     validate_attempt_cost(attempt(
                         status="confirmed_failure",
                         transaction_error={"InstructionError": [1, "Custom"]},
+                        jito_tip_source="finalized_failed_transaction_atomic_rollback",
+                        rent_source="finalized_failed_transaction_atomic_rollback",
                         **{field: 1},
                     ))
 
@@ -137,7 +149,9 @@ class AllInAttemptCostTests(unittest.TestCase):
         rows = [
             attempt(attempt_id="failed", status="confirmed_failure",
                     transaction_error={"InstructionError": [0, "Custom"]},
-                    rent_deposit_lamports=0, jito_tip_paid_lamports=0),
+                    rent_deposit_lamports=0, jito_tip_paid_lamports=0,
+                    jito_tip_source="finalized_failed_transaction_atomic_rollback",
+                    rent_source="finalized_failed_transaction_atomic_rollback"),
             attempt(attempt_id="success", status="confirmed_success",
                     rent_deposit_lamports=0, jito_tip_paid_lamports=0),
         ]
