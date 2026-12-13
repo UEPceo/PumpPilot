@@ -2,8 +2,8 @@
 
 > Documento de trabajo para que otro agente pueda seguir la tarea paso a paso.
 > Fecha de redacción: 10 dic 2026; última actualización: 13 dic 2026. Estado
-> del repositorio actualizado tras PR #485 y la revisión de C12; HEAD de `main` verificado:
-> `86d5be99ec4b274f6d1c35b6b8656f5292d0adc4`. La VPS no está verificada en este commit.
+> del repositorio actualizado tras PR #488 y auditoría C12; HEAD de `main` verificado:
+> `1e9459f80e22ca7dcbf52f164610a0fc7cd016ca`. La VPS no está verificada en este commit.
 > Último HEAD comunicado para la VPS:
 > `bf017f514becd47a98aad429f0e1e2137a023132`; no se ha verificado despliegue.
 > Los cambios de GitHub posteriores a ese checkout no implican despliegue.
@@ -692,7 +692,7 @@ Estado verificado en GitHub; no acredita despliegue en VPS:
 ## 12. Seguimiento de trabajo — 13 dic 2026, PR #488 y auditoría C12
 
 **Estado verificado en GitHub:**
-- `main` apunta a `e1e99fb472934bb1778d753fb921558f3bdbaf84` (merge de PR #488).
+- PR #488 quedó integrada mediante el merge commit `e1e99fb472934bb1778d753fb921558f3bdbaf84`; la actualización de este seguimiento quedó en `main` mediante el commit docs `1e9459f80e22ca7dcbf52f164610a0fc7cd016ca`.
 - CI del merge SHA: run `49108641942`, **7/7 jobs success**. La batería Devnet asociada terminó success como preflight; no se ejecutó un swap real.
 - PR #488 integra la traza stateful localnet descrita en C12.10. La migración 075 está en el repositorio, pero no se ha aplicado en VPS.
 - Esta verificación no acredita checkout/despliegue VPS ni aceptación operativa localnet.
