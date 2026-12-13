@@ -1169,6 +1169,40 @@ fn open_candidate_paper_position(
     }
 }
 
+fn load_candidate_strategy_inputs<F>(
+    mints: &[String], concurrency: usize, fetch: F,
+) -> HashMap<String, Result<String, String>>
+where
+    F: Fn(&str) -> Result<String, String> + Sync,
+{
+    let concurrency = concurrency.clamp(1, 8);
+    let mut seen = HashSet::new();
+    let unique = mints.iter()
+        .filter(|mint| seen.insert((*mint).clone()))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut results = HashMap::with_capacity(unique.len());
+    for batch in unique.chunks(concurrency) {
+        let fetched = thread::scope(|scope| {
+            let handles = batch.iter().map(|mint| {
+                let mint = mint.clone();
+                let fetch = &fetch;
+                scope.spawn(move || (mint.clone(), fetch(&mint)))
+            }).collect::<Vec<_>>();
+            handles.into_iter().map(|handle| handle.join()).collect::<Vec<_>>()
+        });
+        for (index, result) in fetched.into_iter().enumerate() {
+            match result {
+                Ok((mint, envelope)) => { results.insert(mint, envelope); }
+                Err(_) => {
+                    results.insert(batch[index].clone(), Err("strategy_input_fetch_worker_panicked".into()));
+                }
+            }
+        }
+    }
+    results
+}
+
 fn process_candidate_preselection(
     client: &PaperLedgerClient, account_id: &str,
     runtime: &mut AdaptiveNetEdgeRuntime, calibration_mode_allowed: bool,
@@ -1185,6 +1219,22 @@ fn process_candidate_preselection(
         return Err("candidate_queue_authorization_contract_violation".into());
     }
     let candidates = candidate_objects(&body)?;
+    let strategy_input_concurrency: usize = env::var("PAPER_STRATEGY_INPUT_FETCH_CONCURRENCY")
+        .unwrap_or_else(|_| "4".into()).parse()
+        .map_err(|_| "invalid_strategy_input_fetch_concurrency")?;
+    if !(1..=8).contains(&strategy_input_concurrency) {
+        return Err("strategy_input_fetch_concurrency_must_be_1_to_8".into());
+    }
+    // Fetch immutable source envelopes concurrently, then evaluate them in the
+    // original candidate order on the single mutable learner. This shortens
+    // the serial HTTP wait without racing learner state or weakening gates.
+    let candidate_mints = candidates.iter()
+        .filter_map(|object| json_field(object, "mint").map(str::to_owned))
+        .collect::<Vec<_>>();
+    let source_envelopes = load_candidate_strategy_inputs(
+        &candidate_mints, strategy_input_concurrency,
+        |mint| client.strategy_input_evidence(mint, account_id).map_err(|error| error.to_string()),
+    );
     let quote_size_lamports: u64 = env::var("PAPER_QUOTE_SIZE_LAMPORTS")
         .unwrap_or_else(|_| "100000000".into()).parse()
         .map_err(|_| "invalid_paper_quote_size_lamports")?;
@@ -1259,7 +1309,8 @@ fn process_candidate_preselection(
         // batch before any WATCH decisions reach Neon. Convert source/adapter errors
         // into durable, explicitly blocked observations; never promote them to entries.
         let evaluation = (|| -> Result<(String, String, String, String, String), String> {
-            let source_envelope = client.strategy_input_evidence(mint, account_id)
+            let source_envelope = source_envelopes.get(mint).cloned()
+                .unwrap_or_else(|| Err("candidate_strategy_input_prefetch_missing".into()))
                 .map_err(|error| format!("strategy_input_evidence_fetch:{error}"))?;
             // Do not spend Jupiter rate-limit capacity on candidates that the
             // typed StrategyInput and on-chain flow gates already reject.
