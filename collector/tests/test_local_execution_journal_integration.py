@@ -185,6 +185,46 @@ class LocalExecutionJournalIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     self.execution_id,
                 )
 
+    async def test_stateful_round_trip_event_is_durable_and_idempotent(self):
+        async with self.pool.acquire() as conn:
+            await reserve_execution(conn, self.request)
+            payload = {
+                "stateful_execution": True,
+                "stateful_execution_mode": "sequential_fork",
+                "stateful_cluster": "localnet",
+                "stateful_session_id": "c" * 64,
+                "stateful_context_sha256": "d" * 64,
+                "stateful_trace_sha256": "e" * 64,
+                "state_transition_count": 2,
+                "state_continuity_verified": True,
+                "stateful_trace": {"transitions": [{"index": 0}, {"index": 1}]},
+            }
+            await append_event(
+                conn, self.execution_id, "stateful_round_trip_reconciled",
+                "localnet", payload, signature=f"local-signature-{self.execution_id}", slot=123,
+            )
+            await append_event(
+                conn, self.execution_id, "stateful_round_trip_reconciled",
+                "localnet", payload, signature=f"local-signature-{self.execution_id}", slot=123,
+            )
+            row = await conn.fetchrow(
+                """SELECT event_type,payload FROM paper_local_execution_events
+                   WHERE execution_id=$1 AND event_type='stateful_round_trip_reconciled'""",
+                self.execution_id,
+            )
+            self.assertIsNotNone(row)
+            self.assertEqual(row["event_type"], "stateful_round_trip_reconciled")
+            stored = row["payload"]
+            if isinstance(stored, str):
+                stored = json.loads(stored)
+            self.assertEqual(stored, payload)
+            count = await conn.fetchval(
+                """SELECT COUNT(*) FROM paper_local_execution_events
+                   WHERE execution_id=$1 AND event_type='stateful_round_trip_reconciled'""",
+                self.execution_id,
+            )
+            self.assertEqual(count, 1)
+
     async def test_finalized_roundtrip_lifecycle_survives_reload_and_is_recoverable(self):
         async with self.pool.acquire() as conn:
             await reserve_execution(conn, self.request)
