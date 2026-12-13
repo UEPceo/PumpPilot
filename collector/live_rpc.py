@@ -1136,6 +1136,20 @@ def reconcile_finalized_attempt(
     rent = _rent_cashflow_evidence(
         message, meta, all_account_keys, pre_lamports, post_lamports, expected_wallet,
     )
+    if status == "confirmed_failure":
+        # Solana transactions are atomic: instruction transfers and account
+        # creation/closure are rolled back. Only meta.fee is charged.
+        jito = {
+            "jito_tip_paid_lamports": 0, "jito_tip_transfer_count": 0,
+            "jito_tip_transfers": [], "jito_tip_evidence_complete": True,
+            "jito_tip_source": "finalized_failed_transaction_atomic_rollback",
+        }
+        rent = {
+            "rent_deposit_lamports": 0, "rent_refund_lamports": 0,
+            "rent_still_locked_lamports": 0, "rent_deposit_accounts": [],
+            "rent_refund_accounts": [], "rent_evidence_complete": True,
+            "rent_source": "finalized_failed_transaction_atomic_rollback",
+        }
     all_in_complete = (
         priority is not None
         and jito is not None and jito.get("jito_tip_evidence_complete") is True
