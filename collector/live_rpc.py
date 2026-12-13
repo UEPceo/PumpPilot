@@ -1169,7 +1169,7 @@ def reconcile_finalized_attempt(
         "rent_refund_accounts": None if rent is None else rent["rent_refund_accounts"],
         "rent_evidence_complete": False if rent is None else rent["rent_evidence_complete"],
         "rent_source": None if rent is None else rent["rent_source"],
-        "all_in_cost_complete": all_in_complete,
+        "attempt_cost_evidence_complete": all_in_complete,
         "dual_rpc_reconciled": False,
     }
 
