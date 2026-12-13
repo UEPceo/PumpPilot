@@ -259,6 +259,14 @@ class ExecutionReadinessTests(unittest.TestCase):
         )
         self.assertIn("round_trip_transaction_identity_reused", self.assess(payload).reasons)
 
+    def test_stateful_fork_requires_explicit_null_parent_for_buy(self):
+        payload = evidence()
+        del payload["buy"]["simulation"]["stateful_fork"]["parent_transaction_sha256"]
+        self.assertIn(
+            "buy_stateful_fork_parent_transaction_mismatch",
+            self.assess(payload).reasons,
+        )
+
     def test_stateful_fork_sell_must_be_child_of_buy_transaction(self):
         payload = evidence()
         payload["sell"]["simulation"]["stateful_fork"]["parent_transaction_sha256"] = "f" * 64
