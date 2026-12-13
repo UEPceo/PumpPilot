@@ -112,7 +112,7 @@ async def main():
                          AND (newer.observed_at_ms,newer.created_at,newer.observation_id)
                              > (o.observed_at_ms,o.created_at,o.observation_id)
                      )
-                   ORDER BY i.created_at DESC,i.intent_id DESC LIMIT 1""",
+                   ORDER BY i.created_at ASC,i.intent_id ASC LIMIT 1""",
                 account_id,
             )
         if row is not None and row["age_ms"] is not None and 0 <= row["age_ms"] <= 120000:
