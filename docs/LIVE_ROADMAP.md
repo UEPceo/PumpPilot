@@ -655,3 +655,17 @@ Estado de GitHub, no de VPS:
 - **Operaciones:** no se han realizado cambios en VPS, servicios, base de datos, PAPER pause/freeze, signing, broadcast ni activación LIVE. El HEAD de VPS sigue siendo el último comunicado, no una verificación actual.
 
 La secuencia y las puertas de decisión de las secciones anteriores siguen vigentes; esta actualización no autoriza despliegue ni activación.
+
+
+## 11. Seguimiento de trabajo — 13 dic 2026, PR #485 integrada
+
+Estado verificado en GitHub; no acredita despliegue en VPS:
+
+- **PR #482** integrada: reconciliación de historial de rent por dirección pública de cuenta, con cobertura completa explícita, secuencia depósito→refund y rechazos fail-closed ante historial incompleto o ambiguo. La salida del helper no se considera prueba de historial completo por sí sola.
+- **PR #483** integrada: el validador de execution readiness exige contexto Mainnet y el mismo par de proveedores dual-RPC en blockhash, fee y simulación. Sigue siendo un validador; no hay productor Mainnet completo conectado.
+- **PR #484** integrada: aclara que un manifiesto de rent no acredita cobertura criptográfica/completa del historial; `rent_history_complete=false` permanece hasta evidencia verificable.
+- **PR #485** integrada en `main`, merge commit `84220b6f135f724c2cd25749e3f2c9baa2a4df97`. El P0 acceptance runner consume `paper_localnet_candidate_intents` y la observación de estrategia vigente, ejecuta un único intent con `PAPER_LOCALNET_WORKER_ONCE=true`, y usa una cuenta research única, separada de la cuenta PAPER de producción. El worker persistente sigue desactivado por defecto. El script valida BUY durable, recuperación, SELL, restauración del outcome e idempotencia; la ejecución real de esta aceptación en VPS sigue pendiente.
+- CI del head de #485: run `49102184924`, 7/7 jobs correctos. En el merge commit, CI run `49104317471` estaba en curso al actualizar este documento; no declarar aún el commit integrado como CI-green hasta que termine. La batería Devnet run `49104317431` terminó correctamente, pero su job de operación real quedó `skipped` tras el preflight read-only; no hubo swap Devnet.
+- **C12 sigue abierto y bloqueante:** no existe todavía un productor Mainnet end-to-end conectado a `assess_execution_readiness()` que pruebe BUY→SELL stateful, deltas same-bank y schedule completo de costes por venue. Las PR #483/#484 endurecen evidencia y contabilidad, pero no cambian `execution_ready=false` cuando falta cualquiera de esos datos.
+- **Siguiente secuencia de ingeniería:** (1) auditar el contrato y los productores actuales de quotes Pump curve/PumpSwap/Jupiter frente al esquema de `assess_execution_readiness()`; (2) implementar un productor venue-specific solo cuando pueda obtener transacción exacta y simulación stateful BUY→SELL, dual-RPC same-bank y fees completas; (3) añadir tests de integración productor→validador y casos negativos; (4) conectar PAPER solo después de pasar esos tests. Si un venue no permite reproducir el estado post-BUY, dejarlo `research_only` y no promoverlo a `execution_ready`.
+- **Operaciones:** no se han aplicado migraciones 072/073, no se ha ejecutado el acceptance script en VPS, no se ha desplegado ni activado el worker, no se ha descongelado PAPER y no se ha armado LIVE. La VPS no está verificada en el merge commit.
