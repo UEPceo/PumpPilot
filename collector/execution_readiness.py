@@ -406,6 +406,8 @@ def assess_execution_readiness(
         )
         buy_leg, sell_leg = evidence["buy"], evidence["sell"]
         buy_sim, sell_sim = buy_leg["simulation"], sell_leg["simulation"]
+        if buy_leg["transaction_sha256"] == sell_leg["transaction_sha256"]:
+            raise ExecutionEvidenceError("round_trip_transaction_identity_reused")
         buy_fork = _check_stateful_fork_lineage(
             buy_sim, direction="buy", expected_provider_ids=expected_provider_ids,
             expected_sequence=1, expected_parent_transaction_sha256=None,
