@@ -1132,11 +1132,27 @@ def reconcile_finalized_attempt(
     priority_fee = None if priority is None else priority["priority_fee_lamports"]
     if priority_fee is not None and priority_fee > fee:
         raise LiveExecutionError("live_priority_fee_exceeds_meta_fee")
-    jito = _jito_tip_evidence(message, meta, all_account_keys, expected_wallet)
-    rent = _rent_cashflow_evidence(
-        message, meta, all_account_keys, pre_lamports, post_lamports, expected_wallet,
-    )
-    all_in_complete = (
+    if status == "confirmed_failure":
+        # Solana transactions are atomic: instruction transfers and account
+        # creation/closure are rolled back. Only meta.fee is charged, so do not
+        # parse attempted state changes as paid tips or committed rent.
+        jito = {
+            "jito_tip_paid_lamports": 0, "jito_tip_transfer_count": 0,
+            "jito_tip_transfers": [], "jito_tip_evidence_complete": True,
+            "jito_tip_source": "finalized_failed_transaction_atomic_rollback",
+        }
+        rent = {
+            "rent_deposit_lamports": 0, "rent_refund_lamports": 0,
+            "rent_still_locked_lamports": 0, "rent_deposit_accounts": [],
+            "rent_refund_accounts": [], "rent_evidence_complete": True,
+            "rent_source": "finalized_failed_transaction_atomic_rollback",
+        }
+    else:
+        jito = _jito_tip_evidence(message, meta, all_account_keys, expected_wallet)
+        rent = _rent_cashflow_evidence(
+            message, meta, all_account_keys, pre_lamports, post_lamports, expected_wallet,
+        )
+    attempt_cost_complete = (
         priority is not None
         and jito is not None and jito.get("jito_tip_evidence_complete") is True
         and rent is not None and rent.get("rent_evidence_complete") is True
@@ -1149,6 +1165,7 @@ def reconcile_finalized_attempt(
         "finalized_slot": slot,
         "observed_at": observed_at,
         "meta_fee_lamports": fee,
+        "meta_fee_source": "finalized_transaction_meta",
         "network_fee_lamports": fee,
         "wallet_native_delta_lamports": post_lamports[0] - pre_lamports[0],
         "transaction_error": error,
@@ -1168,7 +1185,7 @@ def reconcile_finalized_attempt(
         "rent_refund_accounts": None if rent is None else rent["rent_refund_accounts"],
         "rent_evidence_complete": False if rent is None else rent["rent_evidence_complete"],
         "rent_source": None if rent is None else rent["rent_source"],
-        "all_in_cost_complete": all_in_complete,
+        "attempt_cost_evidence_complete": attempt_cost_complete,
         "dual_rpc_reconciled": False,
     }
 
