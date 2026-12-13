@@ -866,9 +866,49 @@ def _rent_cashflow_evidence(
                 "account_index": new_account_index,
             })
         elif discriminator == 3:
-            # CreateAccountWithSeed needs a separate seed/layout parser; never silently treat it as zero rent.
+            # CreateAccountWithSeed uses bincode:
+            # u32 variant, Pubkey base, u64-length-prefixed UTF-8 seed,
+            # u64 lamports, u64 space, Pubkey owner.
+            # Only count it when the derived address and finalized token-account
+            # balance both bind to this exact wallet-funded account.
             if row["account_addresses"] and row["account_addresses"][0] == expected_wallet:
-                return None
+                data = row["data"]
+                if len(row["account_indexes"]) != 3 or len(data) < 92:
+                    return None
+                seed_len = int.from_bytes(data[36:44], "little")
+                if seed_len > 32 or len(data) != 92 + seed_len:
+                    return None
+                try:
+                    from solders.pubkey import Pubkey
+                    base = Pubkey.from_bytes(data[4:36])
+                    seed = data[44:44 + seed_len].decode("utf-8")
+                    lamports_offset = 44 + seed_len
+                    lamports = int.from_bytes(data[lamports_offset:lamports_offset + 8], "little")
+                    space = int.from_bytes(data[lamports_offset + 8:lamports_offset + 16], "little")
+                    owner = Pubkey.from_bytes(data[lamports_offset + 16:lamports_offset + 48])
+                    derived = Pubkey.create_with_seed(base, seed, owner)
+                except Exception:
+                    return None
+                _payer_index, new_account_index, _base_index = row["account_indexes"]
+                if (row["account_addresses"][2] != str(base)
+                        or row["account_addresses"][1] != str(derived)
+                        or str(owner) not in _TOKEN_PROGRAMS):
+                    return None
+                if (lamports <= 0 or space <= 0
+                        or pre_lamports[new_account_index] != 0
+                        or post_lamports[new_account_index] < lamports
+                        or new_account_index in close_instruction_indexes):
+                    return None
+                token = post_tokens.get(new_account_index)
+                if (token is None or token["owner"] != expected_wallet
+                        or new_account_index in pre_tokens):
+                    return None
+                deposits += lamports
+                deposit_accounts.append({
+                    "account": row["account_addresses"][1],
+                    "lamports": lamports,
+                    "account_index": new_account_index,
+                })
 
     # An ATA create must be backed by a matching wallet-funded SystemProgram CreateAccount.
     for row in rows:
