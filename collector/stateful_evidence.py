@@ -157,14 +157,17 @@ def validate_recomputable_stateful_evidence(evidence: dict[str, Any], expected_p
         for field in balance_fields:
             if transition.get(field) != sim.get(field):
                 raise ExecutionEvidenceError(f"stateful_trace_{direction}_{field}_mismatch")
-        if transition.get("token_delta_raw") != sim.get("post_token_raw", 0) - sim.get("pre_token_raw", 0):
+        raw_balance_fields = ("pre_token_raw", "post_token_raw", "pre_quote_lamports", "post_quote_lamports")
+        if any(isinstance(sim.get(field), bool) or not isinstance(sim.get(field), int) for field in raw_balance_fields):
+            raise ExecutionEvidenceError(f"stateful_trace_{direction}_balance_evidence_invalid")
+        if transition.get("token_delta_raw") != sim["post_token_raw"] - sim["pre_token_raw"]:
             raise ExecutionEvidenceError(f"stateful_trace_{direction}_token_delta_mismatch")
-        if transition.get("quote_delta_lamports") != sim.get("post_quote_lamports", 0) - sim.get("pre_quote_lamports", 0):
+        if transition.get("quote_delta_lamports") != sim["post_quote_lamports"] - sim["pre_quote_lamports"]:
             raise ExecutionEvidenceError(f"stateful_trace_{direction}_quote_delta_mismatch")
         schedule = leg.get("fee_schedule")
         if not isinstance(schedule, dict) or transition.get("fee_schedule_digest") != schedule.get("account_digest"):
             raise ExecutionEvidenceError(f"stateful_trace_{direction}_fee_schedule_digest_mismatch")
-        trace_costs = transition.get("cost_components_lamports")
+        trace_costs = transition.get("cost_components")
         if not isinstance(trace_costs, dict):
             raise ExecutionEvidenceError(f"stateful_trace_{direction}_cost_components_missing")
         for field in ("protocol_fee_lamports", "creator_fee_lamports", "lp_fee_lamports",
