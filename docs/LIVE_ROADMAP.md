@@ -2,8 +2,8 @@
 
 > Documento de trabajo para que otro agente pueda seguir la tarea paso a paso.
 > Fecha de redacción: 10 dic 2026; última actualización: 13 dic 2026. Estado
-> del repositorio actualizado tras PR #485; HEAD de `main` verificado:
-> `84220b6f135f724c2cd25749e3f2c9baa2a4df97`. La VPS no está verificada en este commit.
+> del repositorio actualizado tras PR #485 y la revisión de C12; HEAD de `main` verificado:
+> `86d5be99ec4b274f6d1c35b6b8656f5292d0adc4`. La VPS no está verificada en este commit.
 > Último HEAD comunicado para la VPS:
 > `bf017f514becd47a98aad429f0e1e2137a023132`; no se ha verificado despliegue.
 > Los cambios de GitHub posteriores a ese checkout no implican despliegue.
@@ -24,7 +24,7 @@ haya cohorte cerrada, `expected_gross_edge_fraction` sigue en `None`,
 fail-closed. Si el edge no aparece en los datos, se alarga la calibración; no
 se fabrica un número para abrir la puerta.
 
-## 1. Estado actual verificado (13 dic 2026, `main @ 84220b6`)
+## 1. Estado actual verificado (13 dic 2026, `main @ 86d5be9`)
 
 El baseline LIVE y C13 (#425) siguen integrados. Las PR #449, #452, #453 y
 #454 están fusionadas en `main`; #454 añade el gate de wash coordinado de alta
