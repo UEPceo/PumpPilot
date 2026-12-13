@@ -227,6 +227,23 @@ class ExecutionReadinessTests(unittest.TestCase):
             self.assess(payload).reasons,
         )
 
+    def test_sequential_round_trip_pays_ata_rent_only_on_buy(self):
+        payload = evidence()
+        payload["buy"]["ata"]["state"] = "create"
+        payload["buy"]["ata"]["rent_lamports"] = 2_039_280
+        payload["buy"]["simulation"]["rent_lamports"] = 2_039_280
+        result = self.assess(payload)
+        self.assertTrue(result.execution_ready)
+        self.assertEqual(result.buy_all_in_fees_lamports, 2_149_280)
+        self.assertEqual(result.sell_all_in_fees_lamports, 110_000)
+
+    def test_sell_cannot_create_a_second_ata_after_buy(self):
+        payload = evidence()
+        payload["sell"]["ata"]["state"] = "create"
+        payload["sell"]["ata"]["rent_lamports"] = 2_039_280
+        payload["sell"]["simulation"]["rent_lamports"] = 2_039_280
+        self.assertIn("sell_ata_must_exist_after_buy", self.assess(payload).reasons)
+
     def test_ata_must_match_expected_mint_and_owner(self):
         payload = evidence()
         payload["buy"]["ata"]["mint"] = "So11111111111111111111111111111111111111113"
