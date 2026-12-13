@@ -176,6 +176,8 @@ class NetRoundTrip:
     total_entry_cost_lamports: int
     # Cash required includes economic entry cost plus rent locked on both legs.
     total_cash_requirement_lamports: int
+    buy_rent_locked_lamports: int
+    sell_rent_locked_lamports: int
     total_rent_locked_lamports: int
     net_exit_proceeds_lamports: int
     net_pnl_lamports: int
@@ -261,6 +263,8 @@ def calculate_net_round_trip(
         sellable_tokens_raw=amounts.sell_token_input_raw - amounts.sell_transfer_fee_tokens_raw,
         total_entry_cost_lamports=entry,
         total_cash_requirement_lamports=cash_requirement,
+        buy_rent_locked_lamports=amounts.buy_rent_lamports,
+        sell_rent_locked_lamports=amounts.sell_rent_lamports,
         total_rent_locked_lamports=rent_locked,
         net_exit_proceeds_lamports=exit_net,
         net_pnl_lamports=pnl,
