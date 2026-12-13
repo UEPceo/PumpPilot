@@ -117,6 +117,10 @@ def validate_attempt_cost(raw: Any) -> AttemptCost:
             raise AttemptCostError("failed_attempt_error_missing")
         if status == "confirmed_success" and raw.get("transaction_error") not in (None, "", False):
             raise AttemptCostError("successful_attempt_has_error")
+        # Solana transaction state changes are atomic. A landed failure pays
+        # meta.fee, but cannot commit a Jito transfer or account rent movement.
+        if status == "confirmed_failure" and (tip != 0 or rent_deposit != 0 or rent_refund != 0):
+            raise AttemptCostError("failed_attempt_has_state_change_costs")
         base_fee = total_fee - priority_fee
         # The RPC meta.fee is already the complete network fee. Do not add
         # priority fee to it a second time.
