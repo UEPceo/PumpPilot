@@ -397,5 +397,31 @@ class ExecutionReadinessTests(unittest.TestCase):
         self.assertIn("sell_simulation_provider_identity_mismatch", self.assess(payload).reasons)
 
 
+    def test_stateful_context_digest_is_recomputed(self):
+        payload = evidence()
+        payload["stateful_context_manifest"]["venue"] = "forged_venue"
+        self.assertIn("stateful_context_digest_not_recomputable", self.assess(payload).reasons)
+
+    def test_stateful_trace_digest_is_recomputed(self):
+        payload = evidence()
+        payload["stateful_trace"][0]["transition_index"] = 1
+        self.assertIn("stateful_trace_transition_order_invalid", self.assess(payload).reasons)
+
+    def test_transaction_bytes_are_bound_to_leg_hash(self):
+        payload = evidence()
+        payload["stateful_trace"][0]["transaction_bytes_base64"] = base64.b64encode(b"tampered").decode()
+        self.assertIn("stateful_trace_transaction_digest_mismatch", self.assess(payload).reasons)
+
+    def test_route_account_manifest_must_be_sorted_unique_and_recomputed(self):
+        payload = evidence()
+        payload["stateful_context_manifest"]["route_state_accounts"].append(OWNER)
+        self.assertIn("stateful_manifest_route_accounts_invalid", self.assess(payload).reasons)
+
+    def test_source_rpc_attestations_must_be_independent_and_agree(self):
+        payload = evidence()
+        payload["stateful_context_manifest"]["source_rpc_attestations"][1]["provider_id"] = "rpc-a.example"
+        payload["stateful_context_sha256"] = _canonical_digest(payload["stateful_context_manifest"])
+        self.assertIn("stateful_manifest_source_providers_not_independent", self.assess(payload).reasons)
+
 if __name__ == "__main__":
     unittest.main()
