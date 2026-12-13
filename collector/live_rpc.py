@@ -1304,6 +1304,8 @@ def reconcile_rent_account_history(
         refunds = attempt.get("rent_refund_accounts")
         if not isinstance(deposits, list) or not isinstance(refunds, list):
             raise LiveExecutionError("live_rent_history_account_events_missing")
+        if status == "confirmed_failure" and (deposits or refunds):
+            raise LiveExecutionError("live_rent_history_failed_attempt_has_rent_events")
         normalized = {
             "signature": signature, "slot": slot, "status": status,
             "deposits": deposits, "refunds": refunds,
@@ -1316,6 +1318,8 @@ def reconcile_rent_account_history(
     events_by_account: dict[str, list[dict[str, Any]]] = {}
     for record in unique.values():
         slot, signature = record["slot"], record["signature"]
+        deposits_by_address: dict[str, dict[str, Any]] = {}
+        refunds_by_address: dict[str, dict[str, Any]] = {}
         for kind, entries in (("deposit", record["deposits"]), ("refund", record["refunds"])):
             seen_in_attempt: set[str] = set()
             for item in entries:
@@ -1331,10 +1335,17 @@ def reconcile_rent_account_history(
                 if address in seen_in_attempt:
                     raise LiveExecutionError("live_rent_history_duplicate_account_event")
                 seen_in_attempt.add(address)
+                same_kind = deposits_by_address if kind == "deposit" else refunds_by_address
+                same_kind[address] = item
                 events_by_account.setdefault(address, []).append({
                     "slot": slot, "signature": signature, "kind": kind,
                     "lamports": amount, "account_index": account_index,
                 })
+        for address in deposits_by_address.keys() & refunds_by_address.keys():
+            if deposits_by_address[address]["account_index"] != refunds_by_address[address]["account_index"]:
+                raise LiveExecutionError("live_rent_history_same_transaction_account_index_disagreement")
+            if deposits_by_address[address]["lamports"] != refunds_by_address[address]["lamports"]:
+                raise LiveExecutionError("live_rent_history_same_transaction_amount_mismatch")
 
     account_results: list[dict[str, Any]] = []
     total_deposits = total_refunds = total_locked = 0
@@ -1386,7 +1397,7 @@ def reconcile_rent_account_history(
         "rent_refund_lamports": total_refunds,
         "rent_still_locked_lamports": total_locked,
         "rent_accounts": account_results,
-        "idempotent_signature_count": len(unique),
+        "duplicate_replay_count": len(attempts) - len(unique),
     }
 
 def reconcile_finalized_swap(
