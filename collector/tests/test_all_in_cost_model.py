@@ -37,12 +37,36 @@ def attempt(**overrides):
         "observed_at": "2026-12-12T08:00:00Z",
         "provider_count": 2,
         "provider_agreement": True,
+        "dual_rpc_reconciled": True,
+        "attempt_cost_evidence_complete": True,
+        "meta_fee_source": "finalized_transaction_meta",
+        "priority_fee_source": "finalized_compute_budget_message",
+        "jito_tip_evidence_complete": True,
+        "jito_tip_source": "finalized_system_program_transfer_instructions",
+        "rent_evidence_complete": True,
+        "rent_source": "finalized_system_create_and_token_close_instructions",
     }
     raw.update(overrides)
     return seal(raw)
 
 
 class AllInAttemptCostTests(unittest.TestCase):
+    def test_completeness_flags_without_component_provenance_fail_closed(self):
+        cases = (
+            ("meta_fee_source", "attempt_meta_fee_provenance_missing"),
+            ("priority_fee_source", "attempt_priority_fee_provenance_missing"),
+            ("jito_tip_evidence_complete", "attempt_jito_evidence_incomplete"),
+            ("rent_evidence_complete", "attempt_rent_evidence_incomplete"),
+        )
+        for field, expected in cases:
+            with self.subTest(field=field):
+                raw = attempt()
+                raw.pop("evidence_sha256", None)
+                raw.pop(field, None)
+                raw = seal(raw)
+                with self.assertRaisesRegex(AttemptCostError, expected):
+                    validate_attempt_cost(raw)
+
     def test_priority_fee_is_included_in_meta_fee_not_double_counted(self):
         row = validate_attempt_cost(attempt())
         self.assertEqual(row.base_fee_lamports, 6_000)
@@ -54,7 +78,9 @@ class AllInAttemptCostTests(unittest.TestCase):
             attempt(status="confirmed_failure",
                     transaction_error={"InstructionError": [1, "Custom"]},
                     jito_tip_paid_lamports=0, rent_deposit_lamports=0,
-                    rent_refund_lamports=0)
+                    rent_refund_lamports=0,
+                    jito_tip_source="finalized_failed_transaction_atomic_rollback",
+                    rent_source="finalized_failed_transaction_atomic_rollback")
         ])
         self.assertEqual(rows[0].landed_failures, 1)
         self.assertEqual(rows[0].total_network_fee_lamports, 10_000)
@@ -67,6 +93,8 @@ class AllInAttemptCostTests(unittest.TestCase):
                     validate_attempt_cost(attempt(
                         status="confirmed_failure",
                         transaction_error={"InstructionError": [1, "Custom"]},
+                        jito_tip_source="finalized_failed_transaction_atomic_rollback",
+                        rent_source="finalized_failed_transaction_atomic_rollback",
                         **{field: 1},
                     ))
 
@@ -137,13 +165,24 @@ class AllInAttemptCostTests(unittest.TestCase):
         rows = [
             attempt(attempt_id="failed", status="confirmed_failure",
                     transaction_error={"InstructionError": [0, "Custom"]},
-                    rent_deposit_lamports=0, jito_tip_paid_lamports=0),
+                    rent_deposit_lamports=0, jito_tip_paid_lamports=0,
+                    jito_tip_source="finalized_failed_transaction_atomic_rollback",
+                    rent_source="finalized_failed_transaction_atomic_rollback"),
             attempt(attempt_id="success", status="confirmed_success",
                     rent_deposit_lamports=0, jito_tip_paid_lamports=0),
         ]
         result = apply_all_in_attempt_costs({"trade-1": 500_000}, rows)
-        self.assertEqual(result["trade-1"]["all_in_attempt_cost_lamports"], 20_000)
-        self.assertEqual(result["trade-1"]["net_after_attempt_cash_cost_lamports"], 480_000)
+        self.assertEqual(result["trade-1"]["realized_attempt_cost_lamports"], 20_000)
+        self.assertEqual(result["trade-1"]["net_after_realized_attempt_cost_lamports"], 480_000)
+
+    def test_locked_rent_is_cash_requirement_not_realized_pnl_loss(self):
+        raw = attempt(rent_refund_lamports=0)
+        result = apply_all_in_attempt_costs({"trade-1": 500_000}, [raw])
+        row = result["trade-1"]
+        self.assertEqual(row["realized_attempt_cost_lamports"], 12_000)
+        self.assertEqual(row["all_in_attempt_cash_requirement_lamports"], 2_051_280)
+        self.assertEqual(row["rent_still_locked_lamports"], 2_039_280)
+        self.assertEqual(row["net_after_realized_attempt_cost_lamports"], 488_000)
 
     def test_costs_without_closed_trade_result_are_not_dropped(self):
         with self.assertRaisesRegex(AttemptCostError, "costs_without_closed_trade_pnl"):

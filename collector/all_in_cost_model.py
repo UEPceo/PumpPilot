@@ -48,6 +48,7 @@ class TradeAttemptCosts:
     priority_fee_lamports: int
     total_network_fee_lamports: int
     jito_tip_paid_lamports: int
+    realized_attempt_cost_lamports: int
     rent_deposit_lamports: int
     rent_refund_lamports: int
     rent_still_locked_lamports: int
@@ -104,6 +105,18 @@ def validate_attempt_cost(raw: Any) -> AttemptCost:
         raise AttemptCostError("attempt_dual_rpc_proof_missing")
 
     if status in _LANDED:
+        if raw.get("dual_rpc_reconciled") is not True:
+            raise AttemptCostError("attempt_dual_rpc_proof_missing")
+        if raw.get("attempt_cost_evidence_complete") is not True:
+            raise AttemptCostError("attempt_cost_evidence_incomplete")
+        if raw.get("meta_fee_source") != "finalized_transaction_meta":
+            raise AttemptCostError("attempt_meta_fee_provenance_missing")
+        if raw.get("priority_fee_source") != "finalized_compute_budget_message":
+            raise AttemptCostError("attempt_priority_fee_provenance_missing")
+        if raw.get("jito_tip_evidence_complete") is not True:
+            raise AttemptCostError("attempt_jito_evidence_incomplete")
+        if raw.get("rent_evidence_complete") is not True:
+            raise AttemptCostError("attempt_rent_evidence_incomplete")
         total_fee = _amount(raw.get("meta_fee_lamports"), "meta_fee_lamports")
         priority_fee = _amount(raw.get("priority_fee_lamports"), "priority_fee_lamports")
         tip = _amount(raw.get("jito_tip_paid_lamports"), "jito_tip_paid_lamports")
@@ -115,6 +128,16 @@ def validate_attempt_cost(raw: Any) -> AttemptCost:
             raise AttemptCostError("rent_refund_exceeds_observed_rent_balance")
         if status == "confirmed_failure" and raw.get("transaction_error") in (None, "", False):
             raise AttemptCostError("failed_attempt_error_missing")
+        if status == "confirmed_failure":
+            if raw.get("jito_tip_source") != "finalized_failed_transaction_atomic_rollback":
+                raise AttemptCostError("failed_attempt_tip_rollback_proof_missing")
+            if raw.get("rent_source") != "finalized_failed_transaction_atomic_rollback":
+                raise AttemptCostError("failed_attempt_rent_rollback_proof_missing")
+        else:
+            if raw.get("jito_tip_source") != "finalized_system_program_transfer_instructions":
+                raise AttemptCostError("attempt_jito_tip_provenance_missing")
+            if raw.get("rent_source") != "finalized_system_create_and_token_close_instructions":
+                raise AttemptCostError("attempt_rent_provenance_missing")
         if status == "confirmed_success" and raw.get("transaction_error") not in (None, "", False):
             raise AttemptCostError("successful_attempt_has_error")
         # Solana transaction state changes are atomic. A landed failure pays
@@ -190,6 +213,10 @@ def aggregate_trade_attempt_costs(attempts: Iterable[dict[str, Any]]) -> tuple[T
             priority_fee_lamports=sum(x.priority_fee_lamports for x in rows),
             total_network_fee_lamports=sum(x.total_network_fee_lamports for x in rows),
             jito_tip_paid_lamports=sum(x.jito_tip_paid_lamports for x in rows),
+            realized_attempt_cost_lamports=(
+                sum(x.total_network_fee_lamports for x in rows)
+                + sum(x.jito_tip_paid_lamports for x in rows)
+            ),
             rent_deposit_lamports=rent_deposit,
             rent_refund_lamports=rent_refund,
             rent_still_locked_lamports=max(0, rent_deposit - rent_refund),
@@ -202,11 +229,13 @@ def apply_all_in_attempt_costs(
     gross_pnl_by_trade: dict[str, int],
     attempt_costs: Iterable[dict[str, Any]],
 ) -> dict[str, dict[str, int]]:
-    """Subtract actual attempt cash costs from gross trade PnL, without fee double-counting.
+    """Apply realized attempt costs to gross PnL and report rent liquidity separately.
 
-    gross_pnl_by_trade must exclude network fees, tips and rent cash movements;
-    it must be derived from swap-side quote/token deltas, not wallet lamport deltas.
-    Trades with costs but no closed gross PnL are rejected rather than silently dropped.
+    Gross PnL must exclude network fees, tips and rent cash movements and must
+    come from swap-side quote/token deltas, not wallet lamport deltas. Refundable
+    rent still locked is a cash requirement, not a realized loss. It is not
+    deducted from economic PnL unless a separate finalized closure proves loss.
+    Trades with costs but no closed gross PnL are rejected.
     """
     if not isinstance(gross_pnl_by_trade, dict) or not gross_pnl_by_trade:
         raise AttemptCostError("gross_trade_pnl_missing")
@@ -216,15 +245,21 @@ def apply_all_in_attempt_costs(
         if isinstance(pnl, bool) or not isinstance(pnl, int):
             raise AttemptCostError("gross_trade_pnl_invalid")
     totals = aggregate_trade_attempt_costs(attempt_costs)
-    cost_map = {x.trade_id: x.all_in_cash_cost_lamports for x in totals}
+    cost_map = {x.trade_id: x.realized_attempt_cost_lamports for x in totals}
+    cash_map = {x.trade_id: x.all_in_cash_cost_lamports for x in totals}
+    locked_map = {x.trade_id: x.rent_still_locked_lamports for x in totals}
     if set(cost_map) - set(gross_pnl_by_trade):
         raise AttemptCostError("costs_without_closed_trade_pnl")
     result = {}
     for trade_id, gross in gross_pnl_by_trade.items():
-        costs = cost_map.get(trade_id, 0)
+        realized_costs = cost_map.get(trade_id, 0)
+        cash_requirement = cash_map.get(trade_id, 0)
+        locked_rent = locked_map.get(trade_id, 0)
         result[trade_id] = {
             "gross_pnl_lamports": gross,
-            "all_in_attempt_cost_lamports": costs,
-            "net_after_attempt_cash_cost_lamports": gross - costs,
+            "realized_attempt_cost_lamports": realized_costs,
+            "all_in_attempt_cash_requirement_lamports": cash_requirement,
+            "rent_still_locked_lamports": locked_rent,
+            "net_after_realized_attempt_cost_lamports": gross - realized_costs,
         }
     return result
