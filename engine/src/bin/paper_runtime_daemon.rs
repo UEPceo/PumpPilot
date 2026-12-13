@@ -455,13 +455,18 @@ fn assess_paper_risk_budget(
     snapshot: &str,
     quote_size_lamports: u64,
 ) -> Result<PaperRiskBudget, &'static str> {
-    if json_field(snapshot, "reconciliation") != Some("passed") {
+    if json_field(snapshot, "reconciliation") != Some("passed")
+        || json_field(snapshot, "source") != Some("postgresql_fill_ledger") {
         return Err("paper_account_snapshot_not_reconciled");
     }
     let account = json_raw_value(snapshot, "account")
         .ok_or("paper_account_snapshot_account_missing")?;
     let risk = json_raw_value(snapshot, "risk")
         .ok_or("paper_account_snapshot_risk_missing")?;
+    if json_field(risk, "mark_to_market_available") != Some("false")
+        || json_field(risk, "risk_snapshot_completeness") != Some("partial") {
+        return Err("paper_equity_basis_not_conservative");
+    }
     if json_field(account, "account_mode") != Some("research") {
         return Err("paper_risk_budget_requires_research_account");
     }
@@ -486,6 +491,20 @@ fn assess_paper_risk_budget(
         .ok_or("paper_risk_fraction_missing")?;
     let stop_distance = number(account, "stop_distance_fraction")
         .ok_or("paper_stop_distance_missing")?;
+    let daily_pnl = number(risk, "daily_realized_pnl_24h_sol")
+        .ok_or("paper_daily_pnl_missing")?;
+    let open_positions = json_field(risk, "open_position_count")
+        .and_then(|value| value.parse::<usize>().ok())
+        .ok_or("paper_open_position_count_missing")?;
+    let max_open_positions = json_field(account, "max_open_positions")
+        .and_then(|value| value.parse::<usize>().ok())
+        .ok_or("paper_max_open_positions_missing")?;
+    if max_open_positions == 0 || open_positions >= max_open_positions {
+        return Err("paper_open_position_limit_reached");
+    }
+    if daily_pnl.is_finite() && daily_pnl <= -(equity * 0.02) {
+        return Err("paper_daily_loss_limit_reached");
+    }
     if !equity.is_finite() || equity <= 0.0
         || !available.is_finite() || available < 0.0
         || !exposure.is_finite() || exposure < 0.0
