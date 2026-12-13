@@ -29,7 +29,7 @@ def _digest(value: Any, reason: str) -> str:
     return value
 
 
-def validate_recomputable_stateful_evidence(evidence: dict[str, Any]) -> None:
+def validate_recomputable_stateful_evidence(evidence: dict[str, Any], expected_provider_ids: set[str]) -> None:
     """Reject opaque hashes: recompute manifest and ordered BUY→SELL trace digests."""
     manifest = evidence.get("stateful_context_manifest")
     if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
@@ -81,6 +81,8 @@ def validate_recomputable_stateful_evidence(evidence: dict[str, Any]) -> None:
             raise ExecutionEvidenceError("stateful_manifest_source_observation_time_missing")
     if len(set(provider_ids)) != 2:
         raise ExecutionEvidenceError("stateful_manifest_source_providers_not_independent")
+    if set(provider_ids) != expected_provider_ids:
+        raise ExecutionEvidenceError("stateful_manifest_source_provider_pair_mismatch")
     if abs(slots[0] - slots[1]) > 2:
         raise ExecutionEvidenceError("stateful_manifest_source_slots_disagree")
 
