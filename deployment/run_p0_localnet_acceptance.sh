@@ -23,7 +23,7 @@ fi
 
 P0_TEST_ACCOUNT_ID=""
 ROUND_TRIP_ID=""
-RUN_LABEL="PumpPilot P0 intent acceptance $(date -u +%Y%m%dT%H%M%S)-$"
+RUN_LABEL="PumpPilot P0 intent acceptance $(date -u +%Y%m%dT%H%M%S)-${BASHPID}"
 cleanup() {
   set +e
   if [[ -n "$P0_TEST_ACCOUNT_ID" ]]; then
