@@ -205,6 +205,8 @@ def calculate_net_round_trip(
     Token transfer fees are supplied as exact raw token deltas from the fee config.
     Network, priority, rent and Jito costs remain separate accounting components.
     """
+    if isinstance(max_fee_bps, bool) or not isinstance(max_fee_bps, int) or not 0 <= max_fee_bps <= 10_000:
+        raise NetQuoteError("max_fee_bps_invalid")
     if any(value is None for value in (fees.protocol_fee_bps, fees.creator_fee_bps,
                                         fees.lp_fee_bps, fees.block0_fee_bps)):
         raise NetQuoteError("fee_schedule_incomplete")
@@ -236,8 +238,6 @@ def calculate_net_round_trip(
             raise NetQuoteError("legacy_token_fee_epoch_unexpected")
     else:
         raise NetQuoteError("token_program_unknown")
-    if isinstance(max_fee_bps, bool) or not isinstance(max_fee_bps, int) or not 0 <= max_fee_bps <= 10_000:
-        raise NetQuoteError("max_fee_bps_invalid")
 
     required_execution_costs = (
         "buy_priority_fee_lamports", "sell_priority_fee_lamports",
