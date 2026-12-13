@@ -23,6 +23,7 @@ fi
 
 P0_TEST_ACCOUNT_ID=""
 ROUND_TRIP_ID=""
+RUN_LABEL="PumpPilot P0 intent acceptance $(date -u +%Y%m%dT%H%M%S)-$"
 cleanup() {
   set +e
   if [[ -n "$P0_TEST_ACCOUNT_ID" ]]; then
@@ -37,13 +38,13 @@ echo "Building API, collector, PAPER runtime and isolated localnet worker/runner
 "${COMPOSE[@]}" up -d api collector
 
 echo "Creating an isolated research account for this localnet acceptance run"
-P0_TEST_ACCOUNT_ID="$("${COMPOSE[@]}" exec -T api python - <<'PY'
-import asyncio, os
+P0_TEST_ACCOUNT_ID="$("${COMPOSE[@]}" exec -T api python - "$RUN_LABEL" <<'PY'
+import asyncio, os, sys
 import asyncpg
 from collector.paper_ledger import create_paper_account
 
 async def main():
-    label = "PumpPilot P0 intent acceptance"
+    label = sys.argv[1]
     pool = await asyncpg.create_pool(os.environ["DATABASE_URL"], min_size=1, max_size=2)
     try:
         async with pool.acquire() as conn:
