@@ -143,6 +143,12 @@ class PumpFeeQuoteIntegrationTests(unittest.IsolatedAsyncioTestCase):
             sell_block0_fee_lamports=0,
             buy_network_fee_lamports=5_000,
             sell_network_fee_lamports=5_000,
+            buy_priority_fee_lamports=0,
+            sell_priority_fee_lamports=0,
+            buy_rent_lamports=0,
+            sell_rent_lamports=0,
+            buy_jito_tip_lamports=0,
+            sell_jito_tip_lamports=0,
         )
         result, rates, provenance = calculate_pump_net_round_trip(
             curve_state=self.curve, global_evidence=self.global_ev,

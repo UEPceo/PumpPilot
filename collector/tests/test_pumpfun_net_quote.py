@@ -36,10 +36,36 @@ class PumpNetQuoteTests(unittest.TestCase):
         result = calculate_net_round_trip(fee_evidence(), amounts())
         self.assertEqual(result.received_tokens_raw, 990_000)
         self.assertEqual(result.sellable_tokens_raw, 980_100)
-        self.assertEqual(result.total_entry_cost_lamports, 103_554_280)
+        self.assertEqual(result.total_entry_cost_lamports, 101_515_000)
+        self.assertEqual(result.total_cash_requirement_lamports, 103_569_280)
+        self.assertEqual(result.buy_rent_locked_lamports, 2_039_280)
+        self.assertEqual(result.sell_rent_locked_lamports, 0)
+        self.assertEqual(result.total_rent_locked_lamports, 2_039_280)
         self.assertEqual(result.net_exit_proceeds_lamports, 118_185_000)
-        self.assertEqual(result.net_pnl_lamports, 14_630_720)
-        self.assertEqual(result.net_return_bps, 1412)
+        self.assertEqual(result.net_pnl_lamports, 16_670_000)
+        self.assertEqual(result.net_return_bps, 1609)
+
+    def test_rent_on_both_legs_changes_cash_requirement_not_realized_pnl(self):
+        result = calculate_net_round_trip(
+            fee_evidence(),
+            amounts(buy_rent_lamports=1_000, sell_rent_lamports=2_000),
+        )
+        self.assertEqual(result.buy_rent_locked_lamports, 1_000)
+        self.assertEqual(result.sell_rent_locked_lamports, 2_000)
+        self.assertEqual(result.total_rent_locked_lamports, 3_000)
+        self.assertEqual(result.total_cash_requirement_lamports, 101_533_000)
+        self.assertEqual(result.net_pnl_lamports, 16_670_000)
+        self.assertEqual(result.net_return_bps, 1641)
+
+    def test_priority_rent_and_jito_costs_must_be_explicit_not_defaulted_to_zero(self):
+        for field in (
+            "buy_priority_fee_lamports", "sell_priority_fee_lamports",
+            "buy_rent_lamports", "sell_rent_lamports",
+            "buy_jito_tip_lamports", "sell_jito_tip_lamports",
+        ):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(NetQuoteError, field + "_missing"):
+                    calculate_net_round_trip(fee_evidence(), amounts(**{field: None}))
 
     def test_unknown_or_incomplete_fee_schedule_fails_closed(self):
         for evidence in (
@@ -64,6 +90,19 @@ class PumpNetQuoteTests(unittest.TestCase):
     def test_stale_fee_schedule_is_rejected(self):
         with self.assertRaisesRegex(NetQuoteError, "fee_evidence_stale"):
             calculate_net_round_trip(fee_evidence(source=90, observed=100), amounts())
+
+    def test_fee_evidence_types_and_explicit_completeness_are_strict(self):
+        bad = (
+            (FeeScheduleEvidence(100, 50, 0, 0, TokenProgram.LEGACY, "yes", None, 100, 100), "token_transfer_fee_incomplete"),
+            (FeeScheduleEvidence(100, 50, 0, 0, TokenProgram.LEGACY, True, None, True, 100), "fee_evidence_slot_invalid"),
+            (FeeScheduleEvidence(100, 50, 0, 0, TokenProgram.LEGACY, True, None, 100, 100, 1.5), "fee_evidence_slot_invalid"),
+        )
+        for evidence, reason in bad:
+            with self.subTest(reason=reason):
+                with self.assertRaisesRegex(NetQuoteError, reason):
+                    calculate_net_round_trip(evidence, amounts())
+        with self.assertRaisesRegex(NetQuoteError, "max_fee_bps_invalid"):
+            calculate_net_round_trip(fee_evidence(), amounts(), max_fee_bps=True)
 
     def test_sell_must_use_exact_net_buy_amount(self):
         with self.assertRaisesRegex(NetQuoteError, "sell_input_must_equal_net_buy_output"):
