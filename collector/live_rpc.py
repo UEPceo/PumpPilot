@@ -740,6 +740,221 @@ _JITO_TIP_ACCOUNTS = frozenset({
 })
 _SYSTEM_PROGRAM = "11111111111111111111111111111111"
 
+_ASSOCIATED_TOKEN_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+_TOKEN_PROGRAMS = frozenset({
+    "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+    "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+})
+
+
+def _finalized_instruction_rows(
+    message: dict[str, Any], meta: dict[str, Any], account_keys: list[str],
+) -> list[dict[str, Any]] | None:
+    outer = message.get("instructions")
+    inner = meta.get("innerInstructions")
+    if not isinstance(outer, list) or not isinstance(inner, list):
+        return None
+    rows: list[dict[str, Any]] = []
+    for instruction in outer:
+        if not isinstance(instruction, dict):
+            raise LiveExecutionError("live_rent_outer_instruction_invalid")
+        program_id = instruction.get("programId")
+        program_index = instruction.get("programIdIndex")
+        if program_id is None and isinstance(program_index, int) and not isinstance(program_index, bool):
+            if program_index < 0 or program_index >= len(account_keys):
+                raise LiveExecutionError("live_rent_program_index_invalid")
+            program_id = account_keys[program_index]
+        if not isinstance(program_id, str):
+            raise LiveExecutionError("live_rent_program_id_missing")
+        indexes = _instruction_account_indexes(instruction.get("accounts"))
+        if any(index >= len(account_keys) for index in indexes):
+            raise LiveExecutionError("live_rent_account_index_invalid")
+        data = _decode_base58_instruction_data(instruction.get("data"))
+        rows.append({
+            "program_id": program_id, "account_indexes": indexes,
+            "account_addresses": [account_keys[index] for index in indexes],
+            "data": data,
+        })
+    for instruction in _inner_instruction_evidence(
+        {"value": {"innerInstructions": inner}}, account_keys, len(outer),
+    ):
+        rows.append({
+            "program_id": instruction["program_id"],
+            "account_indexes": instruction["account_indexes"],
+            "account_addresses": instruction["account_addresses"],
+            "data": bytes.fromhex(instruction["data_hex"]),
+        })
+    return rows
+
+
+def _token_balance_index(
+    balances: Any, account_count: int, expected_wallet: str,
+) -> dict[int, dict[str, Any]]:
+    if not isinstance(balances, list):
+        raise LiveExecutionError("live_rent_token_balances_invalid")
+    result: dict[int, dict[str, Any]] = {}
+    for item in balances:
+        if not isinstance(item, dict):
+            raise LiveExecutionError("live_rent_token_balance_entry_invalid")
+        index, owner, mint = item.get("accountIndex"), item.get("owner"), item.get("mint")
+        amount_obj = item.get("uiTokenAmount")
+        amount = amount_obj.get("amount") if isinstance(amount_obj, dict) else None
+        if (isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < account_count
+                or not isinstance(owner, str) or not isinstance(mint, str)
+                or not isinstance(amount, str) or not amount.isdigit()):
+            raise LiveExecutionError("live_rent_token_balance_entry_invalid")
+        if index in result:
+            raise LiveExecutionError("live_rent_duplicate_token_balance_index")
+        if owner == expected_wallet:
+            result[index] = {"owner": owner, "mint": mint, "amount": int(amount)}
+    return result
+
+
+def _rent_cashflow_evidence(
+    message: dict[str, Any], meta: dict[str, Any], account_keys: list[str],
+    pre_lamports: list[int], post_lamports: list[int], expected_wallet: str,
+) -> dict[str, Any] | None:
+    """Track wallet-funded account creation and observed token-account rent refunds."""
+    if meta.get("err") is not None:
+        return {
+            "rent_deposit_lamports": 0, "rent_refund_lamports": 0,
+            "rent_still_locked_lamports": 0, "rent_deposit_accounts": [],
+            "rent_refund_accounts": [], "rent_evidence_complete": True,
+            "rent_source": "finalized_failed_transaction_atomic_rollback",
+        }
+    rows = _finalized_instruction_rows(message, meta, account_keys)
+    if rows is None:
+        return None
+    pre_tokens = _token_balance_index(meta.get("preTokenBalances"), len(account_keys), expected_wallet)
+    post_tokens = _token_balance_index(meta.get("postTokenBalances"), len(account_keys), expected_wallet)
+    close_instruction_indexes = {
+        row["account_indexes"][0] for row in rows
+        if row["program_id"] in _TOKEN_PROGRAMS
+        and row["data"] and row["data"][0] == 9
+        and row["account_indexes"]
+    }
+
+    deposits = 0
+    deposit_accounts: list[dict[str, Any]] = []
+    for row in rows:
+        if row["program_id"] != _SYSTEM_PROGRAM:
+            continue
+        data = row["data"]
+        if len(data) < 4:
+            continue
+        discriminator = int.from_bytes(data[:4], "little")
+        if discriminator == 0:
+            if len(data) != 52 or len(row["account_indexes"]) != 2:
+                raise LiveExecutionError("live_rent_create_account_instruction_invalid")
+            payer_index, new_account_index = row["account_indexes"]
+            if row["account_addresses"][0] != expected_wallet:
+                continue
+            lamports = int.from_bytes(data[4:12], "little")
+            created_owner = _encode_base58_instruction_data(data[20:52])
+            if created_owner not in _TOKEN_PROGRAMS:
+                return None
+            if lamports <= 0 or pre_lamports[new_account_index] != 0:
+                raise LiveExecutionError("live_rent_create_account_balance_mismatch")
+            if post_lamports[new_account_index] < lamports:
+                if new_account_index in close_instruction_indexes and post_lamports[new_account_index] == 0:
+                    return None
+                raise LiveExecutionError("live_rent_create_account_balance_mismatch")
+            deposits += lamports
+            deposit_accounts.append({
+                "account": row["account_addresses"][1],
+                "lamports": lamports,
+                "account_index": new_account_index,
+            })
+        elif discriminator == 3:
+            # CreateAccountWithSeed needs a separate seed/layout parser; never silently treat it as zero rent.
+            if row["account_addresses"] and row["account_addresses"][0] == expected_wallet:
+                return None
+
+    # An ATA create must be backed by a matching wallet-funded SystemProgram CreateAccount.
+    for row in rows:
+        if row["program_id"] != _ASSOCIATED_TOKEN_PROGRAM:
+            continue
+        data = row["data"]
+        if data not in (b"", b"\x01"):
+            continue
+        indexes = row["account_indexes"]
+        if len(indexes) < 6:
+            raise LiveExecutionError("live_rent_ata_create_accounts_invalid")
+        payer_index, ata_index, owner_index, mint_index = indexes[:4]
+        if (row["account_addresses"][0] != expected_wallet
+                or row["account_addresses"][2] != expected_wallet):
+            continue
+        if pre_lamports[ata_index] == 0 and ata_index not in pre_tokens:
+            if ata_index not in post_tokens or post_tokens[ata_index]["mint"] != row["account_addresses"][3]:
+                raise LiveExecutionError("live_rent_new_ata_post_balance_missing")
+            if not any(item["account_index"] == ata_index for item in deposit_accounts):
+                return None
+
+    # Detect token accounts appearing in this transaction without a recognized ATA/system create.
+    for index, token in post_tokens.items():
+        if index not in pre_tokens and pre_lamports[index] == 0 and post_lamports[index] > 0:
+            if not any(item["account_index"] == index for item in deposit_accounts):
+                return None
+
+    refunds = 0
+    refund_accounts: list[dict[str, Any]] = []
+    closed_token_indexes: set[int] = set()
+    for row in rows:
+        if row["program_id"] not in _TOKEN_PROGRAMS or not row["data"] or row["data"][0] != 9:
+            continue
+        indexes = row["account_indexes"]
+        if len(indexes) < 3:
+            raise LiveExecutionError("live_rent_close_account_instruction_invalid")
+        account_index, destination_index, authority_index = indexes[:3]
+        token = pre_tokens.get(account_index)
+        if token is None:
+            return None
+        if row["account_addresses"][1] != expected_wallet:
+            return None
+        if account_index in post_tokens:
+            raise LiveExecutionError("live_rent_close_account_token_balance_missing")
+        if post_lamports[account_index] != 0 or pre_lamports[account_index] <= 0:
+            raise LiveExecutionError("live_rent_close_account_balance_mismatch")
+        token_amount = token["amount"] if token["mint"] == WSOL_MINT else 0
+        if token["mint"] != WSOL_MINT and token["amount"] != 0:
+            raise LiveExecutionError("live_rent_non_native_token_account_not_empty")
+        if pre_lamports[account_index] < token_amount:
+            raise LiveExecutionError("live_rent_native_account_balance_invalid")
+        refund = pre_lamports[account_index] - token_amount
+        refunds += refund
+        closed_token_indexes.add(account_index)
+        refund_accounts.append({
+            "account": row["account_addresses"][0],
+            "lamports": refund,
+            "account_index": account_index,
+        })
+
+    for index in pre_tokens:
+        if (index not in post_tokens and pre_lamports[index] > 0
+                and post_lamports[index] == 0 and index not in closed_token_indexes):
+            return None
+
+    refunds_by_account = {
+        item["account_index"]: item["lamports"] for item in refund_accounts
+    }
+    deposits_by_account = {
+        item["account_index"]: item["lamports"] for item in deposit_accounts
+    }
+    locked_rent = sum(
+        max(0, amount - refunds_by_account.get(index, 0))
+        for index, amount in deposits_by_account.items()
+    )
+    return {
+        "rent_deposit_lamports": deposits,
+        "rent_refund_lamports": refunds,
+        "rent_still_locked_lamports": locked_rent,
+        "rent_deposit_accounts": deposit_accounts,
+        "rent_refund_accounts": refund_accounts,
+        "rent_evidence_complete": True,
+        "rent_source": "finalized_system_create_and_token_close_instructions",
+    }
+
+
 
 def _encode_base58_instruction_data(raw: bytes) -> str:
     number = int.from_bytes(raw, "big")
@@ -851,9 +1066,10 @@ def reconcile_finalized_attempt(
 ) -> dict[str, Any]:
     """Reconcile a landed attempt, including failed swaps that still pay meta.fee.
 
-    This records exact meta.fee, priority attribution and finalized Jito
-    tip transfers. ATA/WSOL rent evidence remains incomplete pending its
-    transaction-bound producer.
+    This records exact meta.fee, priority attribution, finalized Jito tip
+    transfers and supported token-account rent cashflows. Unsupported or
+    incomplete instruction evidence remains unknown and keeps the entry gate
+    fail-closed.
     """
     meta = transaction.get("meta") if isinstance(transaction, dict) else None
     tx = transaction.get("transaction") if isinstance(transaction, dict) else None
@@ -917,6 +1133,14 @@ def reconcile_finalized_attempt(
     if priority_fee is not None and priority_fee > fee:
         raise LiveExecutionError("live_priority_fee_exceeds_meta_fee")
     jito = _jito_tip_evidence(message, meta, all_account_keys, expected_wallet)
+    rent = _rent_cashflow_evidence(
+        message, meta, all_account_keys, pre_lamports, post_lamports, expected_wallet,
+    )
+    all_in_complete = (
+        priority is not None
+        and jito is not None and jito.get("jito_tip_evidence_complete") is True
+        and rent is not None and rent.get("rent_evidence_complete") is True
+    )
     return {
         "attempt_status": status,
         "status": status,
@@ -937,9 +1161,14 @@ def reconcile_finalized_attempt(
         "jito_tip_transfers": None if jito is None else jito["jito_tip_transfers"],
         "jito_tip_evidence_complete": False if jito is None else jito["jito_tip_evidence_complete"],
         "jito_tip_source": None if jito is None else jito["jito_tip_source"],
-        "rent_deposit_lamports": None,
-        "rent_refund_lamports": None,
-        "all_in_cost_complete": False,
+        "rent_deposit_lamports": None if rent is None else rent["rent_deposit_lamports"],
+        "rent_refund_lamports": None if rent is None else rent["rent_refund_lamports"],
+        "rent_still_locked_lamports": None if rent is None else rent["rent_still_locked_lamports"],
+        "rent_deposit_accounts": None if rent is None else rent["rent_deposit_accounts"],
+        "rent_refund_accounts": None if rent is None else rent["rent_refund_accounts"],
+        "rent_evidence_complete": False if rent is None else rent["rent_evidence_complete"],
+        "rent_source": None if rent is None else rent["rent_source"],
+        "all_in_cost_complete": all_in_complete,
         "dual_rpc_reconciled": False,
     }
 

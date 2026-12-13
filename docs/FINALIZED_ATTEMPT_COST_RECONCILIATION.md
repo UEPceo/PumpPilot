@@ -2,9 +2,9 @@
 
 ## Landed attempts and network fees
 
-A finalized Solana transaction with `meta.err != null` still pays `meta.fee`, but its state changes are rolled back atomically. The LIVE runner reconciles finalized metadata from two independent RPCs before classifying it. Landed failures are recorded as failed attempts with the exact fee and transaction error; they do not create fills or positions.
+A finalized Solana transaction with `meta.err != null` still pays `meta.fee`, but its state changes are rolled back atomically. The LIVE runner reconciles finalized metadata from two independent RPCs before classifying it. Landed failures are recorded as failed attempts with the exact fee and transaction error; they do not create fills or positions. Failed attempts have zero Jito tip and zero rent deposit/refund because their state changes did not commit.
 
-A successful transaction also records attempt-level evidence alongside swap-side deltas. If swap-delta reconciliation fails after the finalized attempt itself was verified, the execution remains unknown for recovery and the verified fee evidence is retained. Recovery never rebroadcasts.
+Successful transactions retain attempt-level evidence alongside swap-side deltas. If swap-delta reconciliation fails after the finalized attempt itself was verified, the execution remains unknown for recovery and the verified fee evidence is retained. Recovery never rebroadcasts.
 
 ## Priority fee
 
@@ -16,9 +16,11 @@ The finalized-attempt reconciler sums only SystemProgram `Transfer` instructions
 
 For finalized failed transactions, the tip is zero because instruction state changes are rolled back. For successful transactions, only observed committed transfer instructions count; configured tip policy or tip-floor quotes are not treated as actual spend.
 
-## Remaining cost blockers
+## ATA and token-account rent
 
-ATA/WSOL account rent deposits, locked balances, closures and actual refunds are not yet produced by the finalized attempt path. Those fields remain null and `all_in_cost_complete=false`. Dynamic quote-time Jito tip estimates, historical ledger backfill and realized strategy expectancy rebuild also remain outstanding.
+The finalized attempt path records wallet-funded SystemProgram CreateAccount deposits for SPL Token and Token-2022 accounts, including ATA creates verified against the Associated Token Account Program instruction. It records rent refunds only from observed SPL Token/Token-2022 CloseAccount instructions that return the account to the expected wallet. For WSOL accounts, the native token principal is excluded from the rent refund; only the rent reserve is counted. Loaded addresses are resolved against finalized balance arrays.
+
+Missing inner instructions, unsupported CreateAccountWithSeed, non-token program-owned account creation, unmatched new token accounts, untracked closures, or a token account created and closed in the same attempt leave rent evidence unknown. `rent_still_locked_lamports` is reported separately from realized cashflow and is calculated per account, so an unrelated ATA refund cannot offset a newly locked ATA deposit. This is deliberately conservative: unsupported account-creation/closure patterns fail closed rather than being assumed zero. Finalized failed transactions have zero rent cashflow because their state changes are rolled back.
 
 ## Daily risk gate
 
@@ -28,7 +30,7 @@ Daily cash-adjusted PnL:
 3. calculates closed swap-side PnL separately, then subtracts every landed attempt's network fee + observed tip + rent deposit - actual rent refund, including failed attempts;
 4. does not add priority fee separately because it is already included in `meta.fee`.
 
-SELL exits remain available under the existing policy; incomplete cost evidence blocks new BUY entries, not exits. This change intentionally leaves the LIVE entry path fail-closed.
+SELL exits remain available under the existing policy; incomplete cost evidence blocks new BUY entries, not exits. Overall cost completeness remains false until every producer supplies transaction-bound evidence. Historical strategy metrics have not yet been rebuilt from this ledger.
 
 ## Scope
 
