@@ -49,12 +49,26 @@ class AllInAttemptCostTests(unittest.TestCase):
         self.assertEqual(row.total_network_fee_lamports, 10_000)
         self.assertEqual(row.cash_cost_lamports, 2_051_280)
 
-    def test_landed_failed_transaction_still_costs_network_fee_and_tip(self):
+    def test_landed_failed_transaction_pays_network_fee_but_no_state_change_costs(self):
         rows = aggregate_trade_attempt_costs([
-            attempt(status="confirmed_failure", transaction_error={"InstructionError": [1, "Custom"]})
+            attempt(status="confirmed_failure",
+                    transaction_error={"InstructionError": [1, "Custom"]},
+                    jito_tip_paid_lamports=0, rent_deposit_lamports=0,
+                    rent_refund_lamports=0)
         ])
         self.assertEqual(rows[0].landed_failures, 1)
-        self.assertEqual(rows[0].all_in_cash_cost_lamports, 2_051_280)
+        self.assertEqual(rows[0].total_network_fee_lamports, 10_000)
+        self.assertEqual(rows[0].all_in_cash_cost_lamports, 10_000)
+
+    def test_landed_failed_transaction_rejects_tip_or_rent_state_changes(self):
+        for field in ("jito_tip_paid_lamports", "rent_deposit_lamports", "rent_refund_lamports"):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(AttemptCostError, "failed_attempt_has_state_change_costs"):
+                    validate_attempt_cost(attempt(
+                        status="confirmed_failure",
+                        transaction_error={"InstructionError": [1, "Custom"]},
+                        **{field: 1},
+                    ))
 
     def test_confirmed_not_landed_is_zero_only_with_dual_rpc_proof(self):
         raw = attempt(
