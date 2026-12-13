@@ -176,7 +176,7 @@ class AllInAttemptCostTests(unittest.TestCase):
         self.assertEqual(result["trade-1"]["net_after_realized_attempt_cost_lamports"], 480_000)
 
     def test_locked_rent_is_cash_requirement_not_realized_pnl_loss(self):
-        raw = attempt(rent_deposit_lamports=2_000, rent_refund_lamports=0)
+        raw = attempt(rent_refund_lamports=0)
         result = apply_all_in_attempt_costs({"trade-1": 500_000}, [raw])
         row = result["trade-1"]
         self.assertEqual(row["realized_attempt_cost_lamports"], 12_000)
