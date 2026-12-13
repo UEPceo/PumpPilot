@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import os
 import re
 from typing import Any
 
@@ -353,7 +354,6 @@ def _check_leg(
 
 def assess_execution_readiness(
     evidence: Any, *, now: datetime | None = None, max_age_ms: int = 3_000,
-    trusted_simulator_pubkey: str | None = None,
 ) -> ExecutionReadiness:
     """Validate complete stateful-fork evidence plus a trusted simulator signature.
 
@@ -378,7 +378,7 @@ def assess_execution_readiness(
         from .stateful_evidence import validate_recomputable_stateful_evidence
         validate_recomputable_stateful_evidence(
             evidence, expected_provider_ids, now=current, max_age_ms=max_age_ms,
-            trusted_simulator_pubkey=trusted_simulator_pubkey,
+            trusted_simulator_pubkey=os.getenv("PUMPPILOT_STATEFUL_SIMULATOR_TRUSTED_PUBKEY"),
         )
         buy_cost, buy_transfer = _check_leg(
             evidence.get("buy"), direction="buy", now=current, max_age_ms=max_age_ms,
