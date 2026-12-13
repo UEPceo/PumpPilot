@@ -40,6 +40,7 @@ jobs:
           grep -Fq 'paper_localnet_candidate_intents' deployment/run_p0_localnet_acceptance.sh
           grep -Fq 'localnet-paper-worker' deployment/run_p0_localnet_acceptance.sh
           grep -Fq 'PAPER_LOCALNET_WORKER_ONCE=true' deployment/run_p0_localnet_acceptance.sh
+          grep -Fq 'ORDER BY i.created_at ASC,i.intent_id ASC LIMIT 1' deployment/run_p0_localnet_acceptance.sh
           grep -Fq 'PAPER_LOCALNET_WORKER_ONCE: ${PAPER_LOCALNET_WORKER_ONCE:-false}' deployment/docker-compose.yml
           if grep -Fq 'find_entry_decision' deployment/run_p0_localnet_acceptance.sh; then
             echo "::error::Legacy paper_decisions acceptance path must not be used."
