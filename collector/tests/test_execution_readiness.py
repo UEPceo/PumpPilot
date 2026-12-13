@@ -82,6 +82,7 @@ def leg(direction):
             "err": None,
             "stateful_execution": True,
             "stateful_execution_mode": "sequential_fork",
+            "simulator_id": "agave-stateful-fork-v1",
             "stateful_session_id": "test-stateful-session-0001",
             "stateful_context_sha256": "e" * 64,
             "stateful_trace_sha256": "f" * 64,
@@ -223,8 +224,8 @@ class ExecutionReadinessTests(unittest.TestCase):
 
     def test_rpc_quorum_and_slot_agreement_are_required(self):
         payload = evidence()
-        payload["buy"]["simulation"]["provider_count"] = 1
-        self.assertIn("buy_simulation_quorum_missing", self.assess(payload).reasons)
+        payload["buy"]["simulation"]["simulator_id"] = ""
+        self.assertIn("buy_stateful_simulator_identity_missing", self.assess(payload).reasons)
 
         payload = evidence()
         payload["sell"]["simulation"]["provider_slots"] = [100, 104]
@@ -391,10 +392,11 @@ class ExecutionReadinessTests(unittest.TestCase):
         payload["providers"][1]["transport"] = "http"
         self.assertIn("mainnet_provider_cluster_or_transport_mismatch", self.assess(payload).reasons)
 
-    def test_each_simulation_must_bind_the_same_mainnet_provider_pair(self):
+    def test_source_manifest_must_bind_the_declared_mainnet_provider_pair(self):
         payload = evidence()
-        payload["sell"]["simulation"]["provider_ids"] = ["rpc-a.example", "other.example"]
-        self.assertIn("sell_simulation_provider_identity_mismatch", self.assess(payload).reasons)
+        payload["stateful_context_manifest"]["source_rpc_attestations"][1]["provider_id"] = "rpc-c.example"
+        payload["stateful_context_sha256"] = _canonical_digest(payload["stateful_context_manifest"])
+        self.assertIn("stateful_manifest_source_provider_pair_mismatch", self.assess(payload).reasons)
 
 
     def test_stateful_context_digest_is_recomputed(self):
