@@ -224,13 +224,14 @@ def calculate_net_round_trip(
         raise NetQuoteError("fee_evidence_stale")
     if not isinstance(fees.token_program, TokenProgram):
         raise NetQuoteError("token_program_unknown")
-    if fees.token_transfer_fee_complete is not True:
-        raise NetQuoteError("token_transfer_fee_incomplete")
     if fees.token_program == TokenProgram.TOKEN_2022:
-        if (isinstance(fees.fee_epoch, bool) or not isinstance(fees.fee_epoch, int)
+        if (fees.token_transfer_fee_complete is not True
+                or isinstance(fees.fee_epoch, bool) or not isinstance(fees.fee_epoch, int)
                 or fees.fee_epoch < 0):
             raise NetQuoteError("token_2022_transfer_fee_incomplete")
     elif fees.token_program == TokenProgram.LEGACY:
+        if fees.token_transfer_fee_complete is not True:
+            raise NetQuoteError("token_transfer_fee_incomplete")
         if fees.fee_epoch is not None:
             raise NetQuoteError("legacy_token_fee_epoch_unexpected")
     else:
