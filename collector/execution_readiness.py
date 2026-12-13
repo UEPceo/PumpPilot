@@ -322,6 +322,12 @@ def assess_execution_readiness(
             evidence.get("sell"), direction="sell", now=current, max_age_ms=max_age_ms,
             expected_mint=mint, expected_owner=owner,
         )
+        # BUY and SELL are sequential on the same wallet state. The BUY may
+        # create the ATA and pay rent, but by the SELL leg that ATA must already
+        # exist; charging a second create/rent would describe an impossible
+        # state transition and double-count refundable capital.
+        if evidence["sell"]["ata"].get("state") != "existing":
+            raise ExecutionEvidenceError("sell_ata_must_exist_after_buy")
         if buy_transfer < 0 or sell_transfer < 0:
             raise ExecutionEvidenceError("transfer_fee_invalid")
         buy_leg, sell_leg = evidence["buy"], evidence["sell"]
