@@ -412,6 +412,9 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             raise LocalValidatorError("transaction_program_allowlist_empty")
         if token_account not in account_keys or quote_account not in account_keys:
             raise LocalValidatorError("token_accounts_not_in_transaction")
+        normalized_route_accounts = _normalize_route_state_accounts(
+            route_state_accounts, token_account=token_account, quote_account=quote_account,
+        )
         allowed = set(expected_program_ids) | {COMPUTE_BUDGET_PROGRAM}
         if set(invoked) - allowed or not set(expected_program_ids).issubset(set(invoked)):
             raise LocalValidatorError("transaction_program_allowlist_mismatch")
@@ -468,8 +471,11 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
                         {"unsigned_transaction_sha256": request["unsigned_transaction_sha256"]})
             journal_execution_id = execution_id
 
-        addresses = [token_account, quote_account]
+        addresses = [token_account, quote_account, *normalized_route_accounts]
         async with aiohttp.ClientSession(timeout=self.timeout) as session:
+            genesis_hash = await self._rpc(session, "getGenesisHash", [])
+            if not isinstance(genesis_hash, str) or not 32 <= len(genesis_hash) <= 64:
+                raise LocalValidatorError("local_validator_genesis_hash_invalid")
             before = await self._rpc(session, "getMultipleAccounts",
                 [addresses, {"encoding":"jsonParsed","commitment":"confirmed"}])
             # Verify account ownership and canonical ATAs before signing or submission.
