@@ -278,6 +278,70 @@ class LocalnetPaperIntentWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("queue=candidate_intents", stdout.getvalue())
         self.assertTrue(pool.closed)
 
+    async def test_main_once_claims_at_most_one_intent_and_exits_without_sleep(self):
+        account_id = uuid4()
+        intent = self._intent()
+        connection = _Connection(fetch_row=intent, fetchval=True)
+        pool = _Pool(connection)
+        env = {
+            "PAPER_LOCALNET_WORKER_ENABLED": "true",
+            "PAPER_LOCALNET_WORKER_ONCE": "true",
+            "DATABASE_URL": "postgresql://paper@localhost/paper",
+            "PAPER_ACCOUNT_ID": str(account_id),
+            "PAPER_LOCALNET_WORKER_POLL_SECONDS": "10",
+        }
+        stdout = io.StringIO()
+        with patch.dict(os.environ, env, clear=False), patch(
+            "collector.localnet_paper_worker.asyncpg.create_pool",
+            new=AsyncMock(return_value=pool),
+        ), patch(
+            "collector.localnet_paper_worker._expire_stale",
+            new=AsyncMock(return_value=0),
+        ), patch(
+            "collector.localnet_paper_worker._claim_one",
+            new=AsyncMock(return_value=intent),
+        ) as claim, patch(
+            "collector.localnet_paper_worker._run_intent",
+            new=AsyncMock(),
+        ) as run_intent, patch(
+            "collector.localnet_paper_worker.asyncio.sleep",
+            new=AsyncMock(),
+        ) as sleep, redirect_stdout(stdout):
+            await worker.main()
+        claim.assert_awaited_once()
+        run_intent.assert_awaited_once_with(pool, intent)
+        sleep.assert_not_awaited()
+        self.assertIn("queue=candidate_intents", stdout.getvalue())
+        self.assertTrue(pool.closed)
+
+    async def test_main_once_exits_cleanly_when_queue_is_empty(self):
+        account_id = uuid4()
+        connection = _Connection(fetch_row=None, fetchval=True)
+        pool = _Pool(connection)
+        env = {
+            "PAPER_LOCALNET_WORKER_ENABLED": "true",
+            "PAPER_LOCALNET_WORKER_ONCE": "true",
+            "DATABASE_URL": "postgresql://paper@localhost/paper",
+            "PAPER_ACCOUNT_ID": str(account_id),
+        }
+        with patch.dict(os.environ, env, clear=False), patch(
+            "collector.localnet_paper_worker.asyncpg.create_pool",
+            new=AsyncMock(return_value=pool),
+        ), patch(
+            "collector.localnet_paper_worker._expire_stale",
+            new=AsyncMock(return_value=0),
+        ), patch(
+            "collector.localnet_paper_worker._claim_one",
+            new=AsyncMock(return_value=None),
+        ) as claim, patch(
+            "collector.localnet_paper_worker.asyncio.sleep",
+            new=AsyncMock(),
+        ) as sleep:
+            await worker.main()
+        claim.assert_awaited_once()
+        sleep.assert_not_awaited()
+        self.assertTrue(pool.closed)
+
     async def test_main_requires_migration_before_polling(self):
         class _MigrationConnection(_Connection):
             def __init__(self):
