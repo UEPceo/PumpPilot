@@ -19,5 +19,3 @@ CREATE TABLE IF NOT EXISTS collector_runtime_trade_event_journal (
   PRIMARY KEY(runtime_id,slot,transaction_index,event_index)
 );
 
-CREATE INDEX IF NOT EXISTS collector_runtime_trade_event_journal_replay_idx
-  ON collector_runtime_trade_event_journal(runtime_id,slot,transaction_index,event_index);
