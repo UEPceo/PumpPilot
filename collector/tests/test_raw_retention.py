@@ -58,7 +58,7 @@ class FakePool:
 class RetentionSettingsTests(unittest.TestCase):
     def test_defaults(self):
         seconds, batch = retention_settings_from_env({})
-        self.assertEqual((seconds, batch), (48 * 3600, 2000))
+        self.assertEqual((seconds, batch), (48 * 3600, 500))
         expiry_seconds, expiry_batch = pending_expiry_settings_from_env({})
         self.assertEqual(
             (expiry_seconds, expiry_batch),
@@ -104,6 +104,7 @@ class ExpireStalePendingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args[4], "pending_expired")
         self.assertIn("retry_exhausted = TRUE", sql)
         self.assertIn("decode_status = $4", sql)
+        self.assertIn("FOR UPDATE SKIP LOCKED", sql)
         # Decoded, terminal and decode-error rows are never a source here.
         for forbidden in ("'decoded'", "'no_matching_instruction'",
                           "'failed_transaction'", "'decode_error'"):
@@ -145,8 +146,13 @@ class ExpireStalePendingTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(deleted, 1)
         sql, args = conn.calls[0]
-        self.assertIn("expired", list(args[0]))
+        self.assertEqual(args, (48 * 3600, 2000))
         self.assertIn("DELETE FROM collector_raw_notifications", sql)
+        self.assertIn("last_decode_attempt_at < now()", sql)
+        self.assertIn("received_at < now()", sql)
+        self.assertIn("FOR UPDATE SKIP LOCKED", sql)
+        self.assertIn("'failed_transaction'", sql)
+        self.assertNotIn("'decode_error'", sql)
 
     async def test_retention_loop_expires_before_it_deletes(self):
         order = []

@@ -53,17 +53,16 @@ PENDING_EXPIRY_REASON = "pending_expired"
 MIN_RETENTION_HOURS = 24
 MAX_RETENTION_HOURS = 24 * 14
 DEFAULT_RETENTION_HOURS = 48
-DEFAULT_BATCH_SIZE = 2000
+DEFAULT_BATCH_SIZE = 500
 MAX_BATCH_SIZE = 5000
 # A pending row older than this has outlived every retry window by orders of
-# magnitude (retry claims only rows younger than 15 minutes) and carries no
-# trading value. 48 hours matches the terminal retention window, so an
-# expired row is already older than the terminal retention window by
-# received_at, so the terminal delete removes it on the next loop cycle.
+# magnitude (retry claims only rows younger than 15 minutes). Expired rows
+# receive a fresh last_decode_attempt_at timestamp and are retained for a
+# full terminal-retention interval after expiry.
 MIN_PENDING_EXPIRY_HOURS = 24
 MAX_PENDING_EXPIRY_HOURS = 24 * 14
 DEFAULT_PENDING_EXPIRY_HOURS = 48
-DEFAULT_PENDING_EXPIRY_BATCH_SIZE = 5000
+DEFAULT_PENDING_EXPIRY_BATCH_SIZE = 250
 
 
 def retention_settings_from_env(environ: dict[str, str] | None = None) -> tuple[int, int]:
@@ -138,6 +137,7 @@ async def expire_stale_pending_notifications(
                    AND received_at < now() - ($2::int * interval '1 second')
                  ORDER BY received_at
                  LIMIT $3
+                 FOR UPDATE SKIP LOCKED
                )
                UPDATE collector_raw_notifications AS raw
                SET decode_status = $4,
@@ -166,17 +166,23 @@ async def delete_expired_terminal_notifications(
         deleted = await conn.fetch(
             """WITH doomed AS (
                  SELECT id FROM collector_raw_notifications
-                 WHERE decode_status = ANY($1::text[])
-                   AND received_at < now() - ($2::int * interval '1 second')
+                 WHERE (
+                     (decode_status = 'expired'
+                      AND last_decode_attempt_at < now() - ($1::int * interval '1 second'))
+                     OR
+                     (decode_status IN ('decoded', 'no_matching_instruction', 'failed_transaction')
+                      AND received_at < now() - ($1::int * interval '1 second'))
+                 )
                  ORDER BY received_at
-                 LIMIT $3
+                 LIMIT $2
+                 FOR UPDATE SKIP LOCKED
                )
                DELETE FROM collector_raw_notifications AS raw
                USING doomed
                WHERE raw.id = doomed.id
-                 AND raw.decode_status = ANY($1::text[])
+                 AND raw.decode_status IN ('decoded', 'no_matching_instruction', 'failed_transaction', 'expired')
                RETURNING raw.id""",
-            terminal_status_list(), retention_seconds, batch_size,
+            retention_seconds, batch_size,
         )
     return len(deleted)
 
@@ -228,7 +234,7 @@ async def run_retention_once(database_url: str) -> dict[str, int]:
     retention_seconds, batch_size = retention_settings_from_env()
     expiry_seconds, expiry_batch_size = pending_expiry_settings_from_env()
     pool = await asyncpg.create_pool(
-        database_url, min_size=1, max_size=2, command_timeout=20,
+        database_url, min_size=1, max_size=2, command_timeout=60,
     )
     try:
         expired = await expire_stale_pending_notifications(

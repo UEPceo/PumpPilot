@@ -82,7 +82,7 @@ class SchemaBootTests(unittest.TestCase):
         self.assertNotIn("decode_error", TERMINAL_DECODE_STATUSES)
         seconds, batch = retention_settings_from_env({})
         self.assertEqual(seconds, 48 * 3600)
-        self.assertEqual(batch, 2000)
+        self.assertEqual(batch, 500)
         with self.assertRaisesRegex(RuntimeError, "raw_retention_hours_out_of_range"):
             retention_settings_from_env({"COLLECTOR_RAW_RETENTION_HOURS": "1"})
         with self.assertRaisesRegex(RuntimeError, "raw_retention_configuration_invalid"):
