@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from collector.replay_features import build_replay_features, fetch_replay_event_history
 
 
-class ReplayFeatureTests(unittest.TestCase):
+class ReplayFeatureTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.as_of = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
 
