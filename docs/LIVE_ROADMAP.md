@@ -835,3 +835,13 @@ Estado a 14 dic 2026, solo evidencia de GitHub/documentación:
 - **LIVE:** signing/broadcast y movimiento de fondos siguen deshabilitados; no hay autorización para activar.
 
 Actualizar esta sección al alcanzar cada criterio de salida: fecha, commit/PR, CI por job, evidencia operacional, métricas p50/p95/p99/cobertura, migraciones realmente aplicadas y resultados OOS. Marcar un hito como completado solo con evidencia reproducible; separar siempre estado de repo, CI y VPS. No borrar el historial ni cambiar `execution_ready=false` por conveniencia.
+
+
+## 14 dic 2026 — Ultra Fast: estado de implementación
+
+- PR #517 fusionada: monitor Jito regional de solo lectura (getTipAccounts), opt-in y desactivado por defecto. CI completo verde tras reintentar el job Android que recibió HTTP 429 de Maven Central.
+- El sondeo regional mide RTT; no selecciona ni envía bundles. La política Jito #471 continúa siendo planning-only y no se transforma en un sender.
+- Las métricas #502/#503/#504/#506/#507/#508/#511/#513 están integradas. La caché PDA solo cachea derivaciones deterministas.
+- Pendiente del paquete Ultra Fast: señal processed de prefetch separada de evidencia confirmed, canal de wakeup collector→Rust con PostgreSQL durable y polling de respaldo, límites de carga y benchmark end-to-end p50/p95/p99. No afirmar objetivo 100–150 ms ni slot_offset ≤1 sin medición.
+- No se aplica globalmente el intervalo RPC de 50 ms ni concurrencia 12 propuestos en el documento: pueden agravar 429, WAL y colas. La configuración de producción no se altera automáticamente.
+- LIVE, firma y broadcast siguen bloqueados. Ningún wakeup puede crear un intent autorizado, fill ni execution_ready.
