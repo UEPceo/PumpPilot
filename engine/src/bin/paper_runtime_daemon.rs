@@ -3503,7 +3503,7 @@ mod candidate_queue_json_tests {
             "creator_fee":"1","block0_fee":"0","quote_mint":null,"ix_name":"buy",
             "event_timestamp":1765000000,"provider_count":2,
             "slot_coverage_complete":null}}"#,
-            "5".repeat(64), key, key, key, key,
+            "1".repeat(64), key, key, key, key,
         );
         let decoded = super::decode_confirmed_trade_event(&event).unwrap();
         assert_eq!(decoded.slot, 1234);
