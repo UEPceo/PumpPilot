@@ -105,6 +105,11 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         response = await post_batch([latest], latest_cursor)
         self.assertEqual(response.status, 200)
 
+        # A previously committed exact page remains idempotent after the global
+        # cursor has advanced beyond it.
+        response = await post_batch([event], first_cursor)
+        self.assertEqual(response.status, 200)
+
         journal_path = "/internal/v1/runtime/trade-events/journal"
         journal_query = f"{journal_path}?runtime_id={runtime_id}&limit=10"
         response = await signed_get(journal_path, journal_query)
