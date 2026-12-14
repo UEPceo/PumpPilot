@@ -52,13 +52,13 @@ pub struct IndicativeQuote {
 }
 
 #[derive(Default)]
-pub struct CurveMirror { curves: HashMap<String, CurveState> }
+pub struct CurveMirror { curves: HashMap<[u8; 32], CurveState> }
 
 impl CurveMirror {
     pub fn new() -> Self { Self::default() }
     pub fn len(&self) -> usize { self.curves.len() }
     pub fn is_empty(&self) -> bool { self.curves.is_empty() }
-    pub fn get(&self, mint: &str) -> Option<&CurveState> { self.curves.get(mint) }
+    pub fn get(&self, mint: &[u8; 32]) -> Option<&CurveState> { self.curves.get(mint) }
 
     pub fn apply(&mut self, input: CurveEvent) -> Result<bool, MirrorError> {
         if input.event.mint.iter().all(|b| *b == 0) { return Err(MirrorError::InvalidMint); }
@@ -79,7 +79,7 @@ impl CurveMirror {
         if e.fee_basis_points.saturating_add(e.creator_fee_basis_points) > 10_000 {
             return Err(MirrorError::InvalidFeeSchedule);
         }
-        let mint = crate::base58::encode(&e.mint);
+        let mint = e.mint;
         if let Some(old) = self.curves.get(&mint) {
             let old_order = (old.slot, old.transaction_index, old.event_index);
             let new_order = (input.slot, tx_index, input.event_index);
@@ -107,7 +107,7 @@ impl CurveMirror {
     }
 
     /// Conservative constant-product approximation for replay diagnostics only.
-    pub fn indicative_buy(&self, mint: &str, input_lamports: u64) -> Result<IndicativeQuote, MirrorError> {
+    pub fn indicative_buy(&self, mint: &[u8; 32], input_lamports: u64) -> Result<IndicativeQuote, MirrorError> {
         if input_lamports == 0 { return Err(MirrorError::InvalidAmount); }
         let s = self.curves.get(mint).ok_or(MirrorError::InvalidMint)?;
         let bps = s.fee_basis_points.checked_add(s.creator_fee_basis_points).ok_or(MirrorError::ArithmeticOverflow)?;
@@ -121,7 +121,7 @@ impl CurveMirror {
             fee_lamports: u64::try_from(fee).map_err(|_| MirrorError::ArithmeticOverflow)?, execution_ready: false })
     }
 
-    pub fn indicative_sell(&self, mint: &str, token_amount_raw: u64) -> Result<IndicativeQuote, MirrorError> {
+    pub fn indicative_sell(&self, mint: &[u8; 32], token_amount_raw: u64) -> Result<IndicativeQuote, MirrorError> {
         if token_amount_raw == 0 { return Err(MirrorError::InvalidAmount); }
         let s = self.curves.get(mint).ok_or(MirrorError::InvalidMint)?;
         if token_amount_raw > s.real_token_reserves { return Err(MirrorError::InvalidAmount); }
@@ -165,15 +165,15 @@ mod tests {
     }
     #[test] fn applies_ordered_state_and_refuses_replay() {
         let mut m=CurveMirror::new(); assert!(m.apply(input()).unwrap());
-        assert_eq!(m.get(&crate::base58::encode(&[1;32])).unwrap().observed_events,1);
+        assert_eq!(m.get(&[1;32]).unwrap().observed_events,1);
         let mut old=input(); old.slot=9;
         assert_eq!(m.apply(old),Err(MirrorError::OutOfOrder));
     }
     #[test] fn quotes_are_explicitly_not_execution_ready() {
         let mut m=CurveMirror::new(); m.apply(input()).unwrap();
-        let q=m.indicative_buy(&crate::base58::encode(&[1;32]),10_000).unwrap();
+        let q=m.indicative_buy(&[1;32],10_000).unwrap();
         assert!(q.output_raw>0); assert!(!q.execution_ready);
-        let s=m.indicative_sell(&crate::base58::encode(&[1;32]),10_000).unwrap();
+        let s=m.indicative_sell(&[1;32],10_000).unwrap();
         assert!(s.output_raw>0); assert!(!s.execution_ready);
     }
 }
