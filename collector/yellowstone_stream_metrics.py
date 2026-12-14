@@ -23,6 +23,9 @@ class YellowstoneStreamWindow:
     receive_to_queue_ms: list[float] = field(default_factory=list)
     persist_ms: list[float] = field(default_factory=list)
     queue_dispatch_ms: list[float] = field(default_factory=list)
+    queue_wait_ms: list[float] = field(default_factory=list)
+    hydration_ms: list[float] = field(default_factory=list)
+    decode_persist_ms: list[float] = field(default_factory=list)
     max_latency_samples: int = 2048
 
     def __post_init__(self) -> None:
@@ -63,6 +66,25 @@ class YellowstoneStreamWindow:
             if len(samples) > self.max_latency_samples:
                 del samples[:len(samples) - self.max_latency_samples]
         self.queue_accepted_raw_rows += queue_accepted_raw_rows
+
+    def record_pipeline(
+        self, *, queue_wait_ms: float | None = None,
+        hydration_ms: float | None = None, decode_persist_ms: float | None = None,
+    ) -> None:
+        values = (queue_wait_ms, hydration_ms, decode_persist_ms)
+        targets = (self.queue_wait_ms, self.hydration_ms, self.decode_persist_ms)
+        for samples, value in zip(targets, values):
+            if value is None:
+                continue
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value) or value < 0):
+                raise ValueError("yellowstone_metrics_pipeline_latency_invalid")
+        for samples, value in zip(targets, values):
+            if value is None:
+                continue
+            samples.append(float(value))
+            if len(samples) > self.max_latency_samples:
+                del samples[:len(samples) - self.max_latency_samples]
 
     @staticmethod
     def _latency_summary(samples: list[float]) -> dict[str, float]:
@@ -118,6 +140,9 @@ class YellowstoneStreamWindow:
             "receive_to_queue_latency": self._latency_summary(self.receive_to_queue_ms),
             "raw_persist_latency": self._latency_summary(self.persist_ms),
             "queue_dispatch_latency": self._latency_summary(self.queue_dispatch_ms),
+            "queue_wait_latency": self._latency_summary(self.queue_wait_ms),
+            "hydration_latency": self._latency_summary(self.hydration_ms),
+            "decode_persist_latency": self._latency_summary(self.decode_persist_ms),
             "latency_sample_count": len(self.receive_to_queue_ms),
         }
         self.started_at = current
@@ -132,4 +157,11 @@ class YellowstoneStreamWindow:
         self.receive_to_queue_ms.clear()
         self.persist_ms.clear()
         self.queue_dispatch_ms.clear()
+        self.queue_wait_ms.clear()
+        self.hydration_ms.clear()
+        self.decode_persist_ms.clear()
         return snapshot
+
+
+# Shared by the Yellowstone receiver and its downstream decode workers.
+YELLOWSTONE_STREAM_METRICS = YellowstoneStreamWindow()
