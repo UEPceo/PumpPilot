@@ -868,6 +868,13 @@ Estado: diagnóstico y primera protección de evidencia histórica implementados
 - `collector/strategy_evidence.py` ya contiene cálculo estricto de holder concentration, first-block y primeros tres slots, funding clusters y wash round-trips. El bloqueo restante está en la cobertura/completitud del input y su productor persistente (launch checkpoints / event hydration), no en inventar heurísticas nuevas. No se debe cambiar UNKNOWN a false.
 - CI del último commit `9ca57a4` está en curso: run 49192960630. Sin resultado verde todavía.
 
+### 15.3 Hallazgo adicional de integridad de slots
+- La lectura de `collector_slot_coverage` existe en `collector/strategy_evidence.py`, pero la auditoría del repositorio no ha encontrado ningún productor que inserte/actualice esa tabla. El esquema por sí solo no genera cobertura.
+- Por tanto, `_slot_covered()` no puede obtener cobertura real desde la ruta normal; first-block/sniper/wash/creator-rug permanecen UNKNOWN cuando dependen de esa cobertura. No se debe fabricar `complete=true` a partir de heartbeats ni de ver una firma en un único proveedor.
+- Para cerrar esta dependencia hace falta un productor dual-RPC que compare el bloque confirmado por slot (hash y conjunto completo de firmas), coteje las transacciones Pump/PumpSwap observadas por ambos proveedores con las notificaciones crudas y compruebe que el estado de decodificación de todas las notificaciones de interés es terminal. Si falta cualquier comprobación, persiste `complete=false` con causa de gap.
+- La auditoría CI del run 49193019638 detectó una regresión de compatibilidad en el informe replay (`execution_quote` omitido). Se restauró explícitamente como `false`; también se corrigió el test async para que unittest lo ejecute realmente.
+- El diagnóstico Rust se afinó: un mercado/launch incompleto ahora se clasifica UNKNOWN, mientras que un creator fast-sell observado se clasifica FAIL. Se añadieron tests para ambos casos.
+
 ### 15.2 Trabajo aún abierto
 1. Conectar los diagnósticos Rust a la observabilidad del daemon/API para cada candidato, incluyendo fuente y edad de los componentes. La función diagnóstica no constituye todavía un dashboard ni persistencia.
 2. Inspeccionar y corregir el productor de `launch_checkpoints` y la hidratación de eventos para aportar cobertura slot-index exacta a `first_block_events`; verificar que el conjunto está completo y dual-provider antes de producir conteos.
