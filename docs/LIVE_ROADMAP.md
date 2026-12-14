@@ -717,3 +717,17 @@ Estado verificado en GitHub; no acredita despliegue en VPS:
 5. Tests negativos: cuentas de ruta ausentes, digest/manifiesto alterado, transacción distinta del hash, transición fuera de orden, discontinuidad BUY→SELL, slots/fuentes dual-RPC divergentes, fee schedule stale/incompleto, rent/priority/Jito desconocidos y Token-2022 sin epoch/config.
 
 **Operaciones:** sin despliegue VPS, sin aplicar migración 075, sin iniciar worker persistente, sin modificar pause/freeze, sin activar PAPER ni LIVE. `execution_ready=false` se mantiene para todos los productores actuales.
+
+
+## 13. Repriorización P0 — baja latencia y Mainnet Shadow (14 dic 2026)
+
+Se congela el desarrollo de nuevas funcionalidades Android/Kotlin/JNI y nuevas features Localnet. El foco pasa a instrumentar el camino Yellowstone→Rust, construir una ruta Rust gRPC de solo lectura y preparar Shadow Mainnet sin firma ni broadcast. La congelación es de desarrollo; no implica apagar servicios o cambiar cuentas del VPS.
+
+- Auditoría: Yellowstone PublicNode ya existe, pero el consumidor está en Python, usa commitment confirmed, persiste en PostgreSQL, requiere hydration/corroboración RPC A/B y decodificación antes de alimentar la API. Rust construye StrategyInput desde el envelope interno autenticado.
+- Cuello de botella adicional: el runtime Rust usa cliente HTTP síncrono y ciclo `PAPER_RECONCILE_INTERVAL_SECONDS` (default 15 s, rango 5–300 s). Ese ciclo también reconcilia ledger y learner; no reducirlo globalmente sin separar primero el event loop de candidatos.
+- PR en preparación: baseline de latencia Yellowstone receive→persist→queue con p50/p95/max acotados, sin payloads ni firmas en métricas. Después se instrumentará hydration/decode/API/Rust para identificar dónde se consume el presupuesto.
+- Fast lane Rust será provisional y read-only: no sustituye quorum dual-provider, quote freshness, route identity ni costes completos. Commitment processed, si se prueba, sólo podrá anticipar prefetch; nunca autorizar ejecución.
+- C12 sigue bloqueante: Jito tip-floor es una distribución de tips landed, no una probabilidad de inclusión; rent ATA es capital bloqueado hasta que se reconcilie su devolución; closeAccount requiere saldo cero y autoridad/extensiones válidas.
+- Shadow Mainnet no crea fills ni firma/broadcast. Guardará mensaje unsigned/hash, simulación RPC, CU/logs/context slot, quotes por tamaño, escenarios de tip y resultados contrafactuales.
+- 500 señales es un mínimo de muestra operativa, no prueba suficiente de rentabilidad: exigir walk-forward/OOS, LCB de expectancy neta positiva y reconciliación de intentos.
+- LIVE permanece bloqueado. No se aplican migraciones ni se reinician servicios VPS en esta fase.
