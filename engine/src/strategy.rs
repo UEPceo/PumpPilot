@@ -367,7 +367,18 @@ pub fn diagnose_entry_gates(x: &StrategyInput) -> Vec<EntryGateDiagnostic> {
 
     let combined = assess_with_behaviour(&x.snapshot, &x.behaviour);
     let rug = crate::rugpull::assess_rugpull(&x.rugpull);
-    let risk_state = if rug.block_new_entries || !combined.market.accepted
+    // accepted=false conflates missing inputs with observed adverse values.
+    // Preserve UNKNOWN whenever the market or launch screen lacks critical inputs.
+    let market_evidence_complete = x.snapshot.liquidity_sol.is_some()
+        && x.snapshot.market_cap_sol.is_some()
+        && x.snapshot.mint_authority_active.is_some()
+        && x.snapshot.freeze_authority_active.is_some()
+        && x.snapshot.top10_holder_pct.is_some()
+        && x.snapshot.creator_rug_rate.is_some();
+    let launch_evidence_complete = combined.behaviour.data_coverage_pct == 100;
+    let risk_state = if !market_evidence_complete || !launch_evidence_complete {
+        GateState::Unknown
+    } else if rug.block_new_entries || !combined.market.accepted
         || !combined.behaviour.eligible_for_paper_review {
         GateState::Fail
     } else { GateState::Pass };
@@ -687,6 +698,24 @@ mod tests {
         let quote = gates.iter().find(|gate| gate.gate == "exitability_and_cost").unwrap();
         assert_eq!(quote.state, GateState::Unknown);
         assert_eq!(evaluate_entry(&input).action, EntryAction::Watch);
+    }
+
+    #[test]
+    fn risk_diagnostics_do_not_label_missing_market_or_launch_data_as_failure() {
+        let mut missing_market = fixture();
+        missing_market.snapshot.top10_holder_pct = None;
+        let gates = diagnose_entry_gates(&missing_market);
+        assert_eq!(gates.iter().find(|gate| gate.gate == "token_and_launch_risk").unwrap().state, GateState::Unknown);
+
+        let mut missing_launch = fixture();
+        missing_launch.behaviour.first_block_external_buyers = None;
+        let gates = diagnose_entry_gates(&missing_launch);
+        assert_eq!(gates.iter().find(|gate| gate.gate == "token_and_launch_risk").unwrap().state, GateState::Unknown);
+
+        let mut adverse = fixture();
+        adverse.behaviour.creator_sold_within_60s = Some(true);
+        let gates = diagnose_entry_gates(&adverse);
+        assert_eq!(gates.iter().find(|gate| gate.gate == "token_and_launch_risk").unwrap().state, GateState::Fail);
     }
 
 }
