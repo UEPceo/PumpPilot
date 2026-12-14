@@ -4066,18 +4066,25 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
     except (TypeError, ValueError):
         raise web.HTTPBadRequest(text="invalid_trade_event_cursor_or_limit")
 
+    provider_ids = list(configured_provider_ids())
+    if len(provider_ids) != 2 or provider_ids[0] == provider_ids[1]:
+        return web.json_response({
+            "schema_version": 1, "status": "degraded",
+            "reason": "two_configured_independent_providers_required",
+            "provider_ids": [], "events": [], "next_cursor": None,
+        })
     pool = request.app[POOL_KEY]
     async with pool.acquire() as conn:
         providers = await conn.fetch(
             """SELECT provider_id, last_heartbeat_at
                FROM collector_feeds
-               WHERE enabled=TRUE AND connected=TRUE AND integrity_blocked=FALSE
-                 AND endpoint_label <> 'alchemy-tiebreaker'
+               WHERE provider_id=ANY($1::text[]) AND enabled=TRUE
+                 AND connected=TRUE AND integrity_blocked=FALSE
                  AND last_heartbeat_at >= now()-interval '30 seconds'
-               ORDER BY provider_id LIMIT 2"""
+               ORDER BY provider_id""",
+            provider_ids,
         )
-        provider_ids = [row["provider_id"] for row in providers]
-        if len(provider_ids) != 2 or provider_ids[0] == provider_ids[1]:
+        if len(providers) != 2:
             return web.json_response({
                 "schema_version": 1, "status": "degraded",
                 "reason": "two_fresh_independent_providers_required",
