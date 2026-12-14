@@ -1314,8 +1314,11 @@ fn process_candidate_preselection(
     if !(1..=50).contains(&candidate_batch_size) {
         return Err("candidate_batch_size_must_be_1_to_50".into());
     }
+    let intake_started = Instant::now();
+    let queue_fetch_started = Instant::now();
     let body = client.candidate_queue(candidate_batch_size)
         .map_err(|e| format!("candidate_queue_fetch:{e}"))?;
+    let queue_fetch_ms = queue_fetch_started.elapsed().as_millis();
     if json_field(&body, "entry_authorization_supported") != Some("false") {
         return Err("candidate_queue_authorization_contract_violation".into());
     }
@@ -1332,10 +1335,13 @@ fn process_candidate_preselection(
     let candidate_mints = candidates.iter()
         .filter_map(|object| json_field(object, "mint").map(str::to_owned))
         .collect::<Vec<_>>();
+    let prefetch_started = Instant::now();
     let source_envelopes = load_candidate_strategy_inputs(
         &candidate_mints, strategy_input_concurrency,
         |mint| client.strategy_input_evidence(mint, account_id).map_err(|error| error.to_string()),
     );
+    let strategy_input_prefetch_ms = prefetch_started.elapsed().as_millis();
+    let candidate_processing_started = Instant::now();
     let quote_size_lamports: u64 = env::var("PAPER_QUOTE_SIZE_LAMPORTS")
         .unwrap_or_else(|_| "100000000".into()).parse()
         .map_err(|_| "invalid_paper_quote_size_lamports")?;
@@ -1778,6 +1784,12 @@ fn process_candidate_preselection(
             }
         }
     }
+    eprintln!(
+        "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"candidate_intake_timing\",\"candidate_count\":{},\"watch_persisted\":{},\"queue_fetch_ms\":{},\"strategy_input_prefetch_ms\":{},\"candidate_processing_and_persist_ms\":{},\"total_ms\":{},\"strategy_input_concurrency\":{},\"entry_authorized\":false}}",
+        candidate_mints.len(), persisted, queue_fetch_ms, strategy_input_prefetch_ms,
+        candidate_processing_started.elapsed().as_millis(), intake_started.elapsed().as_millis(),
+        strategy_input_concurrency,
+    );
     Ok((persisted, first_error))
 }
 
