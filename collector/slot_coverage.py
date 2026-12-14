@@ -1,0 +1,246 @@
+"""Dual-RPC, confirmed-block coverage for launch-adjacent slots.
+
+A slot is complete only when two independent providers return the same
+confirmed block identity and signature set, and every transaction touching a
+watched program has a terminal raw-notification row from both providers.
+Transport failures never manufacture completeness.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import time
+from typing import Any
+
+import aiohttp
+
+LOG = logging.getLogger("pumppilot.slot_coverage")
+POLL_SECONDS = max(30, int(os.getenv("COLLECTOR_SLOT_COVERAGE_POLL_SECONDS", "60")))
+BATCH_SIZE = max(1, min(4, int(os.getenv("COLLECTOR_SLOT_COVERAGE_BATCH_SIZE", "2"))))
+LOOKBACK_MINUTES = max(5, min(60, int(os.getenv("COLLECTOR_SLOT_COVERAGE_LOOKBACK_MINUTES", "30"))))
+MAX_RESPONSE_BYTES = max(1, min(32, int(os.getenv("COLLECTOR_SLOT_COVERAGE_MAX_RESPONSE_MB", "8")))) * 1024 * 1024
+TERMINAL_STATUSES = ("decoded", "no_matching_instruction", "failed_transaction")
+
+
+def _key(value: Any) -> str | None:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict) and isinstance(value.get("pubkey"), str):
+        return value["pubkey"]
+    return None
+
+
+def block_evidence(block: Any, program_ids: set[str]) -> dict | None:
+    """Return canonical block identity and watched signature/program pairs."""
+    if not isinstance(block, dict):
+        return None
+    blockhash = block.get("blockhash")
+    parent_slot = block.get("parentSlot")
+    transactions = block.get("transactions")
+    if not isinstance(blockhash, str) or not blockhash:
+        return None
+    if not isinstance(parent_slot, int) or parent_slot < 0:
+        return None
+    if not isinstance(transactions, list):
+        return None
+
+    signatures: list[str] = []
+    watched_pairs: set[tuple[str, str]] = set()
+    for entry in transactions:
+        if not isinstance(entry, dict):
+            return None
+        transaction = entry.get("transaction")
+        if not isinstance(transaction, dict):
+            return None
+        signature_list = transaction.get("signatures")
+        message = transaction.get("message")
+        if not isinstance(signature_list, list) or not signature_list:
+            return None
+        if not all(isinstance(sig, str) and sig for sig in signature_list):
+            return None
+        if not isinstance(message, dict):
+            return None
+        signature = signature_list[0]
+        signatures.append(signature)
+
+        keys = {
+            key for key in (_key(item) for item in (message.get("accountKeys") or []))
+            if key is not None
+        }
+        meta = entry.get("meta")
+        if isinstance(meta, dict):
+            loaded = meta.get("loadedAddresses")
+            if isinstance(loaded, dict):
+                for field in ("writable", "readonly"):
+                    values = loaded.get(field)
+                    if isinstance(values, list):
+                        keys.update(key for key in (_key(item) for item in values) if key)
+        for program_id in program_ids.intersection(keys):
+            watched_pairs.add((signature, program_id))
+
+    if len(signatures) != len(set(signatures)):
+        return None
+    return {
+        "blockhash": blockhash,
+        "parent_slot": parent_slot,
+        "signatures": frozenset(signatures),
+        "watched_pairs": frozenset(watched_pairs),
+    }
+
+
+async def _get_block(session: aiohttp.ClientSession, provider, slot: int) -> dict | None:
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getBlock",
+        "params": [slot, {
+            "commitment": "confirmed",
+            "encoding": "json",
+            "transactionDetails": "full",
+            "maxSupportedTransactionVersion": 1,
+            "rewards": False,
+        }],
+    }
+    headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
+    try:
+        async with session.post(provider.http_url, json=request, headers=headers) as response:
+            if response.status != 200:
+                LOG.info("slot_coverage_rpc_http provider=%s status=%s slot=%s",
+                         provider.provider_id, response.status, slot)
+                return None
+            if response.content_length is not None and response.content_length > MAX_RESPONSE_BYTES:
+                LOG.info("slot_coverage_response_cap provider=%s slot=%s", provider.provider_id, slot)
+                return None
+            chunks: list[bytes] = []
+            size = 0
+            async for chunk in response.content.iter_chunked(64 * 1024):
+                size += len(chunk)
+                if size > MAX_RESPONSE_BYTES:
+                    LOG.info("slot_coverage_response_cap provider=%s slot=%s", provider.provider_id, slot)
+                    return None
+                chunks.append(chunk)
+        payload = json.loads(b"".join(chunks))
+        if not isinstance(payload, dict) or payload.get("error"):
+            return None
+        result = payload.get("result")
+        return result if isinstance(result, dict) else None
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError):
+        return None
+
+
+async def _raw_pairs_terminal(pool, pairs: frozenset[tuple[str, str]], provider_ids: list[str]) -> bool:
+    if not pairs:
+        return True
+    signatures = [pair[0] for pair in sorted(pairs)]
+    programs = [pair[1] for pair in sorted(pairs)]
+    expected = len(pairs) * len(provider_ids)
+    async with pool.acquire() as conn:
+        found = await conn.fetchval(
+            """WITH expected(signature, program_id) AS (
+                   SELECT * FROM unnest($1::text[], $2::text[])
+               ), required AS (
+                   SELECT p.provider_id, e.signature, e.program_id
+                   FROM unnest($3::text[]) AS p(provider_id)
+                   CROSS JOIN expected e
+               )
+               SELECT COUNT(*)::integer
+               FROM required r
+               WHERE EXISTS (
+                   SELECT 1 FROM collector_raw_notifications n
+                   WHERE n.provider_id=r.provider_id
+                     AND n.signature=r.signature
+                     AND n.program_id=r.program_id
+                     AND n.decode_status=ANY($4::text[])
+               )""",
+            signatures, programs, provider_ids, list(TERMINAL_STATUSES),
+        )
+    return int(found or 0) == expected
+
+
+async def _persist_coverage(pool, slot: int, provider_ids: list[str],
+                            complete: bool, gap_reason: str | None) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """INSERT INTO collector_slot_coverage
+                 (slot, observed_by, complete, first_seen_at, last_seen_at, gap_reason)
+               VALUES ($1,$2,$3,now(),now(),$4)
+               ON CONFLICT(slot) DO UPDATE SET
+                 observed_by=EXCLUDED.observed_by,
+                 complete=EXCLUDED.complete,
+                 last_seen_at=now(),
+                 gap_reason=EXCLUDED.gap_reason""",
+            slot, provider_ids, complete, gap_reason,
+        )
+
+
+async def cover_slot(pool, session: aiohttp.ClientSession, providers: list,
+                     slot: int, program_ids: set[str]) -> None:
+    provider_ids = [provider.provider_id for provider in providers]
+    if len(provider_ids) != 2 or provider_ids[0] == provider_ids[1]:
+        raise RuntimeError("slot_coverage_requires_two_independent_providers")
+
+    blocks = await asyncio.gather(*(_get_block(session, provider, slot) for provider in providers))
+    # A transport/provider failure is not evidence of a gap in the chain and
+    # must not erase a previously verified coverage record.
+    if any(block is None for block in blocks):
+        return
+    evidence = [block_evidence(block, program_ids) for block in blocks]
+    if any(item is None for item in evidence):
+        await _persist_coverage(pool, slot, provider_ids, False, "block_shape_incomplete")
+        return
+    left, right = evidence
+    if (left["blockhash"] != right["blockhash"]
+            or left["parent_slot"] != right["parent_slot"]
+            or left["signatures"] != right["signatures"]):
+        await _persist_coverage(pool, slot, provider_ids, False, "provider_block_disagreement")
+        return
+    if not await _raw_pairs_terminal(pool, left["watched_pairs"], provider_ids):
+        await _persist_coverage(pool, slot, provider_ids, False, "watched_notifications_not_terminal")
+        return
+    await _persist_coverage(pool, slot, provider_ids, True, None)
+
+
+async def run_with_pool(pool, providers: list, registry: dict) -> None:
+    """Continuously verify a small, recent set of launch slots and their next two slots."""
+    program_ids = {
+        entry["program_id"] for entry in registry.values()
+        if isinstance(entry, dict) and isinstance(entry.get("program_id"), str)
+    }
+    if not program_ids:
+        raise RuntimeError("slot_coverage_decoder_registry_empty")
+    timeout = aiohttp.ClientTimeout(total=20)
+    connector = aiohttp.TCPConnector(limit=4, ttl_dns_cache=300)
+    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+        LOG.info("slot_coverage_started providers=%s batch=%s",
+                 ",".join(p.provider_id for p in providers), BATCH_SIZE)
+        while True:
+            try:
+                async with pool.acquire() as conn:
+                    rows = await conn.fetch(
+                        """SELECT DISTINCT created_slot
+                           FROM token_launches
+                           WHERE created_slot > 0
+                             AND created_at >= now() - ($1::int * interval '1 minute')
+                           ORDER BY created_slot DESC
+                           LIMIT 12""",
+                        LOOKBACK_MINUTES,
+                    )
+                slots = sorted({
+                    int(row["created_slot"]) + offset
+                    for row in rows for offset in (0, 1, 2)
+                    if int(row["created_slot"]) > 0
+                }, reverse=True)
+                processed = 0
+                for slot in slots:
+                    if processed >= BATCH_SIZE:
+                        break
+                    await cover_slot(pool, session, providers, slot, program_ids)
+                    processed += 1
+                    await asyncio.sleep(0.5)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOG.warning("slot_coverage_cycle_failed error_type=%s", type(exc).__name__)
+            await asyncio.sleep(POLL_SECONDS)
