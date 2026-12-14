@@ -203,6 +203,18 @@ mod tests {
         assert!(mirror.get(&newest_mint).is_some());
     }
 
+    #[test] fn updating_curve_moves_its_eviction_key_without_duplicate_entries() {
+        let mut mirror = CurveMirror::new();
+        mirror.apply(input()).unwrap();
+        let mut later = input();
+        later.slot = 11;
+        later.signature = "later-signature".into();
+        mirror.apply(later).unwrap();
+        assert_eq!(mirror.eviction_order.len(), 1);
+        assert!(mirror.eviction_order.contains(&(11, 2, 1, [1u8; 32])));
+        assert!(!mirror.eviction_order.contains(&(10, 2, 1, [1u8; 32])));
+    }
+
     #[test] fn quotes_are_explicitly_not_execution_ready() {
         let mut m=CurveMirror::new(); m.apply(input()).unwrap();
         let q=m.indicative_buy(&[1;32],10_000).unwrap();
