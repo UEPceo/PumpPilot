@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -125,8 +126,15 @@ def parse_ohlcv_rows_with_quality(
             malformed_shape += 1
             continue
         timestamp, open_value, high_value, low_value, close_value, volume_value = raw
-        if (isinstance(timestamp, bool) or not isinstance(timestamp, (int, float))
-                or not math.isfinite(float(timestamp)) or not float(timestamp).is_integer()
+        if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
+            invalid_timestamp += 1
+            continue
+        try:
+            numeric_timestamp = float(timestamp)
+        except (OverflowError, TypeError, ValueError):
+            invalid_timestamp += 1
+            continue
+        if (not math.isfinite(numeric_timestamp) or not numeric_timestamp.is_integer()
                 or timestamp <= 0 or int(timestamp) % TIMEFRAME_SECONDS != 0):
             invalid_timestamp += 1
             continue
