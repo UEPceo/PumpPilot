@@ -835,3 +835,28 @@ Estado a 14 dic 2026, solo evidencia de GitHub/documentación:
 - **LIVE:** signing/broadcast y movimiento de fondos siguen deshabilitados; no hay autorización para activar.
 
 Actualizar esta sección al alcanzar cada criterio de salida: fecha, commit/PR, CI por job, evidencia operacional, métricas p50/p95/p99/cobertura, migraciones realmente aplicadas y resultados OOS. Marcar un hito como completado solo con evidencia reproducible; separar siempre estado de repo, CI y VPS. No borrar el historial ni cambiar `execution_ready=false` por conveniencia.
+
+## 15. P0 urgente — bloqueo de entrada, replay y sizing (14 dic 2026)
+
+Issue de seguimiento: [#500](https://github.com/UEPceo/PumpPilot/issues/500).
+
+### Diagnóstico confirmado
+- `engine/src/strategy.rs::evaluate_entry` encadena siete etapas estrictas; cobertura dual-provider y grafo requieren 100%, la demanda requiere umbrales de compradores y señales first-block/wash/sniper conocidas, y la ejecución requiere quote de salida fresca, profundidad, impacto, costes y edge.
+- `engine/src/strategy_input_builder.rs` fuerza WATCH si falta cualquier componente/evidencia crítica. Es correcto mantener ese comportamiento; el fallo operativo está en que los productores no completan el contrato.
+- `collector/market_replay.py` es un replay indicativo de snapshots DEX Screener. Su simulación de comisiones/slippage no equivale a quote de ejecución ni a fill on-chain. Los campos ausentes no deben convertirse en false/0.
+- `engine/src/market.rs::position_size_with_costs` calcula tamaño por pérdida al stop más coste proporcional. El límite research del 0.1% reduce el presupuesto de pérdida, no es un límite de notional. La política LIVE de 10% se refiere a notional máximo y permanece separada.
+
+### Cambio inicial implementado en la rama `fix/p0-entry-replay-sizing-diagnostics`
+- `collector/replay_features.py` ahora expone `rust_gate_status` con estados PASS/FAIL/UNKNOWN para señales históricas disponibles y campos que no pueden derivarse del event stream.
+- First-block external buyers, snipers, wash detection, holder distribution, size-specific sell quote, pool depth, all-in cost y net edge se conservan explícitamente como UNKNOWN.
+- `rust_entry_eligible` permanece siempre false para este tipo de replay snapshot/evento; no se autoriza convertirlo en una entrada Rust.
+- Tests añadidos para demostrar que aun con quorum y compradores suficientes, la ausencia de first-block/wash/quote/cost/edge sigue bloqueando elegibilidad.
+
+### Pendiente antes de considerar P0 resuelto
+1. Instrumentación PASS/FAIL/UNKNOWN dentro de la decisión Rust y sus superficies de observabilidad, con fuente/edad/slot por gate.
+2. Productores reales para first-block (slot + transaction index), wash/sniper (metodología versionada), holders y quote size-specific; sin inferencia positiva por ausencia.
+3. Separar el resultado indicativo del snapshot replay del gate de rentabilidad ejecutable y añadir exclusiones/razones de cobertura.
+4. Dimensionamiento PAPER research que exponga riesgo al stop, coste fijo/variable, break-even y SKIP por ticket económicamente inviable; no elevar riesgo para forzar entradas.
+5. Tests completos Rust/Python, walk-forward OOS y CI verde.
+
+Estado: diagnóstico y primera protección de evidencia histórica implementados en rama; no fusionado, no desplegado. PAPER no se ha reanudado y LIVE sigue desarmado.
