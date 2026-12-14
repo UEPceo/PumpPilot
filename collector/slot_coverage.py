@@ -32,6 +32,27 @@ def _key(value: Any) -> str | None:
     return None
 
 
+
+def prioritize_slots(slots: list[int], coverage_rows: list[dict]) -> list[int]:
+    """Visit uncovered slots first, then oldest incomplete/complete rows.
+
+    This prevents the newest two slots from monopolizing every polling cycle.
+    """
+    coverage = {int(row["slot"]): row for row in coverage_rows}
+
+    def order(slot: int) -> tuple[int, float, int]:
+        row = coverage.get(slot)
+        if row is None:
+            return (0, 0.0, -slot)
+        seen = row.get("last_seen_at")
+        seen_at = seen.timestamp() if seen is not None else 0.0
+        if not row.get("complete"):
+            return (1, seen_at, -slot)
+        return (2, seen_at, -slot)
+
+    return sorted(set(slots), key=order)
+
+
 def block_evidence(block: Any, program_ids: set[str]) -> dict | None:
     """Return canonical block identity and watched signature/program pairs."""
     if not isinstance(block, dict):
@@ -238,6 +259,16 @@ async def run_with_pool(pool, providers: list, registry: dict) -> None:
                     for row in rows for offset in (0, 1, 2)
                     if int(row["created_slot"]) > 0
                 }, reverse=True)
+                coverage_rows = []
+                if slots:
+                    async with pool.acquire() as conn:
+                        coverage_rows = [dict(row) for row in await conn.fetch(
+                            """SELECT slot, complete, last_seen_at
+                               FROM collector_slot_coverage
+                               WHERE slot = ANY($1::bigint[])""",
+                            slots,
+                        )]
+                slots = prioritize_slots(slots, coverage_rows)
                 processed = 0
                 for slot in slots:
                     if processed >= BATCH_SIZE:
