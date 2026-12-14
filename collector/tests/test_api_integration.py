@@ -169,6 +169,14 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                           95,1,$4,30,1,2,NULL,'buy',1765000000,$5,$5,'integration-test')""",
                 "7" * 64, providers[1], MINT, WALLET, now,
             )
+            await conn.execute(
+                """INSERT INTO collector_slot_coverage
+                   (slot,observed_by,complete,gap_reason)
+                   VALUES(1234,$1,FALSE,'provider_block_disagreement')
+                   ON CONFLICT(slot) DO UPDATE SET complete=FALSE,
+                     gap_reason='provider_block_disagreement'""",
+                list(providers),
+            )
         path = "/internal/v1/runtime/trade-events"
         timestamp = str(int(datetime.now(timezone.utc).timestamp()))
         nonce = uuid.uuid4().hex
@@ -194,6 +202,8 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         event = body["events"][0]
         self.assertEqual((event["slot"], event["transaction_index"], event["event_index"]), (1234, 17, 0))
         self.assertEqual(event["provider_count"], 2)
+        self.assertIs(event["slot_coverage_complete"], False)
+        self.assertEqual(event["slot_coverage_gap_reason"], "provider_block_disagreement")
 
     async def test_candidate_queue_carries_fee_aware_pump_and_pumpswap_quotes(self):
         now = datetime.now(timezone.utc)
