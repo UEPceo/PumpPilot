@@ -26,6 +26,8 @@ services:
       COLLECTOR_PUBLICNODE_GRPC_TOKEN: ${COLLECTOR_PUBLICNODE_GRPC_TOKEN:-}
       COLLECTOR_PUBLICNODE_GRPC_STALE_SECONDS: ${COLLECTOR_PUBLICNODE_GRPC_STALE_SECONDS:-45}
       COLLECTOR_PUBLICNODE_GRPC_RECONNECT_MAX_SECONDS: ${COLLECTOR_PUBLICNODE_GRPC_RECONNECT_MAX_SECONDS:-30}
+      # Processed is advisory-only; confirmed remains the durable quorum path.
+      COLLECTOR_PUBLICNODE_GRPC_PROCESSED_ENABLED: ${COLLECTOR_PUBLICNODE_GRPC_PROCESSED_ENABLED:-false}
       # Optional tiebreaker provider C (Alchemy): witness and decode
       # tiebreaker only, no websocket, no quorum vote.
       SOLANA_PROVIDER_C_ID: ${SOLANA_PROVIDER_C_ID:-}
