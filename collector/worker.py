@@ -36,6 +36,7 @@ from .publicnode_yellowstone import (
 from .balance_deltas import QUOTE_MINTS, extract_event_balance_deltas
 from .onchain_flows import classify_capital_flow_event
 from .onchain_transfers import decode_direct_transfers
+from .pump_trade_events import persist_trade_events, trade_events_enabled
 from .strategy_quality import monitor_loop
 from .candidate_discovery import discovery_loop
 from .database_url_guard import validated_database_url
@@ -1219,6 +1220,22 @@ async def decode_and_persist(
                     await persist_transfer_observations(
                         pool, source.provider_id, signature, slot,
                         observed_at, received_at, transaction,
+                    )
+
+                # Additional provider-attributed TradeEvent evidence. This reads
+                # the already hydrated transaction; it makes no RPC calls and
+                # never changes decode status, PAPER fills or entry authorization.
+                try:
+                    if trade_events_enabled():
+                        for source, transaction, observed_at, _ in decoded_views:
+                            await persist_trade_events(
+                                pool, source.provider_id, signature, slot,
+                                observed_at, received_at, transaction,
+                            )
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning(
+                        "trade_event_persist_failed signature=%s error=%s",
+                        signature[:10], type(exc).__name__,
                     )
 
                 for source, transaction, observed_at, events in decoded_views:
