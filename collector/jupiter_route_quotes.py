@@ -46,8 +46,8 @@ def next_quote_poll_delay(batch_count: int, batch_limit: int, poll_seconds: int,
                           cycle_failed: bool = False) -> int:
     """Drain a saturated backlog sooner without shortening provider request pacing.
 
-    A 429 keeps the configured cooldown; otherwise a full batch schedules the
-    next non-overlapping cycle after the existing 15-second minimum.
+    Any failed cycle (including 429) keeps the configured cooldown; only a
+    fully successful full batch schedules the next cycle after 15 seconds.
     """
     if rate_limited or cycle_failed or batch_count < batch_limit:
         return poll_seconds
