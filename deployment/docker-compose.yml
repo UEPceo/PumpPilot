@@ -1,9 +1,17 @@
 name: pumppilot
 
+# Bound Docker json-file logs so noisy workers cannot fill the VPS disk.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
 services:
   postgres:
     image: postgres:16
     restart: unless-stopped
+    logging: *default-logging
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-pumppilot}
       POSTGRES_USER: ${POSTGRES_USER:-pumppilot}
@@ -24,6 +32,7 @@ services:
       dockerfile: collector/Dockerfile
     command: ["python", "-m", "collector.migrate"]
     restart: "no"
+    logging: *default-logging
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-pumppilot}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pumppilot}}
     depends_on:
@@ -38,6 +47,7 @@ services:
       dockerfile: collector/Dockerfile
     command: ["python", "-m", "collector.api"]
     restart: unless-stopped
+    logging: *default-logging
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-pumppilot}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pumppilot}}
       # IDs only. The API evaluates quorum and calibration against this pair.
@@ -114,6 +124,7 @@ services:
       dockerfile: collector/Dockerfile
     command: ["python", "-m", "collector.worker"]
     restart: unless-stopped
+    logging: *default-logging
     # Must stay above COLLECTOR_SHUTDOWN_GRACE_SECONDS (default 180 s) plus
     # the pool close, or `docker stop` SIGKILLs the worker mid-drain: the
     # SIGTERM handler in worker.py cancels main() and the finally block
@@ -168,6 +179,8 @@ services:
       # without them only the code defaults (48 h / 5000 rows) ever applied.
       COLLECTOR_PENDING_EXPIRY_HOURS: ${COLLECTOR_PENDING_EXPIRY_HOURS:-48}
       COLLECTOR_PENDING_EXPIRY_BATCH: ${COLLECTOR_PENDING_EXPIRY_BATCH:-5000}
+      COLLECTOR_RAW_RETENTION_HOURS: ${COLLECTOR_RAW_RETENTION_HOURS:-48}
+      COLLECTOR_RAW_RETENTION_BATCH: ${COLLECTOR_RAW_RETENTION_BATCH:-2000}
       COLLECTOR_SHUTDOWN_GRACE_SECONDS: ${COLLECTOR_SHUTDOWN_GRACE_SECONDS:-180}
       TOKEN_RISK_BATCH_SIZE: ${TOKEN_RISK_BATCH_SIZE:-1}
       TOKEN_RISK_REFRESH_SECONDS: ${TOKEN_RISK_REFRESH_SECONDS:-60}
@@ -183,6 +196,7 @@ services:
       context: ..
       dockerfile: engine/Dockerfile.paper-runtime
     restart: unless-stopped
+    logging: *default-logging
     environment:
       PUMPPILOT_INTERNAL_API_URL: http://api:8080
       PUMPPILOT_INTERNAL_PAPER_SECRET: ${PUMPPILOT_INTERNAL_PAPER_SECRET:?Set PUMPPILOT_INTERNAL_PAPER_SECRET}
@@ -211,6 +225,7 @@ services:
     entrypoint: ["python", "-m", "collector.localnet_paper_worker"]
     command: []
     restart: "on-failure:3"
+    logging: *default-logging
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-pumppilot}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pumppilot}}
       PAPER_ACCOUNT_ID: ${PAPER_ACCOUNT_ID:?Set an existing PAPER_ACCOUNT_ID}
@@ -249,6 +264,7 @@ services:
         AGAVE_VERSION: ${AGAVE_VERSION:-v4.4.2}
     image: pumppilot-localnet-runner:latest
     restart: "no"
+    logging: *default-logging
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-pumppilot}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pumppilot}}
       PUMPPILOT_INTERNAL_API_URL: http://api:8080
