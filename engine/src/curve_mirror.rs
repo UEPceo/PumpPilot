@@ -51,7 +51,7 @@ pub struct IndicativeQuote {
     pub execution_ready: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct CurveMirror { curves: HashMap<[u8; 32], CurveState> }
 
 impl CurveMirror {
