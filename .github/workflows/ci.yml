@@ -45,6 +45,11 @@ jobs:
           grep -Fq 'PAPER_LOCALNET_WORKER_ONCE=true' deployment/run_p0_localnet_acceptance.sh
           grep -Fq 'ORDER BY i.created_at ASC,i.intent_id ASC LIMIT 1' deployment/run_p0_localnet_acceptance.sh
           grep -Fq 'PAPER_LOCALNET_WORKER_ONCE: ${PAPER_LOCALNET_WORKER_ONCE:-false}' deployment/docker-compose.yml
+          grep -Fq 'max-size: "20m"' deployment/docker-compose.yml
+          grep -Fq 'max-file: "5"' deployment/docker-compose.yml
+          grep -Fq 'logging: *default-logging' deployment/docker-compose.yml
+          grep -Fq 'COLLECTOR_RAW_RETENTION_HOURS' deployment/docker-compose.yml
+          grep -Fq 'logging: *default-logging' deployment/docker-compose.research.yml
           grep -Fq 'PAPER_RESEARCH_ACCOUNT_ID' deployment/docker-compose.research.yml
           grep -Fq 'PAPER_LOCALNET_WORKER_ENABLED: "true"' deployment/docker-compose.research.yml
           grep -Fq 'PAPER_LOCALNET_WORKER_ONCE: "false"' deployment/docker-compose.research.yml
