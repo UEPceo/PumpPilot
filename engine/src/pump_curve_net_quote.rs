@@ -121,7 +121,7 @@ pub fn quote_curve_net_round_trip(
         costs.buy_priority_fee_lamports,costs.sell_priority_fee_lamports,
         costs.buy_jito_tip_lamports,costs.sell_jito_tip_lamports];
     let chain_costs_complete=cost_values.iter().all(Option::is_some);
-    let chain_total=if execution_costs_complete {
+    let chain_total=if chain_costs_complete {
         Some(cost_values.iter().map(|v|v.unwrap() as u128).sum::<u128>())
     }else{None};
     let chain_total_u64=chain_total.map(as_u64).transpose()?;
@@ -134,7 +134,7 @@ pub fn quote_curve_net_round_trip(
         sell_quote_net_lamports:as_u64(net_sell)?,trading_net_pnl_lamports:trading_pnl,
         trading_net_return_bps:i64::try_from(return_bps).map_err(|_|QuoteError::ArithmeticOverflow)?,
         chain_cost_total_lamports:chain_total_u64,net_pnl_after_chain_costs_lamports:all_in,
-        fee_schedule_complete:true,chain_costs_complete:execution_costs_complete,
+        fee_schedule_complete:true,chain_costs_complete:chain_costs_complete,
         cash_requirements_complete:false,execution_ready:false,
     })
 }
@@ -156,7 +156,7 @@ mod tests{
   assert_eq!(q.sell_fees,FeeBreakdown{protocol:939,creator:297,lp:0,block0:0});
   assert_eq!(q.sell_quote_net_lamports,97_514);
   assert_eq!(q.trading_net_pnl_lamports,-2_486);
-  assert!(!q.execution_ready);assert!(!q.execution_costs_complete);
+  assert!(!q.execution_ready);assert!(!q.chain_costs_complete);
  }
  #[test]fn charges_block0_only_in_creation_slot_and_non_exempt_wallet(){
   let mut s=state();s.created_at_slot=Some(100);
