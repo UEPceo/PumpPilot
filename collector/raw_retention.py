@@ -39,7 +39,6 @@ LOG = logging.getLogger("pumppilot.raw_retention")
 TERMINAL_DECODE_STATUSES = (
     "decoded",
     "no_matching_instruction",
-    "failed_transaction",
     "expired",
 )
 # Statuses that can still be retried. 'decode_error' is deliberately absent:
@@ -159,7 +158,12 @@ async def expire_stale_pending_notifications(
 async def delete_expired_terminal_notifications(
     pool: asyncpg.Pool, *, retention_seconds: int, batch_size: int,
 ) -> int:
-    """Delete one bounded batch. Returns the number of rows removed."""
+    """Delete bounded terminal rows, preserving failed-transaction evidence.
+
+    failed_transaction is intentionally excluded: it is needed to measure
+    failed launches and non-sellable tokens. Archive it only under a separate,
+    verified export/restore policy.
+    """
     if retention_seconds < MIN_RETENTION_HOURS * 3600 or not 1 <= batch_size <= MAX_BATCH_SIZE:
         raise RuntimeError("raw_retention_arguments_rejected")
     async with pool.acquire() as conn:
@@ -170,7 +174,7 @@ async def delete_expired_terminal_notifications(
                      (decode_status = 'expired'
                       AND last_decode_attempt_at < now() - ($1::int * interval '1 second'))
                      OR
-                     (decode_status IN ('decoded', 'no_matching_instruction', 'failed_transaction')
+                     (decode_status IN ('decoded', 'no_matching_instruction')
                       AND received_at < now() - ($1::int * interval '1 second'))
                  )
                  ORDER BY received_at
@@ -180,7 +184,7 @@ async def delete_expired_terminal_notifications(
                DELETE FROM collector_raw_notifications AS raw
                USING doomed
                WHERE raw.id = doomed.id
-                 AND raw.decode_status IN ('decoded', 'no_matching_instruction', 'failed_transaction', 'expired')
+                 AND raw.decode_status IN ('decoded', 'no_matching_instruction', 'expired')
                RETURNING raw.id""",
             retention_seconds, batch_size,
         )
