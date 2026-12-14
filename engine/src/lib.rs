@@ -156,3 +156,6 @@ pub mod paper_execution_evidence;
 
 pub mod execution_backend;
 pub mod live_execution;
+
+pub mod pump_trade_event;
+pub mod curve_mirror;
