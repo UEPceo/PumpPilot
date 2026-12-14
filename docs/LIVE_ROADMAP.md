@@ -1,9 +1,9 @@
 # PumpPilot — Ruta hacia LIVE funcional y óptimo
 
 > Documento de trabajo para que otro agente pueda seguir la tarea paso a paso.
-> Fecha de redacción: 10 dic 2026; última actualización: 14 dic 2026. Estado
-> del repositorio actualizado tras PR #498 y la repriorización P0; HEAD de `main`
-> verificado por merge de #498: `ca9722247566ed982f5309bddc3ac1706e3733d5`.
+> Fecha de redacción: 10 dic 2026; última actualización: 14 dic 2026. HEAD de
+> `main` tras esta actualización documental: `7daf3ce015b9ac5a0ba46f2197c1453b156ed6f2`.
+> Baseline de código incorporado: merge de PR #498 `ca9722247566ed982f5309bddc3ac1706e3733d5`.
 > La VPS no está verificada en este commit.
 > Último HEAD comunicado para la VPS:
 > `bf017f514becd47a98aad429f0e1e2137a023132`; no se ha verificado despliegue.
