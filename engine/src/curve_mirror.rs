@@ -176,6 +176,25 @@ mod tests {
         let mut old=input(); old.slot=9;
         assert_eq!(m.apply(old),Err(MirrorError::OutOfOrder));
     }
+    #[test] fn bounded_mirror_evicts_oldest_curve_and_keeps_recent_state() {
+        let mut mirror = CurveMirror::new();
+        let mut oldest_mint = [0u8; 32];
+        let mut newest_mint = [0u8; 32];
+        for index in 1..=(MAX_CURVES as u64 + 1) {
+            let mut input = input();
+            input.event.mint = [0u8; 32];
+            input.event.mint[..8].copy_from_slice(&index.to_le_bytes());
+            input.slot = index;
+            input.signature = format!("sig-{index}");
+            if index == 1 { oldest_mint = input.event.mint; }
+            if index == MAX_CURVES as u64 + 1 { newest_mint = input.event.mint; }
+            mirror.apply(input).unwrap();
+        }
+        assert_eq!(mirror.len(), MAX_CURVES);
+        assert!(mirror.get(&oldest_mint).is_none());
+        assert!(mirror.get(&newest_mint).is_some());
+    }
+
     #[test] fn quotes_are_explicitly_not_execution_ready() {
         let mut m=CurveMirror::new(); m.apply(input()).unwrap();
         let q=m.indicative_buy(&[1;32],10_000).unwrap();
