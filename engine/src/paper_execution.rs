@@ -1435,6 +1435,7 @@ fn realistic_strategy_input(
             daily_loss_fraction: 0.0,
         },
         strategy_cohort: Some(TraderCohort::ConsistentlyProfitable),
+        curve_mirror_observation: None,
         calibration_mode_allowed: false,
     };
     let decision = evaluate_entry(&input);
