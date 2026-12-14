@@ -1,7 +1,6 @@
 use prost::Message;
 use rand::Rng;
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::env;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -76,7 +75,6 @@ impl Config {
     }
 }
 
-#[derive(Default)]
 struct Window {
     started: Instant,
     received: u64,
@@ -92,7 +90,18 @@ struct Window {
 
 impl Window {
     fn new() -> Self {
-        Self { started: Instant::now(), ..Self::default() }
+        Self {
+            started: Instant::now(),
+            received: 0,
+            complete: 0,
+            incomplete: 0,
+            program_identity_confirmed: 0,
+            slots_seen: 0,
+            last_slot: 0,
+            slot_regressions: 0,
+            bytes: 0,
+            latency_ms: Vec::new(),
+        }
     }
 
     fn record_latency(&mut self, value: f64) {
