@@ -2260,21 +2260,23 @@ async def rpc_capacity_diagnostics_loop() -> None:
 
 
 async def jito_region_probe_loop(
-    session: aiohttp.ClientSession, endpoints: tuple[str, ...],
-    interval_seconds: float, timeout_seconds: float,
+    endpoints: tuple[str, ...], interval_seconds: float, timeout_seconds: float,
 ) -> None:
-    """Read-only regional RTT sampler; it never submits a transaction or bundle."""
-    while True:
-        started = time.monotonic()
-        results = await probe_jito_regions(session, endpoints, timeout_seconds)
-        best = next((row for row in results if row["ok"]), None)
-        LOG.info(
-            "jito_region_probe results=%s best_region=%s best_rtt_ms=%s",
-            json.dumps(results, sort_keys=True),
-            urlparse(best["endpoint"]).hostname if best else None,
-            best["latency_ms"] if best else None,
-        )
-        await asyncio.sleep(max(1.0, interval_seconds - (time.monotonic() - started)))
+    """Read-only regional RTT sampler on its own connector; never submits a bundle."""
+    connector = aiohttp.TCPConnector(limit=len(endpoints), ttl_dns_cache=300)
+    timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+        while True:
+            started = time.monotonic()
+            results = await probe_jito_regions(session, endpoints, timeout_seconds)
+            best = next((row for row in results if row["ok"]), None)
+            LOG.info(
+                "jito_region_probe results=%s best_region=%s best_rtt_ms=%s",
+                json.dumps(results, sort_keys=True),
+                urlparse(best["endpoint"]).hostname if best else None,
+                best["latency_ms"] if best else None,
+            )
+            await asyncio.sleep(max(1.0, interval_seconds - (time.monotonic() - started)))
 
 
 async def main() -> None:
@@ -2361,7 +2363,7 @@ async def main() -> None:
             entries.append((
                 "jito-region-probe",
                 lambda: jito_region_probe_loop(
-                    session, jito_endpoints, jito_probe_interval, jito_probe_timeout,
+                    jito_endpoints, jito_probe_interval, jito_probe_timeout,
                 ),
             ))
         tasks = [asyncio.create_task(factory(), name=name) for name, factory in entries]
