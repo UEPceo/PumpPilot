@@ -1624,6 +1624,7 @@ async def consume_publicnode_yellowstone(
     metrics = YELLOWSTONE_STREAM_METRICS
     delay = 1.0
     while True:
+        latest_observed_slot = 0
         try:
             first_update = True
             async for update in publicnode_yellowstone_updates(config, program_ids):
@@ -1641,6 +1642,7 @@ async def consume_publicnode_yellowstone(
                 if kind == "slot":
                     slot = int(update.slot.slot)
                     if slot > 0:
+                        latest_observed_slot = max(latest_observed_slot, slot)
                         await update_heartbeat(pool, provider.provider_id, slot)
                     continue
                 if kind != "transaction":
@@ -1734,6 +1736,7 @@ async def consume_publicnode_yellowstone(
                     prefiltered_raw_rows=prefiltered_rows,
                     queue_accepted_raw_rows=queue_accepted_rows,
                     receive_to_queue_ms=(time.monotonic() - stream_received_monotonic) * 1000.0,
+                    slot_offset=(latest_observed_slot - slot) if latest_observed_slot > slot else None,
                     persist_ms=persist_ms,
                     queue_dispatch_ms=queue_dispatch_ms,
                 )
