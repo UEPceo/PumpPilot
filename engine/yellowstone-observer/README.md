@@ -11,7 +11,7 @@ against the existing Python PublicNode Yellowstone consumer.
 - Verifies that a watched program is an instruction program ID using static
   account keys plus loaded writable/readonly ALT addresses.
 - Emits bounded 60-second counters and p50/p95/p99/max local post-receive
-  identity-check latency. It does not claim to measure provider network latency
+  identity-check latency (not provider network or strategy latency). It does not measure provider network latency
   or end-to-end strategy decision latency.
 - Sends Yellowstone ping replies and reconnects with bounded exponential
   backoff. Samples are capped at 2,048 per window.
