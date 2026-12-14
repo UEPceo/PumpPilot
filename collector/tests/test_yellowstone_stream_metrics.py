@@ -36,6 +36,7 @@ class YellowstoneStreamWindowTests(unittest.TestCase):
         self.assertEqual(result["queue_dispatch_latency"]["max_ms"], 0.2)
         self.assertEqual(result["latency_sample_count"], 2)
         metrics.record_pipeline(advisory_lock_ms=7.5)
+        metrics.interval_seconds = 1.0
         lock_metrics = metrics.snapshot_if_due(queue_depth=0, queue_capacity=10, now=115.0)
         self.assertEqual(lock_metrics["advisory_lock_wait_latency"]["p95_ms"], 7.5)
         metrics.record_pipeline(queue_wait_ms=5.0, hydration_ms=22.0, decode_persist_ms=31.0)
