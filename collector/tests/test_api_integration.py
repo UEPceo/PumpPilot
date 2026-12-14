@@ -204,6 +204,8 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event["provider_count"], 2)
         self.assertIs(event["slot_coverage_complete"], False)
         self.assertEqual(event["slot_coverage_gap_reason"], "provider_block_disagreement")
+        self.assertEqual(body["blocking_gap"]["event_index"], 1)
+        self.assertEqual(body["blocking_gap"]["reason"], "provider_payload_mismatch")
 
     async def test_candidate_queue_carries_fee_aware_pump_and_pumpswap_quotes(self):
         now = datetime.now(timezone.utc)
