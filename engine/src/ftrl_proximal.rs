@@ -75,7 +75,7 @@ impl FtrlProximal {
    if feature.observed_at_ms>outcome.opened_at_ms{return Err(FtrlError::FutureFeature);}
    if !event_hashes.insert(feature.hash){return Err(FtrlError::InvalidOutcome);}
   }
-  let new_features=event_hashes.iter().filter(|h|!self.weights.contains_key(h)).count();
+  let new_features=event_hashes.iter().filter(|h|!self.weights.contains_key(*h)).count();
   if self.weights.len().saturating_add(new_features)>self.config.max_features
    ||self.seen.len()>=self.config.max_seen_positions{return Err(FtrlError::Capacity);}
   let p=self.predict_probability(&outcome.entry_features)?.clamp(1e-12,1.0-1e-12);
