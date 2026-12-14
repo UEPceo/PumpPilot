@@ -2308,6 +2308,8 @@ async def main() -> None:
         LOG.warning(
             "collector SIGTERM handler unavailable; docker stop will terminate without draining"
         )
+    trade_event_persistence_enabled = trade_events_enabled()
+    LOG.info("pump_trade_event_persistence_enabled=%s", trade_event_persistence_enabled)
     database_url = validated_database_url(os.getenv("DATABASE_URL", ""))
     providers = load_providers()
     registry = load_registry()
@@ -2324,6 +2326,12 @@ async def main() -> None:
     pool = await asyncpg.create_pool(database_url, min_size=2, max_size=12, command_timeout=10)
     async with pool.acquire() as conn:
         await assert_required_schema(conn)
+        if trade_event_persistence_enabled:
+            table_exists = await conn.fetchval(
+                "SELECT to_regclass('collector_pump_trade_events') IS NOT NULL"
+            )
+            if not table_exists:
+                raise RuntimeError("collector_pump_trade_events_schema_missing_apply_migration_076")
     # Persistent CU usage (PR 4): tiebreak charges are recorded per
     # method/day and the in-memory budget floor re-hydrates from the table
     # after a restart. Recording is best-effort and never blocks decoding.
