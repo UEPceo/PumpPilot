@@ -1,6 +1,6 @@
 import unittest
 
-from collector.slot_coverage import block_evidence
+from collector.slot_coverage import block_evidence, prioritize_slots
 
 
 PROGRAM = "PumpProgram1111111111111111111111111111111111"
@@ -20,6 +20,17 @@ def transaction(signature, account_keys, *, loaded=None, meta=True):
 
 
 class SlotCoverageEvidenceTests(unittest.TestCase):
+    def test_uncovered_slots_are_prioritized_and_completed_slots_rotate(self):
+        from datetime import datetime, timezone, timedelta
+        now = datetime.now(timezone.utc)
+        slots = [100, 101, 102, 103]
+        rows = [
+            {"slot": 100, "complete": True, "last_seen_at": now},
+            {"slot": 101, "complete": False, "last_seen_at": now},
+            {"slot": 102, "complete": True, "last_seen_at": now - timedelta(minutes=5)},
+        ]
+        self.assertEqual(prioritize_slots(slots, rows), [103, 101, 102, 100])
+
     def test_extracts_watched_program_pairs_from_static_keys(self):
         block = {
             "blockhash": "hash-a",
