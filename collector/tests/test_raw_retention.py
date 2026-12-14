@@ -151,7 +151,7 @@ class ExpireStalePendingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("last_decode_attempt_at < now()", sql)
         self.assertIn("received_at < now()", sql)
         self.assertIn("FOR UPDATE SKIP LOCKED", sql)
-        self.assertIn("'failed_transaction'", sql)
+        self.assertNotIn("'failed_transaction'", sql)
         self.assertNotIn("'decode_error'", sql)
 
     async def test_retention_loop_expires_before_it_deletes(self):
