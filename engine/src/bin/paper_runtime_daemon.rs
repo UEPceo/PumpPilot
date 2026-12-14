@@ -3339,7 +3339,7 @@ fn run() -> Result<(), String> {
         let (candidate_observations, candidate_error) =
             match process_candidate_preselection(
                 &client, &account_id, &mut runtime, calibration.calibration_mode_enabled,
-                &curve_mirror, trade_event_cursor,
+                &curve_mirror, trade_event_cursor, mirror_observations_valid,
             ) {
                 Ok((count, error)) => (count, error),
                 Err(error) => {
