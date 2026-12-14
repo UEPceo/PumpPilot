@@ -4487,22 +4487,27 @@ async def internal_trade_event_journal_read(request: web.Request) -> web.Respons
 
 
 async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Response:
-    """Read the bounded latest-per-mint snapshot used to restore CurveMirror."""
+    """Read the bounded latest-per-mint snapshot using an authenticated body cursor."""
     raw = await request.read()
     await authenticate_internal_paper(request, raw)
     try:
-        runtime_id = request.query.get("runtime_id", "")
-        after_mint = request.query.get("after_mint", "")
-        limit = int(request.query.get("limit", "500"))
-        if (not runtime_id or len(runtime_id) > 96 or len(after_mint) > 44
+        payload = json.loads(raw or b"{}")
+        if not isinstance(payload, dict):
+            raise ValueError
+        runtime_id = payload.get("runtime_id", "")
+        after_mint = payload.get("after_mint") or ""
+        limit = payload.get("limit", 500)
+        if (not isinstance(runtime_id, str) or not runtime_id or len(runtime_id) > 96
+                or not isinstance(after_mint, str) or len(after_mint) > 44
                 or (after_mint and (
                     not 32 <= len(after_mint) <= 44
                     or any(char not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
                            for char in after_mint)
                 ))
+                or isinstance(limit, bool) or not isinstance(limit, int)
                 or not 1 <= limit <= 500):
             raise ValueError
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, json.JSONDecodeError):
         raise web.HTTPBadRequest(text="invalid_trade_event_mirror_state_cursor")
     pool = request.app[POOL_KEY]
     async with pool.acquire() as conn:
@@ -5296,7 +5301,7 @@ def create_app(
     app.router.add_get("/internal/v1/runtime/trade-events", internal_confirmed_trade_events)
     app.router.add_post("/internal/v1/runtime/trade-events/journal", internal_trade_event_journal_ingest)
     app.router.add_get("/internal/v1/runtime/trade-events/journal", internal_trade_event_journal_read)
-    app.router.add_get("/internal/v1/runtime/trade-events/mirror-state", internal_trade_event_mirror_state_read)
+    app.router.add_post("/internal/v1/runtime/trade-events/mirror-state/read", internal_trade_event_mirror_state_read)
     app.router.add_get("/internal/v1/paper/local-executions/reconciled", internal_local_execution_evidence)
     app.router.add_post("/internal/v1/paper/position-directive", internal_paper_position_directive)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/controller-state", internal_paper_controller_state)
