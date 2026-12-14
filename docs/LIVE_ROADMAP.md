@@ -2,7 +2,7 @@
 
 > Documento de trabajo para que otro agente pueda seguir la tarea paso a paso.
 > Fecha de redacción: 10 dic 2026; última actualización: 14 dic 2026. HEAD de
-> `main` en esta actualización documental: `29431ab466d113edad934e72709a804bbeda659b`.
+> `main` en esta actualización documental: `827b7c27f67c5b65e90bb8681c7d047a47501d39`.
 > Baseline de código incorporado: merge de PR #498 `ca9722247566ed982f5309bddc3ac1706e3733d5`.
 > La VPS no está verificada en este commit.
 > Último HEAD comunicado para la VPS:
@@ -25,7 +25,7 @@ haya cohorte cerrada, `expected_gross_edge_fraction` sigue en `None`,
 fail-closed. Si el edge no aparece en los datos, se alarga la calibración; no
 se fabrica un número para abrir la puerta.
 
-## 1. Estado actual verificado (14 dic 2026, `main @ 29431ab`)
+## 1. Estado actual verificado (14 dic 2026, `main @ 827b7c`)
 
 El baseline LIVE y C13 (#425) siguen integrados. Las PR #449, #452, #453 y
 #454 están fusionadas en `main`; #454 añade el gate de wash coordinado de alta
@@ -978,7 +978,7 @@ El último checkout de VPS comunicado sigue siendo `8cd309a` (no se ha vuelto a 
 
 ### PR abiertas y bloqueos
 
-- **PR #533** — pasar `COLLECTOR_PUBLICNODE_GRPC_PROCESSED_ENABLED` por Compose de producción y collector standalone. Abierta; no habilita el flag. Hasta que se fusione, no intentar activarlo desde `.env` esperando que Compose lo propague.
+- **PR #533 fusionada** — Compose de producción y collector standalone propagan `COLLECTOR_PUBLICNODE_GRPC_PROCESSED_ENABLED`; merge `827b7c27`. El flag sigue en false por defecto. No activar hasta medir capacidad del proveedor y lead p50/p95/p99.
 - **PR #534** — FTRL-Proximal prequential con hash estable, prevención de leakage por timestamp de features, deduplicación y snapshot/restore versionado. Abierta; no está conectada al daemon. Solo puede recibir outcomes cerrados/reconciliados y features capturadas antes de la entrada.
 
 ### Estado de implementación real
@@ -989,7 +989,7 @@ El stream processed solo mide adelanto de detección frente a confirmed. Permane
 
 ### Próximos hitos obligatorios
 
-1. Cerrar #533 y #534 con CI completo; revisar snapshots/restore y límites de memoria antes de integrar learners.
+1. Cerrar #534 con CI completo; revisar snapshots/restore y límites de memoria antes de integrar learners.
 2. Conectar persistencia TradeEvent dual-provider → API/feed durable → Rust, con cursor idempotente, gap detection, resync y orden exacto. `processed` solo puede anticipar/warm-cache; no sustituye confirmed.
 3. Completar paridad Python/Rust con vectores amplios de Pump, Block0 y Token-2022, y extender PumpSwap/Jupiter con fees y profundidad por tamaño.
 4. Propagar todos los costes observados por pierna: protocolo, creator, LP, Block0, transfer fee, network, priority, Jito, ATA/rent recuperable y no recuperable. La salida sigue bloqueada hasta simulación y validación de deltas.
