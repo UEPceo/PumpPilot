@@ -169,14 +169,6 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                           95,1,$4,30,1,2,NULL,'buy',1765000000,$5,$5,'integration-test')""",
                 "7" * 64, providers[1], MINT, WALLET, now,
             )
-            await conn.execute(
-                """INSERT INTO collector_slot_coverage
-                   (slot,observed_by,complete,gap_reason)
-                   VALUES(1234,$1,FALSE,'provider_block_disagreement')
-                   ON CONFLICT(slot) DO UPDATE SET complete=FALSE,
-                     gap_reason='provider_block_disagreement'""",
-                list(providers),
-            )
         path = "/internal/v1/runtime/trade-events"
         timestamp = str(int(datetime.now(timezone.utc).timestamp()))
         nonce = uuid.uuid4().hex
@@ -202,10 +194,43 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         event = body["events"][0]
         self.assertEqual((event["slot"], event["transaction_index"], event["event_index"]), (1234, 17, 0))
         self.assertEqual(event["provider_count"], 2)
-        self.assertIs(event["slot_coverage_complete"], False)
-        self.assertEqual(event["slot_coverage_gap_reason"], "provider_block_disagreement")
+        self.assertIsNone(event["slot_coverage_complete"])
+        self.assertIsNone(event["slot_coverage_gap_reason"])
         self.assertEqual(body["blocking_gap"]["event_index"], 1)
         self.assertEqual(body["blocking_gap"]["reason"], "provider_payload_mismatch")
+
+        # An authoritative incomplete block coverage row becomes an earlier
+        # blocking boundary; the feed must not emit even a corroborated event
+        # from that slot.
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_slot_coverage
+                   (slot,observed_by,complete,gap_reason)
+                   VALUES(1234,$1,FALSE,'provider_block_disagreement')
+                   ON CONFLICT(slot) DO UPDATE SET complete=FALSE,
+                     gap_reason='provider_block_disagreement'""",
+                list(providers),
+            )
+        timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+        nonce = uuid.uuid4().hex
+        signature = internal_request_signature(
+            self.internal_secret, timestamp, nonce, "GET", path, b"",
+        )
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": providers[0],
+            "SOLANA_PROVIDER_B_ID": providers[1],
+        }):
+            response = await self.client.get(path, headers={
+                "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce,
+                "X-PumpPilot-Signature": signature,
+            })
+        self.assertEqual(response.status, 200)
+        blocked = await response.json()
+        self.assertEqual(blocked["status"], "degraded")
+        self.assertEqual(blocked["events"], [])
+        self.assertEqual(blocked["blocking_gap"]["reason"], "slot_coverage_incomplete")
+        self.assertEqual(blocked["blocking_gap"]["event_index"], 0)
 
     async def test_candidate_queue_carries_fee_aware_pump_and_pumpswap_quotes(self):
         now = datetime.now(timezone.utc)
