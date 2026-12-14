@@ -118,9 +118,21 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(journal["events"]), 2)
         self.assertEqual(journal["ingest_cursor"], latest_cursor)
 
-        state_path = "/internal/v1/runtime/trade-events/mirror-state"
-        state_query = f"{state_path}?runtime_id={runtime_id}&limit=10"
-        response = await signed_get(state_path, state_query)
+        state_path = "/internal/v1/runtime/trade-events/mirror-state/read"
+        state_payload = json.dumps({
+            "runtime_id": runtime_id, "after_mint": None, "limit": 10,
+        }, separators=(",", ":")).encode()
+        timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+        nonce = uuid.uuid4().hex
+        signature = internal_request_signature(
+            self.internal_secret, timestamp, nonce, "POST", state_path, state_payload,
+        )
+        response = await self.client.post(state_path, data=state_payload, headers={
+            "Content-Type": "application/json",
+            "X-PumpPilot-Timestamp": timestamp,
+            "X-PumpPilot-Nonce": nonce,
+            "X-PumpPilot-Signature": signature,
+        })
         self.assertEqual(response.status, 200)
         snapshot = await response.json()
         self.assertEqual(snapshot["state_count"], 1)
