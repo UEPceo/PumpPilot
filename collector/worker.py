@@ -63,7 +63,7 @@ from .raw_retention import (
 )
 from .migrate import assert_required_schema
 from .provider_pair import TIEBREAKER_ENDPOINT_LABEL, configured_tiebreaker_id
-from .yellowstone_stream_metrics import YellowstoneStreamWindow
+from .yellowstone_stream_metrics import YELLOWSTONE_STREAM_METRICS, YellowstoneStreamWindow
 from .tiebreaker_cu_usage import make_db_cu_recorder
 from .alchemy_tiebreak import resolve_decode_dispute, set_cu_recorder
 from .rpc_rate_limit import (
@@ -1101,7 +1101,9 @@ async def decode_and_persist(
     pool: asyncpg.Pool, session: aiohttp.ClientSession, provider: Provider,
     raw_id: int, signature: str, slot: int, received_at: datetime,
     registry: dict, providers: dict[str, Provider] | None = None,
+    received_monotonic: float | None = None,
 ) -> None:
+    pipeline_started = time.monotonic()
     attempt_number = await mark_decode_attempt_started(pool, raw_id)
     if attempt_number is None:
         return
@@ -1114,9 +1116,11 @@ async def decode_and_persist(
     prehydrated = await load_prehydrated_provider_transactions(
         pool, signature, slot, providers or {},
     )
+    hydration_started = time.monotonic()
     provider_transactions = await fetch_transactions_from_providers(
         session, provider, providers, signature, prehydrated=prehydrated,
     )
+    hydration_ms = (time.monotonic() - hydration_started) * 1000.0
     expected_sources = len(providers) if providers else 1
     status = "transaction_unavailable"
     if provider_transactions:
@@ -1269,6 +1273,11 @@ async def decode_and_persist(
                      AND decode_status IN ('pending','transaction_unavailable')""",
                 signature, status, DECODER_VERSION, raw_id, slot,
             )
+    if received_monotonic is not None:
+        YELLOWSTONE_STREAM_METRICS.record_pipeline(
+            hydration_ms=hydration_ms,
+            decode_persist_ms=(time.monotonic() - pipeline_started) * 1000.0,
+        )
     LOG.debug("decode attempt completed provider=%s signature=%s status=%s attempt=%s",
               provider.provider_id, signature[:10], status, attempt_number)
 
@@ -1608,7 +1617,7 @@ async def consume_publicnode_yellowstone(
     if not config.enabled or provider.provider_id != "publicnode":
         raise RuntimeError("publicnode_yellowstone_provider_binding_invalid")
     program_ids = sorted({entry["program_id"] for entry in registry.values()})
-    metrics = YellowstoneStreamWindow()
+    metrics = YELLOWSTONE_STREAM_METRICS
     delay = 1.0
     while True:
         try:
@@ -1707,7 +1716,7 @@ async def consume_publicnode_yellowstone(
                         continue
                     dispatch_started = time.monotonic()
                     queue_accepted = enqueue_persisted_notification(
-                        decode_queue, (provider, raw_id, signature, slot, received_at),
+                        decode_queue, (provider, raw_id, signature, slot, received_at, stream_received_monotonic),
                         provider.provider_id,
                     )
                     queue_dispatch_ms += (time.monotonic() - dispatch_started) * 1000.0
@@ -1904,14 +1913,22 @@ async def decode_worker(
     providers: dict[str, Provider],
 ) -> None:
     while True:
-        provider, raw_id, signature, slot, received_at = await queue.get()
+        notification = await queue.get()
+        provider, raw_id, signature, slot, received_at = notification[:5]
+        received_monotonic = notification[5] if len(notification) > 5 else None
+        if isinstance(received_monotonic, (int, float)) and not isinstance(received_monotonic, bool):
+            YELLOWSTONE_STREAM_METRICS.record_pipeline(
+                queue_wait_ms=max(0.0, (time.monotonic() - received_monotonic) * 1000.0),
+            )
+        else:
+            received_monotonic = None
         _DECODE_QUEUE_ACTIVE_IDS.add(int(raw_id))
         _DECODE_QUEUE_ACTIVE_SIGNATURES.add(str(signature))
         try:
             async with semaphore:
                 await decode_and_persist(
                     pool, session, provider, raw_id, signature,
-                    slot, received_at, registry, providers,
+                    slot, received_at, registry, providers, received_monotonic,
                 )
         except asyncio.CancelledError:
             raise
