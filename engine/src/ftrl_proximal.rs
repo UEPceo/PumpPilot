@@ -53,9 +53,14 @@ impl FtrlProximal {
   let sign=if state.z<0.0{-1.0}else{1.0};
   -(state.z-sign*self.config.l1)/((self.config.beta+state.n.sqrt())/self.config.alpha+self.config.l2)
  }
- fn predict_probability(&self,features:&[FtrlFeature])->f64{
-  let score=features.iter().fold(0.0f64,|acc,f|(acc+self.weight(*self.weights.get(&f.hash).unwrap_or(&Weight::default()))*f.value).clamp(-35.0,35.0));
-  1.0/(1.0+(-score).exp())
+ fn predict_probability(&self,features:&[FtrlFeature])->Result<f64,FtrlError>{
+  let mut score=0.0f64;
+  for feature in features{
+   let contribution=self.weight(*self.weights.get(&feature.hash).unwrap_or(&Weight::default()))*feature.value;
+   if !contribution.is_finite(){return Err(FtrlError::InvalidOutcome);}
+   score=(score+contribution).clamp(-35.0,35.0);
+  }
+  Ok(1.0/(1.0+(-score).exp()))
  }
  pub fn observe(&mut self,outcome:FtrlOutcome,now_ms:u64)->Result<FtrlObservation,FtrlError>{
   if !outcome.reconciled{return Err(FtrlError::Unreconciled);}
@@ -73,7 +78,7 @@ impl FtrlProximal {
   let new_features=event_hashes.iter().filter(|h|!self.weights.contains_key(h)).count();
   if self.weights.len().saturating_add(new_features)>self.config.max_features
    ||self.seen.len()>=self.config.max_seen_positions{return Err(FtrlError::Capacity);}
-  let p=self.predict_probability(&outcome.entry_features).clamp(1e-12,1.0-1e-12);
+  let p=self.predict_probability(&outcome.entry_features)?.clamp(1e-12,1.0-1e-12);
   let y=outcome.net_return_fraction>0.0;
   let target=if y{1.0}else{0.0};
   let loss=-(if y{p.ln()}else{(1.0-p).ln()});
