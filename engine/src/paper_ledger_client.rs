@@ -278,6 +278,67 @@ impl PaperLedgerClient {
         Err(PaperLedgerClientError("invalid strategy health response".into()))
     }
 
+    /// Fetch only exact dual-provider confirmed Pump TradeEvents. This is observation
+    /// evidence; callers must not treat it as a quote or execution authorization.
+    pub fn confirmed_trade_events(
+        &self, after: Option<(u64, u64, u32)>, limit: u16,
+    ) -> Result<String, PaperLedgerClientError> {
+        if !(1..=500).contains(&limit) {
+            return Err(PaperLedgerClientError("invalid confirmed TradeEvent page limit".into()));
+        }
+        let mut path = format!("/internal/v1/runtime/trade-events?limit={}", limit);
+        if let Some((slot, transaction_index, event_index)) = after {
+            path.push_str(&format!(
+                "&after_slot={}&after_transaction_index={}&after_event_index={}",
+                slot, transaction_index, event_index
+            ));
+        }
+        self.send("GET", &path, b"")
+    }
+
+    /// Append a validated dual-provider page to the durable journal and advance
+    /// its cursor atomically on the collector side. events_json must be a JSON
+    /// array produced by the strict feed decoder, not arbitrary caller data.
+    pub fn persist_trade_event_batch(
+        &self, runtime_id: &str, events_json: &str,
+        cursor: (u64, u64, u32),
+    ) -> Result<String, PaperLedgerClientError> {
+        if runtime_id.is_empty() || runtime_id.len() > 96
+            || !runtime_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || !is_json_array(events_json) {
+            return Err(PaperLedgerClientError("invalid TradeEvent journal batch".into()));
+        }
+        let body = format!(
+            "{{\"runtime_id\":\"{}\",\"events\":{},\"cursor\":{{\"slot\":{},\"transaction_index\":{},\"event_index\":{}}}}}",
+            escape_json(runtime_id), events_json, cursor.0, cursor.1, cursor.2,
+        );
+        self.send("POST", "/internal/v1/runtime/trade-events/journal", body.as_bytes())
+    }
+
+    /// Read the durable journal from a keyset cursor. On every daemon start,
+    /// replay from the beginning to reconstruct the in-memory CurveMirror;
+    /// never resume from the ingest cursor with an empty mirror.
+    pub fn trade_event_journal_page(
+        &self, runtime_id: &str, after: Option<(u64, u64, u32)>, limit: u16,
+    ) -> Result<String, PaperLedgerClientError> {
+        if runtime_id.is_empty() || runtime_id.len() > 96
+            || !runtime_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || !(1..=500).contains(&limit) {
+            return Err(PaperLedgerClientError("invalid TradeEvent journal read".into()));
+        }
+        let mut path = format!(
+            "/internal/v1/runtime/trade-events/journal?runtime_id={}&limit={}",
+            runtime_id, limit,
+        );
+        if let Some((slot, transaction_index, event_index)) = after {
+            path.push_str(&format!(
+                "&after_slot={}&after_transaction_index={}&after_event_index={}",
+                slot, transaction_index, event_index
+            ));
+        }
+        self.send("GET", &path, b"")
+    }
+
     pub fn account_snapshot(&self, account_id: &str) -> Result<String, PaperLedgerClientError> {
         if account_id.is_empty() || account_id.len() > 64 {
             return Err(PaperLedgerClientError("invalid paper account id".into()));
