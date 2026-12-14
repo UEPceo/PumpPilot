@@ -1614,6 +1614,8 @@ async def consume_publicnode_yellowstone(
         try:
             first_update = True
             async for update in publicnode_yellowstone_updates(config, program_ids):
+                stream_received_monotonic = time.monotonic()
+                stream_received_at = datetime.now(timezone.utc)
                 if first_update:
                     await mark_provider_connected(pool, provider.provider_id)
                     LOG.info(
@@ -1675,14 +1677,17 @@ async def consume_publicnode_yellowstone(
                         provider.provider_id, slot, str(exc),
                     )
 
-                received_at = datetime.now(timezone.utc)
+                received_at = stream_received_at
                 persisted_rows = 0
                 prefiltered_rows = 0
                 queue_accepted_rows = 0
+                persist_ms = 0.0
+                queue_dispatch_ms = 0.0
                 for program_id in matched_programs:
                     prefilter_status = classify_notification_before_hydration(
                         notification, program_id, registry,
                     )
+                    persist_started = time.monotonic()
                     if transaction is not None:
                         raw_id = await store_raw_yellowstone_notification(
                             pool, provider.provider_id, signature, slot,
@@ -1693,16 +1698,19 @@ async def consume_publicnode_yellowstone(
                             pool, provider.provider_id, signature, slot,
                             program_id, notification, prefilter_status,
                         )
+                    persist_ms += (time.monotonic() - persist_started) * 1000.0
                     if raw_id is None:
                         continue
                     persisted_rows += 1
                     if prefilter_status is not None:
                         prefiltered_rows += 1
                         continue
+                    dispatch_started = time.monotonic()
                     queue_accepted = enqueue_persisted_notification(
                         decode_queue, (provider, raw_id, signature, slot, received_at),
                         provider.provider_id,
                     )
+                    queue_dispatch_ms += (time.monotonic() - dispatch_started) * 1000.0
                     if queue_accepted:
                         queue_accepted_rows += 1
                 metrics.record(
@@ -1712,6 +1720,9 @@ async def consume_publicnode_yellowstone(
                     persisted_raw_rows=persisted_rows,
                     prefiltered_raw_rows=prefiltered_rows,
                     queue_accepted_raw_rows=queue_accepted_rows,
+                    receive_to_queue_ms=(time.monotonic() - stream_received_monotonic) * 1000.0,
+                    persist_ms=persist_ms,
+                    queue_dispatch_ms=queue_dispatch_ms,
                 )
                 capacity = metrics.snapshot_if_due(
                     queue_depth=decode_queue.qsize(),
