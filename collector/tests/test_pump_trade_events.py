@@ -1,12 +1,13 @@
 import struct
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 from collector.decoder import b58encode
 from collector.pump_trade_events import (
     EVENT_IX_TAG, PUMP_PROGRAM_ID, TRADE_EVENT_DISCRIMINATOR,
     TradeEventError, decode_trade_event_payload, decode_transaction_trade_events,
-    is_sol_quoted, trade_events_enabled,
+    is_sol_quoted, trade_events_enabled, persist_trade_events,
 )
 
 
@@ -88,6 +89,53 @@ class PumpTradeEventTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 trade_events_enabled()
 
+
+
+class PumpTradeEventPersistenceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_persistence_carries_verified_transaction_index(self):
+        raw = EVENT_IX_TAG + TRADE_EVENT_DISCRIMINATOR + core_payload()
+        calls = []
+
+        class Transaction:
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+
+        class Connection:
+            def transaction(self):
+                return Transaction()
+            async def execute(self, sql, *args):
+                calls.append((sql, args))
+                return "INSERT 0 1"
+
+        class Acquire:
+            async def __aenter__(self):
+                return Connection()
+            async def __aexit__(self, *args):
+                return False
+
+        class Pool:
+            def acquire(self):
+                return Acquire()
+
+        received = datetime.now(timezone.utc)
+        inserted = await persist_trade_events(
+            Pool(), "publicnode", "signature", 7, None, received,
+            transaction(raw), transaction_index=11,
+        )
+        self.assertEqual(inserted, 1)
+        self.assertEqual(len(calls), 1)
+        sql, args = calls[0]
+        self.assertIn("transaction_index", sql)
+        self.assertEqual(args[4], 11)
+
+    async def test_invalid_transaction_index_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "trade_event_transaction_index_invalid"):
+            await persist_trade_events(
+                object(), "publicnode", "signature", 7, None,
+                datetime.now(timezone.utc), {}, transaction_index=-1,
+            )
 
 if __name__ == "__main__":
     unittest.main()

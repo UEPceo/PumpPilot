@@ -183,7 +183,13 @@ def trade_events_enabled() -> bool:
 async def persist_trade_events(
     pool: Any, provider_id: str, signature: str, slot: int,
     observed_at: datetime | None, received_at: datetime, transaction: dict[str, Any],
+    transaction_index: int | None = None,
 ) -> int:
+    if (transaction_index is not None
+            and (isinstance(transaction_index, bool)
+                 or not isinstance(transaction_index, int)
+                 or not 0 <= transaction_index <= 2**63 - 1)):
+        raise ValueError("trade_event_transaction_index_invalid")
     events = decode_transaction_trade_events(transaction)
     if not events:
         return 0
@@ -193,16 +199,17 @@ async def persist_trade_events(
             for e in events:
                 status = await conn.execute(
                     """INSERT INTO collector_pump_trade_events
-                       (signature,event_index,provider_id,slot,mint,user_wallet,is_buy,
+                       (signature,event_index,provider_id,slot,transaction_index,mint,user_wallet,is_buy,
                         sol_amount,token_amount,virtual_sol_reserves,virtual_token_reserves,
                         real_sol_reserves,real_token_reserves,fee_basis_points,fee,creator,
                         creator_fee_basis_points,creator_fee,block0_fee,quote_mint,ix_name,
                         event_timestamp,observed_at,received_at,decoder_version)
-                       VALUES($1,$2,$3,$4,$5,$6,$7,$8::numeric,$9::numeric,$10::numeric,$11::numeric,
-                              $12::numeric,$13::numeric,$14,$15::numeric,$16,$17,$18::numeric,$19::numeric,
-                              $20,$21,$22,$23,$24,$25)
+                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::numeric,$10::numeric,$11::numeric,$12::numeric,
+                              $13::numeric,$14::numeric,$15,$16::numeric,$17,$18,$19::numeric,$20::numeric,
+                              $21,$22,$23,$24,$25,$26)
                        ON CONFLICT(signature,event_index,provider_id) DO NOTHING""",
-                    signature, e["event_index"], provider_id, slot, e["mint"], e["user"], e["is_buy"],
+                    signature, e["event_index"], provider_id, slot, transaction_index,
+                    e["mint"], e["user"], e["is_buy"],
                     e["sol_amount"], e["token_amount"], e["virtual_sol_reserves"], e["virtual_token_reserves"],
                     e["real_sol_reserves"], e["real_token_reserves"], e["fee_basis_points"], e["fee"], e["creator"],
                     e["creator_fee_basis_points"], e["creator_fee"], e["block0_fee"], e["quote_mint"], e["ix_name"],

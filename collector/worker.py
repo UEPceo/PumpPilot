@@ -456,26 +456,36 @@ async def store_raw_yellowstone_notification(
     pool: asyncpg.Pool, provider_id: str, signature: str, slot: int,
     program_id: str, payload: dict, transaction: dict,
     prefilter_status: str | None = None,
+    transaction_index: int | None = None,
 ) -> int | None:
-    """Persist raw gRPC evidence and a conclusive log-only classification atomically."""
+    """Persist raw gRPC evidence, block order and any conclusive log classification."""
     if prefilter_status not in {None, "failed_transaction", "no_matching_instruction"}:
         raise ValueError("unsupported_raw_notification_prefilter_status")
+    if (transaction_index is not None
+            and (isinstance(transaction_index, bool)
+                 or not isinstance(transaction_index, int)
+                 or not 0 <= transaction_index <= 2**63 - 1)):
+        raise ValueError("yellowstone_transaction_index_invalid")
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """INSERT INTO collector_raw_notifications
                (provider_id,signature,slot,program_id,raw_payload,raw_transaction,
-                transaction_fetched_at,decode_status,decoder_version,last_decode_attempt_at)
+                transaction_fetched_at,decode_status,decoder_version,last_decode_attempt_at,
+                transaction_index)
                VALUES($1,$2,$3,$4,$5::jsonb,$6::jsonb,now(),
-                      COALESCE($7,'pending'),CASE WHEN $7::text IS NULL THEN NULL ELSE $8 END,now())
+                      COALESCE($7,'pending'),CASE WHEN $7::text IS NULL THEN NULL ELSE $8 END,now(),$9)
                ON CONFLICT(provider_id,signature,program_id) DO UPDATE SET
                  raw_transaction=COALESCE(collector_raw_notifications.raw_transaction,
                                            EXCLUDED.raw_transaction),
                  transaction_fetched_at=COALESCE(
                    collector_raw_notifications.transaction_fetched_at,
-                   EXCLUDED.transaction_fetched_at)
+                   EXCLUDED.transaction_fetched_at),
+                 transaction_index=COALESCE(collector_raw_notifications.transaction_index,
+                                             EXCLUDED.transaction_index)
                RETURNING id""",
             provider_id, signature, slot, program_id,
             json.dumps(payload), json.dumps(transaction), prefilter_status, DECODER_VERSION,
+            transaction_index,
         )
         return int(row["id"]) if row else None
 
@@ -1122,6 +1132,18 @@ async def decode_and_persist(
     prehydrated = await load_prehydrated_provider_transactions(
         pool, signature, slot, providers or {},
     )
+    transaction_index = None
+    if os.getenv("COLLECTOR_PERSIST_TRADE_EVENTS", "false").strip().lower() in {"true", "1"}:
+        async with pool.acquire() as conn:
+            transaction_index = await conn.fetchval(
+                """SELECT transaction_index
+                   FROM collector_raw_notifications
+                   WHERE provider_id='publicnode' AND signature=$1 AND slot=$2
+                     AND transaction_index IS NOT NULL
+                   ORDER BY received_at ASC, id ASC
+                   LIMIT 1""",
+                signature, slot,
+            )
     hydration_started = time.monotonic()
     provider_transactions = await fetch_transactions_from_providers(
         session, provider, providers, signature, prehydrated=prehydrated,
@@ -1231,6 +1253,12 @@ async def decode_and_persist(
                             await persist_trade_events(
                                 pool, source.provider_id, signature, slot,
                                 observed_at, received_at, transaction,
+                                transaction_index=(
+                                    int(transaction_index)
+                                    if source.provider_id == "publicnode"
+                                       and transaction_index is not None
+                                    else None
+                                ),
                             )
                 except Exception as exc:  # noqa: BLE001
                     LOG.warning(
@@ -1667,6 +1695,9 @@ async def consume_publicnode_yellowstone(
                     continue
 
                 slot = int(update.transaction.slot)
+                transaction_index = int(update.transaction.transaction.index)
+                if not 0 <= transaction_index <= 2**63 - 1:
+                    raise ValueError("yellowstone_transaction_index_invalid")
                 transaction = None
                 payload_complete = False
                 try:
@@ -1725,6 +1756,7 @@ async def consume_publicnode_yellowstone(
                         raw_id = await store_raw_yellowstone_notification(
                             pool, provider.provider_id, signature, slot,
                             program_id, notification, transaction, prefilter_status,
+                            transaction_index=transaction_index,
                         )
                     else:
                         raw_id = await store_raw_notification(
