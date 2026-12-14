@@ -2,7 +2,7 @@
 
 > Documento de trabajo para que otro agente pueda seguir la tarea paso a paso.
 > Fecha de redacción: 10 dic 2026; última actualización: 14 dic 2026. HEAD de
-> `main` tras esta actualización documental: `7daf3ce015b9ac5a0ba46f2197c1453b156ed6f2`.
+> `main` antes de esta actualización documental: `5afff9a013f696d2c3acf4b1f8b037071fceea8a`.
 > Baseline de código incorporado: merge de PR #498 `ca9722247566ed982f5309bddc3ac1706e3733d5`.
 > La VPS no está verificada en este commit.
 > Último HEAD comunicado para la VPS:
@@ -872,3 +872,12 @@ Actualizar esta sección al alcanzar cada criterio de salida: fecha, commit/PR, 
 - Fase E: learners adaptativos solo después de persistencia y restauración probadas de outcomes cerrados/reconciliados.
 
 PAPER y LIVE no se habilitan por esta auditoría. execution_ready no cambia. Ninguna configuración de VPS se altera automáticamente.
+
+## 14 dic 2026 — ULL Fase A: orden determinista de transacciones
+
+- **PR #520 fusionada** en `main`: `5afff9a013f696d2c3acf4b1f8b037071fceea8a`. CI `PumpPilot CI` run `49281072004` completado en verde en los jobs Rust, Collector, PostgreSQL, Compose, Virtual Lab, Devnet y Android.
+- Verificado en el proto local `collector/yellowstone_proto/geyser.proto`: `SubscribeUpdateTransactionInfo.index` es el índice de transacción dentro del bloque (uint64). No se infiere desde timestamps, firmas ni orden de recepción.
+- Migración 077 añade `transaction_index` nullable a `collector_raw_notifications` y `collector_pump_trade_events`, más índice de replay por `(mint, slot, transaction_index, event_index)`.
+- El collector persiste el índice de Yellowstone PublicNode y lo propaga a TradeEvent solo cuando `COLLECTOR_PERSIST_TRADE_EVENTS=true`. Observaciones RPC sin posición verificable conservan `NULL`. Se valida el rango compatible con PostgreSQL BIGINT.
+- **Alcance:** evidencia y ordenación únicamente. No crea quorum, quotes, fills ni autorización. La migración 077 no se ha aplicado en VPS; el cambio no está desplegado. `execution_ready=false` permanece sin cambios.
+- **Siguiente:** cerrar el estudio de edge con consenso multi-provider, fees observados y control explícito de sesgo de supervivencia; después corregir y probar CurveMirror/ExitEngine antes de conectar cualquier hot path. Learners nuevos y sizing siguen desconectados de autorización.
