@@ -123,6 +123,14 @@ class RawNotificationAtomicPrefilterTests(unittest.IsolatedAsyncioTestCase):
                 "decoded",
             )
 
+    async def test_invalid_yellowstone_transaction_index_is_rejected_before_database_write(self):
+        from collector.worker import store_raw_yellowstone_notification
+        with self.assertRaisesRegex(ValueError, "yellowstone_transaction_index_invalid"):
+            await store_raw_yellowstone_notification(
+                object(), "publicnode", "signature-d", 126, "program-a", {},
+                {"transaction": "raw"}, transaction_index=-1,
+            )
+
 
 class NotificationInstructionPrefilterTests(unittest.TestCase):
     PROGRAM = "PumpProgram111111111111111111111111111111111"
