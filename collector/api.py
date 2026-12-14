@@ -4063,8 +4063,6 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
                 raise ValueError
         else:
             after_slot = after_tx = after_event = 0
-            has_cursor = False
-        has_cursor = all(value is not None for value in cursor_values)
     except (TypeError, ValueError):
         raise web.HTTPBadRequest(text="invalid_trade_event_cursor_or_limit")
 
