@@ -37,13 +37,14 @@ class YellowstoneStreamWindowTests(unittest.TestCase):
         self.assertEqual(result["latency_sample_count"], 2)
         metrics.record_pipeline(queue_wait_ms=5.0, hydration_ms=22.0, decode_persist_ms=31.0)
         # A later snapshot includes pipeline timings measured by downstream workers.
-        pipeline = metrics.snapshot_if_due(queue_depth=1, queue_capacity=10, now=111.0)
+        pipeline = metrics.snapshot_if_due(queue_depth=1, queue_capacity=10, now=120.0)
         self.assertEqual(pipeline["queue_wait_latency"]["p50_ms"], 5.0)
         self.assertEqual(pipeline["hydration_latency"]["p95_ms"], 22.0)
         self.assertEqual(pipeline["decode_persist_latency"]["max_ms"], 31.0)
-        reset = metrics.snapshot_if_due(queue_depth=0, queue_capacity=10, now=120.0)
+        reset = metrics.snapshot_if_due(queue_depth=0, queue_capacity=10, now=130.0)
         self.assertEqual(reset["transactions_received"], 0)
         self.assertEqual(reset["latency_sample_count"], 0)
+        self.assertEqual(reset["queue_wait_latency"]["p50_ms"], 0.0)
 
     def test_rejects_invalid_counts_and_queue_state(self):
         metrics = YellowstoneStreamWindow(interval_seconds=1, started_at=0.0)
