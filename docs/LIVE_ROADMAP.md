@@ -961,23 +961,23 @@ No se rebajaron los umbrales de entrada, no se cambió la política LIVE y no se
 - La CLI one-shot usa `command_timeout=20s` y el lote de expiración predeterminado es 5.000. El timeout puede deberse al plan/volumen/contención; falta medir `EXPLAIN` y locks antes de cambiar índices o lanzar otra escritura.
 - Próximo paso: inspección de plan sin ejecutar escrituras, actividad/locks y conteo de pending antiguos; después ajustar el trabajo a lotes pequeños, `SKIP LOCKED`/índice de orden temporal si el plan lo justifica. No ejecutar `VACUUM FULL`, no borrar índices y no podar volúmenes Docker mientras no haya espacio temporal y ventana de mantenimiento verificados.
 - Los cambios de retención no deben tocar eventos TradeEvent, quotes, ledger PAPER ni outcomes reconciliados. Mantener el collector en funcionamiento salvo ventana de mantenimiento explícitamente coordinada.
-## 14 dic 2026 — FTRL y primer límite durable de TradeEvent
+## 14 dic 2026 — FTRL y flujo durable de TradeEvent
 
-- **PR #534 fusionada** en main: 1d74f349fba14122036c1c58fd124a6888449b22. CI run 49320276117 completado en verde en Rust (397 tests), Collector, PostgreSQL, Compose, Virtual Lab, Devnet y Android.
-- #534 añade FTRL-Proximal prequential para probabilidad de victoria, con predict-before-update, features timestamped no posteriores a la entrada, deduplicación, límites y snapshot/restore versionado. Es una señal auxiliar de win-probability, no expected net edge, no cambia gates y no está conectada al daemon. Solo admite outcomes cerrados/reconciliados.
-- **PR #532 cerrada sin merge**: su rama documental quedó desfasada/conflictiva tras #534; esta actualización la sustituye sobre el HEAD actual.
-- **PR #535 abierta, CI pendiente**: añade migración 078 para persistir fee_recipient (las filas históricas sin ese campo permanecen NULL y se excluyen), y GET /internal/v1/runtime/trade-events autenticado por HMAC. La lectura se restringe al par A/B configurado, heartbeats frescos, índice de transacción Yellowstone no nulo y acuerdo exacto de payload entre proveedores. Paginación keyset por (slot, transaction_index, event_index). El endpoint es observacional; no crea StrategyInput, quotes, fills ni autorización.
-- **Integración todavía incompleta:** falta cliente Rust tipado, cursor durable del daemon, gap detection/resync y aplicación confirmada al CurveMirror. No se debe declarar el flujo Collector→Rust→PAPER conectado hasta cerrar esa fase y demostrar trazabilidad de una misma firma/mint desde raw dual-provider hasta el motor.
+- **PR #534 fusionada** en main: 1d74f349fba14122036c1c58fd124a6888449b22. CI run 49320276117 completado en verde. Añade FTRL-Proximal prequential para probabilidad de victoria, con predict-before-update, features timestamped no posteriores a la entrada, deduplicación, límites y snapshot/restore versionado. Es una señal auxiliar, no expected net edge; no modifica gates ni está conectada al daemon. Solo admite outcomes cerrados/reconciliados.
+- **PR #532 cerrada sin merge** por rama documental desfasada. Esta PR #536 sustituye esa actualización sobre main.
+- **PR #535 fusionada** en main: 2f0331e504f0a20e4b2999c68ecae8f43931c004. Persiste fee_recipient y expone GET /internal/v1/runtime/trade-events autenticado por HMAC, con quorum exacto de dos proveedores, heartbeats frescos, transaction_index Yellowstone y paginación keyset.
+- **PR #537 abierta, revisión/CI en curso**: conecta el feed con el daemon Rust mediante journal PostgreSQL append-only, cursor transaccional, replay tras reinicio y CurveMirror. Añade detección de discrepancias entre proveedores y slots con cobertura explícitamente incompleta; los eventos sin transaction_index bloquean el avance hasta hidratación. El mirror es bounded (50.000 mints) y sus cotizaciones siguen siendo indicativas. Las correcciones de revisión incluyen validación base58 de longitud fija, aplicación atómica por página, verificación del cursor de replay y rechazo de backfills nuevos por debajo del cursor.
+- **Límite de integración actual:** Collector → feed dual-provider → journal durable → replay → CurveMirror queda implementado en la rama #537, sujeto a CI verde y merge. Aún no alimenta StrategyInput ni decisiones de entrada/salida; no crea PAPER fills ni autoriza ejecución. La cobertura de slot ausente sigue siendo UNKNOWN; rollback de forks y backfill histórico completo no se consideran resueltos.
+- El journal conserva todos los eventos y el arranque los reproduce desde el principio. Antes de activar el flag de forma sostenida falta snapshot/compaction durable por mint para acotar el coste de restauración.
 - **No se ha desplegado en VPS**, no hay PAPER E2E aceptado, no se han demostrado fills con coste completo ni edge neto OOS. execution_ready=false se mantiene hasta completar costes, simulación y validación exacta de deltas. LIVE signing/broadcast permanece deshabilitado.
 
 ### Próximos pasos técnicos inmediatos
 
-1. Cerrar CI y revisión de #535; corregir cualquier fallo antes de merge.
-2. Añadir Rust client para el feed, parser tipado con validación estricta de pubkeys/cantidades, cursor persistente y replay idempotente.
-3. Detectar gaps de slots/transaction_index; al detectar gap, congelar avance del cursor y solicitar backfill/resync confirmado antes de reanudar el mirror.
-4. Aplicar solo eventos exactos 2/2 confirmed a CurveMirror; conservar su quote como indicativa (execution_ready=false).
-5. Conectar observabilidad de ingestión y provenance por candidato. Solo después integrar el evaluador StrategyInput; el feed por sí solo no autoriza PAPER.
-6. Conectar FTRL únicamente tras persistir features en el instante de entrada y outcomes reconciliados; comparar prequential contra baseline sin leakage.
-7. Validar el circuito en staging con dos proveedores independientes, reinicios/replay/gaps y, posteriormente, cohorte ≥300 trades cerrados/reconciliados + edge neto OOS.
+1. Cerrar CI y revisión de #537; no fusionar con jobs pendientes o fallidos.
+2. Implementar snapshot/compaction durable del CurveMirror y recuperación consistente tras reinicios.
+3. Conectar la evidencia del mirror a StrategyInput como contexto observacional con provenance y frescura; no convertirla en cotización ejecutable ni en autorización de entrada.
+4. Completar cobertura/backfill de slots y tratamiento de forks; probar safe-prefix, gaps, reintentos, concurrencia y replay.
+5. Conectar FTRL únicamente tras persistir features en el instante de entrada y outcomes reconciliados; comparar prequential contra baseline sin leakage.
+6. Validar en staging con dos proveedores independientes; después exigir cohorte ≥300 trades cerrados/reconciliados y edge neto OOS antes de reconsiderar LIVE.
 
-**Estado:** #534 cerrada correctamente; #535 abre el primer límite durable del flujo, no el circuito end-to-end. PAPER fail-closed, VPS sin cambios y LIVE desarmado.
+**Estado:** #534 y #535 fusionadas; #537 implementa el primer tramo durable Collector→Rust→CurveMirror, pendiente de CI/merge. #536 documenta este estado. PAPER fail-closed, VPS sin cambios y LIVE desarmado.
