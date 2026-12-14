@@ -369,36 +369,35 @@ pub fn diagnose_entry_gates(x: &StrategyInput) -> Vec<EntryGateDiagnostic> {
     let mut out = Vec::with_capacity(12);
     let mut push = |gate, state, reason| out.push(EntryGateDiagnostic { gate, state, reason });
 
+    // Observed disagreement is FAIL even if the second provider is unavailable.
+    let provider_coverage_fail = x.execution.provider_agreement_coverage_pct
+        .map(|v| !v.is_finite() || v != 100.0).unwrap_or(false);
     let provider_state = if x.execution.slot_gap_detected || x.behaviour.feed_gap_detected
-        || x.snapshot.source_lag_ms > 2_000 {
+        || x.snapshot.source_lag_ms > 2_000 || x.execution.mismatched_provider_count > 0
+        || provider_coverage_fail {
         GateState::Fail
     } else if x.execution.provider_count < 2
         || x.execution.matching_provider_count < 2
         || x.execution.provider_agreement_coverage_pct.is_none() {
         GateState::Unknown
-    } else if x.execution.mismatched_provider_count > 0
-        || x.execution.provider_agreement_coverage_pct
-            .map(|v| !v.is_finite() || v != 100.0).unwrap_or(true) {
-        GateState::Fail
     } else { GateState::Pass };
     push("provider_integrity", provider_state, "dual_provider_quorum_and_slot_continuity");
 
-    let graph_state = if x.onchain_graph.evidence_count == 0
+    let graph_incomplete = x.onchain_graph.evidence_count == 0
         || x.onchain_graph.edge_count == 0 || x.onchain_graph.connected_wallets == 0
         || x.onchain_graph.provider_confirmed_evidence_count == 0
         || x.onchain_graph.provider_agreement_coverage_pct.is_none()
-        || x.onchain_graph.latest_event_age_ms.is_none() {
-        GateState::Unknown
-    } else if x.onchain_graph.provider_agreement_coverage_pct != Some(100.0)
-        || x.onchain_graph.latest_event_age_ms.map(|age| age > 120_000).unwrap_or(true) {
-        GateState::Fail
-    } else { GateState::Pass };
+        || x.onchain_graph.latest_event_age_ms.is_none();
+    let graph_adverse = x.onchain_graph.provider_agreement_coverage_pct
+        .map(|v| !v.is_finite() || v != 100.0).unwrap_or(false)
+        || x.onchain_graph.latest_event_age_ms.map(|age| age > 120_000).unwrap_or(false);
+    let graph_state = if graph_adverse { GateState::Fail }
+        else if graph_incomplete { GateState::Unknown }
+        else { GateState::Pass };
     push("onchain_graph", graph_state, "fresh_provider_confirmed_wallet_graph");
 
     let combined = assess_with_behaviour(&x.snapshot, &x.behaviour);
     let rug = crate::rugpull::assess_rugpull(&x.rugpull);
-    // accepted=false conflates missing inputs with observed adverse values.
-    // Preserve UNKNOWN whenever the market or launch screen lacks critical inputs.
     let market_evidence_complete = x.snapshot.liquidity_sol.is_some()
         && x.snapshot.market_cap_sol.is_some()
         && x.snapshot.mint_authority_active.is_some()
@@ -406,10 +405,11 @@ pub fn diagnose_entry_gates(x: &StrategyInput) -> Vec<EntryGateDiagnostic> {
         && x.snapshot.top10_holder_pct.is_some()
         && x.snapshot.creator_rug_rate.is_some();
     let launch_evidence_complete = combined.behaviour.data_coverage_pct == 100;
-    let risk_state = if !market_evidence_complete || !launch_evidence_complete {
+    let risk_state = if rug.block_new_entries && market_evidence_complete && launch_evidence_complete {
+        GateState::Fail
+    } else if !market_evidence_complete || !launch_evidence_complete {
         GateState::Unknown
-    } else if rug.block_new_entries || !combined.market.accepted
-        || !combined.behaviour.eligible_for_paper_review {
+    } else if !combined.market.accepted || !combined.behaviour.eligible_for_paper_review {
         GateState::Fail
     } else { GateState::Pass };
     push("token_and_launch_risk", risk_state, "controls_concentration_creator_and_exit_risk");
@@ -420,25 +420,30 @@ pub fn diagnose_entry_gates(x: &StrategyInput) -> Vec<EntryGateDiagnostic> {
         || x.behaviour.first_block_external_buyers.is_none()
         || x.behaviour.sniper_wallets_first_3_blocks.is_none()
         || x.behaviour.wash_trade_suspected.is_none();
-    let demand_pass = x.snapshot.buy_sell_ratio
-        .map(|v| v.is_finite() && (1.10..=3.0).contains(&v)).unwrap_or(false)
-        && x.behaviour.organic_buyers_30s.map(|v| v >= 8).unwrap_or(false)
-        && x.behaviour.unique_buyers_5m.map(|v| v >= 20).unwrap_or(false)
-        && x.behaviour.first_block_external_buyers.map(|v| v >= 2).unwrap_or(false)
-        && x.behaviour.sniper_wallets_first_3_blocks.map(|v| v <= 3).unwrap_or(false)
-        && x.behaviour.wash_trade_suspected == Some(false);
-    push("organic_demand", if demand_pass { GateState::Pass }
-        else if demand_missing { GateState::Unknown } else { GateState::Fail },
-        "organic_buyers_first_block_snipers_and_wash");
+    // A known adverse observation must not be hidden by a different missing field.
+    let demand_adverse = x.snapshot.buy_sell_ratio
+        .map(|v| !v.is_finite() || !(1.10..=3.0).contains(&v)).unwrap_or(false)
+        || x.behaviour.organic_buyers_30s.map(|v| v < 8).unwrap_or(false)
+        || x.behaviour.unique_buyers_5m.map(|v| v < 20).unwrap_or(false)
+        || x.behaviour.first_block_external_buyers.map(|v| v < 2).unwrap_or(false)
+        || x.behaviour.sniper_wallets_first_3_blocks.map(|v| v > 3).unwrap_or(false)
+        || x.behaviour.wash_trade_suspected == Some(true);
+    let demand_state = if demand_adverse { GateState::Fail }
+        else if demand_missing { GateState::Unknown }
+        else { GateState::Pass };
+    push("organic_demand", demand_state, "organic_buyers_first_block_snipers_and_wash");
 
     let pattern = detect_pattern(&x.candles, 5);
     let volume = crate::market::volume_ratio(&x.candles, 5);
     let price_pass = matches!(pattern, Pattern::BullishBreakout | Pattern::BullishPullback)
         && volume.map(|v| v.is_finite() && (1.2..=5.0).contains(&v)).unwrap_or(false);
-    push("price_structure", if price_pass { GateState::Pass }
-        else if matches!(pattern, Pattern::InsufficientData | Pattern::InvalidData) || volume.is_none() {
-            GateState::Unknown
-        } else { GateState::Fail }, "bullish_pattern_and_volume_confirmation");
+    let price_state = if matches!(pattern, Pattern::InvalidData)
+        || volume.map(|v| !v.is_finite() || !(1.2..=5.0).contains(&v)).unwrap_or(false) {
+        GateState::Fail
+    } else if matches!(pattern, Pattern::InsufficientData) || volume.is_none() {
+        GateState::Unknown
+    } else if price_pass { GateState::Pass } else { GateState::Fail };
+    push("price_structure", price_state, "bullish_pattern_and_volume_confirmation");
 
     let quote_unknown = x.execution.sell_quote_age_ms.is_none()
         || x.execution.sell_depth_to_position_ratio.is_none()
@@ -451,23 +456,32 @@ pub fn diagnose_entry_gates(x: &StrategyInput) -> Vec<EntryGateDiagnostic> {
         && x.execution.round_trip_cost_fraction.map(|v| v.is_finite() && (0.0..=0.20).contains(&v)).unwrap_or(false)
         && x.execution.estimated_entry_impact_pct.zip(x.execution.estimated_exit_impact_pct)
             .map(|(a,b)| a.is_finite() && b.is_finite() && (0.0..=3.0).contains(&a) && (0.0..=5.0).contains(&b)).unwrap_or(false);
-    push("exitability_and_cost", if quote_pass { GateState::Pass }
-        else if quote_unknown { GateState::Unknown } else { GateState::Fail },
-        "fresh_size_specific_sell_quote_depth_impact_and_all_in_cost");
+    let quote_adverse = x.execution.sell_quote_age_ms.map(|v| v > 3_000).unwrap_or(false)
+        || x.execution.sell_depth_to_position_ratio.map(|v| !v.is_finite() || v < 2.0).unwrap_or(false)
+        || x.execution.round_trip_cost_fraction.map(|v| !v.is_finite() || !(0.0..=0.20).contains(&v)).unwrap_or(false)
+        || x.execution.estimated_entry_impact_pct.map(|v| !v.is_finite() || !(0.0..=3.0).contains(&v)).unwrap_or(false)
+        || x.execution.estimated_exit_impact_pct.map(|v| !v.is_finite() || !(0.0..=5.0).contains(&v)).unwrap_or(false)
+        || (!x.execution.sell_quote_fresh && x.execution.sell_quote_age_ms.is_some());
+    let quote_state = if quote_adverse { GateState::Fail }
+        else if quote_unknown { GateState::Unknown }
+        else if quote_pass { GateState::Pass }
+        else { GateState::Fail };
+    push("exitability_and_cost", quote_state, "fresh_size_specific_sell_quote_depth_impact_and_all_in_cost");
 
     let edge_state = match (x.execution.expected_gross_edge_fraction, x.execution.round_trip_cost_fraction,
         x.execution.minimum_net_edge_fraction) {
         (Some(edge), Some(cost), Some(buffer)) if edge.is_finite() && cost.is_finite() && buffer.is_finite() =>
             if edge > cost + buffer { GateState::Pass } else { GateState::Fail },
-        _ if x.calibration_mode_allowed && x.execution.expected_gross_edge_fraction.is_none()
-            && x.execution.round_trip_cost_fraction.is_some() => GateState::Pass,
+        // Calibration mode can permit a separately labelled research observation,
+        // but an unmeasured edge is never reported as PASS.
         _ => GateState::Unknown,
     };
     push("net_edge", edge_state, "measured_gross_edge_must_exceed_all_in_cost_plus_buffer");
 
     let cohort_state = match x.strategy_cohort {
-        Some(TraderCohort::ConsistentlyProfitable) | Some(TraderCohort::Unproven) | None => GateState::Pass,
+        Some(TraderCohort::ConsistentlyProfitable) => GateState::Pass,
         Some(TraderCohort::Losing) => GateState::Fail,
+        Some(TraderCohort::Unproven) | None => GateState::Unknown,
     };
     push("closed_trade_cohort", cohort_state, "only_reconciled_closed_trade_cohort_can_prove_edge");
 
@@ -718,6 +732,50 @@ mod tests {
         let gates = diagnose_entry_gates(&adverse);
         let demand = gates.iter().find(|gate| gate.gate == "organic_demand").unwrap();
         assert_eq!(demand.state, GateState::Fail);
+    }
+
+    #[test]
+    fn gate_diagnostics_never_promote_missing_or_unproven_cohort_to_pass() {
+        let mut input = fixture();
+        input.strategy_cohort = None;
+        let cohort = diagnose_entry_gates(&input).into_iter()
+            .find(|gate| gate.gate == "closed_trade_cohort").unwrap();
+        assert_eq!(cohort.state, GateState::Unknown);
+
+        input.strategy_cohort = Some(TraderCohort::Unproven);
+        let cohort = diagnose_entry_gates(&input).into_iter()
+            .find(|gate| gate.gate == "closed_trade_cohort").unwrap();
+        assert_eq!(cohort.state, GateState::Unknown);
+    }
+
+    #[test]
+    fn gate_diagnostics_preserve_observed_failure_when_other_demand_evidence_is_missing() {
+        let mut input = fixture();
+        input.behaviour.wash_trade_suspected = Some(true);
+        input.behaviour.first_block_external_buyers = None;
+        let demand = diagnose_entry_gates(&input).into_iter()
+            .find(|gate| gate.gate == "organic_demand").unwrap();
+        assert_eq!(demand.state, GateState::Fail);
+    }
+
+    #[test]
+    fn gate_diagnostics_report_provider_disagreement_as_failure_even_with_one_provider() {
+        let mut input = fixture();
+        input.execution.provider_count = 1;
+        input.execution.mismatched_provider_count = 1;
+        let provider = diagnose_entry_gates(&input).into_iter()
+            .find(|gate| gate.gate == "provider_integrity").unwrap();
+        assert_eq!(provider.state, GateState::Fail);
+    }
+
+    #[test]
+    fn gate_diagnostics_do_not_mark_calibration_mode_as_measured_edge() {
+        let mut input = fixture();
+        input.execution.expected_gross_edge_fraction = None;
+        input.calibration_mode_allowed = true;
+        let edge = diagnose_entry_gates(&input).into_iter()
+            .find(|gate| gate.gate == "net_edge").unwrap();
+        assert_eq!(edge.state, GateState::Unknown);
     }
 
     #[test]
