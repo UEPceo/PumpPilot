@@ -2891,15 +2891,17 @@ fn apply_trade_event_page(
     let array = json_raw_value(body, "events").ok_or("trade_event_page_missing_events")?;
     let objects = trade_event_array_objects(array)?;
     let mut cursor = previous;
+    let mut staged_mirror = mirror.clone();
     for object in &objects {
         let event = decode_confirmed_trade_event(object)?;
         let key = trade_event_cursor(&event);
         if cursor.map(|old| key <= old).unwrap_or(false) {
             return Err("trade_event_order_regression".into());
         }
-        mirror.apply(event).map_err(|error| format!("curve_mirror_apply_failed:{error:?}"))?;
+        staged_mirror.apply(event).map_err(|error| format!("curve_mirror_apply_failed:{error:?}"))?;
         cursor = Some(key);
     }
+    *mirror = staged_mirror;
     Ok((cursor, objects.len()))
 }
 
@@ -3521,6 +3523,9 @@ mod candidate_queue_json_tests {
         let key = "11111111111111111111111111111111";
         assert_eq!(super::decode_base58_pubkey(key).unwrap(), [0u8; 32]);
         assert!(super::decode_base58_pubkey("0invalid").is_err());
+        assert!(super::decode_base58_pubkey(&"1".repeat(33)).is_err());
+        assert!(super::decode_base58_fixed::<64>(&"1".repeat(64)).is_ok());
+        assert!(super::decode_base58_fixed::<64>(&"1".repeat(65)).is_err());
     }
 
     #[test]
