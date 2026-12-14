@@ -4470,6 +4470,11 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
         after_mint = request.query.get("after_mint", "")
         limit = int(request.query.get("limit", "500"))
         if (not runtime_id or len(runtime_id) > 96 or len(after_mint) > 44
+                or (after_mint and (
+                    not 32 <= len(after_mint) <= 44
+                    or any(char not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+                           for char in after_mint)
+                ))
                 or not 1 <= limit <= 500):
             raise ValueError
     except (TypeError, ValueError):
