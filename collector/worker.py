@@ -23,9 +23,10 @@ import aiohttp
 import asyncpg
 import websockets
 
-from .decoder import DECODER_VERSION, SUPPORTED_RELATIONS, decode_transaction, load_registry
+from .decoder import DECODER_VERSION, SUPPORTED_RELATIONS, b58encode, decode_transaction, load_registry
 from .publicnode_yellowstone import (
     fallback_notification_from_yellowstone,
+    ProcessedSignalCache,
     load_publicnode_yellowstone_config,
     matching_program_ids,
     notification_from_yellowstone,
@@ -1659,9 +1660,62 @@ def enqueue_persisted_notification(
         return False
 
 
+
+async def consume_publicnode_yellowstone_processed(
+    provider: Provider, registry: dict, cache: ProcessedSignalCache,
+) -> None:
+    """Collect early processed observations for latency correlation only.
+
+    This stream never writes raw transaction rows, updates provider health/quorum,
+    decodes strategy evidence, or authorizes PAPER entries. The confirmed stream
+    remains the only Yellowstone path that enters durable decoding.
+    """
+    config = load_publicnode_yellowstone_config()
+    if not config.enabled or provider.provider_id != "publicnode":
+        raise RuntimeError("publicnode_yellowstone_processed_provider_binding_invalid")
+    program_ids = sorted({entry["program_id"] for entry in registry.values()})
+    delay = 1.0
+    while True:
+        try:
+            first_update = True
+            async for update in publicnode_yellowstone_updates(
+                config, program_ids, commitment="processed",
+            ):
+                if first_update:
+                    LOG.info(
+                        "connected provider=%s transport=yellowstone_grpc_processed mode=advisory_only",
+                        provider.provider_id,
+                    )
+                    first_update = False
+                    delay = 1.0
+                if update.WhichOneof("update_oneof") != "transaction":
+                    continue
+                tx_update = update.transaction
+                slot = int(tx_update.slot)
+                tx_info = tx_update.transaction
+                raw_signature = bytes(tx_info.signature) if tx_info.signature else (
+                    bytes(tx_info.transaction.signatures[0]) if tx_info.transaction.signatures else b""
+                )
+                transaction_index = int(tx_info.index)
+                if slot <= 0 or len(raw_signature) != 64 or not 0 <= transaction_index <= 2**63 - 1:
+                    LOG.debug("yellowstone_processed_signal_rejected slot=%s", slot)
+                    continue
+                signature = b58encode(raw_signature)
+                cache.record(signature, slot, transaction_index)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning(
+                "yellowstone_processed_stream_degraded error_type=%s retry_seconds=%.1f",
+                type(exc).__name__, delay,
+            )
+        await asyncio.sleep(delay)
+        delay = min(30.0, delay * 2.0)
+
+
 async def consume_publicnode_yellowstone(
     pool: asyncpg.Pool, provider: Provider, registry: dict,
-    decode_queue: asyncio.Queue,
+    decode_queue: asyncio.Queue, processed_cache: ProcessedSignalCache | None = None,
 ) -> None:
     """Use PublicNode Yellowstone as provider A's feed; it never becomes a third vote."""
     config = load_publicnode_yellowstone_config()
@@ -1741,6 +1795,14 @@ async def consume_publicnode_yellowstone(
                         "yellowstone_transaction_incomplete provider=%s slot=%s reason=%s http_fallback=true",
                         provider.provider_id, slot, str(exc),
                     )
+
+                if processed_cache is not None:
+                    lead_ms = processed_cache.match_confirmed(signature, slot)
+                    if lead_ms is not None:
+                        LOG.info(
+                            "yellowstone_processed_signal_confirmed provider=%s slot=%s lead_ms=%.3f",
+                            provider.provider_id, slot, lead_ms,
+                        )
 
                 received_at = stream_received_at
                 persisted_rows = 0
@@ -2347,6 +2409,12 @@ async def main() -> None:
     providers = load_providers()
     registry = load_registry()
     yellowstone_config = load_publicnode_yellowstone_config()
+    processed_enabled_raw = os.getenv("COLLECTOR_PUBLICNODE_GRPC_PROCESSED_ENABLED", "false").strip().lower()
+    if processed_enabled_raw not in {"true", "false", "1", "0"}:
+        raise RuntimeError("collector_publicnode_grpc_processed_enabled_invalid")
+    processed_enabled = processed_enabled_raw in {"true", "1"}
+    if processed_enabled and not yellowstone_config.enabled:
+        raise RuntimeError("collector_publicnode_grpc_processed_requires_yellowstone")
     jito_probe_enabled, jito_endpoints, jito_probe_interval, jito_probe_timeout = load_jito_region_probe_config()
     if yellowstone_config.enabled:
         validate_publicnode_provider_binding(
@@ -2381,6 +2449,7 @@ async def main() -> None:
     decode_queue = asyncio.Queue(maxsize=MAX_PENDING_DECODE)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         provider_map = {p.provider_id: p for p in providers}
+        processed_signal_cache = ProcessedSignalCache()
         # One factory per background task, so the supervisor can recreate any
         # task that fails. The quote loops are called directly (rather than
         # via their start_*_task helpers) so a startup failure inside a loop
@@ -2390,9 +2459,16 @@ async def main() -> None:
             *(
                 [("consume-publicnode-yellowstone",
                   lambda: consume_publicnode_yellowstone(
-                      pool, providers[0], registry, decode_queue,
+                      pool, providers[0], registry, decode_queue, processed_signal_cache,
                   ))]
                 if yellowstone_config.enabled else []
+            ),
+            *(
+                [("consume-publicnode-yellowstone-processed",
+                  lambda: consume_publicnode_yellowstone_processed(
+                      providers[0], registry, processed_signal_cache,
+                  ))]
+                if processed_enabled else []
             ),
             *[
                 (f"consume-provider-{p.provider_id}",
@@ -2431,7 +2507,7 @@ async def main() -> None:
         tasks = [asyncio.create_task(factory(), name=name) for name, factory in entries]
         consumer_tasks = [
             task for task, (name, _factory) in zip(tasks, entries)
-            if name.startswith("consume-provider-") or name == "consume-publicnode-yellowstone"
+            if name.startswith("consume-provider-") or name in {"consume-publicnode-yellowstone", "consume-publicnode-yellowstone-processed"}
         ]
         try:
             if COLLECTOR_RUN_SECONDS > 0:
