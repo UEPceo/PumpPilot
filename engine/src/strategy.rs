@@ -49,6 +49,33 @@ pub struct OnchainGraphEvidence {
     pub latest_event_age_ms: Option<u64>,
 }
 
+/// Confirmed dual-provider Pump TradeEvent state attached for audit/context only.
+/// Strategy gates intentionally do not consume this observation as a quote or authorization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CurveMirrorObservation {
+    pub source: String,
+    pub mint: String,
+    pub signature: String,
+    pub slot: u64,
+    pub transaction_index: u64,
+    pub event_index: u32,
+    pub current_feed_slot: Option<u64>,
+    pub age_slots: Option<u64>,
+    pub provider_agreement_count: u8,
+    pub confirmed: bool,
+    pub virtual_sol_reserves: u64,
+    pub virtual_token_reserves: u64,
+    pub real_sol_reserves: u64,
+    pub real_token_reserves: u64,
+    pub fee_basis_points: u64,
+    pub creator_fee_basis_points: u64,
+    pub observed_events: u64,
+    pub recorded_at_ms: u64,
+    /// Always false until transaction simulation and exact account-delta validation exist.
+    pub execution_ready: bool,
+    pub indicative_only: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct StrategyInput {
     pub snapshot: TokenSnapshot,
@@ -62,6 +89,9 @@ pub struct StrategyInput {
     pub account: AccountRisk,
     /// Optional profile derived only from fully closed, net-of-cost trades.
     pub strategy_cohort: Option<TraderCohort>,
+    /// Optional CurveMirror state for provenance/audit only. The evaluator does
+    /// not use it as liquidity, a quote, execution evidence or an entry gate.
+    pub curve_mirror_observation: Option<CurveMirrorObservation>,
     /// PAPER calibration mode (D1): when true, stage 5 may pass with an
     /// uncalibrated edge (see `evaluate_entry`). The ledger enforces the
     /// mode and its budgets; this flag is only the daemon's pre-check view
@@ -512,6 +542,7 @@ mod tests {
             account:AccountRisk{equity_sol:10.0,risk_fraction:0.005,stop_distance_fraction:0.15,
                 max_position_sol:0.25,current_exposure_sol:0.0,max_exposure_sol:1.0,daily_loss_fraction:0.0},
             strategy_cohort:Some(TraderCohort::ConsistentlyProfitable),
+            curve_mirror_observation: None,
             calibration_mode_allowed:false,
         }
     }
@@ -698,6 +729,35 @@ mod tests {
         let quote = gates.iter().find(|gate| gate.gate == "exitability_and_cost").unwrap();
         assert_eq!(quote.state, GateState::Unknown);
         assert_eq!(evaluate_entry(&input).action, EntryAction::Watch);
+    }
+
+    #[test]
+    fn curve_mirror_observation_is_provenance_only_and_cannot_change_entry_decision() {
+        let mut baseline = fixture();
+        let expected = evaluate_entry(&baseline);
+        baseline.curve_mirror_observation = Some(CurveMirrorObservation {
+            source: "confirmed_dual_provider_trade_event_journal".into(),
+            mint: "11111111111111111111111111111111".into(),
+            signature: "11111111111111111111111111111111".into(),
+            slot: 100,
+            transaction_index: 2,
+            event_index: 1,
+            current_feed_slot: Some(101),
+            age_slots: Some(1),
+            provider_agreement_count: 2,
+            confirmed: true,
+            virtual_sol_reserves: 1,
+            virtual_token_reserves: 1,
+            real_sol_reserves: 1,
+            real_token_reserves: 1,
+            fee_basis_points: 10_000,
+            creator_fee_basis_points: 0,
+            observed_events: 1,
+            recorded_at_ms: 1,
+            execution_ready: false,
+            indicative_only: true,
+        });
+        assert_eq!(evaluate_entry(&baseline), expected);
     }
 
     #[test]
