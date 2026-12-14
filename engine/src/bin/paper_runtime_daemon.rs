@@ -1357,13 +1357,9 @@ fn process_candidate_preselection(
         let mint_hint = json_field(object, "mint").unwrap_or("unknown");
         let candidate_result = (|| -> Result<(), String> {
         let mint = json_field(object, "mint").ok_or("candidate_missing_mint")?;
-        let curve_mirror_observation = if mirror_observations_valid {
-            build_curve_mirror_observation_if_valid(
-                true, mint, curve_mirror, trade_event_cursor, now_ms(),
-            )
-        } else {
-            None
-        };
+        let curve_mirror_observation = build_curve_mirror_observation_if_valid(
+            mirror_observations_valid, mint, curve_mirror, trade_event_cursor, now_ms(),
+        );
         let curve_mirror_observation_json =
             curve_mirror_observation_json(curve_mirror_observation.as_ref());
         let state = json_field(object, "state").ok_or("candidate_missing_state")?;
