@@ -353,14 +353,16 @@ impl PaperLedgerClient {
                     && !matches!(b, b'0' | b'O' | b'I' | b'l'))).unwrap_or(false) {
             return Err(PaperLedgerClientError("invalid TradeEvent mirror-state read".into()));
         }
-        let mut path = format!(
-            "/internal/v1/runtime/trade-events/mirror-state?runtime_id={}&limit={}",
-            runtime_id, limit,
+        let after_mint_json = after_mint
+            .map(|mint| format!("\"{}\"", mint))
+            .unwrap_or_else(|| "null".to_string());
+        let body = format!(
+            "{{\"runtime_id\":\"{}\",\"after_mint\":{},\"limit\":{}}}",
+            runtime_id, after_mint_json, limit,
         );
-        if let Some(mint) = after_mint {
-            path.push_str(&format!("&after_mint={}", mint));
-        }
-        self.send("GET", &path, b"")
+        self.send(
+            "POST", "/internal/v1/runtime/trade-events/mirror-state/read", body.as_bytes(),
+        )
     }
 
     pub fn account_snapshot(&self, account_id: &str) -> Result<String, PaperLedgerClientError> {
