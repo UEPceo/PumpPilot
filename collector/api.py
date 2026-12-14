@@ -4246,6 +4246,11 @@ async def internal_trade_event_journal_ingest(request: web.Request) -> web.Respo
                            current["last_event_index"])
             if last < current_key:
                 raise web.HTTPConflict(text="trade_event_cursor_regression")
+            if last > current_key:
+                first_key = (events[0]["slot"], events[0]["transaction_index"],
+                             events[0]["event_index"])
+                if first_key <= current_key:
+                    raise web.HTTPConflict(text="trade_event_batch_overlaps_cursor")
             for event in events:
                 await conn.execute(
                     """INSERT INTO collector_runtime_trade_event_journal
