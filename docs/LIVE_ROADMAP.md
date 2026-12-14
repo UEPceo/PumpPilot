@@ -979,7 +979,7 @@ El último checkout de VPS comunicado sigue siendo `8cd309a` (no se ha vuelto a 
 ### PR abiertas y bloqueos
 
 - **PR #533** — pasar `COLLECTOR_PUBLICNODE_GRPC_PROCESSED_ENABLED` por Compose de producción y collector standalone. Abierta; no habilita el flag. Hasta que se fusione, no intentar activarlo desde `.env` esperando que Compose lo propague.
-- **PR #531** — FTRL-Proximal prequential con hash estable, prevención de leakage por timestamp de features, deduplicación y snapshot/restore versionado. Abierta; no está conectada al daemon. Solo puede recibir outcomes cerrados/reconciliados y features capturadas antes de la entrada.
+- **PR #534** — FTRL-Proximal prequential con hash estable, prevención de leakage por timestamp de features, deduplicación y snapshot/restore versionado. Abierta; no está conectada al daemon. Solo puede recibir outcomes cerrados/reconciliados y features capturadas antes de la entrada.
 
 ### Estado de implementación real
 
@@ -989,7 +989,7 @@ El stream processed solo mide adelanto de detección frente a confirmed. Permane
 
 ### Próximos hitos obligatorios
 
-1. Cerrar #533 y #531 con CI completo; revisar snapshots/restore y límites de memoria antes de integrar learners.
+1. Cerrar #533 y #534 con CI completo; revisar snapshots/restore y límites de memoria antes de integrar learners.
 2. Conectar persistencia TradeEvent dual-provider → API/feed durable → Rust, con cursor idempotente, gap detection, resync y orden exacto. `processed` solo puede anticipar/warm-cache; no sustituye confirmed.
 3. Completar paridad Python/Rust con vectores amplios de Pump, Block0 y Token-2022, y extender PumpSwap/Jupiter con fees y profundidad por tamaño.
 4. Propagar todos los costes observados por pierna: protocolo, creator, LP, Block0, transfer fee, network, priority, Jito, ATA/rent recuperable y no recuperable. La salida sigue bloqueada hasta simulación y validación de deltas.
