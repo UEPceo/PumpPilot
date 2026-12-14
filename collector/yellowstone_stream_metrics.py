@@ -28,6 +28,7 @@ class YellowstoneStreamWindow:
     decode_persist_ms: list[float] = field(default_factory=list)
     advisory_lock_wait_ms: list[float] = field(default_factory=list)
     slot_offset_samples: list[float] = field(default_factory=list)
+    processed_to_confirmed_ms: list[float] = field(default_factory=list)
     max_latency_samples: int = 2048
 
     def __post_init__(self) -> None:
@@ -102,6 +103,13 @@ class YellowstoneStreamWindow:
             if len(samples) > self.max_latency_samples:
                 del samples[:len(samples) - self.max_latency_samples]
 
+    def record_processed_lead(self, lead_ms: float) -> None:
+        if isinstance(lead_ms, bool) or not isinstance(lead_ms, (int, float)) or not math.isfinite(lead_ms) or lead_ms < 0:
+            raise ValueError("yellowstone_processed_lead_latency_invalid")
+        self.processed_to_confirmed_ms.append(float(lead_ms))
+        if len(self.processed_to_confirmed_ms) > self.max_latency_samples:
+            del self.processed_to_confirmed_ms[:len(self.processed_to_confirmed_ms) - self.max_latency_samples]
+
     @staticmethod
     def _latency_summary(samples: list[float]) -> dict[str, float]:
         if not samples:
@@ -164,6 +172,8 @@ class YellowstoneStreamWindow:
                 if elapsed > 0 else 0,
             "slot_offset": self._slot_offset_summary(self.slot_offset_samples),
             "slot_offset_sample_count": len(self.slot_offset_samples),
+            "processed_to_confirmed_lead_latency": self._latency_summary(self.processed_to_confirmed_ms),
+            "processed_signal_match_count": len(self.processed_to_confirmed_ms),
             "persisted_raw_rows": self.persisted_raw_rows,
             "prefiltered_raw_rows": self.prefiltered_raw_rows,
             "queue_accepted_raw_rows": self.queue_accepted_raw_rows,
@@ -195,6 +205,7 @@ class YellowstoneStreamWindow:
         self.decode_persist_ms.clear()
         self.advisory_lock_wait_ms.clear()
         self.slot_offset_samples.clear()
+        self.processed_to_confirmed_ms.clear()
         return snapshot
 
 
