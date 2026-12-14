@@ -55,6 +55,7 @@ class JitoRegionProbeTests(unittest.IsolatedAsyncioTestCase):
             "https://evil.example/api/v1/bundles",
             "https://ny.mainnet.block-engine.jito.wtf/sendBundle",
             REGIONS[0] + "?api-key=secret",
+            "https://ny.mainnet.block-engine.jito.wtf:8443/api/v1/bundles",
             ",".join((REGIONS[0], REGIONS[0])),
         ):
             with self.subTest(raw=raw):
@@ -69,6 +70,24 @@ class JitoRegionProbeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "endpoints_required"):
             load_jito_region_probe_config({
                 "JITO_REGION_PROBE_ENABLED": "true",
+            })
+
+    def test_enabled_config_accepts_only_bounded_probe_settings(self):
+        enabled, endpoints, interval, timeout = load_jito_region_probe_config({
+            "JITO_REGION_PROBE_ENABLED": "true",
+            "JITO_BLOCK_ENGINE_URLS": ",".join(REGIONS),
+            "JITO_REGION_PROBE_INTERVAL_SECONDS": "45",
+            "JITO_REGION_PROBE_TIMEOUT_SECONDS": "1.25",
+        })
+        self.assertTrue(enabled)
+        self.assertEqual(endpoints, REGIONS)
+        self.assertEqual(interval, 45.0)
+        self.assertEqual(timeout, 1.25)
+        with self.assertRaisesRegex(RuntimeError, "interval_out_of_range"):
+            load_jito_region_probe_config({
+                "JITO_REGION_PROBE_ENABLED": "true",
+                "JITO_BLOCK_ENGINE_URLS": ",".join(REGIONS),
+                "JITO_REGION_PROBE_INTERVAL_SECONDS": "1",
             })
 
     async def test_probes_regions_and_sorts_successful_rtts_first(self):
