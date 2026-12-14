@@ -65,7 +65,8 @@ impl Config {
         programs.dedup();
         let mut program_bytes = Vec::with_capacity(programs.len());
         for program in &programs {
-            let bytes = bs58::decode(program)\n                .into_vec()
+            let bytes = bs58::decode(program)
+                .into_vec()
                 .map_err(|_| "yellowstone_program_id_invalid_base58".to_string())?;
             if bytes.len() != 32 {
                 return Err("yellowstone_program_id_invalid_length".into());
@@ -73,7 +74,9 @@ impl Config {
             program_bytes.push(bytes);
         }
         let stale_seconds = env::var("COLLECTOR_PUBLICNODE_GRPC_STALE_SECONDS")
-            .ok()\n            .and_then(|v| v.parse::<u64>().ok())\n            .unwrap_or(45);
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(45);
         if !(15..=300).contains(&stale_seconds) {
             return Err("yellowstone_stale_seconds_out_of_range".into());
         }
@@ -151,7 +154,9 @@ impl Window {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        println!(\n            "{}",\n            json!({
+        println!(
+            "{}",
+            json!({
             "service": "pumppilot-yellowstone-shadow-observer",
             "window_started_at_unix": now.saturating_sub(elapsed.as_secs()),
             "window_seconds": elapsed.as_secs_f64(),
@@ -178,9 +183,15 @@ fn program_identity_confirmed(
     transaction: &geyser::SubscribeUpdateTransactionInfo,
     program_bytes: &[Vec<u8>],
 ) -> bool {
-    let Some(tx) = transaction.transaction.as_ref() else {\n        return false;\n    };
-    let Some(meta) = transaction.meta.as_ref() else {\n        return false;\n    };
-    let Some(message) = tx.message.as_ref() else {\n        return false;\n    };
+    let Some(tx) = transaction.transaction.as_ref() else {
+        return false;
+    };
+    let Some(meta) = transaction.meta.as_ref() else {
+        return false;
+    };
+    let Some(message) = tx.message.as_ref() else {
+        return false;
+    };
     let mut keys = message.account_keys.clone();
     keys.extend(meta.loaded_writable_addresses.iter().cloned());
     keys.extend(meta.loaded_readonly_addresses.iter().cloned());
@@ -234,7 +245,9 @@ async fn stream_once(
         commitment: Some(geyser::CommitmentLevel::Confirmed as i32),
         ..Default::default()
     };
-    tx.send(subscribe)\n        .await\n        .map_err(|_| "yellowstone_request_stream_closed")?;
+    tx.send(subscribe)
+        .await
+        .map_err(|_| "yellowstone_request_stream_closed")?;
     let mut request = Request::new(ReceiverStream::new(rx));
     request.metadata_mut().insert(
         "x-token",
@@ -255,7 +268,9 @@ async fn stream_once(
                 tx.send(geyser::SubscribeRequest {
                     ping: Some(geyser::SubscribeRequestPing { id: ping_id }),
                     ..Default::default()
-                })\n                .await\n                .map_err(|_| "yellowstone_ping_send_failed")?;
+                })
+                .await
+                .map_err(|_| "yellowstone_ping_send_failed")?;
             }
             Some(geyser::subscribe_update::UpdateOneof::Pong(_)) => {}
             Some(geyser::subscribe_update::UpdateOneof::Slot(slot)) => {
@@ -277,7 +292,8 @@ async fn stream_once(
                 else { window.incomplete = window.incomplete.saturating_add(1); }
                 if let Some(info) = update.transaction.as_ref() {
                     if program_identity_confirmed(info, &config.program_bytes) {
-                        window.program_identity_confirmed =\n                            window.program_identity_confirmed.saturating_add(1);
+                        window.program_identity_confirmed =
+                            window.program_identity_confirmed.saturating_add(1);
                     }
                 }
                 window.record_latency(received.elapsed().as_secs_f64() * 1000.0);
@@ -293,7 +309,10 @@ async fn main() {
     let config = match Config::from_env() {
         Ok(config) => config,
         Err(error) => {
-            eprintln!(\n                "{}",\n                json!({"service":"pumppilot-yellowstone-shadow-observer","status":"configuration_error","reason":error})\n            );
+            eprintln!(
+                "{}",
+                json!({"service":"pumppilot-yellowstone-shadow-observer","status":"configuration_error","reason":error})
+            );
             std::process::exit(2);
         }
     };
