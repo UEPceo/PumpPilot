@@ -932,3 +932,12 @@ Estado: diagnóstico y primera protección de evidencia histórica portados a `f
 
 No se rebajaron los umbrales de entrada, no se cambió la política LIVE y no se habilitó ejecución.
 
+
+
+## 14 dic 2026 — P0 diagnóstico de gates y replay histórico
+
+- **PR #522 fusionada** en `main`: `fdbd23e4b86d0e041aa1e9c4df85c4aa0b46ed21`. CI completo en verde (Rust, Compose, Virtual Lab, Devnet, Android, Collector y PostgreSQL).
+- La evaluación Rust expone estados de evidencia PASS / FAIL / UNKNOWN para diagnosticar gates; los datos históricos de snapshots se etiquetan como contrafactuales no ejecutables y no autorizados por Rust.
+- Evidencia ausente (first-block, sniper/wash, holders, cotización por tamaño, profundidad, costes all-in y net edge) permanece UNKNOWN. No se han reducido umbrales, no se ha creado un productor de evidencia y no se autoriza ninguna entrada por este cambio.
+- PAPER permanece fail-closed; LIVE desarmado. Sin despliegue VPS.
+- PR #521 (backfill idempotente del índice Yellowstone en TradeEvents históricos) mantiene CI en curso; no fusionar hasta completar todos los jobs.
