@@ -35,6 +35,7 @@ class YellowstoneStreamWindowTests(unittest.TestCase):
         })
         self.assertEqual(result["queue_dispatch_latency"]["max_ms"], 0.2)
         self.assertEqual(result["latency_sample_count"], 2)
+        metrics.interval_seconds = 1.0
         metrics.record_processed_lead(12.0)
         metrics.record_processed_lead(18.0)
         lead = metrics.snapshot_if_due(queue_depth=4, queue_capacity=10, now=111.0)
