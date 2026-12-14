@@ -5,7 +5,7 @@ use crate::behavior::{assess_launch_behaviour, LaunchBehaviour, TraderCohort};
 use crate::market::Candle;
 use crate::rugpull::{assess_rugpull, RugpullSnapshot};
 use crate::strategy::{
-    evaluate_entry, AccountRisk, CurveMirrorObservation, EntryAction, ExecutionReadiness,
+    evaluate_entry, AccountRisk, EntryAction, ExecutionReadiness,
     OnchainGraphEvidence, StrategyDecision, StrategyInput,
 };
 use crate::TokenSnapshot;
