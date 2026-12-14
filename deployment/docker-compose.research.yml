@@ -1,0 +1,58 @@
+# Parallel isolated PAPER research runtime and persistent localnet intent worker.
+services:
+  paper-runtime-research:
+    profiles: [research]
+    build:
+      context: ..
+      dockerfile: engine/Dockerfile.paper-runtime
+    restart: unless-stopped
+    environment:
+      PUMPPILOT_INTERNAL_API_URL: http://api:8080
+      PUMPPILOT_INTERNAL_PAPER_SECRET: ${PUMPPILOT_INTERNAL_PAPER_SECRET:?Set PUMPPILOT_INTERNAL_PAPER_SECRET}
+      PAPER_ACCOUNT_ID: ${PAPER_RESEARCH_ACCOUNT_ID:-}
+      PAPER_RECONCILE_INTERVAL_SECONDS: ${PAPER_RECONCILE_INTERVAL_SECONDS:-15}
+      PAPER_OBSERVATION_MINUTES: "0"
+      PAPER_MARKET_CONTEXT_CONCURRENCY: ${PAPER_MARKET_CONTEXT_CONCURRENCY:-8}
+      PAPER_STRATEGY_INPUT_FETCH_CONCURRENCY: ${PAPER_STRATEGY_INPUT_FETCH_CONCURRENCY:-4}
+    depends_on:
+      api:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+  localnet-paper-worker-research:
+    profiles: [research, localnet]
+    build:
+      context: ..
+      dockerfile: deployment/Dockerfile.localnet
+      args:
+        AGAVE_VERSION: ${AGAVE_VERSION:-v4.4.2}
+    image: pumppilot-localnet-runner:latest
+    entrypoint: [python, -m, collector.localnet_paper_worker]
+    command: []
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-pumppilot}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pumppilot}}
+      PAPER_ACCOUNT_ID: ${PAPER_RESEARCH_ACCOUNT_ID:-}
+      PAPER_LOCALNET_WORKER_ENABLED: "true"
+      PAPER_LOCALNET_WORKER_ONCE: "false"
+      PAPER_LOCALNET_WORKER_POLL_SECONDS: ${PAPER_LOCALNET_WORKER_POLL_SECONDS:-10}
+      PAPER_LOCALNET_LEDGER_ROOT: ${PAPER_LOCALNET_LEDGER_ROOT:-/data/localnet/intents}
+      PUMPPILOT_INTERNAL_API_URL: http://api:8080
+      PUMPPILOT_INTERNAL_PAPER_SECRET: ${PUMPPILOT_INTERNAL_PAPER_SECRET:?Set PUMPPILOT_INTERNAL_PAPER_SECRET}
+      SOLANA_PROVIDER_A_HTTP: ${SOLANA_PROVIDER_A_HTTP:?Set independent provider A HTTPS}
+      SOLANA_PROVIDER_A_BEARER_TOKEN: ${SOLANA_PROVIDER_A_BEARER_TOKEN:-}
+      SOLANA_PROVIDER_B_HTTP: ${SOLANA_PROVIDER_B_HTTP:?Set independent provider B HTTPS}
+      SOLANA_PROVIDER_B_BEARER_TOKEN: ${SOLANA_PROVIDER_B_BEARER_TOKEN:-}
+      JUPITER_API_KEY: ${JUPITER_API_KEY:-}
+      PUMP_LOCALNET_SOURCE_RPC: ${PUMP_LOCALNET_SOURCE_RPC:-${SOLANA_PROVIDER_A_HTTP:-https://api.mainnet-beta.solana.com}}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      api:
+        condition: service_healthy
+      paper-runtime-research:
+        condition: service_started
+    volumes:
+      - pumppilot-localnet:/data/localnet
+    security_opt:
+      - no-new-privileges:true
