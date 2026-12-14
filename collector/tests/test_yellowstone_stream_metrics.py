@@ -9,10 +9,12 @@ class YellowstoneStreamWindowTests(unittest.TestCase):
         metrics.record(
             protobuf_bytes=1200, complete=True, program_match_confirmed=True,
             persisted_raw_rows=2, prefiltered_raw_rows=1, queue_accepted_raw_rows=1,
+            receive_to_queue_ms=12.0, persist_ms=9.0, queue_dispatch_ms=0.1,
         )
         metrics.record(
             protobuf_bytes=800, complete=False, program_match_confirmed=False,
             persisted_raw_rows=1, prefiltered_raw_rows=0, queue_accepted_raw_rows=1,
+            receive_to_queue_ms=28.0, persist_ms=20.0, queue_dispatch_ms=0.2,
         )
         self.assertIsNone(metrics.snapshot_if_due(queue_depth=4, queue_capacity=10, now=109.9))
         result = metrics.snapshot_if_due(queue_depth=4, queue_capacity=10, now=110.0)
@@ -25,7 +27,17 @@ class YellowstoneStreamWindowTests(unittest.TestCase):
         self.assertEqual(result["prefiltered_raw_rows"], 1)
         self.assertEqual(result["queue_accepted_raw_rows"], 2)
         self.assertEqual(result["queue_depth"], 4)
-        self.assertEqual(metrics.snapshot_if_due(queue_depth=0, queue_capacity=10, now=120.0)["transactions_received"], 0)
+        self.assertEqual(result["receive_to_queue_latency"], {
+            "p50_ms": 12.0, "p95_ms": 28.0, "max_ms": 28.0,
+        })
+        self.assertEqual(result["raw_persist_latency"], {
+            "p50_ms": 9.0, "p95_ms": 20.0, "max_ms": 20.0,
+        })
+        self.assertEqual(result["queue_dispatch_latency"]["max_ms"], 0.2)
+        self.assertEqual(result["latency_sample_count"], 2)
+        reset = metrics.snapshot_if_due(queue_depth=0, queue_capacity=10, now=120.0)
+        self.assertEqual(reset["transactions_received"], 0)
+        self.assertEqual(reset["latency_sample_count"], 0)
 
     def test_rejects_invalid_counts_and_queue_state(self):
         metrics = YellowstoneStreamWindow(interval_seconds=1, started_at=0.0)
@@ -36,6 +48,24 @@ class YellowstoneStreamWindowTests(unittest.TestCase):
             )
         with self.assertRaisesRegex(ValueError, "queue_invalid"):
             metrics.snapshot_if_due(queue_depth=2, queue_capacity=1, now=2.0)
+
+    def test_rejects_invalid_latency_and_bounds_samples(self):
+        metrics = YellowstoneStreamWindow(interval_seconds=1, started_at=0.0, max_latency_samples=2)
+        with self.assertRaisesRegex(ValueError, "latency_invalid"):
+            metrics.record(
+                protobuf_bytes=1, complete=True, program_match_confirmed=True,
+                persisted_raw_rows=1, prefiltered_raw_rows=0, queue_accepted_raw_rows=1,
+                receive_to_queue_ms=float("nan"),
+            )
+        for value in (1.0, 2.0, 3.0):
+            metrics.record(
+                protobuf_bytes=1, complete=True, program_match_confirmed=True,
+                persisted_raw_rows=1, prefiltered_raw_rows=0, queue_accepted_raw_rows=1,
+                receive_to_queue_ms=value,
+            )
+        self.assertEqual(metrics._latency_summary(metrics.receive_to_queue_ms), {
+            "p50_ms": 2.0, "p95_ms": 3.0, "max_ms": 3.0,
+        })
 
 
 if __name__ == "__main__":
