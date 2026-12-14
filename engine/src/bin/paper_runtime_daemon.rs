@@ -2906,37 +2906,71 @@ fn apply_trade_event_page(
     Ok((cursor, objects.len()))
 }
 
-fn replay_trade_event_journal(
+fn restore_trade_event_mirror_state(
     client: &PaperLedgerClient, runtime_id: &str, mirror: &mut CurveMirror,
 ) -> Result<Option<(u64, u64, u32)>, String> {
-    let mut after = None;
+    let mut after_mint: Option<String> = None;
+    let mut snapshot_meta: Option<(Option<(u64, u64, u32)>, usize)> = None;
+    let mut restored = 0usize;
     loop {
-        let body = client.trade_event_journal_page(runtime_id, after, 500)
-            .map_err(|error| format!("trade_event_journal_read_failed:{error}"))?;
-        let (next, count) = apply_trade_event_page(&body, mirror, after)?;
-        if count == 0 { break; }
-        after = next;
-        if count < 500 { break; }
+        let body = client.trade_event_mirror_state_page(
+            runtime_id, after_mint.as_deref(), 500,
+        ).map_err(|error| format!("trade_event_mirror_snapshot_read_failed:{error}"))?;
+        if json_field(&body, "status") != Some("ok") {
+            return Err("trade_event_mirror_snapshot_degraded".into());
+        }
+        let raw_cursor = json_raw_value(&body, "ingest_cursor")
+            .ok_or("trade_event_mirror_snapshot_missing_ingest_cursor")?;
+        let cursor = if raw_cursor.trim() == "null" {
+            None
+        } else {
+            Some((
+                trade_event_u64(raw_cursor, "slot")?,
+                trade_event_u64(raw_cursor, "transaction_index")?,
+                u32::try_from(trade_event_u64(raw_cursor, "event_index")?)
+                    .map_err(|_| "trade_event_mirror_snapshot_cursor_overflow")?,
+            ))
+        };
+        let state_count = trade_event_u64(&body, "state_count")? as usize;
+        if state_count > pumppilot_engine::curve_mirror::MAX_CURVES {
+            return Err("trade_event_mirror_snapshot_exceeds_capacity".into());
+        }
+        match snapshot_meta {
+            Some((expected_cursor, expected_count))
+                if expected_cursor != cursor || expected_count != state_count =>
+            {
+                return Err("trade_event_mirror_snapshot_changed_during_restore".into());
+            }
+            None => snapshot_meta = Some((cursor, state_count)),
+            _ => {}
+        }
+        let array = json_raw_value(&body, "events")
+            .ok_or("trade_event_mirror_snapshot_missing_events")?;
+        let objects = trade_event_array_objects(array)?;
+        if objects.is_empty() { break; }
+        for object in &objects {
+            let mint = trade_event_field(object, "mint")?.to_string();
+            if after_mint.as_ref().map(|previous| mint <= *previous).unwrap_or(false) {
+                return Err("trade_event_mirror_snapshot_mint_order_regression".into());
+            }
+            let event = decode_confirmed_trade_event(object)?;
+            mirror.apply(event).map_err(|error| format!(
+                "curve_mirror_snapshot_apply_failed:{error:?}"
+            ))?;
+            after_mint = Some(mint);
+            restored += 1;
+        }
+        if objects.len() < 500 { break; }
     }
-    // The durable ingest cursor is independent from the replay page cursor.
-    let first = client.trade_event_journal_page(runtime_id, None, 1)
-        .map_err(|error| format!("trade_event_journal_cursor_read_failed:{error}"))?;
-    let raw = json_raw_value(&first, "ingest_cursor")
-        .ok_or("trade_event_journal_missing_ingest_cursor")?;
-    let ingest_cursor = if raw.trim() == "null" {
-        None
-    } else {
-        Some((
-            trade_event_u64(raw, "slot")?,
-            trade_event_u64(raw, "transaction_index")?,
-            u32::try_from(trade_event_u64(raw, "event_index")?)
-                .map_err(|_| "trade_event_cursor_index_overflow")?,
-        ))
-    };
-    if after != ingest_cursor {
-        return Err("trade_event_journal_replay_cursor_mismatch".into());
+    let (cursor, expected_count) = snapshot_meta
+        .ok_or("trade_event_mirror_snapshot_missing_metadata")?;
+    if restored != expected_count || mirror.len() != expected_count {
+        return Err("trade_event_mirror_snapshot_count_mismatch".into());
     }
-    Ok(ingest_cursor)
+    if (expected_count == 0) != cursor.is_none() {
+        return Err("trade_event_mirror_snapshot_cursor_state_mismatch".into());
+    }
+    Ok(cursor)
 }
 
 fn sync_confirmed_trade_events(
@@ -3015,9 +3049,9 @@ fn run() -> Result<(), String> {
     let mut curve_mirror = CurveMirror::new();
     let mut trade_event_cursor = if trade_event_feed_enabled {
         let replay_started = Instant::now();
-        let cursor = replay_trade_event_journal(&client, &account_id, &mut curve_mirror)?;
+        let cursor = restore_trade_event_mirror_state(&client, &account_id, &mut curve_mirror)?;
         println!(
-            "paper_runtime_trade_event_journal_restored curves={} cursor_present={} duration_ms={}",
+            "paper_runtime_trade_event_mirror_snapshot_restored curves={} cursor_present={} duration_ms={}",
             curve_mirror.len(), cursor.is_some(), replay_started.elapsed().as_millis()
         );
         cursor
