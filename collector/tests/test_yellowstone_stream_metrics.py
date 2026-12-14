@@ -50,6 +50,31 @@ class YellowstoneStreamWindowTests(unittest.TestCase):
         self.assertEqual(reset["latency_sample_count"], 0)
         self.assertEqual(reset["queue_wait_latency"]["p50_ms"], 0.0)
 
+    def test_reports_slot_offset_and_grpc_event_rate(self):
+        metrics = YellowstoneStreamWindow(interval_seconds=10, started_at=100.0)
+        metrics.record(
+            protobuf_bytes=100, complete=True, program_match_confirmed=True,
+            persisted_raw_rows=1, prefiltered_raw_rows=0, queue_accepted_raw_rows=1,
+            slot_offset=2,
+        )
+        metrics.record(
+            protobuf_bytes=100, complete=True, program_match_confirmed=True,
+            persisted_raw_rows=1, prefiltered_raw_rows=0, queue_accepted_raw_rows=1,
+            slot_offset=1,
+        )
+        result = metrics.snapshot_if_due(queue_depth=0, queue_capacity=10, now=110.0)
+        self.assertEqual(result["grpc_events_per_second"], 0.2)
+        self.assertEqual(result["slot_offset"], {
+            "p50_ms": 1.0, "p95_ms": 2.0, "p99_ms": 2.0, "max_ms": 2.0,
+        })
+        self.assertEqual(result["slot_offset_sample_count"], 2)
+        with self.assertRaisesRegex(ValueError, "slot_offset_invalid"):
+            metrics.record(
+                protobuf_bytes=1, complete=True, program_match_confirmed=True,
+                persisted_raw_rows=1, prefiltered_raw_rows=0, queue_accepted_raw_rows=1,
+                slot_offset=-1,
+            )
+
     def test_rejects_invalid_counts_and_queue_state(self):
         metrics = YellowstoneStreamWindow(interval_seconds=1, started_at=0.0)
         with self.assertRaisesRegex(ValueError, "count_invalid"):
