@@ -4107,23 +4107,40 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
                 "execution_authorized": False,
             })
         gap = await conn.fetchrow(
-            """SELECT slot,transaction_index,event_index,
-                      CASE WHEN COUNT(DISTINCT provider_id) <> 2
-                           THEN 'provider_observation_missing'
-                           ELSE 'provider_payload_mismatch' END AS reason
-               FROM collector_pump_trade_events
-               WHERE provider_id=ANY($1::text[]) AND transaction_index IS NOT NULL
-                 AND fee_recipient IS NOT NULL
-                 AND (slot,transaction_index,event_index)>($2::bigint,$3::bigint,$4::integer)
-               GROUP BY signature,event_index,slot,transaction_index
-               HAVING COUNT(DISTINCT provider_id) <> 2
-                   OR COUNT(DISTINCT ROW(
-                     mint,user_wallet,fee_recipient,is_buy,sol_amount,token_amount,
-                     virtual_sol_reserves,virtual_token_reserves,real_sol_reserves,
-                     real_token_reserves,fee_basis_points,fee,creator,
-                     creator_fee_basis_points,creator_fee,block0_fee,quote_mint,
-                     ix_name,event_timestamp
-                   )) <> 1
+            """WITH provider_gaps AS (
+                 SELECT slot,transaction_index,event_index,
+                        CASE WHEN COUNT(DISTINCT provider_id) <> 2
+                             THEN 'provider_observation_missing'
+                             ELSE 'provider_payload_mismatch' END AS reason
+                 FROM collector_pump_trade_events
+                 WHERE provider_id=ANY($1::text[]) AND transaction_index IS NOT NULL
+                   AND fee_recipient IS NOT NULL
+                   AND (slot,transaction_index,event_index)>($2::bigint,$3::bigint,$4::integer)
+                 GROUP BY signature,event_index,slot,transaction_index
+                 HAVING COUNT(DISTINCT provider_id) <> 2
+                     OR COUNT(DISTINCT ROW(
+                       mint,user_wallet,fee_recipient,is_buy,sol_amount,token_amount,
+                       virtual_sol_reserves,virtual_token_reserves,real_sol_reserves,
+                       real_token_reserves,fee_basis_points,fee,creator,
+                       creator_fee_basis_points,creator_fee,block0_fee,quote_mint,
+                       ix_name,event_timestamp
+                     )) <> 1
+               ), coverage_gaps AS (
+                 SELECT e.slot,e.transaction_index,e.event_index,
+                        'slot_coverage_incomplete'::text AS reason
+                 FROM collector_pump_trade_events e
+                 JOIN collector_slot_coverage sc ON sc.slot=e.slot
+                 WHERE e.provider_id=ANY($1::text[]) AND e.transaction_index IS NOT NULL
+                   AND e.fee_recipient IS NOT NULL AND sc.complete IS FALSE
+                   AND (e.slot,e.transaction_index,e.event_index)>($2::bigint,$3::bigint,$4::integer)
+                 GROUP BY e.signature,e.slot,e.transaction_index,e.event_index
+               )
+               SELECT slot,transaction_index,event_index,reason
+               FROM (
+                 SELECT * FROM provider_gaps
+                 UNION ALL
+                 SELECT * FROM coverage_gaps
+               ) unresolved
                ORDER BY slot,transaction_index,event_index
                LIMIT 1""",
             provider_ids, after_slot, after_tx, after_event,
@@ -4317,6 +4334,21 @@ async def internal_trade_event_journal_ingest(request: web.Request) -> web.Respo
                              events[0]["event_index"])
                 if first_key <= current_key:
                     raise web.HTTPConflict(text="trade_event_batch_overlaps_cursor")
+            else:
+                # A stale retry may only replay rows that are already durable.
+                # Do not silently backfill new historical rows behind the cursor.
+                for event in events:
+                    exists = await conn.fetchval(
+                        """SELECT EXISTS (
+                             SELECT 1 FROM collector_runtime_trade_event_journal
+                             WHERE runtime_id=$1 AND slot=$2
+                               AND transaction_index=$3 AND event_index=$4
+                           )""",
+                        runtime_id, event["slot"], event["transaction_index"],
+                        event["event_index"],
+                    )
+                    if not exists:
+                        raise web.HTTPConflict(text="trade_event_stale_batch_contains_new_rows")
             for event in events:
                 await conn.execute(
                     """INSERT INTO collector_runtime_trade_event_journal
@@ -4367,18 +4399,19 @@ async def internal_trade_event_journal_read(request: web.Request) -> web.Respons
         raise web.HTTPBadRequest(text="invalid_trade_event_journal_cursor")
     pool = request.app[POOL_KEY]
     async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            """SELECT event_payload FROM collector_runtime_trade_event_journal
-               WHERE runtime_id=$1 AND
-                 (slot,transaction_index,event_index)>($2,$3,$4)
-               ORDER BY slot,transaction_index,event_index LIMIT $5""",
-            runtime_id, *after, limit,
-        )
-        cursor = await conn.fetchrow(
-            """SELECT last_slot,last_transaction_index,last_event_index
-               FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
-            runtime_id,
-        )
+        async with conn.transaction(isolation="repeatable_read"):
+            rows = await conn.fetch(
+                """SELECT event_payload FROM collector_runtime_trade_event_journal
+                   WHERE runtime_id=$1 AND
+                     (slot,transaction_index,event_index)>($2,$3,$4)
+                   ORDER BY slot,transaction_index,event_index LIMIT $5""",
+                runtime_id, *after, limit,
+            )
+            cursor = await conn.fetchrow(
+                """SELECT last_slot,last_transaction_index,last_event_index
+                   FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
+                runtime_id,
+            )
     events = [json.loads(row["event_payload"]) if isinstance(row["event_payload"], str) else row["event_payload"] for row in rows]
     next_cursor = None
     if len(events) == limit:
