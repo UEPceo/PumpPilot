@@ -49,6 +49,33 @@ pub struct OnchainGraphEvidence {
     pub latest_event_age_ms: Option<u64>,
 }
 
+/// Confirmed dual-provider Pump TradeEvent state attached for audit/context only.
+/// Strategy gates intentionally do not consume this observation as a quote or authorization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CurveMirrorObservation {
+    pub source: String,
+    pub mint: String,
+    pub signature: String,
+    pub slot: u64,
+    pub transaction_index: u64,
+    pub event_index: u32,
+    pub current_feed_slot: Option<u64>,
+    pub age_slots: Option<u64>,
+    pub provider_agreement_count: u8,
+    pub confirmed: bool,
+    pub virtual_sol_reserves: u64,
+    pub virtual_token_reserves: u64,
+    pub real_sol_reserves: u64,
+    pub real_token_reserves: u64,
+    pub fee_basis_points: u64,
+    pub creator_fee_basis_points: u64,
+    pub observed_events: u64,
+    pub recorded_at_ms: u64,
+    /// Always false until transaction simulation and exact account-delta validation exist.
+    pub execution_ready: bool,
+    pub indicative_only: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct StrategyInput {
     pub snapshot: TokenSnapshot,
@@ -62,6 +89,9 @@ pub struct StrategyInput {
     pub account: AccountRisk,
     /// Optional profile derived only from fully closed, net-of-cost trades.
     pub strategy_cohort: Option<TraderCohort>,
+    /// Optional CurveMirror state for provenance/audit only. The evaluator does
+    /// not use it as liquidity, a quote, execution evidence or an entry gate.
+    pub curve_mirror_observation: Option<CurveMirrorObservation>,
     /// PAPER calibration mode (D1): when true, stage 5 may pass with an
     /// uncalibrated edge (see `evaluate_entry`). The ledger enforces the
     /// mode and its budgets; this flag is only the daemon's pre-check view
