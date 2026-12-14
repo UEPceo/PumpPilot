@@ -4256,6 +4256,16 @@ async def internal_trade_event_journal_ingest(request: web.Request) -> web.Respo
                     event["event_index"], event["signature"],
                     json.dumps(event, separators=(",", ":"), sort_keys=True),
                 )
+                stored = await conn.fetchrow(
+                    """SELECT signature,event_payload FROM collector_runtime_trade_event_journal
+                       WHERE runtime_id=$1 AND slot=$2 AND transaction_index=$3 AND event_index=$4""",
+                    runtime_id, event["slot"], event["transaction_index"], event["event_index"],
+                )
+                stored_payload = (json.loads(stored["event_payload"])
+                                  if isinstance(stored["event_payload"], str)
+                                  else stored["event_payload"])
+                if stored["signature"] != event["signature"] or stored_payload != event:
+                    raise web.HTTPConflict(text="trade_event_journal_idempotency_conflict")
             await conn.execute(
                 """UPDATE collector_runtime_trade_event_cursors
                    SET last_slot=$2,last_transaction_index=$3,last_event_index=$4,
