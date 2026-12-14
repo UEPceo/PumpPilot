@@ -2788,10 +2788,15 @@ fn trade_event_u64(object: &str, key: &str) -> Result<u64, String> {
         .map_err(|_| format!("trade_event_invalid_{key}"))
 }
 
-fn decode_base58_pubkey(value: &str) -> Result<[u8; 32], String> {
+fn decode_base58_fixed<const N: usize>(value: &str) -> Result<[u8; N], String> {
     const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-    let mut little = [0u8; 32];
-    for byte in value.bytes() {
+    if value.is_empty() || value.len() > N.saturating_mul(2) {
+        return Err("trade_event_base58_length_invalid".into());
+    }
+    let leading_zeroes = value.bytes().take_while(|byte| *byte == b'1').count();
+    if leading_zeroes > N { return Err("trade_event_base58_overflow".into()); }
+    let mut little = [0u8; N];
+    for byte in value.bytes().skip(leading_zeroes) {
         let digit = ALPHABET.iter().position(|candidate| *candidate == byte)
             .ok_or("trade_event_invalid_base58")? as u32;
         let mut carry = digit;
@@ -2800,11 +2805,22 @@ fn decode_base58_pubkey(value: &str) -> Result<[u8; 32], String> {
             *out = (carry & 0xff) as u8;
             carry >>= 8;
         }
-        if carry != 0 { return Err("trade_event_pubkey_overflow".into()); }
+        if carry != 0 { return Err("trade_event_base58_overflow".into()); }
     }
-    let mut out = [0u8; 32];
-    for (index, byte) in little.iter().enumerate() { out[31 - index] = *byte; }
+    let significant = little.iter().rposition(|byte| *byte != 0)
+        .map(|index| index + 1).unwrap_or(0);
+    if leading_zeroes + significant != N {
+        return Err("trade_event_base58_decoded_length_invalid".into());
+    }
+    let mut out = [0u8; N];
+    for (index, byte) in little.iter().take(significant).enumerate() {
+        out[N - 1 - index] = *byte;
+    }
     Ok(out)
+}
+
+fn decode_base58_pubkey(value: &str) -> Result<[u8; 32], String> {
+    decode_base58_fixed::<32>(value)
 }
 
 fn decode_confirmed_trade_event(object: &str) -> Result<CurveEvent, String> {
@@ -2850,8 +2866,10 @@ fn decode_confirmed_trade_event(object: &str) -> Result<CurveEvent, String> {
         creator_fee: trade_event_u64(object, "creator_fee")?,
         opaque_tail: Vec::new(),
     };
+    let signature = trade_event_field(object, "signature")?;
+    let _signature_bytes = decode_base58_fixed::<64>(signature)?;
     Ok(CurveEvent {
-        signature: trade_event_field(object, "signature")?.to_string(),
+        signature: signature.to_string(),
         slot: trade_event_u64(object, "slot")?,
         transaction_index: Some(trade_event_u64(object, "transaction_index")?),
         event_index: u32::try_from(trade_event_u64(object, "event_index")?)
@@ -2902,13 +2920,20 @@ fn replay_trade_event_journal(
         .map_err(|error| format!("trade_event_journal_cursor_read_failed:{error}"))?;
     let raw = json_raw_value(&first, "ingest_cursor")
         .ok_or("trade_event_journal_missing_ingest_cursor")?;
-    if raw.trim() == "null" { return Ok(None); }
-    Ok(Some((
-        trade_event_u64(raw, "slot")?,
-        trade_event_u64(raw, "transaction_index")?,
-        u32::try_from(trade_event_u64(raw, "event_index")?)
-            .map_err(|_| "trade_event_cursor_index_overflow")?,
-    )))
+    let ingest_cursor = if raw.trim() == "null" {
+        None
+    } else {
+        Some((
+            trade_event_u64(raw, "slot")?,
+            trade_event_u64(raw, "transaction_index")?,
+            u32::try_from(trade_event_u64(raw, "event_index")?)
+                .map_err(|_| "trade_event_cursor_index_overflow")?,
+        ))
+    };
+    if after != ingest_cursor {
+        return Err("trade_event_journal_replay_cursor_mismatch".into());
+    }
+    Ok(ingest_cursor)
 }
 
 fn sync_confirmed_trade_events(
@@ -2945,11 +2970,15 @@ fn sync_confirmed_trade_events(
             decoded.push(event);
         }
         let end = last.ok_or("trade_event_feed_cursor_missing")?;
+        // Stage the entire page on a clone first. A semantic failure must not
+        // leave a partially advanced in-memory mirror after the journal commit.
+        let mut staged_mirror = mirror.clone();
+        for event in decoded {
+            staged_mirror.apply(event).map_err(|error| format!("curve_mirror_apply_failed:{error:?}"))?;
+        }
         client.persist_trade_event_batch(runtime_id, array, end)
             .map_err(|error| format!("trade_event_journal_persist_failed:{error}"))?;
-        for event in decoded {
-            mirror.apply(event).map_err(|error| format!("curve_mirror_apply_failed:{error:?}"))?;
-        }
+        *mirror = staged_mirror;
         cursor = Some(end);
         total += objects.len();
         pages += 1;
