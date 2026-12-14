@@ -4180,6 +4180,8 @@ async def internal_trade_event_journal_ingest(request: web.Request) -> web.Respo
     await authenticate_internal_paper(request, raw)
     try:
         payload = json.loads(raw or b"{}")
+        if not isinstance(payload, dict):
+            raise ValueError
         runtime_id = payload.get("runtime_id")
         events = payload.get("events")
         cursor = payload.get("cursor")
