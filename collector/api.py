@@ -4327,88 +4327,87 @@ async def internal_trade_event_journal_ingest(request: web.Request) -> web.Respo
             )
             current_key = (current["last_slot"], current["last_transaction_index"],
                            current["last_event_index"])
-            if last < current_key:
-                raise web.HTTPConflict(text="trade_event_cursor_regression")
-            if last > current_key:
+            if last <= current_key:
+                # A retry behind or at the durable cursor is accepted only when
+                # every row already exists byte-for-byte; never backfill history.
+                for event in events:
+                    stored = await conn.fetchrow(
+                        """SELECT signature,event_payload FROM collector_runtime_trade_event_journal
+                           WHERE runtime_id=$1 AND slot=$2
+                             AND transaction_index=$3 AND event_index=$4""",
+                        runtime_id, event["slot"], event["transaction_index"],
+                        event["event_index"],
+                    )
+                    if stored is None:
+                        raise web.HTTPConflict(text="trade_event_stale_batch_contains_new_rows")
+                    stored_payload = (json.loads(stored["event_payload"])
+                                      if isinstance(stored["event_payload"], str)
+                                      else stored["event_payload"])
+                    if stored["signature"] != event["signature"] or stored_payload != event:
+                        raise web.HTTPConflict(text="trade_event_journal_idempotency_conflict")
+            else:
                 first_key = (events[0]["slot"], events[0]["transaction_index"],
                              events[0]["event_index"])
                 if first_key <= current_key:
                     raise web.HTTPConflict(text="trade_event_batch_overlaps_cursor")
-            else:
-                # A stale retry may only replay rows that are already durable.
-                # Do not silently backfill new historical rows behind the cursor.
                 for event in events:
-                    exists = await conn.fetchval(
-                        """SELECT EXISTS (
-                             SELECT 1 FROM collector_runtime_trade_event_journal
-                             WHERE runtime_id=$1 AND slot=$2
-                               AND transaction_index=$3 AND event_index=$4
-                           )""",
+                    event_payload = json.dumps(event, separators=(",", ":"), sort_keys=True)
+                    await conn.execute(
+                        """INSERT INTO collector_runtime_trade_event_journal
+                           (runtime_id,slot,transaction_index,event_index,signature,event_payload)
+                           VALUES($1,$2,$3,$4,$5,$6::jsonb)
+                           ON CONFLICT(runtime_id,slot,transaction_index,event_index) DO NOTHING""",
                         runtime_id, event["slot"], event["transaction_index"],
-                        event["event_index"],
+                        event["event_index"], event["signature"], event_payload,
                     )
-                    if not exists:
-                        raise web.HTTPConflict(text="trade_event_stale_batch_contains_new_rows")
-            for event in events:
+                    stored = await conn.fetchrow(
+                        """SELECT signature,event_payload FROM collector_runtime_trade_event_journal
+                           WHERE runtime_id=$1 AND slot=$2 AND transaction_index=$3 AND event_index=$4""",
+                        runtime_id, event["slot"], event["transaction_index"], event["event_index"],
+                    )
+                    stored_payload = (json.loads(stored["event_payload"])
+                                      if isinstance(stored["event_payload"], str)
+                                      else stored["event_payload"])
+                    if stored["signature"] != event["signature"] or stored_payload != event:
+                        raise web.HTTPConflict(text="trade_event_journal_idempotency_conflict")
+                    await conn.execute(
+                        """INSERT INTO collector_runtime_trade_event_mirror_state
+                           (runtime_id,mint,slot,transaction_index,event_index,event_payload)
+                           VALUES($1,$2,$3,$4,$5,$6::jsonb)
+                           ON CONFLICT(runtime_id,mint) DO UPDATE SET
+                             slot=EXCLUDED.slot,
+                             transaction_index=EXCLUDED.transaction_index,
+                             event_index=EXCLUDED.event_index,
+                             event_payload=EXCLUDED.event_payload,
+                             updated_at=now()
+                           WHERE (EXCLUDED.slot,EXCLUDED.transaction_index,EXCLUDED.event_index) >
+                                 (collector_runtime_trade_event_mirror_state.slot,
+                                  collector_runtime_trade_event_mirror_state.transaction_index,
+                                  collector_runtime_trade_event_mirror_state.event_index)""",
+                        runtime_id, event["mint"], event["slot"], event["transaction_index"],
+                        event["event_index"], event_payload,
+                    )
+                # Keep the restart snapshot bounded to the newest 50k mints.
+                # The eviction index makes this a keyset delete, not a full sort.
                 await conn.execute(
-                    """INSERT INTO collector_runtime_trade_event_journal
-                       (runtime_id,slot,transaction_index,event_index,signature,event_payload)
-                       VALUES($1,$2,$3,$4,$5,$6::jsonb)
-                       ON CONFLICT(runtime_id,slot,transaction_index,event_index) DO NOTHING""",
-                    runtime_id, event["slot"], event["transaction_index"],
-                    event["event_index"], event["signature"],
-                    json.dumps(event, separators=(",", ":"), sort_keys=True),
-                )
-                stored = await conn.fetchrow(
-                    """SELECT signature,event_payload FROM collector_runtime_trade_event_journal
-                       WHERE runtime_id=$1 AND slot=$2 AND transaction_index=$3 AND event_index=$4""",
-                    runtime_id, event["slot"], event["transaction_index"], event["event_index"],
-                )
-                stored_payload = (json.loads(stored["event_payload"])
-                                  if isinstance(stored["event_payload"], str)
-                                  else stored["event_payload"])
-                if stored["signature"] != event["signature"] or stored_payload != event:
-                    raise web.HTTPConflict(text="trade_event_journal_idempotency_conflict")
-                await conn.execute(
-                    """INSERT INTO collector_runtime_trade_event_mirror_state
-                       (runtime_id,mint,slot,transaction_index,event_index,event_payload)
-                       VALUES($1,$2,$3,$4,$5,$6::jsonb)
-                       ON CONFLICT(runtime_id,mint) DO UPDATE SET
-                         slot=EXCLUDED.slot,
-                         transaction_index=EXCLUDED.transaction_index,
-                         event_index=EXCLUDED.event_index,
-                         event_payload=EXCLUDED.event_payload,
-                         updated_at=now()
-                       WHERE (EXCLUDED.slot,EXCLUDED.transaction_index,EXCLUDED.event_index) >
-                             (collector_runtime_trade_event_mirror_state.slot,
-                              collector_runtime_trade_event_mirror_state.transaction_index,
-                              collector_runtime_trade_event_mirror_state.event_index)""",
-                    runtime_id, event["mint"], event["slot"], event["transaction_index"],
-                    event["event_index"],
-                    json.dumps(event, separators=(",", ":"), sort_keys=True),
-                )
-            # Keep the restart snapshot bounded to the newest 50k mints. The
-            # eviction index makes this a keyset delete, not a full table sort.
-            await conn.execute(
-                """DELETE FROM collector_runtime_trade_event_mirror_state
-                   WHERE runtime_id=$1
-                     AND (slot,transaction_index,event_index,mint) < (
-                       SELECT slot,transaction_index,event_index,mint
-                       FROM collector_runtime_trade_event_mirror_state
+                    """DELETE FROM collector_runtime_trade_event_mirror_state
                        WHERE runtime_id=$1
-                       ORDER BY slot DESC,transaction_index DESC,event_index DESC,mint DESC
-                       OFFSET 49999 LIMIT 1
-                     )""",
-                runtime_id,
-            )
-            await conn.execute(
-                """UPDATE collector_runtime_trade_event_cursors
-                   SET last_slot=$2,last_transaction_index=$3,last_event_index=$4,
-                       updated_at=now()
-                   WHERE runtime_id=$1 AND
-                     (last_slot,last_transaction_index,last_event_index) <= ($2,$3,$4)""",
-                runtime_id, *last,
-            )
+                         AND (slot,transaction_index,event_index,mint) < (
+                           SELECT slot,transaction_index,event_index,mint
+                           FROM collector_runtime_trade_event_mirror_state
+                           WHERE runtime_id=$1
+                           ORDER BY slot DESC,transaction_index DESC,event_index DESC,mint DESC
+                           OFFSET 49999 LIMIT 1
+                         )""",
+                    runtime_id,
+                )
+                await conn.execute(
+                    """UPDATE collector_runtime_trade_event_cursors
+                       SET last_slot=$2,last_transaction_index=$3,last_event_index=$4,
+                           updated_at=now()
+                       WHERE runtime_id=$1""",
+                    runtime_id, *last,
+                )
     return web.json_response({"status": "persisted", "runtime_id": runtime_id,
                               "cursor": {"slot": last[0], "transaction_index": last[1],
                                          "event_index": last[2]},
