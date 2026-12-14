@@ -127,7 +127,7 @@ pub fn quote_curve_net_round_trip(
     let chain_total_u64=chain_total.map(as_u64).transpose()?;
     let all_in=chain_total.map(|v|trading_pnl-v as i128);
     Ok(PumpCurveNetQuote{
-        quote_lamports, buy_tokens_gross_raw:as_u64(gross_tokens)?,
+        quote_input_lamports:quote_lamports, buy_tokens_gross_raw:as_u64(gross_tokens)?,
         buy_transfer_fee_tokens_raw:as_u64(buy_transfer)?,tokens_received_raw:as_u64(received)?,
         sell_transfer_fee_tokens_raw:as_u64(sell_transfer)?,tokens_delivered_to_curve_raw:as_u64(pool_token_in)?,
         sell_quote_gross_lamports:as_u64(gross_sell)?,buy_fees,sell_fees,
