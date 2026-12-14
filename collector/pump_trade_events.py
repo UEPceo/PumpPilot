@@ -199,20 +199,20 @@ async def persist_trade_events(
             for e in events:
                 status = await conn.execute(
                     """INSERT INTO collector_pump_trade_events
-                       (signature,event_index,provider_id,slot,transaction_index,mint,user_wallet,is_buy,
+                       (signature,event_index,provider_id,slot,transaction_index,mint,user_wallet,fee_recipient,is_buy,
                         sol_amount,token_amount,virtual_sol_reserves,virtual_token_reserves,
                         real_sol_reserves,real_token_reserves,fee_basis_points,fee,creator,
                         creator_fee_basis_points,creator_fee,block0_fee,quote_mint,ix_name,
                         event_timestamp,observed_at,received_at,decoder_version)
-                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::numeric,$10::numeric,$11::numeric,$12::numeric,
-                              $13::numeric,$14::numeric,$15,$16::numeric,$17,$18,$19::numeric,$20::numeric,
-                              $21,$22,$23,$24,$25,$26)
+                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::numeric,$11::numeric,$12::numeric,$13::numeric,
+                              $14::numeric,$15::numeric,$16,$17::numeric,$18,$19,$20::numeric,$21::numeric,
+                              $22,$23,$24,$25,$26,$27)
                        ON CONFLICT(signature,event_index,provider_id) DO UPDATE
                          SET transaction_index=EXCLUDED.transaction_index
                          WHERE collector_pump_trade_events.transaction_index IS NULL
                            AND EXCLUDED.transaction_index IS NOT NULL""",
                     signature, e["event_index"], provider_id, slot, transaction_index,
-                    e["mint"], e["user"], e["is_buy"],
+                    e["mint"], e["user"], e["fee_recipient"], e["is_buy"],
                     e["sol_amount"], e["token_amount"], e["virtual_sol_reserves"], e["virtual_token_reserves"],
                     e["real_sol_reserves"], e["real_token_reserves"], e["fee_basis_points"], e["fee"], e["creator"],
                     e["creator_fee_basis_points"], e["creator_fee"], e["block0_fee"], e["quote_mint"], e["ix_name"],

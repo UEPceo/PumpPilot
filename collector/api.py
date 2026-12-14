@@ -4035,6 +4035,140 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     })
 
 
+async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
+    """Read-only, keyset-paginated Pump TradeEvents corroborated by both active RPC providers.
+
+    This endpoint is an observation feed only. It never authorizes StrategyInput,
+    PAPER fills, quotes, or execution. Events without a deterministic transaction
+    index or exact cross-provider field agreement are deliberately withheld.
+    """
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        limit = int(request.query.get("limit", "100"))
+        if not 1 <= limit <= 500:
+            raise ValueError
+        cursor_values = [
+            request.query.get("after_slot"),
+            request.query.get("after_transaction_index"),
+            request.query.get("after_event_index"),
+        ]
+        if any(value is not None for value in cursor_values):
+            if any(value is None for value in cursor_values):
+                raise ValueError
+            after_slot, after_tx, after_event = (
+                int(cursor_values[0]), int(cursor_values[1]), int(cursor_values[2])
+            )
+            if min(after_slot, after_tx, after_event) < 0:
+                raise ValueError
+        else:
+            after_slot = after_tx = after_event = 0
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text="invalid_trade_event_cursor_or_limit")
+
+    provider_ids = list(configured_provider_ids())
+    if len(provider_ids) != 2 or provider_ids[0] == provider_ids[1]:
+        return web.json_response({
+            "schema_version": 1, "status": "degraded",
+            "reason": "two_configured_independent_providers_required",
+            "provider_ids": [], "events": [], "next_cursor": None,
+        })
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        providers = await conn.fetch(
+            """SELECT provider_id, last_heartbeat_at
+               FROM collector_feeds
+               WHERE provider_id=ANY($1::text[]) AND enabled=TRUE
+                 AND connected=TRUE AND integrity_blocked=FALSE
+                 AND last_heartbeat_at >= now()-interval '30 seconds'
+               ORDER BY provider_id""",
+            provider_ids,
+        )
+        if len(providers) != 2:
+            return web.json_response({
+                "schema_version": 1, "status": "degraded",
+                "reason": "two_fresh_independent_providers_required",
+                "provider_ids": provider_ids, "events": [], "next_cursor": None,
+            })
+        rows = await conn.fetch(
+            """WITH corroborated AS (
+                 SELECT signature,event_index,slot,transaction_index,
+                        MIN(mint) AS mint, MIN(user_wallet) AS user_wallet,
+                        MIN(fee_recipient) AS fee_recipient,
+                        BOOL_AND(is_buy) AS is_buy,
+                        MIN(sol_amount)::text AS sol_amount,
+                        MIN(token_amount)::text AS token_amount,
+                        MIN(virtual_sol_reserves)::text AS virtual_sol_reserves,
+                        MIN(virtual_token_reserves)::text AS virtual_token_reserves,
+                        MIN(real_sol_reserves)::text AS real_sol_reserves,
+                        MIN(real_token_reserves)::text AS real_token_reserves,
+                        MIN(fee_basis_points) AS fee_basis_points,
+                        MIN(fee)::text AS fee, MIN(creator) AS creator,
+                        MIN(creator_fee_basis_points) AS creator_fee_basis_points,
+                        MIN(creator_fee)::text AS creator_fee,
+                        MIN(block0_fee)::text AS block0_fee,
+                        MIN(quote_mint) AS quote_mint, MIN(ix_name) AS ix_name,
+                        MIN(event_timestamp) AS event_timestamp,
+                        COUNT(DISTINCT provider_id) AS provider_count,
+                        COUNT(DISTINCT ROW(
+                          mint,user_wallet,fee_recipient,is_buy,sol_amount,token_amount,
+                          virtual_sol_reserves,virtual_token_reserves,
+                          real_sol_reserves,real_token_reserves,fee_basis_points,fee,
+                          creator,creator_fee_basis_points,creator_fee,block0_fee,
+                          quote_mint,ix_name,event_timestamp
+                        )) AS payload_variants
+                 FROM collector_pump_trade_events
+                 WHERE provider_id=ANY($1::text[]) AND transaction_index IS NOT NULL
+                   AND fee_recipient IS NOT NULL
+                 GROUP BY signature,event_index,slot,transaction_index
+                 HAVING COUNT(DISTINCT provider_id)=2
+                    AND COUNT(DISTINCT ROW(
+                      mint,user_wallet,fee_recipient,is_buy,sol_amount,token_amount,
+                      virtual_sol_reserves,virtual_token_reserves,
+                      real_sol_reserves,real_token_reserves,fee_basis_points,fee,
+                      creator,creator_fee_basis_points,creator_fee,block0_fee,
+                      quote_mint,ix_name,event_timestamp
+                    ))=1
+               )
+               SELECT * FROM corroborated
+               WHERE (slot,transaction_index,event_index)>($2::bigint,$3::bigint,$4::integer)
+               ORDER BY slot,transaction_index,event_index
+               LIMIT $5""",
+            provider_ids, after_slot, after_tx, after_event, limit,
+        )
+    events = [{
+        "signature": row["signature"], "event_index": int(row["event_index"]),
+        "slot": int(row["slot"]), "transaction_index": int(row["transaction_index"]),
+        "mint": row["mint"], "user_wallet": row["user_wallet"],
+        "fee_recipient": row["fee_recipient"], "is_buy": row["is_buy"],
+        "sol_amount": row["sol_amount"], "token_amount": row["token_amount"],
+        "virtual_sol_reserves": row["virtual_sol_reserves"],
+        "virtual_token_reserves": row["virtual_token_reserves"],
+        "real_sol_reserves": row["real_sol_reserves"],
+        "real_token_reserves": row["real_token_reserves"],
+        "fee_basis_points": int(row["fee_basis_points"]), "fee": row["fee"],
+        "creator": row["creator"],
+        "creator_fee_basis_points": int(row["creator_fee_basis_points"]),
+        "creator_fee": row["creator_fee"], "block0_fee": row["block0_fee"],
+        "quote_mint": row["quote_mint"], "ix_name": row["ix_name"],
+        "event_timestamp": int(row["event_timestamp"]), "provider_count": 2,
+    } for row in rows]
+    next_cursor = None
+    if len(events) == limit:
+        last = events[-1]
+        next_cursor = {
+            "after_slot": last["slot"],
+            "after_transaction_index": last["transaction_index"],
+            "after_event_index": last["event_index"],
+        }
+    return web.json_response({
+        "schema_version": 1, "status": "ok", "provider_ids": provider_ids,
+        "ordering": ["slot", "transaction_index", "event_index"],
+        "events": events, "next_cursor": next_cursor,
+        "execution_authorized": False,
+    })
+
+
 async def internal_candidate_queue(request: web.Request) -> web.Response:
     raw = await request.read()
     await authenticate_internal_paper(request, raw)
@@ -4792,6 +4926,7 @@ def create_app(
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/trade-scores", internal_paper_trade_scores)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/strategy-health", internal_strategy_health)
     app.router.add_get("/internal/v1/candidates/queue", internal_candidate_queue)
+    app.router.add_get("/internal/v1/runtime/trade-events", internal_confirmed_trade_events)
     app.router.add_get("/internal/v1/paper/local-executions/reconciled", internal_local_execution_evidence)
     app.router.add_post("/internal/v1/paper/position-directive", internal_paper_position_directive)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/controller-state", internal_paper_controller_state)
