@@ -49,6 +49,8 @@ class YellowstoneStreamWindowTests(unittest.TestCase):
         self.assertEqual(reset["transactions_received"], 0)
         self.assertEqual(reset["latency_sample_count"], 0)
         self.assertEqual(reset["queue_wait_latency"]["p50_ms"], 0.0)
+        self.assertEqual(reset["queue_wait_latency"]["p99_ms"], 0.0)
+        self.assertEqual(reset["slot_offset"]["p99_slots"], 0.0)
 
     def test_reports_slot_offset_and_grpc_event_rate(self):
         metrics = YellowstoneStreamWindow(interval_seconds=10, started_at=100.0)
