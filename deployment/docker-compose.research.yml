@@ -1,4 +1,10 @@
 # Parallel isolated PAPER research runtime and persistent localnet intent worker.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
 services:
   paper-runtime-research:
     profiles: [research]
@@ -6,6 +12,7 @@ services:
       context: ..
       dockerfile: engine/Dockerfile.paper-runtime
     restart: unless-stopped
+    logging: *default-logging
     environment:
       PUMPPILOT_INTERNAL_API_URL: http://api:8080
       PUMPPILOT_INTERNAL_PAPER_SECRET: ${PUMPPILOT_INTERNAL_PAPER_SECRET:?Set PUMPPILOT_INTERNAL_PAPER_SECRET}
