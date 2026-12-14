@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+import time
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlencode
@@ -38,6 +39,19 @@ JUPITER_PAIR_LOCK = asyncio.Lock()
 
 def _request_interval() -> float:
     return API_KEY_INTERVAL_SECONDS if os.getenv("JUPITER_API_KEY", "").strip() else KEYLESS_INTERVAL_SECONDS
+
+
+def next_quote_poll_delay(batch_count: int, batch_limit: int, poll_seconds: int,
+                          *, rate_limited: bool = False,
+                          cycle_failed: bool = False) -> int:
+    """Drain a saturated backlog sooner without shortening provider request pacing.
+
+    Any failed cycle (including 429) keeps the configured cooldown; only a
+    fully successful full batch schedules the next cycle after 15 seconds.
+    """
+    if rate_limited or cycle_failed or batch_count < batch_limit:
+        return poll_seconds
+    return min(poll_seconds, 15)
 
 
 class JupiterQuoteError(ValueError):
@@ -385,6 +399,10 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
     connector = aiohttp.TCPConnector(limit=4, ttl_dns_cache=300)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         while True:
+            cycle_started = time.monotonic()
+            cycle_rate_limited = False
+            cycle_failed = False
+            rows = []
             try:
                 async with pool.acquire() as conn:
                     rows = await conn.fetch(
@@ -399,21 +417,50 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
                         BATCH_LIMIT, list(QUOTEABLE_LAUNCH_PROGRAM_IDS),
                     )
                 for row in rows:
+                    mint = row["mint"]
+                    token_started = time.monotonic()
                     try:
-                        authority = await observe_mint_with_quorum(pool, session, providers, row["mint"])
-                        observation = await fetch_round_trip_quote(session, row["mint"], quote_lamports)
+                        stage_started = time.monotonic()
+                        authority = await observe_mint_with_quorum(pool, session, providers, mint)
+                        authority_ms = (time.monotonic() - stage_started) * 1000
+                        stage_started = time.monotonic()
+                        observation = await fetch_round_trip_quote(session, mint, quote_lamports)
+                        quote_ms = (time.monotonic() - stage_started) * 1000
                         apply_mint_authority_assessment(observation, authority)
-                        await persist_round_trip_quote(pool, observation)
+                        stage_started = time.monotonic()
+                        quote_id = await persist_round_trip_quote(pool, observation)
+                        persist_ms = (time.monotonic() - stage_started) * 1000
+                        LOG.info(
+                            "jupiter_route_quote_completed mint=%s quote_id=%s authority_ms=%.1f "
+                            "buy_sell_quote_ms=%.1f persist_ms=%.1f total_ms=%.1f",
+                            mint[:10], quote_id, authority_ms, quote_ms, persist_ms,
+                            (time.monotonic() - token_started) * 1000,
+                        )
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
+                        cycle_failed = True
+                        reason = str(exc).lower()
+                        if "429" in reason or "rate_limit" in reason or "rate limited" in reason:
+                            cycle_rate_limited = True
                         LOG.debug("jupiter_route_quote_unavailable mint=%s error=%s",
-                                  row["mint"][:10], type(exc).__name__)
+                                  mint[:10], type(exc).__name__)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                cycle_failed = True
                 LOG.warning("jupiter_route_quote_cycle_failed error=%s", type(exc).__name__)
-            await asyncio.sleep(POLL_SECONDS)
+            cycle_ms = (time.monotonic() - cycle_started) * 1000
+            next_delay = next_quote_poll_delay(
+                len(rows), BATCH_LIMIT, POLL_SECONDS, rate_limited=cycle_rate_limited,
+                cycle_failed=cycle_failed,
+            )
+            LOG.info(
+                "jupiter_route_quote_cycle batch=%s batch_limit=%s rate_limited=%s "
+                "duration_ms=%.1f next_poll_seconds=%s",
+                len(rows), BATCH_LIMIT, cycle_rate_limited, cycle_ms, next_delay,
+            )
+            await asyncio.sleep(next_delay)
 
 
 async def start_quote_task(pool: asyncpg.Pool, providers) -> asyncio.Task:
