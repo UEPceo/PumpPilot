@@ -945,9 +945,19 @@ No se rebajaron los umbrales de entrada, no se cambió la política LIVE y no se
 
 ## 14 dic 2026 — P0 productor de cobertura dual-RPC de slots
 
-- **PR #523 abierta en draft**: [P0: Produce fail-closed dual-RPC launch slot coverage](https://github.com/UEPceo/PumpPilot/pull/523).
+- **PR #523 fusionada** en `main`: `67e99d5844fc91b0a0f761b120acf90d7abfdc2e` (squash). CI run `49287071335` completado en verde: Rust, Collector, PostgreSQL, Compose, Virtual Lab, Devnet y Android.
 - Añade un worker acotado que consulta bloques confirmed de ambos proveedores para slots de lanzamiento y los dos slots siguientes.
 - La cobertura solo puede ser completa si coinciden blockhash, parentSlot y el conjunto íntegro de firmas; además, cada par firma/programa observado debe tener notificación raw terminal de ambos proveedores.
 - Errores de transporte no borran evidencia previamente verificada. Discrepancias, metadata incompleta o lookups versionados sin loadedAddresses mantienen cobertura incompleta.
-- El worker no crea fills ni quotes y no modifica gates, permisos PAPER ni LIVE. El CI de la PR está en curso; no desplegado.
-- **Pendiente de revisión:** probar integración PostgreSQL y el ciclo de vida del worker, confirmar límites RPC con los proveedores y revisar que el contrato de cobertura alimenta first-block/wash sin convertir ausencias en ceros.
+- El worker no crea fills ni quotes y no modifica gates, permisos PAPER ni LIVE. **Fusionado en el repositorio, aún no desplegado ni verificado en VPS.**
+- La cobertura completa habilita únicamente el cálculo de evidencia first-block/wash que ya consume `strategy_evidence`; no convierte UNKNOWN en PASS cuando faltan eventos, feeds o metadatos.
+- Siguiente: desplegar solo tras completar la secuencia de mantenimiento VPS; medir slots completos/incompletos, latencia, consumo RPC y cobertura real antes de considerar cualquier cambio de gates.
+
+
+## 14 dic 2026 — Retención de raw notifications: timeout operativo
+
+- El intento manual `python -m collector.raw_retention` desde el contenedor `collector` terminó con `asyncpg.TimeoutError` en `expire_stale_pending_notifications`, durante el `UPDATE ... RETURNING` de la primera fase. No se confirmó expiración ni borrado; tratar el resultado como **sin cambios confirmados**.
+- La tabla sigue dominando el uso de disco. El último inventario aportado muestra 7.421.139 `failed_transaction` (~7.046 MB), 6.268.952 `pending` (~10.029 MB) y 5.386.095 `no_matching_instruction` (~3.855 MB). El índice parcial de pending existe; el índice de retry fairness tiene solo 8 scans, pero no se elimina ningún índice basándose solo en `idx_scan`.
+- La CLI one-shot usa `command_timeout=20s` y el lote de expiración predeterminado es 5.000. El timeout puede deberse al plan/volumen/contención; falta medir `EXPLAIN` y locks antes de cambiar índices o lanzar otra escritura.
+- Próximo paso: inspección de plan sin ejecutar escrituras, actividad/locks y conteo de pending antiguos; después ajustar el trabajo a lotes pequeños, `SKIP LOCKED`/índice de orden temporal si el plan lo justifica. No ejecutar `VACUUM FULL`, no borrar índices y no podar volúmenes Docker mientras no haya espacio temporal y ventana de mantenimiento verificados.
+- Los cambios de retención no deben tocar eventos TradeEvent, quotes, ledger PAPER ni outcomes reconciliados. Mantener el collector en funcionamiento salvo ventana de mantenimiento explícitamente coordinada.
