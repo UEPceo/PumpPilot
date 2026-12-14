@@ -6,16 +6,16 @@ pub struct DriftConfig { pub delta:f64, pub threshold:f64, pub minimum_samples:u
 pub struct DriftSnapshot { pub samples:u64, pub reference_mean:f64, pub cumulative:f64, pub minimum_cumulative:f64, pub alarm:bool }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriftError { InvalidConfig, Unreconciled, InvalidReturn, Duplicate, TimeRegression }
-pub struct BucketDriftMonitor { config:DriftConfig, samples:u64, mean:f64, cumulative:f64, minimum_cumulative:f64, alarm:bool, last_position_id:Option<String> }
+pub struct BucketDriftMonitor { config:DriftConfig, samples:u64, mean:f64, cumulative:f64, minimum_cumulative:f64, alarm:bool, seen_positions:std::collections::HashSet<String> }
 impl BucketDriftMonitor {
  pub fn new(config:DriftConfig)->Result<Self,DriftError>{
   if !config.delta.is_finite()||!config.threshold.is_finite()||config.delta<0.0||config.threshold<=0.0||config.minimum_samples<2{return Err(DriftError::InvalidConfig);}
-  Ok(Self{config,samples:0,mean:0.0,cumulative:0.0,minimum_cumulative:0.0,alarm:false,last_position_id:None})
+  Ok(Self{config,samples:0,mean:0.0,cumulative:0.0,minimum_cumulative:0.0,alarm:false,seen_positions:std::collections::HashSet::new()})
  }
  pub fn observe(&mut self,position_id:&str,net_return:f64,reconciled:bool)->Result<DriftSnapshot,DriftError>{
   if !reconciled{return Err(DriftError::Unreconciled);}
   if position_id.trim().is_empty()||!net_return.is_finite()||!(-1.0..=10.0).contains(&net_return){return Err(DriftError::InvalidReturn);}
-  if self.last_position_id.as_deref()==Some(position_id){return Err(DriftError::Duplicate);}
+  if self.seen_positions.contains(position_id){return Err(DriftError::Duplicate);}
   self.samples+=1;
   if self.samples==1{self.mean=net_return;}else{
    let prior=self.mean;
@@ -24,7 +24,7 @@ impl BucketDriftMonitor {
    self.mean+= (net_return-self.mean)/(self.samples as f64);
    if self.samples>=self.config.minimum_samples && self.minimum_cumulative-self.cumulative>self.config.threshold {self.alarm=true;}
   }
-  self.last_position_id=Some(position_id.to_string());
+  self.seen_positions.insert(position_id.to_string());
   Ok(self.snapshot())
  }
  pub fn snapshot(&self)->DriftSnapshot{DriftSnapshot{samples:self.samples,reference_mean:self.mean,cumulative:self.cumulative,minimum_cumulative:self.minimum_cumulative,alarm:self.alarm}}
