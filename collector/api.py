@@ -4495,7 +4495,9 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
         if not isinstance(payload, dict):
             raise ValueError
         runtime_id = payload.get("runtime_id", "")
-        after_mint = payload.get("after_mint") or ""
+        after_mint = payload.get("after_mint", "")
+        if after_mint is None:
+            after_mint = ""
         limit = payload.get("limit", 500)
         if (not isinstance(runtime_id, str) or not runtime_id or len(runtime_id) > 96
                 or not isinstance(after_mint, str) or len(after_mint) > 44
@@ -4507,7 +4509,7 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
                 or isinstance(limit, bool) or not isinstance(limit, int)
                 or not 1 <= limit <= 500):
             raise ValueError
-    except (TypeError, ValueError, json.JSONDecodeError):
+    except (TypeError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
         raise web.HTTPBadRequest(text="invalid_trade_event_mirror_state_cursor")
     pool = request.app[POOL_KEY]
     async with pool.acquire() as conn:
