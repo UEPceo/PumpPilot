@@ -4198,7 +4198,23 @@ async def internal_trade_event_journal_ingest(request: web.Request) -> web.Respo
             key = (event.get("slot"), event.get("transaction_index"), event.get("event_index"))
             if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in key):
                 raise ValueError
-            if event.get("provider_count") != 2 or not isinstance(event.get("signature"), str):
+            required_fields = (
+                "mint", "user_wallet", "fee_recipient", "is_buy", "sol_amount",
+                "token_amount", "virtual_sol_reserves", "virtual_token_reserves",
+                "real_sol_reserves", "real_token_reserves", "fee_basis_points",
+                "fee", "creator", "creator_fee_basis_points", "creator_fee",
+                "block0_fee", "quote_mint", "ix_name", "event_timestamp",
+            )
+            if (event.get("provider_count") != 2
+                    or not isinstance(event.get("signature"), str)
+                    or not event["signature"]
+                    or any(field not in event for field in required_fields)
+                    or not isinstance(event.get("is_buy"), bool)
+                    or any(not isinstance(event.get(field), str) or not event[field]
+                           for field in ("mint", "user_wallet", "fee_recipient", "creator"))
+                    or any(isinstance(event.get(field), bool) or not isinstance(event.get(field), int)
+                           or event[field] < 0 for field in
+                           ("fee_basis_points", "creator_fee_basis_points", "event_timestamp"))):
                 raise ValueError
             if previous is not None and key <= previous:
                 raise ValueError
