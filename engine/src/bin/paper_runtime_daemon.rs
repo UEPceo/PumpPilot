@@ -2742,7 +2742,7 @@ fn trade_event_array_objects(array: &str) -> Result<Vec<&str>, String> {
     let mut objects = Vec::new();
     while index < bytes.len() {
         match bytes[index] {
-            b' ' | b'\\n' | b'\\r' | b'\\t' | b',' => index += 1,
+            b' ' | b'\n' | b'\r' | b'\t' | b',' => index += 1,
             b'{' => {
                 let start = index;
                 let mut depth = 0usize;
@@ -2752,7 +2752,7 @@ fn trade_event_array_objects(array: &str) -> Result<Vec<&str>, String> {
                     let byte = bytes[index];
                     if in_string {
                         if escaped { escaped = false; }
-                        else if byte == b'\\\\' { escaped = true; }
+                        else if byte == b'\\' { escaped = true; }
                         else if byte == b'"' { in_string = false; }
                     } else {
                         match byte {
