@@ -3448,6 +3448,47 @@ mod candidate_queue_json_tests {
     use std::thread;
     use std::time::Duration;
 
+    #[test]
+    fn confirmed_trade_event_json_decoder_is_strict_and_typed() {
+        let key = "11111111111111111111111111111111";
+        let event = format!(
+            r#"{{"signature":"{}","event_index":0,"slot":1234,"transaction_index":7,
+            "mint":"{}","user_wallet":"{}","fee_recipient":"{}","is_buy":true,
+            "sol_amount":"100","token_amount":"200","virtual_sol_reserves":"1000",
+            "virtual_token_reserves":"2000","real_sol_reserves":"900","real_token_reserves":"1900",
+            "fee_basis_points":95,"fee":"1","creator":"{}","creator_fee_basis_points":30,
+            "creator_fee":"1","block0_fee":"0","quote_mint":null,"ix_name":"buy",
+            "event_timestamp":1765000000,"provider_count":2,
+            "slot_coverage_complete":null}}"#,
+            "5".repeat(64), key, key, key, key,
+        );
+        let decoded = super::decode_confirmed_trade_event(&event).unwrap();
+        assert_eq!(decoded.slot, 1234);
+        assert_eq!(decoded.transaction_index, Some(7));
+        assert_eq!(decoded.provider_agreement_count, 2);
+        assert!(decoded.confirmed);
+        assert_eq!(decoded.event.sol_amount, 100);
+        assert_eq!(decoded.event.fee_recipient, [0u8; 32]);
+        assert!(super::decode_confirmed_trade_event(&event.replace(
+            r#""slot_coverage_complete":null"#,
+            r#""slot_coverage_complete":false"#,
+        )).is_err());
+    }
+
+    #[test]
+    fn base58_decoder_preserves_zero_pubkey_and_rejects_invalid_alphabet() {
+        let key = "11111111111111111111111111111111";
+        assert_eq!(super::decode_base58_pubkey(key).unwrap(), [0u8; 32]);
+        assert!(super::decode_base58_pubkey("0invalid").is_err());
+    }
+
+    #[test]
+    fn trade_event_array_parser_handles_nested_json_and_empty_pages() {
+        let array = r#"[{"a":{"b":[1,2]}},{"c":"quoted } value"}]"#;
+        assert_eq!(super::trade_event_array_objects(array).unwrap().len(), 2);
+        assert!(super::trade_event_array_objects("[]").unwrap().is_empty());
+    }
+
     fn sell_quote_test_position() -> PaperPosition {
         PaperPosition {
             position_id: "paper-position-1".to_string(),
