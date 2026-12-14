@@ -940,4 +940,14 @@ No se rebajaron los umbrales de entrada, no se cambió la política LIVE y no se
 - La evaluación Rust expone estados de evidencia PASS / FAIL / UNKNOWN para diagnosticar gates; los datos históricos de snapshots se etiquetan como contrafactuales no ejecutables y no autorizados por Rust.
 - Evidencia ausente (first-block, sniper/wash, holders, cotización por tamaño, profundidad, costes all-in y net edge) permanece UNKNOWN. No se han reducido umbrales, no se ha creado un productor de evidencia y no se autoriza ninguna entrada por este cambio.
 - PAPER permanece fail-closed; LIVE desarmado. Sin despliegue VPS.
-- PR #521 (backfill idempotente del índice Yellowstone en TradeEvents históricos) mantiene CI en curso; no fusionar hasta completar todos los jobs.
+- **PR #521 fusionada** en `main`: `8e6e3589f13686ac4b15580f851eaf0aebfb28df`. CI run `49282358738` completado en verde, incluido Android. El backfill idempotente rellena `transaction_index` solo cuando el valor previo es NULL y llega un índice Yellowstone válido; nunca sobrescribe una posición existente.
+
+
+## 14 dic 2026 — P0 productor de cobertura dual-RPC de slots
+
+- **PR #523 abierta en draft**: [P0: Produce fail-closed dual-RPC launch slot coverage](https://github.com/UEPceo/PumpPilot/pull/523).
+- Añade un worker acotado que consulta bloques confirmed de ambos proveedores para slots de lanzamiento y los dos slots siguientes.
+- La cobertura solo puede ser completa si coinciden blockhash, parentSlot y el conjunto íntegro de firmas; además, cada par firma/programa observado debe tener notificación raw terminal de ambos proveedores.
+- Errores de transporte no borran evidencia previamente verificada. Discrepancias, metadata incompleta o lookups versionados sin loadedAddresses mantienen cobertura incompleta.
+- El worker no crea fills ni quotes y no modifica gates, permisos PAPER ni LIVE. El CI de la PR está en curso; no desplegado.
+- **Pendiente de revisión:** probar integración PostgreSQL y el ciclo de vida del worker, confirmar límites RPC con los proveedores y revisar que el contrato de cobertura alimenta first-block/wash sin convertir ausencias en ceros.
