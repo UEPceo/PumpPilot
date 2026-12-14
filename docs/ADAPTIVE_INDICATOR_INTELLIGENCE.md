@@ -84,6 +84,17 @@ This is sampled counterfactual price-path evidence only. It excludes execution f
 
 The collector now runs a dedicated GeckoTerminal OHLCV poller alongside the existing DEX Screener observer. It resolves a token to the latest observed base-token pool, prioritizes mints with open paper positions, then recent paper entries and other evaluated decisions. It stores one-minute USD candles with provider identity, raw source row, fetch timestamp and unique (pool,timeframe,open-time) key. The public GeckoTerminal API is documented as beta, cached for approximately one minute and limited to roughly 10 requests/minute; the worker enforces a global minimum 6-second spacing (at most 10 requests/minute in steady state). Gate-critical pairs (open positions, recent paper entries, candidates awaiting evidence) are polled no more than once per 60 seconds by default; lower-priority pairs (other decisions, decoded events) refresh at most once per 10 minutes so they cannot starve the gate-critical set. A 429 response skips one extra shared-budget slot.
 
+The GeckoTerminal parser also emits bounded ingestion-quality counters for
+each poll: raw/accepted/rejected rows, malformed shapes, invalid or
+minute-misaligned timestamps, future timestamps, invalid OHLCV values,
+duplicate timestamps and conflicting duplicates. A poll with rejected rows is
+persisted as `partial` (with a compact error summary) rather than `ok`; exact
+duplicate rows are deduplicated, while conflicting rows for the same minute
+are discarded rather than choosing an arbitrary price path. Future and
+non-minute-aligned timestamps are rejected. These diagnostics do not relax
+the API's independent closed-candle, 35-candle, freshness, contiguity and
+single-provider completeness checks.
+
 The private HMAC-protected route `GET /internal/v1/market/{mint}/ohlcv` returns up to 300 closed candles in chronological order. It marks the set fresh only when at least 35 closed candles exist, the latest close is no more than 120 seconds old, and all one-minute intervals are contiguous. Missing intervals, stale data and insufficient history are explicit non-fresh states; the Rust indicator analyzer must not consume them. OHLCV data remains chart history, not an executable quote, depth estimate or sellability guarantee.
 
 Configuration:

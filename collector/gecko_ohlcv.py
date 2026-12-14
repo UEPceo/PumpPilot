@@ -8,7 +8,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from decimal import Decimal, InvalidOperation
@@ -71,8 +73,40 @@ def _positive_decimal(value: Any) -> Decimal | None:
     return number if number.is_finite() and Decimal("0") < number < Decimal("1e20") else None
 
 
-def parse_ohlcv_rows(body: Any, *, pair_address: str, token_mint: str,
-                     fetched_at: datetime) -> list[tuple]:
+@dataclass(frozen=True)
+class OhlcvParseQuality:
+    raw_rows: int
+    accepted_rows: int
+    malformed_shape: int
+    invalid_timestamp: int
+    future_timestamp: int
+    invalid_ohlcv: int
+    duplicate_timestamp: int
+    conflicting_duplicate_timestamp: int
+
+    @property
+    def rejected_rows(self) -> int:
+        return (
+            self.malformed_shape + self.invalid_timestamp + self.future_timestamp
+            + self.invalid_ohlcv + self.conflicting_duplicate_timestamp
+        )
+
+    @property
+    def status(self) -> str:
+        if self.rejected_rows:
+            return "partial"
+        return "empty" if self.raw_rows == 0 or self.accepted_rows == 0 else "ok"
+
+
+def parse_ohlcv_rows_with_quality(
+    body: Any, *, pair_address: str, token_mint: str, fetched_at: datetime,
+) -> tuple[list[tuple], OhlcvParseQuality]:
+    """Parse provider candles and return bounded quality counters.
+
+    Timestamps must be finite, integer, minute-aligned and not in the future.
+    Conflicting duplicate timestamps are discarded entirely. No missing candle
+    is synthesized; continuity is assessed later by the API completeness gate.
+    """
     if not isinstance(body, dict):
         raise ValueError("gecko_response_not_object")
     data = body.get("data")
@@ -80,44 +114,92 @@ def parse_ohlcv_rows(body: Any, *, pair_address: str, token_mint: str,
     raw_rows = attributes.get("ohlcv_list") if isinstance(attributes, dict) else None
     if not isinstance(raw_rows, list):
         raise ValueError("gecko_ohlcv_list_missing")
-    rows = []
-    seen = set()
+
+    malformed_shape = invalid_timestamp = future_timestamp = 0
+    invalid_ohlcv = duplicate_timestamp = conflicting_duplicate_timestamp = 0
+    rows_by_open: dict[datetime, tuple] = {}
+    raw_by_open: dict[datetime, str] = {}
+    conflicted: set[datetime] = set()
+
     for raw in raw_rows:
         if not isinstance(raw, list) or len(raw) != 6:
+            malformed_shape += 1
             continue
         timestamp, open_value, high_value, low_value, close_value, volume_value = raw
         if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
+            invalid_timestamp += 1
             continue
-        if not float(timestamp).is_integer() or timestamp <= 0:
+        try:
+            numeric_timestamp = float(timestamp)
+        except (OverflowError, TypeError, ValueError):
+            invalid_timestamp += 1
+            continue
+        if (not math.isfinite(numeric_timestamp) or not numeric_timestamp.is_integer()
+                or timestamp <= 0 or int(timestamp) % TIMEFRAME_SECONDS != 0):
+            invalid_timestamp += 1
             continue
         try:
             opened = datetime.fromtimestamp(int(timestamp), tz=timezone.utc)
         except (OverflowError, OSError, ValueError):
+            invalid_timestamp += 1
             continue
+        if opened > fetched_at:
+            future_timestamp += 1
+            continue
+
         values = [_positive_decimal(x) for x in
                   (open_value, high_value, low_value, close_value)]
         try:
             volume = Decimal(str(volume_value))
         except (InvalidOperation, TypeError, ValueError):
+            invalid_ohlcv += 1
             continue
         if (any(x is None for x in values) or not volume.is_finite()
                 or volume < 0 or volume >= Decimal("1e20")):
+            invalid_ohlcv += 1
             continue
         open_usd, high_usd, low_usd, close_usd = values
-        if high_usd < max(open_usd, close_usd, low_usd) or low_usd > min(open_usd, close_usd, high_usd):
+        if (high_usd < max(open_usd, close_usd, low_usd)
+                or low_usd > min(open_usd, close_usd, high_usd)):
+            invalid_ohlcv += 1
             continue
-        if opened in seen:
+
+        raw_json = json.dumps(raw, separators=(",", ":"), allow_nan=False)
+        if opened in conflicted:
             continue
-        seen.add(opened)
-        rows.append((
+        if opened in rows_by_open:
+            duplicate_timestamp += 1
+            if raw_by_open[opened] != raw_json:
+                conflicting_duplicate_timestamp += 1
+                rows_by_open.pop(opened, None)
+                raw_by_open.pop(opened, None)
+                conflicted.add(opened)
+            continue
+        rows_by_open[opened] = (
             pair_address, token_mint, TIMEFRAME_SECONDS, opened,
             open_usd, high_usd, low_usd, close_usd, volume,
-            "geckoterminal", fetched_at,
-            json.dumps(raw, separators=(",", ":"), allow_nan=False),
-        ))
-    rows.sort(key=lambda row: row[3])
-    return rows
+            "geckoterminal", fetched_at, raw_json,
+        )
+        raw_by_open[opened] = raw_json
 
+    rows = [rows_by_open[key] for key in sorted(rows_by_open)]
+    quality = OhlcvParseQuality(
+        raw_rows=len(raw_rows), accepted_rows=len(rows),
+        malformed_shape=malformed_shape, invalid_timestamp=invalid_timestamp,
+        future_timestamp=future_timestamp, invalid_ohlcv=invalid_ohlcv,
+        duplicate_timestamp=duplicate_timestamp,
+        conflicting_duplicate_timestamp=conflicting_duplicate_timestamp,
+    )
+    return rows, quality
+
+
+def parse_ohlcv_rows(body: Any, *, pair_address: str, token_mint: str,
+                     fetched_at: datetime) -> list[tuple]:
+    """Compatibility wrapper; callers needing telemetry use the quality variant."""
+    rows, _ = parse_ohlcv_rows_with_quality(
+        body, pair_address=pair_address, token_mint=token_mint, fetched_at=fetched_at,
+    )
+    return rows
 
 async def fetch_ohlcv(session: aiohttp.ClientSession, pair_address: str) -> Any:
     url = f"{BASE_URL}/networks/{NETWORK}/pools/{pair_address}/ohlcv/{TIMEFRAME}"
@@ -284,7 +366,8 @@ async def claim_next_pair(pool: asyncpg.Pool) -> tuple[str, str] | None:
 
 
 async def persist_ohlcv(pool: asyncpg.Pool, mint: str, pair: str,
-                        candles: list[tuple], fetched_at: datetime) -> int:
+                        candles: list[tuple], fetched_at: datetime,
+                        quality: OhlcvParseQuality | None = None) -> int:
     async with pool.acquire() as conn:
         async with conn.transaction():
             if candles:
@@ -323,12 +406,17 @@ async def persist_ohlcv(pool: asyncpg.Pool, mint: str, pair: str,
             await conn.execute(
                 """INSERT INTO collector_ohlcv_poll_state
                    (pair_address,token_mint,last_polled_at,last_status,last_error,candle_count,updated_at)
-                   VALUES($1,$2,$3,$4,NULL,$5,now())
+                   VALUES($1,$2,$3,$4,$5,$6,now())
                    ON CONFLICT(pair_address) DO UPDATE SET
                      token_mint=EXCLUDED.token_mint,last_polled_at=EXCLUDED.last_polled_at,
-                     last_status=EXCLUDED.last_status,last_error=NULL,
+                     last_status=EXCLUDED.last_status,last_error=EXCLUDED.last_error,
                      candle_count=EXCLUDED.candle_count,updated_at=now()""",
-                pair, mint, fetched_at, "ok" if candles else "empty", len(candles),
+                pair, mint, fetched_at,
+                quality.status if quality is not None else ("ok" if candles else "empty"),
+                (f"invalid_rows={quality.rejected_rows}/{quality.raw_rows};"
+                 f"conflicting_duplicates={quality.conflicting_duplicate_timestamp}"
+                 if quality is not None and quality.rejected_rows else None),
+                len(candles),
             )
     return len(candles)
 
@@ -427,12 +515,17 @@ async def run_ohlcv_loop(pool: asyncpg.Pool, session: aiohttp.ClientSession) -> 
         fetched_at = datetime.now(timezone.utc)
         try:
             body = await fetch_ohlcv(session, pair)
-            candles = parse_ohlcv_rows(
+            candles, quality = parse_ohlcv_rows_with_quality(
                 body, pair_address=pair, token_mint=mint, fetched_at=fetched_at,
             )
-            count = await persist_ohlcv(pool, mint, pair, candles, fetched_at)
-            LOG.info("ohlcv pair=%s mint=%s candles=%d provider=geckoterminal",
-                     pair, mint, count)
+            count = await persist_ohlcv(pool, mint, pair, candles, fetched_at, quality)
+            LOG.info(
+                "ohlcv pair=%s mint=%s status=%s raw=%d accepted=%d rejected=%d "
+                "duplicates=%d conflicting_duplicates=%d provider=geckoterminal",
+                pair, mint, quality.status, quality.raw_rows, quality.accepted_rows,
+                quality.rejected_rows, quality.duplicate_timestamp,
+                quality.conflicting_duplicate_timestamp,
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
