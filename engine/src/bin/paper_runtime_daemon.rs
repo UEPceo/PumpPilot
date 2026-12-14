@@ -2808,6 +2808,12 @@ fn decode_base58_pubkey(value: &str) -> Result<[u8; 32], String> {
 }
 
 fn decode_confirmed_trade_event(object: &str) -> Result<CurveEvent, String> {
+    // When the collector has an authoritative coverage row for this slot,
+    // incomplete/disagreeing block evidence blocks ingestion and leaves the
+    // source cursor unchanged so the slot-coverage worker can retry/resync.
+    if json_field(object, "slot_coverage_complete") == Some("false") {
+        return Err("trade_event_slot_coverage_incomplete".into());
+    }
     if trade_event_u64(object, "provider_count")? != 2 {
         return Err("trade_event_provider_quorum_missing".into());
     }
