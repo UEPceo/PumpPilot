@@ -29,10 +29,11 @@ El collector añade muestras acotadas (máximo 2.048 por ventana) de:
 - Yellowstone receive → raw persist + enqueue.
 - Duración acumulada de persistencia raw.
 - Despacho a la cola de decode.
+- Espera dentro de la cola antes de que un decode worker recoja el evento.
+- Hydration/corroboración RPC A/B.
+- Duración total de decode + persistencia de eventos.
 
 Se publican p50/p95/max por ventana, junto con profundidad/capacidad de cola. No se conservan firmas ni payloads en las métricas. El siguiente incremento debe instrumentar:
-- cola → inicio/fin de hydration A/B;
-- hydration → decode y persistencia de eventos;
 - commit de evento → API evidence envelope;
 - Rust candidate fetch → inicio/fin de evaluación y decisión;
 - antigüedad del slot, edad del quote y slots de diferencia.
