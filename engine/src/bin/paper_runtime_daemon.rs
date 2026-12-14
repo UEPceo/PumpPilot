@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use pumppilot_engine::strategy_runtime::{AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
 use pumppilot_engine::edge_optimizer::SetupKey;
-use pumppilot_engine::strategy::EntryAction;
+use pumppilot_engine::strategy::{CurveMirrorObservation, EntryAction};
 use std::env;
 use std::process::ExitCode;
 use std::thread;
@@ -1310,6 +1310,7 @@ where
 fn process_candidate_preselection(
     client: &PaperLedgerClient, account_id: &str,
     runtime: &mut AdaptiveNetEdgeRuntime, calibration_mode_allowed: bool,
+    curve_mirror: &CurveMirror, trade_event_cursor: Option<(u64, u64, u32)>,
 ) -> Result<(usize, Option<String>), String> {
     let candidate_batch_size: usize = env::var("PAPER_CANDIDATE_BATCH_SIZE")
         .unwrap_or_else(|_| "20".into()).parse()
@@ -1355,6 +1356,11 @@ fn process_candidate_preselection(
         let mint_hint = json_field(object, "mint").unwrap_or("unknown");
         let candidate_result = (|| -> Result<(), String> {
         let mint = json_field(object, "mint").ok_or("candidate_missing_mint")?;
+        let curve_mirror_observation = build_curve_mirror_observation(
+            mint, curve_mirror, trade_event_cursor, now_ms(),
+        );
+        let curve_mirror_observation_json =
+            curve_mirror_observation_json(curve_mirror_observation.as_ref());
         let state = json_field(object, "state").ok_or("candidate_missing_state")?;
         let score = json_field(object, "preselection_score").ok_or("candidate_missing_score")?
             .parse::<u8>().map_err(|_| "candidate_invalid_score")?;
@@ -1429,6 +1435,9 @@ fn process_candidate_preselection(
                 .map_err(|error| format!("strategy_input_evidence_decode:{error:?}"))?;
             let (adapter_status, decision_json, pumpswap_assessment_json) = match adapt_collector_strategy_input(decoded, mint, now_ms()) {
                 Ok(mut build) => {
+                    // Attach confirmed CurveMirror state as provenance only. It is
+                    // deliberately excluded from every strategy gate and quote model.
+                    build.input.curve_mirror_observation = curve_mirror_observation.clone();
                     // Use the same restored, outcome-trained learner as the position supervisor.
                     // Regime is inferred from validated candles; setup IDs are stable pattern buckets.
                     let indicators = analyze_indicators(&build.input.candles);
@@ -1705,9 +1714,9 @@ fn process_candidate_preselection(
             (false, "{\"status\":\"not_applicable\",\"mark_to_market_used\":false}".to_string())
         };
         let readiness_evidence = format!(
-            "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"pumpfun_pumpswap_quote\":{},\"paper_risk_budget\":{}}}",
+            "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"pumpfun_pumpswap_quote\":{},\"paper_risk_budget\":{},\"curve_mirror_observation\":{}}}",
             candidate_readiness_evidence, adapter_status, pumpfun_pumpswap_quote,
-            paper_risk_budget_json
+            paper_risk_budget_json, curve_mirror_observation_json
         );
         let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote, decision_json, quote_assessment_json, paper_risk_budget_json);
         let observation_id = candidate_observation_id_from_fingerprint(&fingerprint);
@@ -1715,11 +1724,12 @@ fn process_candidate_preselection(
         // quote-only simulated entry was durably recorded. No live authorization is emitted.
         let audit_source_envelope = audit_safe_collector_envelope(&source_envelope);
         let evidence_json = format!(
-            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
+            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\":{},\"curve_mirror_observation\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
             state, score, flow, buyers, sellers, candles,
             age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             readiness_evidence, adapter_status, audit_source_envelope, missing_evidence, pumpfun_curve_quote,
-            pumpfun_pumpswap_quote, quote_assessment_json, pumpswap_assessment_json, paper_entry_submitted
+            pumpfun_pumpswap_quote, quote_assessment_json, pumpswap_assessment_json,
+            curve_mirror_observation_json, paper_entry_submitted
         );
         // The strategy observation is durable before the independent localnet
         // intent is created. Neither row is a fill or a PAPER position.
@@ -2953,6 +2963,53 @@ fn restore_trade_event_mirror_state(
     Ok(cursor)
 }
 
+fn build_curve_mirror_observation(
+    mint: &str, mirror: &CurveMirror, cursor: Option<(u64, u64, u32)>, recorded_at_ms: u64,
+) -> Option<CurveMirrorObservation> {
+    let mint_bytes = decode_base58_pubkey(mint).ok()?;
+    let state = mirror.get(&mint_bytes)?;
+    let current_feed_slot = cursor.map(|value| value.0);
+    let age_slots = current_feed_slot.and_then(|slot| slot.checked_sub(state.slot));
+    Some(CurveMirrorObservation {
+        source: "confirmed_dual_provider_trade_event_journal".into(),
+        mint: mint.to_string(),
+        signature: state.signature.clone(),
+        slot: state.slot,
+        transaction_index: state.transaction_index,
+        event_index: state.event_index,
+        current_feed_slot,
+        age_slots,
+        provider_agreement_count: 2,
+        confirmed: true,
+        virtual_sol_reserves: state.virtual_sol_reserves,
+        virtual_token_reserves: state.virtual_token_reserves,
+        real_sol_reserves: state.real_sol_reserves,
+        real_token_reserves: state.real_token_reserves,
+        fee_basis_points: state.fee_basis_points,
+        creator_fee_basis_points: state.creator_fee_basis_points,
+        observed_events: state.observed_events,
+        recorded_at_ms,
+        execution_ready: false,
+        indicative_only: true,
+    })
+}
+
+fn curve_mirror_observation_json(observation: Option<&CurveMirrorObservation>) -> String {
+    let Some(value) = observation else { return "null".into(); };
+    format!(
+        "{{\"source\":\"{}\",\"mint\":\"{}\",\"signature\":\"{}\",\"slot\":{},\"transaction_index\":{},\"event_index\":{},\"current_feed_slot\":{},\"age_slots\":{},\"provider_agreement_count\":{},\"confirmed\":{},\"virtual_sol_reserves\":{},\"virtual_token_reserves\":{},\"real_sol_reserves\":{},\"real_token_reserves\":{},\"fee_basis_points\":{},\"creator_fee_basis_points\":{},\"observed_events\":{},\"recorded_at_ms\":{},\"execution_ready\":false,\"indicative_only\":true}}",
+        value.source, value.mint, value.signature, value.slot, value.transaction_index,
+        value.event_index,
+        value.current_feed_slot.map(|slot| slot.to_string()).unwrap_or_else(|| "null".into()),
+        value.age_slots.map(|age| age.to_string()).unwrap_or_else(|| "null".into()),
+        value.provider_agreement_count, value.confirmed,
+        value.virtual_sol_reserves, value.virtual_token_reserves,
+        value.real_sol_reserves, value.real_token_reserves,
+        value.fee_basis_points, value.creator_fee_basis_points,
+        value.observed_events, value.recorded_at_ms,
+    )
+}
+
 fn sync_confirmed_trade_events(
     client: &PaperLedgerClient, runtime_id: &str, mirror: &mut CurveMirror,
     mut cursor: Option<(u64, u64, u32)>,
@@ -3159,7 +3216,10 @@ fn run() -> Result<(), String> {
             // Advisory fast path only: durable queue read and candidate observations.
             // No reconciliation, learner refresh, position or exit-quote work.
             let started = Instant::now();
-            match process_candidate_preselection(&client, &account_id, &mut runtime, calibration.calibration_mode_enabled) {
+            match process_candidate_preselection(
+                &client, &account_id, &mut runtime, calibration.calibration_mode_enabled,
+                &curve_mirror, trade_event_cursor,
+            ) {
                 Ok((count, error)) => println!("candidate_wakeup_processed count={} degraded={} entry_authorized=false duration_ms={}", count, error.is_some(), started.elapsed().as_millis()),
                 Err(error) => eprintln!("paper_runtime_candidate_wakeup_degraded={}", safe_heartbeat_error(&error)),
             }
@@ -3263,7 +3323,10 @@ fn run() -> Result<(), String> {
         }
 
         let (candidate_observations, candidate_error) =
-            match process_candidate_preselection(&client, &account_id, &mut runtime, calibration.calibration_mode_enabled) {
+            match process_candidate_preselection(
+                &client, &account_id, &mut runtime, calibration.calibration_mode_enabled,
+                &curve_mirror, trade_event_cursor,
+            ) {
                 Ok((count, error)) => (count, error),
                 Err(error) => {
                     // Candidate ingestion is advisory only. Existing positions continue to be
