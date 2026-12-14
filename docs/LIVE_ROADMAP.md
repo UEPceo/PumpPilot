@@ -961,3 +961,23 @@ No se rebajaron los umbrales de entrada, no se cambió la política LIVE y no se
 - La CLI one-shot usa `command_timeout=20s` y el lote de expiración predeterminado es 5.000. El timeout puede deberse al plan/volumen/contención; falta medir `EXPLAIN` y locks antes de cambiar índices o lanzar otra escritura.
 - Próximo paso: inspección de plan sin ejecutar escrituras, actividad/locks y conteo de pending antiguos; después ajustar el trabajo a lotes pequeños, `SKIP LOCKED`/índice de orden temporal si el plan lo justifica. No ejecutar `VACUUM FULL`, no borrar índices y no podar volúmenes Docker mientras no haya espacio temporal y ventana de mantenimiento verificados.
 - Los cambios de retención no deben tocar eventos TradeEvent, quotes, ledger PAPER ni outcomes reconciliados. Mantener el collector en funcionamiento salvo ventana de mantenimiento explícitamente coordinada.
+## 14 dic 2026 — FTRL y primer límite durable de TradeEvent
+
+- **PR #534 fusionada** en main: 1d74f349fba14122036c1c58fd124a6888449b22. CI run 49320276117 completado en verde en Rust (397 tests), Collector, PostgreSQL, Compose, Virtual Lab, Devnet y Android.
+- #534 añade FTRL-Proximal prequential para probabilidad de victoria, con predict-before-update, features timestamped no posteriores a la entrada, deduplicación, límites y snapshot/restore versionado. Es una señal auxiliar de win-probability, no expected net edge, no cambia gates y no está conectada al daemon. Solo admite outcomes cerrados/reconciliados.
+- **PR #532 cerrada sin merge**: su rama documental quedó desfasada/conflictiva tras #534; esta actualización la sustituye sobre el HEAD actual.
+- **PR #535 abierta, CI pendiente**: añade GET /internal/v1/runtime/trade-events, lectura HMAC autenticada del almacenamiento durable de TradeEvent, restringida al par A/B configurado, heartbeats frescos, índice de transacción Yellowstone no nulo y acuerdo exacto de payload entre proveedores. Paginación keyset por (slot, transaction_index, event_index). El endpoint es observacional; no crea StrategyInput, quotes, fills ni autorización.
+- **Integración todavía incompleta:** falta cliente Rust tipado, cursor durable del daemon, gap detection/resync y aplicación confirmada al CurveMirror. No se debe declarar el flujo Collector→Rust→PAPER conectado hasta cerrar esa fase y demostrar trazabilidad de una misma firma/mint desde raw dual-provider hasta el motor.
+- **No se ha desplegado en VPS**, no hay PAPER E2E aceptado, no se han demostrado fills con coste completo ni edge neto OOS. execution_ready=false se mantiene hasta completar costes, simulación y validación exacta de deltas. LIVE signing/broadcast permanece deshabilitado.
+
+### Próximos pasos técnicos inmediatos
+
+1. Cerrar CI y revisión de #535; corregir cualquier fallo antes de merge.
+2. Añadir Rust client para el feed, parser tipado con validación estricta de pubkeys/cantidades, cursor persistente y replay idempotente.
+3. Detectar gaps de slots/transaction_index; al detectar gap, congelar avance del cursor y solicitar backfill/resync confirmado antes de reanudar el mirror.
+4. Aplicar solo eventos exactos 2/2 confirmed a CurveMirror; conservar su quote como indicativa (execution_ready=false).
+5. Conectar observabilidad de ingestión y provenance por candidato. Solo después integrar el evaluador StrategyInput; el feed por sí solo no autoriza PAPER.
+6. Conectar FTRL únicamente tras persistir features en el instante de entrada y outcomes reconciliados; comparar prequential contra baseline sin leakage.
+7. Validar el circuito en staging con dos proveedores independientes, reinicios/replay/gaps y, posteriormente, cohorte ≥300 trades cerrados/reconciliados + edge neto OOS.
+
+**Estado:** #534 cerrada correctamente; #535 abre el primer límite durable del flujo, no el circuito end-to-end. PAPER fail-closed, VPS sin cambios y LIVE desarmado.
