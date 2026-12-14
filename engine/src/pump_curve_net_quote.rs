@@ -175,7 +175,7 @@ mod tests{
   let mut s=state();s.virtual_token_reserves=1_000_000_000;s.virtual_quote_reserves=10_000_000_000;
   s.real_token_reserves=900_000_000;s.created_at_slot=None;
   let mut f=schedule();f.protocol_fee_bps=50;f.creator_fee_bps=25;f.lp_fee_bps=20;
-  f.transfer_fee_config=Some(TransferFeeConfig{
+  f.fee_epoch=Some(20);f.transfer_fee_config=Some(TransferFeeConfig{
    older:TransferFee{epoch:0,maximum_fee_raw:100_000,basis_points:100},
    newer:TransferFee{epoch:15,maximum_fee_raw:100_000,basis_points:200},
   });
