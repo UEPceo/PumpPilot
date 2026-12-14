@@ -105,7 +105,7 @@ class YellowstoneStreamWindow:
     @staticmethod
     def _latency_summary(samples: list[float]) -> dict[str, float]:
         if not samples:
-            return {"p50_ms": 0.0, "p95_ms": 0.0, "max_ms": 0.0}
+            return {"p50_ms": 0.0, "p95_ms": 0.0, "p99_ms": 0.0, "max_ms": 0.0}
         ordered = sorted(samples)
         p50 = ordered[max(0, math.ceil(len(ordered) * 0.50) - 1)]
         p95 = ordered[max(0, math.ceil(len(ordered) * 0.95) - 1)]
