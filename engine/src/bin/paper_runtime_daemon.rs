@@ -2859,7 +2859,8 @@ fn run() -> Result<(), String> {
                 Err(error) => eprintln!("paper_runtime_wakeup_receive_degraded={}", error.kind()),
             }
         } else { thread::sleep(wait); }
-        if candidate_wakeup && Instant::now() < next_maintenance
+        let maintenance_due = Instant::now() >= next_maintenance;
+        if candidate_wakeup && !maintenance_due
             && last_candidate_wakeup.elapsed() >= Duration::from_secs(1)
         {
             // Advisory fast path only: durable queue read and candidate observations.
@@ -2872,6 +2873,7 @@ fn run() -> Result<(), String> {
             last_candidate_wakeup = Instant::now();
             continue;
         }
+        if !maintenance_due { continue; }
         next_maintenance = Instant::now() + maintenance_interval;
         cycles += 1;
         if last_calibration_refresh.elapsed() >= Duration::from_secs(60) {
