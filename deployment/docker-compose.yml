@@ -155,6 +155,7 @@ services:
       # the real Turnkey wallet pubkey. See the api service for details.
       PUMPPILOT_PAPER_TAKER_PUBKEY: ${PUMPPILOT_PAPER_TAKER_PUBKEY:-}
       COLLECTOR_COMMITMENT: confirmed
+      COLLECTOR_PERSIST_TRADE_EVENTS: ${COLLECTOR_PERSIST_TRADE_EVENTS:-false}
       # Conservative defaults: prioritize fresh events and preserve RPC quota headroom.
       COLLECTOR_MAX_HTTP_CONCURRENCY: ${COLLECTOR_MAX_HTTP_CONCURRENCY:-2}
       COLLECTOR_MAX_PENDING_DECODE: ${COLLECTOR_MAX_PENDING_DECODE:-200}
