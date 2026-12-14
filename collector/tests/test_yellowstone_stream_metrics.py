@@ -28,10 +28,10 @@ class YellowstoneStreamWindowTests(unittest.TestCase):
         self.assertEqual(result["queue_accepted_raw_rows"], 2)
         self.assertEqual(result["queue_depth"], 4)
         self.assertEqual(result["receive_to_queue_latency"], {
-            "p50_ms": 12.0, "p95_ms": 28.0, "max_ms": 28.0,
+            "p50_ms": 12.0, "p95_ms": 28.0, "p99_ms": 28.0, "max_ms": 28.0,
         })
         self.assertEqual(result["raw_persist_latency"], {
-            "p50_ms": 9.0, "p95_ms": 20.0, "max_ms": 20.0,
+            "p50_ms": 9.0, "p95_ms": 20.0, "p99_ms": 20.0, "max_ms": 20.0,
         })
         self.assertEqual(result["queue_dispatch_latency"]["max_ms"], 0.2)
         self.assertEqual(result["latency_sample_count"], 2)
@@ -80,7 +80,7 @@ class YellowstoneStreamWindowTests(unittest.TestCase):
                 receive_to_queue_ms=value,
             )
         self.assertEqual(metrics._latency_summary(metrics.receive_to_queue_ms), {
-            "p50_ms": 2.0, "p95_ms": 3.0, "max_ms": 3.0,
+            "p50_ms": 2.0, "p95_ms": 3.0, "p99_ms": 3.0, "max_ms": 3.0,
         })
 
 
