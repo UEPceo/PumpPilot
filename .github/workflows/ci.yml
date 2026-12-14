@@ -208,6 +208,8 @@ jobs:
         run: cargo test --locked --manifest-path engine/yellowstone-observer/Cargo.toml
       - name: Build release observer
         run: cargo build --locked --release --manifest-path engine/yellowstone-observer/Cargo.toml
+      - name: Build isolated observer Docker image
+        run: docker build --file engine/Dockerfile.yellowstone-observer --tag pumppilot-yellowstone-shadow-observer:ci .
       - name: Publish generated dependency lock for review
         uses: actions/upload-artifact@v4
         with:
