@@ -4282,7 +4282,7 @@ async def internal_trade_event_journal_read(request: web.Request) -> web.Respons
                FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
             runtime_id,
         )
-    events = [row["event_payload"] for row in rows]
+    events = [json.loads(row["event_payload"]) if isinstance(row["event_payload"], str) else row["event_payload"] for row in rows]
     next_cursor = None
     if len(events) == limit:
         last_event = events[-1]
