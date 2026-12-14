@@ -2931,7 +2931,8 @@ fn restore_trade_event_mirror_state(
                     .map_err(|_| "trade_event_mirror_snapshot_cursor_overflow")?,
             ))
         };
-        let state_count = trade_event_u64(&body, "state_count")? as usize;
+        let state_count = usize::try_from(trade_event_u64(&body, "state_count")?)
+            .map_err(|_| "trade_event_mirror_snapshot_count_overflow")?;
         if state_count > pumppilot_engine::curve_mirror::MAX_CURVES {
             return Err("trade_event_mirror_snapshot_exceeds_capacity".into());
         }
@@ -2950,7 +2951,7 @@ fn restore_trade_event_mirror_state(
         if objects.is_empty() { break; }
         for object in &objects {
             let mint = trade_event_field(object, "mint")?.to_string();
-            if after_mint.as_ref().map(|previous| mint <= *previous).unwrap_or(false) {
+            if after_mint.as_ref().map(|previous| mint.as_str() <= previous.as_str()).unwrap_or(false) {
                 return Err("trade_event_mirror_snapshot_mint_order_regression".into());
             }
             let event = decode_confirmed_trade_event(object)?;
