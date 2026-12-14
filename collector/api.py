@@ -4110,7 +4110,7 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
                         MIN(event_timestamp) AS event_timestamp,
                         COUNT(DISTINCT provider_id) AS provider_count,
                         COUNT(DISTINCT ROW(
-                          mint,user_wallet,is_buy,sol_amount,token_amount,
+                          mint,user_wallet,fee_recipient,is_buy,sol_amount,token_amount,
                           virtual_sol_reserves,virtual_token_reserves,
                           real_sol_reserves,real_token_reserves,fee_basis_points,fee,
                           creator,creator_fee_basis_points,creator_fee,block0_fee,
@@ -4137,7 +4137,7 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
     events = [{
         "signature": row["signature"], "event_index": int(row["event_index"]),
         "slot": int(row["slot"]), "transaction_index": int(row["transaction_index"]),
-        "mint": row["mint"], "user_wallet": row["user_wallet"], "is_buy": row["is_buy"],
+        "mint": row["mint"], "user_wallet": row["user_wallet"],\n        "fee_recipient": row["fee_recipient"], "is_buy": row["is_buy"],
         "sol_amount": row["sol_amount"], "token_amount": row["token_amount"],
         "virtual_sol_reserves": row["virtual_sol_reserves"],
         "virtual_token_reserves": row["virtual_token_reserves"],
