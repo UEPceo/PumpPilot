@@ -9,8 +9,8 @@ from collector.jito_region_probe import (
 
 
 REGIONS = (
-    "https://ny.mainnet.block-engine.jito.wtf/api/v1/bundles",
-    "https://frankfurt.mainnet.block-engine.jito.wtf/api/v1/bundles",
+    "https://ny.mainnet.block-engine.jito.wtf/api/v1/getTipAccounts",
+    "https://frankfurt.mainnet.block-engine.jito.wtf/api/v1/getTipAccounts",
 )
 TIP_ACCOUNT = "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5"
 
@@ -51,11 +51,11 @@ class JitoRegionProbeTests(unittest.IsolatedAsyncioTestCase):
     def test_endpoint_validation_is_strict(self):
         self.assertEqual(parse_jito_region_endpoints(",".join(REGIONS)), REGIONS)
         for raw in (
-            "http://ny.mainnet.block-engine.jito.wtf/api/v1/bundles",
-            "https://evil.example/api/v1/bundles",
+            "http://ny.mainnet.block-engine.jito.wtf/api/v1/getTipAccounts",
+            "https://evil.example/api/v1/getTipAccounts",
             "https://ny.mainnet.block-engine.jito.wtf/sendBundle",
             REGIONS[0] + "?api-key=secret",
-            "https://ny.mainnet.block-engine.jito.wtf:8443/api/v1/bundles",
+            "https://ny.mainnet.block-engine.jito.wtf:8443/api/v1/getTipAccounts",
             ",".join((REGIONS[0], REGIONS[0])),
         ):
             with self.subTest(raw=raw):
