@@ -120,7 +120,7 @@ pub fn quote_curve_net_round_trip(
     let cost_values=[costs.buy_network_fee_lamports,costs.sell_network_fee_lamports,
         costs.buy_priority_fee_lamports,costs.sell_priority_fee_lamports,
         costs.buy_jito_tip_lamports,costs.sell_jito_tip_lamports];
-    let execution_costs_complete=cost_values.iter().all(Option::is_some);
+    let chain_costs_complete=cost_values.iter().all(Option::is_some);
     let chain_total=if execution_costs_complete {
         Some(cost_values.iter().map(|v|v.unwrap() as u128).sum::<u128>())
     }else{None};
