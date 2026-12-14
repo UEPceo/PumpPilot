@@ -2911,7 +2911,7 @@ fn sync_confirmed_trade_events(
 ) -> Result<(Option<(u64, u64, u32)>, usize), String> {
     let mut total = 0usize;
     loop {
-        let body = client.confirmed_trade_events(cursor, 100)
+        let body = client.confirmed_trade_events(cursor, 50)
             .map_err(|error| format!("confirmed_trade_event_fetch_failed:{error}"))?;
         if json_field(&body, "status") != Some("ok")
             || json_field(&body, "execution_authorized") != Some("false") {
@@ -2939,7 +2939,7 @@ fn sync_confirmed_trade_events(
         }
         cursor = Some(end);
         total += objects.len();
-        if objects.len() < 100 { break; }
+        if objects.len() < 50 { break; }
     }
     Ok((cursor, total))
 }
