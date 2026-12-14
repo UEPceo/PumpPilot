@@ -2885,27 +2885,6 @@ fn trade_event_cursor(event: &CurveEvent) -> (u64, u64, u32) {
     (event.slot, event.transaction_index.unwrap_or(0), event.event_index)
 }
 
-fn apply_trade_event_page(
-    body: &str, mirror: &mut CurveMirror, previous: Option<(u64, u64, u32)>,
-) -> Result<(Option<(u64, u64, u32)>, usize), String> {
-    let array = json_raw_value(body, "events").ok_or("trade_event_page_missing_events")?;
-    let objects = trade_event_array_objects(array)?;
-    let mut cursor = previous;
-    // Startup replay is fail-stop: if any event is invalid the daemon exits
-    // and drops this mirror, so cloning the full 50k-state cache per page is
-    // unnecessary. Live intake uses a staged clone before journal commit.
-    for object in &objects {
-        let event = decode_confirmed_trade_event(object)?;
-        let key = trade_event_cursor(&event);
-        if cursor.map(|old| key <= old).unwrap_or(false) {
-            return Err("trade_event_order_regression".into());
-        }
-        mirror.apply(event).map_err(|error| format!("curve_mirror_apply_failed:{error:?}"))?;
-        cursor = Some(key);
-    }
-    Ok((cursor, objects.len()))
-}
-
 fn restore_trade_event_mirror_state(
     client: &PaperLedgerClient, runtime_id: &str, mirror: &mut CurveMirror,
 ) -> Result<Option<(u64, u64, u32)>, String> {
