@@ -961,3 +961,22 @@ No se rebajaron los umbrales de entrada, no se cambió la política LIVE y no se
 - La CLI one-shot usa `command_timeout=20s` y el lote de expiración predeterminado es 5.000. El timeout puede deberse al plan/volumen/contención; falta medir `EXPLAIN` y locks antes de cambiar índices o lanzar otra escritura.
 - Próximo paso: inspección de plan sin ejecutar escrituras, actividad/locks y conteo de pending antiguos; después ajustar el trabajo a lotes pequeños, `SKIP LOCKED`/índice de orden temporal si el plan lo justifica. No ejecutar `VACUUM FULL`, no borrar índices y no podar volúmenes Docker mientras no haya espacio temporal y ventana de mantenimiento verificados.
 - Los cambios de retención no deben tocar eventos TradeEvent, quotes, ledger PAPER ni outcomes reconciliados. Mantener el collector en funcionamiento salvo ventana de mantenimiento explícitamente coordinada.
+## 14 dic 2026 — FTRL y flujo durable de TradeEvent
+
+- **PR #534 fusionada** en main: 1d74f349fba14122036c1c58fd124a6888449b22. CI run 49320276117 completado en verde. Añade FTRL-Proximal prequential para probabilidad de victoria, con predict-before-update, features timestamped no posteriores a la entrada, deduplicación, límites y snapshot/restore versionado. Es una señal auxiliar, no expected net edge; no modifica gates ni está conectada al daemon. Solo admite outcomes cerrados/reconciliados.
+- **PR #532 cerrada sin merge** por rama documental desfasada. Esta PR #536 sustituye esa actualización sobre main.
+- **PR #535 fusionada** en main: 2f0331e504f0a20e4b2999c68ecae8f43931c004. Persiste fee_recipient y expone GET /internal/v1/runtime/trade-events autenticado por HMAC, con quorum exacto de dos proveedores, heartbeats frescos, transaction_index Yellowstone y paginación keyset.
+- **PR #537 fusionada** en main mediante squash: da0db7d9c7784c3b2932b033baee6bb36355b8bb. CI run 49345375455 completado con los 7 jobs en verde: Rust, PostgreSQL/API, Collector, Android/APK, Compose, Devnet y Virtual Lab. Conecta el feed con el daemon Rust mediante journal PostgreSQL append-only, cursor transaccional, replay tras reinicio y CurveMirror. Añade detección de discrepancias entre proveedores y slots con cobertura explícitamente incompleta; los eventos sin transaction_index bloquean el avance hasta hidratación. El mirror está limitado a 50.000 mints mediante índice de eviction O(log N); las cotizaciones siguen siendo indicativas.
+- **Límite de integración actual:** Collector → feed dual-provider → journal durable → replay → CurveMirror está implementado en main, pero el flag PAPER_TRADE_EVENT_FEED_ENABLED permanece false por defecto y no se ha desplegado en VPS. El mirror aún no alimenta StrategyInput ni decisiones de entrada/salida; no crea PAPER fills ni autoriza ejecución. La cobertura de slot ausente sigue siendo UNKNOWN; rollback de forks y backfill histórico completo no se consideran resueltos.
+- El journal conserva todos los eventos y el arranque los reproduce desde el principio. Antes de activar el flag de forma sostenida falta snapshot/compaction durable por mint para acotar el coste de restauración.
+- **No se ha desplegado en VPS**, no hay PAPER E2E aceptado, no se han demostrado fills con coste completo ni edge neto OOS. execution_ready=false se mantiene hasta completar costes, simulación y validación exacta de deltas. LIVE signing/broadcast permanece deshabilitado.
+
+### Próximos pasos técnicos inmediatos
+
+1. Implementar snapshot/compaction durable del CurveMirror y recuperación consistente tras reinicios.
+2. Conectar la evidencia del mirror a StrategyInput como contexto observacional con provenance y frescura; no convertirla en cotización ejecutable ni en autorización de entrada.
+3. Completar cobertura/backfill de slots y tratamiento de forks; probar safe-prefix, gaps, reintentos, concurrencia y replay.
+4. Conectar FTRL únicamente tras persistir features en el instante de entrada y outcomes reconciliados; comparar prequential contra baseline sin leakage.
+5. Validar en staging con dos proveedores independientes; después exigir cohorte ≥300 trades cerrados/reconciliados y edge neto OOS antes de reconsiderar LIVE.
+
+**Estado:** #534, #535 y #537 fusionadas; el primer tramo durable Collector→Rust→CurveMirror está en main, opt-in y aún sin despliegue. #536 documenta este estado. PAPER fail-closed, VPS sin cambios y LIVE desarmado.
