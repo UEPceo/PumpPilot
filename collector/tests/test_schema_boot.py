@@ -75,8 +75,9 @@ class SchemaBootTests(unittest.TestCase):
     def test_retention_keeps_retry_rows_and_rejects_a_short_window(self):
         self.assertEqual(
             terminal_status_list(),
-            ["decoded", "no_matching_instruction", "failed_transaction", "expired"],
+            ["decoded", "no_matching_instruction", "expired"],
         )
+        self.assertNotIn("failed_transaction", TERMINAL_DECODE_STATUSES)
         self.assertNotIn("pending", TERMINAL_DECODE_STATUSES)
         self.assertNotIn("transaction_unavailable", TERMINAL_DECODE_STATUSES)
         self.assertNotIn("decode_error", TERMINAL_DECODE_STATUSES)
