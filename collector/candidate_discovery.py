@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import socket
 from decimal import Decimal, InvalidOperation
 
 from collector.balance_deltas import QUOTE_MINTS
@@ -331,12 +333,49 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
         return count
 
 
+
+
+WAKEUP_PAYLOAD = b"candidate_queue_committed"
+
+
+def emit_candidate_wakeup(count: int, *, environ=None, socket_factory=None) -> bool:
+    """Best-effort wakeup after commit; the durable PostgreSQL queue is authoritative."""
+    import os
+    env = os.environ if environ is None else environ
+    enabled = str(env.get("PAPER_RUNTIME_WAKEUP_ENABLED", "false")).strip().lower()
+    if enabled not in {"true", "false", "1", "0"}:
+        LOG.warning("candidate_wakeup_config_invalid reason=enabled")
+        return False
+    if enabled not in {"true", "1"} or count <= 0:
+        return False
+    host = str(env.get("PAPER_RUNTIME_WAKEUP_HOST", "paper-runtime")).strip()
+    try:
+        port = int(env.get("PAPER_RUNTIME_WAKEUP_PORT", "8091"))
+    except (TypeError, ValueError):
+        LOG.warning("candidate_wakeup_config_invalid reason=port")
+        return False
+    if not host or not 1 <= port <= 65535:
+        LOG.warning("candidate_wakeup_config_invalid reason=destination")
+        return False
+    factory = socket.socket if socket_factory is None else socket_factory
+    try:
+        with factory(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.setblocking(False)
+            sock.sendto(WAKEUP_PAYLOAD, (host, port))
+        return True
+    except OSError as exc:
+        LOG.warning("candidate_wakeup_send_failed error_type=%s", type(exc).__name__)
+        return False
+
+
 async def discovery_loop(pool) -> None:
     while True:
         try:
             count = await discover_candidates(pool)
             if count:
                 LOG.info("candidate_discovery_refresh_count=%s", count)
+                if emit_candidate_wakeup(count):
+                    LOG.info("candidate_runtime_wakeup_sent candidates=%s", count)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

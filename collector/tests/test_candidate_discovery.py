@@ -2,7 +2,7 @@ import unittest
 
 from collector.candidate_discovery import (
     assess_candidate, is_candidate_mint, block_stale_quote_asset_candidates,
-    expire_stale_candidates,
+    expire_stale_candidates, emit_candidate_wakeup,
 )
 
 
@@ -146,6 +146,43 @@ class CandidateDiscoveryTests(unittest.TestCase):
         })
         self.assertIn("fresh_market_snapshot", result["missing_evidence"])
         self.assertIn("dual_provider_reconciled_flow", result["missing_evidence"])
+
+
+    def test_candidate_wakeup_disabled_by_default_and_for_empty_batches(self):
+        calls = []
+        def factory(*args):
+            calls.append(args)
+            raise AssertionError("socket must not be opened")
+        self.assertFalse(emit_candidate_wakeup(3, environ={}, socket_factory=factory))
+        self.assertFalse(emit_candidate_wakeup(0, environ={"PAPER_RUNTIME_WAKEUP_ENABLED":"true"}, socket_factory=factory))
+        self.assertEqual(calls, [])
+
+    def test_candidate_wakeup_sends_constant_advisory_datagram(self):
+        from collector.candidate_discovery import WAKEUP_PAYLOAD
+        calls = []
+        class FakeSocket:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def setblocking(self, value): calls.append(("blocking", value))
+            def sendto(self, payload, address): calls.append(("sendto", payload, address))
+        def factory(*args):
+            calls.append(("socket", args))
+            return FakeSocket()
+        self.assertTrue(emit_candidate_wakeup(2, environ={
+            "PAPER_RUNTIME_WAKEUP_ENABLED":"true",
+            "PAPER_RUNTIME_WAKEUP_HOST":"paper-runtime",
+            "PAPER_RUNTIME_WAKEUP_PORT":"8091",
+        }, socket_factory=factory))
+        self.assertIn(("sendto", WAKEUP_PAYLOAD, ("paper-runtime", 8091)), calls)
+
+    def test_candidate_wakeup_invalid_port_fails_without_network_io(self):
+        calls = []
+        self.assertFalse(emit_candidate_wakeup(1, environ={
+            "PAPER_RUNTIME_WAKEUP_ENABLED":"true",
+            "PAPER_RUNTIME_WAKEUP_HOST":"paper-runtime",
+            "PAPER_RUNTIME_WAKEUP_PORT":"70000",
+        }, socket_factory=lambda *args: calls.append(args)))
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":
