@@ -156,3 +156,11 @@ pub mod paper_execution_evidence;
 
 pub mod execution_backend;
 pub mod live_execution;
+
+pub mod pump_trade_event;
+pub mod curve_mirror;
+pub mod sizing_policy;
+pub mod exit_engine;
+pub mod decision_funnel;
+pub mod discounted_bandit;
+pub mod change_detector;
