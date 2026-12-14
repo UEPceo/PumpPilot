@@ -102,11 +102,15 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         signature = internal_request_signature(
             self.internal_secret, timestamp, nonce, "GET", path, b"",
         )
-        response = await self.client.get(path, headers={
-            "X-PumpPilot-Timestamp": timestamp,
-            "X-PumpPilot-Nonce": nonce,
-            "X-PumpPilot-Signature": signature,
-        })
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": providers[0],
+            "SOLANA_PROVIDER_B_ID": providers[1],
+        }):
+            response = await self.client.get(path, headers={
+                "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce,
+                "X-PumpPilot-Signature": signature,
+            })
         self.assertEqual(response.status, 200)
         body = await response.json()
         self.assertEqual(body["schema_version"], 1)
