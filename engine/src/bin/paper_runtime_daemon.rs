@@ -2916,6 +2916,8 @@ fn sync_confirmed_trade_events(
     mut cursor: Option<(u64, u64, u32)>,
 ) -> Result<(Option<(u64, u64, u32)>, usize), String> {
     let mut total = 0usize;
+    let mut pages = 0usize;
+    const MAX_PAGES_PER_CYCLE: usize = 4;
     loop {
         let body = client.confirmed_trade_events(cursor, 50)
             .map_err(|error| format!("confirmed_trade_event_fetch_failed:{error}"))?;
@@ -2950,8 +2952,9 @@ fn sync_confirmed_trade_events(
         }
         cursor = Some(end);
         total += objects.len();
+        pages += 1;
         if blocking_gap { return Err("trade_event_feed_blocked_gap".into()); }
-        if objects.len() < 50 { break; }
+        if objects.len() < 50 || pages >= MAX_PAGES_PER_CYCLE { break; }
     }
     Ok((cursor, total))
 }
