@@ -72,7 +72,12 @@ def block_evidence(block: Any, program_ids: set[str]) -> dict | None:
         meta = entry.get("meta")
         if not isinstance(meta, dict):
             return None
+        lookups = message.get("addressTableLookups")
         loaded = meta.get("loadedAddresses")
+        if lookups and (not isinstance(loaded, dict)
+                        or not isinstance(loaded.get("writable"), list)
+                        or not isinstance(loaded.get("readonly"), list)):
+            return None
         if isinstance(loaded, dict):
             for field in ("writable", "readonly"):
                 values = loaded.get(field)
