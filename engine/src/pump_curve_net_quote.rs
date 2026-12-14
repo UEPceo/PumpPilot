@@ -158,6 +158,37 @@ mod tests{
   assert_eq!(q.trading_net_pnl_lamports,-2_486);
   assert!(!q.execution_ready);assert!(!q.chain_costs_complete);
  }
+ #[test]fn matches_python_legacy_fee_schedule_reference_vector(){
+  let mut s=state();s.virtual_token_reserves=1_000_000_000;s.virtual_quote_reserves=10_000_000_000;
+  s.real_token_reserves=900_000_000;s.created_at_slot=None;
+  let mut f=schedule();f.protocol_fee_bps=100;f.creator_fee_bps=50;f.lp_fee_bps=20;
+  let q=quote_curve_net_round_trip(&s,100_000_000,&f,None,ChainCosts::default()).unwrap();
+  assert_eq!(q.buy_fees,FeeBreakdown{protocol:1_000_000,creator:500_000,lp:200_000,block0:0});
+  assert_eq!(q.buy_tokens_gross_raw,9_734_311);
+  assert_eq!(q.sell_quote_gross_lamports,98_300_000);
+  assert_eq!(q.sell_fees,FeeBreakdown{protocol:983_000,creator:491_500,lp:196_600,block0:0});
+  assert_eq!(q.sell_quote_net_lamports,96_628_900);
+  assert_eq!(q.trading_net_pnl_lamports,-3_371_100);
+  assert_eq!(q.trading_net_return_bps,-338);
+ }
+ #[test]fn matches_python_token2022_epoch_and_cap_reference_vector(){
+  let mut s=state();s.virtual_token_reserves=1_000_000_000;s.virtual_quote_reserves=10_000_000_000;
+  s.real_token_reserves=900_000_000;s.created_at_slot=None;
+  let mut f=schedule();f.protocol_fee_bps=50;f.creator_fee_bps=25;f.lp_fee_bps=20;
+  f.transfer_fee_config=Some(TransferFeeConfig{
+   older:TransferFee{epoch:0,maximum_fee_raw:100_000,basis_points:100},
+   newer:TransferFee{epoch:15,maximum_fee_raw:100_000,basis_points:200},
+  });
+  let q=quote_curve_net_round_trip(&s,100_000_000,&f,None,ChainCosts::default()).unwrap();
+  assert_eq!(q.buy_tokens_gross_raw,9_807_853);
+  assert_eq!(q.buy_transfer_fee_tokens_raw,100_000);
+  assert_eq!(q.tokens_received_raw,9_707_853);
+  assert_eq!(q.sell_transfer_fee_tokens_raw,100_000);
+  assert_eq!(q.tokens_delivered_to_curve_raw,9_607_853);
+  assert_eq!(q.sell_quote_gross_lamports,97_049_599);
+  assert_eq!(q.sell_quote_net_lamports,96_127_627);
+  assert_eq!(q.trading_net_pnl_lamports,-3_872_373);
+ }
  #[test]fn charges_block0_only_in_creation_slot_and_non_exempt_wallet(){
   let mut s=state();s.created_at_slot=Some(100);
   let mut f=schedule();f.block0_fee_bps=100;
