@@ -36,6 +36,7 @@ from .publicnode_yellowstone import (
 from .balance_deltas import QUOTE_MINTS, extract_event_balance_deltas
 from .onchain_flows import classify_capital_flow_event
 from .onchain_transfers import decode_direct_transfers
+from .pump_trade_events import persist_trade_events, trade_events_enabled
 from .strategy_quality import monitor_loop
 from .candidate_discovery import discovery_loop
 from .database_url_guard import validated_database_url
@@ -1221,6 +1222,22 @@ async def decode_and_persist(
                         observed_at, received_at, transaction,
                     )
 
+                # Additional provider-attributed TradeEvent evidence. This reads
+                # the already hydrated transaction; it makes no RPC calls and
+                # never changes decode status, PAPER fills or entry authorization.
+                try:
+                    if trade_events_enabled():
+                        for source, transaction, observed_at, _ in decoded_views:
+                            await persist_trade_events(
+                                pool, source.provider_id, signature, slot,
+                                observed_at, received_at, transaction,
+                            )
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning(
+                        "trade_event_persist_failed signature=%s error=%s",
+                        signature[:10], type(exc).__name__,
+                    )
+
                 for source, transaction, observed_at, events in decoded_views:
                     swap_counts = {}
                     for decoded_event in events:
@@ -2291,6 +2308,8 @@ async def main() -> None:
         LOG.warning(
             "collector SIGTERM handler unavailable; docker stop will terminate without draining"
         )
+    trade_event_persistence_enabled = trade_events_enabled()
+    LOG.info("pump_trade_event_persistence_enabled=%s", trade_event_persistence_enabled)
     database_url = validated_database_url(os.getenv("DATABASE_URL", ""))
     providers = load_providers()
     registry = load_registry()
@@ -2307,6 +2326,12 @@ async def main() -> None:
     pool = await asyncpg.create_pool(database_url, min_size=2, max_size=12, command_timeout=10)
     async with pool.acquire() as conn:
         await assert_required_schema(conn)
+        if trade_event_persistence_enabled:
+            table_exists = await conn.fetchval(
+                "SELECT to_regclass('collector_pump_trade_events') IS NOT NULL"
+            )
+            if not table_exists:
+                raise RuntimeError("collector_pump_trade_events_schema_missing_apply_migration_076")
     # Persistent CU usage (PR 4): tiebreak charges are recorded per
     # method/day and the in-memory budget floor re-hydrates from the table
     # after a restart. Recording is best-effort and never blocks decoding.
