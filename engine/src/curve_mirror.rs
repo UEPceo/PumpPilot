@@ -1,0 +1,179 @@
+//! Bounded, ordered Pump curve state mirror.
+//! This model is for replay/research only. Its indicative quotes are NOT execution quotes
+//! and must never be converted into execution_ready or PAPER fills.
+use crate::pump_trade_event::PumpTradeEvent;
+use std::collections::HashMap;
+
+pub const MAX_CURVES: usize = 50_000;
+pub const WRAPPED_SOL_MINT: &str = "So11111111111111111111111111111111111111112";
+pub const NATIVE_SOL_MINT: &str = "11111111111111111111111111111111";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CurveEvent {
+    pub signature: String,
+    pub slot: u64,
+    pub transaction_index: Option<u64>,
+    pub event_index: u32,
+    pub provider_agreement_count: u8,
+    pub confirmed: bool,
+    pub quote_mint: Option<String>,
+    pub event: PumpTradeEvent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CurveState {
+    pub virtual_sol_reserves: u64,
+    pub virtual_token_reserves: u64,
+    pub real_sol_reserves: u64,
+    pub real_token_reserves: u64,
+    pub fee_basis_points: u64,
+    pub creator_fee_basis_points: u64,
+    pub slot: u64,
+    pub transaction_index: u64,
+    pub event_index: u32,
+    pub signature: String,
+    pub observed_events: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MirrorError {
+    InvalidMint, InvalidSignature, Unconfirmed, ProviderQuorumMissing,
+    TransactionIndexMissing, UnsupportedQuoteMint, InvalidReserves,
+    InvalidFeeSchedule, OutOfOrder, Capacity, ArithmeticOverflow, InvalidAmount,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndicativeQuote {
+    pub input_lamports: u64,
+    pub output_raw: u64,
+    pub fee_lamports: u64,
+    /// Always false: this model has not simulated a transaction or verified account deltas.
+    pub execution_ready: bool,
+}
+
+#[derive(Default)]
+pub struct CurveMirror { curves: HashMap<String, CurveState> }
+
+impl CurveMirror {
+    pub fn new() -> Self { Self::default() }
+    pub fn len(&self) -> usize { self.curves.len() }
+    pub fn is_empty(&self) -> bool { self.curves.is_empty() }
+    pub fn get(&self, mint: &str) -> Option<&CurveState> { self.curves.get(mint) }
+
+    pub fn apply(&mut self, input: CurveEvent) -> Result<bool, MirrorError> {
+        if input.event.mint.iter().all(|b| *b == 0) { return Err(MirrorError::InvalidMint); }
+        if input.signature.is_empty() { return Err(MirrorError::InvalidSignature); }
+        if !input.confirmed { return Err(MirrorError::Unconfirmed); }
+        if input.provider_agreement_count < 2 { return Err(MirrorError::ProviderQuorumMissing); }
+        if input.transaction_index.is_none() { return Err(MirrorError::TransactionIndexMissing); }
+        if !matches!(input.quote_mint.as_deref(), None | Some(WRAPPED_SOL_MINT) | Some(NATIVE_SOL_MINT)) {
+            return Err(MirrorError::UnsupportedQuoteMint);
+        }
+        let tx_index = input.transaction_index.unwrap();
+        let e = &input.event;
+        if e.virtual_sol_reserves == 0 || e.virtual_token_reserves == 0
+            || e.real_sol_reserves > e.virtual_sol_reserves
+            || e.real_token_reserves > e.virtual_token_reserves {
+            return Err(MirrorError::InvalidReserves);
+        }
+        if e.fee_basis_points.saturating_add(e.creator_fee_basis_points) > 10_000 {
+            return Err(MirrorError::InvalidFeeSchedule);
+        }
+        let mint = crate::base58::encode(&e.mint);
+        if let Some(old) = self.curves.get(&mint) {
+            let old_order = (old.slot, old.transaction_index, old.event_index);
+            let new_order = (input.slot, tx_index, input.event_index);
+            if new_order <= old_order { return Err(MirrorError::OutOfOrder); }
+            if input.slot == old.slot && tx_index == old.transaction_index
+                && input.signature == old.signature && input.event_index == old.event_index {
+                return Ok(false);
+            }
+        } else if self.curves.len() >= MAX_CURVES {
+            return Err(MirrorError::Capacity);
+        }
+        let state = CurveState {
+            virtual_sol_reserves: e.virtual_sol_reserves,
+            virtual_token_reserves: e.virtual_token_reserves,
+            real_sol_reserves: e.real_sol_reserves,
+            real_token_reserves: e.real_token_reserves,
+            fee_basis_points: e.fee_basis_points,
+            creator_fee_basis_points: e.creator_fee_basis_points,
+            slot: input.slot, transaction_index: tx_index, event_index: input.event_index,
+            signature: input.signature,
+            observed_events: self.curves.get(&mint).map(|s| s.observed_events + 1).unwrap_or(1),
+        };
+        self.curves.insert(mint, state);
+        Ok(true)
+    }
+
+    /// Conservative constant-product approximation for replay diagnostics only.
+    pub fn indicative_buy(&self, mint: &str, input_lamports: u64) -> Result<IndicativeQuote, MirrorError> {
+        if input_lamports == 0 { return Err(MirrorError::InvalidAmount); }
+        let s = self.curves.get(mint).ok_or(MirrorError::InvalidMint)?;
+        let bps = s.fee_basis_points.checked_add(s.creator_fee_basis_points).ok_or(MirrorError::ArithmeticOverflow)?;
+        let fee = mul_div_ceil(input_lamports as u128, bps as u128, 10_000)?;
+        let net = (input_lamports as u128).checked_sub(fee).ok_or(MirrorError::ArithmeticOverflow)?;
+        let out = (s.virtual_token_reserves as u128).checked_mul(net)
+            .ok_or(MirrorError::ArithmeticOverflow)?
+            .checked_div((s.virtual_sol_reserves as u128).checked_add(net).ok_or(MirrorError::ArithmeticOverflow)?)
+            .ok_or(MirrorError::InvalidReserves)?;
+        Ok(IndicativeQuote { input_lamports, output_raw: u64::try_from(out).map_err(|_| MirrorError::ArithmeticOverflow)?,
+            fee_lamports: u64::try_from(fee).map_err(|_| MirrorError::ArithmeticOverflow)?, execution_ready: false })
+    }
+
+    pub fn indicative_sell(&self, mint: &str, token_amount_raw: u64) -> Result<IndicativeQuote, MirrorError> {
+        if token_amount_raw == 0 { return Err(MirrorError::InvalidAmount); }
+        let s = self.curves.get(mint).ok_or(MirrorError::InvalidMint)?;
+        if token_amount_raw > s.real_token_reserves { return Err(MirrorError::InvalidAmount); }
+        let gross = (s.virtual_sol_reserves as u128).checked_mul(token_amount_raw as u128)
+            .ok_or(MirrorError::ArithmeticOverflow)?
+            .checked_div((s.virtual_token_reserves as u128).checked_add(token_amount_raw as u128).ok_or(MirrorError::ArithmeticOverflow)?)
+            .ok_or(MirrorError::InvalidReserves)?;
+        let bps = s.fee_basis_points.checked_add(s.creator_fee_basis_points).ok_or(MirrorError::ArithmeticOverflow)?;
+        let fee = mul_div_ceil(gross, bps as u128, 10_000)?;
+        let net = gross.checked_sub(fee).ok_or(MirrorError::ArithmeticOverflow)?;
+        Ok(IndicativeQuote { input_lamports: 0, output_raw: u64::try_from(net).map_err(|_| MirrorError::ArithmeticOverflow)?,
+            fee_lamports: u64::try_from(fee).map_err(|_| MirrorError::ArithmeticOverflow)?, execution_ready: false })
+    }
+}
+
+fn mul_div_ceil(a: u128, b: u128, d: u128) -> Result<u128, MirrorError> {
+    if d == 0 { return Err(MirrorError::InvalidReserves); }
+    let product = a.checked_mul(b).ok_or(MirrorError::ArithmeticOverflow)?;
+    product.checked_add(d - 1).ok_or(MirrorError::ArithmeticOverflow).map(|v| v / d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn event() -> PumpTradeEvent {
+        PumpTradeEvent { mint:[1;32], sol_amount:100, token_amount:200, is_buy:true, user:[2;32], timestamp:1,
+            virtual_sol_reserves:1_000_000, virtual_token_reserves:2_000_000, real_sol_reserves:300_000,
+            real_token_reserves:1_500_000, fee_recipient:[3;32], fee_basis_points:95, fee:1,
+            creator:[4;32], creator_fee_basis_points:30, creator_fee:1, opaque_tail:vec![] }
+    }
+    fn input() -> CurveEvent { CurveEvent { signature:"sig".into(), slot:10, transaction_index:Some(2), event_index:1,
+        provider_agreement_count:2, confirmed:true, quote_mint:None, event:event() } }
+    #[test] fn requires_confirmed_dual_provider_and_transaction_order() {
+        let mut m=CurveMirror::new(); let mut x=input(); x.confirmed=false;
+        assert_eq!(m.apply(x),Err(MirrorError::Unconfirmed));
+        let mut x=input(); x.provider_agreement_count=1;
+        assert_eq!(m.apply(x),Err(MirrorError::ProviderQuorumMissing));
+        let mut x=input(); x.transaction_index=None;
+        assert_eq!(m.apply(x),Err(MirrorError::TransactionIndexMissing));
+        assert_eq!(m.len(),0);
+    }
+    #[test] fn applies_ordered_state_and_refuses_replay() {
+        let mut m=CurveMirror::new(); assert!(m.apply(input()).unwrap());
+        assert_eq!(m.get(&crate::base58::encode(&[1;32])).unwrap().observed_events,1);
+        let mut old=input(); old.slot=9;
+        assert_eq!(m.apply(old),Err(MirrorError::OutOfOrder));
+    }
+    #[test] fn quotes_are_explicitly_not_execution_ready() {
+        let mut m=CurveMirror::new(); m.apply(input()).unwrap();
+        let q=m.indicative_buy(&crate::base58::encode(&[1;32]),10_000).unwrap();
+        assert!(q.output_raw>0); assert!(!q.execution_ready);
+        let s=m.indicative_sell(&crate::base58::encode(&[1;32]),10_000).unwrap();
+        assert!(s.output_raw>0); assert!(!s.execution_ready);
+    }
+}
