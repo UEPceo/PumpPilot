@@ -100,9 +100,11 @@ class YellowstoneStreamWindow:
         ordered = sorted(samples)
         p50 = ordered[max(0, math.ceil(len(ordered) * 0.50) - 1)]
         p95 = ordered[max(0, math.ceil(len(ordered) * 0.95) - 1)]
+        p99 = ordered[max(0, math.ceil(len(ordered) * 0.99) - 1)]
         return {
             "p50_ms": round(p50, 3),
             "p95_ms": round(p95, 3),
+            "p99_ms": round(p99, 3),
             "max_ms": round(ordered[-1], 3),
         }
 
