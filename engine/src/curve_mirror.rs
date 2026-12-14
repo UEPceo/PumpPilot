@@ -86,7 +86,17 @@ impl CurveMirror {
             if new_order == old_order && input.signature == old.signature { return Ok(false); }
             if new_order <= old_order { return Err(MirrorError::OutOfOrder); }
         } else if self.curves.len() >= MAX_CURVES {
-            return Err(MirrorError::Capacity);
+            // Keep the mirror bounded without permanently wedging ingestion
+            // after observing more launches than the in-memory working set.
+            // Eviction is safe for this observational cache: a later event for
+            // that mint carries a fresh reserve snapshot and can repopulate it.
+            let oldest = self.curves.iter()
+                .min_by_key(|(key, state)| (
+                    state.slot, state.transaction_index, state.event_index, **key,
+                ))
+                .map(|(key, _)| *key)
+                .ok_or(MirrorError::Capacity)?;
+            self.curves.remove(&oldest);
         }
         let state = CurveState {
             virtual_sol_reserves: e.virtual_sol_reserves,
