@@ -456,6 +456,7 @@ def simulate_tier(
         "replay_semantics": "indicative_snapshot_counterfactual_not_executable",
         "profitability_gate_scope": "snapshot_model_only_not_execution_profitability",
         "execution_readiness": "not_executable_missing_size_specific_quotes_and_onchain_cost_provenance",
+        "execution_quote": False,
         "rust_entry_authorized": False,
         "live_orders": False,
         "synthetic_market_returns": False,
