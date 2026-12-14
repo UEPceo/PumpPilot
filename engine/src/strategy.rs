@@ -663,4 +663,30 @@ mod tests {
         assert!(!d.calibration_mode);
         assert!(!d.reasons.contains(&"calibration_mode_edge_uncalibrated"));
     }
+    #[test]
+    fn gate_diagnostics_distinguish_unknown_from_observed_failure() {
+        let mut missing = fixture();
+        missing.behaviour.wash_trade_suspected = None;
+        let gates = diagnose_entry_gates(&missing);
+        let demand = gates.iter().find(|gate| gate.gate == "organic_demand").unwrap();
+        assert_eq!(demand.state, GateState::Unknown);
+
+        let mut adverse = fixture();
+        adverse.behaviour.wash_trade_suspected = Some(true);
+        let gates = diagnose_entry_gates(&adverse);
+        let demand = gates.iter().find(|gate| gate.gate == "organic_demand").unwrap();
+        assert_eq!(demand.state, GateState::Fail);
+    }
+
+    #[test]
+    fn gate_diagnostics_keep_missing_execution_quote_unknown() {
+        let mut input = fixture();
+        input.execution.sell_quote_age_ms = None;
+        input.execution.sell_quote_fresh = false;
+        let gates = diagnose_entry_gates(&input);
+        let quote = gates.iter().find(|gate| gate.gate == "exitability_and_cost").unwrap();
+        assert_eq!(quote.state, GateState::Unknown);
+        assert_eq!(evaluate_entry(&input).action, EntryAction::Watch);
+    }
+
 }
