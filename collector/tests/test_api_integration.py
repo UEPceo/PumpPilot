@@ -44,6 +44,79 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.client.close()
         await self.pool.close()
 
+    async def test_trade_event_journal_persists_batch_and_cursor_atomically(self):
+        runtime_id = "integration-runtime-journal"
+        event = {
+            "signature": "8" * 64, "event_index": 0, "slot": 12345,
+            "transaction_index": 7, "mint": MINT, "user_wallet": WALLET,
+            "fee_recipient": WALLET, "is_buy": True, "sol_amount": "100",
+            "token_amount": "200", "virtual_sol_reserves": "1000",
+            "virtual_token_reserves": "2000", "real_sol_reserves": "900",
+            "real_token_reserves": "1900", "fee_basis_points": 95, "fee": "1",
+            "creator": WALLET, "creator_fee_basis_points": 30, "creator_fee": "1",
+            "block0_fee": "0", "quote_mint": None, "ix_name": "buy",
+            "event_timestamp": 1765000000, "provider_count": 2,
+        }
+        payload = json.dumps({
+            "runtime_id": runtime_id, "events": [event],
+            "cursor": {"slot": 12345, "transaction_index": 7, "event_index": 0},
+        }, separators=(",", ":")).encode()
+        post_path = "/internal/v1/runtime/trade-events/journal"
+        timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+        nonce = uuid.uuid4().hex
+        signature = internal_request_signature(
+            self.internal_secret, timestamp, nonce, "POST", post_path, payload,
+        )
+        response = await self.client.post(post_path, data=payload, headers={
+            "Content-Type": "application/json",
+            "X-PumpPilot-Timestamp": timestamp,
+            "X-PumpPilot-Nonce": nonce,
+            "X-PumpPilot-Signature": signature,
+        })
+        self.assertEqual(response.status, 200)
+        result = await response.json()
+        self.assertEqual(result["status"], "persisted")
+        self.assertEqual(result["event_count"], 1)
+
+        get_path = "/internal/v1/runtime/trade-events/journal"
+        query = f"{get_path}?runtime_id={runtime_id}&limit=10"
+        timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+        nonce = uuid.uuid4().hex
+        signature = internal_request_signature(
+            self.internal_secret, timestamp, nonce, "GET", get_path, b"",
+        )
+        response = await self.client.get(query, headers={
+            "X-PumpPilot-Timestamp": timestamp,
+            "X-PumpPilot-Nonce": nonce,
+            "X-PumpPilot-Signature": signature,
+        })
+        self.assertEqual(response.status, 200)
+        result = await response.json()
+        self.assertEqual(result["events"][0]["signature"], event["signature"])
+        self.assertEqual(result["ingest_cursor"], {
+            "slot": 12345, "transaction_index": 7, "event_index": 0,
+        })
+
+        # Replaying the same batch is idempotent and cannot duplicate journal rows.
+        timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+        nonce = uuid.uuid4().hex
+        signature = internal_request_signature(
+            self.internal_secret, timestamp, nonce, "POST", post_path, payload,
+        )
+        response = await self.client.post(post_path, data=payload, headers={
+            "Content-Type": "application/json",
+            "X-PumpPilot-Timestamp": timestamp,
+            "X-PumpPilot-Nonce": nonce,
+            "X-PumpPilot-Signature": signature,
+        })
+        self.assertEqual(response.status, 200)
+        async with self.pool.acquire() as conn:
+            count = await conn.fetchval(
+                "SELECT COUNT(*) FROM collector_runtime_trade_event_journal WHERE runtime_id=$1",
+                runtime_id,
+            )
+        self.assertEqual(count, 1)
+
     async def test_confirmed_trade_event_feed_requires_exact_dual_provider_agreement(self):
         now = datetime.now(timezone.utc)
         providers = ("trade-feed-provider-a", "trade-feed-provider-b")
