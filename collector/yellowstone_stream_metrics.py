@@ -29,8 +29,13 @@ class YellowstoneStreamWindow:
     max_latency_samples: int = 2048
 
     def __post_init__(self) -> None:
-        if self.interval_seconds <= 0:
+        if (isinstance(self.interval_seconds, bool) or not isinstance(self.interval_seconds, (int, float))
+                or not math.isfinite(self.interval_seconds) or self.interval_seconds <= 0):
             raise ValueError("yellowstone_metrics_interval_invalid")
+        if (isinstance(self.max_latency_samples, bool)
+                or not isinstance(self.max_latency_samples, int)
+                or self.max_latency_samples < 1):
+            raise ValueError("yellowstone_metrics_sample_limit_invalid")
 
     def record(
         self,
@@ -48,6 +53,10 @@ class YellowstoneStreamWindow:
         values = (protobuf_bytes, persisted_raw_rows, prefiltered_raw_rows, queue_accepted_raw_rows)
         if any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in values):
             raise ValueError("yellowstone_metrics_count_invalid")
+        latencies = (receive_to_queue_ms, persist_ms, queue_dispatch_ms)
+        if any(isinstance(value, bool) or not isinstance(value, (int, float))
+               or not math.isfinite(value) or value < 0 for value in latencies):
+            raise ValueError("yellowstone_metrics_latency_invalid")
         self.transactions_received += 1
         self.transactions_complete += int(complete)
         self.transactions_incomplete += int(not complete)
@@ -55,10 +64,6 @@ class YellowstoneStreamWindow:
         self.protobuf_bytes += protobuf_bytes
         self.persisted_raw_rows += persisted_raw_rows
         self.prefiltered_raw_rows += prefiltered_raw_rows
-        latencies = (receive_to_queue_ms, persist_ms, queue_dispatch_ms)
-        if any(isinstance(value, bool) or not isinstance(value, (int, float))
-               or not math.isfinite(value) or value < 0 for value in latencies):
-            raise ValueError("yellowstone_metrics_latency_invalid")
         for samples, value in zip(
             (self.receive_to_queue_ms, self.persist_ms, self.queue_dispatch_ms), latencies,
         ):
