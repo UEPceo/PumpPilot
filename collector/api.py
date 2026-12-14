@@ -4095,7 +4095,6 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
                  SELECT 1 FROM collector_pump_trade_events
                  WHERE provider_id=ANY($1::text[]) AND transaction_index IS NULL
                    AND fee_recipient IS NOT NULL AND slot >= $2
-                   AND received_at >= now()-interval '30 minutes'
                )""",
             provider_ids, after_slot,
         )
