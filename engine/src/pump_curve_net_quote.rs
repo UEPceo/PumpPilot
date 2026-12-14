@@ -116,7 +116,7 @@ pub fn quote_curve_net_round_trip(
     if sell_fee_total>=gross_sell{return Err(QuoteError::SellFeesExceedOutput);}
     let net_sell=gross_sell-sell_fee_total;
     let trading_pnl=net_sell as i128-input as i128;
-    let return_bps=trading_pnl.checked_mul(10_000).ok_or(QuoteError::ArithmeticOverflow)?/(input as i128);
+    let return_bps=trading_pnl.checked_mul(10_000).ok_or(QuoteError::ArithmeticOverflow)?.div_euclid(input as i128);
     let cost_values=[costs.buy_network_fee_lamports,costs.sell_network_fee_lamports,
         costs.buy_priority_fee_lamports,costs.sell_priority_fee_lamports,
         costs.buy_jito_tip_lamports,costs.sell_jito_tip_lamports];
