@@ -48,6 +48,10 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         now = datetime.now(timezone.utc)
         providers = ("trade-feed-provider-a", "trade-feed-provider-b")
         async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE collector_feeds SET connected=FALSE WHERE provider_id <> ALL($1::text[])",
+                list(providers),
+            )
             for provider in providers:
                 await conn.execute(
                     """INSERT INTO collector_feeds
