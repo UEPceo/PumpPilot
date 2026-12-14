@@ -4093,7 +4093,8 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
         rows = await conn.fetch(
             """WITH corroborated AS (
                  SELECT signature,event_index,slot,transaction_index,
-                        MIN(mint) AS mint, MIN(user_wallet) AS user_wallet,\n                        MIN(fee_recipient) AS fee_recipient,
+                        MIN(mint) AS mint, MIN(user_wallet) AS user_wallet,
+                        MIN(fee_recipient) AS fee_recipient,
                         BOOL_AND(is_buy) AS is_buy,
                         MIN(sol_amount)::text AS sol_amount,
                         MIN(token_amount)::text AS token_amount,
@@ -4117,7 +4118,8 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
                           quote_mint,ix_name,event_timestamp
                         )) AS payload_variants
                  FROM collector_pump_trade_events
-                 WHERE provider_id=ANY($1::text[]) AND transaction_index IS NOT NULL\n                   AND fee_recipient IS NOT NULL
+                 WHERE provider_id=ANY($1::text[]) AND transaction_index IS NOT NULL
+                   AND fee_recipient IS NOT NULL
                  GROUP BY signature,event_index,slot,transaction_index
                  HAVING COUNT(DISTINCT provider_id)=2
                     AND COUNT(DISTINCT ROW(
@@ -4137,7 +4139,8 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
     events = [{
         "signature": row["signature"], "event_index": int(row["event_index"]),
         "slot": int(row["slot"]), "transaction_index": int(row["transaction_index"]),
-        "mint": row["mint"], "user_wallet": row["user_wallet"],\n        "fee_recipient": row["fee_recipient"], "is_buy": row["is_buy"],
+        "mint": row["mint"], "user_wallet": row["user_wallet"],
+        "fee_recipient": row["fee_recipient"], "is_buy": row["is_buy"],
         "sol_amount": row["sol_amount"], "token_amount": row["token_amount"],
         "virtual_sol_reserves": row["virtual_sol_reserves"],
         "virtual_token_reserves": row["virtual_token_reserves"],
