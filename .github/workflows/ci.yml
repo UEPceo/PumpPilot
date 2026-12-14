@@ -24,10 +24,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Validate deployment Compose model
         run: docker compose --env-file deployment/.env.example -f deployment/docker-compose.yml config --quiet
-      - name: Syntax-check isolated P0 acceptance runner and decision binding
+      - name: Validate opt-in isolated research Compose model
+        run: docker compose --env-file deployment/.env.example -f deployment/docker-compose.yml -f deployment/docker-compose.research.yml --profile research --profile localnet config --quiet
+      - name: Syntax-check continuous research startup and isolated P0 acceptance runner
         shell: bash
         run: |
           set -euo pipefail
+          bash -n deployment/start_paper_research.sh
           bash -n deployment/run_p0_localnet_acceptance.sh
           bash -n deployment/apply_vps_update.sh
           grep -Fq 'VPS_DATABASE_URL_MUST_TARGET_COMPOSE_POSTGRES' deployment/apply_vps_update.sh
@@ -42,6 +45,11 @@ jobs:
           grep -Fq 'PAPER_LOCALNET_WORKER_ONCE=true' deployment/run_p0_localnet_acceptance.sh
           grep -Fq 'ORDER BY i.created_at ASC,i.intent_id ASC LIMIT 1' deployment/run_p0_localnet_acceptance.sh
           grep -Fq 'PAPER_LOCALNET_WORKER_ONCE: ${PAPER_LOCALNET_WORKER_ONCE:-false}' deployment/docker-compose.yml
+          grep -Fq 'PAPER_RESEARCH_ACCOUNT_ID' deployment/docker-compose.research.yml
+          grep -Fq 'PAPER_LOCALNET_WORKER_ENABLED: "true"' deployment/docker-compose.research.yml
+          grep -Fq 'PAPER_LOCALNET_WORKER_ONCE: "false"' deployment/docker-compose.research.yml
+          grep -Fq 'PAPER_ACCOUNT_ID' deployment/start_paper_research.sh
+          grep -Fq 'refusing implicit unpause' deployment/start_paper_research.sh
           if grep -Fq 'find_entry_decision' deployment/run_p0_localnet_acceptance.sh; then
             echo "::error::Legacy paper_decisions acceptance path must not be used."
             exit 1
