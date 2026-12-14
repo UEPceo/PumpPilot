@@ -860,3 +860,20 @@ Issue de seguimiento: [#500](https://github.com/UEPceo/PumpPilot/issues/500).
 5. Tests completos Rust/Python, walk-forward OOS y CI verde.
 
 Estado: diagnóstico y primera protección de evidencia histórica implementados en rama; no fusionado, no desplegado. PAPER no se ha reanudado y LIVE sigue desarmado.
+
+### 15.1 Avance de implementación (14 dic 2026, continuación)
+- PR #501 incorpora `diagnose_entry_gates()` en Rust con estados tipados PASS/FAIL/UNKNOWN para integridad de proveedores, grafo, riesgo de token/launch, demanda orgánica, estructura de precio, salida/costes, edge y riesgo de cuenta. UNKNOWN no modifica ni autoriza la decisión; el evaluador original sigue fail-closed.
+- Tests Rust añadidos: wash desconocido se clasifica UNKNOWN; wash observado positivo se clasifica FAIL; quote ausente se clasifica UNKNOWN y la decisión permanece WATCH.
+- El replay de snapshots se marca en su informe como contrafactual no ejecutable y no autorizado para Rust. Tests verifican que esa etiqueta no se pierda.
+- `collector/strategy_evidence.py` ya contiene cálculo estricto de holder concentration, first-block y primeros tres slots, funding clusters y wash round-trips. El bloqueo restante está en la cobertura/completitud del input y su productor persistente (launch checkpoints / event hydration), no en inventar heurísticas nuevas. No se debe cambiar UNKNOWN a false.
+- CI del último commit `9ca57a4` está en curso: run 49192960630. Sin resultado verde todavía.
+
+### 15.2 Trabajo aún abierto
+1. Conectar los diagnósticos Rust a la observabilidad del daemon/API para cada candidato, incluyendo fuente y edad de los componentes. La función diagnóstica no constituye todavía un dashboard ni persistencia.
+2. Inspeccionar y corregir el productor de `launch_checkpoints` y la hidratación de eventos para aportar cobertura slot-index exacta a `first_block_events`; verificar que el conjunto está completo y dual-provider antes de producir conteos.
+3. Auditar el productor de holder samples y route quotes: confirmar supply/owners, timestamp, slot, mint/program, tamaño exacto y ruta de salida. Sin cobertura completa, seguir UNKNOWN.
+4. Implementar wash detection solo cuando el historial de swaps/round-trips y los funding links cubran la ventana completa; versionar el detector y conservar evidencia usada.
+5. Sizing: no hay actualmente un campo de coste fijo absoluto ni de mínimo ticket en `AccountRisk`. No se introducirá un umbral arbitrario. Primero propagar el coste fijo observado (network/priority/Jito/rent no recuperable/fees) por tamaño y calcular el mínimo notional que cubra costes + margen; si excede el presupuesto de riesgo/exposición, SKIP. El límite 0.1% research sigue siendo pérdida máxima presupuestada, no notional.
+6. Ejecutar pruebas de Rust/Python y CI completo; luego evaluar con datos reales. No merge ni deploy hasta que todo esté verde y revisado.
+
+No se rebajaron los umbrales de entrada, no se cambió la política LIVE y no se habilitó ejecución.
