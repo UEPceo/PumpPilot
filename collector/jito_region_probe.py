@@ -61,7 +61,10 @@ def load_jito_region_probe_config(env=None) -> tuple[bool, tuple[str, ...], floa
     raw_endpoints = str(env.get("JITO_BLOCK_ENGINE_URLS", "")).strip()
     if not enabled:
         return False, (), 60.0, 1.5
-    endpoints = parse_jito_region_endpoints(raw_endpoints)
+    try:
+        endpoints = parse_jito_region_endpoints(raw_endpoints)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
     try:
         interval = float(env.get("JITO_REGION_PROBE_INTERVAL_SECONDS", "60"))
         timeout = float(env.get("JITO_REGION_PROBE_TIMEOUT_SECONDS", "1.5"))
