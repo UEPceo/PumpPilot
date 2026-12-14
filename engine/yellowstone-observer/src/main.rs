@@ -297,3 +297,72 @@ async fn main() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::solana::storage::confirmed_block::{
+        CompiledInstruction, Message, Transaction, TransactionStatusMeta,
+    };
+
+    #[test]
+    fn percentile_uses_nearest_rank_for_small_samples() {
+        let values = [1.0, 2.0, 3.0, 4.0, 100.0];
+        assert_eq!(Window::percentile(&values, 0.50), 3.0);
+        assert_eq!(Window::percentile(&values, 0.95), 100.0);
+        assert_eq!(Window::percentile(&[], 0.99), 0.0);
+    }
+
+    #[test]
+    fn program_identity_resolves_loaded_address_table_keys() {
+        let program = bs58::decode(DEFAULT_PUMPFUN_PROGRAM).into_vec().unwrap();
+        let info = geyser::SubscribeUpdateTransactionInfo {
+            transaction: Some(Transaction {
+                message: Some(Message {
+                    instructions: vec![CompiledInstruction {
+                        program_id_index: 0,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            meta: Some(TransactionStatusMeta {
+                loaded_writable_addresses: vec![program.clone()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(program_identity_confirmed(&info, &[program]));
+    }
+
+    #[test]
+    fn program_identity_rejects_missing_meta_or_unreferenced_program() {
+        let program = bs58::decode(DEFAULT_PUMPFUN_PROGRAM).into_vec().unwrap();
+        let no_meta = geyser::SubscribeUpdateTransactionInfo {
+            transaction: Some(Transaction {
+                message: Some(Message::default()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!program_identity_confirmed(&no_meta, &[program.clone()]));
+
+        let unreferenced = geyser::SubscribeUpdateTransactionInfo {
+            transaction: Some(Transaction {
+                message: Some(Message {
+                    account_keys: vec![program.clone()],
+                    instructions: vec![CompiledInstruction {
+                        program_id_index: 1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            meta: Some(TransactionStatusMeta::default()),
+            ..Default::default()
+        };
+        assert!(!program_identity_confirmed(&unreferenced, &[program]));
+    }
+}
