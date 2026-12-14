@@ -1,6 +1,7 @@
 """Windowed byte and throughput metrics for a Yellowstone transaction stream."""
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 
@@ -19,6 +20,10 @@ class YellowstoneStreamWindow:
     persisted_raw_rows: int = 0
     prefiltered_raw_rows: int = 0
     queue_accepted_raw_rows: int = 0
+    receive_to_queue_ms: list[float] = field(default_factory=list)
+    persist_ms: list[float] = field(default_factory=list)
+    queue_dispatch_ms: list[float] = field(default_factory=list)
+    max_latency_samples: int = 2048
 
     def __post_init__(self) -> None:
         if self.interval_seconds <= 0:
@@ -33,6 +38,9 @@ class YellowstoneStreamWindow:
         persisted_raw_rows: int,
         prefiltered_raw_rows: int,
         queue_accepted_raw_rows: int,
+        receive_to_queue_ms: float = 0.0,
+        persist_ms: float = 0.0,
+        queue_dispatch_ms: float = 0.0,
     ) -> None:
         values = (protobuf_bytes, persisted_raw_rows, prefiltered_raw_rows, queue_accepted_raw_rows)
         if any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in values):
@@ -44,7 +52,30 @@ class YellowstoneStreamWindow:
         self.protobuf_bytes += protobuf_bytes
         self.persisted_raw_rows += persisted_raw_rows
         self.prefiltered_raw_rows += prefiltered_raw_rows
+        latencies = (receive_to_queue_ms, persist_ms, queue_dispatch_ms)
+        if any(isinstance(value, bool) or not isinstance(value, (int, float))
+               or not math.isfinite(value) or value < 0 for value in latencies):
+            raise ValueError("yellowstone_metrics_latency_invalid")
+        for samples, value in zip(
+            (self.receive_to_queue_ms, self.persist_ms, self.queue_dispatch_ms), latencies,
+        ):
+            samples.append(float(value))
+            if len(samples) > self.max_latency_samples:
+                del samples[:len(samples) - self.max_latency_samples]
         self.queue_accepted_raw_rows += queue_accepted_raw_rows
+
+    @staticmethod
+    def _latency_summary(samples: list[float]) -> dict[str, float]:
+        if not samples:
+            return {"p50_ms": 0.0, "p95_ms": 0.0, "max_ms": 0.0}
+        ordered = sorted(samples)
+        p50 = ordered[max(0, math.ceil(len(ordered) * 0.50) - 1)]
+        p95 = ordered[max(0, math.ceil(len(ordered) * 0.95) - 1)]
+        return {
+            "p50_ms": round(p50, 3),
+            "p95_ms": round(p95, 3),
+            "max_ms": round(ordered[-1], 3),
+        }
 
     def snapshot_if_due(
         self,
@@ -84,6 +115,10 @@ class YellowstoneStreamWindow:
             "queue_accepted_raw_rows": self.queue_accepted_raw_rows,
             "queue_depth": queue_depth,
             "queue_capacity": queue_capacity,
+            "receive_to_queue_latency": self._latency_summary(self.receive_to_queue_ms),
+            "raw_persist_latency": self._latency_summary(self.persist_ms),
+            "queue_dispatch_latency": self._latency_summary(self.queue_dispatch_ms),
+            "latency_sample_count": len(self.receive_to_queue_ms),
         }
         self.started_at = current
         self.transactions_received = 0
@@ -94,4 +129,7 @@ class YellowstoneStreamWindow:
         self.persisted_raw_rows = 0
         self.prefiltered_raw_rows = 0
         self.queue_accepted_raw_rows = 0
+        self.receive_to_queue_ms.clear()
+        self.persist_ms.clear()
+        self.queue_dispatch_ms.clear()
         return snapshot
