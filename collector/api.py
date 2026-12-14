@@ -4369,6 +4369,38 @@ async def internal_trade_event_journal_ingest(request: web.Request) -> web.Respo
                                   else stored["event_payload"])
                 if stored["signature"] != event["signature"] or stored_payload != event:
                     raise web.HTTPConflict(text="trade_event_journal_idempotency_conflict")
+                await conn.execute(
+                    """INSERT INTO collector_runtime_trade_event_mirror_state
+                       (runtime_id,mint,slot,transaction_index,event_index,event_payload)
+                       VALUES($1,$2,$3,$4,$5,$6::jsonb)
+                       ON CONFLICT(runtime_id,mint) DO UPDATE SET
+                         slot=EXCLUDED.slot,
+                         transaction_index=EXCLUDED.transaction_index,
+                         event_index=EXCLUDED.event_index,
+                         event_payload=EXCLUDED.event_payload,
+                         updated_at=now()
+                       WHERE (EXCLUDED.slot,EXCLUDED.transaction_index,EXCLUDED.event_index) >
+                             (collector_runtime_trade_event_mirror_state.slot,
+                              collector_runtime_trade_event_mirror_state.transaction_index,
+                              collector_runtime_trade_event_mirror_state.event_index)""",
+                    runtime_id, event["mint"], event["slot"], event["transaction_index"],
+                    event["event_index"],
+                    json.dumps(event, separators=(",", ":"), sort_keys=True),
+                )
+            # Keep the restart snapshot bounded to the newest 50k mints. The
+            # eviction index makes this a keyset delete, not a full table sort.
+            await conn.execute(
+                """DELETE FROM collector_runtime_trade_event_mirror_state
+                   WHERE runtime_id=$1
+                     AND (slot,transaction_index,event_index,mint) < (
+                       SELECT slot,transaction_index,event_index,mint
+                       FROM collector_runtime_trade_event_mirror_state
+                       WHERE runtime_id=$1
+                       ORDER BY slot DESC,transaction_index DESC,event_index DESC,mint DESC
+                       OFFSET 49999 LIMIT 1
+                     )""",
+                runtime_id,
+            )
             await conn.execute(
                 """UPDATE collector_runtime_trade_event_cursors
                    SET last_slot=$2,last_transaction_index=$3,last_event_index=$4,
@@ -4422,6 +4454,55 @@ async def internal_trade_event_journal_read(request: web.Request) -> web.Respons
     return web.json_response({
         "status": "ok", "runtime_id": runtime_id, "events": events,
         "next_cursor": next_cursor,
+        "ingest_cursor": None if cursor is None else {
+            "slot": cursor["last_slot"],
+            "transaction_index": cursor["last_transaction_index"],
+            "event_index": cursor["last_event_index"],
+        },
+    })
+
+
+async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Response:
+    """Read the bounded latest-per-mint snapshot used to restore CurveMirror."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        runtime_id = request.query.get("runtime_id", "")
+        after_mint = request.query.get("after_mint", "")
+        limit = int(request.query.get("limit", "500"))
+        if (not runtime_id or len(runtime_id) > 96 or len(after_mint) > 44
+                or not 1 <= limit <= 500):
+            raise ValueError
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text="invalid_trade_event_mirror_state_cursor")
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        async with conn.transaction(isolation="repeatable_read"):
+            rows = await conn.fetch(
+                """SELECT mint,event_payload
+                   FROM collector_runtime_trade_event_mirror_state
+                   WHERE runtime_id=$1 AND mint>$2
+                   ORDER BY mint LIMIT $3""",
+                runtime_id, after_mint, limit,
+            )
+            cursor = await conn.fetchrow(
+                """SELECT last_slot,last_transaction_index,last_event_index
+                   FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
+                runtime_id,
+            )
+            state_count = await conn.fetchval(
+                """SELECT COUNT(*) FROM collector_runtime_trade_event_mirror_state
+                   WHERE runtime_id=$1""",
+                runtime_id,
+            )
+    events = [
+        json.loads(row["event_payload"]) if isinstance(row["event_payload"], str)
+        else row["event_payload"] for row in rows
+    ]
+    next_cursor = events[-1]["mint"] if len(events) == limit else None
+    return web.json_response({
+        "status": "ok", "runtime_id": runtime_id, "events": events,
+        "next_cursor": next_cursor, "state_count": int(state_count or 0),
         "ingest_cursor": None if cursor is None else {
             "slot": cursor["last_slot"],
             "transaction_index": cursor["last_transaction_index"],
@@ -5190,6 +5271,7 @@ def create_app(
     app.router.add_get("/internal/v1/runtime/trade-events", internal_confirmed_trade_events)
     app.router.add_post("/internal/v1/runtime/trade-events/journal", internal_trade_event_journal_ingest)
     app.router.add_get("/internal/v1/runtime/trade-events/journal", internal_trade_event_journal_read)
+    app.router.add_get("/internal/v1/runtime/trade-events/mirror-state", internal_trade_event_mirror_state_read)
     app.router.add_get("/internal/v1/paper/local-executions/reconciled", internal_local_execution_evidence)
     app.router.add_post("/internal/v1/paper/position-directive", internal_paper_position_directive)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/controller-state", internal_paper_controller_state)
