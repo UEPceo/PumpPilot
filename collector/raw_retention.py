@@ -148,7 +148,7 @@ async def expire_stale_pending_notifications(
                    last_decode_attempt_at = now()
                FROM doomed
                WHERE raw.id = doomed.id
-                 AND raw.decode_status IN ('decoded', 'no_matching_instruction', 'failed_transaction', 'expired')
+                 AND raw.decode_status = ANY($1::text[])
                RETURNING raw.id""",
             pending_expiry_status_list(), expiry_seconds, batch_size,
             EXPIRED_DECODE_STATUS, PENDING_EXPIRY_REASON,
@@ -180,7 +180,7 @@ async def delete_expired_terminal_notifications(
                DELETE FROM collector_raw_notifications AS raw
                USING doomed
                WHERE raw.id = doomed.id
-                 AND raw.decode_status = ANY($1::text[])
+                 AND raw.decode_status IN ('decoded', 'no_matching_instruction', 'failed_transaction', 'expired')
                RETURNING raw.id""",
             retention_seconds, batch_size,
         )
