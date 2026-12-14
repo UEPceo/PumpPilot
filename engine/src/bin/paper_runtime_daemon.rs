@@ -6,6 +6,8 @@ use pumppilot_engine::paper_execution::{
     ENTRY_FREEZE_STALE,
 };
 use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
+use pumppilot_engine::curve_mirror::{CurveEvent, CurveMirror};
+use pumppilot_engine::pump_trade_event::PumpTradeEvent;
 use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, adapt_collector_strategy_input_with_max_age, decode_collector_strategy_input_json, CollectorAdapterError, MAX_LOCALNET_INTENT_ENVELOPE_AGE_MS};
 use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
 use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, assess_jupiter_round_trip_quote, assess_jupiter_round_trip_quote_model, assess_pumpswap_round_trip_quote_model, jupiter_round_trip_cost_fraction, paper_exit_quote_model_eligible, paper_round_trip_cost_admits_entry, paper_round_trip_cost_is_admissible, PumpswapRoundTripQuote, MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS};
@@ -2728,6 +2730,218 @@ fn load_candidate_wakeup_socket() -> Result<Option<UdpSocket>, String> {
     let socket = UdpSocket::bind(&bind)
         .map_err(|error| format!("paper_runtime_wakeup_bind_failed:{error}"))?;
     Ok(Some(socket))
+}
+
+
+fn trade_event_array_objects(array: &str) -> Result<Vec<&str>, String> {
+    let trimmed = array.trim();
+    let inner = trimmed.strip_prefix('[').and_then(|v| v.strip_suffix(']'))
+        .ok_or("trade_event_array_invalid")?;
+    let bytes = inner.as_bytes();
+    let mut index = 0usize;
+    let mut objects = Vec::new();
+    while index < bytes.len() {
+        match bytes[index] {
+            b' ' | b'\\n' | b'\\r' | b'\\t' | b',' => index += 1,
+            b'{' => {
+                let start = index;
+                let mut depth = 0usize;
+                let mut in_string = false;
+                let mut escaped = false;
+                while index < bytes.len() {
+                    let byte = bytes[index];
+                    if in_string {
+                        if escaped { escaped = false; }
+                        else if byte == b'\\\\' { escaped = true; }
+                        else if byte == b'"' { in_string = false; }
+                    } else {
+                        match byte {
+                            b'"' => in_string = true,
+                            b'{' => depth += 1,
+                            b'}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    index += 1;
+                                    objects.push(&inner[start..index]);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    index += 1;
+                }
+                if depth != 0 || in_string { return Err("trade_event_object_malformed".into()); }
+            }
+            _ => return Err("trade_event_array_item_invalid".into()),
+        }
+    }
+    Ok(objects)
+}
+
+fn trade_event_field<'a>(object: &'a str, key: &str) -> Result<&'a str, String> {
+    json_field(object, key).ok_or_else(|| format!("trade_event_missing_{key}"))
+}
+
+fn trade_event_u64(object: &str, key: &str) -> Result<u64, String> {
+    trade_event_field(object, key)?.parse::<u64>()
+        .map_err(|_| format!("trade_event_invalid_{key}"))
+}
+
+fn decode_base58_pubkey(value: &str) -> Result<[u8; 32], String> {
+    const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    let mut little = [0u8; 32];
+    for byte in value.bytes() {
+        let digit = ALPHABET.iter().position(|candidate| *candidate == byte)
+            .ok_or("trade_event_invalid_base58")? as u32;
+        let mut carry = digit;
+        for out in little.iter_mut() {
+            carry += (*out as u32) * 58;
+            *out = (carry & 0xff) as u8;
+            carry >>= 8;
+        }
+        if carry != 0 { return Err("trade_event_pubkey_overflow".into()); }
+    }
+    let mut out = [0u8; 32];
+    for (index, byte) in little.iter().enumerate() { out[31 - index] = *byte; }
+    Ok(out)
+}
+
+fn decode_confirmed_trade_event(object: &str) -> Result<CurveEvent, String> {
+    if trade_event_u64(object, "provider_count")? != 2 {
+        return Err("trade_event_provider_quorum_missing".into());
+    }
+    let mint = decode_base58_pubkey(trade_event_field(object, "mint")?)?;
+    let user = decode_base58_pubkey(trade_event_field(object, "user_wallet")?)?;
+    let fee_recipient = decode_base58_pubkey(trade_event_field(object, "fee_recipient")?)?;
+    let creator = decode_base58_pubkey(trade_event_field(object, "creator")?)?;
+    let is_buy = match trade_event_field(object, "is_buy")? {
+        "true" => true, "false" => false, _ => return Err("trade_event_invalid_is_buy".into()),
+    };
+    let timestamp = trade_event_field(object, "event_timestamp")?.parse::<i64>()
+        .map_err(|_| "trade_event_invalid_timestamp")?;
+    let quote_mint = match trade_event_field(object, "quote_mint")? {
+        "null" => None,
+        value if !value.is_empty() => Some(value.to_string()),
+        _ => return Err("trade_event_invalid_quote_mint".into()),
+    };
+    let event = PumpTradeEvent {
+        mint,
+        sol_amount: trade_event_u64(object, "sol_amount")?,
+        token_amount: trade_event_u64(object, "token_amount")?,
+        is_buy,
+        user,
+        timestamp,
+        virtual_sol_reserves: trade_event_u64(object, "virtual_sol_reserves")?,
+        virtual_token_reserves: trade_event_u64(object, "virtual_token_reserves")?,
+        real_sol_reserves: trade_event_u64(object, "real_sol_reserves")?,
+        real_token_reserves: trade_event_u64(object, "real_token_reserves")?,
+        fee_recipient,
+        fee_basis_points: trade_event_u64(object, "fee_basis_points")?,
+        fee: trade_event_u64(object, "fee")?,
+        creator,
+        creator_fee_basis_points: trade_event_u64(object, "creator_fee_basis_points")?,
+        creator_fee: trade_event_u64(object, "creator_fee")?,
+        opaque_tail: Vec::new(),
+    };
+    Ok(CurveEvent {
+        signature: trade_event_field(object, "signature")?.to_string(),
+        slot: trade_event_u64(object, "slot")?,
+        transaction_index: Some(trade_event_u64(object, "transaction_index")?),
+        event_index: u32::try_from(trade_event_u64(object, "event_index")?)
+            .map_err(|_| "trade_event_index_overflow")?,
+        provider_agreement_count: 2,
+        confirmed: true,
+        quote_mint,
+        event,
+    })
+}
+
+fn trade_event_cursor(event: &CurveEvent) -> (u64, u64, u32) {
+    (event.slot, event.transaction_index.unwrap_or(0), event.event_index)
+}
+
+fn apply_trade_event_page(
+    body: &str, mirror: &mut CurveMirror, previous: Option<(u64, u64, u32)>,
+) -> Result<(Option<(u64, u64, u32)>, usize), String> {
+    let array = json_raw_value(body, "events").ok_or("trade_event_page_missing_events")?;
+    let objects = trade_event_array_objects(array)?;
+    let mut cursor = previous;
+    for object in &objects {
+        let event = decode_confirmed_trade_event(object)?;
+        let key = trade_event_cursor(&event);
+        if cursor.map(|old| key <= old).unwrap_or(false) {
+            return Err("trade_event_order_regression".into());
+        }
+        mirror.apply(event).map_err(|error| format!("curve_mirror_apply_failed:{error:?}"))?;
+        cursor = Some(key);
+    }
+    Ok((cursor, objects.len()))
+}
+
+fn replay_trade_event_journal(
+    client: &PaperLedgerClient, runtime_id: &str, mirror: &mut CurveMirror,
+) -> Result<Option<(u64, u64, u32)>, String> {
+    let mut after = None;
+    loop {
+        let body = client.trade_event_journal_page(runtime_id, after, 500)
+            .map_err(|error| format!("trade_event_journal_read_failed:{error}"))?;
+        let (next, count) = apply_trade_event_page(&body, mirror, after)?;
+        if count == 0 { break; }
+        after = next;
+        if count < 500 { break; }
+    }
+    // The durable ingest cursor is independent from the replay page cursor.
+    let first = client.trade_event_journal_page(runtime_id, None, 1)
+        .map_err(|error| format!("trade_event_journal_cursor_read_failed:{error}"))?;
+    let raw = json_raw_value(&first, "ingest_cursor")
+        .ok_or("trade_event_journal_missing_ingest_cursor")?;
+    if raw.trim() == "null" { return Ok(None); }
+    Ok(Some((
+        trade_event_u64(raw, "slot")?,
+        trade_event_u64(raw, "transaction_index")?,
+        u32::try_from(trade_event_u64(raw, "event_index")?)
+            .map_err(|_| "trade_event_cursor_index_overflow")?,
+    )))
+}
+
+fn sync_confirmed_trade_events(
+    client: &PaperLedgerClient, runtime_id: &str, mirror: &mut CurveMirror,
+    mut cursor: Option<(u64, u64, u32)>,
+) -> Result<(Option<(u64, u64, u32)>, usize), String> {
+    let mut total = 0usize;
+    loop {
+        let body = client.confirmed_trade_events(cursor, 100)
+            .map_err(|error| format!("confirmed_trade_event_fetch_failed:{error}"))?;
+        if json_field(&body, "status") != Some("ok")
+            || json_field(&body, "execution_authorized") != Some("false") {
+            return Err("confirmed_trade_event_feed_degraded_or_authorized".into());
+        }
+        let array = json_raw_value(&body, "events").ok_or("trade_event_feed_missing_events")?;
+        let objects = trade_event_array_objects(array)?;
+        if objects.is_empty() { break; }
+        let mut decoded = Vec::with_capacity(objects.len());
+        let mut last = cursor;
+        for object in &objects {
+            let event = decode_confirmed_trade_event(object)?;
+            let key = trade_event_cursor(&event);
+            if last.map(|old| key <= old).unwrap_or(false) {
+                return Err("trade_event_feed_order_regression".into());
+            }
+            last = Some(key);
+            decoded.push(event);
+        }
+        let end = last.ok_or("trade_event_feed_cursor_missing")?;
+        client.persist_trade_event_batch(runtime_id, array, end)
+            .map_err(|error| format!("trade_event_journal_persist_failed:{error}"))?;
+        for event in decoded {
+            mirror.apply(event).map_err(|error| format!("curve_mirror_apply_failed:{error:?}"))?;
+        }
+        cursor = Some(end);
+        total += objects.len();
+        if objects.len() < 100 { break; }
+    }
+    Ok((cursor, total))
 }
 
 fn run() -> Result<(), String> {
