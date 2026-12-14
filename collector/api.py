@@ -4117,7 +4117,7 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
                           quote_mint,ix_name,event_timestamp
                         )) AS payload_variants
                  FROM collector_pump_trade_events
-                 WHERE provider_id=ANY($1::text[]) AND transaction_index IS NOT NULL
+                 WHERE provider_id=ANY($1::text[]) AND transaction_index IS NOT NULL\n                   AND fee_recipient IS NOT NULL
                  GROUP BY signature,event_index,slot,transaction_index
                  HAVING COUNT(DISTINCT provider_id)=2
                     AND COUNT(DISTINCT ROW(
