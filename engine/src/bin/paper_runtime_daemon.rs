@@ -2008,7 +2008,7 @@ fn execute_review_exit_if_ready(
 fn persist_and_apply_market_directives(
     client: &PaperLedgerClient, account_id: &str, book: &mut PaperBook,
     runtime: &mut AdaptiveNetEdgeRuntime, market_concurrency: usize,
-) -> Result<(usize, u128, u128), String> {
+) -> Result<(usize, u128, u128, u128), String> {
     let positions = book.positions().into_iter().filter(|position| !position.closed)
         .map(|position| (position.position_id.clone(), position.mint.clone(), position.entry_bucket)).collect::<Vec<_>>();
     let mints = positions.iter().map(|(_, mint, _)| mint.clone()).collect::<Vec<_>>();
@@ -2028,9 +2028,11 @@ fn persist_and_apply_market_directives(
     let position_snapshots = positions.iter()
         .filter_map(|(position_id, _, _)| book.position(position_id).cloned())
         .collect::<Vec<_>>();
+    let exit_quote_fetch_started = Instant::now();
     let mut fresh_sell_quotes = load_position_exit_quotes(
         client, &position_snapshots, market_concurrency,
     );
+    let exit_quote_fetch_ms = exit_quote_fetch_started.elapsed().as_millis();
     let position_processing_started = Instant::now();
     let mut directives_written = 0usize;
     let cause_before = book.risk_state().entry_freeze_cause.clone();
@@ -2262,12 +2264,13 @@ fn persist_and_apply_market_directives(
             }
         }
         println!(
-            "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"market_position_observed\",\"position_id\":\"{}\",\"mint\":\"{}\",\"regime\":\"{:?}\",\"actions\":\"{:?}\",\"market_data_fresh\":{},\"feed_healthy\":{},\"onchain_evidence_fresh\":{},\"onchain_events_5m\":{},\"unique_buyers_30s\":{},\"unique_sellers_30s\":{},\"creator_sold_60s\":{:?},\"provider_agreement_pct\":{:?},\"net_quote_flow_ratio_pct\":{:?},\"top_wallet_flow_share_pct\":{:?},\"sell_quote_fresh\":false}}",
+            "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"market_position_observed\",\"position_id\":\"{}\",\"mint\":\"{}\",\"regime\":\"{:?}\",\"actions\":\"{:?}\",\"market_data_fresh\":{},\"feed_healthy\":{},\"onchain_evidence_fresh\":{},\"onchain_events_5m\":{},\"unique_buyers_30s\":{},\"unique_sellers_30s\":{},\"creator_sold_60s\":{:?},\"provider_agreement_pct\":{:?},\"net_quote_flow_ratio_pct\":{:?},\"top_wallet_flow_share_pct\":{:?},\"sell_quote_fresh\":{}}}",
             position_id, mint, decision.regime, decision.actions, context.market_data_fresh,
             context.feed_healthy, context.onchain_evidence_fresh, context.onchain_event_count_5m,
             context.onchain_unique_buyers_30s, context.onchain_unique_sellers_30s,
             context.onchain_creator_sold_60s, context.onchain_provider_agreement_coverage_pct,
-            context.onchain_net_flow_ratio_pct, context.onchain_top_wallet_share_pct
+            context.onchain_net_flow_ratio_pct, context.onchain_top_wallet_share_pct,
+            sell_quote_fresh
         );
         println!(
             "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"indicator_analysis\",\"position_id\":\"{}\",\"ohlcv_fresh\":{},\"candle_count\":{},\"ohlcv_reason\":\"{}\",\"alignment\":{:?},\"conflict_ratio\":{:?},\"trend_strength\":{:?},\"volatility_ratio\":{:?}}}",
@@ -2278,7 +2281,7 @@ fn persist_and_apply_market_directives(
     }
     let position_processing_ms = position_processing_started.elapsed().as_millis();
     persist_cycle_entry_freeze(client, account_id, book, &cause_before, paused_before, cycle_freeze)?;
-    Ok((directives_written, market_fetch_ms, position_processing_ms))
+    Ok((directives_written, market_fetch_ms, exit_quote_fetch_ms, position_processing_ms))
 }
 
 fn stronger_entry_freeze<'a>(current: Option<&'a str>, next: &'a str) -> &'a str {
@@ -2886,7 +2889,7 @@ fn run() -> Result<(), String> {
                     (0, Some(error))
                 }
             };
-        let (directives, market_fetch_ms, position_processing_ms) =
+        let (directives, market_fetch_ms, exit_quote_fetch_ms, position_processing_ms) =
             match persist_and_apply_market_directives(&client, &account_id, &mut book, &mut runtime, market_concurrency) {
                 Ok(result) => result,
                 Err(error) => {
@@ -2944,9 +2947,9 @@ fn run() -> Result<(), String> {
                         .or_else(|| Some("learning_calibration_not_ready".to_string()));
                 }
                 println!(
-                    "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"{}\",\"cycle\":{},\"positions\":{},\"new_closed_outcomes\":{},\"directives_persisted\":{},\"entries_frozen\":{},\"strategy_paused\":{},\"reconcile_ms\":{},\"market_context_fetch_ms\":{},\"position_processing_ms\":{},\"cycle_ms\":{},\"market_context_concurrency\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
+                    "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"{}\",\"cycle\":{},\"positions\":{},\"new_closed_outcomes\":{},\"directives_persisted\":{},\"entries_frozen\":{},\"strategy_paused\":{},\"reconcile_ms\":{},\"market_context_fetch_ms\":{},\"exit_quote_fetch_ms\":{},\"position_processing_ms\":{},\"cycle_ms\":{},\"market_context_concurrency\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
                     heartbeat_status, cycles, book.positions().len(), outcomes, directives, book.risk_state().new_entries_frozen,
-                    book.risk_state().strategy_paused, reconcile_ms, market_fetch_ms, position_processing_ms,
+                    book.risk_state().strategy_paused, reconcile_ms, market_fetch_ms, exit_quote_fetch_ms, position_processing_ms,
                     cycle_started.elapsed().as_millis(), market_concurrency
                 );
                 client.record_runtime_heartbeat(
