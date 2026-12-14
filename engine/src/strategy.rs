@@ -732,6 +732,35 @@ mod tests {
     }
 
     #[test]
+    fn curve_mirror_observation_is_provenance_only_and_cannot_change_entry_decision() {
+        let mut baseline = fixture();
+        let expected = evaluate_entry(&baseline);
+        baseline.curve_mirror_observation = Some(CurveMirrorObservation {
+            source: "confirmed_dual_provider_trade_event_journal".into(),
+            mint: "11111111111111111111111111111111".into(),
+            signature: "11111111111111111111111111111111".into(),
+            slot: 100,
+            transaction_index: 2,
+            event_index: 1,
+            current_feed_slot: Some(101),
+            age_slots: Some(1),
+            provider_agreement_count: 2,
+            confirmed: true,
+            virtual_sol_reserves: 1,
+            virtual_token_reserves: 1,
+            real_sol_reserves: 1,
+            real_token_reserves: 1,
+            fee_basis_points: 10_000,
+            creator_fee_basis_points: 0,
+            observed_events: 1,
+            recorded_at_ms: 1,
+            execution_ready: false,
+            indicative_only: true,
+        });
+        assert_eq!(evaluate_entry(&baseline), expected);
+    }
+
+    #[test]
     fn risk_diagnostics_do_not_label_missing_market_or_launch_data_as_failure() {
         let mut missing_market = fixture();
         missing_market.snapshot.top10_holder_pct = None;
