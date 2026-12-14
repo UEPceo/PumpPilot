@@ -136,6 +136,11 @@ services:
       COLLECTOR_PUBLICNODE_GRPC_TOKEN: ${COLLECTOR_PUBLICNODE_GRPC_TOKEN:-}
       COLLECTOR_PUBLICNODE_GRPC_STALE_SECONDS: ${COLLECTOR_PUBLICNODE_GRPC_STALE_SECONDS:-45}
       COLLECTOR_PUBLICNODE_GRPC_RECONNECT_MAX_SECONDS: ${COLLECTOR_PUBLICNODE_GRPC_RECONNECT_MAX_SECONDS:-30}
+      # Optional read-only Jito regional RTT probes. Disabled by default; never sends bundles.
+      JITO_REGION_PROBE_ENABLED: ${JITO_REGION_PROBE_ENABLED:-false}
+      JITO_BLOCK_ENGINE_URLS: ${JITO_BLOCK_ENGINE_URLS:-}
+      JITO_REGION_PROBE_INTERVAL_SECONDS: ${JITO_REGION_PROBE_INTERVAL_SECONDS:-60}
+      JITO_REGION_PROBE_TIMEOUT_SECONDS: ${JITO_REGION_PROBE_TIMEOUT_SECONDS:-1.5}
       # Optional tiebreaker provider C (Alchemy): witness and decode
       # tiebreaker only, no websocket, no quorum vote. Optional so the
       # collector still starts with only the A/B pair configured.
