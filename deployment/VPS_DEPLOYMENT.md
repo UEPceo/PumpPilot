@@ -108,7 +108,7 @@ SOLANA_PROVIDER_C_HTTP=https://solana-mainnet.g.alchemy.com/v2/<key>
 SOLANA_PROVIDER_C_MONTHLY_CU_BUDGET=5000000
 ```
 
-The collector Compose defaults are deliberately conservative: two HTTP workers, a 200-item in-memory decode queue, durable retry batches of twenty every 15 seconds, a 15-minute retry age, and a 60%/25% queue high/low watermark. Durable retries pause while fresh websocket work is backlogged. Pending raw rows older than 48 hours are marked `expired` (migration 062) in batches of 5000 and then removed by the existing terminal-row retention; terminal rows older than 48 hours are deleted in small batches. Token-risk sampling is limited to one mint per refresh cycle. Shutdown allows up to 180 seconds to drain queued work. These values preserve RPC headroom; do not increase concurrency or shorten provider pacing until observed request-unit and 429 telemetry justifies it. Raw notifications remain persisted even when they are not hydrated immediately.
+The collector Compose defaults are deliberately conservative: two HTTP workers, a 200-item in-memory decode queue, durable retry batches of twenty every 15 seconds, a 15-minute retry age, and a 60%/25% queue high/low watermark. Durable retries pause while fresh websocket work is backlogged. Pending raw rows older than 48 hours are marked `expired` (migration 062) in batches of 250 and retained for a further 48-hour audit window before deletion; other terminal rows older than 48 hours are deleted in batches of 500. Token-risk sampling is limited to one mint per refresh cycle. Shutdown allows up to 180 seconds to drain queued work. These values preserve RPC headroom; do not increase concurrency or shorten provider pacing until observed request-unit and 429 telemetry justifies it. Raw notifications remain persisted even when they are not hydrated immediately.
 
 ### Collector knobs: `.env.example` vs Compose vs code defaults
 
@@ -120,7 +120,7 @@ only ever take the code default, whatever `.env.example` says.
 | Knob | `deployment/.env.example` | Compose default | Code default | Actually runs when `.env` is copied from the example |
 | --- | --- | --- | --- | --- |
 | `COLLECTOR_PENDING_RETRY_BATCH_SIZE` | 20 | 20 | 20 | 20 (PR #356; Compose used to default to 2, which silently overrode the code default) |
-| `COLLECTOR_PENDING_EXPIRY_HOURS` / `COLLECTOR_PENDING_EXPIRY_BATCH` | 48 / 5000 | 48 / 5000 (now passed through) | 48 / 5000 | 48 / 5000 (Compose did not pass these before, so the example values never took effect) |
+| `COLLECTOR_PENDING_EXPIRY_HOURS` / `COLLECTOR_PENDING_EXPIRY_BATCH` | 48 / 250 | 48 / 250 (now passed through) | 48 / 250 | 48 / 250 (Compose passes the configured safe batch) |
 | `TOKEN_RISK_REFRESH_SECONDS` | 180 | 60 | 180 | 180 from the example; 60 only when the variable is unset in `.env` |
 | `COLLECTOR_SLOT_REGRESSION_TOLERANCE_SLOTS` | — (not listed) | — (not passed) | 32 | 32; a slot dip of 32 or fewer slots never latches `integrity_blocked` (PR #353) |
 | `COLLECTOR_MAX_HTTP_CONCURRENCY`, `COLLECTOR_MAX_PENDING_DECODE`, `COLLECTOR_PENDING_RETRY_INTERVAL_SECONDS`, `COLLECTOR_PENDING_MAX_AGE_SECONDS`, `COLLECTOR_SHUTDOWN_GRACE_SECONDS`, `TOKEN_RISK_BATCH_SIZE`, `COLLECTOR_RPC_MIN_INTERVAL_SECONDS`, `COLLECTOR_RPC_429_COOLDOWN_SECONDS` | as in example | same as example | same | as in example |
@@ -152,7 +152,7 @@ docker compose --env-file deployment/.env -f deployment/docker-compose.yml ps
 docker compose --env-file deployment/.env -f deployment/docker-compose.yml logs -f collector paper-runtime
 ```
 
-The API and collector image entrypoint applies ordered SQL migrations before the service process starts, including when Compose reuses an older one-shot migrate container. The first boot after the raw-table indexes can take tens of minutes; the API health check allows that startup and becomes healthy as soon as `/health` responds. The Rust paper runtime waits for API health and refuses readiness if account/ledger/learner recovery fails. A failed runtime must be investigated; do not bypass reconciliation. Terminal raw notifications older than 48 hours are deleted in small batches. Pending rows older than 48 hours are first marked `expired` (migration 062) and then removed by the same terminal retention; they are not kept indefinitely. Retry rows are reprocessed in batches of 20 until their attempts are exhausted.
+The API and collector image entrypoint applies ordered SQL migrations before the service process starts, including when Compose reuses an older one-shot migrate container. The first boot after the raw-table indexes can take tens of minutes; the API health check allows that startup and becomes healthy as soon as `/health` responds. The Rust paper runtime waits for API health and refuses readiness if account/ledger/learner recovery fails. A failed runtime must be investigated; do not bypass reconciliation. Terminal raw notifications older than 48 hours are deleted in small batches. Pending rows older than 48 hours are first marked `expired` (migration 062), then retained for another full 48-hour terminal-retention interval measured from `last_decode_attempt_at` before deletion. This preserves an auditable expiry window. Retry rows are reprocessed in batches of 20 until their attempts are exhausted.
 
 ## PAPER localnet worker (opt-in, disabled by default)
 

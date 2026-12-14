@@ -171,12 +171,10 @@ services:
       COLLECTOR_PENDING_RETRY_QUEUE_HIGH_WATERMARK: ${COLLECTOR_PENDING_RETRY_QUEUE_HIGH_WATERMARK:-0.60}
       COLLECTOR_PENDING_RETRY_QUEUE_LOW_WATERMARK: ${COLLECTOR_PENDING_RETRY_QUEUE_LOW_WATERMARK:-0.25}
       COLLECTOR_PENDING_MAX_AGE_SECONDS: ${COLLECTOR_PENDING_MAX_AGE_SECONDS:-900}
-      # Pending rows older than this are marked `expired` (migration 062) and
-      # then removed by the existing terminal-row retention. These knobs were
-      # in deployment/.env.example but never passed to the container before;
-      # without them only the code defaults (48 h / 5000 rows) ever applied.
+      # Pending rows older than this are marked `expired` (migration 062).
+      # Expiry batches are deliberately small to bound DB lock and WAL pressure.
       COLLECTOR_PENDING_EXPIRY_HOURS: ${COLLECTOR_PENDING_EXPIRY_HOURS:-48}
-      COLLECTOR_PENDING_EXPIRY_BATCH: ${COLLECTOR_PENDING_EXPIRY_BATCH:-5000}
+      COLLECTOR_PENDING_EXPIRY_BATCH: ${COLLECTOR_PENDING_EXPIRY_BATCH:-250}
       COLLECTOR_SHUTDOWN_GRACE_SECONDS: ${COLLECTOR_SHUTDOWN_GRACE_SECONDS:-180}
       TOKEN_RISK_BATCH_SIZE: ${TOKEN_RISK_BATCH_SIZE:-1}
       TOKEN_RISK_REFRESH_SECONDS: ${TOKEN_RISK_REFRESH_SECONDS:-60}
