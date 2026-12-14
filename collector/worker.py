@@ -1622,9 +1622,9 @@ async def consume_publicnode_yellowstone(
         raise RuntimeError("publicnode_yellowstone_provider_binding_invalid")
     program_ids = sorted({entry["program_id"] for entry in registry.values()})
     metrics = YELLOWSTONE_STREAM_METRICS
-    latest_observed_slot = 0
     delay = 1.0
     while True:
+        latest_observed_slot = 0
         try:
             first_update = True
             async for update in publicnode_yellowstone_updates(config, program_ids):
