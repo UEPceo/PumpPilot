@@ -198,6 +198,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Format observer sources
+        run: cargo fmt --manifest-path engine/yellowstone-observer/Cargo.toml
       - name: Check formatting
         run: cargo fmt --manifest-path engine/yellowstone-observer/Cargo.toml -- --check
       - name: Generate and verify pinned dependency lock
@@ -211,6 +213,15 @@ jobs:
         with:
           name: pumppilot-rust-yellowstone-observer-cargo-lock
           path: engine/yellowstone-observer/Cargo.lock
+          if-no-files-found: error
+          retention-days: 7
+      - name: Publish formatted sources for deterministic review
+        uses: actions/upload-artifact@v4
+        with:
+          name: pumppilot-rust-yellowstone-observer-formatted-sources
+          path: |
+            engine/yellowstone-observer/build.rs
+            engine/yellowstone-observer/src/main.rs
           if-no-files-found: error
           retention-days: 7
 
