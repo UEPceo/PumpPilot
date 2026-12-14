@@ -181,6 +181,10 @@ class MarketReplayTests(unittest.TestCase):
         self.assertNotEqual(report["ending_balance_usd"], "10000")
         self.assertEqual(len(report["trace"]), 1)
         self.assertFalse(report["execution_quote"])
+        self.assertEqual(report["replay_semantics"], "indicative_snapshot_counterfactual_not_executable")
+        self.assertEqual(report["profitability_gate_scope"], "snapshot_model_only_not_execution_profitability")
+        self.assertEqual(report["execution_readiness"], "not_executable_missing_size_specific_quotes_and_onchain_cost_provenance")
+        self.assertFalse(report["rust_entry_authorized"])
         self.assertFalse(report["live_orders"])
         self.assertFalse(report["synthetic_market_returns"])
 
