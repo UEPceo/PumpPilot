@@ -4093,7 +4093,7 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
         rows = await conn.fetch(
             """WITH corroborated AS (
                  SELECT signature,event_index,slot,transaction_index,
-                        MIN(mint) AS mint, MIN(user_wallet) AS user_wallet,
+                        MIN(mint) AS mint, MIN(user_wallet) AS user_wallet,\n                        MIN(fee_recipient) AS fee_recipient,
                         BOOL_AND(is_buy) AS is_buy,
                         MIN(sol_amount)::text AS sol_amount,
                         MIN(token_amount)::text AS token_amount,
@@ -4121,7 +4121,7 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
                  GROUP BY signature,event_index,slot,transaction_index
                  HAVING COUNT(DISTINCT provider_id)=2
                     AND COUNT(DISTINCT ROW(
-                      mint,user_wallet,is_buy,sol_amount,token_amount,
+                      mint,user_wallet,fee_recipient,is_buy,sol_amount,token_amount,
                       virtual_sol_reserves,virtual_token_reserves,
                       real_sol_reserves,real_token_reserves,fee_basis_points,fee,
                       creator,creator_fee_basis_points,creator_fee,block0_fee,
