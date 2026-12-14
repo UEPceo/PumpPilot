@@ -1622,6 +1622,7 @@ async def consume_publicnode_yellowstone(
         raise RuntimeError("publicnode_yellowstone_provider_binding_invalid")
     program_ids = sorted({entry["program_id"] for entry in registry.values()})
     metrics = YELLOWSTONE_STREAM_METRICS
+    latest_observed_slot = 0
     delay = 1.0
     while True:
         try:
@@ -1641,6 +1642,7 @@ async def consume_publicnode_yellowstone(
                 if kind == "slot":
                     slot = int(update.slot.slot)
                     if slot > 0:
+                        latest_observed_slot = max(latest_observed_slot, slot)
                         await update_heartbeat(pool, provider.provider_id, slot)
                     continue
                 if kind != "transaction":
@@ -1734,6 +1736,7 @@ async def consume_publicnode_yellowstone(
                     prefiltered_raw_rows=prefiltered_rows,
                     queue_accepted_raw_rows=queue_accepted_rows,
                     receive_to_queue_ms=(time.monotonic() - stream_received_monotonic) * 1000.0,
+                    slot_offset=(latest_observed_slot - slot) if latest_observed_slot > slot else None,
                     persist_ms=persist_ms,
                     queue_dispatch_ms=queue_dispatch_ms,
                 )
