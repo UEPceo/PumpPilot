@@ -53,6 +53,17 @@ class SlotCoverageEvidenceTests(unittest.TestCase):
         }
         self.assertIsNone(block_evidence(block, {PROGRAM}))
 
+    def test_versioned_transaction_without_loaded_addresses_fails_closed(self):
+        block = {
+            "blockhash": "hash-a",
+            "parentSlot": 99,
+            "transactions": [transaction("sig-a", ["wallet"])],
+        }
+        block["transactions"][0]["transaction"]["message"]["addressTableLookups"] = [
+            {"accountKey": "lookup-table"}
+        ]
+        self.assertIsNone(block_evidence(block, {PROGRAM}))
+
     def test_duplicate_signatures_fail_closed(self):
         block = {
             "blockhash": "hash-a",
