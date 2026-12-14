@@ -299,10 +299,12 @@ async fn stream_once(
                     }
                 }
                 window.record_latency(received.elapsed().as_secs_f64() * 1000.0);
-                window.emit_if_due();
             }
             _ => {}
         }
+        // Flush on any stream activity, including slot/ping updates, so quiet
+        // Pump.fun windows still produce bounded zero-activity telemetry.
+        window.emit_if_due();
     }
 }
 
