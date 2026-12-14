@@ -68,7 +68,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         real_sol_reserves,real_token_reserves,fee_basis_points,fee,creator,
                         creator_fee_basis_points,creator_fee,block0_fee,quote_mint,ix_name,
                         event_timestamp,observed_at,received_at,decoder_version)
-                       VALUES($1,0,$2,1234,17,$3,$4,TRUE,100,200,1000,2000,900,1900,
+                       VALUES($1,0,$2,1234,17,$3,$4,$4,TRUE,100,200,1000,2000,900,1900,
                               95,1,$4,30,1,2,NULL,'buy',1765000000,$5,$5,'integration-test')
                        ON CONFLICT(signature,event_index,provider_id) DO NOTHING""",
                     "6" * 64, provider, MINT, WALLET, now,
@@ -76,7 +76,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             # Same signature/order but a conflicting payload must not be emitted.
             await conn.execute(
                 """INSERT INTO collector_pump_trade_events
-                   (signature,event_index,provider_id,slot,transaction_index,mint,user_wallet,is_buy,
+                   (signature,event_index,provider_id,slot,transaction_index,mint,user_wallet,fee_recipient,is_buy,
                     sol_amount,token_amount,virtual_sol_reserves,virtual_token_reserves,
                     real_sol_reserves,real_token_reserves,fee_basis_points,fee,creator,
                     creator_fee_basis_points,creator_fee,block0_fee,quote_mint,ix_name,
