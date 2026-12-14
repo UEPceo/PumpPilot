@@ -4090,6 +4090,44 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
                 "reason": "two_fresh_independent_providers_required",
                 "provider_ids": provider_ids, "events": [], "next_cursor": None,
             })
+        unindexed = await conn.fetchval(
+            """SELECT EXISTS (
+                 SELECT 1 FROM collector_pump_trade_events
+                 WHERE provider_id=ANY($1::text[]) AND transaction_index IS NULL
+                   AND fee_recipient IS NOT NULL AND slot >= $2
+                   AND received_at >= now()-interval '30 minutes'
+               )""",
+            provider_ids, after_slot,
+        )
+        if unindexed:
+            return web.json_response({
+                "schema_version": 1, "status": "degraded",
+                "reason": "recent_trade_event_missing_transaction_index",
+                "provider_ids": provider_ids, "events": [], "next_cursor": None,
+                "execution_authorized": False,
+            })
+        gap = await conn.fetchrow(
+            """SELECT slot,transaction_index,event_index,
+                      CASE WHEN COUNT(DISTINCT provider_id) <> 2
+                           THEN 'provider_observation_missing'
+                           ELSE 'provider_payload_mismatch' END AS reason
+               FROM collector_pump_trade_events
+               WHERE provider_id=ANY($1::text[]) AND transaction_index IS NOT NULL
+                 AND fee_recipient IS NOT NULL
+                 AND (slot,transaction_index,event_index)>($2::bigint,$3::bigint,$4::integer)
+               GROUP BY signature,event_index,slot,transaction_index
+               HAVING COUNT(DISTINCT provider_id) <> 2
+                   OR COUNT(DISTINCT ROW(
+                     mint,user_wallet,fee_recipient,is_buy,sol_amount,token_amount,
+                     virtual_sol_reserves,virtual_token_reserves,real_sol_reserves,
+                     real_token_reserves,fee_basis_points,fee,creator,
+                     creator_fee_basis_points,creator_fee,block0_fee,quote_mint,
+                     ix_name,event_timestamp
+                   )) <> 1
+               ORDER BY slot,transaction_index,event_index
+               LIMIT 1""",
+            provider_ids, after_slot, after_tx, after_event,
+        )
         rows = await conn.fetch(
             """WITH corroborated AS (
                  SELECT signature,event_index,slot,transaction_index,
@@ -4135,9 +4173,13 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
                FROM corroborated c
                LEFT JOIN collector_slot_coverage sc ON sc.slot=c.slot
                WHERE (c.slot,c.transaction_index,c.event_index)>($2::bigint,$3::bigint,$4::integer)
+                 AND ($6::bigint IS NULL OR
+                      (c.slot,c.transaction_index,c.event_index)<($6::bigint,$7::bigint,$8::integer))
                ORDER BY c.slot,c.transaction_index,c.event_index
                LIMIT $5""",
             provider_ids, after_slot, after_tx, after_event, limit,
+            gap["slot"] if gap else None, gap["transaction_index"] if gap else None,
+            gap["event_index"] if gap else None,
         )
     events = [{
         "signature": row["signature"], "event_index": int(row["event_index"]),
@@ -4166,10 +4208,27 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
             "after_transaction_index": last["transaction_index"],
             "after_event_index": last["event_index"],
         }
+    if gap is not None and not events:
+        return web.json_response({
+            "schema_version": 1, "status": "degraded",
+            "reason": gap["reason"], "blocking_gap": {
+                "slot": int(gap["slot"]),
+                "transaction_index": int(gap["transaction_index"]),
+                "event_index": int(gap["event_index"]),
+            },
+            "provider_ids": provider_ids, "events": [], "next_cursor": None,
+            "execution_authorized": False,
+        })
     return web.json_response({
         "schema_version": 1, "status": "ok", "provider_ids": provider_ids,
         "ordering": ["slot", "transaction_index", "event_index"],
         "events": events, "next_cursor": next_cursor,
+        "blocking_gap": None if gap is None else {
+            "slot": int(gap["slot"]),
+            "transaction_index": int(gap["transaction_index"]),
+            "event_index": int(gap["event_index"]),
+            "reason": gap["reason"],
+        },
         "execution_authorized": False,
     })
 
