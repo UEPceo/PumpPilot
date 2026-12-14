@@ -846,7 +846,7 @@ Actualizar esta sección al alcanzar cada criterio de salida: fecha, commit/PR, 
 - No se aplica globalmente el intervalo RPC de 50 ms ni concurrencia 12 propuestos en el documento: pueden agravar 429, WAL y colas. La configuración de producción no se altera automáticamente.
 - LIVE, firma y broadcast siguen bloqueados. Ningún wakeup puede crear un intent autorizado, fill ni execution_ready.
 
-## 14 dic 2026 — Auditoría de ULL + Adaptive Profit Pack (pendiente de integración de código)
+## 14 dic 2026 — Auditoría e integración por fases de ULL + Adaptive Profit Pack
 
 ### Aceptado como dirección técnica
 - Persistir TradeEvent de Pump.fun desde la misma transacción ya hidratada por el worker: importes, reservas post-trade y fees por observación/proveedor, sin RPC adicional.
@@ -865,7 +865,7 @@ Actualizar esta sección al alcanzar cada criterio de salida: fecha, commit/PR, 
 8. El benchmark del paquete es sintético y mide CPU local; no demuestra latencia Yellowstone→PAPER ni objetivo 100–150 ms.
 
 ### Secuencia de integración segura
-- Fase A: migración 076 + decoder Python/Rust + tests cruzados; persistencia opt-in después del quorum dual ya existente.
+- Fase A (PR #519, parcial): migración 076, decoder Python de inner TradeEvent y persistencia opt-in desde transacciones ya hidratadas; queda el decoder Rust y la paridad cruzada. CI debe quedar verde antes de merge.
 - Fase B: estudio de edge con consenso multi-provider, fees observados y costes completos; mantener insufficient_evidence como resultado por defecto.
 - Fase C: mirror/latency/decision funnel con pruebas de gap, resync, orden, parity y benchmark; sin autorización directa.
 - Fase D: conectar salidas y sizing a cotizaciones netas frescas y fills PAPER confirmados.
