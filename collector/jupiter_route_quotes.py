@@ -42,13 +42,14 @@ def _request_interval() -> float:
 
 
 def next_quote_poll_delay(batch_count: int, batch_limit: int, poll_seconds: int,
-                          *, rate_limited: bool = False) -> int:
+                          *, rate_limited: bool = False,
+                          cycle_failed: bool = False) -> int:
     """Drain a saturated backlog sooner without shortening provider request pacing.
 
     A 429 keeps the configured cooldown; otherwise a full batch schedules the
     next non-overlapping cycle after the existing 15-second minimum.
     """
-    if rate_limited or batch_count < batch_limit:
+    if rate_limited or cycle_failed or batch_count < batch_limit:
         return poll_seconds
     return min(poll_seconds, 15)
 
@@ -400,6 +401,7 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
         while True:
             cycle_started = time.monotonic()
             cycle_rate_limited = False
+            cycle_failed = False
             rows = []
             try:
                 async with pool.acquire() as conn:
@@ -437,6 +439,7 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
+                        cycle_failed = True
                         reason = str(exc).lower()
                         if "429" in reason or "rate_limit" in reason or "rate limited" in reason:
                             cycle_rate_limited = True
@@ -445,10 +448,12 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                cycle_failed = True
                 LOG.warning("jupiter_route_quote_cycle_failed error=%s", type(exc).__name__)
             cycle_ms = (time.monotonic() - cycle_started) * 1000
             next_delay = next_quote_poll_delay(
                 len(rows), BATCH_LIMIT, POLL_SECONDS, rate_limited=cycle_rate_limited,
+                cycle_failed=cycle_failed,
             )
             LOG.info(
                 "jupiter_route_quote_cycle batch=%s batch_limit=%s rate_limited=%s "
