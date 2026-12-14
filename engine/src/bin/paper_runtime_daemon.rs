@@ -2959,6 +2959,25 @@ fn run() -> Result<(), String> {
     if !(1..=32).contains(&market_concurrency) { return Err("market_context_concurrency_must_be_1_to_32".into()); }
     let client = PaperLedgerClient::new(&base_url, &secret, Duration::from_secs(5))
         .map_err(|e| e.to_string())?;
+    let trade_event_feed_enabled = match env::var("PAPER_TRADE_EVENT_FEED_ENABLED")
+        .unwrap_or_else(|_| "false".into()).as_str() {
+        "true" | "1" => true,
+        "false" | "0" => false,
+        _ => return Err("invalid_paper_trade_event_feed_enabled".into()),
+    };
+    let mut curve_mirror = CurveMirror::new();
+    let mut trade_event_cursor = if trade_event_feed_enabled {
+        let replay_started = Instant::now();
+        let cursor = replay_trade_event_journal(&client, &account_id, &mut curve_mirror)?;
+        println!(
+            "paper_runtime_trade_event_journal_restored events={} curves={} cursor_present={} duration_ms={}",
+            curve_mirror.get(&[0u8; 32]).is_some() as u8,
+            curve_mirror.len(), cursor.is_some(), replay_started.elapsed().as_millis()
+        );
+        cursor
+    } else {
+        None
+    };
     let started_at_ms = now_ms();
     let instance_id = format!("paper-runtime-{}", started_at_ms);
 
@@ -3090,6 +3109,30 @@ fn run() -> Result<(), String> {
         if !maintenance_due { continue; }
         next_maintenance = Instant::now() + maintenance_interval;
         cycles += 1;
+        if trade_event_feed_enabled {
+            match sync_confirmed_trade_events(
+                &client, &account_id, &mut curve_mirror, trade_event_cursor,
+            ) {
+                Ok((cursor, applied)) => {
+                    trade_event_cursor = cursor;
+                    let _ = client.sync_entry_freeze(&account_id, "release_stale");
+                    if applied > 0 {
+                        println!(
+                            "paper_runtime_trade_event_feed_applied events={} curves={} cursor_slot={}",
+                            applied, curve_mirror.len(),
+                            trade_event_cursor.map(|value| value.0).unwrap_or(0)
+                        );
+                    }
+                }
+                Err(error) => {
+                    let _ = client.sync_entry_freeze(&account_id, "latch_stale");
+                    eprintln!(
+                        "paper_runtime_trade_event_feed_degraded={} entries_frozen=true",
+                        safe_heartbeat_error(&error)
+                    );
+                }
+            }
+        }
         if last_calibration_refresh.elapsed() >= Duration::from_secs(60) {
             let previous_mode = calibration.calibration_mode_enabled;
             calibration = evaluate_learning_calibration(&client);
