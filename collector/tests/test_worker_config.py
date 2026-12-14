@@ -105,15 +105,15 @@ class RawNotificationAtomicPrefilterTests(unittest.IsolatedAsyncioTestCase):
         raw_id = await store_raw_yellowstone_notification(
             pool, "provider-a", "signature-b", 124, "program-a",
             {"logs": ["conclusive unsupported"]}, {"transaction": "raw"},
-            "failed_transaction",
+            "failed_transaction", transaction_index=17,
         )
         self.assertEqual(raw_id, 100)
         self.assertEqual(len(pool.connection.calls), 1)
         sql, args = pool.connection.calls[0]
-        self.assertIn("decode_status,decoder_version,last_decode_attempt_at", sql)
+        self.assertIn("transaction_index", sql)
         self.assertIn("COALESCE($7,'pending')", sql)
         self.assertIn("CASE WHEN $7::text IS NULL THEN NULL ELSE $8 END", sql)
-        self.assertEqual(args[6:], ("failed_transaction", DECODER_VERSION))
+        self.assertEqual(args[6:], ("failed_transaction", DECODER_VERSION, 17))
 
     async def test_invalid_prefilter_status_is_rejected_before_database_write(self):
         from collector.worker import store_raw_notification
