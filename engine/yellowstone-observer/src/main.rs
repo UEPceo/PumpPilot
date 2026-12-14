@@ -39,16 +39,13 @@ impl Config {
     fn from_env() -> Result<Self, String> {
         let endpoint = env::var("COLLECTOR_PUBLICNODE_GRPC_ENDPOINT")
             .unwrap_or_else(|_| "solana-yellowstone-grpc.publicnode.com:443".to_string());
-        if endpoint.contains("://") || endpoint.contains('/') || !endpoint.ends_with(":443") {
-            return Err("yellowstone_endpoint_must_be_host_port_443".into());
-        }
-        let host = endpoint.trim_end_matches(":443");
-        if host.is_empty() || host.contains(':') {
-            return Err("yellowstone_endpoint_invalid".into());
+        if endpoint != "solana-yellowstone-grpc.publicnode.com:443" {
+            return Err("yellowstone_endpoint_provider_binding_invalid".into());
         }
         let token = env::var("COLLECTOR_PUBLICNODE_GRPC_TOKEN")
             .map_err(|_| "yellowstone_token_required".to_string())?;
-        if token.trim().is_empty() {
+        let token = token.trim().to_string();
+        if token.is_empty() {
             return Err("yellowstone_token_required".into());
         }
         let mut programs = vec![DEFAULT_PUMPFUN_PROGRAM.to_string()];
@@ -73,10 +70,13 @@ impl Config {
             }
             program_bytes.push(bytes);
         }
-        let stale_seconds = env::var("COLLECTOR_PUBLICNODE_GRPC_STALE_SECONDS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(45);
+        let stale_seconds = match env::var("COLLECTOR_PUBLICNODE_GRPC_STALE_SECONDS") {
+            Ok(value) => value
+                .parse::<u64>()
+                .map_err(|_| "yellowstone_stale_seconds_invalid".to_string())?,
+            Err(env::VarError::NotPresent) => 45,
+            Err(_) => return Err("yellowstone_stale_seconds_invalid".into()),
+        };
         if !(15..=300).contains(&stale_seconds) {
             return Err("yellowstone_stale_seconds_out_of_range".into());
         }
@@ -158,6 +158,8 @@ impl Window {
             "{}",
             json!({
             "service": "pumppilot-yellowstone-shadow-observer",
+            "provider": "publicnode",
+            "commitment": "confirmed",
             "window_started_at_unix": now.saturating_sub(elapsed.as_secs()),
             "window_seconds": elapsed.as_secs_f64(),
             "transactions_received": self.received,
@@ -169,7 +171,7 @@ impl Window {
             "slot_regressions": self.slot_regressions,
             "protobuf_bytes": bytes,
             "protobuf_bytes_per_second": bytes as f64 / elapsed_seconds,
-            "receive_to_parse_ms": {
+            "post_receive_identity_check_ms": {
                 "p50": p50, "p95": p95, "p99": p99, "max": max,
                 "samples": sorted.len()
             },
