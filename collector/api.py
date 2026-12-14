@@ -4370,37 +4370,62 @@ async def internal_trade_event_journal_ingest(request: web.Request) -> web.Respo
                                       else stored["event_payload"])
                     if stored["signature"] != event["signature"] or stored_payload != event:
                         raise web.HTTPConflict(text="trade_event_journal_idempotency_conflict")
-                    await conn.execute(
+                    inserted = await conn.fetchval(
                         """INSERT INTO collector_runtime_trade_event_mirror_state
                            (runtime_id,mint,slot,transaction_index,event_index,event_payload)
                            VALUES($1,$2,$3,$4,$5,$6::jsonb)
-                           ON CONFLICT(runtime_id,mint) DO UPDATE SET
-                             slot=EXCLUDED.slot,
-                             transaction_index=EXCLUDED.transaction_index,
-                             event_index=EXCLUDED.event_index,
-                             event_payload=EXCLUDED.event_payload,
-                             updated_at=now()
-                           WHERE (EXCLUDED.slot,EXCLUDED.transaction_index,EXCLUDED.event_index) >
-                                 (collector_runtime_trade_event_mirror_state.slot,
-                                  collector_runtime_trade_event_mirror_state.transaction_index,
-                                  collector_runtime_trade_event_mirror_state.event_index)""",
+                           ON CONFLICT(runtime_id,mint) DO NOTHING
+                           RETURNING 1""",
                         runtime_id, event["mint"], event["slot"], event["transaction_index"],
                         event["event_index"], event_payload,
                     )
-                # Keep the restart snapshot bounded to the newest 50k mints.
-                # The eviction index makes this a keyset delete, not a full sort.
-                await conn.execute(
-                    """DELETE FROM collector_runtime_trade_event_mirror_state
-                       WHERE runtime_id=$1
-                         AND (slot,transaction_index,event_index,mint) < (
-                           SELECT slot,transaction_index,event_index,mint
-                           FROM collector_runtime_trade_event_mirror_state
-                           WHERE runtime_id=$1
-                           ORDER BY slot DESC,transaction_index DESC,event_index DESC,mint DESC
-                           OFFSET 49999 LIMIT 1
-                         )""",
+                    if inserted:
+                        await conn.execute(
+                            """UPDATE collector_runtime_trade_event_cursors
+                               SET mirror_state_count=mirror_state_count+1
+                               WHERE runtime_id=$1""",
+                            runtime_id,
+                        )
+                    else:
+                        await conn.execute(
+                            """UPDATE collector_runtime_trade_event_mirror_state
+                               SET slot=$3,transaction_index=$4,event_index=$5,
+                                   event_payload=$6::jsonb,updated_at=now()
+                               WHERE runtime_id=$1 AND mint=$2
+                                 AND (slot,transaction_index,event_index)<($3,$4,$5)""",
+                            runtime_id, event["mint"], event["slot"], event["transaction_index"],
+                            event["event_index"], event_payload,
+                        )
+                # Prune only when a newly-seen mint pushes the durable snapshot
+                # beyond 50k. The eviction index supplies the oldest excess keys.
+                state_count = await conn.fetchval(
+                    """SELECT mirror_state_count FROM collector_runtime_trade_event_cursors
+                       WHERE runtime_id=$1""",
                     runtime_id,
                 )
+                excess = max(0, int(state_count or 0) - 50_000)
+                if excess:
+                    oldest = await conn.fetch(
+                        """SELECT mint FROM collector_runtime_trade_event_mirror_state
+                           WHERE runtime_id=$1
+                           ORDER BY slot ASC,transaction_index ASC,event_index ASC,mint ASC
+                           LIMIT $2""",
+                        runtime_id, excess,
+                    )
+                    mints_to_prune = [row["mint"] for row in oldest]
+                    if len(mints_to_prune) != excess:
+                        raise web.HTTPInternalServerError(text="trade_event_mirror_state_count_mismatch")
+                    await conn.execute(
+                        """DELETE FROM collector_runtime_trade_event_mirror_state
+                           WHERE runtime_id=$1 AND mint=ANY($2::text[])""",
+                        runtime_id, mints_to_prune,
+                    )
+                    await conn.execute(
+                        """UPDATE collector_runtime_trade_event_cursors
+                           SET mirror_state_count=mirror_state_count-$2
+                           WHERE runtime_id=$1""",
+                        runtime_id, excess,
+                    )
                 await conn.execute(
                     """UPDATE collector_runtime_trade_event_cursors
                        SET last_slot=$2,last_transaction_index=$3,last_event_index=$4,
@@ -4490,15 +4515,11 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
                 runtime_id, after_mint, limit,
             )
             cursor = await conn.fetchrow(
-                """SELECT last_slot,last_transaction_index,last_event_index
+                """SELECT last_slot,last_transaction_index,last_event_index,mirror_state_count
                    FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
                 runtime_id,
             )
-            state_count = await conn.fetchval(
-                """SELECT COUNT(*) FROM collector_runtime_trade_event_mirror_state
-                   WHERE runtime_id=$1""",
-                runtime_id,
-            )
+            state_count = 0 if cursor is None else int(cursor["mirror_state_count"])
     events = [
         json.loads(row["event_payload"]) if isinstance(row["event_payload"], str)
         else row["event_payload"] for row in rows
