@@ -10,6 +10,7 @@ from collector.publicnode_yellowstone import (
     matching_program_ids,
     notification_from_yellowstone,
     publicnode_yellowstone_updates,
+    ProcessedSignalCache,
     transaction_to_rpc_json,
     validate_publicnode_provider_binding,
 )
@@ -62,6 +63,16 @@ class PublicNodeYellowstoneConfigTests(unittest.TestCase):
                 "https://api.mainnet-beta.solana.com",
                 "solana-yellowstone-grpc.publicnode.com:443",
             )
+
+    def test_builds_processed_subscription_without_changing_confirmed_default(self):
+        confirmed = build_subscribe_request([PROGRAM])
+        processed = build_subscribe_request([PROGRAM], commitment="processed")
+        self.assertEqual(confirmed.commitment, geyser_pb2.CONFIRMED)
+        self.assertEqual(processed.commitment, geyser_pb2.PROCESSED)
+        self.assertIn("confirmed", confirmed.slots)
+        self.assertIn("processed", processed.slots)
+        with self.assertRaisesRegex(ValueError, "commitment_unsupported"):
+            build_subscribe_request([PROGRAM], commitment="finalized")
 
     def test_rejects_invalid_timing(self):
         with self.assertRaisesRegex(RuntimeError, "timing_out_of_range"):
@@ -283,3 +294,35 @@ class YellowstoneTransactionConversionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProcessedSignalCacheTests(unittest.TestCase):
+    def test_correlates_only_same_signature_and_slot(self):
+        cache = ProcessedSignalCache(capacity=4, ttl_seconds=10)
+        cache.record("sig-a", 100, 4, now=1.0)
+        self.assertEqual(cache.match_confirmed("sig-a", 100, now=1.125), 125.0)
+        self.assertIsNone(cache.match_confirmed("sig-a", 100, now=1.2))
+
+    def test_wrong_slot_or_transaction_index_is_not_correlated(self):
+        cache = ProcessedSignalCache()
+        cache.record("sig-a", 100, 4, now=1.0)
+        self.assertIsNone(cache.match_confirmed("sig-a", 101, 4, now=1.1))
+        cache.record("sig-b", 100, 4, now=1.0)
+        self.assertIsNone(cache.match_confirmed("sig-b", 100, 5, now=1.1))
+
+    def test_cache_is_bounded_and_expires(self):
+        cache = ProcessedSignalCache(capacity=2, ttl_seconds=2)
+        cache.record("a", 1, 0, now=1.0)
+        cache.record("b", 2, 0, now=1.1)
+        cache.record("c", 3, 0, now=1.2)
+        self.assertEqual(len(cache), 2)
+        self.assertIsNone(cache.match_confirmed("a", 1, now=1.3))
+        self.assertIsNone(cache.match_confirmed("b", 2, now=4.0))
+        self.assertEqual(len(cache), 0)
+
+    def test_rejects_invalid_signal_fields(self):
+        cache = ProcessedSignalCache()
+        with self.assertRaisesRegex(ValueError, "signature_invalid"):
+            cache.record("", 1, 0)
+        with self.assertRaisesRegex(ValueError, "slot_invalid"):
+            cache.record("sig", 0, 0)

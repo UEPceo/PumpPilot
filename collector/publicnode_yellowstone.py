@@ -9,6 +9,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
+import math
+import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
@@ -353,18 +356,20 @@ def matching_program_ids(transaction: dict, program_ids: list[str]) -> list[str]
     return [program_id for program_id in program_ids if program_id in keys]
 
 
-def build_subscribe_request(program_ids: list[str]):
+def build_subscribe_request(program_ids: list[str], commitment: str = "confirmed"):
     geyser_pb2, _ = _proto_modules()
     if not program_ids or any(not isinstance(item, str) or not item for item in program_ids):
         raise ValueError("yellowstone_program_ids_required")
-    request = geyser_pb2.SubscribeRequest(
-        commitment=geyser_pb2.CONFIRMED,
-    )
+    normalized = str(commitment).strip().lower()
+    commitment_value = {"confirmed": geyser_pb2.CONFIRMED, "processed": geyser_pb2.PROCESSED}.get(normalized)
+    if commitment_value is None:
+        raise ValueError("yellowstone_commitment_unsupported")
+    request = geyser_pb2.SubscribeRequest(commitment=commitment_value)
     transaction_filter = request.transactions["pump-programs"]
     transaction_filter.vote = False
     transaction_filter.failed = False
     transaction_filter.account_include.extend(sorted(set(program_ids)))
-    request.slots["confirmed"].filter_by_commitment = True
+    request.slots[normalized].filter_by_commitment = True
     return request
 
 
@@ -399,8 +404,13 @@ async def ping_publicnode_yellowstone(
         await channel.close()
 
 
-async def publicnode_yellowstone_updates(config: PublicNodeYellowstoneConfig, program_ids: list[str]):
-    """Yield one stream's updates; caller owns reconnect/backoff and health persistence."""
+async def publicnode_yellowstone_updates(
+    config: PublicNodeYellowstoneConfig, program_ids: list[str], commitment: str = "confirmed",
+):
+    """Yield one stream's updates; caller owns reconnect/backoff and health persistence.
+
+    Confirmed remains the default. Processed consumers must treat events as advisory only.
+    """
     if not config.enabled:
         raise RuntimeError("collector_publicnode_grpc_disabled")
     geyser_pb2, geyser_pb2_grpc = _proto_modules()
@@ -414,7 +424,7 @@ async def publicnode_yellowstone_updates(config: PublicNodeYellowstoneConfig, pr
     requests: asyncio.Queue = asyncio.Queue()
 
     async def request_stream():
-        yield build_subscribe_request(program_ids)
+        yield build_subscribe_request(program_ids, commitment=commitment)
         while True:
             request = await requests.get()
             if request is None:
@@ -444,3 +454,56 @@ async def publicnode_yellowstone_updates(config: PublicNodeYellowstoneConfig, pr
         if call is not None:
             call.cancel()
         await channel.close()
+
+
+class ProcessedSignalCache:
+    """Bounded ephemeral correlation cache; processed signals are never persisted as fills."""
+    def __init__(self, capacity: int = 8192, ttl_seconds: float = 30.0):
+        if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 1:
+            raise ValueError("yellowstone_processed_cache_capacity_invalid")
+        if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)) or not 1 <= ttl_seconds <= 300:
+            raise ValueError("yellowstone_processed_cache_ttl_invalid")
+        self.capacity = capacity
+        self.ttl_seconds = float(ttl_seconds)
+        self._items: OrderedDict[str, tuple[int, int, float]] = OrderedDict()
+
+    def _expire(self, now: float) -> None:
+        while self._items:
+            _signature, (_slot, _index, received) = next(iter(self._items.items()))
+            if now - received <= self.ttl_seconds:
+                break
+            self._items.popitem(last=False)
+
+    def record(self, signature: str, slot: int, transaction_index: int, now: float | None = None) -> None:
+        if not isinstance(signature, str) or not signature or len(signature) > 128:
+            raise ValueError("yellowstone_processed_signature_invalid")
+        if isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0:
+            raise ValueError("yellowstone_processed_slot_invalid")
+        if (isinstance(transaction_index, bool) or not isinstance(transaction_index, int)
+                or transaction_index < 0):
+            raise ValueError("yellowstone_processed_transaction_index_invalid")
+        received = time.monotonic() if now is None else float(now)
+        if not math.isfinite(received) or received < 0:
+            raise ValueError("yellowstone_processed_timestamp_invalid")
+        self._expire(received)
+        existing = self._items.get(signature)
+        if existing is not None:
+            # Preserve the earliest observation; a signature changing slots is not correlated.
+            if existing[0] != slot:
+                self._items.pop(signature, None)
+                return
+            return
+        self._items[signature] = (slot, transaction_index, received)
+        while len(self._items) > self.capacity:
+            self._items.popitem(last=False)
+
+    def match_confirmed(self, signature: str, slot: int, transaction_index: int | None = None, now: float | None = None) -> float | None:
+        received = time.monotonic() if now is None else float(now)
+        self._expire(received)
+        item = self._items.pop(signature, None)
+        if item is None or item[0] != slot or (transaction_index is not None and item[1] != transaction_index):
+            return None
+        return max(0.0, (received - item[2]) * 1000.0)
+
+    def __len__(self) -> int:
+        return len(self._items)

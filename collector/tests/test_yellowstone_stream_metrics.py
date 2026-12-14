@@ -35,6 +35,14 @@ class YellowstoneStreamWindowTests(unittest.TestCase):
         })
         self.assertEqual(result["queue_dispatch_latency"]["max_ms"], 0.2)
         self.assertEqual(result["latency_sample_count"], 2)
+        metrics.interval_seconds = 1.0
+        metrics.record_processed_lead(12.0)
+        metrics.record_processed_lead(18.0)
+        lead = metrics.snapshot_if_due(queue_depth=4, queue_capacity=10, now=111.0)
+        self.assertEqual(lead["processed_signal_match_count"], 2)
+        self.assertEqual(lead["processed_to_confirmed_lead_latency"], {
+            "p50_ms": 12.0, "p95_ms": 18.0, "p99_ms": 18.0, "max_ms": 18.0,
+        })
         metrics.record_pipeline(advisory_lock_ms=7.5)
         metrics.interval_seconds = 1.0
         lock_metrics = metrics.snapshot_if_due(queue_depth=0, queue_capacity=10, now=115.0)
@@ -51,6 +59,8 @@ class YellowstoneStreamWindowTests(unittest.TestCase):
         self.assertEqual(reset["queue_wait_latency"]["p50_ms"], 0.0)
         self.assertEqual(reset["queue_wait_latency"]["p99_ms"], 0.0)
         self.assertEqual(reset["slot_offset"]["p99_slots"], 0.0)
+        self.assertEqual(reset["processed_signal_match_count"], 0)
+        self.assertEqual(reset["processed_to_confirmed_lead_latency"]["p50_ms"], 0.0)
 
     def test_reports_slot_offset_and_grpc_event_rate(self):
         metrics = YellowstoneStreamWindow(interval_seconds=10, started_at=100.0)
@@ -98,6 +108,8 @@ class YellowstoneStreamWindowTests(unittest.TestCase):
         self.assertEqual(metrics.transactions_received, 0)
         with self.assertRaisesRegex(ValueError, "pipeline_latency_invalid"):
             metrics.record_pipeline(queue_wait_ms=-1.0)
+        with self.assertRaisesRegex(ValueError, "processed_lead_latency_invalid"):
+            metrics.record_processed_lead(float("nan"))
         with self.assertRaisesRegex(ValueError, "sample_limit_invalid"):
             YellowstoneStreamWindow(max_latency_samples=0)
         for value in (1.0, 2.0, 3.0):

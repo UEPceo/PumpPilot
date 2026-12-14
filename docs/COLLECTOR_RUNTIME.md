@@ -256,6 +256,20 @@ a candidate before its gRPC sibling row is persisted, the decoder may still
 make the A HTTPS call. This is intentional fail-safe behavior, not a quorum
 relaxation.
 
+An optional second subscription can observe `processed` commitment early signals:
+
+- `COLLECTOR_PUBLICNODE_GRPC_PROCESSED_ENABLED=true` (requires the confirmed
+  Yellowstone feed to be enabled as well).
+
+This stream is advisory-only. It keeps a bounded in-memory signature/slot/
+transaction-index cache and records the lead time when the matching confirmed
+transaction later arrives. It does not write raw transaction evidence, update
+provider health, count toward quorum, create candidates, or authorize entries.
+A signature is correlated only when slot and transaction index also match.
+The default is `false`; leave it disabled until the additional stream's
+provider capacity and latency benefit have been measured. Confirmed remains
+the only durable Yellowstone transaction path.
+
 The feature is disabled by default. The preflight performs an authenticated
 Yellowstone Ping when enabled. The token must be configured on the VPS before
 enabling the flag; do not paste it into ChatGPT or commit it to the repository.
