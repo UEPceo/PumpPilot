@@ -2925,7 +2925,12 @@ fn sync_confirmed_trade_events(
         }
         let array = json_raw_value(&body, "events").ok_or("trade_event_feed_missing_events")?;
         let objects = trade_event_array_objects(array)?;
-        if objects.is_empty() { break; }
+        let blocking_gap = json_raw_value(&body, "blocking_gap")
+            .map(|value| value.trim() != "null").unwrap_or(false);
+        if objects.is_empty() {
+            if blocking_gap { return Err("trade_event_feed_blocked_gap".into()); }
+            break;
+        }
         let mut decoded = Vec::with_capacity(objects.len());
         let mut last = cursor;
         for object in &objects {
@@ -2945,6 +2950,7 @@ fn sync_confirmed_trade_events(
         }
         cursor = Some(end);
         total += objects.len();
+        if blocking_gap { return Err("trade_event_feed_blocked_gap".into()); }
         if objects.len() < 50 { break; }
     }
     Ok((cursor, total))
