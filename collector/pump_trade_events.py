@@ -199,7 +199,7 @@ async def persist_trade_events(
             for e in events:
                 status = await conn.execute(
                     """INSERT INTO collector_pump_trade_events
-                       (signature,event_index,provider_id,slot,transaction_index,mint,user_wallet,is_buy,
+                       (signature,event_index,provider_id,slot,transaction_index,mint,user_wallet,fee_recipient,is_buy,
                         sol_amount,token_amount,virtual_sol_reserves,virtual_token_reserves,
                         real_sol_reserves,real_token_reserves,fee_basis_points,fee,creator,
                         creator_fee_basis_points,creator_fee,block0_fee,quote_mint,ix_name,
