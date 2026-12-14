@@ -41,6 +41,7 @@ from .strategy_quality import monitor_loop
 from .candidate_discovery import discovery_loop
 from .database_url_guard import validated_database_url
 from .launch_checkpoints import run_with_pool as launch_checkpoint_loop
+from .slot_coverage import run_with_pool as slot_coverage_loop
 from .market_observer import run_with_pool as market_observer_loop
 from .pumpfun_readonly import pumpfun_readonly_loop, validate_readonly_config
 from .pumpfun_curve_quotes import (
@@ -2410,6 +2411,7 @@ async def main() -> None:
             ("monitor-loop", lambda: monitor_loop(pool)),
             ("discovery-loop", lambda: discovery_loop(pool)),
             ("launch-checkpoint-loop", lambda: launch_checkpoint_loop(pool)),
+            ("slot-coverage-loop", lambda: slot_coverage_loop(pool, providers, registry)),
             ("market-observer-loop", lambda: market_observer_loop(pool)),
             ("pumpfun-readonly-loop", lambda: pumpfun_readonly_loop(pool)),
             ("token-risk-observer-loop", lambda: token_risk_observer_loop(pool, session, providers)),
