@@ -10,15 +10,10 @@ class ReplayFeatureTests(unittest.TestCase):
 
     def event(self, seconds_ago, relation, actor, provider, event_index=0, creator="creator-a"):
         return {
-            "mint": "mint-a",
-            "signature": f"sig-{event_index}",
-            "event_index": event_index,
-            "program_id": "pump-program",
-            "actor_wallet": actor,
-            "relation": relation,
-            "provider_id": provider,
-            "creator": creator,
-            "observed_at": self.as_of - timedelta(seconds=seconds_ago),
+            "mint": "mint-a", "signature": f"sig-{event_index}",
+            "event_index": event_index, "program_id": "pump-program",
+            "actor_wallet": actor, "relation": relation, "provider_id": provider,
+            "creator": creator, "observed_at": self.as_of - timedelta(seconds=seconds_ago),
         }
 
     def test_counts_unique_buyers_and_sellers_in_rolling_windows(self):
@@ -38,13 +33,35 @@ class ReplayFeatureTests(unittest.TestCase):
         self.assertEqual(features["provider_agreement_coverage_pct"], 25.0)
         self.assertIsNone(features["quote_volume_usd"])
         self.assertFalse(features["size_specific_sell_quote_available"])
+        self.assertEqual(features["rust_gate_status"]["provider_quorum"], "FAIL")
+        self.assertEqual(features["rust_gate_status"]["organic_buyers_30s"], "FAIL")
+        self.assertEqual(features["rust_gate_status"]["first_block_external_buyers"], "UNKNOWN")
+        self.assertEqual(features["rust_gate_status"]["wash_trade_detection"], "UNKNOWN")
+        self.assertFalse(features["rust_entry_eligible"])
 
-    def test_creator_sale_is_flagged_but_missing_creator_is_unknown(self):
-        events = [self.event(30, "sold", "creator-a", "rpc-a", 1)]
+    def test_unknown_provider_and_creator_evidence_stays_unknown(self):
+        events = [self.event(30, "sold", "creator-a", "rpc-a", 1, creator=None)]
         features = build_replay_features(events, self.as_of)["mint-a"]
-        self.assertTrue(features["creator_sold_60s"])
-        unknown = [self.event(30, "sold", "creator-a", "rpc-a", 1, creator=None)]
-        self.assertIsNone(build_replay_features(unknown, self.as_of)["mint-a"]["creator_sold_60s"])
+        self.assertIsNone(features["creator_sold_60s"])
+        self.assertEqual(features["rust_gate_status"]["provider_quorum"], "FAIL")
+        self.assertEqual(features["rust_gate_status"]["creator_not_selling"], "UNKNOWN")
+        self.assertEqual(features["rust_gate_status"]["size_specific_sell_quote"], "UNKNOWN")
+        self.assertEqual(features["rust_gate_status"]["all_in_round_trip_cost"], "UNKNOWN")
+
+    def test_fully_corroborated_event_does_not_invent_execution_evidence(self):
+        events = [
+            self.event(5, "bought", f"wallet-{i}", "rpc-a", i)
+            for i in range(25)
+        ] + [
+            self.event(5, "bought", f"wallet-{i}", "rpc-b", i)
+            for i in range(25)
+        ]
+        features = build_replay_features(events, self.as_of)["mint-a"]
+        self.assertEqual(features["rust_gate_status"]["provider_quorum"], "PASS")
+        self.assertEqual(features["rust_gate_status"]["organic_buyers_30s"], "PASS")
+        self.assertEqual(features["rust_gate_status"]["unique_buyers_5m"], "PASS")
+        self.assertEqual(features["rust_gate_status"]["first_block_external_buyers"], "UNKNOWN")
+        self.assertFalse(features["rust_entry_eligible"])
 
     def test_future_and_older_than_five_minute_events_are_excluded(self):
         events = [
@@ -55,7 +72,6 @@ class ReplayFeatureTests(unittest.TestCase):
         features = build_replay_features(events, self.as_of)["mint-a"]
         self.assertEqual(features["unique_buyers_5m"], 1)
 
-
     async def test_history_query_counts_only_exact_provider_event_agreement(self):
         class FakeConnection:
             query = None
@@ -65,8 +81,7 @@ class ReplayFeatureTests(unittest.TestCase):
                     "mint": "mint-a", "signature": "sig-a", "event_index": 1,
                     "program_id": "pump-program", "actor_wallet": "wallet-a",
                     "relation": "bought", "provider_id": "rpc-a",
-                    "observed_at": self.as_of, "creator": "creator-a",
-                    "provider_count": 1,
+                    "observed_at": self.as_of, "creator": "creator-a", "provider_count": 1,
                 }]
         conn = FakeConnection()
         conn.as_of = self.as_of
