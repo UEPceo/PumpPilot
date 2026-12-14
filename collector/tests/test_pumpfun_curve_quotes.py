@@ -28,8 +28,12 @@ def account_bytes(*, complete=0, quote_mint=None):
 
 class PumpFunCurveQuoteTests(unittest.TestCase):
     def test_derives_curve_pda(self):
+        derive_bonding_curve.cache_clear()
         address = derive_bonding_curve(MINT)
         self.assertEqual(len(address), 44)
+        self.assertEqual(derive_bonding_curve(MINT), address)
+        self.assertEqual(derive_bonding_curve.cache_info().hits, 1)
+        self.assertEqual(derive_bonding_curve.cache_info().maxsize, 16_384)
 
     def test_decodes_legacy_sol_curve_layout(self):
         raw = account_bytes()

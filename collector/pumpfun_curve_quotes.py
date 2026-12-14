@@ -13,6 +13,7 @@ import json
 import logging
 import os
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_CEILING
 from typing import Any
@@ -57,6 +58,7 @@ class CurveState:
     tax_exempt_creator: str | None = None
 
 
+@lru_cache(maxsize=16_384)
 def derive_bonding_curve(mint: str) -> str:
     mint_key = Pubkey.from_string(mint)
     program = Pubkey.from_string(PUMP_PROGRAM_ID)
