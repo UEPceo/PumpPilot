@@ -4169,6 +4169,137 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
     })
 
 
+
+async def internal_trade_event_journal_ingest(request: web.Request) -> web.Response:
+    """Atomically persist a corroborated feed page and advance its durable cursor.
+
+    The journal is the recovery source for CurveMirror: a daemon restart must
+    replay this append-only journal before consuming beyond the cursor.
+    """
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        payload = json.loads(raw or b"{}")
+        runtime_id = payload.get("runtime_id")
+        events = payload.get("events")
+        cursor = payload.get("cursor")
+        if (not isinstance(runtime_id, str) or not runtime_id or len(runtime_id) > 96
+                or not isinstance(events, list) or not 1 <= len(events) <= 100
+                or not isinstance(cursor, dict)):
+            raise ValueError
+        last = tuple(cursor.get(key) for key in
+                     ("slot", "transaction_index", "event_index"))
+        if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in last):
+            raise ValueError
+        previous = None
+        for event in events:
+            if not isinstance(event, dict):
+                raise ValueError
+            key = (event.get("slot"), event.get("transaction_index"), event.get("event_index"))
+            if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in key):
+                raise ValueError
+            if event.get("provider_count") != 2 or not isinstance(event.get("signature"), str):
+                raise ValueError
+            if previous is not None and key <= previous:
+                raise ValueError
+            if key > last:
+                raise ValueError
+            previous = key
+        if previous is None or previous != last:
+            raise ValueError
+        if len(raw) > 60 * 1024:
+            raise ValueError
+    except (ValueError, TypeError, json.JSONDecodeError):
+        raise web.HTTPBadRequest(text="invalid_trade_event_journal_batch")
+
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(
+                """INSERT INTO collector_runtime_trade_event_cursors
+                   (runtime_id,last_slot,last_transaction_index,last_event_index)
+                   VALUES($1,0,0,0) ON CONFLICT(runtime_id) DO NOTHING""",
+                runtime_id,
+            )
+            current = await conn.fetchrow(
+                """SELECT last_slot,last_transaction_index,last_event_index
+                   FROM collector_runtime_trade_event_cursors
+                   WHERE runtime_id=$1 FOR UPDATE""", runtime_id,
+            )
+            current_key = (current["last_slot"], current["last_transaction_index"],
+                           current["last_event_index"])
+            if last < current_key:
+                raise web.HTTPConflict(text="trade_event_cursor_regression")
+            for event in events:
+                await conn.execute(
+                    """INSERT INTO collector_runtime_trade_event_journal
+                       (runtime_id,slot,transaction_index,event_index,signature,event_payload)
+                       VALUES($1,$2,$3,$4,$5,$6::jsonb)
+                       ON CONFLICT(runtime_id,slot,transaction_index,event_index) DO NOTHING""",
+                    runtime_id, event["slot"], event["transaction_index"],
+                    event["event_index"], event["signature"],
+                    json.dumps(event, separators=(",", ":"), sort_keys=True),
+                )
+            await conn.execute(
+                """UPDATE collector_runtime_trade_event_cursors
+                   SET last_slot=$2,last_transaction_index=$3,last_event_index=$4,
+                       updated_at=now()
+                   WHERE runtime_id=$1 AND
+                     (last_slot,last_transaction_index,last_event_index) <= ($2,$3,$4)""",
+                runtime_id, *last,
+            )
+    return web.json_response({"status": "persisted", "runtime_id": runtime_id,
+                              "cursor": {"slot": last[0], "transaction_index": last[1],
+                                         "event_index": last[2]},
+                              "event_count": len(events)})
+
+
+async def internal_trade_event_journal_read(request: web.Request) -> web.Response:
+    """Read the durable append-only journal in deterministic keyset order."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        runtime_id = request.query.get("runtime_id", "")
+        limit = int(request.query.get("limit", "100"))
+        after = tuple(int(request.query.get(key, "0")) for key in
+                      ("after_slot", "after_transaction_index", "after_event_index"))
+        if (not runtime_id or len(runtime_id) > 96 or not 1 <= limit <= 500
+                or min(after) < 0):
+            raise ValueError
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text="invalid_trade_event_journal_cursor")
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT event_payload FROM collector_runtime_trade_event_journal
+               WHERE runtime_id=$1 AND
+                 (slot,transaction_index,event_index)>($2,$3,$4)
+               ORDER BY slot,transaction_index,event_index LIMIT $5""",
+            runtime_id, *after, limit,
+        )
+        cursor = await conn.fetchrow(
+            """SELECT last_slot,last_transaction_index,last_event_index
+               FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
+            runtime_id,
+        )
+    events = [row["event_payload"] for row in rows]
+    next_cursor = None
+    if len(events) == limit:
+        last_event = events[-1]
+        next_cursor = {"after_slot": last_event["slot"],
+                       "after_transaction_index": last_event["transaction_index"],
+                       "after_event_index": last_event["event_index"]}
+    return web.json_response({
+        "status": "ok", "runtime_id": runtime_id, "events": events,
+        "next_cursor": next_cursor,
+        "ingest_cursor": None if cursor is None else {
+            "slot": cursor["last_slot"],
+            "transaction_index": cursor["last_transaction_index"],
+            "event_index": cursor["last_event_index"],
+        },
+    })
+
+
 async def internal_candidate_queue(request: web.Request) -> web.Response:
     raw = await request.read()
     await authenticate_internal_paper(request, raw)
