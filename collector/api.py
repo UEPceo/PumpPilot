@@ -4231,6 +4231,7 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
                 "slot": int(gap["slot"]),
                 "transaction_index": int(gap["transaction_index"]),
                 "event_index": int(gap["event_index"]),
+                "reason": gap["reason"],
             },
             "provider_ids": provider_ids, "events": [], "next_cursor": None,
             "execution_authorized": False,
