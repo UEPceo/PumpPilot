@@ -4130,9 +4130,12 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
                       quote_mint,ix_name,event_timestamp
                     ))=1
                )
-               SELECT * FROM corroborated
-               WHERE (slot,transaction_index,event_index)>($2::bigint,$3::bigint,$4::integer)
-               ORDER BY slot,transaction_index,event_index
+               SELECT c.*, sc.complete AS slot_coverage_complete,
+                      sc.gap_reason AS slot_coverage_gap_reason
+               FROM corroborated c
+               LEFT JOIN collector_slot_coverage sc ON sc.slot=c.slot
+               WHERE (c.slot,c.transaction_index,c.event_index)>($2::bigint,$3::bigint,$4::integer)
+               ORDER BY c.slot,c.transaction_index,c.event_index
                LIMIT $5""",
             provider_ids, after_slot, after_tx, after_event, limit,
         )
@@ -4152,6 +4155,8 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
         "creator_fee": row["creator_fee"], "block0_fee": row["block0_fee"],
         "quote_mint": row["quote_mint"], "ix_name": row["ix_name"],
         "event_timestamp": int(row["event_timestamp"]), "provider_count": 2,
+        "slot_coverage_complete": row["slot_coverage_complete"],
+        "slot_coverage_gap_reason": row["slot_coverage_gap_reason"],
     } for row in rows]
     next_cursor = None
     if len(events) == limit:
