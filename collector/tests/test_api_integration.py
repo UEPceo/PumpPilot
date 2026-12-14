@@ -47,7 +47,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_trade_event_journal_persists_batch_and_cursor_atomically(self):
         runtime_id = "integration-runtime-journal"
         event = {
-            "signature": "8" * 64, "event_index": 0, "slot": 12345,
+            "signature": "1" * 64, "event_index": 0, "slot": 12345,
             "transaction_index": 7, "mint": MINT, "user_wallet": WALLET,
             "fee_recipient": WALLET, "is_buy": True, "sol_amount": "100",
             "token_amount": "200", "virtual_sol_reserves": "1000",
@@ -99,7 +99,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
 
         # A later event for the same mint replaces only the compacted state row.
-        latest = dict(event, signature="9" * 64, slot=12346, transaction_index=1,
+        latest = dict(event, signature="1" * 63 + "2", slot=12346, transaction_index=1,
                       sol_amount="300", token_amount="600")
         latest_cursor = {"slot": 12346, "transaction_index": 1, "event_index": 0}
         response = await post_batch([latest], latest_cursor)
@@ -130,7 +130,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["ingest_cursor"], latest_cursor)
 
         # A stale batch cannot introduce a new historical mint behind the cursor.
-        stale = dict(event, signature="A" * 64, mint=WALLET, slot=12344,
+        stale = dict(event, signature="1" * 63 + "3", mint=WALLET, slot=12344,
                      transaction_index=8, event_index=0)
         response = await post_batch([stale, latest], latest_cursor)
         self.assertEqual(response.status, 409)
@@ -173,7 +173,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                        VALUES($1,0,$2,1234,17,$3,$4,$4,TRUE,100,200,1000,2000,900,1900,
                               95,1,$4,30,1,2,NULL,'buy',1765000000,$5,$5,'integration-test')
                        ON CONFLICT(signature,event_index,provider_id) DO NOTHING""",
-                    "6" * 64, provider, MINT, WALLET, now,
+                    "1" * 64, provider, MINT, WALLET, now,
                 )
             # Same signature/order but a conflicting payload must not be emitted.
             await conn.execute(
@@ -185,7 +185,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     event_timestamp,observed_at,received_at,decoder_version)
                    VALUES($1,1,$2,1234,17,$3,$4,$4,TRUE,100,200,1000,2000,900,1900,
                           95,1,$4,30,1,2,NULL,'buy',1765000000,$5,$5,'integration-test')""",
-                "7" * 64, providers[0], MINT, WALLET, now,
+                "1" * 63 + "2", providers[0], MINT, WALLET, now,
             )
             await conn.execute(
                 """INSERT INTO collector_pump_trade_events
@@ -196,7 +196,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     event_timestamp,observed_at,received_at,decoder_version)
                    VALUES($1,1,$2,1234,17,$3,$4,$4,TRUE,100,201,1000,2000,900,1900,
                           95,1,$4,30,1,2,NULL,'buy',1765000000,$5,$5,'integration-test')""",
-                "7" * 64, providers[1], MINT, WALLET, now,
+                "1" * 63 + "2", providers[1], MINT, WALLET, now,
             )
         path = "/internal/v1/runtime/trade-events"
         timestamp = str(int(datetime.now(timezone.utc).timestamp()))
