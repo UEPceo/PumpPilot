@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
+import math
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -482,7 +483,7 @@ class ProcessedSignalCache:
                 or transaction_index < 0):
             raise ValueError("yellowstone_processed_transaction_index_invalid")
         received = time.monotonic() if now is None else float(now)
-        if not received >= 0:
+        if not math.isfinite(received) or received < 0:
             raise ValueError("yellowstone_processed_timestamp_invalid")
         self._expire(received)
         existing = self._items.get(signature)
@@ -496,11 +497,11 @@ class ProcessedSignalCache:
         while len(self._items) > self.capacity:
             self._items.popitem(last=False)
 
-    def match_confirmed(self, signature: str, slot: int, now: float | None = None) -> float | None:
+    def match_confirmed(self, signature: str, slot: int, transaction_index: int | None = None, now: float | None = None) -> float | None:
         received = time.monotonic() if now is None else float(now)
         self._expire(received)
         item = self._items.pop(signature, None)
-        if item is None or item[0] != slot:
+        if item is None or item[0] != slot or (transaction_index is not None and item[1] != transaction_index):
             return None
         return max(0.0, (received - item[2]) * 1000.0)
 
