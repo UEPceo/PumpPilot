@@ -881,3 +881,54 @@ PAPER y LIVE no se habilitan por esta auditoría. execution_ready no cambia. Nin
 - El collector persiste el índice de Yellowstone PublicNode y lo propaga a TradeEvent solo cuando `COLLECTOR_PERSIST_TRADE_EVENTS=true`. Observaciones RPC sin posición verificable conservan `NULL`. Se valida el rango compatible con PostgreSQL BIGINT.
 - **Alcance:** evidencia y ordenación únicamente. No crea quorum, quotes, fills ni autorización. La migración 077 no se ha aplicado en VPS; el cambio no está desplegado. `execution_ready=false` permanece sin cambios.
 - **Siguiente:** cerrar el estudio de edge con consenso multi-provider, fees observados y control explícito de sesgo de supervivencia; después corregir y probar CurveMirror/ExitEngine antes de conectar cualquier hot path. Learners nuevos y sizing siguen desconectados de autorización.
+
+
+## 15. P0 urgente — bloqueo de entrada, replay y sizing (14 dic 2026)
+
+Issue de seguimiento: [#500](https://github.com/UEPceo/PumpPilot/issues/500).
+
+### Diagnóstico confirmado
+- `engine/src/strategy.rs::evaluate_entry` encadena siete etapas estrictas; cobertura dual-provider y grafo requieren 100%, la demanda requiere umbrales de compradores y señales first-block/wash/sniper conocidas, y la ejecución requiere quote de salida fresca, profundidad, impacto, costes y edge.
+- `engine/src/strategy_input_builder.rs` fuerza WATCH si falta cualquier componente/evidencia crítica. Es correcto mantener ese comportamiento; el fallo operativo está en que los productores no completan el contrato.
+- `collector/market_replay.py` es un replay indicativo de snapshots DEX Screener. Su simulación de comisiones/slippage no equivale a quote de ejecución ni a fill on-chain. Los campos ausentes no deben convertirse en false/0.
+- `engine/src/market.rs::position_size_with_costs` calcula tamaño por pérdida al stop más coste proporcional. El límite research del 0.1% reduce el presupuesto de pérdida, no es un límite de notional. La política LIVE de 10% se refiere a notional máximo y permanece separada.
+
+### Cambio inicial implementado en la rama `fix/p0-entry-replay-sizing-diagnostics`
+- `collector/replay_features.py` ahora expone `rust_gate_status` con estados PASS/FAIL/UNKNOWN para señales históricas disponibles y campos que no pueden derivarse del event stream.
+- First-block external buyers, snipers, wash detection, holder distribution, size-specific sell quote, pool depth, all-in cost y net edge se conservan explícitamente como UNKNOWN.
+- `rust_entry_eligible` permanece siempre false para este tipo de replay snapshot/evento; no se autoriza convertirlo en una entrada Rust.
+- Tests añadidos para demostrar que aun con quorum y compradores suficientes, la ausencia de first-block/wash/quote/cost/edge sigue bloqueando elegibilidad.
+
+### Pendiente antes de considerar P0 resuelto
+1. Instrumentación PASS/FAIL/UNKNOWN dentro de la decisión Rust y sus superficies de observabilidad, con fuente/edad/slot por gate.
+2. Productores reales para first-block (slot + transaction index), wash/sniper (metodología versionada), holders y quote size-specific; sin inferencia positiva por ausencia.
+3. Separar el resultado indicativo del snapshot replay del gate de rentabilidad ejecutable y añadir exclusiones/razones de cobertura.
+4. Dimensionamiento PAPER research que exponga riesgo al stop, coste fijo/variable, break-even y SKIP por ticket económicamente inviable; no elevar riesgo para forzar entradas.
+5. Tests completos Rust/Python, walk-forward OOS y CI verde.
+
+Estado: diagnóstico y primera protección de evidencia histórica portados a `fix/p0-entry-replay-sizing-diagnostics-v2`; pendiente CI de la portación. No fusionado ni desplegado. PAPER no se ha reanudado y LIVE sigue desarmado.
+
+### 15.1 Avance de implementación (14 dic 2026, continuación)
+- PR #501 incorpora `diagnose_entry_gates()` en Rust con estados tipados PASS/FAIL/UNKNOWN para integridad de proveedores, grafo, riesgo de token/launch, demanda orgánica, estructura de precio, salida/costes, edge y riesgo de cuenta. UNKNOWN no modifica ni autoriza la decisión; el evaluador original sigue fail-closed.
+- Tests Rust añadidos: wash desconocido se clasifica UNKNOWN; wash observado positivo se clasifica FAIL; quote ausente se clasifica UNKNOWN y la decisión permanece WATCH.
+- El replay de snapshots se marca en su informe como contrafactual no ejecutable y no autorizado para Rust. Tests verifican que esa etiqueta no se pierda.
+- `collector/strategy_evidence.py` ya contiene cálculo estricto de holder concentration, first-block y primeros tres slots, funding clusters y wash round-trips. El bloqueo restante está en la cobertura/completitud del input y su productor persistente (launch checkpoints / event hydration), no en inventar heurísticas nuevas. No se debe cambiar UNKNOWN a false.
+- CI del branch original completado en verde (run 49193627773), pero quedó desfasado respecto a `main`; la portación a la rama v2 requiere un CI nuevo antes de merge.
+
+### 15.3 Hallazgo adicional de integridad de slots
+- La lectura de `collector_slot_coverage` existe en `collector/strategy_evidence.py`, pero la auditoría del repositorio no ha encontrado ningún productor que inserte/actualice esa tabla. El esquema por sí solo no genera cobertura.
+- Por tanto, `_slot_covered()` no puede obtener cobertura real desde la ruta normal; first-block/sniper/wash/creator-rug permanecen UNKNOWN cuando dependen de esa cobertura. No se debe fabricar `complete=true` a partir de heartbeats ni de ver una firma en un único proveedor.
+- Para cerrar esta dependencia hace falta un productor dual-RPC que compare el bloque confirmado por slot (hash y conjunto completo de firmas), coteje las transacciones Pump/PumpSwap observadas por ambos proveedores con las notificaciones crudas y compruebe que el estado de decodificación de todas las notificaciones de interés es terminal. Si falta cualquier comprobación, persiste `complete=false` con causa de gap.
+- La auditoría CI del run 49193019638 detectó una regresión de compatibilidad en el informe replay (`execution_quote` omitido). Se restauró explícitamente como `false`; también se corrigió el test async para que unittest lo ejecute realmente.
+- El diagnóstico Rust se afinó: un mercado/launch incompleto ahora se clasifica UNKNOWN, mientras que un creator fast-sell observado se clasifica FAIL. Se añadieron tests para ambos casos.
+
+### 15.2 Trabajo aún abierto
+1. Conectar los diagnósticos Rust a la observabilidad del daemon/API para cada candidato, incluyendo fuente y edad de los componentes. La función diagnóstica no constituye todavía un dashboard ni persistencia.
+2. Inspeccionar y corregir el productor de `launch_checkpoints` y la hidratación de eventos para aportar cobertura slot-index exacta a `first_block_events`; verificar que el conjunto está completo y dual-provider antes de producir conteos.
+3. Auditar el productor de holder samples y route quotes: confirmar supply/owners, timestamp, slot, mint/program, tamaño exacto y ruta de salida. Sin cobertura completa, seguir UNKNOWN.
+4. Implementar wash detection solo cuando el historial de swaps/round-trips y los funding links cubran la ventana completa; versionar el detector y conservar evidencia usada.
+5. Sizing: no hay actualmente un campo de coste fijo absoluto ni de mínimo ticket en `AccountRisk`. No se introducirá un umbral arbitrario. Primero propagar el coste fijo observado (network/priority/Jito/rent no recuperable/fees) por tamaño y calcular el mínimo notional que cubra costes + margen; si excede el presupuesto de riesgo/exposición, SKIP. El límite 0.1% research sigue siendo pérdida máxima presupuestada, no notional.
+6. Ejecutar pruebas de Rust/Python y CI completo; luego evaluar con datos reales. No merge ni deploy hasta que todo esté verde y revisado.
+
+No se rebajaron los umbrales de entrada, no se cambió la política LIVE y no se habilitó ejecución.
+
