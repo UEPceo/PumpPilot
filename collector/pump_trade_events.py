@@ -207,7 +207,10 @@ async def persist_trade_events(
                        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::numeric,$10::numeric,$11::numeric,$12::numeric,
                               $13::numeric,$14::numeric,$15,$16::numeric,$17,$18,$19::numeric,$20::numeric,
                               $21,$22,$23,$24,$25,$26)
-                       ON CONFLICT(signature,event_index,provider_id) DO NOTHING""",
+                       ON CONFLICT(signature,event_index,provider_id) DO UPDATE
+                         SET transaction_index=EXCLUDED.transaction_index
+                         WHERE collector_pump_trade_events.transaction_index IS NULL
+                           AND EXCLUDED.transaction_index IS NOT NULL""",
                     signature, e["event_index"], provider_id, slot, transaction_index,
                     e["mint"], e["user"], e["is_buy"],
                     e["sol_amount"], e["token_amount"], e["virtual_sol_reserves"], e["virtual_token_reserves"],
