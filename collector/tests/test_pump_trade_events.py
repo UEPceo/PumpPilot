@@ -128,6 +128,8 @@ class PumpTradeEventPersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 1)
         sql, args = calls[0]
         self.assertIn("transaction_index", sql)
+        self.assertIn("DO UPDATE", sql)
+        self.assertIn("collector_pump_trade_events.transaction_index IS NULL", sql)
         self.assertEqual(args[4], 11)
 
     async def test_invalid_transaction_index_is_rejected(self):
