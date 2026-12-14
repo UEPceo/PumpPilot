@@ -6,13 +6,13 @@ from unittest.mock import AsyncMock, patch
 
 from collector.gecko_ohlcv import (
     parse_ohlcv_rows, _positive_decimal, fetch_ohlcv, run_ohlcv_loop,
-    retry_after_seconds, _rate_limit_delay,
+    retry_after_seconds, _rate_limit_delay, parse_ohlcv_rows_with_quality,
 )
 
 
 class GeckoOhlcvTests(unittest.TestCase):
     def setUp(self):
-        self.fetched = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+        self.fetched = datetime(2026, 12, 2, 12, 5, tzinfo=timezone.utc)
 
     def test_parses_valid_rows_and_sorts_chronologically(self):
         body = {"data": {"attributes": {"ohlcv_list": [
@@ -48,6 +48,49 @@ class GeckoOhlcvTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_ohlcv_rows({}, pair_address="Pair1", token_mint="Mint1",
                              fetched_at=self.fetched)
+
+    def test_quality_report_counts_invalid_rows_and_keeps_valid_rows(self):
+        body = {"data": {"attributes": {"ohlcv_list": [
+            [1796212800, "1.0", "1.2", "0.9", "1.1", "10"],
+            [1796212861, "1.0", "1.2", "0.9", "1.1", "10"],
+            [1796213160, "1.0", "1.2", "0.9", "1.1", "10"],
+            ["bad", "1", "1", "1", "1", "1"],
+            ["short"],
+        ]}}}
+        rows, quality = parse_ohlcv_rows_with_quality(
+            body, pair_address="Pair1", token_mint="Mint1", fetched_at=self.fetched,
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(quality.raw_rows, 5)
+        self.assertEqual(quality.accepted_rows, 1)
+        self.assertEqual(quality.invalid_timestamp, 2)
+        self.assertEqual(quality.future_timestamp, 1)
+        self.assertEqual(quality.malformed_shape, 1)
+        self.assertEqual(quality.rejected_rows, 4)
+        self.assertEqual(quality.status, "partial")
+
+    def test_conflicting_duplicate_timestamp_is_removed_not_arbitrarily_selected(self):
+        first = [1796212800, "1.0", "1.2", "0.9", "1.1", "10"]
+        conflict = [1796212800, "1.0", "1.3", "0.9", "1.2", "11"]
+        body = {"data": {"attributes": {"ohlcv_list": [first, conflict]}}}
+        rows, quality = parse_ohlcv_rows_with_quality(
+            body, pair_address="Pair1", token_mint="Mint1", fetched_at=self.fetched,
+        )
+        self.assertEqual(rows, [])
+        self.assertEqual(quality.duplicate_timestamp, 1)
+        self.assertEqual(quality.conflicting_duplicate_timestamp, 1)
+        self.assertEqual(quality.status, "partial")
+
+    def test_identical_duplicate_timestamp_is_deduplicated_without_quality_failure(self):
+        row = [1796212800, "1.0", "1.2", "0.9", "1.1", "10"]
+        body = {"data": {"attributes": {"ohlcv_list": [row, row]}}}
+        rows, quality = parse_ohlcv_rows_with_quality(
+            body, pair_address="Pair1", token_mint="Mint1", fetched_at=self.fetched,
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(quality.duplicate_timestamp, 1)
+        self.assertEqual(quality.rejected_rows, 0)
+        self.assertEqual(quality.status, "ok")
 
     def test_retry_after_parses_seconds_and_http_dates_with_bounds(self):
         now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
@@ -205,9 +248,18 @@ class GeckoOhlcvSchedulingTests(unittest.IsolatedAsyncioTestCase):
              Decimal("1000"), "geckoterminal", fetched, "{}"),
         ]
         conn = _FakeConn()
+        from collector.gecko_ohlcv import OhlcvParseQuality
+        quality = OhlcvParseQuality(
+            raw_rows=3, accepted_rows=2, malformed_shape=0, invalid_timestamp=0,
+            future_timestamp=0, invalid_ohlcv=1, duplicate_timestamp=0,
+            conflicting_duplicate_timestamp=0,
+        )
         self.assertEqual(await persist_ohlcv(_FakePool(conn), "Mint1", "Pair1",
-                                             candles, fetched), 2)
+                                             candles, fetched, quality), 2)
         self.assertEqual(len(conn.executemany_calls), 1)
+        status_args = conn.statements[-1][1]
+        self.assertEqual(status_args[3], "partial")
+        self.assertEqual(status_args[4], "invalid_rows=1/3;conflicting_duplicates=0")
         sql, rows = conn.executemany_calls[0]
         self.assertEqual(rows, candles)
         # The candle still in formation at fetch time gets fresh OHLCV
