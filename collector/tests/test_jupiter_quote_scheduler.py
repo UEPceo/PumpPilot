@@ -15,6 +15,11 @@ class JupiterQuoteSchedulerTests(unittest.TestCase):
             next_quote_poll_delay(10, 10, 60, rate_limited=True), 60
         )
 
+    def test_failed_cycle_keeps_configured_poll_interval(self):
+        self.assertEqual(
+            next_quote_poll_delay(10, 10, 60, cycle_failed=True), 60
+        )
+
     def test_never_increases_configured_poll_interval(self):
         self.assertEqual(next_quote_poll_delay(10, 10, 15), 15)
 
