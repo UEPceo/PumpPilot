@@ -1799,6 +1799,7 @@ async def consume_publicnode_yellowstone(
                 if processed_cache is not None:
                     lead_ms = processed_cache.match_confirmed(signature, slot, transaction_index)
                     if lead_ms is not None:
+                        metrics.record_processed_lead(lead_ms)
                         LOG.info(
                             "yellowstone_processed_signal_confirmed provider=%s slot=%s lead_ms=%.3f",
                             provider.provider_id, slot, lead_ms,
