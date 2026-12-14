@@ -3522,6 +3522,8 @@ mod candidate_queue_json_tests {
     fn base58_decoder_preserves_zero_pubkey_and_rejects_invalid_alphabet() {
         let key = "11111111111111111111111111111111";
         assert_eq!(super::decode_base58_pubkey(key).unwrap(), [0u8; 32]);
+        let wrapped_sol = super::decode_base58_pubkey("So11111111111111111111111111111111111111112").unwrap();
+        assert_ne!(wrapped_sol, [0u8; 32]);
         assert!(super::decode_base58_pubkey("0invalid").is_err());
         assert!(super::decode_base58_pubkey(&"1".repeat(33)).is_err());
         assert!(super::decode_base58_fixed::<64>(&"1".repeat(64)).is_ok());
