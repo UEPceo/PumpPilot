@@ -64,6 +64,7 @@ from .raw_retention import (
 from .migrate import assert_required_schema
 from .provider_pair import TIEBREAKER_ENDPOINT_LABEL, configured_tiebreaker_id
 from .yellowstone_stream_metrics import YELLOWSTONE_STREAM_METRICS, YellowstoneStreamWindow
+from .jito_region_probe import load_jito_region_probe_config, probe_jito_regions
 from .tiebreaker_cu_usage import make_db_cu_recorder
 from .alchemy_tiebreak import resolve_decode_dispute, set_cu_recorder
 from .rpc_rate_limit import (
@@ -2258,6 +2259,24 @@ async def rpc_capacity_diagnostics_loop() -> None:
             )
 
 
+async def jito_region_probe_loop(
+    session: aiohttp.ClientSession, endpoints: tuple[str, ...],
+    interval_seconds: float, timeout_seconds: float,
+) -> None:
+    """Read-only regional RTT sampler; it never submits a transaction or bundle."""
+    while True:
+        started = time.monotonic()
+        results = await probe_jito_regions(session, endpoints, timeout_seconds)
+        best = next((row for row in results if row["ok"]), None)
+        LOG.info(
+            "jito_region_probe results=%s best_region=%s best_rtt_ms=%s",
+            json.dumps(results, sort_keys=True),
+            urlparse(best["endpoint"]).hostname if best else None,
+            best["latency_ms"] if best else None,
+        )
+        await asyncio.sleep(max(1.0, interval_seconds - (time.monotonic() - started)))
+
+
 async def main() -> None:
     logging.basicConfig(
         level=os.getenv("LOG_LEVEL", "INFO"),
@@ -2271,6 +2290,7 @@ async def main() -> None:
     providers = load_providers()
     registry = load_registry()
     yellowstone_config = load_publicnode_yellowstone_config()
+    jito_probe_enabled, jito_endpoints, jito_probe_interval, jito_probe_timeout = load_jito_region_probe_config()
     if yellowstone_config.enabled:
         validate_publicnode_provider_binding(
             providers[0].provider_id, providers[0].ws_url,
@@ -2337,6 +2357,13 @@ async def main() -> None:
             ("jupiter-route-quotes", lambda: jupiter_quote_loop(pool, providers)),
             ("raw-retention", lambda: retention_loop(pool)),
         ]
+        if jito_probe_enabled:
+            entries.append((
+                "jito-region-probe",
+                lambda: jito_region_probe_loop(
+                    session, jito_endpoints, jito_probe_interval, jito_probe_timeout,
+                ),
+            ))
         tasks = [asyncio.create_task(factory(), name=name) for name, factory in entries]
         consumer_tasks = [
             task for task, (name, _factory) in zip(tasks, entries)
