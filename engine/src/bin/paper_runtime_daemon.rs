@@ -3114,7 +3114,6 @@ fn run() -> Result<(), String> {
             ) {
                 Ok((cursor, applied)) => {
                     trade_event_cursor = cursor;
-                    let _ = client.sync_entry_freeze(&account_id, "release_stale");
                     if applied > 0 {
                         println!(
                             "paper_runtime_trade_event_feed_applied events={} curves={} cursor_slot={}",
@@ -3124,7 +3123,11 @@ fn run() -> Result<(), String> {
                     }
                 }
                 Err(error) => {
-                    let _ = client.sync_entry_freeze(&account_id, "latch_stale");
+                    client.sync_entry_freeze(&account_id, "latch_stale")
+                        .map_err(|freeze_error| format!(
+                            "trade_event_feed_freeze_failed:{}",
+                            safe_heartbeat_error(&freeze_error.to_string())
+                        ))?;
                     eprintln!(
                         "paper_runtime_trade_event_feed_degraded={} entries_frozen=true",
                         safe_heartbeat_error(&error)
