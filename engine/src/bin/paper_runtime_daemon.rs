@@ -3031,7 +3031,7 @@ fn run() -> Result<(), String> {
         let replay_started = Instant::now();
         let cursor = restore_trade_event_mirror_state(&client, &account_id, &mut curve_mirror)?;
         println!(
-            "paper_runtime_trade_event_mirror_snapshot_restored curves={} cursor_present={} duration_ms={}",
+            "paper_runtime_trade_event_journal_restored curves={} cursor_present={} duration_ms={} restore_source=per_mint_snapshot",
             curve_mirror.len(), cursor.is_some(), replay_started.elapsed().as_millis()
         );
         cursor
