@@ -96,7 +96,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                           95,1,$4,30,1,2,NULL,'buy',1765000000,$5,$5,'integration-test')""",
                 "7" * 64, providers[1], MINT, WALLET, now,
             )
-        path = "/internal/v1/runtime/trade-events?limit=10"
+        path = "/internal/v1/runtime/trade-events"
         timestamp = str(int(datetime.now(timezone.utc).timestamp()))
         nonce = uuid.uuid4().hex
         signature = internal_request_signature(
