@@ -162,3 +162,5 @@ pub mod curve_mirror;
 pub mod sizing_policy;
 pub mod exit_engine;
 pub mod decision_funnel;
+pub mod discounted_bandit;
+pub mod change_detector;
