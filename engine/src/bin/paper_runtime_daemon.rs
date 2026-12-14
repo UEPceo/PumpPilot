@@ -1311,6 +1311,7 @@ fn process_candidate_preselection(
     client: &PaperLedgerClient, account_id: &str,
     runtime: &mut AdaptiveNetEdgeRuntime, calibration_mode_allowed: bool,
     curve_mirror: &CurveMirror, trade_event_cursor: Option<(u64, u64, u32)>,
+    mirror_observations_valid: bool,
 ) -> Result<(usize, Option<String>), String> {
     let candidate_batch_size: usize = env::var("PAPER_CANDIDATE_BATCH_SIZE")
         .unwrap_or_else(|_| "20".into()).parse()
@@ -1356,8 +1357,8 @@ fn process_candidate_preselection(
         let mint_hint = json_field(object, "mint").unwrap_or("unknown");
         let candidate_result = (|| -> Result<(), String> {
         let mint = json_field(object, "mint").ok_or("candidate_missing_mint")?;
-        let curve_mirror_observation = build_curve_mirror_observation(
-            mint, curve_mirror, trade_event_cursor, now_ms(),
+        let curve_mirror_observation = build_curve_mirror_observation_if_valid(
+            mirror_observations_valid, mint, curve_mirror, trade_event_cursor, now_ms(),
         );
         let curve_mirror_observation_json =
             curve_mirror_observation_json(curve_mirror_observation.as_ref());
@@ -2963,6 +2964,14 @@ fn restore_trade_event_mirror_state(
     Ok(cursor)
 }
 
+fn build_curve_mirror_observation_if_valid(
+    valid: bool, mint: &str, mirror: &CurveMirror,
+    cursor: Option<(u64, u64, u32)>, recorded_at_ms: u64,
+) -> Option<CurveMirrorObservation> {
+    if !valid { return None; }
+    build_curve_mirror_observation(mint, mirror, cursor, recorded_at_ms)
+}
+
 fn build_curve_mirror_observation(
     mint: &str, mirror: &CurveMirror, cursor: Option<(u64, u64, u32)>, recorded_at_ms: u64,
 ) -> Option<CurveMirrorObservation> {
@@ -3084,6 +3093,9 @@ fn run() -> Result<(), String> {
         _ => return Err("invalid_paper_trade_event_feed_enabled".into()),
     };
     let mut curve_mirror = CurveMirror::new();
+    // Until the first successful, gap-free feed sync, restored mirror state is
+    // provenance only and must not be attached to candidate observations.
+    let mut mirror_observations_valid = false;
     let mut trade_event_cursor = if trade_event_feed_enabled {
         let replay_started = Instant::now();
         let cursor = restore_trade_event_mirror_state(&client, &account_id, &mut curve_mirror)?;
@@ -3218,7 +3230,7 @@ fn run() -> Result<(), String> {
             let started = Instant::now();
             match process_candidate_preselection(
                 &client, &account_id, &mut runtime, calibration.calibration_mode_enabled,
-                &curve_mirror, trade_event_cursor,
+                &curve_mirror, trade_event_cursor, mirror_observations_valid,
             ) {
                 Ok((count, error)) => println!("candidate_wakeup_processed count={} degraded={} entry_authorized=false duration_ms={}", count, error.is_some(), started.elapsed().as_millis()),
                 Err(error) => eprintln!("paper_runtime_candidate_wakeup_degraded={}", safe_heartbeat_error(&error)),
@@ -3235,6 +3247,7 @@ fn run() -> Result<(), String> {
             ) {
                 Ok((cursor, applied, blocked_gap)) => {
                     trade_event_cursor = cursor;
+                    mirror_observations_valid = !blocked_gap;
                     if blocked_gap {
                         client.sync_entry_freeze(&account_id, "latch_stale")
                             .map_err(|freeze_error| format!(
@@ -3253,6 +3266,7 @@ fn run() -> Result<(), String> {
                     }
                 }
                 Err(error) => {
+                    mirror_observations_valid = false;
                     client.sync_entry_freeze(&account_id, "latch_stale")
                         .map_err(|freeze_error| format!(
                             "trade_event_feed_freeze_failed:{}",
@@ -3325,7 +3339,7 @@ fn run() -> Result<(), String> {
         let (candidate_observations, candidate_error) =
             match process_candidate_preselection(
                 &client, &account_id, &mut runtime, calibration.calibration_mode_enabled,
-                &curve_mirror, trade_event_cursor,
+                &curve_mirror, trade_event_cursor, mirror_observations_valid,
             ) {
                 Ok((count, error)) => (count, error),
                 Err(error) => {
@@ -3568,6 +3582,17 @@ mod candidate_queue_json_tests {
     use std::net::TcpListener;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn mirror_observations_are_suppressed_until_gap_free_sync() {
+        let mirror = pumppilot_engine::curve_mirror::CurveMirror::new();
+        assert!(super::build_curve_mirror_observation_if_valid(
+            false, "11111111111111111111111111111111", &mirror, None, 1,
+        ).is_none());
+        assert!(super::build_curve_mirror_observation_if_valid(
+            true, "11111111111111111111111111111111", &mirror, None, 1,
+        ).is_none());
+    }
 
     #[test]
     fn confirmed_trade_event_json_decoder_is_strict_and_typed() {
