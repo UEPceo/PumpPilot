@@ -34,8 +34,8 @@ pub struct PumpCurveNetQuote {
     pub sell_quote_gross_lamports:u64, pub buy_fees:FeeBreakdown,
     pub sell_fees:FeeBreakdown, pub sell_quote_net_lamports:u64,
     pub trading_net_pnl_lamports:i128, pub trading_net_return_bps:i64,
-    pub chain_cost_total_lamports:Option<u64>, pub all_in_net_pnl_lamports:Option<i128>,
-    pub fee_schedule_complete:bool, pub execution_costs_complete:bool,
+    pub chain_cost_total_lamports:Option<u64>, pub net_pnl_after_chain_costs_lamports:Option<i128>,
+    pub fee_schedule_complete:bool, pub chain_costs_complete:bool, pub cash_requirements_complete:bool,
     /// Always false: this is not a transaction simulation or account-delta proof.
     pub execution_ready:bool,
 }
@@ -133,8 +133,9 @@ pub fn quote_curve_net_round_trip(
         sell_quote_gross_lamports:as_u64(gross_sell)?,buy_fees,sell_fees,
         sell_quote_net_lamports:as_u64(net_sell)?,trading_net_pnl_lamports:trading_pnl,
         trading_net_return_bps:i64::try_from(return_bps).map_err(|_|QuoteError::ArithmeticOverflow)?,
-        chain_cost_total_lamports:chain_total_u64,all_in_net_pnl_lamports:all_in,
-        fee_schedule_complete:true,execution_costs_complete,execution_ready:false,
+        chain_cost_total_lamports:chain_total_u64,net_pnl_after_chain_costs_lamports:all_in,
+        fee_schedule_complete:true,chain_costs_complete:execution_costs_complete,
+        cash_requirements_complete:false,execution_ready:false,
     })
 }
 
@@ -180,12 +181,12 @@ mod tests{
  }
  #[test]fn missing_execution_costs_never_promote_readiness(){
   let q=quote_curve_net_round_trip(&state(),100_000,&schedule(),Some("trader"),ChainCosts::default()).unwrap();
-  assert_eq!(q.all_in_net_pnl_lamports,None);assert!(!q.execution_ready);
+  assert_eq!(q.net_pnl_after_chain_costs_lamports,None);assert!(!q.chain_costs_complete);assert!(!q.cash_requirements_complete);assert!(!q.execution_ready);
   let costs=ChainCosts{buy_network_fee_lamports:Some(500),sell_network_fee_lamports:Some(500),
    buy_priority_fee_lamports:Some(100),sell_priority_fee_lamports:Some(100),
    buy_jito_tip_lamports:Some(0),sell_jito_tip_lamports:Some(0)};
   let q=quote_curve_net_round_trip(&state(),100_000,&schedule(),Some("trader"),costs).unwrap();
-  assert_eq!(q.chain_cost_total_lamports,Some(1_200));assert_eq!(q.all_in_net_pnl_lamports,Some(-3_686));
+  assert_eq!(q.chain_cost_total_lamports,Some(1_200));assert_eq!(q.net_pnl_after_chain_costs_lamports,Some(-3_686));assert!(q.chain_costs_complete);assert!(!q.cash_requirements_complete);
   assert!(!q.execution_ready);
  }
 }
