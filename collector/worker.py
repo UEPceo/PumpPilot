@@ -653,7 +653,11 @@ async def persist_decoded_event(
             # Sequence IDs are allocated before commit in PostgreSQL. Serialize the
             # small decoded-event write transaction so a later committed ID can
             # never advance the API cursor past an earlier uncommitted event.
+            lock_wait_started = time.monotonic()
             await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984206)
+            YELLOWSTONE_STREAM_METRICS.record_pipeline(
+                advisory_lock_ms=max(0.0, (time.monotonic() - lock_wait_started) * 1000.0),
+            )
             decoded = await conn.fetchrow(
                 """INSERT INTO collector_decoded_events
                    (signature,slot,event_index,program_id,instruction_name,relation,
