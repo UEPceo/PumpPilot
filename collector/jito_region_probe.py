@@ -40,6 +40,7 @@ def parse_jito_region_endpoints(raw: str) -> tuple[str, ...]:
             parsed.scheme != "https"
             or not allowed_host
             or parsed.path != "/api/v1/bundles"
+            or parsed.port not in (None, 443)
             or parsed.query
             or parsed.fragment
             or parsed.username
