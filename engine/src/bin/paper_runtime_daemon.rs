@@ -2914,7 +2914,7 @@ fn replay_trade_event_journal(
 fn sync_confirmed_trade_events(
     client: &PaperLedgerClient, runtime_id: &str, mirror: &mut CurveMirror,
     mut cursor: Option<(u64, u64, u32)>,
-) -> Result<(Option<(u64, u64, u32)>, usize), String> {
+) -> Result<(Option<(u64, u64, u32)>, usize, bool), String> {
     let mut total = 0usize;
     let mut pages = 0usize;
     const MAX_PAGES_PER_CYCLE: usize = 4;
@@ -2930,7 +2930,7 @@ fn sync_confirmed_trade_events(
         let blocking_gap = json_raw_value(&body, "blocking_gap")
             .map(|value| value.trim() != "null").unwrap_or(false);
         if objects.is_empty() {
-            if blocking_gap { return Err("trade_event_feed_blocked_gap".into()); }
+            if blocking_gap { return Ok((cursor, total, true)); }
             break;
         }
         let mut decoded = Vec::with_capacity(objects.len());
@@ -2953,10 +2953,10 @@ fn sync_confirmed_trade_events(
         cursor = Some(end);
         total += objects.len();
         pages += 1;
-        if blocking_gap { return Err("trade_event_feed_blocked_gap".into()); }
+        if blocking_gap { return Ok((cursor, total, true)); }
         if objects.len() < 50 || pages >= MAX_PAGES_PER_CYCLE { break; }
     }
-    Ok((cursor, total))
+    Ok((cursor, total, false))
 }
 
 fn run() -> Result<(), String> {
@@ -3127,8 +3127,17 @@ fn run() -> Result<(), String> {
             match sync_confirmed_trade_events(
                 &client, &account_id, &mut curve_mirror, trade_event_cursor,
             ) {
-                Ok((cursor, applied)) => {
+                Ok((cursor, applied, blocked_gap)) => {
                     trade_event_cursor = cursor;
+                    if blocked_gap {
+                        client.sync_entry_freeze(&account_id, "latch_stale")
+                            .map_err(|freeze_error| format!(
+                                "trade_event_gap_freeze_failed:{}",
+                                safe_heartbeat_error(&freeze_error.to_string())
+                            ))?;
+                        eprintln!("paper_runtime_trade_event_gap_blocked cursor_slot={} entries_frozen=true",
+                            trade_event_cursor.map(|value| value.0).unwrap_or(0));
+                    }
                     if applied > 0 {
                         println!(
                             "paper_runtime_trade_event_feed_applied events={} curves={} cursor_slot={}",
