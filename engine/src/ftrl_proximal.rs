@@ -11,7 +11,7 @@ pub struct FtrlConfig { pub alpha:f64, pub beta:f64, pub l1:f64, pub l2:f64, pub
 impl FtrlConfig {
  pub fn validate(self)->Result<Self,FtrlError>{
   let values=[self.alpha,self.beta,self.l1,self.l2];
-  if values.iter().any(|v|!v.is_finite())||self.alpha<=0.0||self.beta<0.0||self.l1<0.0||self.l2<0.0
+  if values.iter().any(|v|!v.is_finite()||*v>100.0)||self.alpha<=0.0||self.beta<0.0||self.l1<0.0||self.l2<0.0
    ||self.max_features==0||self.max_seen_positions==0{return Err(FtrlError::InvalidConfig);}
   Ok(self)
  }
@@ -54,8 +54,7 @@ impl FtrlProximal {
   -(state.z-sign*self.config.l1)/((self.config.beta+state.n.sqrt())/self.config.alpha+self.config.l2)
  }
  fn predict_probability(&self,features:&[FtrlFeature])->f64{
-  let score=features.iter().map(|f|self.weight(*self.weights.get(&f.hash).unwrap_or(&Weight::default()))*f.value).sum::<f64>();
-  let score=score.clamp(-35.0,35.0);
+  let score=features.iter().fold(0.0f64,|acc,f|(acc+self.weight(*self.weights.get(&f.hash).unwrap_or(&Weight::default()))*f.value).clamp(-35.0,35.0));
   1.0/(1.0+(-score).exp())
  }
  pub fn observe(&mut self,outcome:FtrlOutcome,now_ms:u64)->Result<FtrlObservation,FtrlError>{
@@ -79,6 +78,7 @@ impl FtrlProximal {
   let target=if y{1.0}else{0.0};
   let loss=-(if y{p.ln()}else{(1.0-p).ln()});
   let baseline=std::f64::consts::LN_2;
+  let mut updates=Vec::with_capacity(outcome.entry_features.len());
   for feature in &outcome.entry_features{
    let old=*self.weights.get(&feature.hash).unwrap_or(&Weight::default());
    let w=self.weight(old);
@@ -86,8 +86,9 @@ impl FtrlProximal {
    let sigma=((old.n+g*g).sqrt()-old.n.sqrt())/self.config.alpha;
    let next=Weight{z:old.z+g-sigma*w,n:old.n+g*g};
    if !next.z.is_finite()||!next.n.is_finite(){return Err(FtrlError::InvalidOutcome);}
-   self.weights.insert(feature.hash,next);
+   updates.push((feature.hash,next));
   }
+  for (hash,weight) in updates{self.weights.insert(hash,weight);}
   self.seen.insert(outcome.position_id);
   self.samples=self.samples.saturating_add(1);
   self.prequential_log_loss_sum+=loss;
@@ -112,9 +113,10 @@ impl FtrlProximal {
   }
   let mut weights=HashMap::new();
   for row in snapshot.weights{
-   if !row.z.is_finite()||!row.n.is_finite()||row.n<0.0||weights.insert(row.feature_hash,Weight{z:row.z,n:row.n}).is_some(){
+   if !row.z.is_finite()||!row.n.is_finite()||row.n<0.0||weights.contains_key(&row.feature_hash){
     return Err(FtrlError::SnapshotInvalid);
    }
+   weights.insert(row.feature_hash,Weight{z:row.z,n:row.n});
   }
   let mut seen=HashSet::new();
   for id in snapshot.seen_position_ids{
@@ -156,7 +158,7 @@ pub fn hash_feature(name:&str)->u64{
   let mut m=FtrlProximal::new(config()).unwrap();m.observe(outcome("p1",0.1),200).unwrap();
   let snapshot=m.snapshot();let restored=FtrlProximal::restore(snapshot.clone()).unwrap();
   assert_eq!(restored.snapshot(),snapshot);
-  let mut bad=snapshot;bad.version=99;assert_eq!(FtrlProximal::restore(bad),Err(FtrlError::SnapshotVersionUnsupported));
+  let mut bad=snapshot;bad.version=99;assert!(matches!(FtrlProximal::restore(bad),Err(FtrlError::SnapshotVersionUnsupported)));
  }
  #[test]fn bounds_model_and_outcome_cardinality(){
   let mut m=FtrlProximal::new(FtrlConfig{max_features:1,..config()}).unwrap();
