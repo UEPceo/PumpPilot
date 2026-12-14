@@ -1,8 +1,9 @@
-"""Evidence-backed rolling features for historical paper replay.
+"""Evidence-backed rolling features for historical market replay.
 
 Counts use decoded Pump/PumpSwap instruction events. Quote flow is deliberately
 not inferred from owner-level transaction balance deltas, which are not
-instruction-level swap amounts.
+instruction-level swap amounts. Missing evidence is represented as UNKNOWN,
+never as a negative observation or a fabricated positive value.
 """
 from __future__ import annotations
 
@@ -11,6 +12,37 @@ from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
 from collector.provider_pair import configured_provider_ids
+
+
+def _gate(value: bool | None) -> str:
+    if value is None:
+        return "UNKNOWN"
+    return "PASS" if value else "FAIL"
+
+
+def _rust_evidence_status(feature: dict) -> dict[str, str]:
+    coverage = feature["provider_agreement_coverage_pct"]
+    creator_sold = feature["creator_sold_60s"]
+    return {
+        "provider_quorum": _gate(
+            None if coverage is None else coverage >= 100.0
+        ),
+        "organic_buyers_30s": _gate(feature["unique_buyers_30s"] >= 8),
+        "unique_buyers_5m": _gate(feature["unique_buyers_5m"] >= 20),
+        "creator_not_selling": _gate(
+            None if creator_sold is None else not creator_sold
+        ),
+        # These require transaction-index / launch-slot provenance or
+        # account-state/route data not present in the decoded-event query.
+        "first_block_external_buyers": "UNKNOWN",
+        "sniper_wallets_first_3_blocks": "UNKNOWN",
+        "wash_trade_detection": "UNKNOWN",
+        "holder_distribution": "UNKNOWN",
+        "size_specific_sell_quote": "UNKNOWN",
+        "executable_pool_depth": "UNKNOWN",
+        "all_in_round_trip_cost": "UNKNOWN",
+        "expected_net_edge": "UNKNOWN",
+    }
 
 
 def build_replay_features(events: Iterable[dict], as_of: datetime) -> dict[str, dict]:
@@ -49,8 +81,6 @@ def build_replay_features(events: Iterable[dict], as_of: datetime) -> dict[str, 
             (row.get("signature"), row.get("event_index"), row.get("program_id"))
             for row in recent_5m
         }
-        # A canonical event is considered independently corroborated only when
-        # at least two distinct providers supplied its exact event identity.
         by_event: dict[tuple, set[str]] = defaultdict(set)
         provider_counts: dict[tuple, int] = {}
         for row in recent_5m:
@@ -74,7 +104,7 @@ def build_replay_features(events: Iterable[dict], as_of: datetime) -> dict[str, 
             creator_sales = any(row["relation"] == "sold" and row.get("actor_wallet") == creator
                                 and row["observed_at"] >= as_of - timedelta(seconds=60)
                                 for row in recent_5m)
-        result[mint] = {
+        feature = {
             "mint": mint,
             "as_of": as_of.isoformat(),
             "unique_buyers_30s": len(buyers_30s),
@@ -95,6 +125,12 @@ def build_replay_features(events: Iterable[dict], as_of: datetime) -> dict[str, 
             "size_specific_sell_quote_available": False,
             "executable_pool_depth_available": False,
         }
+        feature["rust_gate_status"] = _rust_evidence_status(feature)
+        feature["rust_entry_eligible"] = False
+        feature["rust_entry_eligibility_reason"] = (
+            "snapshot_replay_lacks_first_block_wash_holder_execution_quote_and_net_edge_evidence"
+        )
+        result[mint] = feature
     return result
 
 
@@ -129,10 +165,7 @@ async def fetch_replay_features(conn, mints: list[str], as_of: datetime) -> dict
         event = dict(row)
         event["_provider_count"] = int(event.pop("provider_count", 0))
         expanded.append(event)
-    # The canonical event table has one row per event. Its independent-source
-    # count is authoritative; one canonical provider_id alone is not quorum.
     features = build_replay_features(expanded, as_of)
-    # Recompute matched coverage using the exact provider_count returned by SQL.
     for mint, feature in features.items():
         mint_rows = [row for row in expanded if row["mint"] == mint]
         matched = sum(1 for row in mint_rows if row["_provider_count"] >= 2)
@@ -150,6 +183,7 @@ async def fetch_replay_features(conn, mints: list[str], as_of: datetime) -> dict
             )
         else:
             feature["creator_sold_60s"] = None
+        feature["rust_gate_status"] = _rust_evidence_status(feature)
     return features
 
 
