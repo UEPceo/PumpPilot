@@ -1132,16 +1132,18 @@ async def decode_and_persist(
     prehydrated = await load_prehydrated_provider_transactions(
         pool, signature, slot, providers or {},
     )
-    async with pool.acquire() as conn:
-        transaction_index = await conn.fetchval(
-            """SELECT transaction_index
-               FROM collector_raw_notifications
-               WHERE provider_id='publicnode' AND signature=$1 AND slot=$2
-                 AND transaction_index IS NOT NULL
-               ORDER BY received_at ASC, id ASC
-               LIMIT 1""",
-            signature, slot,
-        )
+    transaction_index = None
+    if os.getenv("COLLECTOR_PERSIST_TRADE_EVENTS", "false").strip().lower() in {"true", "1"}:
+        async with pool.acquire() as conn:
+            transaction_index = await conn.fetchval(
+                """SELECT transaction_index
+                   FROM collector_raw_notifications
+                   WHERE provider_id='publicnode' AND signature=$1 AND slot=$2
+                     AND transaction_index IS NOT NULL
+                   ORDER BY received_at ASC, id ASC
+                   LIMIT 1""",
+                signature, slot,
+            )
     hydration_started = time.monotonic()
     provider_transactions = await fetch_transactions_from_providers(
         session, provider, providers, signature, prehydrated=prehydrated,
