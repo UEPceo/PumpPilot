@@ -70,13 +70,14 @@ def block_evidence(block: Any, program_ids: set[str]) -> dict | None:
             if key is not None
         }
         meta = entry.get("meta")
-        if isinstance(meta, dict):
-            loaded = meta.get("loadedAddresses")
-            if isinstance(loaded, dict):
-                for field in ("writable", "readonly"):
-                    values = loaded.get(field)
-                    if isinstance(values, list):
-                        keys.update(key for key in (_key(item) for item in values) if key)
+        if not isinstance(meta, dict):
+            return None
+        loaded = meta.get("loadedAddresses")
+        if isinstance(loaded, dict):
+            for field in ("writable", "readonly"):
+                values = loaded.get(field)
+                if isinstance(values, list):
+                    keys.update(key for key in (_key(item) for item in values) if key)
         for program_id in program_ids.intersection(keys):
             watched_pairs.add((signature, program_id))
 
