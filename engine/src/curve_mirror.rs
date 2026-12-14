@@ -83,11 +83,8 @@ impl CurveMirror {
         if let Some(old) = self.curves.get(&mint) {
             let old_order = (old.slot, old.transaction_index, old.event_index);
             let new_order = (input.slot, tx_index, input.event_index);
+            if new_order == old_order && input.signature == old.signature { return Ok(false); }
             if new_order <= old_order { return Err(MirrorError::OutOfOrder); }
-            if input.slot == old.slot && tx_index == old.transaction_index
-                && input.signature == old.signature && input.event_index == old.event_index {
-                return Ok(false);
-            }
         } else if self.curves.len() >= MAX_CURVES {
             return Err(MirrorError::Capacity);
         }
