@@ -1,9 +1,10 @@
 # PumpPilot — Ruta hacia LIVE funcional y óptimo
 
 > Documento de trabajo para que otro agente pueda seguir la tarea paso a paso.
-> Fecha de redacción: 10 dic 2026; última actualización: 13 dic 2026. Estado
-> del repositorio actualizado tras PR #488 y auditoría C12; HEAD de `main` verificado:
-> `1e9459f80e22ca7dcbf52f164610a0fc7cd016ca`. La VPS no está verificada en este commit.
+> Fecha de redacción: 10 dic 2026; última actualización: 14 dic 2026. Estado
+> del repositorio actualizado tras PR #498 y la repriorización P0; HEAD de `main`
+> verificado por merge de #498: `ca9722247566ed982f5309bddc3ac1706e3733d5`.
+> La VPS no está verificada en este commit.
 > Último HEAD comunicado para la VPS:
 > `bf017f514becd47a98aad429f0e1e2137a023132`; no se ha verificado despliegue.
 > Los cambios de GitHub posteriores a ese checkout no implican despliegue.
@@ -24,7 +25,7 @@ haya cohorte cerrada, `expected_gross_edge_fraction` sigue en `None`,
 fail-closed. Si el edge no aparece en los datos, se alarga la calibración; no
 se fabrica un número para abrir la puerta.
 
-## 1. Estado actual verificado (13 dic 2026, `main @ 86d5be9`)
+## 1. Estado actual verificado (14 dic 2026, `main @ ca972224`)
 
 El baseline LIVE y C13 (#425) siguen integrados. Las PR #449, #452, #453 y
 #454 están fusionadas en `main`; #454 añade el gate de wash coordinado de alta
@@ -731,3 +732,106 @@ Se congela el desarrollo de nuevas funcionalidades Android/Kotlin/JNI y nuevas f
 - Shadow Mainnet no crea fills ni firma/broadcast. Guardará mensaje unsigned/hash, simulación RPC, CU/logs/context slot, quotes por tamaño, escenarios de tip y resultados contrafactuales.
 - 500 señales es un mínimo de muestra operativa, no prueba suficiente de rentabilidad: exigir walk-forward/OOS, LCB de expectancy neta positiva y reconciliación de intentos.
 - LIVE permanece bloqueado. No se aplican migraciones ni se reinician servicios VPS en esta fase.
+
+
+## 14. Actualización estratégica — 14 dic 2026: latencia, landed execution y Mainnet Shadow
+
+### 14.1 Decisión de producto y criterio económico
+
+La prioridad de PumpPilot deja de ser perfeccionar Localnet como proxy de Mainnet. El objetivo inmediato es medir y reducir el tiempo desde el evento real de Pump.fun hasta una decisión Rust, y demostrar la supervivencia de la ejecución: inclusión/landed, costes efectivos, slippage y salida vendible. La velocidad no es alpha si la transacción no aterriza o el round-trip neto es negativo.
+
+La ruta de valor se mide como:
+`slot/evento → recepción Yellowstone → identificación/decodificación → evidencia y quote → decisión Rust → construcción/simulación → envío (solo en fase autorizada) → landed/reconciliación`.
+Cada tramo debe tener timestamps monotónicos y, cuando proceda, slot/contexto de proveedor. Separar latencia de proveedor, recepción local, cola, hydration, decode, API, fetch/evaluación Rust y latencia de ejecución. No convertir métricas parciales en una afirmación de latencia end-to-end.
+
+El primer hito económico sigue siendo una operación LIVE BUY→SELL con beneficio neto realizado, después de todos los costes y reconciliada en cadena. Antes de eso, Mainnet Shadow debe producir evidencia contrafactual trazable; no es LIVE ni un fill contable real.
+
+### 14.2 Prioridades y estado por bloque
+
+| Prioridad | Bloque | Estado verificado | Objetivo / criterio de salida |
+|---|---|---|---|
+| P0 crítica | Ingestión Yellowstone directa Rust | PR #498 integrada en main: baseline Python instrumentado. PR #499: observador Rust gRPC separado, solo lectura, draft abierto; CI run `49188352639` completado en verde según comprobación de jobs. No está fusionado ni desplegado. | Comparación Python/Rust con cobertura del mismo flujo; medir p50/p95/p99 y pérdidas/reconexiones desde receive hasta decisión Rust. Después, fast lane Rust incremental; no retirar Python dual-RPC hasta demostrar paridad, integridad y recuperación. |
+| P0 crítica | Costes all-in y supervivencia de ejecución | Parcial en repo; C12 bloqueante. Hay ledger/provenance de fees y rent en varios flujos, pero no existe productor Mainnet completo por venue que satisfaga `execution_ready`. Jito planner no está conectado al quote path. | Quote exacto BUY/SELL por tamaño y venue, prioridad dinámica, tip Jito, ATA/rent, Token-2022, CU, slippage, landed/failure y reconciliación; expected net value y break-even conservadores. |
+| P1 alta (antes P2) | Mainnet Shadow con trazas reales | Diseño y observador aislado en progreso; pipeline operativo 24/7 no verificado. | Señales reales, mensajes unsigned/hash, quote y estado/slot, simulación etiquetada, CU/logs, tip scenarios y resultados contrafactuales; incluir launches fallidos, rugs y no vendibles. |
+| P2 media | Localnet / C9-C13 | Harness y aceptación secuencial implementados en repo (#485/#488); aceptación VPS y migración 075 no verificadas. Worker de research opt-in y no debe confundirse con Shadow Mainnet. | Mantener solo regresión determinista, reproducción y pruebas de contratos. No invertir en nuevas features de Localnet salvo que desbloqueen una prueba concreta de seguridad o reproducibilidad. |
+| P3 baja | Android / Kotlin / JNI | App/control y JNI existentes; no son el cuello de botella de rentabilidad actual. | Congelación de nuevas features y optimizaciones no críticas hasta completar el umbral Shadow/OOS indicado en §14.6. Mantener solo correcciones de seguridad/estabilidad necesarias. |
+
+### 14.3 P0-A — Fast lane de ingestión Rust Yellowstone
+
+- Programa objetivo Pump.fun: `6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P`. La identidad debe validarse contra instrucciones reales, incluidas las address lookup tables; no basta con que el programa aparezca en cualquier account key.
+- PR #498, merge `ca9722247566ed982f5309bddc3ac1706e3733d5`: instrumenta el baseline del collector Python. Sirve para localizar costes por tramo, no demuestra aún latencia total ni mejora de rentabilidad.
+- PR #499, rama `feat/rust-yellowstone-shadow-observer`, head `21e21cb535c5cdb22efd792990cce210ff99fcd1`: crate Rust/Tokio/Tonic aislado, filtro Pump.fun, commitment confirmed, verificación de identidad estática + ALT, muestras acotadas y métricas de latencia local post-recepción. No hidrata un segundo RPC, no decodifica semántica Pump/PumpSwap, no escribe DB, no genera intents/fills, no simula, no firma ni transmite. Sigue en draft y no se ha desplegado.
+- No afirmar objetivo <50 ms ni prometer pasar de 400–800 ms a <50 ms sin medición. La primera métrica del observer solo cubre recepción→validación local, no red del proveedor ni decisión end-to-end.
+- Validación A/B obligatoria: comparar eventos equivalentes con identificador efímero/hash protegido o método de correlación verificable, medir cobertura, duplicados, drops, reconnects, staleness y percentiles por tramo. No loggear firmas, payloads, cuentas ni tokens. Confirmar antes la cuota de streams simultáneos de PublicNode; no abrir una segunda conexión a ciegas.
+- La ruta Rust inicial es shadow/read-only. Mantener Python dual-RPC como fuente de quorum e integridad hasta demostrar equivalencia; Yellowstone Rust de un solo proveedor no es segundo voto ni reemplazo del quorum.
+- Salida de P0-A: baseline reproducible, comparación con mismo flujo, pérdida/cobertura aceptable, reconexión/staleness probados y decisión documentada sobre fast lane. Solo entonces diseñar el adapter de eventos hacia el runtime; no mezclar ingestión rápida con autorización de ejecución.
+
+### 14.4 P0-B — Costes netos, break-even y landed execution
+
+El cálculo por orden debe distinguir:
+1. Coste económico realizado: protocol/creator/LP fees, priority fee realmente cargada, Jito tip realmente transferido, Token-2022 transfer fees, slippage/price impact y costes de fallos que efectivamente aterrizaron.
+2. Capital temporalmente inmovilizado: rent-exempt de ATA/cuentas. No es pérdida ni coste económico si se recupera, pero sí cash requirement y coste de oportunidad. Registrar depósito, estado de cuenta, cierre y refund real por separado.
+3. Coste desconocido: nunca sustituir por cero. Si falta fee schedule, prioridad, tip, rent history, extensión Token-2022, simulación o provenance, `execution_ready=false`.
+
+Break-even:
+`required_net_move = all_in_round_trip_cost / position_notional`.
+Para un ticket de 0.1 SOL y coste económico ida/vuelta de 0.006 SOL, el break-even de costes es 6% antes de margen de seguridad y riesgo de ejecución. Es un ejemplo aritmético, no una tarifa universal de Pump.fun. Las tasas deben proceder de la configuración/estado real de cada venue y transacción.
+
+La regla propuesta de EV ≥ 2.5× coste fijo se conserva como hipótesis de política para backtest y sensibilidad, no como constante validada ni garantía de rentabilidad. Debe compararse OOS con multiplicadores alternativos, distribución de pérdidas, incertidumbre del quote y probabilidad de no-landed/failed. El gate final usará EV neto conservador/LCB y límites de riesgo, no un múltiplo bruto aislado.
+
+Jito:
+- Medir distribución de tips de bundles/transacciones landed por slot/leader/condición, al menos p50/p75 y percentiles de cola; separar tip ofertado, tip incluido y transferencia observada.
+- El tip planner existente no equivale a probabilidad de inclusión y no está conectado al quote path. No asignar tip=0 ni asumir que bundle evita todo coste de transacción fallida.
+- Reconciliar cada intento por firma/landed status y metadata. Contar meta.fee y tip solo cuando realmente se materialicen; unknown bloquea nuevas entradas según los gates.
+
+Priority fee y simulación:
+- Obtener Compute Budget/CU price dinámico con fuente y frescura explícitas; registrar CU limit, CU consumidas, fee estimada y fee realmente cargada.
+- `simulateTransaction` es evidencia contrafactual de esa simulación y estado/slot, no prueba de inclusión, ejecución real ni estado futuro. Guardar contexto, logs, unidades de cómputo y resultado; no convertir una simulación BUY y otra SELL independientes en una traza BUY→SELL stateful.
+
+ATA / closeAccount:
+- Obtener rent-exempt exacto según tamaño/extensiones/cuenta y estado del RPC; no hardcodear 0.00204 SOL como coste o reembolso universal.
+- `closeAccount` solo cuando el saldo token sea cero y autoridad, estado y extensiones Token-2022 permitan el cierre. Acreditar refund únicamente tras observar y reconciliar la transacción landed y el delta lamport real.
+- La devolución de rent recupera capital bloqueado; no debe inflar PnL ni expectancy. Registrar también los casos en que no se puede cerrar o el refund no se observa.
+
+Salida de P0-B: productores específicos Pump bonding curve, PumpSwap y Jupiter cuando estén soportados; transacciones exactas; snapshot fuente atestiguado por dual-RPC; simulador stateful y traza BUY→SELL separados conceptualmente del quorum de origen; deltas raw por cuenta; fee schedule completo y fresco; fallos/landed y ledger reconciliado. Mantener C12 abierto hasta cubrir todos los campos del contrato y tests negativos.
+
+### 14.5 P1 — Mainnet Shadow, no Localnet como sustituto
+
+- Capturar señales de Mainnet 24/7 sin firma ni broadcast. Cada observación conserva timestamp, slot/contexto, fuente, identidad del programa/venue, datos de curva/pool, holders/riesgo, quote por tamaño, freshness, CU/logs de simulación, escenarios de prioridad/tip y resultado contrafactual.
+- Etiquetar claramente `shadow_observation`, `simulated_execution` y `paper_fill`: no son equivalentes. No insertar fills/outcomes en ledger de PAPER como si hubieran sido ejecutados cuando solo se simuló.
+- Simular con estado reciente y contexto verificable. Una simulación no demuestra landed ni elimina frontrunning/MEV. Registrar el error de predicción comparando después con el estado/mercado observado y, cuando existan, intentos landed reales autorizados.
+- Incluir sesgo de selección: tokens que no se venden, rugpulls, launches fallidos, curvas agotadas, pools no soportados, quote stale, simulación revertida y oportunidades perdidas por latencia. No filtrar retrospectivamente casos adversos.
+- Mantener dual-RPC quorum para integridad de estado/slots. Un observador Yellowstone PublicNode aislado no satisface el quorum.
+- No desplegar migraciones 072/073 por número o antigüedad sin inspeccionar el manifiesto de migraciones, dependencias, estado de schema y backup. La migración 075 existe en repo según el último registro, pero no está acreditada en VPS. Ejecutar solo tras backup, preflight y autorización operativa expresa.
+- Criterio de salida: pipeline sostenido, freshness y cobertura medidas, cero promoción de evidencia incompleta, trazas reproducibles, labels de resultado completos y dataset temporal OOS versionado.
+
+### 14.6 Umbral de evidencia antes de reabrir Android/Localnet y LIVE
+
+- Congelar nuevas features Android/Kotlin/JNI y expansión Localnet. Se permiten únicamente correcciones que afecten seguridad, integridad de datos, observabilidad crítica o bloqueos directos del objetivo.
+- Reunir al menos 500 trades/observaciones de ejecución simulada en Mainnet Shadow, con entradas y salidas contrafactuales trazables. El número 500 es umbral mínimo de cobertura, no demostración estadística suficiente por sí solo.
+- Exigir walk-forward temporal y OOS no contaminado, cohortes por venue/tamaño/régimen, inclusión de launches fallidos y no vendibles, expectancy neta positiva después de costes all-in, LCB 95% neto > 0 y estabilidad fuera de muestra. Mantener controles de leakage, survivorship bias y selección por latencia.
+- La cifra de 500 no sustituye el tamaño muestral requerido por potencia/varianza ni la validación por subgrupos. Si el LCB no es positivo o hay cobertura insuficiente, ampliar la muestra y mantener congelación.
+- Solo tras cumplir los gates se reevalúa la prioridad de Android/Localnet. Esto no activa LIVE.
+- LIVE requiere una decisión manual posterior y separada del usuario, gates auditados, cuenta/cluster/riesgo validados y plan de parada. El rango 0.02–0.05 SOL por trade es una propuesta de micro-capital para una fase futura, no autorización ni tamaño aprobado. No firmar ni emitir hasta consentimiento explícito en ese momento.
+
+### 14.7 Plan operativo de 14 días (ventana de trabajo, no promesa)
+
+1. Días 1–2: cerrar PR #499 con Cargo.lock versionado, CI completo, revisión de diff y actualización de rama base; mantener draft hasta reproducibilidad. Verificar límites de streams PublicNode antes de cualquier arranque.
+2. Días 2–4: desplegar solo observer read-only tras aprobación operativa, medir baseline Rust/Python y correlación de eventos; no activar fast lane de ejecución.
+3. Días 3–7: cerrar el diseño de telemetría Shadow y auditoría C12; desglosar quote/costes por venue y completar los productores posibles sin rebajar gates.
+4. Días 5–10: implementar el pipeline Mainnet Shadow, persistencia de trazas y etiquetado de outcomes adversos; validar límites de carga, retención y freshness.
+5. Días 8–14: comenzar cohorte Shadow, walk-forward/OOS y análisis de EV neto por tamaño/venue; informar cobertura real. No declarar rentabilidad hasta superar los criterios estadísticos.
+6. LIVE no forma parte de una fecha automática del plan; solo se considera después de superar todas las puertas y recibir autorización manual explícita.
+
+### 14.8 Estado de partida y actualización continua
+
+Estado a 14 dic 2026, solo evidencia de GitHub/documentación:
+- **P0 ingestión:** baseline Python (#498) fusionado. Observer Rust (#499) implementado y CI verificado en verde (run `49188352639`), pero sigue abierto/draft; Cargo.lock generado como artefacto CI y aún no versionado. No desplegado, sin stream Rust en VPS y sin comparación A/B operativa.
+- **P0 costes/ejecución:** parcialmente implementado en librerías/ledger, pero C12 no cerrado; no hay productor Mainnet BUY→SELL completo ni quote path con Jito/priority/rent/Token-2022 todo reconciliado. `execution_ready=false`.
+- **P1 Shadow:** no acreditado activo 24/7 en VPS; el observer no es todavía pipeline Shadow ni genera fills.
+- **P2 Localnet:** aceptación #485/#488 disponible en repo; ejecución VPS y migración 075 sin confirmar. No expandir features.
+- **P3 Android:** congelación de nuevas features activa por decisión de prioridad.
+- **VPS:** no se ha verificado checkout/despliegue de estos commits; estado de servicios, migraciones y PAPER pause/freeze debe comprobarse en host. No inferir que CI/merge actualiza la VPS.
+- **LIVE:** signing/broadcast y movimiento de fondos siguen deshabilitados; no hay autorización para activar.
+
+Actualizar esta sección al alcanzar cada criterio de salida: fecha, commit/PR, CI por job, evidencia operacional, métricas p50/p95/p99/cobertura, migraciones realmente aplicadas y resultados OOS. Marcar un hito como completado solo con evidencia reproducible; separar siempre estado de repo, CI y VPS. No borrar el historial ni cambiar `execution_ready=false` por conveniencia.
