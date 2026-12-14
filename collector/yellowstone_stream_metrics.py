@@ -27,6 +27,7 @@ class YellowstoneStreamWindow:
     hydration_ms: list[float] = field(default_factory=list)
     decode_persist_ms: list[float] = field(default_factory=list)
     advisory_lock_wait_ms: list[float] = field(default_factory=list)
+    slot_offset_samples: list[float] = field(default_factory=list)
     max_latency_samples: int = 2048
 
     def __post_init__(self) -> None:
@@ -50,10 +51,14 @@ class YellowstoneStreamWindow:
         receive_to_queue_ms: float = 0.0,
         persist_ms: float = 0.0,
         queue_dispatch_ms: float = 0.0,
+        slot_offset: int | None = None,
     ) -> None:
         values = (protobuf_bytes, persisted_raw_rows, prefiltered_raw_rows, queue_accepted_raw_rows)
         if any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in values):
             raise ValueError("yellowstone_metrics_count_invalid")
+        if (slot_offset is not None and (isinstance(slot_offset, bool)
+                or not isinstance(slot_offset, int) or slot_offset < 0)):
+            raise ValueError("yellowstone_metrics_slot_offset_invalid")
         latencies = (receive_to_queue_ms, persist_ms, queue_dispatch_ms)
         if any(isinstance(value, bool) or not isinstance(value, (int, float))
                or not math.isfinite(value) or value < 0 for value in latencies):
@@ -72,6 +77,10 @@ class YellowstoneStreamWindow:
             if len(samples) > self.max_latency_samples:
                 del samples[:len(samples) - self.max_latency_samples]
         self.queue_accepted_raw_rows += queue_accepted_raw_rows
+        if slot_offset is not None:
+            self.slot_offset_samples.append(float(slot_offset))
+            if len(self.slot_offset_samples) > self.max_latency_samples:
+                del self.slot_offset_samples[:len(self.slot_offset_samples) - self.max_latency_samples]
 
     def record_pipeline(
         self, *, queue_wait_ms: float | None = None,
@@ -151,6 +160,10 @@ class YellowstoneStreamWindow:
             ) if elapsed > 0 else 0,
             "transactions_per_minute": round(self.transactions_received / minutes, 2)
                 if minutes > 0 else 0,
+            "grpc_events_per_second": round(self.transactions_received / elapsed, 3)
+                if elapsed > 0 else 0,
+            "slot_offset": self._slot_offset_summary(self.slot_offset_samples),
+            "slot_offset_sample_count": len(self.slot_offset_samples),
             "persisted_raw_rows": self.persisted_raw_rows,
             "prefiltered_raw_rows": self.prefiltered_raw_rows,
             "queue_accepted_raw_rows": self.queue_accepted_raw_rows,
@@ -181,6 +194,7 @@ class YellowstoneStreamWindow:
         self.hydration_ms.clear()
         self.decode_persist_ms.clear()
         self.advisory_lock_wait_ms.clear()
+        self.slot_offset_samples.clear()
         return snapshot
 
 
