@@ -11,6 +11,7 @@ use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
 use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, assess_jupiter_round_trip_quote, assess_jupiter_round_trip_quote_model, assess_pumpswap_round_trip_quote_model, jupiter_round_trip_cost_fraction, paper_exit_quote_model_eligible, paper_round_trip_cost_admits_entry, paper_round_trip_cost_is_admissible, PumpswapRoundTripQuote, MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS};
 use pumppilot_engine::indicator_intelligence::{analyze as analyze_indicators, IndicatorAlignment};
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use pumppilot_engine::strategy_runtime::{AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
@@ -2715,6 +2716,20 @@ mod bounded_shutdown_tests {
     }
 }
 
+
+fn load_candidate_wakeup_socket() -> Result<Option<UdpSocket>, String> {
+    let raw = env::var("PAPER_RUNTIME_WAKEUP_ENABLED")
+        .unwrap_or_else(|_| "false".into()).trim().to_ascii_lowercase();
+    if !matches!(raw.as_str(), "true" | "false" | "1" | "0") {
+        return Err("paper_runtime_wakeup_enabled_invalid".into());
+    }
+    if !matches!(raw.as_str(), "true" | "1") { return Ok(None); }
+    let bind = env::var("PAPER_RUNTIME_WAKEUP_BIND").unwrap_or_else(|_| "0.0.0.0:8091".into());
+    let socket = UdpSocket::bind(&bind)
+        .map_err(|error| format!("paper_runtime_wakeup_bind_failed:{error}"))?;
+    Ok(Some(socket))
+}
+
 fn run() -> Result<(), String> {
     let base_url = required("PUMPPILOT_INTERNAL_API_URL")?;
     let secret = required("PUMPPILOT_INTERNAL_PAPER_SECRET")?;
@@ -2821,8 +2836,43 @@ fn run() -> Result<(), String> {
     // sites. A success at either site resets it; the freeze fires only
     // after sustained failure (see learner_refresh_failure_checked).
     let mut learner_refresh_failures = 0u32;
+    let wakeup_socket = load_candidate_wakeup_socket()?;
+    if wakeup_socket.is_some() {
+        println!("candidate_wakeup_listener_ready bind=0.0.0.0:8091 authority=durable_queue_only");
+    }
+    let maintenance_interval = Duration::from_secs(interval);
+    let mut next_maintenance = Instant::now() + maintenance_interval;
+    let mut last_candidate_wakeup = Instant::now() - Duration::from_secs(1);
     loop {
-        thread::sleep(Duration::from_secs(interval));
+        let wait = next_maintenance.saturating_duration_since(Instant::now());
+        let mut candidate_wakeup = false;
+        if let Some(socket) = wakeup_socket.as_ref() {
+            socket.set_read_timeout(Some(wait.max(Duration::from_millis(1))))
+                .map_err(|error| format!("paper_runtime_wakeup_timeout_config_failed:{error}"))?;
+            let mut buffer = [0u8; 64];
+            match socket.recv_from(&mut buffer) {
+                Ok((length, peer)) => {
+                    let private_peer = matches!(peer.ip(), IpAddr::V4(address) if address.is_private());
+                    candidate_wakeup = private_peer && &buffer[..length] == b"candidate_queue_committed";
+                }
+                Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(error) => eprintln!("paper_runtime_wakeup_receive_degraded={}", error.kind()),
+            }
+        } else { thread::sleep(wait); }
+        if candidate_wakeup && Instant::now() < next_maintenance
+            && last_candidate_wakeup.elapsed() >= Duration::from_secs(1)
+        {
+            // Advisory fast path only: durable queue read and candidate observations.
+            // No reconciliation, learner refresh, position or exit-quote work.
+            let started = Instant::now();
+            match process_candidate_preselection(&client, &account_id, &mut runtime, calibration.calibration_mode_enabled) {
+                Ok((count, error)) => println!("candidate_wakeup_processed count={} degraded={} entry_authorized=false duration_ms={}", count, error.is_some(), started.elapsed().as_millis()),
+                Err(error) => eprintln!("paper_runtime_candidate_wakeup_degraded={}", safe_heartbeat_error(&error)),
+            }
+            last_candidate_wakeup = Instant::now();
+            continue;
+        }
+        next_maintenance = Instant::now() + maintenance_interval;
         cycles += 1;
         if last_calibration_refresh.elapsed() >= Duration::from_secs(60) {
             let previous_mode = calibration.calibration_mode_enabled;
