@@ -68,8 +68,23 @@ echo 'Starting only the parallel research runtime and persistent localnet worker
 
 echo '=== Research services ==='
 "${COMPOSE[@]}" --profile research --profile localnet ps paper-runtime-research localnet-paper-worker-research
-echo '=== Worker startup ==='
-"${COMPOSE[@]}" logs --since=2m --tail=30 localnet-paper-worker-research
+RUNNING_SERVICES="$("${COMPOSE[@]}" --profile research --profile localnet ps --status running --services)"
+grep -Fxq paper-runtime-research <<< "$RUNNING_SERVICES" || { echo 'ERROR: research runtime is not running' >&2; exit 5; }
+grep -Fxq localnet-paper-worker-research <<< "$RUNNING_SERVICES" || { echo 'ERROR: research localnet worker is not running' >&2; exit 5; }
+WORKER_READY=false
+for attempt in $(seq 1 15); do
+  WORKER_LOGS="$("${COMPOSE[@]}" logs --tail=50 localnet-paper-worker-research 2>&1 || true)"
+  if grep -Fq 'paper_localnet_worker_ready cluster=localnet_only queue=candidate_intents' <<< "$WORKER_LOGS"; then WORKER_READY=true; break; fi
+  sleep 2
+done
+if [[ "$WORKER_READY" != true ]]; then
+  printf '%s\n' "$WORKER_LOGS" >&2
+  echo 'ERROR: localnet worker did not report its localnet-only ready state' >&2
+  exit 5
+fi
+WORKER_ACCOUNT="$("${COMPOSE[@]}" exec -T localnet-paper-worker-research python -c 'import os; print(os.environ.get("PAPER_ACCOUNT_ID", ""))')"
+[[ "$WORKER_ACCOUNT" == "$RESEARCH_ID" ]] || { echo 'ERROR: worker account binding mismatch' >&2; exit 5; }
+echo 'Worker ready: persistent polling enabled, cluster=localnet_only, account binding verified.'
 echo '=== Account isolation ==='
 "${COMPOSE[@]}" exec -T api python - "$RESEARCH_ID" "$PRODUCTION_ID" <<'PY'
 import asyncio, os, sys
