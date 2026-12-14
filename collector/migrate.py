@@ -18,6 +18,8 @@ CONCURRENT_INDEX_MIGRATIONS = {
     "058_raw_notification_received_at_index.sql": "idx_collector_raw_received_at",
     "059_decoded_events_observed_at_index.sql": "idx_collector_decoded_events_observed_at",
     "067_market_snapshot_ohlcv_lookup_index.sql": "idx_market_snapshots_ohlcv_lookup",
+    "080_pump_trade_event_confirmed_feed_index.sql": "idx_pump_trade_events_confirmed_feed",
+    "081_pump_trade_event_unindexed_feed_index.sql": "idx_pump_trade_events_unindexed_feed",
 }
 REQUIRED_SCHEMA_COLUMNS = (
     ("collector_jupiter_route_quotes", "buy_transaction_sha256"),

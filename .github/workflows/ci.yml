@@ -3,8 +3,10 @@ name: PumpPilot CI
 on:
   pull_request:
   workflow_dispatch:
+  # Feature branches are validated by pull_request; avoid duplicate full
+  # Android/Gradle builds on every feature-branch push.
   push:
-    branches: [main, "feat/**"]
+    branches: [main]
 
 # Keep only the newest CI run per PR/ref. Rapid commits must not leave a queue of
 # obsolete Android SDK/Gradle builds consuming runners.
@@ -178,9 +180,31 @@ jobs:
       - name: Build Rust engine for Android ABIs
         working-directory: engine
         run: cargo ndk -t arm64-v8a -t armeabi-v7a -o ../android/app/src/main/jniLibs build --release
-      - name: Run Android unit tests and assemble APK
+      - name: Run Android unit tests and assemble APK (retry Maven Central 429)
         working-directory: android
-        run: gradle --no-daemon --stacktrace testDebugUnitTest assembleDebug
+        shell: bash
+        run: |
+          set -euo pipefail
+          log_file="$(mktemp)"
+          for attempt in 1 2 3; do
+            if gradle --no-daemon --max-workers=2 --stacktrace testDebugUnitTest assembleDebug 2>&1 | tee "$log_file"; then
+              rm -f "$log_file"
+              exit 0
+            fi
+            if ! grep -Eiq 'status code 429|HTTP 429|Too Many Requests' "$log_file"; then
+              cat "$log_file"
+              rm -f "$log_file"
+              exit 1
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Maven Central kept returning HTTP 429 after three Gradle attempts."
+              cat "$log_file"
+              rm -f "$log_file"
+              exit 1
+            fi
+            echo "Maven Central rate-limited Gradle (attempt $attempt); retrying after backoff."
+            sleep $((attempt * 20))
+          done
       - name: Publish debug APK
         uses: actions/upload-artifact@v4
         with:

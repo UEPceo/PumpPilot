@@ -2,7 +2,7 @@
 //! This model is for replay/research only. Its indicative quotes are NOT execution quotes
 //! and must never be converted into execution_ready or PAPER fills.
 use crate::pump_trade_event::PumpTradeEvent;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 pub const MAX_CURVES: usize = 50_000;
 pub const WRAPPED_SOL_MINT: &str = "So11111111111111111111111111111111111111112";
@@ -51,8 +51,11 @@ pub struct IndicativeQuote {
     pub execution_ready: bool,
 }
 
-#[derive(Default)]
-pub struct CurveMirror { curves: HashMap<[u8; 32], CurveState> }
+#[derive(Clone, Default)]
+pub struct CurveMirror {
+    curves: HashMap<[u8; 32], CurveState>,
+    eviction_order: BTreeSet<(u64, u64, u32, [u8; 32])>,
+}
 
 impl CurveMirror {
     pub fn new() -> Self { Self::default() }
@@ -80,13 +83,27 @@ impl CurveMirror {
             return Err(MirrorError::InvalidFeeSchedule);
         }
         let mint = e.mint;
-        if let Some(old) = self.curves.get(&mint) {
-            let old_order = (old.slot, old.transaction_index, old.event_index);
-            let new_order = (input.slot, tx_index, input.event_index);
-            if new_order == old_order && input.signature == old.signature { return Ok(false); }
-            if new_order <= old_order { return Err(MirrorError::OutOfOrder); }
+        let old_state = self.curves.get(&mint);
+        let old_order = old_state.map(|old| (
+            old.slot, old.transaction_index, old.event_index, mint,
+        ));
+        let observed_events = if let Some(old) = old_state {
+            let old_key = (old.slot, old.transaction_index, old.event_index);
+            let new_key = (input.slot, tx_index, input.event_index);
+            if new_key == old_key && input.signature == old.signature { return Ok(false); }
+            if new_key <= old_key { return Err(MirrorError::OutOfOrder); }
+            old.observed_events.saturating_add(1)
+        } else {
+            1
+        };
+        if let Some(old_order) = old_order {
+            self.eviction_order.remove(&old_order);
         } else if self.curves.len() >= MAX_CURVES {
-            return Err(MirrorError::Capacity);
+            // Ordered index keeps eviction O(log N), even under high launch churn.
+            let oldest = self.eviction_order.iter().next().copied()
+                .ok_or(MirrorError::Capacity)?;
+            self.eviction_order.remove(&oldest);
+            self.curves.remove(&oldest.3);
         }
         let state = CurveState {
             virtual_sol_reserves: e.virtual_sol_reserves,
@@ -97,8 +114,9 @@ impl CurveMirror {
             creator_fee_basis_points: e.creator_fee_basis_points,
             slot: input.slot, transaction_index: tx_index, event_index: input.event_index,
             signature: input.signature,
-            observed_events: self.curves.get(&mint).map(|s| s.observed_events + 1).unwrap_or(1),
+            observed_events,
         };
+        self.eviction_order.insert((input.slot, tx_index, input.event_index, mint));
         self.curves.insert(mint, state);
         Ok(true)
     }
@@ -166,6 +184,37 @@ mod tests {
         let mut old=input(); old.slot=9;
         assert_eq!(m.apply(old),Err(MirrorError::OutOfOrder));
     }
+    #[test] fn bounded_mirror_evicts_oldest_curve_and_keeps_recent_state() {
+        let mut mirror = CurveMirror::new();
+        let mut oldest_mint = [0u8; 32];
+        let mut newest_mint = [0u8; 32];
+        for index in 1..=(MAX_CURVES as u64 + 1) {
+            let mut input = input();
+            input.event.mint = [0u8; 32];
+            input.event.mint[..8].copy_from_slice(&index.to_le_bytes());
+            input.slot = index;
+            input.signature = format!("sig-{index}");
+            if index == 1 { oldest_mint = input.event.mint; }
+            if index == MAX_CURVES as u64 + 1 { newest_mint = input.event.mint; }
+            mirror.apply(input).unwrap();
+        }
+        assert_eq!(mirror.len(), MAX_CURVES);
+        assert!(mirror.get(&oldest_mint).is_none());
+        assert!(mirror.get(&newest_mint).is_some());
+    }
+
+    #[test] fn updating_curve_moves_its_eviction_key_without_duplicate_entries() {
+        let mut mirror = CurveMirror::new();
+        mirror.apply(input()).unwrap();
+        let mut later = input();
+        later.slot = 11;
+        later.signature = "later-signature".into();
+        mirror.apply(later).unwrap();
+        assert_eq!(mirror.eviction_order.len(), 1);
+        assert!(mirror.eviction_order.contains(&(11, 2, 1, [1u8; 32])));
+        assert!(!mirror.eviction_order.contains(&(10, 2, 1, [1u8; 32])));
+    }
+
     #[test] fn quotes_are_explicitly_not_execution_ready() {
         let mut m=CurveMirror::new(); m.apply(input()).unwrap();
         let q=m.indicative_buy(&[1;32],10_000).unwrap();

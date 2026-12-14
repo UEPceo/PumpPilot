@@ -4090,6 +4090,60 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
                 "reason": "two_fresh_independent_providers_required",
                 "provider_ids": provider_ids, "events": [], "next_cursor": None,
             })
+        unindexed = await conn.fetchval(
+            """SELECT EXISTS (
+                 SELECT 1 FROM collector_pump_trade_events
+                 WHERE provider_id=ANY($1::text[]) AND transaction_index IS NULL
+                   AND fee_recipient IS NOT NULL AND slot >= $2
+               )""",
+            provider_ids, after_slot,
+        )
+        if unindexed:
+            return web.json_response({
+                "schema_version": 1, "status": "degraded",
+                "reason": "recent_trade_event_missing_transaction_index",
+                "provider_ids": provider_ids, "events": [], "next_cursor": None,
+                "execution_authorized": False,
+            })
+        gap = await conn.fetchrow(
+            """WITH provider_gaps AS (
+                 SELECT slot,transaction_index,event_index,
+                        CASE WHEN COUNT(DISTINCT provider_id) <> 2
+                             THEN 'provider_observation_missing'
+                             ELSE 'provider_payload_mismatch' END AS reason
+                 FROM collector_pump_trade_events
+                 WHERE provider_id=ANY($1::text[]) AND transaction_index IS NOT NULL
+                   AND fee_recipient IS NOT NULL
+                   AND (slot,transaction_index,event_index)>($2::bigint,$3::bigint,$4::integer)
+                 GROUP BY signature,event_index,slot,transaction_index
+                 HAVING COUNT(DISTINCT provider_id) <> 2
+                     OR COUNT(DISTINCT ROW(
+                       mint,user_wallet,fee_recipient,is_buy,sol_amount,token_amount,
+                       virtual_sol_reserves,virtual_token_reserves,real_sol_reserves,
+                       real_token_reserves,fee_basis_points,fee,creator,
+                       creator_fee_basis_points,creator_fee,block0_fee,quote_mint,
+                       ix_name,event_timestamp
+                     )) <> 1
+               ), coverage_gaps AS (
+                 SELECT e.slot,e.transaction_index,e.event_index,
+                        'slot_coverage_incomplete'::text AS reason
+                 FROM collector_pump_trade_events e
+                 JOIN collector_slot_coverage sc ON sc.slot=e.slot
+                 WHERE e.provider_id=ANY($1::text[]) AND e.transaction_index IS NOT NULL
+                   AND e.fee_recipient IS NOT NULL AND sc.complete IS FALSE
+                   AND (e.slot,e.transaction_index,e.event_index)>($2::bigint,$3::bigint,$4::integer)
+                 GROUP BY e.signature,e.slot,e.transaction_index,e.event_index
+               )
+               SELECT slot,transaction_index,event_index,reason
+               FROM (
+                 SELECT * FROM provider_gaps
+                 UNION ALL
+                 SELECT * FROM coverage_gaps
+               ) unresolved
+               ORDER BY slot,transaction_index,event_index
+               LIMIT 1""",
+            provider_ids, after_slot, after_tx, after_event,
+        )
         rows = await conn.fetch(
             """WITH corroborated AS (
                  SELECT signature,event_index,slot,transaction_index,
@@ -4130,11 +4184,18 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
                       quote_mint,ix_name,event_timestamp
                     ))=1
                )
-               SELECT * FROM corroborated
-               WHERE (slot,transaction_index,event_index)>($2::bigint,$3::bigint,$4::integer)
-               ORDER BY slot,transaction_index,event_index
+               SELECT c.*, sc.complete AS slot_coverage_complete,
+                      sc.gap_reason AS slot_coverage_gap_reason
+               FROM corroborated c
+               LEFT JOIN collector_slot_coverage sc ON sc.slot=c.slot
+               WHERE (c.slot,c.transaction_index,c.event_index)>($2::bigint,$3::bigint,$4::integer)
+                 AND ($6::bigint IS NULL OR
+                      (c.slot,c.transaction_index,c.event_index)<($6::bigint,$7::bigint,$8::integer))
+               ORDER BY c.slot,c.transaction_index,c.event_index
                LIMIT $5""",
             provider_ids, after_slot, after_tx, after_event, limit,
+            gap["slot"] if gap else None, gap["transaction_index"] if gap else None,
+            gap["event_index"] if gap else None,
         )
     events = [{
         "signature": row["signature"], "event_index": int(row["event_index"]),
@@ -4152,6 +4213,8 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
         "creator_fee": row["creator_fee"], "block0_fee": row["block0_fee"],
         "quote_mint": row["quote_mint"], "ix_name": row["ix_name"],
         "event_timestamp": int(row["event_timestamp"]), "provider_count": 2,
+        "slot_coverage_complete": row["slot_coverage_complete"],
+        "slot_coverage_gap_reason": row["slot_coverage_gap_reason"],
     } for row in rows]
     next_cursor = None
     if len(events) == limit:
@@ -4161,11 +4224,209 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
             "after_transaction_index": last["transaction_index"],
             "after_event_index": last["event_index"],
         }
+    if gap is not None and not events:
+        return web.json_response({
+            "schema_version": 1, "status": "degraded",
+            "reason": gap["reason"], "blocking_gap": {
+                "slot": int(gap["slot"]),
+                "transaction_index": int(gap["transaction_index"]),
+                "event_index": int(gap["event_index"]),
+                "reason": gap["reason"],
+            },
+            "provider_ids": provider_ids, "events": [], "next_cursor": None,
+            "execution_authorized": False,
+        })
     return web.json_response({
         "schema_version": 1, "status": "ok", "provider_ids": provider_ids,
         "ordering": ["slot", "transaction_index", "event_index"],
         "events": events, "next_cursor": next_cursor,
+        "blocking_gap": None if gap is None else {
+            "slot": int(gap["slot"]),
+            "transaction_index": int(gap["transaction_index"]),
+            "event_index": int(gap["event_index"]),
+            "reason": gap["reason"],
+        },
         "execution_authorized": False,
+    })
+
+
+
+async def internal_trade_event_journal_ingest(request: web.Request) -> web.Response:
+    """Atomically persist a corroborated feed page and advance its durable cursor.
+
+    The journal is the recovery source for CurveMirror: a daemon restart must
+    replay this append-only journal before consuming beyond the cursor.
+    """
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        payload = json.loads(raw or b"{}")
+        if not isinstance(payload, dict):
+            raise ValueError
+        runtime_id = payload.get("runtime_id")
+        events = payload.get("events")
+        cursor = payload.get("cursor")
+        if (not isinstance(runtime_id, str) or not runtime_id or len(runtime_id) > 96
+                or not isinstance(events, list) or not 1 <= len(events) <= 100
+                or not isinstance(cursor, dict)):
+            raise ValueError
+        last = tuple(cursor.get(key) for key in
+                     ("slot", "transaction_index", "event_index"))
+        if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in last):
+            raise ValueError
+        previous = None
+        for event in events:
+            if not isinstance(event, dict):
+                raise ValueError
+            key = (event.get("slot"), event.get("transaction_index"), event.get("event_index"))
+            if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in key):
+                raise ValueError
+            required_fields = (
+                "mint", "user_wallet", "fee_recipient", "is_buy", "sol_amount",
+                "token_amount", "virtual_sol_reserves", "virtual_token_reserves",
+                "real_sol_reserves", "real_token_reserves", "fee_basis_points",
+                "fee", "creator", "creator_fee_basis_points", "creator_fee",
+                "block0_fee", "quote_mint", "ix_name", "event_timestamp",
+            )
+            if (event.get("provider_count") != 2
+                    or not isinstance(event.get("signature"), str)
+                    or not event["signature"]
+                    or any(field not in event for field in required_fields)
+                    or not isinstance(event.get("is_buy"), bool)
+                    or any(not isinstance(event.get(field), str) or not event[field]
+                           for field in ("mint", "user_wallet", "fee_recipient", "creator"))
+                    or any(isinstance(event.get(field), bool) or not isinstance(event.get(field), int)
+                           or event[field] < 0 for field in
+                           ("fee_basis_points", "creator_fee_basis_points", "event_timestamp"))):
+                raise ValueError
+            if previous is not None and key <= previous:
+                raise ValueError
+            if key > last:
+                raise ValueError
+            previous = key
+        if previous is None or previous != last:
+            raise ValueError
+        if len(raw) > 60 * 1024:
+            raise ValueError
+    except (ValueError, TypeError, json.JSONDecodeError):
+        raise web.HTTPBadRequest(text="invalid_trade_event_journal_batch")
+
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(
+                """INSERT INTO collector_runtime_trade_event_cursors
+                   (runtime_id,last_slot,last_transaction_index,last_event_index)
+                   VALUES($1,0,0,0) ON CONFLICT(runtime_id) DO NOTHING""",
+                runtime_id,
+            )
+            current = await conn.fetchrow(
+                """SELECT last_slot,last_transaction_index,last_event_index
+                   FROM collector_runtime_trade_event_cursors
+                   WHERE runtime_id=$1 FOR UPDATE""", runtime_id,
+            )
+            current_key = (current["last_slot"], current["last_transaction_index"],
+                           current["last_event_index"])
+            if last < current_key:
+                raise web.HTTPConflict(text="trade_event_cursor_regression")
+            if last > current_key:
+                first_key = (events[0]["slot"], events[0]["transaction_index"],
+                             events[0]["event_index"])
+                if first_key <= current_key:
+                    raise web.HTTPConflict(text="trade_event_batch_overlaps_cursor")
+            else:
+                # A stale retry may only replay rows that are already durable.
+                # Do not silently backfill new historical rows behind the cursor.
+                for event in events:
+                    exists = await conn.fetchval(
+                        """SELECT EXISTS (
+                             SELECT 1 FROM collector_runtime_trade_event_journal
+                             WHERE runtime_id=$1 AND slot=$2
+                               AND transaction_index=$3 AND event_index=$4
+                           )""",
+                        runtime_id, event["slot"], event["transaction_index"],
+                        event["event_index"],
+                    )
+                    if not exists:
+                        raise web.HTTPConflict(text="trade_event_stale_batch_contains_new_rows")
+            for event in events:
+                await conn.execute(
+                    """INSERT INTO collector_runtime_trade_event_journal
+                       (runtime_id,slot,transaction_index,event_index,signature,event_payload)
+                       VALUES($1,$2,$3,$4,$5,$6::jsonb)
+                       ON CONFLICT(runtime_id,slot,transaction_index,event_index) DO NOTHING""",
+                    runtime_id, event["slot"], event["transaction_index"],
+                    event["event_index"], event["signature"],
+                    json.dumps(event, separators=(",", ":"), sort_keys=True),
+                )
+                stored = await conn.fetchrow(
+                    """SELECT signature,event_payload FROM collector_runtime_trade_event_journal
+                       WHERE runtime_id=$1 AND slot=$2 AND transaction_index=$3 AND event_index=$4""",
+                    runtime_id, event["slot"], event["transaction_index"], event["event_index"],
+                )
+                stored_payload = (json.loads(stored["event_payload"])
+                                  if isinstance(stored["event_payload"], str)
+                                  else stored["event_payload"])
+                if stored["signature"] != event["signature"] or stored_payload != event:
+                    raise web.HTTPConflict(text="trade_event_journal_idempotency_conflict")
+            await conn.execute(
+                """UPDATE collector_runtime_trade_event_cursors
+                   SET last_slot=$2,last_transaction_index=$3,last_event_index=$4,
+                       updated_at=now()
+                   WHERE runtime_id=$1 AND
+                     (last_slot,last_transaction_index,last_event_index) <= ($2,$3,$4)""",
+                runtime_id, *last,
+            )
+    return web.json_response({"status": "persisted", "runtime_id": runtime_id,
+                              "cursor": {"slot": last[0], "transaction_index": last[1],
+                                         "event_index": last[2]},
+                              "event_count": len(events)})
+
+
+async def internal_trade_event_journal_read(request: web.Request) -> web.Response:
+    """Read the durable append-only journal in deterministic keyset order."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        runtime_id = request.query.get("runtime_id", "")
+        limit = int(request.query.get("limit", "100"))
+        after = tuple(int(request.query.get(key, "0")) for key in
+                      ("after_slot", "after_transaction_index", "after_event_index"))
+        if (not runtime_id or len(runtime_id) > 96 or not 1 <= limit <= 500
+                or min(after) < 0):
+            raise ValueError
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text="invalid_trade_event_journal_cursor")
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        async with conn.transaction(isolation="repeatable_read"):
+            rows = await conn.fetch(
+                """SELECT event_payload FROM collector_runtime_trade_event_journal
+                   WHERE runtime_id=$1 AND
+                     (slot,transaction_index,event_index)>($2,$3,$4)
+                   ORDER BY slot,transaction_index,event_index LIMIT $5""",
+                runtime_id, *after, limit,
+            )
+            cursor = await conn.fetchrow(
+                """SELECT last_slot,last_transaction_index,last_event_index
+                   FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
+                runtime_id,
+            )
+    events = [json.loads(row["event_payload"]) if isinstance(row["event_payload"], str) else row["event_payload"] for row in rows]
+    next_cursor = None
+    if len(events) == limit:
+        last_event = events[-1]
+        next_cursor = {"after_slot": last_event["slot"],
+                       "after_transaction_index": last_event["transaction_index"],
+                       "after_event_index": last_event["event_index"]}
+    return web.json_response({
+        "status": "ok", "runtime_id": runtime_id, "events": events,
+        "next_cursor": next_cursor,
+        "ingest_cursor": None if cursor is None else {
+            "slot": cursor["last_slot"],
+            "transaction_index": cursor["last_transaction_index"],
+            "event_index": cursor["last_event_index"],
+        },
     })
 
 
@@ -4927,6 +5188,8 @@ def create_app(
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/strategy-health", internal_strategy_health)
     app.router.add_get("/internal/v1/candidates/queue", internal_candidate_queue)
     app.router.add_get("/internal/v1/runtime/trade-events", internal_confirmed_trade_events)
+    app.router.add_post("/internal/v1/runtime/trade-events/journal", internal_trade_event_journal_ingest)
+    app.router.add_get("/internal/v1/runtime/trade-events/journal", internal_trade_event_journal_read)
     app.router.add_get("/internal/v1/paper/local-executions/reconciled", internal_local_execution_evidence)
     app.router.add_post("/internal/v1/paper/position-directive", internal_paper_position_directive)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/controller-state", internal_paper_controller_state)
