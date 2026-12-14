@@ -845,3 +845,30 @@ Actualizar esta sección al alcanzar cada criterio de salida: fecha, commit/PR, 
 - Pendiente del paquete Ultra Fast: señal processed de prefetch separada de evidencia confirmed, canal de wakeup collector→Rust con PostgreSQL durable y polling de respaldo, límites de carga y benchmark end-to-end p50/p95/p99. No afirmar objetivo 100–150 ms ni slot_offset ≤1 sin medición.
 - No se aplica globalmente el intervalo RPC de 50 ms ni concurrencia 12 propuestos en el documento: pueden agravar 429, WAL y colas. La configuración de producción no se altera automáticamente.
 - LIVE, firma y broadcast siguen bloqueados. Ningún wakeup puede crear un intent autorizado, fill ni execution_ready.
+
+## 14 dic 2026 — Auditoría de ULL + Adaptive Profit Pack (pendiente de integración de código)
+
+### Aceptado como dirección técnica
+- Persistir TradeEvent de Pump.fun desde la misma transacción ya hidratada por el worker: importes, reservas post-trade y fees por observación/proveedor, sin RPC adicional.
+- Mantener la evidencia por proveedor y la idempotencia (signature, event_index, provider_id). El estudio solo podrá consumir eventos cuya evidencia crítica esté corroborada.
+- Añadir un estudio de edge separado de PAPER/LIVE: simulación con delay de slots, split cronológico por mint, selección de wallets exclusivamente en train, control aleatorio y LCB HAC unilateral.
+- Incorporar primitivas Rust puras de hot path (decoder, mirror, histogramas) y métricas de embudo. No conectarlas a autorización hasta validar paridad y reconciliación.
+
+### Correcciones obligatorias antes de aceptar el código del paquete
+1. edge_event_study.py usa DISTINCT ON(signature,event_index) ordenado por received_at, pero no exige igualdad entre proveedores ni detecta conflictos; puede elegir arbitrariamente una observación divergente.
+2. El estudio ignora fee_basis_points, creator_fee_basis_points, fee, creator_fee y block0_fee almacenados en TradeEvent; aplica un CostModel fijo. Por tanto, su etiqueta cost-exact no está demostrada y no puede emitir paper_candidate utilizable hasta incorporar schedule/fees observados y costes de ejecución completos.
+3. La fuente del estudio solo contiene mints con TradeEvent; no representa por sí sola launches sin trades, transacciones fallidas ni tokens no vendibles. Debe cruzarse con first-seen/launch checkpoints y resultados de ejecución para evitar survivorship bias.
+4. CurveMirror usa reservas post-trade y orden (slot, tx_index, event_index), pero aún necesita un adaptador de secuencia confirmado, política de gap/resync verificable y freshness basada en slot/heartbeat antes de servir cotizaciones.
+5. ExitEngine::on_observation marca el TP como completado y puede marcar el motor cerrado antes de que el caller confirme el fill. Hay que convertirlo en directiva pendiente y confirmar el avance solo tras fill PAPER persistido/reconciliado.
+6. SizingPolicy no debe sustituir la política de riesgo actual: con el multiplicador/riesgo research vigente rechaza tamaños por debajo del mínimo de costes. Solo se conectará cuando las entradas usen costes all-in observados y exista una política explícita para tamaño mínimo y exposición.
+7. DiscountedThompson, FTRL y Page-Hinkley no se conectan aún: falta snapshot/restore durable y la garantía de que reciben exclusivamente ClosedTradeOutcome conciliados. NetEdgeLearner sigue siendo el gate de permiso; los nuevos learners nunca pueden abrirlo.
+8. El benchmark del paquete es sintético y mide CPU local; no demuestra latencia Yellowstone→PAPER ni objetivo 100–150 ms.
+
+### Secuencia de integración segura
+- Fase A: migración 076 + decoder Python/Rust + tests cruzados; persistencia opt-in después del quorum dual ya existente.
+- Fase B: estudio de edge con consenso multi-provider, fees observados y costes completos; mantener insufficient_evidence como resultado por defecto.
+- Fase C: mirror/latency/decision funnel con pruebas de gap, resync, orden, parity y benchmark; sin autorización directa.
+- Fase D: conectar salidas y sizing a cotizaciones netas frescas y fills PAPER confirmados.
+- Fase E: learners adaptativos solo después de persistencia y restauración probadas de outcomes cerrados/reconciliados.
+
+PAPER y LIVE no se habilitan por esta auditoría. execution_ready no cambia. Ninguna configuración de VPS se altera automáticamente.
