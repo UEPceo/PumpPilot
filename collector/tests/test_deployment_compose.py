@@ -42,7 +42,7 @@ class CollectorComposeBackpressureTests(unittest.TestCase):
             # The expiry knobs from deployment/.env.example must reach the
             # container, otherwise only the code defaults ever apply.
             "COLLECTOR_PENDING_EXPIRY_HOURS: ${COLLECTOR_PENDING_EXPIRY_HOURS:-48}",
-            "COLLECTOR_PENDING_EXPIRY_BATCH: ${COLLECTOR_PENDING_EXPIRY_BATCH:-5000}",
+            "COLLECTOR_PENDING_EXPIRY_BATCH: ${COLLECTOR_PENDING_EXPIRY_BATCH:-250}",
             "COLLECTOR_SHUTDOWN_GRACE_SECONDS: ${COLLECTOR_SHUTDOWN_GRACE_SECONDS:-180}",
             # P2-10: must stay above the 180 s shutdown grace, or `docker
             # stop` SIGKILLs the worker before the decode queue drains.
