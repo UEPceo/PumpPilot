@@ -2,7 +2,7 @@
 //! This model is for replay/research only. Its indicative quotes are NOT execution quotes
 //! and must never be converted into execution_ready or PAPER fills.
 use crate::pump_trade_event::PumpTradeEvent;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 pub const MAX_CURVES: usize = 50_000;
 pub const WRAPPED_SOL_MINT: &str = "So11111111111111111111111111111111111111112";
@@ -52,7 +52,10 @@ pub struct IndicativeQuote {
 }
 
 #[derive(Clone, Default)]
-pub struct CurveMirror { curves: HashMap<[u8; 32], CurveState> }
+pub struct CurveMirror {
+    curves: HashMap<[u8; 32], CurveState>,
+    eviction_order: BTreeSet<(u64, u64, u32, [u8; 32])>,
+}
 
 impl CurveMirror {
     pub fn new() -> Self { Self::default() }
@@ -80,23 +83,27 @@ impl CurveMirror {
             return Err(MirrorError::InvalidFeeSchedule);
         }
         let mint = e.mint;
-        if let Some(old) = self.curves.get(&mint) {
-            let old_order = (old.slot, old.transaction_index, old.event_index);
-            let new_order = (input.slot, tx_index, input.event_index);
-            if new_order == old_order && input.signature == old.signature { return Ok(false); }
-            if new_order <= old_order { return Err(MirrorError::OutOfOrder); }
+        let old_state = self.curves.get(&mint);
+        let old_order = old_state.map(|old| (
+            old.slot, old.transaction_index, old.event_index, mint,
+        ));
+        let observed_events = if let Some(old) = old_state {
+            let old_key = (old.slot, old.transaction_index, old.event_index);
+            let new_key = (input.slot, tx_index, input.event_index);
+            if new_key == old_key && input.signature == old.signature { return Ok(false); }
+            if new_key <= old_key { return Err(MirrorError::OutOfOrder); }
+            old.observed_events.saturating_add(1)
+        } else {
+            1
+        };
+        if let Some(old_order) = old_order {
+            self.eviction_order.remove(&old_order);
         } else if self.curves.len() >= MAX_CURVES {
-            // Keep the mirror bounded without permanently wedging ingestion
-            // after observing more launches than the in-memory working set.
-            // Eviction is safe for this observational cache: a later event for
-            // that mint carries a fresh reserve snapshot and can repopulate it.
-            let oldest = self.curves.iter()
-                .min_by_key(|(key, state)| (
-                    state.slot, state.transaction_index, state.event_index, **key,
-                ))
-                .map(|(key, _)| *key)
+            // Ordered index keeps eviction O(log N), even under high launch churn.
+            let oldest = self.eviction_order.iter().next().copied()
                 .ok_or(MirrorError::Capacity)?;
-            self.curves.remove(&oldest);
+            self.eviction_order.remove(&oldest);
+            self.curves.remove(&oldest.3);
         }
         let state = CurveState {
             virtual_sol_reserves: e.virtual_sol_reserves,
@@ -107,8 +114,9 @@ impl CurveMirror {
             creator_fee_basis_points: e.creator_fee_basis_points,
             slot: input.slot, transaction_index: tx_index, event_index: input.event_index,
             signature: input.signature,
-            observed_events: self.curves.get(&mint).map(|s| s.observed_events + 1).unwrap_or(1),
+            observed_events,
         };
+        self.eviction_order.insert((input.slot, tx_index, input.event_index, mint));
         self.curves.insert(mint, state);
         Ok(true)
     }
