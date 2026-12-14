@@ -1926,6 +1926,14 @@ fn fetch_fresh_position_exit_quote(
     Ok(Some(fresh))
 }
 
+fn compare_exit_quote_priority(
+    left: &pumppilot_engine::paper_execution::PaperPosition,
+    right: &pumppilot_engine::paper_execution::PaperPosition,
+) -> std::cmp::Ordering {
+    right.exit_review_required.cmp(&left.exit_review_required)
+        .then_with(|| right.requested_reduction_bps.cmp(&left.requested_reduction_bps))
+}
+
 fn load_position_exit_quotes(
     client: &PaperLedgerClient,
     positions: &[pumppilot_engine::paper_execution::PaperPosition],
@@ -2025,9 +2033,12 @@ fn persist_and_apply_market_directives(
     // Fetch exact-quantity sell quotes concurrently with a bounded worker
     // count. Quotes are obtained immediately before position evaluation so
     // sequential per-position RPC latency cannot stale the first positions.
-    let position_snapshots = positions.iter()
+    let mut position_snapshots = positions.iter()
         .filter_map(|(position_id, _, _)| book.position(position_id).cloned())
         .collect::<Vec<_>>();
+    // Quote positions with already-persisted exit intent first. Bounded batches
+    // ensure urgent positions do not wait behind the entire open-position book.
+    position_snapshots.sort_by(compare_exit_quote_priority);
     let exit_quote_fetch_started = Instant::now();
     let mut fresh_sell_quotes = load_position_exit_quotes(
         client, &position_snapshots, market_concurrency,
@@ -3091,7 +3102,7 @@ mod candidate_queue_json_tests {
     use super::{
         adaptive_setup_bucket, candidate_objects, json_field, stale_strategy_input_observation,
         pump_curve_localnet_assessment, pump_curve_localnet_intent_eligible,
-        FreshPositionExitQuote,
+        FreshPositionExitQuote, compare_exit_quote_priority,
     };
     use pumppilot_engine::paper_execution::PaperPosition;
     use pumppilot_engine::paper_snapshot::JupiterPositionExitQuote;
@@ -3115,6 +3126,26 @@ mod candidate_queue_json_tests {
             requested_reduction_bps: 0,
             entry_bucket: None,
         }
+    }
+
+    #[test]
+    fn exit_quote_queue_prioritizes_persisted_full_exit_then_larger_reduction() {
+        let mut ordinary = sell_quote_test_position();
+        ordinary.position_id = "ordinary".to_string();
+        let mut partial = sell_quote_test_position();
+        partial.position_id = "partial".to_string();
+        partial.requested_reduction_bps = 2_500;
+        let mut full = sell_quote_test_position();
+        full.position_id = "full".to_string();
+        full.exit_review_required = true;
+        let mut larger_partial = sell_quote_test_position();
+        larger_partial.position_id = "larger-partial".to_string();
+        larger_partial.requested_reduction_bps = 7_500;
+
+        let mut positions = vec![ordinary, partial, full, larger_partial];
+        positions.sort_by(compare_exit_quote_priority);
+        assert_eq!(positions.iter().map(|p| p.position_id.as_str()).collect::<Vec<_>>(),
+                   vec!["full", "larger-partial", "partial", "ordinary"]);
     }
 
     fn sell_quote_test_fixture() -> JupiterPositionExitQuote {
