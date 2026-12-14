@@ -370,16 +370,16 @@ pub fn diagnose_entry_gates(x: &StrategyInput) -> Vec<EntryGateDiagnostic> {
     let mut push = |gate, state, reason| out.push(EntryGateDiagnostic { gate, state, reason });
 
     // Observed disagreement is FAIL even if the second provider is unavailable.
-    let provider_coverage_fail = x.execution.provider_agreement_coverage_pct
-        .map(|v| !v.is_finite() || v != 100.0).unwrap_or(false);
     let provider_state = if x.execution.slot_gap_detected || x.behaviour.feed_gap_detected
-        || x.snapshot.source_lag_ms > 2_000 || x.execution.mismatched_provider_count > 0
-        || provider_coverage_fail {
+        || x.snapshot.source_lag_ms > 2_000 || x.execution.mismatched_provider_count > 0 {
         GateState::Fail
     } else if x.execution.provider_count < 2
         || x.execution.matching_provider_count < 2
         || x.execution.provider_agreement_coverage_pct.is_none() {
         GateState::Unknown
+    } else if x.execution.provider_agreement_coverage_pct
+        .map(|v| !v.is_finite() || v != 100.0).unwrap_or(false) {
+        GateState::Fail
     } else { GateState::Pass };
     push("provider_integrity", provider_state, "dual_provider_quorum_and_slot_continuity");
 
@@ -388,9 +388,14 @@ pub fn diagnose_entry_gates(x: &StrategyInput) -> Vec<EntryGateDiagnostic> {
         || x.onchain_graph.provider_confirmed_evidence_count == 0
         || x.onchain_graph.provider_agreement_coverage_pct.is_none()
         || x.onchain_graph.latest_event_age_ms.is_none();
-    let graph_adverse = x.onchain_graph.provider_agreement_coverage_pct
-        .map(|v| !v.is_finite() || v != 100.0).unwrap_or(false)
-        || x.onchain_graph.latest_event_age_ms.map(|age| age > 120_000).unwrap_or(false);
+    // A zero-row graph is absence of evidence, not observed provider disagreement.
+    let graph_has_observations = x.onchain_graph.evidence_count > 0
+        || x.onchain_graph.edge_count > 0 || x.onchain_graph.event_count > 0;
+    let graph_adverse = graph_has_observations && (
+        x.onchain_graph.provider_agreement_coverage_pct
+            .map(|v| !v.is_finite() || v != 100.0).unwrap_or(false)
+        || x.onchain_graph.latest_event_age_ms.map(|age| age > 120_000).unwrap_or(false)
+    );
     let graph_state = if graph_adverse { GateState::Fail }
         else if graph_incomplete { GateState::Unknown }
         else { GateState::Pass };
@@ -746,6 +751,32 @@ mod tests {
         let cohort = diagnose_entry_gates(&input).into_iter()
             .find(|gate| gate.gate == "closed_trade_cohort").unwrap();
         assert_eq!(cohort.state, GateState::Unknown);
+    }
+
+    #[test]
+    fn gate_diagnostics_classify_zero_provider_coverage_without_a_quorum_as_unknown() {
+        let mut input = fixture();
+        input.execution.provider_count = 1;
+        input.execution.matching_provider_count = 1;
+        input.execution.provider_agreement_coverage_pct = Some(0.0);
+        let provider = diagnose_entry_gates(&input).into_iter()
+            .find(|gate| gate.gate == "provider_integrity").unwrap();
+        assert_eq!(provider.state, GateState::Unknown);
+    }
+
+    #[test]
+    fn gate_diagnostics_classify_empty_graph_as_unknown_not_provider_failure() {
+        let mut input = fixture();
+        input.onchain_graph.edge_count = 0;
+        input.onchain_graph.event_count = 0;
+        input.onchain_graph.evidence_count = 0;
+        input.onchain_graph.connected_wallets = 0;
+        input.onchain_graph.provider_confirmed_evidence_count = 0;
+        input.onchain_graph.provider_agreement_coverage_pct = Some(0.0);
+        input.onchain_graph.latest_event_age_ms = None;
+        let graph = diagnose_entry_gates(&input).into_iter()
+            .find(|gate| gate.gate == "onchain_graph").unwrap();
+        assert_eq!(graph.state, GateState::Unknown);
     }
 
     #[test]
