@@ -4089,7 +4089,7 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
             """WITH corroborated AS (
                  SELECT signature,event_index,slot,transaction_index,
                         MIN(mint) AS mint, MIN(user_wallet) AS user_wallet,
-                        MIN(is_buy::int)::int::boolean AS is_buy,
+                        BOOL_AND(is_buy) AS is_buy,
                         MIN(sol_amount)::text AS sol_amount,
                         MIN(token_amount)::text AS token_amount,
                         MIN(virtual_sol_reserves)::text AS virtual_sol_reserves,
