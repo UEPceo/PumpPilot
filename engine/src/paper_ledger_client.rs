@@ -339,6 +339,30 @@ impl PaperLedgerClient {
         self.send("GET", &path, b"")
     }
 
+    /// Read the bounded latest-per-mint snapshot used to restore CurveMirror.
+    /// The endpoint returns a stable ingest cursor so callers can reject a
+    /// snapshot that changed while its keyset pages were being read.
+    pub fn trade_event_mirror_state_page(
+        &self, runtime_id: &str, after_mint: Option<&str>, limit: u16,
+    ) -> Result<String, PaperLedgerClientError> {
+        if runtime_id.is_empty() || runtime_id.len() > 96
+            || !runtime_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || !(1..=500).contains(&limit)
+            || after_mint.map(|mint| !(32..=44).contains(&mint.len())
+                || !mint.bytes().all(|b| b.is_ascii_alphanumeric()
+                    && !matches!(b, b'0' | b'O' | b'I' | b'l'))).unwrap_or(false) {
+            return Err(PaperLedgerClientError("invalid TradeEvent mirror-state read".into()));
+        }
+        let mut path = format!(
+            "/internal/v1/runtime/trade-events/mirror-state?runtime_id={}&limit={}",
+            runtime_id, limit,
+        );
+        if let Some(mint) = after_mint {
+            path.push_str(&format!("&after_mint={}", mint));
+        }
+        self.send("GET", &path, b"")
+    }
+
     pub fn account_snapshot(&self, account_id: &str) -> Result<String, PaperLedgerClientError> {
         if account_id.is_empty() || account_id.len() > 64 {
             return Err(PaperLedgerClientError("invalid paper account id".into()));
