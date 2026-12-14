@@ -5058,6 +5058,8 @@ def create_app(
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/strategy-health", internal_strategy_health)
     app.router.add_get("/internal/v1/candidates/queue", internal_candidate_queue)
     app.router.add_get("/internal/v1/runtime/trade-events", internal_confirmed_trade_events)
+    app.router.add_post("/internal/v1/runtime/trade-events/journal", internal_trade_event_journal_ingest)
+    app.router.add_get("/internal/v1/runtime/trade-events/journal", internal_trade_event_journal_read)
     app.router.add_get("/internal/v1/paper/local-executions/reconciled", internal_local_execution_evidence)
     app.router.add_post("/internal/v1/paper/position-directive", internal_paper_position_directive)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/controller-state", internal_paper_controller_state)
