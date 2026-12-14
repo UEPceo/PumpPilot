@@ -5,8 +5,8 @@ use crate::behavior::{assess_launch_behaviour, LaunchBehaviour, TraderCohort};
 use crate::market::Candle;
 use crate::rugpull::{assess_rugpull, RugpullSnapshot};
 use crate::strategy::{
-    evaluate_entry, AccountRisk, EntryAction, ExecutionReadiness, OnchainGraphEvidence,
-    StrategyDecision, StrategyInput,
+    evaluate_entry, AccountRisk, CurveMirrorObservation, EntryAction, ExecutionReadiness,
+    OnchainGraphEvidence, StrategyDecision, StrategyInput,
 };
 use crate::TokenSnapshot;
 use crate::market::Pattern;
@@ -282,6 +282,7 @@ pub fn build_strategy_input(parts: StrategyInputParts, now_ms: u64)
         input: StrategyInput {
             snapshot, onchain_graph, behaviour, rugpull, candles, execution, account,
             strategy_cohort: parts.strategy_cohort,
+            curve_mirror_observation: None,
             // Calibration mode is never implied by assembly: the daemon sets
             // it explicitly via apply_calibration_mode after reading the
             // ledger's mode row from the calibration payload.
