@@ -2,7 +2,7 @@
 
 > Documento de trabajo para que otro agente pueda seguir la tarea paso a paso.
 > Fecha de redacción: 10 dic 2026; última actualización: 14 dic 2026. HEAD de
-> `main` antes de esta actualización documental: `5afff9a013f696d2c3acf4b1f8b037071fceea8a`.
+> `main` en esta actualización documental: `29431ab466d113edad934e72709a804bbeda659b`.
 > Baseline de código incorporado: merge de PR #498 `ca9722247566ed982f5309bddc3ac1706e3733d5`.
 > La VPS no está verificada en este commit.
 > Último HEAD comunicado para la VPS:
@@ -25,7 +25,7 @@ haya cohorte cerrada, `expected_gross_edge_fraction` sigue en `None`,
 fail-closed. Si el edge no aparece en los datos, se alarga la calibración; no
 se fabrica un número para abrir la puerta.
 
-## 1. Estado actual verificado (14 dic 2026, `main @ ca972224`)
+## 1. Estado actual verificado (14 dic 2026, `main @ 29431ab`)
 
 El baseline LIVE y C13 (#425) siguen integrados. Las PR #449, #452, #453 y
 #454 están fusionadas en `main`; #454 añade el gate de wash coordinado de alta
@@ -961,3 +961,41 @@ No se rebajaron los umbrales de entrada, no se cambió la política LIVE y no se
 - La CLI one-shot usa `command_timeout=20s` y el lote de expiración predeterminado es 5.000. El timeout puede deberse al plan/volumen/contención; falta medir `EXPLAIN` y locks antes de cambiar índices o lanzar otra escritura.
 - Próximo paso: inspección de plan sin ejecutar escrituras, actividad/locks y conteo de pending antiguos; después ajustar el trabajo a lotes pequeños, `SKIP LOCKED`/índice de orden temporal si el plan lo justifica. No ejecutar `VACUUM FULL`, no borrar índices y no podar volúmenes Docker mientras no haya espacio temporal y ventana de mantenimiento verificados.
 - Los cambios de retención no deben tocar eventos TradeEvent, quotes, ledger PAPER ni outcomes reconciliados. Mantener el collector en funcionamiento salvo ventana de mantenimiento explícitamente coordinada.
+
+
+## 14 dic 2026 — Integración inicial de ULL + UltraFast
+
+**HEAD verificado:** `main @ 29431ab466d113edad934e72709a804bbeda659b`.
+Los tres merges de esta sección están en GitHub; ninguno implica despliegue en VPS.
+El último checkout de VPS comunicado sigue siendo `8cd309a` (no se ha vuelto a verificar).
+
+### PR fusionadas
+
+- **PR #526** — retención raw: conserva `failed_transaction` como evidencia no eliminable por la retención automática. Merge `bb4462691b26569dcd245dde378814d2633fce2c`. Protege evidencia futura; no recupera filas que ya hubieran sido eliminadas.
+- **PR #527** — primitivas Rust ULL: decoder core de Pump `TradeEvent`, `CurveMirror` ordenado por slot/transaction_index/event_index, sizing con costes, recomendaciones de salida, decision funnel acotado, posterior Normal-Gamma descontado y detector Page-Hinkley. Merge `438cec094b76a4487bc2665651b009caac7bdae2`. CI run `49315212041` verde.
+- **PR #528** — señal Yellowstone `processed` opt-in: cache en memoria acotada y TTL; correlación exacta posterior con confirmed por firma, slot e índice; métricas de lead processed→confirmed. No escribe evidencia raw, no actualiza quorum y no autoriza PAPER. Flag por defecto false. Merge `bec3810f9d3b6d39672c3655676b8619bff690c1`. CI run `49316416518` verde.
+- **PR #529** — port Rust de quote neto Pump curve: fees protocol/creator/LP/Block0, Token-2022 epoch/cap y matemática integer-only con checked u128; añade vectores de paridad con Python. Merge `29431ab466d113edad934e72709a804bbeda659b`. CI run `49318441702` verde (incluye 393 tests Rust en el job). La salida sigue marcada `execution_ready=false`; los costes de ATA/rent y la simulación/deltas no están completos.
+
+### PR abiertas y bloqueos
+
+- **PR #530** — pasar `COLLECTOR_PUBLICNODE_GRPC_PROCESSED_ENABLED` por Compose de producción y collector standalone. Abierta; no habilita el flag. Hasta que se fusione, no intentar activarlo desde `.env` esperando que Compose lo propague.
+- **PR #531** — FTRL-Proximal prequential con hash estable, prevención de leakage por timestamp de features, deduplicación y snapshot/restore versionado. Abierta; no está conectada al daemon. Solo puede recibir outcomes cerrados/reconciliados y features capturadas antes de la entrada.
+
+### Estado de implementación real
+
+Los módulos #527 y #529 son primitivas de motor, no un circuito operativo. El `CurveMirror`, `SizingPolicy`, `ExitEngine`, bandit, drift detector y FTRL todavía no están conectados a `paper_runtime_daemon`. El decoder Rust conserva el tail futuro de TradeEvent opaco; aún no existe paridad completa del IDL para todos los campos. El quote Rust es una portación de cálculo, no evidencia de simulación, ATA/rent ni fill.
+
+El stream processed solo mide adelanto de detección frente a confirmed. Permanece desactivado por defecto y no debe habilitarse hasta verificar capacidad del proveedor, coste de la segunda suscripción y beneficio p50/p95/p99 en VPS. No se han reducido los intervalos RPC ni la concurrencia.
+
+### Próximos hitos obligatorios
+
+1. Cerrar #530 y #531 con CI completo; revisar snapshots/restore y límites de memoria antes de integrar learners.
+2. Conectar persistencia TradeEvent dual-provider → API/feed durable → Rust, con cursor idempotente, gap detection, resync y orden exacto. `processed` solo puede anticipar/warm-cache; no sustituye confirmed.
+3. Completar paridad Python/Rust con vectores amplios de Pump, Block0 y Token-2022, y extender PumpSwap/Jupiter con fees y profundidad por tamaño.
+4. Propagar todos los costes observados por pierna: protocolo, creator, LP, Block0, transfer fee, network, priority, Jito, ATA/rent recuperable y no recuperable. La salida sigue bloqueada hasta simulación y validación de deltas.
+5. Conectar `CurveMirror`, `DecisionFunnel`, `SizingPolicy` y `ExitEngine` al PAPER daemon; un TP/SL solo se completa cuando el fill se persiste y el ledger se reconcilia.
+6. Implementar estudio de edge OOS con consenso multi-provider, control aleatorio, supervivencia/no vendibles, fees observados y errores HAC; resultado por defecto `insufficient_evidence`.
+7. Conectar bandit/FTRL/deriva únicamente a outcomes cerrados y reconciliados; verificar snapshot/restore durable y evaluación prequential sin leakage.
+8. Alcanzar la cohorte objetivo de al menos 300 operaciones PAPER cerradas/reconciliadas y demostrar edge neto OOS antes de discutir LIVE.
+
+**Estado:** ULL/UltraFast en implementación por PRs pequeñas. No se ha logrado PAPER E2E, no se ha demostrado reducción de latencia de trade entry/exit, no se ha demostrado edge neto y no se ha autorizado signing/broadcast. PAPER continúa fail-closed y LIVE desarmado. Ninguna configuración de VPS se ha modificado.
