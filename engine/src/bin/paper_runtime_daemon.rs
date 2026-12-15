@@ -19,6 +19,7 @@ use std::time::Instant;
 use pumppilot_engine::strategy_runtime::{diagnose_onchain_flow_gate, AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
 use pumppilot_engine::edge_optimizer::SetupKey;
 use pumppilot_engine::decision_funnel::{DecisionFunnel, FunnelStage};
+use pumppilot_engine::latency::{PipelineLatency, Stage as LatencyStage};
 use pumppilot_engine::strategy::{diagnose_entry_gates, CurveMirrorObservation, EntryAction, GateState};
 use std::env;
 use std::process::ExitCode;
@@ -63,6 +64,35 @@ fn quote_age_with_elapsed_ms(age_ms: u64, received_at: Instant) -> u64 {
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+/// Record one supervisor cycle's stage timings into the cumulative latency
+/// histograms. Observability only: the recorded values are the same
+/// `*_ms` figures the cycle log already prints, and nothing here feeds a
+/// decision, a gate, or entry/exit authorization.
+fn record_cycle_latency(
+    latency: &PipelineLatency,
+    reconcile_ms: u128,
+    market_context_fetch_ms: u128,
+    exit_quote_fetch_ms: u128,
+    position_processing_ms: u128,
+    cycle_ms: u128,
+) {
+    latency.record_ms(LatencyStage::Reconcile, reconcile_ms);
+    latency.record_ms(LatencyStage::MarketContextFetch, market_context_fetch_ms);
+    latency.record_ms(LatencyStage::ExitQuoteFetch, exit_quote_fetch_ms);
+    latency.record_ms(LatencyStage::PositionProcessing, position_processing_ms);
+    latency.record_ms(LatencyStage::Cycle, cycle_ms);
+}
+
+/// Cumulative per-stage p50/p95/p99/max report for the cycle log. Separate
+/// line so existing cycle-log consumers keep their exact field set.
+fn cycle_latency_log_line(cycles: u64, latency: &PipelineLatency) -> String {
+    format!(
+        "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"cycle_latency_histograms\",\"cycle\":{},\"observability_only\":true,\"report\":{}}}",
+        cycles,
+        latency.report_json()
+    )
 }
 
 fn runtime_observation_health<'a>(
@@ -2725,6 +2755,31 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn cycle_latency_recording_is_observability_only_and_cumulative() {
+        let latency = PipelineLatency::new();
+        record_cycle_latency(&latency, 3, 40, 25, 12, 90);
+        record_cycle_latency(&latency, 5, 60, 35, 18, 130);
+        for stage in [
+            LatencyStage::Reconcile,
+            LatencyStage::MarketContextFetch,
+            LatencyStage::ExitQuoteFetch,
+            LatencyStage::PositionProcessing,
+            LatencyStage::Cycle,
+        ] {
+            assert_eq!(latency.histogram(stage).count(), 2, "stage {}", stage.name());
+        }
+        assert_eq!(latency.histogram(LatencyStage::Cycle).max_ns(), 130_000_000);
+        // Daemon cycle timings must not pollute the hot-path stages.
+        assert_eq!(latency.histogram(LatencyStage::Decode).count(), 0);
+        assert_eq!(latency.histogram(LatencyStage::EndToEnd).count(), 0);
+        let line = cycle_latency_log_line(2, &latency);
+        assert!(line.contains("\"event\":\"cycle_latency_histograms\""));
+        assert!(line.contains("\"observability_only\":true"));
+        assert!(line.contains("\"reconcile\""));
+        assert!(line.contains("\"cycle\""));
+    }
+
+    #[test]
     fn runtime_wakeup_classifies_only_exact_known_messages() {
         assert_eq!(classify_runtime_wakeup(b"candidate_queue_committed"), (true, false));
         assert_eq!(classify_runtime_wakeup(b"confirmed_trade_events_committed"), (false, true));
@@ -3607,6 +3662,8 @@ fn run() -> Result<(), String> {
     );
 
     let mut cycles = 0u64;
+    // Cumulative per-stage cycle latency histograms (observability only).
+    let cycle_latency = PipelineLatency::new();
     // Consecutive in-cycle learner-refresh failures across both refresh
     // sites. A success at either site resets it; the freeze fires only
     // after sustained failure (see learner_refresh_failure_checked).
@@ -3737,6 +3794,7 @@ fn run() -> Result<(), String> {
         let reconcile_started = Instant::now();
         if let Err(error) = book.reconcile_persisted(&client, &account_id) {
             let reconcile_ms = reconcile_started.elapsed().as_millis();
+            cycle_latency.record_ms(LatencyStage::Reconcile, reconcile_ms);
             record_degraded_heartbeat(
                 &client, &account_id, &instance_id, started_at_ms, cycles, &book,
                 &runtime, restored as u64, 0, 0, 0, 0, &error,
@@ -3870,12 +3928,18 @@ fn run() -> Result<(), String> {
                     heartbeat_error = calibration.error.clone()
                         .or_else(|| Some("learning_calibration_not_ready".to_string()));
                 }
+                let cycle_ms = cycle_started.elapsed().as_millis();
+                record_cycle_latency(
+                    &cycle_latency, reconcile_ms, market_fetch_ms, exit_quote_fetch_ms,
+                    position_processing_ms, cycle_ms,
+                );
                 println!(
                     "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"{}\",\"cycle\":{},\"positions\":{},\"new_closed_outcomes\":{},\"directives_persisted\":{},\"entries_frozen\":{},\"strategy_paused\":{},\"reconcile_ms\":{},\"market_context_fetch_ms\":{},\"exit_quote_fetch_ms\":{},\"position_processing_ms\":{},\"cycle_ms\":{},\"market_context_concurrency\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
                     heartbeat_status, cycles, book.positions().len(), outcomes, directives, book.risk_state().new_entries_frozen,
                     book.risk_state().strategy_paused, reconcile_ms, market_fetch_ms, exit_quote_fetch_ms, position_processing_ms,
-                    cycle_started.elapsed().as_millis(), market_concurrency
+                    cycle_ms, market_concurrency
                 );
+                println!("{}", cycle_latency_log_line(cycles, &cycle_latency));
                 client.record_runtime_heartbeat(
                     &account_id, &instance_id, heartbeat_status, started_at_ms, now_ms(), cycles,
                     book.positions().len().min(u32::MAX as usize) as u32,
